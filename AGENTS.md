@@ -17,7 +17,7 @@ No application code exists yet. Work starts at milestone M0 (PRD 13). When the s
 
 Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, `agent-client-protocol` for ACP, React and TypeScript frontend. Verify current crate versions before pinning.
 
-Windows is the first release target, with each agent launchable natively or inside a WSL distro. macOS and Linux must build. Do not write code that assumes Unix-only paths, signals or process handling.
+macOS is the first release target. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1 (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists, so that Linux and a later Windows port stay possible. Where paths, signals or process handling must be platform-specific, keep that code in one place.
 
 Planned layout (PRD 5):
 
@@ -49,7 +49,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - `from` on a message is always derived from the member token. No tool accepts a sender name.
 - The UI holds no source of truth. It renders state from the core and sends user actions.
 - On startup, every delivery left `in_turn` is reset to `pending`.
-- Child processes die with the core. On Windows use a job object.
+- Child processes die with the core, also when the core crashes. The macOS mechanism is a *verify* for M0 (PRD 5, "Process cleanup").
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - Never launch Claude with `--bare` (PRD 6.2).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
@@ -57,9 +57,9 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 ## Process
 
 - Build milestones in order. Do not start one until the previous one meets its "done when" test (PRD 13).
-- M0 spikes are throwaway. Their job is to replace every *verify* in PRD 6.2 with a tested answer.
+- M0 spikes are throwaway. Their job is to replace every *verify* in PRD 5 and 6.2 with a tested answer.
 - When a vendor protocol differs from PRD 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`. Vendor protocols change often, so check the docs instead of relying on memory.
-- Stop and ask the owner before building on any of the open questions in PRD 2 (platform and install locations, vendor terms, default permission preset, external members in v1, product name).
+- Stop and ask the owner before building on any of the open questions in PRD 2 (vendor terms, default permission preset, external members in v1, product name).
 - If the PRD is wrong or incomplete, say so and propose the change. Do not silently diverge from it.
 
 ## Tests
