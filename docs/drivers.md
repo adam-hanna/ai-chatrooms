@@ -27,7 +27,7 @@ The spike code and its README are in `spikes/`.
 | Issue | Subject | Result | CLI version | Date |
 | --- | --- | --- | --- | --- |
 | #3 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | Done. The long-lived process and the process per turn both work on the subscription login. See "Session lifecycle (#3)". | 2.1.335 | 3 Dec 2026 |
-| #4 | Bus attach, MCP isolation, protocol card | | | |
+| #4 | Bus attach, MCP isolation, protocol card | Done. `--strict-mcp-config --mcp-config <file>` attaches only the `room` server, and `--allowedTools mcp__room` lets its tools run with no request. `--append-system-prompt` gives the card: pass it on each start. Plan mode refuses MCP tools. See "Bus attach, MCP isolation and protocol card (#4)". | 2.1.335 | 3 Dec 2026 |
 | #5 | Turn control: interrupt, steer, model and effort | | | |
 | #6 | Context: compaction, context usage | | | |
 | #7 | Permissions: request round trip, presets | | | |
@@ -57,6 +57,12 @@ The spike code and its README are in `spikes/`.
 | 6.2, "Known from vibe-code" | "Judge a Claude turn by the result envelope (`is_error`, `subtype`)" | Use `is_error` first. With no login, the `result` has `"subtype":"success"` together with `"is_error":true`. Some failures have no `result` event: they are one line on stderr and exit code 1. (#3) |
 | 6.2, shape of the driver | "One process per turn ... loses steering and graceful interrupt." | Not tested here (#5). This spike adds the measured cost: a process per turn started its first text about 0.4 s later than a warm long-lived process. (#3) |
 | 5, "Agent process environment" (d) | `apiKeySource` in the init event is a candidate signal for the route. | `apiKeySource` is `"none"` on the subscription login, and it is also `"none"` when the CLI has no login. Thus `"none"` shows that no API key is in use. It does not show a login. `claude auth status` shows the login with no turn. #32 owns this subject. (#3) |
+| 6.2 Bus tools | `--mcp-config <json>` | Use `--strict-mcp-config --mcp-config <file>`, not inline JSON (owner decision: the URL holds the member token). The file is `{"mcpServers":{"room":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<token>"}}}`, mode 0600. The two flags are necessary on each start, also on `--resume`. A server that fails to connect does not stop the process: the driver must check `mcp_servers` in `system/init` or the `mcp_status` control reply. (#4) |
+| 6.2 Bus tools, PRD 9 | The tools are `send`, `members`, `read_log`, ... | The agent sees each tool as `mcp__room__<tool>`. By default the CLI defers MCP tools: the agent calls the built-in `ToolSearch` before the first use of each tool. `ENABLE_TOOL_SEARCH=false` in the environment of the child removed this step. (#4) |
+| 6.2, last paragraph | "a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would" | With `--strict-mcp-config` (decided), no server of `.mcp.json`, of the user file, of a plugin or of claude.ai loads. Without the flag, `claude -p` starts each `.mcp.json` server with no approval, and lists the claude.ai connectors of the login. `CLAUDE.md`, skills and plugins still load with the flag. (#4) |
+| 6.2 Protocol card, 8.2 | `--append-system-prompt`. "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True with a condition. The CLI records the system prompt one time for each session and ignores a different text on `--resume`. The record ends at a compaction, and the next request makes a new record from the flags of its process. Thus the driver passes the same card on each start. To change the card of a live session, add `--system-prompt-snapshot off`, or send the change as a turn. `--append-system-prompt-file <file>` works also and has no argument size limit. (#4) |
+| 6.4 Permission presets | Ask: provider default. Edit in worktree: accept-edits mode. Full auto: bypass mode. | In `default`, `acceptEdits` and `dontAsk`, a bus tool call is refused unless a rule allows it. `--allowedTools mcp__room` allows all tools of the server. `bypassPermissions` needs no rule. In `plan` mode, each MCP tool call is refused, also with a rule: a member in plan mode cannot use the bus. (#4) |
+| 4, F3 (adopt a session) | "attaches the bus tools, and sends the protocol card as the session's next turn" | Works. A session that started with no MCP server got the `room` server at `--resume`, and the card as a turn was in effect in the next turn. (#4) |
 
 ### Session lifecycle (#3)
 
@@ -304,6 +310,283 @@ The spike hit no rate limit.
 #### Fixture
 
 `spikes/fixtures/claude-2.1.335/` holds one recorded turn (`--include-partial-messages`, prompt "Reply with the word ok."). Personal paths were replaced by hand. See `SCRUB.md` in that directory.
+
+### Bus attach, MCP isolation and protocol card (#4)
+
+Tested on 3 Dec 2026 with Claude Code 2.1.335 on macOS, on a Claude subscription login (`<plan>`). The spike binary is `spikes/claude/src/bin/spike-claude-4.rs` (`spike-claude-4`). `spikes/README.md`, "Run the Claude Code bus spike (#4)", gives the commands. The raw logs are in `spikes/logs/` (not in git). Scrubbed recordings are in `spikes/fixtures/claude-2.1.335/bus/`.
+
+The spike spent 30 real turns, all with `--model haiku --effort low`. Two of them were `/compact`. It also started about 40 processes that spent no turn (control requests only). Two of those used a throwaway `CLAUDE_CONFIG_DIR` with no login.
+
+#### Conditions of each run
+
+- **Subscription login.** The harness removed the API-key variables from each child. `system/init` had `"apiKeySource":"none"` and `"served_by_anthropic":true` in each turn. In the long-lived runs, the `account` object of the `initialize` reply had `apiProvider: "firstParty"` and `subscriptionType`, and it had no `apiKeySource` and no `tokenSource`. This is the route signal of #32.
+- **Nested session.** The spike ran inside a Claude Code session. `spike-claude-4` removes the nested-session variables (`CLAUDECODE`, `CLAUDE_CODE_*`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `AI_AGENT`) before it starts a child.
+- **Working directory.** Each child ran in a throwaway `git init` directory below `$TMPDIR`.
+- **Bus server.** Each run started its own `mcp-test-server serve` on a random loopback port, with one random token (32 bytes) for each label. The server name in the configuration is `room` (PRD 9).
+- **Arguments of each run that spent a turn:** `-p --output-format stream-json --verbose --strict-mcp-config --mcp-config <file> --model haiku --effort low`, then the flags of the test. No run passed `--bare`. No run passed the bus URL or a prompt in the arguments. The one turn with no `--mcp-config` is the first turn of the "adopted session" test.
+- **Runs without `--strict-mcp-config`.** Only control runs, and none of them ran a turn. Thus no agent under test could reach a server other than the test MCP server.
+- **Vendor documentation.** The spike used `claude --help` of 2.1.335 and tested behaviour. It did not read the vendor web pages again.
+
+#### Attach: the configuration file
+
+The driver writes this file and passes its path:
+
+```json
+{"mcpServers":{"room":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<member-token>"}}}
+```
+
+```
+claude -p --output-format stream-json --verbose --strict-mcp-config --mcp-config <file> ... --allowedTools mcp__room
+```
+
+- `"type":"http"` selects Streamable HTTP. The CLI connected to the `rmcp` test server with this shape in each run. No header and no OAuth step was necessary on loopback.
+- The file is in its own directory with mode 0700. The file has mode 0600. The spike deletes the directory after the CLI exits, and checks that it is gone.
+- The CLI reads the file at its start. The spike did not test if the file can be deleted earlier, while the process runs.
+- `--mcp-config` is variadic. The spike puts `--model` after it. `--allowedTools` is variadic also: the spike puts it last and puts the prompt on stdin.
+- The connection is fast. The first `mcp_status` reply, 160 to 390 ms after the process start, showed `room` as `connected` already.
+- The port and the token changed in each run of the spike, also between the turns of one session. A resumed session accepted the new URL each time. The session does not store the server.
+
+#### Tool names
+
+The CLI adds the prefix `mcp__<server name>__`. With the server name `room`:
+
+- `system/init.tools` lists `mcp__room__echo`, `mcp__room__slow`, `mcp__room__whoami`.
+- The `tool_use` block has `"name":"mcp__room__echo"`.
+- A permission rule uses the same name (see "Permission").
+
+Thus the bus tools of PRD 9 are `mcp__room__send`, `mcp__room__members`, `mcp__room__read_log`, and so on.
+
+#### MCP tools are deferred behind `ToolSearch`
+
+This is not in the PRD. By default, the CLI does not give the schemas of the MCP tools to the model at the start. The `get_context_usage` control reply lists them with `"isLoaded":false`, in the category `mcp_tools_deferred`. In each session, the agent first called the built-in tool `ToolSearch` with `{"query":"select:mcp__room__echo"}`, got a `tool_reference` block, and then called `mcp__room__echo`.
+
+- Cost: one more model request for the first use of each tool in a session. `result.num_turns` was 3 for one echo call, not 2.
+- The driver sees one more `ToolCall` and `ToolResult` pair, with the name `ToolSearch`. `ToolSearch` needs no permission rule.
+- A session keeps a tool that it loaded. In a resumed session whose first turn had loaded `mcp__room__echo`, the agent called the tool directly in the new process, with no `ToolSearch` call.
+- With `ENABLE_TOOL_SEARCH=false` in the environment of the child, the agent called `mcp__room__echo` directly: `num_turns` was 2, `system/init.tools` had 27 names and not 28, and the turn took 2.0 s and not 2.6 s (one sample each).
+- Recommendation for #20: the Claude driver sets `ENABLE_TOOL_SEARCH=false`, because the bus tools are few and each agent needs them in each turn. Check this name in the vendor documentation before use: the spike took it from memory and proved only its effect on 2.1.335.
+
+#### The tool call in the stream, and the mapping
+
+One echo call, from `fixtures/claude-2.1.335/bus/mcp-echo/stdout.jsonl` (keys cut):
+
+```json
+{"type":"assistant","message":{"id":"msg_...","content":[{"type":"tool_use","id":"toolu_015Z...","name":"mcp__room__echo","input":{"text":"hello-4"},"caller":{"type":"direct"}}]},"tool_use_meta":[{"id":"toolu_015Z...","display_name":"Echo","server_display_name":"room-test","tool_name":"echo"}],"wire_tool_inputs":{"toolu_015Z...":{"text":"hello-4"}}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_015Z...","type":"tool_result","content":[{"type":"text","text":"hello-4"}]}]},"tool_use_result":[{"type":"text","text":"hello-4"}],"tool_result_meta":[{"id":"toolu_015Z...","permission_decision":{"decision":"accept","source":"config","reason_type":"rule"}}]}
+```
+
+| Observed | `DriverEvent` (PRD 6.1) |
+| --- | --- |
+| `assistant` with a `tool_use` block | `ToolCall { id: block.id, name: block.name, input: block.input }`. The name has the `mcp__room__` prefix. `tool_use_meta[].tool_name` holds the name with no prefix. |
+| `user` with a `tool_result` block | `ToolResult { id: block.tool_use_id, ok: !block.is_error, summary }`. For an MCP tool, `content` is a list of blocks (`{"type":"text","text":...}`). For a refused call, `content` is a string. For `ToolSearch`, it is a list of `tool_reference` blocks with no text. A parser must accept the three forms. `is_error` is absent on success. |
+| `system/permission_denied` | No event in PRD 6.1. The `tool_result` with `is_error: true` follows it. See "Permission". |
+
+`spike-claude-4` does this mapping in `map_event`, and prints the result in `turns[].mapped` of each summary. Unit tests cover the three `content` forms.
+
+The server side agrees. For each call, the call log of the test MCP server has one line with the label of the token, for example `{"arguments":{"text":"hello-4"},"label":"agent-a","tool":"echo","ts_ms":"..."}`. A refused call left no line.
+
+#### Two sessions at the same time
+
+`spike-claude-4 two` starts one bus server with two tokens and two `claude` processes at the same time. Each process has its own working directory and its own configuration file. The two files hold the same port and different tokens.
+
+| Session | `whoami` result in the stream | Call log of the server |
+| --- | --- | --- |
+| Label `agent-a` | `agent-a` | `whoami`, label `agent-a` |
+| Label `agent-b` | `agent-b` | `whoami`, label `agent-b` |
+
+The two calls arrived 76 ms apart. The server name `room` is the same in the two sessions. This causes no conflict, because each process reads only its own file.
+
+#### How the stream reports the state of the server
+
+1. `system/init.mcp_servers`, at the start of each turn: `[{"name":"room","status":"connected","source":"dynamic"}]`. A server from `--mcp-config` has the source `dynamic`.
+2. The control request `mcp_status`, in a long-lived process (`--input-format stream-json`), with no turn:
+
+   ```json
+   {"type":"control_request","request_id":"mcp-0","request":{"subtype":"mcp_status"}}
+   {"type":"control_response","response":{"subtype":"success","request_id":"mcp-0","response":{"mcpServers":[{"name":"room","status":"connected","serverInfo":{"name":"room-test","version":"0.0.0"},"config":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<token>"},"transport":"http","scope":"dynamic","source":"dynamic","tools":[{"name":"echo","annotations":{}}, ...]}]}}}
+   ```
+
+| Case | `status` | `error` |
+| --- | --- | --- |
+| The server accepts the token | `connected` | absent |
+| Unknown token (the server replies 404) | `failed` | `MCP endpoint not found at http://127.0.0.1:<port>. Check the URL in your MCP config.` |
+| Closed port | `failed` | `TypeError dialing http://127.0.0.1:9/mcp/REDACTED (ECONNREFUSED)` |
+| A server that still connects (seen for a claude.ai connector in a control run) | `pending` | absent |
+| A claude.ai connector with no authorization (control run) | `needs-auth` | absent |
+
+- A server that fails does not stop the process. The exit code was 0 and stderr was empty. The agent then has no bus tools. Thus the driver must check the state: send `mcp_status` before the first turn, or read `mcp_servers` in the first `system/init`, and report an error when `room` is not `connected`.
+- The `mcp_status` reply holds the full URL with the member token in `config.url`. The CLI hides the token in its own error text, but not in `config.url`. The driver must not log this reply above debug level.
+- The spike did not see an event that reports a change of the server state in the middle of a session. It did not stop the bus server while a process ran.
+- The spike saw the `status` of `system/init` only as `connected`. It did not run a turn with a server that fails.
+
+#### Permission
+
+Each row is one turn with the prompt "Call the echo tool of the room server with the text hello-4. Then reply with the word done."
+
+| `--permission-mode` | Permission rule | Result |
+| --- | --- | --- |
+| none (`system/init` reports `default`) | none | Refused |
+| none | `--allowedTools mcp__room__echo` | The call ran |
+| none | `--allowedTools mcp__room` (all tools of the server; the agent called `whoami` and `echo`) | The two calls ran |
+| `acceptEdits` | none | Refused |
+| `dontAsk` | none | Refused. The text is different: `Permission to use mcp__room__echo has been denied because Claude Code is running in don't ask mode. ...` |
+| `dontAsk` | `--settings '{"permissions":{"allow":["mcp__room"]}}'` | The call ran |
+| `plan` | none | Refused: `Cannot call mcp__room__echo while in plan mode.` |
+| `plan` | `--allowedTools 'mcp__room__*'` | Refused, with the same text. A rule does not help in plan mode. |
+| `bypassPermissions` | none | The call ran |
+| `auto` | none | The call ran (one sample; this mode decides each call with a classifier) |
+
+Answer for the driver: **pass `--allowedTools mcp__room` on each start.** Then each tool of the `room` server runs with no request in the modes `default`, `acceptEdits` and `dontAsk`. The same rule in a settings value (`permissions.allow`) also works. The rule names the server, so it does not change with the list of bus tools. In `bypassPermissions`, no rule is necessary.
+
+Mapping to the presets of PRD 6.4:
+
+| Preset | Claude mode | Bus tools |
+| --- | --- | --- |
+| Ask | `default` | Run with the rule `mcp__room` |
+| Edit in worktree | `acceptEdits` | Run with the rule `mcp__room` |
+| Full auto | `bypassPermissions` | Run with or without the rule |
+
+- **Plan mode stops the bus tools.** An agent in `plan` mode cannot send a message to the room. The app must not start a member in plan mode, or it must tell the user about this limit. Not tested: a tool that declares `readOnlyHint` in its MCP annotations. The tools of the test server declare no annotation. #7 can test it.
+- A refused call does not stop the turn and is not a request. With no permission prompt tool, the CLI refuses immediately. The stream has:
+
+  ```json
+  {"type":"system","subtype":"permission_denied","tool_name":"mcp__room__echo","tool_use_id":"toolu_...","message":"Claude requested permissions to use mcp__room__echo, but you haven't granted it yet.","uuid":"...","session_id":"...","written_at":"..."}
+  {"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Claude requested permissions to use mcp__room__echo, but you haven't granted it yet.","is_error":true,"tool_use_id":"toolu_..."}]},"tool_result_meta":[{"id":"toolu_...","non_execution_kind":"user-rejected","permission_decision":{"decision":"reject","source":"config"}}]}
+  ```
+
+  The `result` event then has `"is_error":false`, `"subtype":"success"` and `"permission_denials":[{"tool_name":"mcp__room__echo","tool_use_id":"toolu_...","tool_input":{"text":"hello-4"}}]`. The agent tells the user in text that the call was refused. Fixture: `bus/mcp-denied/`.
+- `--permission-mode manual` is in the help text. `initialize` then reports `current_permission_mode: "default"`. `default` is not in the list of choices of the help text. Not tested: `--permission-mode default`.
+- Not tested: the `mcp__room__*` form in a mode other than `plan`, a deny rule, and the permission round trip (#7).
+
+#### MCP isolation
+
+The marker server is a stdio MCP server: `/bin/sh -c 'echo started >> "$1"; exec "$2" proxy "$3"' sh <marker file> <mcp-test-server> <url>`. It writes one line to `<working directory>/marker-started.log` when it starts. Then it serves the tools of the test server with the label `marker`. This is the method of vibe-code's `scripts/verify-mcp-closure.mjs`. The spike deletes the marker file before each run.
+
+No run in this table spends a turn. Each run is a long-lived process that gets `initialize` and `mcp_status` and then EOF on stdin.
+
+| Where the marker server is | `--strict-mcp-config` | Marker file | Servers in `mcp_status` |
+| --- | --- | --- | --- |
+| Project `.mcp.json` | no (control) | written | `marker` (`scope: "project"`, connected), `room` (`scope: "dynamic"`), 4 claude.ai connectors (`scope: "claudeai"`) |
+| Project `.mcp.json` | yes | not written | `room` only |
+| User file: `.claude.json` in a throwaway `CLAUDE_CONFIG_DIR` | no (control) | written | `marker` (`scope: "user"`, connected), `room` |
+| User file, the same | yes | not written | `room` only |
+| A plugin (`--plugin-dir <dir>` with `.mcp.json`) | no (control) | written | `plugin:spike4-marker:marker`, `room`, 4 claude.ai connectors |
+| A plugin, the same | yes | not written | `room` only |
+| Project `.mcp.json`, on `--resume <id>` | no (control) | written | `marker`, `room` |
+| None, `--resume <id>` with `--strict-mcp-config` and no `--mcp-config` | yes | not written | none. The session lost `room`. |
+
+Runs that spent a turn, with the marker server in the project `.mcp.json`, `--strict-mcp-config`, `--mcp-config <file>`, `--settings '{"enableAllProjectMcpServers":true}'` and `--allowedTools mcp__room__echo`:
+
+| Run | Marker file | `system/init.mcp_servers` | Echo call |
+| --- | --- | --- | --- |
+| New session (`--session-id`) | not written | `room` only | Ran. The call log has the label `agent-a`. |
+| The same session with `--resume` | not written | `room` only | Ran. The call log has the label `agent-a`. |
+
+Results:
+
+- **`--strict-mcp-config` works.** With it, the CLI started no server from the project file, the user file or a plugin, and listed no claude.ai connector. `--settings '{"enableAllProjectMcpServers":true}'` did not change this.
+- **The control proves that the test can fail.** Without the flag, the marker server started in the three places.
+- **A headless process starts project servers with no approval.** In a new directory, with no approval setting, `claude -p` without `--strict-mcp-config` started the server of `.mcp.json` immediately. The help text says that `-p` skips the workspace trust dialog. This makes the decided requirement more important: a repository can hold a `.mcp.json` that starts any command.
+- **The two flags are necessary on each start.** The session does not store them. A resume without `--strict-mcp-config` started the marker server. A resume without `--mcp-config` had no `room` server.
+- **claude.ai connectors.** The control runs listed 4 servers whose names start with `claude.ai `, with `scope: "claudeai"` and `config.type: "claudeai-proxy"` (one `connected`, three `needs-auth`). They can come into the list later than the local servers: in one control run, the reply at 176 ms held only `room`, and the reply at 6.2 s held `room` and the 4 connectors. With `--strict-mcp-config`, the reply at 170 ms and the reply at 6.2 s held only `room`, and `system/init.mcp_servers` of each turn held only `room`. Thus the flag excludes them.
+- **Name conflict.** With a server named `room` in the project `.mcp.json` and a server named `room` in `--mcp-config`, and no `--strict-mcp-config`, the CLI started only the server of `--mcp-config`. The project server did not start (no marker file). The list had one `room` with `scope: "dynamic"`. With `--strict-mcp-config`, the question does not occur.
+- **`--safe-mode` removes all MCP servers,** also the server of `--mcp-config`. The driver must not use it.
+
+Limits of this proof:
+
+- The spike did not change `~/.claude.json`. The "user file" rows used a throwaway `CLAUDE_CONFIG_DIR` with a `.claude.json` that holds the marker server. That directory has no login (#32: the Keychain entry is keyed to the directory), so those two rows ran no turn. The proof that the agent still calls `echo` comes from the rows with the project file. The spike did not test the `local` scope (a project entry in `~/.claude.json`) or a managed configuration.
+- The control runs connected to the real claude.ai connectors of the login. They ran no turn, so no agent could call them.
+- An adopted session loses the MCP servers that it had in the terminal (decided, PRD 6.2). The spike saw this as "`room` only" after a resume.
+
+#### Protocol card
+
+Test card A: `You are "Zephyr-7", the reviewer in the room "spike-4". You talk to the other members only through the tools of the room MCP server. When a user asks for your name in the room, reply with only that name.` Card B is the same with the name `Quartz-9`. The question: `What is your name in this room? Reply with only the name. If you do not know it, reply with the word unknown.`
+
+Evidence with no model answer: the transcript has a line `{"type":"api-request-shape", "shapeHash": ..., "shape": ...}` each time the system prompt of the session changes. The spike checked which card text each such line holds.
+
+| Session | Step (one process for each step) | Reply | `api-request-shape` lines |
+| --- | --- | --- | --- |
+| S1 | Start with `--append-system-prompt <A>`. Prompt "Reply with the word ok." | `ok` | One, with card A |
+| S1 | `--resume`, no card flag. The question. | `Zephyr-7` | No new line |
+| S1 | `--resume` with `--append-system-prompt <B>`. The question. | `Zephyr-7` | No new line. The CLI ignored card B. |
+| S1 | `--resume` with `--append-system-prompt <B> --system-prompt-snapshot off`. The question. | `Quartz-9` | One new line, with card B |
+| S3 | Start with card A and `--system-prompt-snapshot off` | `ok` | One, with card A |
+| S3 | `--resume` with `--system-prompt-snapshot off`, no card flag. The question. | `unknown` | New lines, with no card |
+| S4 | Start with card A. Prompt "Remember the code word walrus-77. Reply with the word ok." | `ok` | One, with card A |
+| S4 | `--resume`, no card flag. Prompt `/compact`. | (compaction) | No new line |
+| S4 | `--resume`, no card flag. The question, and the code word. | `Zephyr-7`, `walrus-77` | New lines, with no card |
+| S4 | `--resume` with card B. The question. | `Zephyr-7` | No new line. The CLI ignored card B. |
+| S4 | `--resume` with `--append-system-prompt-file <file with B>`. Prompt `/compact`. | (compaction) | No new line |
+| S4 | `--resume` with `--append-system-prompt-file <file with B>`. The question. | `Zephyr-7` | One new line, with card B |
+
+Results:
+
+- **The card works.** In a later turn that does not contain the card, the agent states its name from the card.
+- **The CLI records the system prompt one time for each session, and uses the record on each resume.** The help text of `--system-prompt-snapshot` says this: with `on` (the default), "every later request and resume sends the record as-is, even when a later launch passes different text, until the conversation is compacted". The test agrees. Thus `--append-system-prompt` is not necessary on `--resume` while no compaction occurs, and a different text on resume has no effect.
+- **A different text replaces the first text only with `--system-prompt-snapshot off`.** With `off`, the CLI builds the system prompt from the flags of each start. Then the card is necessary on each start: without it, the agent replied `unknown`.
+- **After compaction, the card stays only if the next start passes it again.** The record ends at a compaction. The first request after the compaction makes a new record from the flags of that process. In S4, that process had no card flag, so the new record held no card, and a later resume with a card flag could not put it back. After the second compaction, the process had the card flag, and the new record held the card.
+- The replies after the compaction do not prove the system prompt. The summary of the compaction is a user message, and it held the name `Zephyr-7`, although no turn of the conversation said it. Thus the agent said `Zephyr-7` also when the system prompt held no card, and also when it held card B. The `api-request-shape` lines are the evidence here.
+- **Rule for the driver: pass the same `--append-system-prompt` text on each start of a session.** It costs nothing while the record is in use, and it puts the card into the new record after a compaction. To change the card of a live session (for example, a new roster), start the next process with the new text and `--system-prompt-snapshot off`, or send the change as a turn. Not tested: what a later start with the default (`on`) does after one start with `off`.
+- **`--append-system-prompt-file <file>` works.** The help text of `--bare` names it. The card is not a secret, but a file has no size limit from the arguments.
+- **Argument size.** `getconf ARG_MAX` is 1,048,576 on this machine. A start with a card of 100 kB and of 900 kB in `--append-system-prompt` worked (no turn was run). A card of 1.1 MB failed in the spawn: `Argument list too long (os error 7)`. The same 1.1 MB text in `--append-system-prompt-file` worked: `get_context_usage` reported a system prompt of about 444,000 tokens. The limit is for all arguments and the environment together. A protocol card with a brief is far below it, but the file form removes the limit.
+- **Long-lived process.** The spike tested the card flags with one process for each step. In a long-lived process, a compaction occurs in a process that has the flag. The spike did not test that case, and it did not test automatic compaction. #6 owns compaction.
+- `/compact` as a prompt works in headless mode. The stream has `system/status` (`"status":"compacting"`), then `system/status` (`"compact_result":"success"`), `system/init`, `system/compact_boundary` with `compact_metadata: {trigger: "manual", pre_tokens, post_tokens, cumulative_dropped_tokens, duration_ms}`, two `user` events, and a `result` with `num_turns: 0`. This is input for #6.
+
+#### An adopted session: the card as a turn
+
+1. One turn with no card and no `--mcp-config` (only `--strict-mcp-config`): "Reply with the word ok." `system/init.mcp_servers` was `[]`.
+2. A long-lived process with `--resume <id> --strict-mcp-config --mcp-config <file> --allowedTools mcp__room`. `mcp_status` showed `room` as `connected` 199 ms after the start.
+3. Turn 1 of that process: card A as the user message, with one more sentence ("To show that you can reach the room, call the whoami tool of the room server now. Then reply with the word ready."). The agent called `ToolSearch`, then `mcp__room__whoami`. The result was the label `adopted`, and the call log of the server has the same label. The reply was `ready`.
+4. Turn 2 of that process: the question. The reply was `Zephyr-7`.
+
+Thus PRD 4, F3 works: a session that started with no bus and no card gets the bus tools at the resume, and a card that is sent as a turn is in effect in the next turn. The spike did not test this card after a compaction. PRD 8.4 sends such a card again after a compaction.
+
+A simpler option exists for an adopted session that the app starts itself: pass `--append-system-prompt` with `--system-prompt-snapshot off` at the resume. The S1 test shows that this puts a card into a session that had a different system prompt. The spike did not test it on a session that an interactive terminal started.
+
+#### User settings, `CLAUDE.md` and plugins in headless mode
+
+All runs here spent no turn. The evidence is the `get_context_usage` control reply (`memoryFiles`, `skills.includedSkills`, the token count of each category). The working directory held a `CLAUDE.md` file.
+
+| Flags | `CLAUDE.md` of the project | Skills in the context | `room` server |
+| --- | --- | --- | --- |
+| none | loaded (`memoryFiles: [{type: "Project"}]`) | 29 | connected |
+| `--setting-sources user` | not loaded | 29 | connected |
+| `--setting-sources project,local` | loaded | 15 | connected |
+| `--setting-sources ""` | not loaded | 15 | connected |
+| `--safe-mode` | not loaded | 15 | not present |
+
+- `--setting-sources` controls the project `CLAUDE.md` and the user-level skills. It does not change the `--mcp-config` server. #32 tested that `--setting-sources project,local` keeps the login.
+- `system/init` of a default turn listed 5 plugins (all with `"path":"builtin"`), 34 skills and 6 agents. Thus the settings of the user load in a headless session, as PRD 6.2 expects.
+- Not tested: user hooks (`--include-hook-events` was not passed, and the spike did not read the settings of the user), the plugin list under each `--setting-sources` value, and `--restricted`.
+- For #6: `{"subtype":"get_context_usage"}` answers with no turn. The reply has `categories`, `maxTokens`, `autoCompactThreshold`, `mcpTools`, `memoryFiles` and `skills`.
+
+#### "Known from vibe-code", checked on 2.1.335
+
+| Bullet | Result |
+| --- | --- |
+| vibe-code hosts no MCP server | Now tested: an app-hosted Streamable HTTP server on loopback works with `{"type":"http","url":...}`. |
+| `--mcp-config` takes a file with `{"mcpServers": {...}}`, mode 0600 | Confirmed. |
+| `--strict-mcp-config` loads only the supplied servers | Confirmed with a marker server and a control, for the project file, a user file in a throwaway configuration directory, and a plugin. |
+| claude.ai connectors; the report does not say if the flag excludes them | The flag excludes them. Without it, they are in the list with `scope: "claudeai"`. |
+| `--mcp-config` is variadic | Not tested as a failure. The spike always put a different flag after it. |
+| `--append-system-prompt`, never `--system-prompt` | `--append-system-prompt` and `--append-system-prompt-file` work. `--system-prompt` was not tested. |
+| Standing instructions at the start of the prompt on each turn | Not necessary for Claude Code when the card is in the system prompt on each start. The card as a turn works for an adopted session. |
+| Plan mode adds its own system prompt | Not checked. New: plan mode refuses each MCP tool call. |
+| User settings and hooks load | Skills, plugins and `CLAUDE.md` load. Hooks were not checked. |
+| MCP tool names in `--allowedTools` (no evidence in vibe-code) | `mcp__room__echo` (one tool) and `mcp__room` (the server) work. |
+| MCP tools under `dontAsk` and `plan` (no evidence in vibe-code) | `dontAsk`: refused with no rule, runs with a rule. `plan`: refused with and without a rule. |
+
+#### Not tested
+
+- The real `~/.claude.json` (the spike must not change it), the `local` scope, and a managed MCP configuration.
+- A stdio attach of the bus (`mcp-test-server proxy`) as the `room` server. Only the marker server used stdio.
+- A bus server that stops or starts again while a session runs, and a turn with a server that fails.
+- `readOnlyHint` and other tool annotations, and their effect in plan mode.
+- The card in a long-lived process across a compaction, and automatic compaction (#6).
+- The size of a real protocol card with a brief and a prompt, and its effect on the cost of a turn.
+- User hooks, `--restricted`, and `--setting-sources` with a turn.
+- Whether the configuration file can be deleted before the process exits.
+- A model larger than `haiku`. A larger model can behave differently with the card and with `ToolSearch`.
 
 ## Codex
 

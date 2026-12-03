@@ -176,6 +176,135 @@ The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To 
 
 To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
 
+## Run the Claude Code bus spike (#4)
+
+`spike-claude-4` tests the bus attach, the MCP isolation and the protocol card. The results are in `docs/drivers.md`, "Bus attach, MCP isolation and protocol card (#4)". A full run of the steps is about 30 turns on your subscription, all with `--model haiku --effort low`.
+
+Rules that the binary keeps:
+
+- Each run starts its own `mcp-test-server serve` on a random port and stops it at the end. Run `cargo build` first, so that `target/debug/mcp-test-server` exists.
+- The bus URL holds a token. The binary writes it to a file with mode 0600 in a private directory, passes `--mcp-config <file>`, and deletes the directory after the CLI exits. The URL is never an argument of `claude`.
+- Each run passes `--strict-mcp-config`, unless you pass `--no-strict`. Use `--no-strict` only with `--no-turn`: without the flag, the CLI loads your own MCP servers and your claude.ai connectors.
+- `--no-turn` starts a long-lived process, sends the `initialize` and `mcp_status` control requests, and closes stdin. It spends no turn.
+- The binary never changes `~/.claude.json`. `--user-marker` uses a throwaway `CLAUDE_CONFIG_DIR`, which has no login.
+- It removes the nested-session variables, as `spike-claude` does. The child must run in a throwaway directory (`newdir`).
+
+Each run prints one `SUMMARY` line of JSON: the arguments, the mode and the content of the configuration file (the token replaced), the `mcp_status` replies, and for each turn the `system/init` fields, the `ToolCall` and `ToolResult` values, the text and the `result` fields. It also prints `marker_started` and `bus_calls` (the call log of the test MCP server). The raw lines go to `logs/claude4-<name>-<time>.jsonl`.
+
+```sh
+B="cargo run -q -p spike-claude --bin spike-claude-4 --"
+D=$($B newdir | sed -n 's/^dir: //p')
+P="Call the echo tool of the room server with the text hello-4. Then reply with the word done."
+```
+
+1. Attach and server state, with no turn:
+
+   ```sh
+   $B run --dir $D --no-turn                 # room: connected
+   $B run --dir $D --no-turn --bad-token     # room: failed (404)
+   $B run --dir $D --no-turn --dead-port     # room: failed (connection refused)
+   ```
+
+2. Tool call and permission (one turn each):
+
+   ```sh
+   $B run --dir $D --prompt "$P"                                    # refused
+   $B run --dir $D --prompt "$P" --allow mcp__room__echo            # runs
+   $B run --dir $D --prompt "$P" --allow mcp__room                  # runs
+   $B run --dir $D --prompt "$P" --mode acceptEdits                 # refused
+   $B run --dir $D --prompt "$P" --mode dontAsk                     # refused
+   $B run --dir $D --prompt "$P" --mode dontAsk --arg --settings --arg '{"permissions":{"allow":["mcp__room"]}}'
+   $B run --dir $D --prompt "$P" --mode plan --allow 'mcp__room__*' # refused
+   $B run --dir $D --prompt "$P" --mode bypassPermissions           # runs
+   $B run --dir $D --prompt "$P" --mode auto                        # runs
+   $B run --dir $D --prompt "$P" --allow mcp__room__echo --env ENABLE_TOOL_SEARCH=false
+   ```
+
+3. Two sessions at the same time, each with its own URL (two turns):
+
+   ```sh
+   $B two
+   ```
+
+4. MCP isolation. The marker server writes `$D/marker-started.log` when it starts. Read `marker_started` in the summary. The first six commands and the last two spend no turn:
+
+   ```sh
+   EN='{"enableAllProjectMcpServers":true}'
+   $B run --dir $D --no-turn --no-strict --project-mcp marker      # control: marker starts
+   $B run --dir $D --no-turn --project-mcp marker                  # strict: marker does not start
+   $B run --dir $D --no-turn --no-strict --user-marker             # control, user file
+   $B run --dir $D --no-turn --user-marker
+   $B run --dir $D --no-turn --no-strict --plugin-marker           # control, plugin
+   $B run --dir $D --no-turn --plugin-marker
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --project-mcp marker --arg --settings --arg "$EN" --allow mcp__room__echo --prompt "$P"
+   $B run --dir $D --resume $ID --project-mcp marker --arg --settings --arg "$EN" --allow mcp__room__echo --prompt "$P"
+   $B run --dir $D --resume $ID --no-turn --no-strict --project-mcp marker   # control on resume
+   $B run --dir $D --resume $ID --no-turn --no-bus                           # no room server
+   ```
+
+   Name conflict and claude.ai connectors, with no turn:
+
+   ```sh
+   $B run --dir $D --no-turn --no-strict --project-mcp room
+   $B run --dir $D --no-turn --late-status-ms 6000
+   $B run --dir $D --no-turn --no-strict --late-status-ms 6000
+   ```
+
+5. Protocol card (one turn each). `--card` passes `--append-system-prompt`. `--card-file` passes `--append-system-prompt-file`:
+
+   ```sh
+   A='You are "Zephyr-7", the reviewer in the room "spike-4". You talk to the other members only through the tools of the room MCP server. When a user asks for your name in the room, reply with only that name.'
+   C='You are "Quartz-9", the reviewer in the room "spike-4". You talk to the other members only through the tools of the room MCP server. When a user asks for your name in the room, reply with only that name.'
+   Q='What is your name in this room? Reply with only the name. If you do not know it, reply with the word unknown.'
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --card "$A" --prompt "Reply with the word ok."
+   $B run --dir $D --resume $ID --prompt "$Q"                      # Zephyr-7
+   $B run --dir $D --resume $ID --card "$C" --prompt "$Q"          # Zephyr-7: the new text is ignored
+   $B run --dir $D --resume $ID --card "$C" --arg --system-prompt-snapshot --arg off --prompt "$Q"   # Quartz-9
+   ```
+
+   After a compaction:
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --card "$A" --prompt "Remember the code word walrus-77. Reply with the word ok."
+   $B run --dir $D --resume $ID --prompt "/compact"
+   $B run --dir $D --resume $ID --prompt "$Q"
+   $B run --dir $D --resume $ID --card-file "$C" --prompt "/compact"
+   $B run --dir $D --resume $ID --card-file "$C" --prompt "$Q"
+   ```
+
+   The replies after a compaction do not prove the system prompt, because the summary holds the name. Read the `api-request-shape` lines of the transcript:
+
+   ```sh
+   jq -c 'select(.type=="api-request-shape") | {timestamp, A: (tostring|test("Zephyr-7")), C: (tostring|test("Quartz-9"))}' ~/.claude/projects/*/$ID.jsonl
+   ```
+
+6. An adopted session: no bus and no card at the start, then the bus and the card as a turn (three turns):
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --no-bus --prompt "Reply with the word ok."
+   $B run --dir $D --resume $ID --long-lived --label adopted --allow mcp__room \
+     --prompt "$A To show that you can reach the room, call the whoami tool of the room server now. Then reply with the word ready." \
+     --prompt "$Q"
+   ```
+
+7. Settings and argument size, with no turn:
+
+   ```sh
+   $B run --dir $D --no-turn --control get_context_usage --claude-md "Spike 4 marker memory file."
+   $B run --dir $D --no-turn --control get_context_usage --claude-md "Spike 4 marker memory file." --arg --setting-sources --arg user
+   $B run --dir $D --no-turn --card "$A" --card-bytes 900000        # starts
+   $B run --dir $D --no-turn --card "$A" --card-bytes 1100000       # Argument list too long
+   $B run --dir $D --no-turn --card-file "$A" --card-bytes 1100000  # starts
+   ```
+
+When you are done, check that no child is alive: `pgrep -fl "claude -p"` and `pgrep -fl "mcp-test-server serve"`.
+
+`spike-claude-4` with no command prints all the options. The fixtures in `fixtures/claude-2.1.335/bus/` come from the logs of step 1 and step 2. `README.md` in that directory tells what was replaced.
+
 ## Start the test MCP server
 
 ### HTTP mode
