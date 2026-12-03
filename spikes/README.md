@@ -176,6 +176,80 @@ The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To 
 
 To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
 
+## Run the Claude Code context spike (#6)
+
+The results are in `docs/drivers.md`, "Context: compaction and context usage (#6)". The binary is `spike-claude-6`. It runs a list of steps on one session, in one of the two process models:
+
+- `long-lived`: one process with `--input-format stream-json` for all steps.
+- `per-turn`: one process for each step. Step 1 uses `--session-id`, each later step uses `--resume`.
+
+Each `--prompt` step spends one real turn on your subscription. A compaction spends one more API request. A `--context` step sends the control request `get_context_usage` and spends no turn. `--fill <n>` puts n lines of filler text before the next prompt. All turns use `--model haiku --effort low`. A full run of the steps below is about 15 turns and 6 compactions.
+
+`spike-claude-6` passes `--strict-mcp-config` on each run and never passes `--bare`. It removes the nested-session variables. After each turn it prints one `SUMMARY` line of JSON and one `CONTEXT` line with the tokens and the percent of the window. It writes the raw lines to `logs/claude6-<name>-<time>.jsonl`.
+
+Pass `--arg --tools --arg ""` on each run. Then the agent has no built-in tool and cannot change a file.
+
+1. Make a throwaway directory outside this repository:
+
+   ```sh
+   D=$(mktemp -d "$TMPDIR/agentrooms-spike6-XXXXXX") && git -C "$D" init -q
+   CARD="Protocol card: end each reply with the marker [card-7Q]."
+   FACTS="Remember three facts. The code word is kiwi-93. The port number is 4417. The colour is teal. Reply with the word ok."
+   CHECK="What are the code word, the port number and the colour? If you do not know one, say unknown for it."
+   ```
+
+2. Compact with keep-instructions. Run it in each process model:
+
+   ```sh
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --name manual-ll \
+     --arg --tools --arg "" --arg --append-system-prompt --arg "$CARD" \
+     --fill 300 --prompt "$FACTS" --prompt "Write one sentence about lighthouses." --context \
+     --prompt "/compact Keep the code word and the port number." --context \
+     --prompt "$CHECK" --context
+   ```
+
+   Replace `long-lived` with `per-turn` for the other process model. Look for `system/status(compacting)`, `system/compact_boundary` and `compact_metadata` in the `SUMMARY` line of the `/compact` step.
+
+3. Make the CLI compact by itself. `--autocompact 100k` is the smallest window. `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5` puts the trigger at 5% of it:
+
+   ```sh
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --name auto-ll \
+     --arg --tools --arg "" --arg --append-system-prompt --arg "$CARD" \
+     --arg --autocompact --arg 100k --env CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5 \
+     --context --fill 300 --prompt "$FACTS" --context \
+     --prompt "Write one sentence about lighthouses." --context --prompt "$CHECK"
+   ```
+
+   Turns 1 and 2 show a failed compaction (`too_few_groups`). Turn 3 shows `compact_metadata` with `"trigger":"auto"`. Replace `long-lived` with `per-turn` for the other process model.
+
+4. Show that the text after `/compact` controls the summary, and read the context with the prompt `/context`. `<id>` is the session ID of step 2:
+
+   ```sh
+   cargo run -p spike-claude --bin spike-claude-6 -- per-turn --dir "$D" --resume <id> --arg --tools --arg "" \
+     --prompt "/context" \
+     --prompt "/compact Start the summary with the line KEEPTEST-55. Keep only the port number. Do not keep the code word or the colour." \
+     --context --prompt "$CHECK"
+   ```
+
+5. Steps that spend no turn or one turn:
+
+   ```sh
+   # `/compact` on a new session: "Error: No messages to compact", and a good result.
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --arg --tools --arg "" --prompt "/compact Keep all." --context
+   # `/compact` with all compaction off.
+   cargo run -p spike-claude --bin spike-claude-6 -- per-turn --dir "$D" --resume <id> --arg --tools --arg "" --env DISABLE_COMPACT=1 --prompt "/compact Keep the port number."
+   # One turn with the automatic compaction off. Run it again without DISABLE_AUTO_COMPACT to see the difference.
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --resume <id> --arg --tools --arg "" \
+     --arg --autocompact --arg 100k --env CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=1 --env DISABLE_AUTO_COMPACT=1 \
+     --prompt "Reply with the word ok." --context
+   ```
+
+`--env` refuses a variable whose name looks like a credential. The fixtures in `fixtures/claude-2.1.335/context/` come from the logs of these steps. `README.md` in that directory tells what was replaced.
+
+When you are done, check that no child is alive: `pgrep -fl "claude -p"`.
+
+`cargo run -p spike-claude --bin spike-claude-6` with no command prints all the options.
+
 ## Run the Codex context spike (#11)
 
 `spike-codex-11` is a second binary of the crate `spike-codex`. The results are in `docs/drivers.md`, section "Context: compaction and context usage (#11)".
