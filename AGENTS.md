@@ -13,6 +13,8 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 No application code exists yet. Work starts at milestone M0 (PRD 13). When the scaffold lands, add the build, test, lint and run commands to this file.
 
+The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`.
+
 ## Stack
 
 Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, `agent-client-protocol` for ACP, React and TypeScript frontend. Verify current crate versions before pinning.

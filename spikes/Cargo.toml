@@ -1,0 +1,16 @@
+# Throwaway M0 spike code (PRD 13). This is not product code.
+[workspace]
+resolver = "3"
+members = ["harness", "mcp-test-server", "claude", "codex", "acp"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["full"] }
+spike-harness = { path = "harness" }
