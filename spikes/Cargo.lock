@@ -1592,6 +1592,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-cleanup"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "spike-harness",
+]
+
+[[package]]
 name = "spike-codex"
 version = "0.0.0"
 dependencies = [
