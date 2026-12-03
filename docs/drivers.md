@@ -29,7 +29,7 @@ The spike code and its README are in `spikes/`.
 | #3 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | Done. The long-lived process and the process per turn both work on the subscription login. See "Session lifecycle (#3)". | 2.1.335 | 3 Dec 2026 |
 | #4 | Bus attach, MCP isolation, protocol card | Done. `--strict-mcp-config --mcp-config <file>` attaches only the `room` server, and `--allowedTools mcp__room` lets its tools run with no request. `--append-system-prompt` gives the card: pass it on each start. Plan mode refuses MCP tools. See "Bus attach, MCP isolation and protocol card (#4)". | 2.1.335 | 3 Dec 2026 |
 | #5 | Turn control: interrupt, steer, model and effort | | | |
-| #6 | Context: compaction, context usage | | | |
+| #6 | Context: compaction, context usage | Done. `/compact <what to keep>` as a user message works in both process models. `system/compact_boundary` reports each compaction, with `trigger` `manual` or `auto` and the token counts. Context usage comes from the stream and from the control request `get_context_usage`. See "Context: compaction and context usage (#6)". | 2.1.335 | 3 Dec 2026 |
 | #7 | Permissions: request round trip, presets | | | |
 
 ### Capabilities (PRD 6.1)
@@ -39,10 +39,10 @@ The spike code and its README are in `spikes/`.
 | `resume` | `true` (#3) | `--resume <session-id>` gave the earlier context in both process models, after an idle SIGKILL, after a SIGKILL in the middle of a turn, and from a different working directory. |
 | `list_sessions` | `true` (#3). The driver must do the scan itself. | The CLI has no headless list command that this spike found. A scan of `~/.claude/projects/<directory name>/*.jsonl` gave the first prompt, the working directory and the last-active time for 12 sessions. |
 | `steer` | | |
-| `compact` | | |
+| `compact` | `true` (#6) | The user message `/compact <what to keep>` compacted the session in both process models (3 runs). `system/compact_boundary` gave `pre_tokens` 11049 and `post_tokens` 868, and the next turn measured 5014 tokens in place of 10993. The agent still stated the kept facts. The text after `/compact` controls the summary. |
 | `set_model_live` | | |
 | `effort_levels` | | |
-| `reports_context_usage` | | |
+| `reports_context_usage` | `true` (#6) | After each turn: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of the last `assistant` event, and `modelUsage.<model>.contextWindow` on the `result`. The control request `get_context_usage` (long-lived process) and the prompt `/context` gave the same token count. The window is not known before the first `result`, and the provider compacts earlier than the model window (see #6). |
 | `permission_requests` | | |
 
 ### Differences from the PRD
@@ -57,6 +57,12 @@ The spike code and its README are in `spikes/`.
 | 6.2, "Known from vibe-code" | "Judge a Claude turn by the result envelope (`is_error`, `subtype`)" | Use `is_error` first. With no login, the `result` has `"subtype":"success"` together with `"is_error":true`. Some failures have no `result` event: they are one line on stderr and exit code 1. (#3) |
 | 6.2, shape of the driver | "One process per turn ... loses steering and graceful interrupt." | Not tested here (#5). This spike adds the measured cost: a process per turn started its first text about 0.4 s later than a warm long-lived process. (#3) |
 | 5, "Agent process environment" (d) | `apiKeySource` in the init event is a candidate signal for the route. | `apiKeySource` is `"none"` on the subscription login, and it is also `"none"` when the CLI has no login. Thus `"none"` shows that no API key is in use. It does not show a login. `claude auth status` shows the login with no turn. #32 owns this subject. (#3) |
+| 6.2 Compact | "Send `/compact <what to keep>` as a user message. *verify*: ... If that is also true for stream-json input, the driver reports `compact: false`" | Confirmed, and the *verify* is resolved: `/compact <what to keep>` works with stream-json input, and also as plain text on the stdin of `claude -p --resume <id>`. `Capabilities.compact` is `true`. The vibe-code record is not true on 2.1.335. One addition: a `/compact` that does nothing (no messages, or `DISABLE_COMPACT=1`) ends with a good `result` (`is_error: false`). The driver must look for `system/compact_boundary`. (#6) |
+| 6.2 Context usage | "Usage fields in result events" | Corrected. The `usage` of the `result` is the spend of the turn. `context_tokens` comes from `message.usage` of the last `assistant` event (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`). `context_window` comes from `modelUsage.<model>.contextWindow` on the `result`. Two more sources exist: the control request `{"type":"control_request","request_id":"...","request":{"subtype":"get_context_usage"}}` (needs `--input-format stream-json`) and the prompt `/context`. (#6) |
+| 6.2, no row | PRD 6.2 has no row for provider-initiated compaction. PRD 8.4 needs the signal. | The signal is `{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":N,"post_tokens":N, ...}}` in a normal turn. A compaction that the app requested has `"trigger":"manual"`. `system/status` with `"status":"compacting"` marks the start, and `system/status` with `"status":null` and `compact_result` marks the end. #20 must add the row. (#6) |
+| 6.1 `Compacted { before_tokens, after_tokens }` | `after_tokens` is the context size after the compaction. | `post_tokens` counts only the messages that stay. It does not count the system prompt (868 against a real context of about 4750). The real size comes from `get_context_usage` or from the usage of the next turn. (#6) |
+| 8.4 Triggers | "An automatic threshold, default 75% of the context window ... before the provider's own trigger." | The model window (`modelUsage.contextWindow`, 1000000 for `claude-haiku-5-5`) is not the window at which the CLI compacts. With no setting the CLI compacts this model at about 367000 tokens (window `auto` = 400000). 75% of the model window comes after the provider's trigger. The driver must pass `--autocompact <tokens>` and use that value as the window, or read `maxTokens` from `get_context_usage` after a turn, or stop the provider's compaction with `DISABLE_AUTO_COMPACT=1`. The PRD must choose one. (#6) |
+| 8.2, 8.4 Card re-injection | "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True only if the process that compacts has the `--append-system-prompt` flag. A process that resumed with no flag used the recorded system prompt until the compaction and lost the text after it. The driver must pass the same text on each start of the CLI. (#6) |
 | 6.2 Bus tools | `--mcp-config <json>` | Use `--strict-mcp-config --mcp-config <file>`, not inline JSON (owner decision: the URL holds the member token). The file is `{"mcpServers":{"room":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<token>"}}}`, mode 0600. The two flags are necessary on each start, also on `--resume`. A server that fails to connect does not stop the process: the driver must check `mcp_servers` in `system/init` or the `mcp_status` control reply. (#4) |
 | 6.2 Bus tools, PRD 9 | The tools are `send`, `members`, `read_log`, ... | The agent sees each tool as `mcp__room__<tool>`. By default the CLI defers MCP tools: the agent calls the built-in `ToolSearch` before the first use of each tool. `ENABLE_TOOL_SEARCH=false` in the environment of the child removed this step. (#4) |
 | 6.2, last paragraph | "a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would" | With `--strict-mcp-config` (decided), no server of `.mcp.json`, of the user file, of a plugin or of claude.ai loads. Without the flag, `claude -p` starts each `.mcp.json` server with no approval, and lists the claude.ai connectors of the login. `CLAUDE.md`, skills and plugins still load with the flag. (#4) |
@@ -310,6 +316,281 @@ The spike hit no rate limit.
 #### Fixture
 
 `spikes/fixtures/claude-2.1.335/` holds one recorded turn (`--include-partial-messages`, prompt "Reply with the word ok."). Personal paths were replaced by hand. See `SCRUB.md` in that directory.
+
+### Context: compaction and context usage (#6)
+
+Tested on 3 Dec 2026 with Claude Code 2.1.335 on macOS, on the subscription login. The spike binary is `spike-claude-6` (`spikes/claude/src/bin/spike-claude-6/`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/` (not in git). The fixtures are in `spikes/fixtures/claude-2.1.335/context/`.
+
+The spike spent 15 real turns and 6 compaction requests (one API request each), all with `--model haiku --effort low`. Six more steps made no API request: 2 `/compact` commands that did nothing, 1 `/context` command and 3 processes that got only a `get_context_usage` request.
+
+#### Conditions of each run
+
+- **Subscription login.** The harness removed the API-key variables from each child. None was set in the shell. Each `system/init` had `"apiKeySource":"none"` and `"served_by_anthropic":true`. Each `result` had `modelUsage.<model>.provider: "firstParty"`. A `rate_limit_event` came with the first API request of each process.
+- **Nested session.** The spike ran inside a Claude Code session. `spike-claude-6` removes the nested-session variables (the list is in "Session lifecycle (#3)") before it starts a child.
+- **Working directory.** One throwaway `git init` directory below `$TMPDIR`.
+- **Arguments on each run.** `-p --output-format stream-json --verbose --strict-mcp-config --model haiku --effort low --tools ""`, and `--session-id <uuid>` or `--resume <uuid>`. The long-lived process adds `--input-format stream-json`. No `--bare`. `--tools ""` removes the built-in tools, so the agent under test cannot write a file or run a command. It also makes the system prompt small (3353 tokens).
+- **Model.** `haiku` gave `claude-haiku-5-5`. `modelUsage.contextWindow` was 1000000.
+- **Vendor documentation.** The spike read these pages on 3 Dec 2026: `code.claude.com/docs/en/headless`, `.../agent-sdk/slash-commands`, `.../agent-sdk/typescript`, `.../model-config`, `.../context-window`, `.../env-vars`. A statement below that comes only from these pages has the mark "(docs, not tested)".
+
+#### The test session
+
+Each compaction test used the same session content:
+
+1. Turn 1: 300 lines of filler text (about 7600 tokens) and "Remember three facts. The code word is kiwi-93. The port number is 4417. The colour is teal. Reply with the word ok."
+2. Turn 2: "Write one sentence about lighthouses."
+3. The compaction.
+4. The check: "What are the code word, the port number and the colour? If you do not know one, say unknown for it."
+
+Each process also had `--append-system-prompt "Protocol card: end each reply with the marker [card-7Q]."`.
+
+#### `/compact` as a user message: it works in both process models
+
+Long-lived process. The spike wrote this line to stdin while the process was idle:
+
+```json
+{"type":"user","message":{"role":"user","content":"/compact Keep the code word and the port number."}}
+```
+
+Process per turn. The spike wrote the text `/compact Keep the code word and the port number.` to stdin, then EOF, with `--resume <uuid>`.
+
+The two process models gave the same events. The order in the long-lived process:
+
+```
+system/status (status: "compacting")
+system/status (status: null, compact_result: "success")
+system/init
+system/compact_boundary
+user   (isSynthetic: true, the summary text)
+user   (isReplay: true, "<local-command-stdout>Compacted </local-command-stdout>")
+result (num_turns: 0, result: "", local_command: "compact")
+```
+
+In the process per turn, a `rate_limit_event` came between the two `system/status` events, because the summary request was the first API request of that process.
+
+The lines (IDs made short; the keys of the `result` are in a different order in the stream):
+
+```json
+{"type":"system","subtype":"status","status":"compacting","session_id":"...","uuid":"...","written_at":"2026-12-03T22:00:13.801Z"}
+{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"...","uuid":"...","written_at":"2026-12-03T22:00:17.960Z"}
+{"type":"system","subtype":"compact_boundary","session_id":"...","uuid":"...","compact_metadata":{"trigger":"manual","pre_tokens":11049,"post_tokens":868,"cumulative_dropped_tokens":10181,"duration_ms":4152,"preserved_segment":{"head_uuid":"...","anchor_uuid":"...","tail_uuid":"..."},"preserved_messages":{"anchor_uuid":"...","uuids":["..."],"all_uuids":["..."]}},"logical_parent_uuid":"...","written_at":"2026-12-03T22:00:17.965Z"}
+{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation. ..."},"session_id":"...","parent_tool_use_id":null,"uuid":"...","timestamp":"...","isReplay":false,"isSynthetic":true}
+{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"session_id":"...","parent_tool_use_id":null,"uuid":"...","timestamp":"...","isReplay":true,"local_command_run":{"command":"compact","args":""}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"compact","stop_reason":null,"duration_api_ms":0,"usage":{"input_tokens":0,"output_tokens":0, ...},"modelUsage":{...},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":2181,"outputTokens":812, ...}}, ...}
+```
+
+Facts for the driver:
+
+- **Start of a compaction:** `system/status` with `"status":"compacting"`.
+- **End of a compaction:** `system/status` with `"status":null` and `compact_result`. `"success"` is a good compaction. The `system/compact_boundary` event follows a good compaction only. For a compaction that the app requested, the `result` event then ends the step, as for a turn.
+- **Token counts:** `compact_metadata.pre_tokens` and `compact_metadata.post_tokens` on `system/compact_boundary`. The vendor type `SDKCompactBoundaryMessage` documents only `trigger` and `pre_tokens`. The other fields (`post_tokens`, `cumulative_dropped_tokens`, `duration_ms`, `preserved_segment`, `preserved_messages`) are not in the documented type, so a later version can remove them.
+- **The summary request took 4.1 s to 5.9 s** for a context of about 11000 tokens (`duration_ms`, 6 compactions).
+- **The `result` of `/compact` has zero `usage`.** The cost of the summary request is in `model_usage_since_last_result` and in the session total `modelUsage`.
+- **The summary text arrives on stdout** as a `user` event with `isSynthetic: true`. It holds the path of the transcript file, which has the home directory in it. The driver must not post this event to a room as a message.
+- **The step replays kept messages.** When the session had a `/context` reply before the compaction, the `/compact` step printed that old `assistant` event again (`"model":"<synthetic>"`) after the summary. The driver must not send `TextDelta` for `assistant` events of a `/compact` step.
+- **`local_command_run.args` is `""`** on the `Compacted` event, also when the command had arguments. The arguments did reach the summary request (see "Keep-instructions").
+- **The session ID does not change.** `system/init` and `result` had the same `session_id` before the compaction, in the compaction step and after it, in the two process models (6 compactions). `--resume <the same uuid>` worked after a compaction. The transcript stays one file.
+- **`/compact` runs only when the process is idle** in this test. The spike did not send `/compact` while a turn ran.
+
+This corrects the vibe-code record ("piped into `claude -p` it is received as an ordinary user turn and does nothing"). On 2.1.335, `/compact` on the stdin of `claude -p --resume <uuid>` did a compaction. The spike did not test the vibe-code version (2.1.307), and it did not test `/compact` as a positional argument.
+
+#### Keep-instructions
+
+- Run 1 and run 2: `/compact Keep the code word and the port number.` After the compaction, the agent stated `kiwi-93`, `4417` and also `teal`. Thus the instruction adds to the default summary. It does not remove other facts.
+- Run 3, on the session of run 2: `/compact Start the summary with the line KEEPTEST-55. Keep only the port number. Do not keep the code word or the colour.` The summary text started with `KEEPTEST-55`. After the compaction the agent answered `4417` for the port number and `unknown` for the code word and for the colour. Thus the text after `/compact` reaches the summary request and controls the summary.
+
+#### A `/compact` that does nothing
+
+| Case | Events | Signal |
+| --- | --- | --- |
+| New session with no message | `system/init`, `assistant` (`"model":"<synthetic>"`, text `Error: No messages to compact`, `local_command_outcome: {"kind":"failed"}`, `local_command_run: {"command":"compact","args":"Keep all."}`), `result` | `result` has `"is_error":false`, `"subtype":"success"`, `"result":""`, `"local_command":"compact"`. No `system/status`, no `system/compact_boundary`. |
+| `DISABLE_COMPACT=1` in the environment of the child | `system/init`, `assistant` (`"model":"<synthetic>"`), `result` | `result.result` is `/compact isn't available in this environment.`, `"is_error":false`. No `local_command` key, no `system/status`, no `system/compact_boundary`. |
+
+Thus a good `result` does not prove a compaction. The driver must report success only when it saw `compact_result: "success"` or `system/compact_boundary` before the `result`. If the `result` comes with neither, `compact()` must return an error.
+
+#### Compaction that the provider starts
+
+A cheap trigger exists. The spike started the CLI with `--autocompact 100k` and with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5` in the environment of the child. `--autocompact` accepts 100k as its smallest value. The variable sets the trigger to a percent of that window. With these two settings the CLI tried a compaction at the start of each turn when the context was above about 5000 tokens. The test cost 3 turns and 1 summary request for each process model.
+
+The events of a turn with a good automatic compaction (the same in the two process models):
+
+```
+system/init
+system/status (status: "compacting", compact_output_chars: 0)
+system/status (status: null, compact_result: "success")
+system/compact_boundary (compact_metadata.trigger: "auto")
+user   (isSynthetic: true, the summary, content is a list with one text block)
+assistant
+result (num_turns: 2)
+```
+
+```json
+{"type":"system","subtype":"status","status":"compacting","compact_output_chars":0,"session_id":"...","uuid":"...","written_at":"..."}
+{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"...","uuid":"...","written_at":"..."}
+{"type":"system","subtype":"compact_boundary","uuid":"...","compact_metadata":{"trigger":"auto","pre_tokens":11100,"post_tokens":920,"cumulative_dropped_tokens":10180,"duration_ms":3797,"preserved_segment":{...},"preserved_messages":{...}},"logical_parent_uuid":"...","session_id":"...","written_at":"..."}
+```
+
+How to tell the two types:
+
+| | App requested (`/compact`) | Provider started |
+| --- | --- | --- |
+| `compact_metadata.trigger` | `"manual"` | `"auto"` |
+| Where it comes | In a step of its own. The `result` has `num_turns: 0` and `"local_command":"compact"`. | In a normal turn, after `system/init` and before the first `assistant` event. The `result` is the result of that turn (`num_turns: 2`, no `local_command`). |
+| `system/status` with `"compacting"` | No `compact_output_chars` | Has `compact_output_chars` |
+| `user` event `Compacted` with `local_command_run` | Yes | No |
+
+The driver rule: send `Compacted { before_tokens: pre_tokens, after_tokens: post_tokens }` for each `system/compact_boundary`. Use `trigger`, or the fact that the driver sent `/compact`, to tell the supervisor who started it.
+
+A failed automatic compaction. In turn 1 and turn 2 of the test, the CLI tried and could not compact, because the session had too few messages:
+
+```json
+{"type":"system","subtype":"status","status":"compacting","compact_output_chars":0, ...}
+{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"too_few_groups", ...}
+```
+
+The two events had the same time. No `system/compact_boundary` came, and the turn then ran normally. The driver must not send `Compacted` for `status: "compacting"` alone.
+
+After a good automatic compaction the agent stated the three facts (2 runs). The session ID did not change.
+
+Defaults and controls for the provider's compaction:
+
+- With no setting, the reply to `get_context_usage` in a long-lived process gave `"maxTokens":400000`, `"autoCompactThreshold":367000`, `"autocompactSource":"experiment"`, `"autoWindow":400000` after the first reply of the model. Thus the CLI compacts this model at about 367000 tokens, not at the 1000000 of `modelUsage.contextWindow`. The vendor page `model-config` says the same: models with a native 1M window use the window `auto`, which is 400K, and compact at about 367K.
+- `--autocompact <auto|tokens>` sets the window for one launch (smallest value 100k). With `--autocompact 100k` the reply gave `"maxTokens":100000` and `"autoCompactThreshold":67000`. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and the setting `autoCompactWindow` do the same (docs, not tested).
+- `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=<1-100>` moves the trigger. `autoCompactThreshold` in the reply did not show the change (it stayed 67000), but the CLI compacted at about 5000 tokens.
+- `DISABLE_AUTO_COMPACT=1` stops the provider's compaction. Tested: with the trigger at 1% and this variable, a turn at 5084 tokens had no `system/status` event, and the reply gave `"isAutoCompactEnabled":false` and `"autoCompactThreshold":null`. The same turn without the variable did an automatic compaction. `/compact` stays available with this variable (docs, not tested).
+- `DISABLE_COMPACT=1` removes `/compact` (tested, see above) and all other compaction (docs, not tested).
+- The CLI can also compact a session that is idle ("idle compaction", setting `idleCompaction`, from 200000 tokens by default) (docs, not tested).
+
+#### Before and after numbers
+
+"Occupancy arithmetic" is `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of the last `assistant` event of a turn.
+
+| Run | Arithmetic, turn before | `get_context_usage.totalTokens` before | `pre_tokens` | `post_tokens` | `get_context_usage.totalTokens` after (no turn yet) | Arithmetic, first turn after |
+| --- | --- | --- | --- | --- | --- | --- |
+| Manual, long-lived | 10993 | 10993 | 11049 | 868 | 4748 | 5014 |
+| Manual, process per turn | 10993 | 10993 | 11049 | 896 | 4782 | 5048 |
+| Automatic, long-lived | 10993 | 10993 | 11100 | 920 | not read | 4872 |
+| Automatic, process per turn | 10993 | not read | 11095 | 945 | not read | 4922 |
+| Manual, second compaction of one session | 5048 | not read | 5171 | 1041 | 5118 | 5382 |
+
+- The context was smaller after each compaction: from about 11000 tokens to about 5000 tokens. The 5000 are the system prompt (3353), the summary and the check turn.
+- `pre_tokens` is the arithmetic value plus the output tokens of the last reply. Run 1: 10993 + 56 = 11049 (`apiUsage.output_tokens` was 56). For an automatic compaction it also holds the new user message (11100).
+- `post_tokens` counts only the messages that stay (the summary and the kept messages). It does not count the system prompt. Thus `post_tokens` (868) is much smaller than the context of the next request (about 4750). For `Compacted.after_tokens`, `post_tokens` is the only number in the stream. A context meter must not show it as the context size. Use `get_context_usage` after the compaction, or wait for the usage of the next turn.
+- `cumulative_dropped_tokens` grows over the compactions of one session (10153, then 14283).
+
+#### Context usage after each turn
+
+The spike prints one line after each turn, for example `CONTEXT after step 2: 10993 tokens of 1000000 = 1.10 % (last assistant usage / modelUsage.contextWindow)`.
+
+Source 1, the stream (both process models). This is the vibe-code arithmetic:
+
+- `context_tokens` = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of `message.usage` on the last `assistant` event of the turn with `parent_tool_use_id: null`. Count each `message.id` one time.
+- `context_window` = the largest `modelUsage.<model>.contextWindow` on the `result`. It is known only after the first `result`. The CLI reports no window before that in the stream.
+- `Usage.input` and `Usage.output` for the spend of a turn: `result.usage`.
+
+Source 2, a control request (needs `--input-format stream-json`). The spike wrote this line while the process was idle:
+
+```json
+{"type":"control_request","request_id":"ctx-3","request":{"subtype":"get_context_usage"}}
+```
+
+The reply is one line: `{"type":"control_response","response":{"subtype":"success","request_id":"ctx-3","response":{...}}}`. The fields that the spike read: `totalTokens`, `maxTokens`, `rawMaxTokens`, `percentage` (an integer), `autoCompactThreshold`, `isAutoCompactEnabled`, `model`, `apiUsage` (the usage of the last API response, or `null`), `categories` (`name`, `tokens`, `kind`), `lastCompactedAt` (present after a compaction). The request spends no turn. It also worked before the first user message, and it gave the window then. It also worked in a process that got only this request and `--resume <uuid>`: the process answered, and after stdin closed it exited with code 0 and no other event. The vendor documents the reply type as `SDKControlGetContextUsageResponse` (Agent SDK reference). The spike found no documentation of the raw stdin line. The request name comes from the SDK method `getContextUsage`, and the test proves that it works on 2.1.335.
+
+Source 3, the prompt `/context` (both process models). It makes no API request. The events are `system/init`, one `assistant` event with `"model":"<synthetic>"`, and a `result` with `num_turns: 0` and `"local_command":"context"`. The `assistant` event has the data in a key `context_usage`:
+
+```json
+{"model":"claude-haiku-5-5","total_tokens":5048,"raw_max_tokens":1000000,"percentage":1,"categories":[{"name":"System prompt","tokens":3353,"kind":"used"},{"name":"Messages","tokens":1695,"kind":"used"},{"name":"Autocompact buffer","tokens":33000,"kind":"buffer"},{"name":"Free space","tokens":961952,"kind":"free"}],"mcp_tools":[],"memory_files":[],"agents":[]}
+```
+
+`result.result` holds the same data as a Markdown table. The `/context` reply stays in the session as a message.
+
+The check of the arithmetic against the other sources:
+
+- After each turn where the spike read both, `get_context_usage.totalTokens` was equal to the arithmetic value: 10993 and 10993, 5014 and 5014, 5084 and 5084, 4857 and 4857 (long-lived), and 10993 and 10993 (process per turn).
+- `/context` gave `total_tokens: 5048` after a turn with the arithmetic value 5048.
+- `pre_tokens` agrees with the arithmetic value plus the output tokens (see above).
+- Thus the vibe-code arithmetic is confirmed for a turn with one API request.
+- Directly after a compaction, before the next turn, the stream has no usage. `get_context_usage` then gave an estimate (`apiUsage: null`, 4748). The next turn measured 5014, which includes the new prompt and reply.
+- `message.usage.output_tokens` on the `assistant` event was smaller than the real value (7 on the event, 56 in `apiUsage`). Do not use the `assistant` event for output tokens. Use `result.usage`.
+
+The window. Two different numbers exist:
+
+- `modelUsage.contextWindow` is the window of the model (1000000 here).
+- `get_context_usage.maxTokens` is the window that the CLI fills before it compacts (400000 by default for this model, 100000 with `--autocompact 100k`, 1000000 with `DISABLE_AUTO_COMPACT=1`). `percentage` uses this number.
+- In a process that had no reply of the model yet (a new process, or a process that got only the control request after `--resume`), `maxTokens` was 1000000 and `autoCompactThreshold` was 967000. After the first reply in a long-lived process they were 400000 and 367000. Thus read the window after a turn, not before.
+- For the context meter and for the automatic threshold of PRD 8.4 (75%), the app must use the window at which the provider compacts. With the model window, the app's threshold of 75% is 750000 tokens, and the provider compacts first at 367000. The process per turn has this number only from `get_context_usage` in a process that also ran a turn. The simple fix for both process models: pass `--autocompact <tokens>` and use that value as `context_window`.
+
+Not confirmed: the vibe-code warning that the `usage` of the `result` is too large on a turn with many API requests. No turn of this spike had a tool call, and `result.usage` was equal to the arithmetic value in each turn. Keep the vibe-code rule (use the last `assistant` event).
+
+#### `--append-system-prompt` after a compaction (PRD 8.2)
+
+- When each process passed the same `--append-system-prompt` text, each reply after a compaction still ended with `[card-7Q]`. This was the same for the manual and the automatic compaction, in the two process models (4 runs).
+- The summary request also uses the system prompt: the summary text of run 1 ended with `[card-7Q]`.
+- A process that resumed a session without the flag, before a compaction: the reply still ended with `[card-7Q]`. The CLI records the system prompt of the first request and sends the record on each later request and resume. The help text of `--system-prompt-snapshot` says this, and it says that the record ends at a compaction.
+- A process that resumed a session without the flag, and then compacted: the replies after the compaction did not have the marker (2 runs: one automatic compaction in a long-lived process, one `/compact` in a process per turn).
+- Thus text in `--append-system-prompt` survives a compaction only if the process that compacts has the flag. The driver must pass the same `--append-system-prompt` text on each start of the CLI. Then the supervisor does not need to send the protocol card again after a compaction. Changed text does not take effect until the next compaction. This is input for #4.
+
+#### `rate_limit_event`
+
+The spike saw 13 `rate_limit_event` lines. Each had the same `rate_limit_info`:
+
+```json
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796662800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.27,"resetsAt":1796662800,"status":"allowed"}}},"uuid":"...","session_id":"...","written_at":"..."}
+```
+
+- Fields: `status`, `resetsAt` (unix seconds), `rateLimitType`, `overageStatus`, `overageDisabledReason`, `isUsingOverage`, and `unifiedWindows.<window>` with `utilization` (0 to 1), `resetsAt`, `status`. The event also has `uuid`, `session_id` and `written_at`.
+- Only the `seven_day` window showed. `utilization` was 0.27 on each line.
+- One event came after the first API request of each process. A long-lived process sent it one time. When the first API request of a process was a summary request, the event came between the two `system/status` events of the compaction.
+- A step with no API request (`/context`, a failed `/compact`) had no `rate_limit_event`.
+- The spike hit no rate limit.
+
+#### Mapping to the driver (PRD 6.1)
+
+| PRD item | Tested mechanism |
+| --- | --- |
+| `compact(keep)` | When idle, send the user message `/compact <keep>` (long-lived), or start `claude -p --resume <id>` with `/compact <keep>` on stdin (process per turn). Wait for `result`. Return success only if `system/compact_boundary` or `compact_result: "success"` came first. |
+| `Compacted { before_tokens, after_tokens }` | Each `system/compact_boundary`: `compact_metadata.pre_tokens`, `compact_metadata.post_tokens`. `trigger` is `"manual"` or `"auto"`. |
+| State `compacting` | From `system/status` `"status":"compacting"` to `system/status` `"status":null`. |
+| `Usage { context_tokens, context_window, input, output }` | After each `result`: the arithmetic above, the window from `modelUsage.contextWindow` or from `--autocompact`, `input` and `output` from `result.usage`. |
+| Context meter with no turn | `get_context_usage` (long-lived, or a short process with `--input-format stream-json --resume <id>`), or the prompt `/context`. |
+| Card re-injection after a compaction (PRD 8.4) | Not necessary when the card is in `--append-system-prompt` and each start passes it. |
+
+#### Process model comparison for this subject (input to #19)
+
+| Subject | One process per turn | One long-lived process |
+| --- | --- | --- |
+| `/compact <keep>` | Works. Plain text on stdin with `--resume`. | Works. One user message line. |
+| Compaction events | The same | The same |
+| Provider's compaction | The same events, at the start of a turn | The same events, at the start of a turn |
+| Context usage after a turn | From the stream | From the stream |
+| Context usage with no turn | `/context` as a prompt (one process, about 1 s, no API request, and the reply stays in the session), or a process that gets only `get_context_usage` (about 1 s) | `get_context_usage` at any idle moment. The reply came in 14 ms to 300 ms. |
+| Window at which the provider compacts | Not in the stream. `get_context_usage` in a process with no turn gave the model window, not this window. Use `--autocompact <tokens>`. | `get_context_usage.maxTokens` after the first turn |
+| `--append-system-prompt` after a compaction | Pass the flag on each process | Pass the flag at each process start |
+
+The two process models are equal for compaction. The long-lived process has the better context meter.
+
+#### "Known from vibe-code", checked on 2.1.335
+
+| Bullet | Result |
+| --- | --- |
+| `/compact` did nothing over `claude -p` | Not true on 2.1.335. It compacts in the two process models. |
+| Session rotation as the alternative | Not necessary for Claude Code. Restart with handoff (PRD 8.5) stays the mechanism for the context policy `restart`. |
+| Context occupancy arithmetic | Confirmed against `get_context_usage`, `/context` and `pre_tokens`. |
+| Do not use the aggregate `usage` of the result | Not tested (no turn with many API requests). Keep the rule. |
+| Remove duplicate `assistant` events by `message.id` | The spike does this. No turn here had more than one content block from one API request, except one turn with a `thinking` block and a `text` block, which had one `message.id`. |
+| The window is known only after a result | Confirmed for the stream. `get_context_usage` gives a window before the first turn in a long-lived process, but that value changed after the first reply (see "The window"). |
+| No detection of the CLI's own compaction | Now found: `system/compact_boundary` with `trigger: "auto"`. `DISABLE_AUTO_COMPACT=1` stops it. |
+| Structured `rate_limit_event` | Seen, see above. Only `seven_day`. |
+
+#### Not tested
+
+- **The context limit in the middle of a turn.** The test needs a full window of paid tokens. The vendor page `context-window` says only that the CLI compacts when the context comes near the auto-compact window. The spike saw the automatic compaction only at the start of a turn, before the first API request. It did not see one between two tool calls.
+- **The automatic compaction at the default threshold** (about 367000 tokens). The spike used the low trigger. The event shapes at the real threshold can differ in `pre_tokens` only, but this is not proven.
+- **`/compact` while a turn runs**, and a user message while a compaction runs (#5 owns steer).
+- **Idle compaction**, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the setting `autoCompactWindow`, the `PreCompact` and `PostCompact` hooks.
+- **A session with tool calls or files.** The vendor says that the CLI reads up to five files again after a compaction. No test here had a tool.
+- **Other models.** Only `claude-haiku-5-5`. The default window `auto` can differ for each model.
+- **A kill in the middle of a compaction**, and a failed summary request (for example at a rate limit).
+- **An MCP server in the session.** Each run had `--strict-mcp-config` and no `--mcp-config`. #4 owns the bus attach.
 
 ### Bus attach, MCP isolation and protocol card (#4)
 
@@ -595,7 +876,7 @@ All runs here spent no turn. The evidence is the `get_context_usage` control rep
 | #8 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | Pass on `codex app-server`. All steps work on the subscription login. See "Session lifecycle (#8)". Not tested: resume of a thread from the interactive CLI, persistence of a sandbox that is not the default. | codex-cli 0.158.0 | 2026-12-03 |
 | #9 | Bus attach, MCP isolation, protocol card | | | |
 | #10 | Turn control: interrupt, steer, model and effort | | | |
-| #11 | Context: compaction, context usage | | | |
+| #11 | Context: compaction, context usage | Pass on `codex app-server`, with one limit. `thread/compact/start` works and the context becomes smaller. It accepts no keep-instructions. The usage notification is `thread/tokenUsage/updated`. A compaction that Codex starts shows as a `contextCompaction` item in a normal turn. On `codex exec`, the stream shows no compaction and no context size. See "Context: compaction and context usage (#11)". Not tested: the default threshold of automatic compaction, a large thread. | codex-cli 0.158.0 | 2026-12-03 |
 | #12 | Permissions: approval round trip, presets | | | |
 
 ### Capabilities (PRD 6.1)
@@ -605,10 +886,10 @@ All runs here spent no turn. The evidence is the `get_context_usage` control rep
 | `resume` | `true` | `thread/resume {threadId}` on a new process, after SIGKILL of the old process when idle and in the middle of a turn. The next turn gave the code word from turn 1. Logs `codex-lifecycle-b-*`, `codex-lifecycle-c-*`. |
 | `list_sessions` | `true` | `thread/list {cwd, sourceKinds}` returned the thread of that working directory with `preview`, `cwd`, `updatedAt`. Log `codex-list-*`. |
 | `steer` | | |
-| `compact` | | |
+| `compact` | `true` on `codex app-server`. `false` on `codex exec`. | `thread/compact/start {threadId}` returned `{}`. The compaction ran as its own turn with one `contextCompaction` item. The next model request had 14,917 input tokens, not 37,849. The agent still gave the three facts of turn 1. The method accepts no keep-instructions, so the driver must implement `keep` itself. `codex exec` has no compaction command. Fixture `app-server-compact/`. |
 | `set_model_live` | | |
 | `effort_levels` | | |
-| `reports_context_usage` | | |
+| `reports_context_usage` | `true` on `codex app-server`. On `codex exec`: not from the stream, only from the rollout file. | `thread/tokenUsage/updated` arrived after each model request, with `tokenUsage.last.totalTokens` and `tokenUsage.modelContextWindow` (258,400). The spike printed tokens and percent after each turn. |
 | `permission_requests` | | |
 
 ### Differences from the PRD
@@ -621,6 +902,12 @@ All runs here spent no turn. The evidence is the `get_context_usage` control rep
 | 6.2 Model and effort | `model` on `thread/start`, `effort` on `turn/start` | Correct. `effort` on one `turn/start` also applies to the later turns and stays after `thread/resume`. `thread/start` has no `effort` member, but `config: {"model_reasoning_effort": "<level>"}` on `thread/start` sets it. |
 | 6.2 "Known from vibe-code" | `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does. | `thread/resume` keeps model, effort, working directory and approval policy. The sandbox was `read-only` before and after, and `read-only` is also the default here, so the spike does not prove that the sandbox persists. `codex exec resume` still does not keep model, effort or working directory. |
 | 6.2 Subscription route | `planType` from `account/rateLimits/read`. *verify* | `account/read` is a better signal: `{"account":{"type":"chatgpt","planType":"<plan>",...}}` with a login, `{"account":null,"requiresOpenaiAuth":true}` with no login. `account/rateLimits/read` also gives `planType`, and fails with `-32600` with no login. Issue #32 owns the final answer. |
+| 6.2 Compact | `thread/compact/start` | Correct. The parameters are `{threadId}` only. There is no keep-instructions parameter. `config.compact_prompt` on `thread/start` had no effect on the subscription login, where the vendor service makes the summary. Thus `compact(keep)` (PRD 6.1) and "with the app's keep-instructions" (PRD 8.4) cannot go to Codex as one call. The driver must send the keep text as a user message. See "Keep-instructions" in the #11 section. |
+| 6.2 Context usage | Token usage notifications. *verify name* | The name is `thread/tokenUsage/updated`. `context_tokens` is `tokenUsage.last.totalTokens`. `context_window` is `tokenUsage.modelContextWindow`. The server sends one after each model request, one in each compaction, and one directly after `thread/resume`. |
+| 6.2 (no row) | PRD 6.2 has no row for provider-initiated compaction. PRD 8.4 needs it. | Proposed row for Codex: an `item/started` and `item/completed` pair with `item.type: "contextCompaction"`, in a turn that the driver started with `turn/start`. The item has only `type` and `id`. The old notification `thread/compacted` did not arrive. |
+| 6.1 `DriverEvent::Compacted` | `Compacted { before_tokens, after_tokens }` | The stream gives no such pair. `before_tokens` is the last `context_tokens` before the compaction. The usage notification in the compaction is an estimate with no base instructions (5,271 when the next request had 14,917 input tokens). The true `after_tokens` comes with the first model request after the compaction. For a compaction that Codex starts, the request that crossed the limit (37,845 input tokens) gave no usage notification, so the stream does not show the true `before_tokens`. |
+| 8.4 Procedure | "Mark the card for re-injection unless it lives in the system prompt." | `developerInstructions` of `thread/start` stayed in effect after a manual compaction, after a compaction that Codex started, and after `thread/resume`. If #9 puts the card there, no re-injection is necessary for Codex. |
+| 8.4 Triggers | "Claude Code and Codex also compact on their own in headless mode." | Confirmed for Codex with `config.model_auto_compact_token_limit` set to 20,000. The default threshold is not tested. On `codex exec`, the same compaction ran and the `--json` stream showed nothing. |
 | 6.1 `StopReason` | `TurnCompleted { turn_id, stop: StopReason }` | The PRD does not define the variants of `StopReason`. Codex gives `turn.status`: `completed`, `interrupted`, `failed` (and `inProgress` before the end). `failed` has `turn.error.codexErrorInfo`. |
 
 ### Session lifecycle (#8)
@@ -917,6 +1204,237 @@ Summary for #19:
 - SIGKILL of app-server before the first delta, and SIGTERM.
 - Old CLI builds. CLI 0.163.0, which vibe-code tested, is newer than the installed 0.158.0.
 - Child processes of a killed app-server. One time, `pgrep` showed three short-lived `zsh -lc` shell-snapshot processes directly after the kills. They ended in 2 s. No `codex` process stayed after the runs. Issue #18 examines this.
+
+### Context: compaction and context usage (#11)
+
+Tested on 3 December 2026 with codex-cli 0.158.0 on macOS, on the subscription login (ChatGPT plan). The spike code is `spikes/codex/src/bin/spike-codex-11.rs`. `spikes/README.md` tells how to run it. Scrubbed recordings are in `spikes/fixtures/codex-0.158.0/`: `app-server-compact/`, `app-server-compact-resume/`, `app-server-auto-compact/` and `exec-auto-compact/`. The spike spent 17 real turns and 4 compactions. All turns used the model `gpt-6-luna` with the effort `low`, but one `codex exec` run of 2 turns used the effort `high`.
+
+The sources are the tested behaviour, the schema of the CLI (`codex app-server generate-ts`), the vendor app-server page (the full Markdown page, 131,841 characters) and the vendor configuration reference. Each fact below is tested, unless the text says "schema" or "vendor page".
+
+Each thread ran in a new directory in the temporary directory, with `git init`, the `read-only` sandbox and `approvalPolicy: "never"`. `developerInstructions` was `End each reply with the word ZETA.`. It is a stand-in for the protocol card. Issue #9 owns the real card mechanism.
+
+#### Subscription route evidence
+
+- The harness removed `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process. No API-key variable was in the parent shell.
+- `account/read {}` returned `account.type: "chatgpt"` with a `planType` in each app-server process.
+- The `codex exec` stream has no account member (see #8 and #32). The `token_count` lines of the rollout file hold `rate_limits.plan_type`.
+
+#### The token usage notification
+
+The name is `thread/tokenUsage/updated`. This replaces the *verify name* mark of PRD 6.2. A real notification (the request after a tool call):
+
+```json
+{"method":"thread/tokenUsage/updated","params":{"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5","turnId":"01a23ded-e5dd-7352-baa7-dbfab816db1f","tokenUsage":{"total":{"totalTokens":67350,"inputTokens":67281,"cachedInputTokens":29056,"cacheWriteInputTokens":0,"outputTokens":69,"reasoningOutputTokens":0},"last":{"totalTokens":37837,"inputTokens":37830,"cachedInputTokens":14592,"cacheWriteInputTokens":0,"outputTokens":7,"reasoningOutputTokens":0},"modelContextWindow":258400}},"emittedAtMs":1796335333437}
+```
+
+- `last` is one model request. `total` is the sum of all model requests of the thread.
+- The server sends one notification after each model request. A turn with one tool call gave two. It also sends one in each compaction, and one directly after `thread/resume` (a repeat of the last values).
+- `modelContextWindow` was 258,400 in each notification. The schema type is `number | null`. A `null` value did not occur.
+- No response holds the usage or the window. The results of `thread/start`, `turn/start`, `thread/read` and `thread/resume` have no such member. The `Model` type of `model/list` has no window member (schema). This confirms the vibe-code claim: the window comes only with this notification. One more source exists: the rollout file (see "Context usage on `codex exec`").
+
+Mapping to `DriverEvent::Usage` (PRD 6.1):
+
+| Field | Source |
+| --- | --- |
+| `context_tokens` | `tokenUsage.last.totalTokens` |
+| `context_window` | `tokenUsage.modelContextWindow`. If it is `null`, the driver has no window and must not report a percent. |
+| `input` | `tokenUsage.last.inputTokens` |
+| `output` | `tokenUsage.last.outputTokens` |
+
+- `last.totalTokens` is the input and the output of the last request. The next request holds both. Evidence: one request ended with `totalTokens` 37,837, and the next request, for the prompt `Reply with the word ok.`, had `inputTokens` 37,849.
+- Do not use `last.inputTokens` for `context_tokens`. It is 0 in the notification of a compaction, where only `totalTokens` has a value.
+- Do not use `total` for the context size. It grows with each request (105,206 when the context was 37,856).
+
+Context usage after each step of the manual run:
+
+| Step | `last.totalTokens` | Percent of 258,400 |
+| --- | --- | --- |
+| Turn 1 (three facts) | 14,707 | 5.7% |
+| Turn 2 (the agent runs `seq 1 8000`) | 14,806, then 37,837 | 14.6% |
+| Turn 3 | 37,856 | 14.7% |
+| `thread/compact/start` | 5,271 (estimate) | 2.0% |
+| Turn 4 (the agent gives the facts) | 14,934 | 5.8% |
+| `thread/resume` on a new process | 14,934 (repeat) | 5.8% |
+
+The first request of a new thread had 13,602 to 14,700 input tokens. These are the instructions and the tool definitions of the CLI. A compaction cannot go below this size.
+
+#### Token arithmetic
+
+- `cachedInputTokens` is a part of `inputTokens`. Evidence: `{inputTokens: 37849, cachedInputTokens: 37632, outputTokens: 7, totalTokens: 37856}`. `totalTokens` is `inputTokens + outputTokens`.
+- `reasoningOutputTokens` is a part of `outputTokens`. Evidence from the rollout file of a run with the effort `high`: `{input_tokens: 13648, output_tokens: 31, reasoning_output_tokens: 14, total_tokens: 13679}`.
+- `cacheWriteInputTokens` was 0 in each request.
+- These points confirm the vibe-code note.
+- The model request of a compaction is not in `tokenUsage.total`. In the manual run, `total.totalTokens` was 105,206 before and in the compaction. The rollout file recorded 143,221 for the thread at that time (`compacted.latest_token_usage_record.thread_token_usage`). Thus `total` is less than the real use of a thread that has a compaction.
+
+#### Manual compaction: `thread/compact/start`
+
+```json
+{"id":6,"method":"thread/compact/start","params":{"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}
+{"id":6,"result":{}}
+```
+
+The response comes immediately and has no turn ID. Then these notifications arrive, in this order (all 8):
+
+| Notification | `params` (short) |
+| --- | --- |
+| `thread/status/changed` | `{threadId, status:{type:"active",activeFlags:[]}}` |
+| `turn/started` | `{threadId, turn:{id:<new turn ID>, status:"inProgress", items:[]}}`. This is the start of the compaction. |
+| `item/started` | `{threadId, turnId, startedAtMs, item:{type:"contextCompaction", id}}` |
+| `thread/tokenUsage/updated` | `last: {totalTokens: 5271, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0}`. `total` does not change. |
+| `account/rateLimits/updated` | No `threadId`. |
+| `item/completed` | `{threadId, turnId, completedAtMs, item:{type:"contextCompaction", id}}` |
+| `thread/status/changed` | `{threadId, status:{type:"idle"}}` |
+| `turn/completed` | `{threadId, turn:{id, status:"completed", error:null, items:[], durationMs:3625}}`. This is the end of the compaction. |
+
+- The compaction is a turn with its own turn ID. It has no `userMessage` item and no `agentMessage` item. The driver gets the turn ID from the first `turn/started` after the response.
+- The `contextCompaction` item has only `type` and `id`. It has no token counts and no summary text.
+- The old notification `thread/compacted` did not arrive. The vendor page says that it is deprecated.
+- The compaction took 2.8 s and 3.6 s in two runs.
+- The thread ID does not change. `thread/resume` on a new process returned the same ID.
+- `thread/read {includeTurns: true}` and `thread/resume` still return each old turn with all its items. The compaction is one more turn with one item: `{type:"contextCompaction"}`. The history for the UI stays complete. Only the context of the model is replaced.
+- The agent still gave the facts of turn 1 after the compaction: `PLUM-42, Heron, 7431 ZETA`.
+
+Before and after:
+
+| Run | Last `context_tokens` before | `last.totalTokens` in the compaction | First request after (`inputTokens` / `totalTokens`) |
+| --- | --- | --- | --- |
+| Small thread (3 turns, short tool output) | 15,447 | 5,177 | 14,865 / 14,882 |
+| Thread with a tool output of 23,000 tokens | 37,856 | 5,271 | 14,917 / 14,934 |
+
+- The source of each number is `thread/tokenUsage/updated`.
+- The number in the compaction is an estimate of the new history. It does not include the base instructions and the tool definitions of the CLI. It is not the size of the next request.
+- For `Compacted { before_tokens, after_tokens }`: use the last `context_tokens` before the compaction as `before_tokens`. For `after_tokens`, the driver has two options. It can report the estimate immediately, and the context meter then shows a value that is too low until the next turn. Or it can report the pair after the first usage notification of the next turn.
+- A manual compaction works on a small thread. It does not need a full context.
+
+What the compaction keeps. The rollout file has one `compacted` line for each compaction. In these runs `payload.message` was empty and `payload.replacement_history` held:
+
+- each earlier user message, word for word (3 of 3 in the manual run), and
+- one item `{type:"compaction", encrypted_content}`.
+
+The vendor service makes the summary, and the client cannot read it. The tool output and the replies of the agent are not in the new history as plain text. The configuration reference names this mode `remote_compaction`.
+
+#### Keep-instructions
+
+`thread/compact/start` does not accept keep-instructions. `ThreadCompactStartParams` is `{threadId}` (schema and vendor page).
+
+One more channel was tested and did not work: `config: {"compact_prompt": "... The summary MUST contain this exact line: KEEP-MARKER KIWI-88."}` on `thread/start`. After the compaction the agent replied `none` to a question about that line. The marker is not in the rollout file. The spike did not prove that the server accepted the override. It proves only that the override had no visible effect on this login.
+
+Options for the driver, for `compact(keep)` (PRD 6.1):
+
+1. Send a turn that states what to keep, then call `thread/compact/start`. A compaction keeps user messages word for word (see above), so the keep text stays in the context. This costs one turn. The spike did not run this as a separate step. The evidence is the facts of turn 1, which were a user message and which the agent gave after each compaction.
+2. Send the keep text after the compaction, together with the next delivery. The supervisor holds this text (name, role, room rules, current task). This costs no extra turn.
+3. Put text that must always stay in `developerInstructions`. See "The protocol card after a compaction".
+
+Not tested: how many user messages a compaction keeps in a large thread.
+
+#### Compaction that Codex starts
+
+A cheap way to force it: set `model_auto_compact_token_limit` in the `config` of `thread/start`. The value is a count of tokens.
+
+```json
+{"id":2,"method":"thread/start","params":{"approvalPolicy":"never","config":{"model_auto_compact_token_limit":20000,"model_reasoning_effort":"low","tool_output_token_limit":30000},"cwd":"/tmp/spike-codex-11-auto-1796335379717","developerInstructions":"End each reply with the word ZETA.","model":"gpt-6-luna","sandbox":"read-only"}}
+```
+
+- With the limit 20,000, turn 1 (14,705 tokens) ran with no compaction. In turn 2 the agent ran `seq 1 8000`. The request after the tool call had 37,845 input tokens, and Codex compacted in the middle of the turn.
+- `tool_output_token_limit: 30000` is necessary for this test. With the default, the agent saw only the first and the last lines of the output, and the context grew by 1,700 tokens only.
+- On `codex exec`, the same setting is `-c model_auto_compact_token_limit=20000`.
+
+The notifications of turn 2, in order (`account/rateLimits/updated` left out):
+
+```text
+thread/status/changed, turn/started, item/started:userMessage, item/completed:userMessage,
+item/started:agentMessage, item/completed:agentMessage,
+item/started:commandExecution, item/completed:commandExecution,
+thread/tokenUsage/updated            last.totalTokens 14,803 (the request before the tool call)
+item/started:contextCompaction       turnId = the turn of this turn/start
+thread/tokenUsage/updated            last.totalTokens 8,517, inputTokens 0 (estimate)
+item/completed:contextCompaction
+item/started:agentMessage, item/completed:agentMessage
+thread/tokenUsage/updated            last.totalTokens 14,940
+thread/status/changed, turn/completed
+```
+
+- The signal is the same item as in a manual compaction: `item/started` and `item/completed` with `item.type: "contextCompaction"`. The compaction took 4.2 s.
+- How to tell the two apart: the item has no member for the cause. A manual compaction is in its own turn, which starts after the `thread/compact/start` response and has no `userMessage` item. A compaction that Codex starts is in a turn that the driver started with `turn/start`. Rule for the driver: a `contextCompaction` item is provider-initiated when no `thread/compact/start` of the driver is open for that thread. The supervisor runs one turn at a time for each member, so this rule is exact.
+- The turn continues after the compaction and completes normally. The reply was `done ZETA`. In turn 3 the agent gave the three facts of turn 1.
+- The request that crossed the limit (37,845 input tokens) gave no `thread/tokenUsage/updated`. The stream shows 14,803 before the compaction. The true number is only in the rollout file: `compacted.latest_token_usage_record.usage.input_tokens`.
+- The thread ID does not change.
+- The `compacted` lines of the rollout file of the two causes have the same members. The spike found no member that gives the cause.
+- For PRD 8.4: map the `item/completed` of this item to `Compacted`. Codex can start a compaction in the middle of a turn. The supervisor must be able to get `Compacted` in the state `running`.
+
+Not tested: the default threshold. The configuration reference says: "Token threshold that triggers automatic history compaction (unset uses model defaults)." It also lists `model_post_turn_compact_threshold_percent` (compaction after a final reply) and `model_auto_compact_token_limit_scope`. The spike did not fill a context window of 258,400 tokens with paid tokens.
+
+#### The protocol card after a compaction
+
+Issue #9 owns the card mechanism. This spike used `developerInstructions` on `thread/start` as the stand-in.
+
+- After a manual compaction, the reply ended with `ZETA`.
+- After a compaction that Codex started, the reply of the same turn and the reply of the next turn ended with `ZETA`.
+- After `thread/resume` of a compacted thread on a new process, the spike ran no turn. Issue #8 tested a turn after a resume.
+- The spike did not send the instructions again.
+- Thus, if the card is in `developerInstructions`, it stays in effect after a compaction and the supervisor does not have to inject it again.
+- If the card is a user message of the first turn, the compactions of this spike kept it word for word. This is tested only for threads with 1 to 3 user messages.
+- On `codex exec` the spike set no developer instructions, so this point is tested on app-server only.
+
+#### Context usage on `codex exec`
+
+The stdout of a resumed thread, in which Codex compacted (fixture `exec-auto-compact/`; the `aggregated_output` is cut here):
+
+```text
+{"type":"thread.started","thread_id":"01a23def-239d-7551-81f4-ca6e5994965b"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'seq 1 8000'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'seq 1 8000'","aggregated_output":"1\n2\n3...8000\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done\nPLUM-42"}}
+{"type":"turn.completed","usage":{"input_tokens":41062,"cached_input_tokens":36480,"cache_write_input_tokens":0,"output_tokens":60,"reasoning_output_tokens":0}}
+```
+
+- `turn.completed.usage` is the sum of all model requests of the thread, also across processes. Turn 1 gave `input_tokens` 13,602. Turn 2, in a new process, gave 41,062. That is 13,602 + 13,657 + 13,803, the three requests of the thread. This confirms the #8 result and corrects the vibe-code note, which says "the sum of all requests in the turn".
+- `usage` has no `total_tokens` and no context window. It is not the context size. The use of one turn is the difference between two `turn.completed` events.
+- The stream shows no compaction. In the run above, Codex compacted in the middle of the turn (the rollout file has a `compacted` line), and stdout had no event for it. Stderr was empty.
+- `codex exec` has no command for a manual compaction. Its commands are `resume`, `fork` and `review`.
+
+The context size on this route comes only from the rollout file, `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`. Take the last line with `type: "event_msg"` and `payload.type: "token_count"` (`rate_limits` is cut here):
+
+```text
+{"timestamp":"2026-12-03T22:03:42.997Z","ordinal":36,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":41062,"cached_input_tokens":36480,"cache_write_input_tokens":0,"output_tokens":60,"reasoning_output_tokens":0,"total_tokens":41122},"last_token_usage":{"input_tokens":13803,"cached_input_tokens":11520,"cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":13813},"model_context_window":258400},"rate_limits":{...}}}
+```
+
+- `context_tokens` is `payload.info.last_token_usage.total_tokens`. `context_window` is `payload.info.model_context_window`.
+- vibe-code reads `last_token_usage.input_tokens`. That member is 0 in the `token_count` line that follows a compaction. Use `total_tokens`.
+- The file has one `token_count` line for each `thread/tokenUsage/updated` notification, with the same numbers. A thread on app-server has the same lines.
+- A compaction is a line with `type: "compacted"`. This is the only signal of a compaction on this route.
+- The format of the rollout file is not a promise of the vendor. The reader must fail closed: no usable line gives "unknown", not 0. `spike-codex-11.rs` has this reader with unit tests.
+
+Input to #19. On `codex exec` the driver cannot report `Usage` or `Compacted` from the stream, and it cannot compact. It must read the rollout file after each turn. On `codex app-server` all three are in the protocol. A thread moves between the two routes (#8), so a driver on `codex exec` can use an app-server process to compact. That was not tested here.
+
+#### "Known from vibe-code" in issue #11, checked on 0.158.0
+
+| vibe-code note | Result on 0.158.0 |
+| --- | --- |
+| `turn.completed` on the exec route has `usage` with five token members | Confirmed. |
+| `cached_input_tokens` is a part of `input_tokens`, and `reasoning_output_tokens` a part of `output_tokens` | Confirmed. |
+| The usage on `turn.completed` is the sum of all requests in the turn | Corrected. It is the sum of all requests of the thread. |
+| Occupancy from the rollout file: the last `token_count` line, `last_token_usage.input_tokens` and `model_context_window` | Confirmed, with one correction: use `last_token_usage.total_tokens`. |
+| `thread/tokenUsage/updated` carries `modelContextWindow`, and no request or response returns it | Confirmed by a real run. |
+| No Codex compaction in vibe-code | `thread/compact/start` works. Automatic compaction has a signal on app-server and none on the exec stream. |
+| The context window is a manual setting | Not necessary on app-server. The notification gives the window. |
+
+#### Not tested
+
+- Automatic compaction at the default threshold, and the value of that threshold. Reason: the cost of a full context window.
+- A large thread: how many user messages a compaction keeps, and how good the summary is.
+- `model_post_turn_compact_threshold_percent` and `model_auto_compact_token_limit_scope`.
+- A compaction that Codex starts before the first request of a turn. The tested one came in the middle of a turn.
+- `thread/compact/start` while a turn runs, and `turn/interrupt` of a compaction (#10 owns turn control).
+- `thread/compact/start` on a thread with no turn.
+- Local compaction (a provider with no `remote_compaction`). `compact_prompt` can have an effect there. This app uses the subscription login, where the compaction is remote.
+- `experimental_compact_prompt_file`, and the hooks `PreCompact` and `PostCompact` (schema). A hook is a possible compaction signal for the exec route.
+- A `null` value of `modelContextWindow`, and the error `contextWindowExceeded`.
+- Models other than `gpt-6-luna`. Issue #8 saw the same window, 258,400, on the default model.
+- A turn that states what to keep, as a separate step (see "Keep-instructions").
+- Compaction of a `codex exec` thread through an app-server process.
+- A rate limit. The spike hit none.
 
 ## Gemini CLI (ACP)
 
