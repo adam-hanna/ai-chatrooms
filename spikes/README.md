@@ -13,6 +13,7 @@ Each spike writes its result in `docs/drivers.md`.
 | `claude` | Spike binary for Claude Code. Issues #3 to #7 fill it. |
 | `codex` | Spike binary for Codex. Issues #8 to #12 fill it. |
 | `route` | Spike binary `spike-route` for issue #32. It shows which credential a session uses, and what each CLI does with a stray key or with no login. See "Check the subscription route" below. |
+| `finder` | Spike for issue #33: the app bundle `SpikeFinder.app` and its binary `spike-finder`. It shows what a child of a GUI-launched app gets. See "Run the Finder launch spike (#33)" below. |
 
 ## Before you start
 
@@ -29,7 +30,7 @@ cargo build
 cargo test
 ```
 
-The tests use stand-in processes (`cat`, `sh`, `sleep`). No test starts an agent CLI or spends a turn.
+The tests use stand-in processes (`cat`, `sh`, `sleep`). No test starts an agent CLI or spends a turn. The tests of `spike-finder` also start `zsh`, `bash` and `dash` with throwaway rc files.
 
 ## Run an empty spike binary
 
@@ -609,6 +610,99 @@ Steps that spend real turns on your subscription:
 `spike-codex-9` with no step prints all the options.
 
 The fixtures `fixtures/codex-0.158.0/*mcp*` come from the logs of these steps. `fixtures/codex-0.158.0/SPIKE-9.md` lists them and what was replaced.
+
+## Run the Finder launch spike (#33)
+
+`spike-finder` is the spike for issue #33. It shows what a child process gets from an app that the user starts from Finder: the environment, the `PATH`, the stored login and the macOS prompts. The results are in `docs/drivers.md`, "Agent CLIs from a Finder-launched app (#33)".
+
+The crate has three parts:
+
+- `finder/src/probe.rs`: the login-shell environment probe of vibe-code, in Rust.
+- `finder/src/discover.rs`: the CLI discovery order.
+- `finder/src/cases.rs`: the failure modes of the probe as test cases. `cargo test -p spike-finder` runs them. They start `zsh`, `bash` and `dash` with throwaway rc files. They start no agent CLI and do not read your rc files.
+
+`finder/build-app.sh` builds the bundle `target/SpikeFinder.app`. The bundle has no window and no Dock icon. A GUI start gives an app no arguments and no shell environment, so the script writes the settings to `Contents/Resources/spike-finder.conf` in the bundle. The app writes one log file, `logs/finder-<label>-<time>.log`, and exits by itself in less than one minute. The last line of a complete log is `DONE`.
+
+Rules that the app keeps:
+
+- It logs the names and the count of the environment variables, never the values. The exceptions are `PATH` of the app, `SHELL`, `XPC_SERVICE_NAME` and `__CFBundleIdentifier`.
+- It runs the probe with your login shell and your rc files. It does not change them.
+- It never starts a login or a logout, never reads a credential, and never passes `--bare` to Claude Code. Its one Keychain command reads attributes only (no `-w`, no `-g`), and it discards the output.
+- Each child has a timeout (30 s for a check, 120 s for a turn). The app does not repeat a child that failed. If the log has a `TIMEOUT` line, look at the screen: a macOS prompt can be the cause.
+- Each turn runs in a throwaway directory below the temporary directory, with the prompt "Reply with the word ok.".
+
+### Start it from Finder
+
+1. Build the bundle. `--turns long-lived` spends two real turns on your subscriptions, one for each CLI. Use `--turns none` to spend no turn. Give `--codex-model` the cheapest model of `cargo run -p spike-codex --bin spike-codex-10 -- models`.
+
+   ```sh
+   finder/build-app.sh --label finder --turns long-lived --codex-model <model>
+   ```
+
+2. Show the bundle in Finder:
+
+   ```sh
+   open -R target/SpikeFinder.app
+   ```
+
+3. Double-click `SpikeFinder` in the Finder window. No window opens. Look at the screen for about 30 seconds. If macOS shows a prompt, write down its text and which program it names before you answer it.
+
+4. Read the newest log:
+
+   ```sh
+   ls -t logs/finder-finder-*.log | head -1
+   ```
+
+   Check these lines:
+
+   - Step 1: `parent program: /sbin/launchd` and `working directory of the app: /`.
+   - Step 2: `variable count` is about 13, `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, and the list `terminal and shell variables present` is empty.
+   - Step 4: `probe 1: ok`.
+   - Step 5: `cases: 24 run, 0 failed`.
+   - Step 8: `authMethod="claude.ai"` and `Logged in using ChatGPT`.
+   - Step 9: `claude result: is_error=false ... result="ok"` and `codex turn/completed: status="completed"`.
+   - No line has the word `TIMEOUT`.
+
+Do not start the bundle with a plain `open target/SpikeFinder.app` from a terminal to test the environment. `open` gives its own environment to the app. This is a result of the spike.
+
+### Start it with no click
+
+These two starts give the app no shell environment. The app itself proves this in step 2 of its log.
+
+```sh
+# LaunchServices, with an empty environment for `open`:
+/usr/bin/env -i /usr/bin/open -n target/SpikeFinder.app
+
+# A launchd job in your GUI domain, from a temporary job file. The script
+# waits for the log and removes the job. It installs nothing.
+finder/run-launchd.sh
+```
+
+Other options of `finder/build-app.sh`:
+
+| Option | Effect |
+| --- | --- |
+| `--turns per-turn` | One process for each turn: `claude -p` with the prompt on stdin, and `codex exec`. `long-lived` uses `--input-format stream-json` and `codex app-server`. |
+| `--turn-env app` | The turns get the environment of the app, with no probe. The default is `probe`. |
+| `--sign adhoc` | Runs `codesign --force --sign -` on the bundle. The default is the signature that the linker makes. |
+| `--claude-model <model>` | The model for the Claude Code turn. The default is the alias `haiku`. |
+
+### Control runs from a terminal
+
+```sh
+# The same steps with the environment of your terminal, and no turn:
+cargo run -p spike-finder
+
+# Failure mode 5 (SIGTTIN). One probe with no `setsid`, as a background job
+# with a terminal. With a current bash, `ps` shows the state T (stopped).
+# This needs a real terminal. Use a throwaway HOME, so that bash reads no
+# rc file of yours:
+H=$(mktemp -d)
+HOME=$H target/debug/spike-finder --probe-only /opt/homebrew/bin/bash --no-setsid &
+sleep 3; ps -o stat=,comm= -p $!; kill -KILL %1
+```
+
+When you are done, check that nothing stays: `pgrep -fl spike-finder` and `launchctl print gui/$(id -u) | grep agentrooms` print nothing.
 
 ## Start the test MCP server
 
