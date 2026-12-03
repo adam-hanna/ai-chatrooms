@@ -1,0 +1,7 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/rateLimits/read"}
+{"id":2,"method":"account/read","params":{}}
+{"id":3,"method":"thread/start","params":{"cwd":"/Users/USER/apps/ai-chatrooms/.worktrees/spike-8-codex-lifecycle/spikes/target/tmp/lifecycle-1796325927000","developerInstructions":"End each reply with the word ZETA.","sandbox":"read-only"}}
+{"id":4,"method":"turn/start","params":{"effort":"low","input":[{"text":"Remember this code word: PLUM-42. Reply with the word ok.","text_elements":[],"type":"text"}],"threadId":"01a23d5e-6a9e-7d51-b91e-5c4da67de26f"}}
+{"id":5,"method":"turn/start","params":{"input":[{"text":"What is the code word? Reply with the code word only.","text_elements":[],"type":"text"}],"threadId":"01a23d5e-6a9e-7d51-b91e-5c4da67de26f"}}
