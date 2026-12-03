@@ -1,0 +1,14 @@
+{"request":{"subtype":"get_settings"},"request_id":"spike5-1","type":"control_request"}
+{"message":{"content":"Do not call a tool. Reply with the word ok.","role":"user"},"type":"user"}
+{"request":{"model":"sonnet","subtype":"set_model"},"request_id":"spike5-2","type":"control_request"}
+{"request":{"settings":{"effortLevel":"medium"},"subtype":"apply_flag_settings"},"request_id":"spike5-3","type":"control_request"}
+{"request":{"subtype":"get_settings"},"request_id":"spike5-4","type":"control_request"}
+{"message":{"content":"Do not call a tool. Reply with the word ok.","role":"user"},"type":"user"}
+{"message":{"content":"/model haiku","role":"user"},"type":"user"}
+{"request":{"subtype":"get_settings"},"request_id":"spike5-5","type":"control_request"}
+{"message":{"content":"/effort high","role":"user"},"type":"user"}
+{"request":{"subtype":"get_settings"},"request_id":"spike5-6","type":"control_request"}
+{"message":{"content":"Do not call a tool. Reply with the word ok.","role":"user"},"type":"user"}
+{"request":{"model":"no-such-model-spike5","subtype":"set_model"},"request_id":"spike5-7","type":"control_request"}
+{"request":{"settings":{"effortLevel":"bogus"},"subtype":"apply_flag_settings"},"request_id":"spike5-8","type":"control_request"}
+{"request":{"subtype":"get_settings"},"request_id":"spike5-9","type":"control_request"}
