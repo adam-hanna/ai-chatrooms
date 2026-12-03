@@ -3248,9 +3248,259 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 
 | Question | Result |
 | --- | --- |
-| Mechanism that kills each agent when the core exits or crashes | |
-| Do the children of an agent (tool processes, MCP servers) die with it | |
-| Startup sweep and process identity check | |
+| Mechanism that kills each agent when the core exits or crashes | Tested, 3 Dec 2026. No single mechanism covers each exit path. Recommended: (1) the exit code of the core stops each agent at a normal quit, in the panic hook and after `SIGTERM`; (2) a watchdog process holds the read end of a pipe from the core and stops each agent when the read returns EOF; (3) the startup sweep. Only the watchdog and the wrapper work for `SIGKILL` of the core with no startup sweep. With (1) and (2) together, each process of a real `claude` and of a real `codex app-server` was gone less than 0.1 s after each of the four exit paths. See "Process cleanup details (#18)". |
+| Do the children of an agent (tool processes, MCP servers) die with it | No. The two CLIs start each tool command in a **new session** (`setsid`). A `SIGKILL` of the agent alone, and a kill of the process group of the agent, leave the tool command alive (Claude Code and Codex, 1 run each). Thus the process group alone is not sufficient. The stop procedure must read the process tree of the agent before it sends the first signal, and then kill each process that it found. The stdio MCP server exited each time, because its stdin closed. A helper process of the MCP server stayed alive after a `SIGKILL` of the agent. |
+| Startup sweep and process identity check | Tested with stand-in processes and with survivors of a real `claude` and a real `codex exec`. The core records a marker before it starts an agent, and the pid, the process group and the start time directly after the start. The identity check is the pid plus the start time from `proc_pidinfo` (microseconds). It is more exact than `ps -o lstart=` (seconds). A recorded pid with another start time gets no signal: the sweep refused to kill an unrelated `sleep`. The sweep needs a live agent to find the tool processes, or a recorded list of them. |
+
+#### Process cleanup details (#18)
+
+Tested on 3 Dec 2026 on macOS 27.2.1 (arm64), with Claude Code 2.1.335 and codex-cli 0.158.0, on the subscription logins. The spike crate is `spikes/cleanup` (binary `spike-cleanup`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/` (not in git). The spike spent 25 real turns: 12 on Claude Code (`--model haiku --effort low`) and 13 on Codex (`gpt-6-luna`, effort `low`). Each turn was stopped during its first tool call. Four more runs started a CLI and sent no turn.
+
+##### Conditions of each run (#18)
+
+- **Subscription login.** The parent removes the API-key variables of the harness list from each agent. No key was set.
+- **Nested session.** The spike ran inside a Claude Code session. The test runner removes the nested-session variables (`CLAUDECODE`, `CLAUDE_CODE_*`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `AI_AGENT`) before it starts a process. No run started from a GUI app (#33).
+- **Working directory.** Each real agent ran in a new `git init` directory below `$TMPDIR`.
+- **Claude Code arguments.** Long-lived process: `claude -p --output-format stream-json --verbose --input-format stream-json --strict-mcp-config --mcp-config <file> --model haiku --effort low --tools Bash --allowedTools "mcp__bus__echo,Bash(python3 *)"`. One process per turn: the same without `--input-format stream-json`, with the prompt on stdin and then EOF. No run passed `--bare`.
+- **Codex arguments.** `codex app-server` with no argument, then `thread/start` with `sandbox: "read-only"`, `approvalPolicy: "never"`, the model, and the `config` of #9 (`"features.apps": false`, the `bus` server, `{"enabled": false}` for each server name of `config/read`; this user has none). One process per turn: `codex exec --json -m <model> -c model_reasoning_effort="low" -s read-only --ignore-user-config --disable apps -C <dir> -c mcp_servers.bus.command=... -c mcp_servers.bus.args=... -`. No run passed a project-trust option. The user's `~/.codex/config.toml` had the same size and modification time before and after the runs.
+- **The turn.** Claude Code: `python3 -c "import time; time.sleep(53)"` with the Bash tool. Codex: the shell command `sleep 59`. The parent waits until the tool process is alive, and 1.5 s more. Then the test starts.
+- **The stdio MCP server of the agent.** `/bin/sh -c 'sleep 3611 & exec mcp-test-server proxy <url>'`. The `exec` makes the shell become the stdio proxy of `spikes/mcp-test-server`. The `sleep 3611` is its child. It stands in for a helper process of an MCP server that does not read stdin.
+- **Sources.** Each statement below is from a run, unless it says something different. The spike did not read the vendor web pages.
+
+##### The test set-up
+
+- The **test runner** (`spike-cleanup run`) starts the **parent** in a process group of its own. The parent stands in for the core.
+- The parent starts one **agent**: the stand-in or a real CLI. The acceptance test of the issue is the stand-in tree: parent, child, grandchild.
+- The **stand-in** agent starts three grandchildren (`sleep`): one in the process group of the agent, one that leads a new process group, and one that leads a new session. The stand-in does not exit when its stdin closes. Thus it is harder to kill than a real CLI.
+- When the agent is busy, the runner records each process below the parent (pid and start time). Then the parent exits by one path: a normal return from `main`, a panic, `abort` (as a crash that runs no code), `SIGTERM` from the runner, or `SIGKILL` from the runner.
+- The runner then looks at each recorded process for 5 s. "Gone" means: no live process has that pid with that start time.
+- At the end of each case the runner kills each process that is still alive, after the identity check, and reports that nothing is left. Each run reported `leftover after the final cleanup: none`.
+
+##### Each mechanism on each exit path (stand-in)
+
+`spike-cleanup matrix`, 65 cases, run two times with the same result. "Gone" below is the result for the agent and for the grandchild in its process group.
+
+| Mechanism | Normal exit | Panic | `abort` | `SIGTERM` | `SIGKILL` |
+| --- | --- | --- | --- | --- | --- |
+| `none`: no cleanup code | alive | alive | alive | alive | alive |
+| `group`: the parent kills the process group of the agent in its own exit code. Normal exit: a call before the return. Panic: a panic hook (a drop guard is the second line). `SIGTERM`: a signal handler sets a flag, and the main loop does the kill. | gone | gone | **alive** | gone | **alive** |
+| `watchdog-pipe`: a helper process in a session of its own. Its stdin is a pipe from the parent. When the read returns EOF, it stops each agent of the record file. | gone | gone | gone | gone | gone |
+| `watchdog-kqueue`: the same helper. It waits on `kqueue` with `EVFILT_PROC` and `NOTE_EXIT` for the pid of the parent. | gone | gone | gone | gone | gone |
+| `wrapper-ppid`: a wrapper process leads the process group and starts the agent in it, with the same stdin and stdout. It polls `getppid` each 100 ms. When the value changes, it kills its group. | gone | gone | gone | gone | gone |
+| `wrapper-pipe`: the same wrapper. It reads a pipe from the parent on file descriptor 3. | gone | gone | gone | gone | gone |
+| `wrapper-kqueue`: the same wrapper with `kqueue` on the pid of the parent. | gone | gone | gone | gone | gone |
+
+- **Time.** The runner looks each 25 ms. With the pipe and `kqueue` triggers, the processes were gone 0 to 61 ms after the exit of the parent. With the `getppid` poll they were gone after 155 ms at most.
+- **`SIGKILL` of the parent with no startup sweep:** the watchdog and the wrapper work, with each of the three triggers. The exit code of the parent cannot work, because no code runs.
+- **Scope.** Each mechanism ran with two scopes. Scope `group` sends `SIGKILL` only to the process group of the agent. With it, the grandchild in a new process group and the grandchild in a new session stayed **alive** in each case, with each mechanism. Scope `token` also reads the process tree of the agent before the first signal and kills each process of the tree after its own identity check. With it, the two grandchildren were gone in each case in which the mechanism ran.
+- **Panic.** The panic hook does the kill. A hook also runs when the build has `panic = "abort"`, and it runs on the thread that panics. The spike has no async runtime. A panic in a tokio task does not end the process, so the product must decide what the hook does. Not tested.
+- **The three triggers.** Each one saw each death of the parent. The pipe needs no pid, so it has no pid race, and it is portable. The write end must have close-on-exec, so that no agent gets a copy: if a child holds a copy, EOF does not come. `kqueue` needs a check of `getppid` after the registration, because the parent can die before it. The `getppid` poll is the simplest and the slowest.
+
+##### The process tree of each CLI
+
+Claude Code 2.1.335, long-lived, started as the leader of a new process group, during the Bash tool call. Paths are shortened. Session 52973 is the session of the test runner.
+
+```text
+role                 pid   ppid   pgid    sid  command
+agent              53063  53057  53063  52973  claude -p --output-format stream-json --verbose --input-format stream-json ...
+tool shell         54113  53063  54113  54113  /bin/zsh -c source ~/.claude/shell-snapshots/snapshot-zsh-<id>.sh ... && eval '...'
+tool command       54114  54113  54113  54113  <homebrew>/Python -c import time; time.sleep(53)
+stdio MCP server   53087  53063  53063  52973  mcp-test-server proxy http://127.0.0.1:<port>/mcp/<token>
+MCP helper         53088  53087  53063  52973  sleep 3611
+```
+
+`codex app-server` 0.158.0, started in the same way, during the shell command. Session 57532 is the session of the test runner.
+
+```text
+role                 pid   ppid   pgid    sid  command
+agent              57571  57565  57571  57532  codex app-server
+tool command       58659  57571  58659  58659  sleep 59
+agent helper       58658  57571  58658  57532  ~/.codex/packages/standalone/releases/0.158.0-aarch64-apple-darwin/bin/codex-code-mode-host
+stdio MCP server   57632  57571  57632  57532  mcp-test-server proxy http://127.0.0.1:<port>/mcp/<token>
+MCP helper         57633  57632  57632  57532  sleep 3611
+```
+
+The trees had the same shape when the CLI was the leader of a new session (1 run each): the tool command had a session of its own, and the other processes had the session of the agent.
+
+- **Claude Code** starts the shell of the Bash tool as the leader of a **new session** and a new process group (`sid` = `pgid` = its own pid). The command is in that session. The stdio MCP server and its child stay in the process group and in the session of `claude`.
+- **Codex** starts the tool command as the leader of a **new session**. It starts `codex-code-mode-host` and each stdio MCP server in a **new process group** each, in the session of `codex`. Thus the process group of `codex` holds only `codex`. `codex exec` showed the same tree (1 run).
+- Thus a tool command is not in the process group of its agent and not in its session. No signal to a group reaches it. Its parent ID leads to the agent while the agent is alive. After the agent dies, its parent is pid 1 and nothing links it to the agent.
+- **The CLI in a process group or session of its own.** Each CLI worked with stdin and stdout as pipes and no TTY: as the leader of a new process group (`Command::process_group(0)`: 8 Claude runs, 9 Codex runs), as the leader of a new session (`setsid`: 1 run each), and below a wrapper that leads a new session (1 run each). "Worked" means: the turn started and the tool command ran. A complete turn (`Reply with the word ok.`, result `ok` and `"subtype":"success"`, or `turn.status: "completed"`) ran one time for each CLI as a group leader and one time below the wrapper. No complete turn ran with the CLI as the session leader.
+
+##### Do the children of an agent die with it
+
+Each cell is one run. The parent stays alive in these runs and does only the action. "Alive" means alive 5 s after the action.
+
+| Action | CLI | Agent | Tool shell and tool command | stdio MCP server | MCP helper (`sleep 3611`) |
+| --- | --- | --- | --- | --- | --- |
+| `SIGKILL` of the agent alone | Claude Code | gone | **alive** | gone, 30 ms | **alive** |
+| `SIGKILL` of the agent alone | `codex app-server` | gone | **alive** | gone, 30 ms | **alive** |
+| `SIGKILL` of the process group of the agent (`killpg`) | Claude Code | gone | **alive** | gone | gone |
+| `SIGKILL` of the process group of the agent (`killpg`) | `codex app-server` | gone | **alive** | gone, 30 ms | **alive** |
+| `SIGTERM` to the agent alone | Claude Code | gone after 2.5 s | gone, 30 ms | gone, 30 ms | **alive** |
+| `SIGTERM` to the agent alone | `codex app-server` | gone, 26 ms | gone, 26 ms | gone, 26 ms | gone, 26 ms |
+| `SIGINT` to the agent alone | `codex app-server` | gone, 30 ms | **alive** | gone, 30 ms | **alive** |
+| The parent dies, no mechanism (stdin of the agent closes) | Claude Code, long-lived | **alive** | **alive** | **alive** | **alive** |
+| The parent dies, no mechanism | `codex app-server` | gone, 30 ms | gone, 30 ms | gone, 30 ms | gone, 30 ms |
+| The parent dies, no mechanism | `claude -p`, one process per turn | **alive** | **alive** | **alive** | **alive** |
+| The parent dies, no mechanism | `codex exec`, one process per turn | **alive** | **alive** | **alive** | **alive** |
+
+- **The answer for each CLI.** The tool command does not die with the agent, for a `SIGKILL` of the agent alone and for a kill of its process group. This confirms #3 and #10. The stdio MCP server exits when its stdin closes. This is the behaviour of that server, not of the kill. A process of an MCP server that does not read stdin stays alive. With Claude Code it is in the process group of the agent, so `killpg` stops it. With Codex it is in another process group, so `killpg` does not stop it.
+- **A graceful signal makes the CLI remove its own children.** `SIGTERM` to `claude` removed the tool shell and the command in 30 ms. The process itself exited after 2.5 s. #5 found the same for `SIGINT`. `SIGTERM` to `codex app-server` removed each child, also the MCP helper (Codex kills the process group of its MCP server).
+- **`SIGINT` is not a graceful signal for `codex app-server`.** The process died in 30 ms and left the tool command and the MCP helper alive. #10 found that `SIGINT` stops the command on `codex exec`. The two routes differ.
+- **`codex app-server` stops itself when its stdin closes.** It exited in 30 ms and removed each child (2 runs in a turn, 1 run while idle). It is the only one of the four routes that needs no help when the core dies.
+- **Claude Code does not stop when its stdin closes in a turn.** Each process was alive after 5 s. The spike did not wait for the end of the turn. This confirms the vibe-code warning: the orphan continues to work.
+- **A process per turn gets no sign of the death of the core.** Its stdin is closed already. `claude -p` and `codex exec` continued (1 run each).
+
+##### The four exit paths with each real CLI
+
+Mechanism `product`: the exit code of the parent (`group`) together with `watchdog-pipe`, scope `token`. The agent was in the middle of the tool call. One run for each cell. Each cell gives the time until **each** process of the table above was gone (agent, tool shell, tool command, agent helper, stdio MCP server, MCP helper).
+
+| Exit path of the parent | What did the cleanup | Claude Code, long-lived | `codex app-server` |
+| --- | --- | --- | --- |
+| Normal exit | The call before the return | gone, 0 ms | gone, 0 ms |
+| Panic | The panic hook | gone, 0 ms | gone, 0 ms |
+| `SIGTERM` | The signal handler | gone, 0 ms | gone, 0 ms |
+| `SIGKILL` | The watchdog | gone, 26 ms | gone, 27 ms |
+
+- 0 ms means: gone at the first look of the runner after the exit of the parent.
+- In the `SIGKILL` run of Codex, the watchdog found only `codex` in the process tree. Codex had removed its children already, because its stdin closed.
+- `wrapper-pipe` with `SIGKILL` of the parent, the wrapper as a session leader: each process was gone in 51 ms (Claude Code) and 59 ms (Codex). 1 run each.
+- With no mechanism and `SIGKILL` of the parent, the startup sweep then killed each survivor: the 5 processes of the long-lived `claude`, the 5 of `claude -p`, and the 5 of `codex exec`. For `codex app-server` the sweep found the recorded pid gone and killed nothing, because nothing was left.
+
+##### Startup sweep
+
+What the core records for each agent process, and when:
+
+| When | What | Why |
+| --- | --- | --- |
+| Before the start of the process | `spawning`: a random marker for this start | The core can die between the start and the next write. The marker is in the environment of the agent (`AGENTROOMS_SPIKE18_TOKEN` in the spike). |
+| Directly after the start, before the first byte to the agent | `started`: the pid, the process group ID, the start time in seconds and microseconds, and the short name of the executable | The identity. Rust's `Command::spawn` returns after the `exec`, so the values are those of the CLI. |
+| During a turn (in the spike: one time, with `--record-descendants`) | `descendants`: the pid and start time of each process below the agent | The sweep can kill a tool process after its agent is dead. See the limits below. |
+| When the process ends under the control of the core | `ended` | An entry with no `ended` line at the next start shows a crash. |
+
+The spike writes these as lines of one file, with a flush to the disk after each line. A line that was cut by a crash is ignored, and the next line starts with a line end, so it stays readable. The product puts the same values in SQLite.
+
+How the sweep finds survivors, for each open entry (`kill::terminate` in the spike):
+
+1. Do the identity check on the recorded pid: is a process alive with this pid **and** this start time? Three answers: the same process, gone, or another process has the pid.
+2. **Another process has the pid:** send no signal to the pid and no signal to the group. Go to step 6.
+3. **The same process:** read its process tree (each process whose chain of parent IDs leads to the pid). Then `SIGKILL` the process group (`killpg`), only if the pid is the leader of its group. Then `SIGKILL` each process of the tree that is still alive, each one after its own identity check.
+4. **Gone:** look at each live process whose process group ID is the recorded one. Kill it only if its start time is not after the last time at which the core was known to be alive. The spike uses the last write time of the record file. The product needs a heartbeat time.
+5. In each case: kill each recorded descendant that passes its own identity check, and each process that has the marker in its environment.
+6. Mark the entry as swept.
+
+The watchdog runs the same code when the core dies. The sweep at the start of the core covers the case in which the watchdog also died.
+
+The identity check:
+
+- macOS gives the start time of a process with `proc_pidinfo(pid, PROC_PIDTBSDINFO)`: `pbi_start_tvsec` and `pbi_start_tvusec`. The check compares the two values for equality. An `exec` does not change them. The call also gives the parent ID and the process group ID, and it needs no child process. The facts of all 584 processes of the machine took 6.5 ms.
+- `ps -o lstart=` gives the same time with a resolution of 1 s, as text in the local time zone (`Thu Dec  3 10:15:02 2026`). vibe-code compares it with a tolerance of 5 s. The spike ported this check also (`kill::identity_by_lstart`). It works, but it accepts a process that started up to 5 s from the recorded time. The exact check refused a start time that differed by 1 microsecond.
+- The name of the executable is not a part of the check. An `exec` changes it, and the start time is sufficient. The spike records it for the log only.
+- A zombie counts as gone.
+
+Demonstration (`spike-cleanup sweep-demo`, and the test `startup_sweep_kills_survivors_and_refuses_a_reused_pid`):
+
+- Part 1. `SIGKILL` of the parent with no mechanism. The stand-in agent and its three grandchildren were alive after 5 s. The sweep on the record file killed the four. The file had no open entry after it.
+- Part 2. The record holds the pid of a live `sleep` that the test started, with another start time. The sweep reported `identity Some(Reused)` and `pid <n> is alive with another start time. It is not the recorded process. No signal to it or to group <n>.` The `sleep` was alive after the sweep.
+- Real CLIs: see the last point of "The four exit paths with each real CLI".
+
+Limits of the sweep:
+
+- **A dead agent hides its tool processes.** The stand-in `standin-eof` exits when the parent dies, and its three grandchildren stay. The sweep then killed only the grandchild in the process group of the dead agent (step 4). It did not find the grandchild in a new group or the one in a new session. With `--record-descendants` it killed the three. A real case: the agent process crashes by itself in a tool call. Thus the product must record the descendants during a turn, or accept this gap.
+- **The environment marker is only a part of the answer on macOS.** `sysctl` with `KERN_PROCARGS2` returns the environment of a process of the same user. It does **not** return the environment of an Apple system binary: `/bin/sleep`, and thus also `/bin/sh` and `/bin/zsh`, showed no environment (`ps eww` shows the same). The scan found the stand-in binary and the Homebrew Python of the Claude tool call. It did not find the `zsh` of the tool or a `sleep`. A scan of all processes took 27 ms. Also, Codex does not pass its environment to a stdio MCP server (#9), so the marker does not reach that server. The Linux method of vibe-code (`/proc/<pid>/environ`) has no full equivalent on macOS.
+- **A process that leaves the tree.** A tool command that starts a daemon (a second `fork`, then the first child exits) has the parent pid 1 while the agent is alive. Only the marker can find it, with the limit above. Not tested.
+
+##### The two pieces of vibe-code, ported
+
+| Piece | Rust port | Result for the startup sweep |
+| --- | --- | --- |
+| Process-group kill (`detached: true`, `process.kill(-group, 'SIGKILL')`) | `Command::process_group(0)` and `libc::killpg`, after the identity check of the leader (`kill::signal_group`) | **Confirmed as one part, rejected as the complete answer.** It kills the agent and what stays in its group: for Claude Code the MCP servers and their children, for Codex only `codex`. It does not kill a tool command of either CLI. The sweep must also use the process tree. The statement "a group ID cannot be reused while a member lives" holds, and step 4 of the sweep uses it. |
+| pid plus start time (`ps -o lstart=`, tolerance 5 s) | `kill::identity_by_lstart`, and the exact check `kill::identity` with `proc_pidinfo` | **Confirmed.** Use the exact form: equality of seconds and microseconds, no tolerance, no `ps` process. |
+
+##### Recommendation
+
+Use one stop procedure for an agent, and call it from four places.
+
+The stop procedure:
+
+1. Read the process tree of the agent, and add the recorded descendants. Do this before the first signal.
+2. If the core is alive and has time: send the graceful signal of the driver and wait a short time (3 s fits the 5 s limit). `SIGTERM` is graceful for the two CLIs. `SIGINT` is graceful for Claude Code (#5) and is not for `codex app-server`. For `codex app-server`, a close of stdin does the same as `SIGTERM`. The graceful step lets the CLI remove its own children and write its transcript.
+3. `SIGKILL` the process group of the agent, after the identity check of the leader.
+4. `SIGKILL` each process of step 1 that is still alive, each after its identity check.
+
+Where it runs:
+
+| Exit path | Who runs the stop procedure |
+| --- | --- |
+| The supervisor stops or restarts one agent | The supervisor |
+| Normal quit, `SIGTERM`, `SIGINT`, `SIGHUP` | The exit code of the core, for each agent |
+| Panic | The panic hook |
+| Crash, `abort`, `SIGKILL`, force quit | The watchdog, without step 2 |
+| The watchdog was also dead | The startup sweep, without step 2, before the core starts an agent |
+
+Why:
+
+- **Each agent in a process group of its own** (`Command::process_group(0)`): it is free, the CLIs work in it, and it removes what stays in the group. It is not sufficient alone.
+- **The process tree before the kill** is the only tested method that finds the tool commands of the two CLIs, because they are in new sessions.
+- **The watchdog with a pipe** is the choice for the paths that run no code. Compared with the wrapper: one helper for all agents and not one more process for each agent; the pid that the driver holds stays the pid of the CLI; a signal from the driver goes to the CLI and not to a wrapper. Compared with `kqueue` and the `getppid` poll: no pid race, no delay, and the same code works on Linux. The watchdog can be the app binary with a hidden argument. Start it before the first agent, in a session of its own (`setsid`), so that a signal to the group of the app does not kill it.
+- **The startup sweep** stays necessary. The watchdog can die with the core, for example when a user kills the two.
+- **The watchdog gets the entries from the core.** The spike lets it read the record file. In the product the core can send each `started` and `ended` entry down the pipe, so that the watchdog does not open the database. Not tested.
+- **The driver decides the graceful signal.** `SIGINT` is right for one CLI and wrong for the other. This fits a method or a constant of the driver, not code in `supervisor/`.
+
+Proposed changes to PRD 5, "Process cleanup" (for #20):
+
+- Replace "Kill that group" with the stop procedure above. Say that the tools of an agent are not in its process group.
+- Add the watchdog process. The PRD has only the group kill and the startup sweep, and these two leave the agents alive from a crash until the next start of the app.
+- Say what the core records: marker, pid, process group ID, start time with microseconds, and the descendants during a turn.
+- `turn/interrupt` on `codex app-server` leaves the tool command alive (#10). The same tree walk can remove it after an interrupt. Not tested here.
+
+##### Comparison of the process models for cleanup (input to #19)
+
+| Subject | One long-lived process | One process per turn |
+| --- | --- | --- |
+| Processes while the agent is idle | Claude Code: `claude`, and each stdio MCP server with its children. `codex app-server`: `codex`, and each stdio MCP server with its children. (`codex-code-mode-host` was there only during the turn.) With the bus on HTTP there is no MCP server process. | None |
+| Processes during a turn | The same tree in the two models: the agent, the tool shell or tool command in a new session, the helpers, the MCP servers | The same |
+| What the startup sweep must find after a crash while idle | One recorded process for each agent. It is alive, so the tree walk works. Claude Code exits by itself 4.5 s after its stdin closes (1 run, no turn). `codex app-server` exits in 26 ms and removes its MCP server group (1 run, no turn). | Nothing |
+| What it must find after a crash in a turn | Claude Code: the full tree, alive. `codex app-server`: nothing, it stopped itself (2 runs). | The full tree, alive, for `claude -p` and for `codex exec`. These processes get no EOF, because their stdin is closed already. |
+| Entries in the record | One for each agent start. An entry stays open for hours, so the pid check against reuse is important. | One for each turn. More writes. An entry is open only during a turn. |
+| Time in which an orphan can exist | The full run time of the app | Only during turns |
+| Graceful stop | Claude Code: `interrupt` control request, `SIGINT` or `SIGTERM`. `codex app-server`: `SIGTERM` or a close of stdin. Not `SIGINT`. | `SIGINT` for `claude -p` (#5) and for `codex exec` (#10). `SIGTERM` not tested on these two. |
+| Mechanism that is necessary | Stop procedure, watchdog, sweep | The same three. A crash in a turn leaves the same tree. |
+
+For cleanup alone: the process per turn has nothing to clean while idle, but it needs the same three parts, because a crash in a turn leaves the same processes, and it gets no EOF. `codex app-server` behaves best: it stops itself and its children when the core dies. The long-lived `claude` stops itself only when it is idle. Cleanup does not decide #19 for one model.
+
+##### "Known from vibe-code" in issue #18, checked
+
+| vibe-code note | Result |
+| --- | --- |
+| No orphan containment on macOS. A crash of the app leaves `claude` and `codex` alive. | Confirmed for `claude` (long-lived and per turn) and for `codex exec`. Not confirmed for `codex app-server` 0.158.0: it exits when its stdin closes. |
+| `PR_SET_PDEATHSIG` is not a candidate on macOS. | Not tested. It is a Linux call. The pipe trigger gives the same effect on the two systems. |
+| One `SIGKILL` to one pid for an agent leaves its children. | Confirmed. The tool command stays alive, for the two CLIs. |
+| No startup sweep exists. | The spike defines one and shows it. |
+| The process-group kill can be ported (`Command::process_group(0)` plus `killpg`). | Confirmed, with the limit above. |
+| A process that calls `setsid` leaves the group. | Confirmed, and it is the normal case: the two CLIs do this for each tool command. |
+| The pid-plus-start-time check can be ported. | Confirmed. `proc_pidinfo` is more exact than `ps -o lstart=`. |
+| Remove a kill handle on each exit path. Never signal a bare pid that was possibly reaped. | Kept in the spike: a signal goes only to a direct child that is not reaped, or to a pid after the identity check. |
+| Close stdin first, then kill after a time limit. | Confirmed as a graceful stop for `codex app-server` only. A long-lived `claude` in a turn did not stop in 5 s after its stdin closed. |
+
+##### Not tested (#18)
+
+- A core that is a Tauri app, or an app that Finder starts (#33). Force Quit, logout, shutdown and sleep of the machine.
+- A tokio runtime. The spike uses threads. The panic hook and the signal handler of the product need their own test.
+- A death of the watchdog before the core, and a restart of the watchdog. A death of the two at the same time is covered by design (the startup sweep), and the spike showed the sweep only after a run with no mechanism.
+- A real reuse of a pid. The test uses a recorded start time that is wrong.
+- More than one agent at the same time. The spike has one agent for each parent.
+- A tool command that starts a daemon. Claude Code subagents and background Bash tasks. Background terminals of Codex.
+- `claude` for more than 5 s after its stdin closed in a turn. It is not known if it exits at the end of the turn.
+- `SIGINT` to `claude` (#5 tested it). `SIGTERM` and `SIGINT` to `claude -p` and `codex exec` in this spike. A kill of the agent alone or of its group for these two routes in this spike (#3 and #10 tested `SIGKILL`).
+- The graceful step of the stop procedure together with a real CLI. The spike has the option (`--graceful`), and it ran only with the stand-in. The `SIGTERM` rows above sent the signal to the agent directly.
+- A complete turn with the CLI as the leader of a new session. Each such run stopped in the tool call.
+- Other sandbox modes of Codex than `read-only`, and other permission modes of Claude Code. They can change how the CLI starts a tool command.
+- The record in SQLite, entries sent to the watchdog on the pipe, and a heartbeat time. The spike uses a file and its last write time.
+- Recording of descendants at an interval. The spike records them one time.
+- Linux. The crate has Linux code for the process facts (`/proc`), so that the workspace can build there. It was not built or run on Linux.
+- Most cells with a real CLI are one run.
 
 ### Agent CLIs from a Finder-launched app (#33)
 

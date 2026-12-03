@@ -14,6 +14,7 @@ Each spike writes its result in `docs/drivers.md`.
 | `codex` | Spike binary for Codex. Issues #8 to #12 fill it. |
 | `route` | Spike binary `spike-route` for issue #32. It shows which credential a session uses, and what each CLI does with a stray key or with no login. See "Check the subscription route" below. |
 | `finder` | Spike for issue #33: the app bundle `SpikeFinder.app` and its binary `spike-finder`. It shows what a child of a GUI-launched app gets. See "Run the Finder launch spike (#33)" below. |
+| `cleanup` | Spike binary `spike-cleanup` for issue #18. It tests how the child processes of the core die when the core exits or crashes, and it shows the startup sweep. See "Run the process cleanup spike (#18)" below. |
 
 ## Before you start
 
@@ -703,6 +704,73 @@ sleep 3; ps -o stat=,comm= -p $!; kill -KILL %1
 ```
 
 When you are done, check that nothing stays: `pgrep -fl spike-finder` and `launchctl print gui/$(id -u) | grep agentrooms` print nothing.
+
+## Run the process cleanup spike (#18)
+
+The results are in `docs/drivers.md`, "Process cleanup on macOS (#18)". The spike is for macOS.
+
+`spike-cleanup` has a test runner and four helper roles in one binary. The runner starts a **parent**, which stands in for the core. The parent starts one agent, with one cleanup mechanism. When the agent is busy, the parent exits by one path. The runner then looks for 5 s at each process that was below the parent, and prints which ones are gone.
+
+Safety rules of the runner: it signals only the parent that it started, and a pid that it saw below that parent, after a check of the pid and the start time. It never kills by name. At the end of each case it kills what is left and prints `leftover after the final cleanup: none`.
+
+Steps that spend no turn (the agent is a stand-in that starts three `sleep` grandchildren):
+
+```sh
+cargo build
+
+# Each mechanism on each exit path, 65 cases, about 4 minutes. Prints a table.
+cargo run -p spike-cleanup -- matrix
+
+# One case.
+cargo run -p spike-cleanup -- run --mechanism watchdog-pipe --scope token --exit sigkill
+
+# The startup sweep: it kills the survivors of a SIGKILL run, and it does not
+# kill an unrelated process whose pid is in the record.
+cargo run -p spike-cleanup -- sweep-demo
+
+# A stand-in that exits when the parent dies. The sweep needs the recorded
+# descendants to find its grandchildren.
+cargo run -p spike-cleanup -- run --child standin-eof --mechanism none --exit sigkill --sweep-after
+cargo run -p spike-cleanup -- run --child standin-eof --mechanism none --exit sigkill --sweep-after --record-descendants
+```
+
+The options of `run`:
+
+| Option | Values |
+| --- | --- |
+| `--mechanism` | `none`, `group` (the exit code of the parent), `watchdog-pipe`, `watchdog-kqueue`, `wrapper-ppid`, `wrapper-pipe`, `wrapper-kqueue`, `product` (`group` and `watchdog-pipe` together) |
+| `--scope` | `group` (only `killpg`), `tree` (also the process tree of the agent), `token` (also the environment marker). Default `group`. |
+| `--exit` | Exit paths of the parent: `normal`, `panic`, `abort`, `sigterm`, `sigkill`. Actions on the agent while the parent stays alive: `kill-agent`, `kill-group`, `term-agent`, `int-agent`, `close-stdin`. |
+| `--isolation` | `group` (the agent leads a new process group, the default), `session` (`setsid`), `none` |
+| `--child` | `standin`, `standin-eof`, `claude`, `claude-turn`, `codex-app`, `codex-exec`, `claude-idle`, `codex-app-idle` |
+| `--sweep-after` | Run the startup sweep on the record file after the 5 s. |
+| `--warmup` | Run one complete turn (`Reply with the word ok.`) before the tool turn. |
+| `--graceful` | `int` or `term`: the kill code sends this signal to the agent first and waits 2 s. |
+
+Steps that start a real CLI. Each one spends one turn on your subscription (two with `--warmup`), except the `-idle` children, which send no turn. The agent runs in a new directory below `$TMPDIR` and runs only a `sleep`. Claude Code gets `--strict-mcp-config` and never `--bare`. Pass the cheapest model:
+
+```sh
+# The four exit paths with the recommended combination.
+for e in normal panic sigterm sigkill; do
+  cargo run -p spike-cleanup -- run --child claude --model haiku --mechanism product --scope token --exit $e
+  cargo run -p spike-cleanup -- run --child codex-app --model <codex model> --mechanism product --scope token --exit $e
+done
+
+# Do the children of the agent die with it?
+cargo run -p spike-cleanup -- run --child claude --model haiku --mechanism none --exit kill-agent
+cargo run -p spike-cleanup -- run --child claude --model haiku --mechanism none --exit kill-group
+cargo run -p spike-cleanup -- run --child codex-app --model <codex model> --mechanism none --exit term-agent
+
+# The core dies and nothing cleans up. Then the startup sweep.
+cargo run -p spike-cleanup -- run --child claude-turn --model haiku --mechanism none --exit sigkill --sweep-after
+
+# No turn: the processes of an idle agent.
+cargo run -p spike-cleanup -- run --child claude-idle --model haiku --mechanism none --exit sigkill
+```
+
+The runner prints the process table before the exit (role, pid, parent, process group, session, command), and then one line for each process. It appends one JSON line for each case to `logs/cleanup-results.jsonl`, and it writes the stderr of the parent, of the watchdog and of the agent to `logs/cleanup-<case>-*.stderr`. The command lines in these files can hold paths of your machine. `logs/` is not in git.
+
+If the CLI is not on `PATH`, set `SPIKE_CLAUDE_BIN` or `SPIKE_CODEX_BIN`.
 
 ## Start the test MCP server
 
