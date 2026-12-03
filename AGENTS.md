@@ -53,7 +53,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - On startup, every delivery left `in_turn` is reset to `pending`.
 - Child processes die with the core, also when the core crashes. The macOS mechanism is a *verify* for M0 (PRD 5, "Process cleanup").
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
-- Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default (PRD 5, "Agent process environment").
+- Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is the fallback only when a provider has no subscription login. A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
 - Never launch Claude with `--bare` (PRD 6.2).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
 

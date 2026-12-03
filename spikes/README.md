@@ -259,11 +259,11 @@ The harness removes these variables from each child process by default:
 
 | Provider | Variables |
 | --- | --- |
-| Claude Code | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` |
-| Codex | `CODEX_API_KEY`, `OPENAI_API_KEY` |
+| Claude Code | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` |
+| Codex | `CODEX_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL` |
 | Gemini CLI | Not known yet. Issue #13 adds them. |
 
-The list is in `harness/src/env.rs` and nowhere else. To keep one variable, use `ChildSpec::keep_api_key_var("OPENAI_API_KEY")`. Only issue #32 does this, to test a stray key.
+These are the variables that spike #32 tested. Some of them are not keys: a provider selector or a base URL also moves a turn off the subscription login. The list is in `harness/src/env.rs` and nowhere else. To keep one variable, use `ChildSpec::keep_api_key_var("OPENAI_API_KEY")`. Only issue #32 does this, to test a stray key.
 
 The harness does not log the environment. It logs the names of the variables that it removed.
 
@@ -280,7 +280,7 @@ cargo run -p spike-harness --bin record-fixture -- \
 
 The command writes `fixtures/claude-<version>/` with:
 
-- `stdout.jsonl`: the stdout lines, unchanged.
+- `stdout.jsonl`: the stdout lines, byte for byte as the CLI printed them.
 - `stderr.txt`: the stderr text.
 - `meta.json`: the CLI version, the time, the program, the arguments, the names of the removed variables, and the exit code.
 

@@ -32,7 +32,7 @@ async fn stdout_text(mut child: Child) -> Vec<String> {
 
 #[tokio::test]
 async fn child_does_not_get_api_key_variables() {
-    // The parent (this test process) has all four variables. A child inherits
+    // The parent (this test process) has all the variables. A child inherits
     // the environment of its parent, thus the stand-in gets them unless the
     // harness removes them.
     //
@@ -43,10 +43,11 @@ async fn child_does_not_get_api_key_variables() {
         }
         std::env::set_var("HARNESS_TEST_MARKER", "1");
     }
-    assert_eq!(spike_harness::env::api_key_vars_in_parent().len(), 4);
+    let count = spike_harness::env::all_api_key_vars().len();
+    assert_eq!(spike_harness::env::api_key_vars_in_parent().len(), count);
 
     let child = Child::spawn(env_names_child()).await.unwrap();
-    assert_eq!(child.removed_env.len(), 4);
+    assert_eq!(child.removed_env.len(), count);
     let names = stdout_text(child).await;
 
     assert!(
@@ -124,7 +125,7 @@ async fn fixture_recorder_writes_stdout_and_meta() {
     let root = scratch("fixtures");
     let spec = ChildSpec::new("/bin/sh").args([
         "-c",
-        r#"cat >/dev/null; echo '{"type":"init"}'; echo '{"type":"result","ok":true}'; echo warn >&2"#,
+        r#"cat >/dev/null; echo '{"type":"init"}'; echo '{"type":"result",  "ok": true}'; echo warn >&2"#,
     ]);
     let dir = fixture::record(
         &root,
@@ -141,9 +142,10 @@ async fn fixture_recorder_writes_stdout_and_meta() {
 
     assert_eq!(dir, root.join("standin-1.2.3"));
     let stdout = std::fs::read_to_string(dir.join("stdout.jsonl")).unwrap();
+    // Byte for byte: the key order and the spacing of the child stay.
     assert_eq!(
         stdout,
-        "{\"type\":\"init\"}\n{\"ok\":true,\"type\":\"result\"}\n"
+        "{\"type\":\"init\"}\n{\"type\":\"result\",  \"ok\": true}\n"
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("stderr.txt")).unwrap(),

@@ -15,7 +15,7 @@ Agent Rooms (working name) is a desktop app where one person creates chat rooms,
 - Context is managed per agent: a context meter, manual and automatic compaction, and restart with a handoff note.
 - The human is a full member: reads everything, posts, answers permission requests, pauses a room.
 - Nothing is lost. Every message is saved before delivery, and a crash or restart resumes each room where it stopped.
-- Every provider runs on the user's subscription login: Claude Pro or Max, a ChatGPT plan, a Google account for Gemini. The app never requires an API key. API-key use can also work, but the subscription login is the route that must work.
+- Every provider runs on the user's subscription login: Claude Pro or Max, a ChatGPT plan, a Google account for Gemini. The app never requires an API key. The subscription login is the route that must work. An API key is the fallback: the app uses it only when the provider has no subscription login.
 
 ### Non-goals for v1
 
@@ -33,7 +33,7 @@ Moving everything into the app changes the core design: the app drives each agen
 | --- | --- | --- | --- |
 | D1 | How agents are driven | Headless structured protocols over stdio. No terminal, no PTY. | The app owns the turn loop, so push delivery, idle detection, compaction and permission prompts are all direct calls. |
 | D2 | Which protocols | Native drivers for Claude Code and Codex. One generic ACP driver for Gemini CLI and every other ACP agent. | Compaction, resume and effort must be first-class for Claude and Codex. ACP gives the long tail of agents for one implementation. |
-| D3 | Credentials | The app stores none. Each CLI uses the subscription login it already has. This is the route that must work for every provider. The app removes API-key environment variables from agent processes by default. The app checks which route a session uses and shows it. Section 5, "Agent process environment". | Keeps subscriptions usable and keeps secrets out of the app. The CLIs prefer a key to a login when one is set (*verify*, `docs/reference/vibe-code/`), so a key left in the environment would bill the user without notice. |
+| D3 | Credentials | The app stores none. Each CLI uses the subscription login it already has. This is the route that must work for every provider. The app removes API-key environment variables from agent processes by default. A provider with no subscription login runs on an API key if one is present. A provider with neither is an error. The app checks which route a session uses and shows it. The app does not need the plan of the subscription and does not store it. Section 5, "Agent process environment". | Keeps subscriptions usable and keeps secrets out of the app. Claude Code, and `codex exec`, use a key in place of the login when one is set (`docs/drivers.md`, #32), so a key left in the environment would bill the user without notice. |
 | D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
 | D5 | Stack | Tauri 2. Rust core on tokio. SQLite. React and TypeScript frontend. | As requested. One process, one installer. |
 | D6 | Moderator | An ordinary agent member with the moderator role and extra bus tools. | Provider, model and effort come for free from the member config. |
@@ -157,7 +157,7 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 - On startup the core resets every delivery left in `in_turn` to `pending` and resumes sessions for rooms that were running.
 - The UI can be closed and reopened without affecting agents. Agents stop only when the core exits.
 - Child processes are killed when the core exits. Orphans must not survive a crash of the core. See "Process cleanup" below.
-- The core removes the API-key environment variables from the environment of every agent process: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY`, `OPENAI_API_KEY`, and the matching Gemini and Google key variables, which M0 must name (*verify*). The only exception is a provider that the user opts into its API-key route. See "Agent process environment" below.
+- The core removes the route variables from the environment of every agent process. These are the API-key and token variables, and the variables that select another provider or endpoint. The tested list for Claude Code and Codex is in `docs/drivers.md`, "Variables to remove". M0 must name the Gemini and Google variables (*verify*). The only exception is a provider that has no subscription login and has an API key: the core keeps the key variables of that provider. See "Agent process environment" below.
 
 ### Launch environments
 
@@ -180,12 +180,19 @@ Every agent must run on the user's subscription login (D3). The environment that
 
 - **(a) Login-shell environment.** A GUI app that Finder or launchd starts does not have the user's `PATH` or shell variables. Thus the core reads the login-shell environment once at start and uses it as the base for every agent process. Use the approach of vibe-code's `shellenv.rs` (*verify*, `docs/reference/vibe-code/app.md` section 3). Run the user's shell as a login shell. Print a marker, then the output of `env -0`, then a second marker, and read only the bytes between the markers. Apply a timeout. Start the shell with `setsid`, so that an interactive shell cannot stop the app. When `SHELL` is unset, use the shell of the user's account, not `/bin/sh`. The core never logs the values.
 - **(b) CLI discovery.** The core looks for each CLI in this order: the explicit setting, then `PATH`, then known fallback locations. A configured path that does not exist is an error. It is not a fall-through to the next step.
-- **(c) Key stripping.** The core removes the API-key variables in "Rules the implementation must keep" from each agent process. vibe-code recorded that the CLIs prefer a key to a login when one is set (*verify*). It measured this for `claude` and for `codex exec` with `CODEX_API_KEY`. It did not measure `OPENAI_API_KEY`, `codex app-server` or Gemini CLI. Key stripping does not prove the route. That is the reason for (d).
-- **(d) Positive route check.** Each driver confirms that a session is on the subscription login, and the app shows the route. The signal for each provider is a *verify* for M0. The candidates are:
-  - Claude: `apiKeySource` in the init event, and the windows in the `rate_limit_event`. In vibe-code's recorded output from a subscription login, `apiKeySource` is `"none"` and the windows are `five_hour` and `seven_day`. The values on the API-key route are not recorded.
-  - Codex: `planType` in the result of `account/rateLimits/read`. The value on the API-key route is not recorded.
-  - Gemini CLI: no candidate is known. M0 must find one.
-- **(e) Open question: macOS Keychain.** Can the child processes of a GUI-launched app read a login that the CLI stores in the macOS Keychain? vibe-code gives no evidence. Its recorded output is from Linux, where the login is a file. *verify* in M0, from a real app bundle.
+- **(c) Key stripping.** The core removes the route variables in "Rules the implementation must keep" from each agent process. Spike #32 tested this for Claude Code and Codex. Claude Code uses `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` in place of the login. `codex exec` uses `CODEX_API_KEY` in place of the login. `codex app-server` ignores the Codex key variables. Gemini CLI is not tested (*verify*). Key stripping does not prove the route, because a settings file can also change it. That is the reason for (d).
+- **(d) Positive route check.** Each driver confirms that a session is on the subscription login, and the app shows the route. The driver does the check before the first turn. Spike #32 tested the signals for Claude Code and Codex (`docs/drivers.md`, "Subscription route details (#32)"):
+  - Claude: the `account` object in the reply to the `initialize` control request. The session is on the subscription login when `subscriptionType` is present, `apiProvider` is `"firstParty"`, and `apiKeySource` and `tokenSource` are absent. `claude auth status --json` gives the login state with no session and no turn. `apiKeySource` in the init event is not a signal of a login: it is `"none"` also when there is no credential.
+  - Codex: `account/read` on `codex app-server`. `account.type` is `"chatgpt"`, `"apiKey"`, or `account` is `null`. `codex login status` gives the same state. The stream of `codex exec` has no route signal.
+  - Gemini CLI: no candidate is known. M0 must find one (*verify*).
+  - The driver tests only that a plan field is present. It does not compare the value, and the app does not store it.
+- **(e) Credential states.** The core finds the state of each provider with the no-turn check, with the route variables removed. The states are:
+  - Subscription login present: the agent runs on it. The core removes the route variables.
+  - Login needed: a login was present and is now expired or logged out, or a turn fails with a login error. The app tells the user to log in and gives the command. It does not start a turn. This is not the missing-key error. The CLIs do not tell "never logged in" apart from "logged out", so the app also uses this state when it cannot tell.
+  - No subscription login, API key present: the agent runs on the key. The core keeps the key variables of that provider. The app shows the route as API key. This is not an error.
+  - No subscription login and no API key: an error. The app shows it to the user and names the two ways to fix it.
+  - A missing API key is an error only in the last state.
+- **(f) Open question: macOS Keychain.** Can the child processes of a GUI-launched app read a login that the CLI stores in the macOS Keychain? vibe-code gives no evidence. Its recorded output is from Linux, where the login is a file. On macOS, Claude Code keeps the login in the Keychain and Codex keeps it in `~/.codex/auth.json` (#32, from a terminal). *verify* in M0, from a real app bundle (#33).
 
 ### Deferred: Windows and WSL
 
@@ -275,7 +282,7 @@ Cells marked *verify* are the coding agent's first job in milestone 0. The rest 
 | Trait need | Claude Code | Codex | ACP agents (Gemini CLI first) |
 | --- | --- | --- | --- |
 | Process | `claude -p --input-format stream-json --output-format stream-json --verbose`, kept open | `codex app-server`, JSON-RPC over stdio | The agent's ACP command, such as `gemini --acp`, JSON-RPC over stdio |
-| Start | First user message line on stdin. Session ID arrives in the init event. | `initialize`, `initialized`, then `thread/start` | `initialize`, then `session/new` with `cwd` and `mcpServers` |
+| Start | First user message line on stdin. The driver makes the session UUID and passes `--session-id`. The init event comes only after the first user message, and a long-lived process sends it again on each turn (#3). | `initialize`, `initialized`, then `thread/start` | `initialize`, then `session/new` with `cwd` and `mcpServers` |
 | Resume | `--resume <session-id>` | `thread/resume` | `session/resume` if the agent advertises `sessionCapabilities.resume`. Otherwise `session/load` if it advertises `loadSession`. |
 | List sessions | Scan the CLI's `.jsonl` transcript files. `--resume` accepts a session ID or a transcript path. | `thread/list` | `session/list` where offered. Otherwise paste an ID. |
 | Prompt | One JSON user message per line on stdin | `turn/start` with `threadId` and `input` | `session/prompt` |
@@ -287,13 +294,13 @@ Cells marked *verify* are the coding agent's first job in milestone 0. The rest 
 | Protocol card | `--append-system-prompt` | First turn, or thread instructions. *verify* | `systemPrompt` in `session/new` if the agent advertises it. Otherwise the first turn. |
 | Permission requests | `--permission-mode` sets the baseline. `--permission-prompt-tool` points at a bus tool that blocks until the user answers. | Approval requests sent from server to client on the JSON-RPC stream | `session/request_permission` |
 | Context usage | Usage fields in result events | Token usage notifications. *verify name* | Where the agent reports it |
-| Subscription route | `apiKeySource` in the init event, and the windows in the `rate_limit_event`. *verify* | `planType` from `account/rateLimits/read`. *verify* | No signal is known. M0 must find one. *verify* |
+| Subscription route | The `account` object in the reply to the `initialize` control request. `claude auth status --json` with no turn (#32). | `account/read`: `account.type` (#32). | No signal is known. M0 must find one. *verify* |
 
 Known from vibe-code, to confirm. Each item is a *verify* for M0. See `docs/reference/vibe-code/`.
 
 - Claude prompts go on stdin, never in argv. A variadic flag such as `--tools` can take a positional prompt as one of its values.
-- The caller mints the Claude session UUID and passes it with `--session-id`. An ID is spent on the first attempt, also when that turn is killed. After that, use `--resume` with the same ID.
-- Judge a Claude turn by the result envelope (`is_error`, `subtype`), not by the exit code.
+- The caller mints the Claude session UUID and passes it with `--session-id`. Confirmed by #3, with one correction: an ID is spent when the CLI creates the transcript file, not on the first attempt. After that, use `--resume` with the same ID.
+- Judge a Claude turn by the result envelope, not by the exit code. Read `is_error` before `subtype`: a turn with no login has `"subtype":"success"` and `"is_error":true` (#3). Some failures have no `result` event: they are one line on stderr and exit code 1.
 - Context occupancy comes from the usage of the last assistant message, not from the result totals. The result totals are a sum of every request in the turn.
 - `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does.
 - `codex app-server` needs `clientInfo` in `initialize`. It uses newline-delimited JSON with no `jsonrpc` member.
@@ -811,7 +818,7 @@ The design depends on three vendor protocols that change often, so the largest r
 | Context usage is not reported uniformly | The automatic threshold needs a number. | Automatic compaction runs only where the driver reports usage. Elsewhere the control is manual. |
 | The moderator routes badly | Work goes to the wrong agent or to too many. | Every decision is visible and the human can re-route. Rooms can run with no moderator. |
 | Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement there is no API-key fallback, so a restriction blocks that provider. | Owner confirms per vendor and decides before M1. Section 2. |
-| A turn is billed to an API key without the user knowing | The CLIs prefer a key to a login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Section 5. |
+| A turn is billed to an API key without the user knowing | Claude Code and `codex exec` use a key in place of the login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Section 5. |
 | The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Read the login-shell environment at start. Test from a real app bundle, not from a terminal. Section 5. |
 | Orphaned processes | A crash could leave agents running and editing files. | Kill each agent's process group on exit, and run a startup sweep for child processes recorded in the database. The mechanism is a *verify* for M0. Section 5. |
 
