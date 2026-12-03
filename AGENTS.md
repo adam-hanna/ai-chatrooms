@@ -51,7 +51,7 @@ Run every command from the repository root. Pass `--manifest-path` to cargo inst
 | Write the TypeScript bindings again | `UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml bindings` |
 | Spike tests | `cargo test --manifest-path spikes/Cargo.toml` |
 
-Before you push, run the type check, the lint, both test suites, the Rust format check and the Rust lint. CI (`.github/workflows/ci.yml`) runs the same commands on macOS and Linux for each PR and each push to `develop`.
+Before you push, run the type check, the lint, both test suites, the Rust format check and the Rust lint. CI (`.github/workflows/ci.yml`) runs the same commands on macOS and Linux for each PR and each push to `develop`. CI does not run the spike tests: some of them test the host and fail on the CI runners.
 
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm tauri dev`. The default is `info`.
 
