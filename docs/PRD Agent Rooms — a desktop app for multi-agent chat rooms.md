@@ -313,7 +313,7 @@ Do not launch Claude with `--bare`. Bare mode does not use the subscription logi
 ### 6.3 Models and effort
 
 - Effort is one normalized setting in the app: `low`, `medium`, `high`, `max`. Each driver maps it to the provider's own values. The UI offers only the levels in `capabilities().effort_levels` for the chosen model.
-- Model lists come from the provider at runtime where it offers one, such as Codex `model/list`. For the others the list lives in an editable `providers.json` in the app data directory, never in Rust source, because model names change often. The Claude model list can possibly be read from the CLI with an `initialize` control request (*verify*, `docs/reference/vibe-code/claude.md` section 8). If that is true, Claude needs no hand-kept list.
+- Model lists come from the provider at runtime where it offers one, such as Codex `model/list`. For the others the list lives in an editable `providers.json` in the app data directory, never in Rust source, because model names change often. The Claude model list can possibly be read from the CLI with an `initialize` control request (*verify*, `docs/reference/vibe-code/claude-code.md` section 8). If that is true, Claude needs no hand-kept list.
 - `providers.json` also holds each provider's executable name, default arguments and, for ACP agents, the launch command. Adding an ACP agent is one new entry.
 
 ### 6.4 Permission presets
