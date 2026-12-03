@@ -43,7 +43,7 @@ These are measured in vibe-code or pinned by its tests. Confirm them on the curr
 - **Compact (PRD 6.2).** vibe-code recorded that `/compact` piped to `claude -p` is an ordinary user message and does nothing. The PRD sends `/compact` as a user message.
 - **Context usage (PRD 6.2).** The PRD reads usage fields in result events. vibe-code found that those totals overstate occupancy by a large factor.
 - **Session ID (PRD 6.2).** The PRD reads the Claude session ID from the init event. vibe-code mints it and passes `--session-id`.
-- **Bus tools (PRD 6.2).** The PRD passes `--mcp-config <json>`. vibe-code passes a file with mode 0600, because argv is readable by other processes. The bus URL holds the member token.
+- **Bus tools (PRD 6.2).** Resolved. The PRD now follows vibe-code: `--strict-mcp-config`, and the config in a file with mode 0600, because argv is readable by other processes and the bus URL holds the member token.
 - **Live `/model` and `/effort` (PRD 6.2).** If `/compact` does nothing as a user message, these slash commands are also in doubt. vibe-code has no direct evidence.
 - **Effort levels (PRD 6.3).** vibe-code passes `low`, `medium`, `high`, `xhigh` and `max` to both CLIs. The PRD has four levels.
 - **Codex sandbox on resume.** vibe-code holds two notes that conflict. See codex.md section 5.

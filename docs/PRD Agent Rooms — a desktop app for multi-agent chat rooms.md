@@ -100,7 +100,7 @@ This covers two agents the user has been coordinating by hand in terminals.
 
 1. The user clicks Add agent, then Existing session, and picks the provider.
 2. The app lists that provider's recent sessions with first prompt, working directory and last-active time, filtered to the room's repo path. The user can also paste a session ID.
-3. The app tells the user to exit that session in the terminal, and the user confirms.
+3. The app tells the user to exit that session in the terminal, and that the session will not have its own MCP servers in the room (section 6.2). The user confirms.
 4. The supervisor resumes the session through the driver, attaches the bus tools, and sends the protocol card as the session's next turn.
 5. The agent appears in the room with its earlier context intact.
 
@@ -283,7 +283,7 @@ Cells marked *verify* are the coding agent's first job in milestone 0. The rest 
 | Interrupt | SIGINT, or the SDK's interrupt control request. Feature-detect from `capabilities` in the `system/init` event. *verify* | `turn/interrupt` | `session/cancel` |
 | Compact | Send `/compact <what to keep>` as a user message. *verify*: vibe-code recorded that `/compact` piped to `claude -p` is treated as an ordinary user message and does nothing. If that is also true for stream-json input, the driver reports `compact: false` and uses restart with handoff (section 8.5). | `thread/compact/start` | Send the agent's own compact command if it lists one. Otherwise Unsupported. |
 | Model and effort | Launch flags at start. On a live session, `/model <name>` and `/effort <level>` sent as a prompt. | `model` on `thread/start`, `effort` on `turn/start`. `model/list` returns each model's effort options. | Session config options where the agent exposes them. Otherwise launch settings. |
-| Bus tools | `--mcp-config <json>` | Codex MCP server config. Per-thread override *verify*. | `mcpServers` in `session/new`. Over HTTP only if the agent advertises `mcpCapabilities.http`. Otherwise through the stdio proxy in section 9. |
+| Bus tools | `--strict-mcp-config` with `--mcp-config <file>`. The file holds only the `room` server, has mode 0600 and is deleted when the process exits. | Codex MCP server config. Per-thread override *verify*. Disable the user's other servers, *verify* (`docs/reference/vibe-code/codex.md` section 4). | `mcpServers` in `session/new`. Over HTTP only if the agent advertises `mcpCapabilities.http`. Otherwise through the stdio proxy in section 9. |
 | Protocol card | `--append-system-prompt` | First turn, or thread instructions. *verify* | `systemPrompt` in `session/new` if the agent advertises it. Otherwise the first turn. |
 | Permission requests | `--permission-mode` sets the baseline. `--permission-prompt-tool` points at a bus tool that blocks until the user answers. | Approval requests sent from server to client on the JSON-RPC stream | `session/request_permission` |
 | Context usage | Usage fields in result events | Token usage notifications. *verify name* | Where the agent reports it |
@@ -308,7 +308,9 @@ M0 decides the shape of each driver. There are three candidate shapes for the Cl
 
 An option is acceptable only if M0 proves that it runs on the subscription login.
 
-Do not launch Claude with `--bare`. Bare mode does not use the subscription login. Without it, a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would, which is what an adopted session expects.
+Do not launch Claude with `--bare`. Bare mode does not use the subscription login. Without it, a headless session loads the project's hooks and `CLAUDE.md` as an interactive session would, which is what an adopted session expects.
+
+An agent reaches one MCP server only: the bus. The app does not load the MCP servers that the user configured for their own use (`~/.claude.json`, `.mcp.json`, Codex `config.toml`, claude.ai connectors). Without this rule, every agent in every room can reach each of those servers, for example a mailbox or a GitHub token. The Claude driver always passes `--strict-mcp-config`. The config goes in a file and not in argv, because the bus URL holds the member token and other processes can read argv. The Codex and ACP drivers must do the equivalent, and M0 finds the mechanism. An adopted session loses the MCP servers it had in the terminal, and the F3 confirmation step tells the user. Per-agent grants of the user's servers are not part of v1.
 
 ### 6.3 Models and effort
 
@@ -762,6 +764,7 @@ The app runs code-writing agents with the user's own permissions, so the require
 
 - **Local only.** The bus server binds to loopback on a random port. A request with an unknown token gets a 404. No CORS headers are sent.
 - **Identity.** `from` is always derived from the token. No tool accepts a sender name.
+- **MCP isolation.** An agent can reach the bus MCP server and no other. The user's own MCP servers are not loaded (section 6.2).
 - **Messages are untrusted input.** An agent that read a hostile web page or file can pass instructions to others through the room. Every message in a turn input is labelled with its sender, and human messages are labelled as the human's. An agent's permission preset is never changed by a message.
 - **Full auto is visible.** An agent on Full auto carries a warning badge in the members panel and the timeline.
 - **Rendering.** Agent markdown is sanitized. Raw HTML is dropped, remote images are not loaded, and links open in the system browser after a confirmation.

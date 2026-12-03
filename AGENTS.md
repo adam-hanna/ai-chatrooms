@@ -53,6 +53,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default (PRD 5, "Agent process environment").
 - Never launch Claude with `--bare` (PRD 6.2).
+- An agent reaches the bus MCP server and no other. Do not load the user's own MCP servers. The Claude driver always passes `--strict-mcp-config` (PRD 6.2).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
 
 ## Process
