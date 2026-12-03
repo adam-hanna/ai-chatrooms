@@ -1,0 +1,32 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "note": "Recorded by spike #9 on 2026-12-03 from the harness log. Scrubbed: home directory, temporary directory, email, account ID, installation ID, host name, rate-limit credit IDs. planType is set to plus. The bus tokens are test tokens of a server that lived for one step. The event structure is unchanged. The result of config/read is replaced by a stub, because the real result holds the full configuration of the user.",
+  "program": "codex",
+  "args": [
+    "app-server"
+  ],
+  "cwd": "/tmp/TMPDIR/agentrooms-spike9-attach-1796335923507",
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "process_events": [
+    {
+      "event": "kill"
+    },
+    {
+      "event": "exit",
+      "status": "signal: 9 (SIGKILL)"
+    }
+  ]
+}

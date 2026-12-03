@@ -176,6 +176,47 @@ The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To 
 
 To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
 
+## Run the Codex bus attach spike (#9)
+
+`spike-codex-9` is the spike for issue #9: bus attach, MCP isolation and the protocol card on Codex. The results are in `docs/drivers.md`, "Bus attach, MCP isolation and protocol card (#9)".
+
+Rules:
+
+- Run `cargo build` first. The spike starts `target/debug/mcp-test-server` as the stand-in for the bus MCP server. Each run uses a random port and the test tokens `spike9-<label>`.
+- The spike never changes `~/.codex`. It prints if your `config.toml` is the same before and after a step. It never calls `config/value/write`.
+- A step that needs marker MCP servers in a user configuration uses a throwaway `CODEX_HOME` with no login. Such a step spends no turn.
+- Each agent runs in a new directory with `git init` below the temporary directory of the system, with the `read-only` sandbox.
+- The harness removes `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process. Each app-server step with a turn calls `account/read` first and stops if the account type is not `chatgpt`.
+- `--model <name>` selects the model. With no `--model`, the thread uses the default model of the CLI. The effort is `low` unless you pass `--effort`.
+- Each step writes logs to `logs/codex9-<step>-<time>.jsonl`. The call log of the test MCP server is `logs/codex9-calls-<time>.jsonl`.
+- Each step kills its child processes. Run `pgrep -lf "codex|mcp-test-server"` after the steps.
+
+Steps that spend no turn:
+
+| Command | What it does |
+| --- | --- |
+| `cargo run -p spike-codex --bin spike-codex-9 -- matrix` | Makes a throwaway `CODEX_HOME` with the marker servers `marker_user` (user level) and `marker_project` (trusted project). Tests each isolation candidate on `codex app-server` and on `codex exec`, `thread/resume`, `codex exec resume`, and the other attach forms. Prints a summary. About 2 minutes. The `codex exec` cases and one app-server turn fail with HTTP 401, because the throwaway home has no login. |
+| `... -- control` | With your login: `thread/start` with no mechanism, then with `features.apps=false`. Prints the MCP servers of each thread. It prints the name and the number of tools of a server, not the tools. |
+| `... -- attach --project-marker --no-isolation --no-turn` | Control for a trusted project with your login: the marker server starts. |
+
+Steps that spend real turns on your subscription:
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `... -- attach` | 1 | Attaches the test MCP server to a thread over HTTP with the isolation configuration. The agent calls `echo`. The spike accepts the approval request and prints the `mcpToolCall` items and the `DriverEvent` mapping. |
+| `... -- attach --tool-approval approve --transport stdio-env` | 1 | The same over a stdio proxy that reads the URL from a variable, with `default_tools_approval_mode = "approve"`. No approval request arrives. |
+| `... -- attach --approval never` | 1 | Shows that the tool call fails with `approvalPolicy: "never"` and no approval mode. |
+| `... -- two --approval never --tool-approval approve` | 2 | Two threads on one process, each with its own URL. Each agent calls `whoami`. |
+| `... -- card --approval never --tool-approval approve` | 5, and 1 compaction | Protocol card in `developerInstructions`, with an `AGENTS.md` file in the working directory: a later turn, kill and `thread/resume`, `thread/compact/start`, and a new card on `thread/resume`. |
+| `... -- card-compact --approval never --tool-approval approve` | 2, and 1 compaction | Start with the card, one turn, compaction, then the name question. Prints how many lines of the rollout file hold the card. |
+| `... -- card-compact --thread <id> --workdir <dir> ...` | 1, and 1 compaction | Resumes the thread of `card` with a new card, compacts, then asks the name. |
+| `... -- base` | 1 | The card in `baseInstructions`. |
+| `... -- exec --tool-approval approve` | 2 | `codex exec --ignore-user-config --disable apps` with the bus in `-c`, then `codex exec resume` with a stdio proxy and the URL in a variable. |
+
+`spike-codex-9` with no step prints all the options.
+
+The fixtures `fixtures/codex-0.158.0/*mcp*` come from the logs of these steps. `fixtures/codex-0.158.0/SPIKE-9.md` lists them and what was replaced.
+
 ## Start the test MCP server
 
 ### HTTP mode
