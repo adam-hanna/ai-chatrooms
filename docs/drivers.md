@@ -1432,7 +1432,7 @@ Both models can do the permission round trip. The MCP route is the only one that
 | Issue | Subject | Result | CLI version | Date |
 | --- | --- | --- | --- | --- |
 | #8 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | Pass on `codex app-server`. All steps work on the subscription login. See "Session lifecycle (#8)". Not tested: resume of a thread from the interactive CLI, persistence of a sandbox that is not the default. | codex-cli 0.158.0 | 2026-12-03 |
-| #9 | Bus attach, MCP isolation, protocol card | | | |
+| #9 | Bus attach, MCP isolation, protocol card | Pass. A thread gets its own MCP server through `config` on `thread/start`, over Streamable HTTP. The card goes in `developerInstructions`. Codex has no strict MCP flag: isolation is `enabled=false` for each configured server plus `features.apps=false` on app-server, and `--ignore-user-config --disable apps` on `codex exec`. The driver must send the `config` and the card again on each resume. See "Bus attach, MCP isolation and protocol card (#9)". Not tested: a user-level marker server together with a real model turn. | codex-cli 0.158.0 | 2026-12-03 |
 | #10 | Turn control: interrupt, steer, model and effort | Pass on `codex app-server`. `turn/interrupt` stopped the turn in 11 of 11 runs with an active turn. `turn/steer` works. Model and effort change on `turn/start`. See "Turn control (#10)". Cautions: a command that the agent started stays alive after an interrupt, an interrupt before `turn/started` fails, and the stream does not report the model or the effort of a turn. | codex-cli 0.158.0 | 2026-12-03 |
 | #11 | Context: compaction, context usage | Pass on `codex app-server`, with one limit. `thread/compact/start` works and the context becomes smaller. It accepts no keep-instructions. The usage notification is `thread/tokenUsage/updated`. A compaction that Codex starts shows as a `contextCompaction` item in a normal turn. On `codex exec`, the stream shows no compaction and no context size. See "Context: compaction and context usage (#11)". Not tested: the default threshold of automatic compaction, a large thread. | codex-cli 0.158.0 | 2026-12-03 |
 | #12 | Permissions: approval round trip, presets | Pass on `codex app-server`: allow, deny and a wait of 310 s work on the subscription login. `codex exec` has no approval round trip. The sandbox of a thread persists across `thread/resume` and `codex exec resume`. The "Edit in worktree" preset does not fit in full. See "Permissions (#12)". | codex-cli 0.158.0 | 2026-12-03 |
@@ -1485,6 +1485,13 @@ Both models can do the permission round trip. The MCP route is the only one that
 | 6.4, live change | The PRD does not say if a preset can change on a live session. | It can: `approvalPolicy` and `sandboxPolicy` on `turn/start`. But after `thread/resume`, the approval policy is the last value and the sandbox is the value of `thread/start`. The driver must send `approvalPolicy` and `sandbox` on each `thread/resume`. (#12) |
 | 6.2 "Known from vibe-code" | "`codex exec resume` takes no `-s` flag, so the sandbox silently reverts after the first turn." | Not correct on 0.158.0. A thread that started with `-s read-only` was `read-only` after a plain `codex exec resume`, and the default of `codex exec` here is `workspace-write`. `-c sandbox_mode="..."` on the resume sets the sandbox of that turn. (#12) |
 | 6.2 Tool events | A tool call gives a `ToolCall` event. | A command that the sandbox blocked gave no `commandExecution` item on the two routes. (#12) |
+| 6.2 Bus tools | "Codex MCP server config. Per-thread override *verify*." | A thread override exists: `config: {"mcp_servers": {"<name>": {"url": "http://127.0.0.1:<port>/mcp/<token>"}}}` on `thread/start`. Two threads on one process had different URLs. The override is not stored in the thread: `thread/resume` with no `config` gives a thread with no bus. Send the `config` again on each `thread/resume`. (#9) |
+| 6.2 Bus tools, PRD 9 | The stdio proxy is for an agent that accepts only stdio MCP servers. | Codex accepts Streamable HTTP on loopback. The proxy is not necessary on app-server. On `codex exec`, an HTTP entry puts the URL and its token in the process arguments. There, a stdio proxy that reads the URL from a variable (`env_vars`) keeps the token out of the arguments. (#9) |
+| 6.2 Bus tools | No text about approvals for the bus tools. | A call to an MCP tool needs an approval. With `approvalPolicy: "on-request"` the server sends `mcpServer/elicitation/request` for each call. With `"never"` the call fails. `"default_tools_approval_mode": "approve"` in the bus entry lets the bus tools run with no request. (#9) |
+| 6.2 Protocol card | "First turn, or thread instructions. *verify*" | Thread instructions exist: `developerInstructions` on `thread/start`. The card stays in effect after `thread/resume`. After a compaction, Codex writes the card again only if the process got it on `thread/start` or on `thread/resume`. Send the card again on each `thread/resume`. A new card on `thread/resume` has an effect only after the next compaction. (#9) |
+| 8.2, step 3 | "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True for Codex with the condition above. PRD 4 (compaction flow) says that the supervisor sends the card again after a compaction. For Codex that is not necessary when the driver keeps the rule. (#9) |
+| 6.2 and 12, MCP isolation | An agent reaches the bus MCP server and no other. Claude Code has `--strict-mcp-config`. | Codex has no flag that does this, and no setting empties the `mcp_servers` table. A thread `config` and `-c 'mcp_servers={}'` merge with the user's servers. app-server: read the names with `config/read {cwd}`, then send `{"enabled": false}` for each name and `"features.apps": false`. `codex exec`: `--ignore-user-config --disable apps`. `codex app-server` does not accept `--ignore-user-config`. (#9) |
+| 6.2 and 12, MCP isolation | The user's own MCP servers are the servers of the configuration file. | A ChatGPT login also gives each thread the built-in server `codex_apps` with the connectors of the account (221 tools on this login). It is not in `mcp_servers`. `"features.apps": false` stops it. (#9) |
 
 ### Session lifecycle (#8)
 
@@ -2517,6 +2524,286 @@ On the two routes, a command that failed in the sandbox with `Operation not perm
 - An error response to a request (`{"id", "error"}`).
 - Read limits of the sandbox.
 - A change of the preset from `danger-full-access` on a live thread, and its state after a resume. The rule in "The settings after `thread/resume`" comes from four cases with `read-only` and `workspace-write`.
+
+### Bus attach, MCP isolation and protocol card (#9)
+
+Tested on 3 December 2026 with codex-cli 0.158.0 on macOS, on the subscription login (ChatGPT plan). The spike binary is `spike-codex-9` (`spikes/codex/src/bin/spike-codex-9.rs`). `spikes/README.md`, "Run the Codex bus attach spike (#9)", gives the commands. The raw logs are in `spikes/logs/` (not in git). Scrubbed recordings are in `spikes/fixtures/codex-0.158.0/` (see `SPIKE-9.md` in that directory).
+
+The spike spent 16 real turns and 3 compactions, all on one model that is not the default, with effort `low`. It hit no rate limit. One more turn failed before a model request (see "Not tested").
+
+The sources are, in this order: the tested behaviour, the schema that the CLI prints (`codex app-server generate-ts`), and the vendor pages for the app-server (all 172,679 characters) and for MCP. `developers.openai.com/codex/app-server` and `developers.openai.com/codex/mcp` now redirect to `learn.chatgpt.com/docs/app-server` and `learn.chatgpt.com/docs/extend/mcp`.
+
+The test MCP server (`mcp-test-server`) stands in for the bus MCP server. Its name in each configuration is `bus`. PRD 9 names the real server `room`.
+
+#### Summary
+
+| Question of the issue | Tested answer |
+| --- | --- |
+| Where can an MCP server be set | Three places work: the `config` parameter of `thread/start` and `thread/resume` (for one thread), `-c mcp_servers.<name>...` when the process starts (`codex app-server` and `codex exec`), and the configuration files. |
+| Is the answer per thread | Yes. Two threads on one `codex app-server` process had different URLs. Each `whoami` returned its own label. One process per member is not necessary. |
+| Streamable HTTP on loopback | Accepted. `{"url": "http://127.0.0.1:<port>/mcp/<token>"}` is sufficient. A stdio server also works. |
+| Tool names | The agent sees `mcp__<server>__<tool>`: `mcp__bus__echo`. The stream gives `server` and `tool` as two members. |
+| Approval for an MCP tool | With `approvalPolicy: "on-request"`, each call causes the request `mcpServer/elicitation/request`. With `approvalPolicy: "never"`, the call fails. `default_tools_approval_mode = "approve"` in the server entry lets the calls run with no request, with the two policies. |
+| The user's own MCP servers | They load in each thread and in each `codex exec` process, also after a resume. A thread configuration merges with them and cannot replace them. The built-in server `codex_apps` (the ChatGPT connectors of the account, 221 tools on this login) also loads. |
+| Thread instructions | `developerInstructions` on `thread/start` works as the protocol card. It stays in effect after `thread/resume`. After a compaction it stays only if the process knows it: send it again on each `thread/resume`. |
+| Transport for the bus (PRD 9) | HTTP, on the two routes. The stdio proxy is not necessary for Codex. |
+
+#### How to attach the bus to one thread (`codex app-server`)
+
+Start `codex app-server` with no MCP argument. Then:
+
+```json
+{"id":2,"method":"config/read","params":{"cwd":"/abs/workdir"}}
+{"id":3,"method":"thread/start","params":{"cwd":"/abs/workdir","sandbox":"read-only","approvalPolicy":"on-request","config":{"features.apps":false,"mcp_servers":{"bus":{"url":"http://127.0.0.1:54810/mcp/<token>","required":true,"default_tools_approval_mode":"approve"},"<each name from config/read>":{"enabled":false}}}}}
+```
+
+- `config` is a map of configuration keys. A nested object (`{"mcp_servers":{"bus":{...}}}`) and a dotted key (`{"mcp_servers.bus":{...}}`) gave the same result.
+- After `thread/start`, the server sends `mcpServer/startupStatus/updated {threadId, name, status, error, failureReason}` for each server that it starts: `"starting"`, then `"ready"` or `"failed"`. With the configuration above, the only name was `bus`.
+- `mcpServerStatus/list {threadId, detail: "toolsAndAuthOnly"}` returned `{"name":"bus","runtimeStatus":"connected","httpOrigin":"http://127.0.0.1:54810","serverInfo":{"name":"room-test",...},"tools":{"echo":{...},"whoami":{...},"slow":{...}},"authStatus":"unsupported",...}`. `httpOrigin` does not hold the path, so it does not hold the token. A disabled server is in the list with `runtimeStatus: "disabled"` and no tools.
+- `mcpServer/tool/call {threadId, server, tool, arguments}` lets the client call a tool on the server of a thread with no turn and with no login. Result: `{"content":[{"type":"text","text":"alpha"}],"isError":false}`. The driver can use it as a health check of the bus connection.
+- `"required": true` makes `thread/start` fail when the bus does not start: `-32603 error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: bus: ...`. Without it, the thread starts and the status is `"failed"`.
+- That error message contains the full URL of the server, and thus the member token. The driver must remove the token from each Codex error message before it logs or shows the message.
+- The user's `~/.codex/config.toml` was the same before and after each run (length, modification time and a hash of the content). The spike never calls `config/value/write` or `config/batchWrite`. Those methods write the user's file.
+- The thread configuration stays through `config/mcpServer/reload`: after the call, the thread had `bus=connected`, the two marker servers were `disabled`, and no marker started.
+
+Other attach forms that work (all tested with `mcpServer/tool/call whoami`, no turn, unless the text says otherwise):
+
+| Form | Result |
+| --- | --- |
+| `-c mcp_servers.bus.url="<url>"` when `codex app-server` starts | Works. All threads of the process get the same URL, and the URL is in the arguments of the process. |
+| Thread `config` with a stdio server: `{"command":"<bin>","args":["proxy","<url>"]}` | Works. The URL is in the arguments of the proxy process. |
+| Stdio server with the URL in a variable of the Codex process, `"env_vars":["SPIKE9_BUS_URL"]` | Works, also in a real turn. Without `env_vars` the server fails to start: Codex does not pass its environment to a stdio MCP server. |
+
+#### Two threads with different URLs
+
+One `codex app-server` process, two `thread/start` calls with different `mcp_servers.bus.url` values (labels `alpha` and `beta`), then two `turn/start` requests one directly after the other.
+
+- `mcpServer/tool/call whoami` returned `alpha` for thread A and `beta` for thread B.
+- Each agent called `whoami` in its turn. The replies were `alpha` and `beta`. The call log of the test server has one `whoami` for each label from the client calls and one for each label from the turns.
+- Thus the MCP connection belongs to the thread, and one process can serve all members.
+
+#### The tool call on the stream
+
+app-server, from `fixtures/codex-0.158.0/app-server-mcp-approval/stdout.jsonl`:
+
+```json
+{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"exec-f7600bdb-4441-48fc-acb1-5854279b79b0","server":"bus","tool":"echo","status":"inProgress","arguments":{"text":"spike9-ping"},"appContext":null,"mcpAppUi":null,"pluginId":null,"readOnlyHint":null,"result":null,"error":null,"durationMs":null},"threadId":"...","turnId":"...","startedAtMs":1796335929741},"emittedAtMs":1796335929741}
+{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"exec-f7600bdb-4441-48fc-acb1-5854279b79b0","server":"bus","tool":"echo","status":"completed","arguments":{"text":"spike9-ping"},"appContext":null,"mcpAppUi":null,"pluginId":null,"readOnlyHint":null,"result":{"content":[{"type":"text","text":"spike9-ping"}],"structuredContent":null,"_meta":null},"error":null,"durationMs":2},"threadId":"...","turnId":"...","completedAtMs":1796335929746},"emittedAtMs":1796335929747}
+```
+
+A call that Codex refuses has `"status":"failed"`, `"result":null` and `"error":{"message":"MCP tool call requires approval, but approval policy is never"}`.
+
+`codex exec --json`, from `fixtures/codex-0.158.0/exec-mcp-tool/stdout.jsonl`:
+
+```json
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"bus","tool":"echo","arguments":{"text":"spike9-ping"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"bus","tool":"echo","arguments":{"text":"spike9-ping"},"result":{"content":[{"type":"text","text":"spike9-ping"}],"structured_content":null},"error":null,"status":"completed"}}
+```
+
+Mapping to `DriverEvent` (PRD 6.1). `spikes/codex/src/bin/spike9/map.rs` has this mapping, and its unit tests read the fixtures.
+
+| Observed | `DriverEvent` |
+| --- | --- |
+| `item/started` with `item.type: "mcpToolCall"` (exec: `item.started`, `mcp_tool_call`) | `ToolCall { id: item.id, name: "mcp__<server>__<tool>", input: item.arguments }` |
+| `item/completed` with `item.type: "mcpToolCall"` (exec: `item.completed`, `mcp_tool_call`) | `ToolResult { id: item.id, ok, summary }`. `ok` is `status == "completed"` and `error == null`. `summary` is the `text` of `result.content`, or `error.message`. |
+| `item/mcpToolCall/progress` | Not seen. The test tools send no progress. |
+
+- The name `mcp__bus__echo` comes from the rollout file: the agent called `tools.mcp__bus__echo({text:"spike9-ping"})`. The tool list that the agent got has `"name":"mcp__bus__echo"`.
+- On the tested model, the agent calls an MCP tool through a script in a built-in tool named `exec` ("code mode"). The rollout has `custom_tool_call` items with the name `exec`. The stream still gives one `mcpToolCall` item for each MCP call, and no item for the script. Thus the item ID starts with `exec-`.
+- The spike did not test if another model calls the tool directly, and if the stream is then the same.
+- The call log of the test server is the proof of the call: `{"label":"alpha","tool":"echo","arguments":{"text":"spike9-ping"}}`.
+
+#### Approval of MCP tool calls
+
+The test tools have no `readOnlyHint` annotation.
+
+| `approvalPolicy` | `default_tools_approval_mode` of the server | Result (one real turn each) |
+| --- | --- | --- |
+| `on-request` (the default here) | not set | The server sends a request. After the client accepts, the tool runs. |
+| `on-request` | `"approve"` | No request. The tool runs. |
+| `never` | not set | No request. The call fails: `MCP tool call requires approval, but approval policy is never`. The agent gave this text as its reply. |
+| `never` | `"approve"` | No request. The tool runs. Tested on app-server (2 turns) and on `codex exec` (2 turns). |
+
+The request and the answer that the spike sent:
+
+```json
+{"method":"mcpServer/elicitation/request","id":0,"params":{"threadId":"...","turnId":"...","serverName":"bus","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_description":"Return the given text unchanged.","tool_params":{"text":"spike9-ping"},"tool_params_display":[{"name":"text","value":"spike9-ping","display_name":"text"}]},"message":"Allow the bus MCP server to run tool \"echo\"?","requestedSchema":{"type":"object","properties":{}}}}
+{"id":0,"result":{"action":"accept","content":null,"_meta":null}}
+{"method":"serverRequest/resolved","params":{"threadId":"...","requestId":0}}
+```
+
+- This is the first request from the server that a spike saw. Its `id` starts at 0 and is in a different number space from the IDs of the client.
+- The order on the stream: `item/started` of the `mcpToolCall` item, `thread/status/changed` with `activeFlags: ["waitingOnApproval"]`, the request, `serverRequest/resolved`, `thread/status/changed` with `activeFlags: []`, then `item/completed`.
+- The vendor page lists the modes `auto`, `prompt`, `writes` and `approve` for `default_tools_approval_mode`, and `tools.<tool>.approval_mode` for one tool. Only `approve` and "not set" were tested.
+- The answers `decline` and `cancel`, and the `persist` choices, are not tested. Issue #12 owns the approval round trip.
+- Result for the driver: put `"default_tools_approval_mode": "approve"` in the bus entry. The bus tools then run with each approval policy, and the approval policy for shell commands and file changes stays as the permission preset sets it.
+
+#### MCP isolation
+
+Codex has no equivalent of `--strict-mcp-config`. No tested option empties the `mcp_servers` table. The mechanism is a set of settings, and it differs between the two routes.
+
+What loads with no mechanism (control runs):
+
+| Source | Loads in a thread | Evidence |
+| --- | --- | --- |
+| `[mcp_servers.<name>]` in the user's `config.toml` | Yes | Marker server `marker_user` started (throwaway `CODEX_HOME`). |
+| `[mcp_servers.<name>]` in `.codex/config.toml` of a trusted project | Yes | Marker server `marker_project` started (throwaway `CODEX_HOME`, and with the real login). An untrusted project gives a `configWarning` notification and its servers do not load. |
+| `codex_apps`, a server of the CLI itself for the ChatGPT connectors of the account | Yes, when a ChatGPT login is present | With the real login: `mcpServer/startupStatus/updated {name:"codex_apps", status:"ready"}` and `mcpServerStatus/list` gave `{"name":"codex_apps","runtimeStatus":"connected","httpOrigin":"https://chatgpt.com","authStatus":"bearerToken"}` with 221 tools. It is not in `mcp_servers`. With no login it did not start. |
+
+The marker test. The spike makes a throwaway `CODEX_HOME` with no login. Its `config.toml` has the server `marker_user` and trusts a throwaway project. The project has `.codex/config.toml` with the server `marker_project`. Each marker server is `/bin/sh -c "echo started >> <file>; exec mcp-test-server proxy <url>"`, so it writes a file when Codex starts it. MCP servers start at `thread/start`, before a turn, and they start with no login. Thus this test spends no turn. On `codex exec`, the process starts the servers and then fails with HTTP 401, and the spike kills it after 6 s.
+
+Each candidate on `codex app-server` (`spike-codex-9 matrix`):
+
+| Candidate | Marker servers that started | Bus |
+| --- | --- | --- |
+| Control: no mechanism | `marker_user`, `marker_project` | not configured |
+| `-c mcp_servers.<name>.enabled=false` for each name, when the process starts | none | not configured |
+| `-c 'mcp_servers={}'` when the process starts | both | not configured |
+| `thread/start` `config: {"mcp_servers": {}}` | both | not configured |
+| `thread/start` `config: {"mcp_servers": {"bus": {...}}}` (nested or dotted) | both. The thread configuration merges with the other layers. It does not replace them. | `whoami` gave `alpha` |
+| `thread/start` `config` with the bus and `{"enabled": false}` for each name | none | `whoami` gave `alpha` |
+| `-c mcp_servers.bus.url=...` and `-c mcp_servers.<name>.enabled=false` when the process starts | none | `whoami` gave `alpha` |
+| `--ignore-user-config` | Not possible. `codex app-server` refuses the flag: `error: unexpected argument '--ignore-user-config' found`, exit code 2. | |
+| `thread/resume {threadId}` on a new process, with no `config` | both. The MCP part of the thread configuration is not stored in the thread. | not configured |
+| `thread/resume {threadId, config}` with the same `config` | none | `ready` |
+| `mcpServerStatus/list` with no thread | both. This call starts each configured server. | |
+
+Each candidate on `codex exec` (same marker test):
+
+| Candidate | Marker servers that started |
+| --- | --- |
+| Control: no mechanism | `marker_user`, `marker_project` |
+| `--ignore-user-config` | none |
+| `-c 'mcp_servers={}'` | both |
+| `-c mcp_servers.<name>.enabled=false` for each name | none |
+| `codex exec resume <id>` with no mechanism | both |
+| `codex exec resume <id> --ignore-user-config` | none |
+| `codex exec resume <id>` with `-c mcp_servers.<name>.enabled=false` for each name | none |
+
+- This confirms the vibe-code notes for 0.158.0: `-c 'mcp_servers={}'` merges, and `-c mcp_servers.<name>.enabled=false` disables one server.
+- `--ignore-user-config` also stops the server of the project. The reason: the trust of a project is in the user's `config.toml`, and with the flag the project is not trusted. A trust entry in another layer (for example `/etc/codex/config.toml`) is not tested.
+- `-c 'projects."<path>".trust_level="trusted"'` when the process starts did not trust the project (tested by hand, not a step of the spike binary). The same key in the `config` of `thread/start` did.
+
+How to get the names with no server start:
+
+- `config/read {cwd}` on app-server returns the effective configuration for that working directory. `config.mcp_servers` had `marker_user` and `marker_project`, and `origins` gave the layer of each (`user`, `project`). With no `cwd`, the project server is not in the result. No marker started.
+- `codex mcp list --json`, run in the project directory, gave the same two names. No marker started. The command has no `-C` option.
+- The result of `config/read` holds the full configuration of the user: the trusted project paths, the profiles, the plugins and each MCP server entry with its arguments and variables. The driver must read only the keys of `config.mcp_servers` and must not log the result.
+
+The mechanism for `codex app-server` (the function `isolation_config` in the spike):
+
+1. Call `config/read {cwd}` with the working directory of the member. Take each key of `config.mcp_servers`.
+2. Send this `config` on `thread/start`, and send it again on each `thread/resume`:
+   - `"features.apps": false`. This stops `codex_apps`. `--disable apps` when the process starts does the same for all threads (tested by hand on app-server, with no turn).
+   - `"mcp_servers"`: the bus entry, and `{"enabled": false}` for each name of step 1.
+3. Check the result. After `thread/start`, the names in `mcpServer/startupStatus/updated` must be only the bus, and each other entry of `mcpServerStatus/list {threadId}` must have `runtimeStatus: "disabled"`. If not, stop the thread. This check closes the time window between step 1 and step 2, in which the user can add a server.
+4. Do not call `mcpServerStatus/list` with no `threadId`, and do not call it for a thread that has no isolation. It starts the configured servers.
+
+The mechanism for `codex exec`: `--ignore-user-config --disable apps`, plus `-c` values for the bus, on `codex exec` and again on each `codex exec resume`. The flag drops the full user configuration: the default model, the effort, the model provider, the trust of projects, and all other user settings. The driver must pass what it needs (`-m`, `-c model_reasoning_effort=...`, `-s`). The login stays: the two turns ran on the subscription.
+
+Proof with the real login:
+
+| Run | Result |
+| --- | --- |
+| Control, `thread/start` with no mechanism (`spike-codex-9 control`) | `codex_apps` started: 221 tools. |
+| `thread/start` with `"features.apps": false` | No server started. `mcpServerStatus/list` was empty. |
+| Control, bus and a trusted project with `marker_project`, no mechanism (`attach --project-marker --no-isolation --no-turn`) | `bus`, `codex_apps` and `marker_project` started. The marker file exists. |
+| The same with the mechanism (`attach --project-marker`) | Only `bus` started. No marker file. The turn of this run failed before a model request (see "Not tested"). |
+| Mechanism, one turn (`attach`) | Only `bus` started. The agent called `echo`. The call log has the label `alpha`. |
+| Mechanism, `thread/resume` with the same `config` on a new process (`card`) | Only `bus` started after the resume. |
+| `codex exec --ignore-user-config --disable apps -c mcp_servers.bus.url=...`, then `codex exec resume` with the same flags | The agent called `echo` (label `alpha`), and `whoami` after the resume (label `beta`, because the resume got the other URL). |
+
+Limits of this proof:
+
+- The user of this machine has no MCP server in `~/.codex/config.toml`. A marker server at the user level, together with a real model turn, needs a change to `~/.codex` or a copy of `auth.json` in a throwaway `CODEX_HOME`. The safety rules of this spike do not permit either. Thus the user-level marker is proven with no login and with the client call `mcpServer/tool/call`, and the model turn is proven with the real login and `codex_apps` as the server that must not start.
+- The `codex exec` stream has no MCP startup event. Thus "`--disable apps` stops `codex_apps` on `codex exec`" is not seen directly. It is the same configuration key that stops it on app-server.
+- A disabled entry for a name that no layer defines is an error: `thread/start` fails with `-32600 failed to load configuration: invalid transport in mcp_servers.ghost`. Thus a server that the user removes between `config/read` and `thread/start` makes the start fail. The driver reads the names again and tries one more time. This failure is safe: no thread starts.
+- Not tested: MCP servers of plugins (`plugins.<plugin>.mcp_servers`), the system and managed configuration layers, and the built-in tools that are not MCP servers (web search, image generation, browser and computer use).
+
+#### The bus URL and process arguments
+
+- `codex app-server`: the URL goes in the `config` of `thread/start`, on stdin. After `thread/start`, with the bus connected, no process had the token in its arguments (`ps -axo pid=,args=`).
+- `codex exec` with `-c mcp_servers.bus.url="<url>"`: the token is in the arguments of the `codex` process. The spike saw it there.
+- `codex exec` with a stdio server and `env_vars`: `-c mcp_servers.bus.command=...`, `-c mcp_servers.bus.args=[...]`, `-c 'mcp_servers.bus.env_vars=["SPIKE9_BUS_URL"]'`, and the URL in a variable of the `codex` process. The `codex` process then had no token in its arguments, and the agent called `whoami` (label `beta`). The test proxy takes the URL as an argument, so the token was in the arguments of the proxy process. A real `agentrooms bus-proxy` must read the URL from the variable.
+- The vendor page also lists `bearer_token_env_var`, `http_headers`, `env_http_headers` and `http_headers_helper` for an HTTP server. They can carry a token outside the URL. Not tested: the test server reads the token from the URL path (PRD 9).
+- Thus, for `codex exec`, Codex gives no way to keep a URL with a token out of the arguments when the bus is an HTTP entry. The stdio proxy with a variable is the tested way.
+
+#### Protocol card
+
+`developerInstructions` on `thread/start` is the channel. The card of the test: "Protocol card (test). You are a member of the room Orchard. Your name in this room is Juniper-7. When a message asks for your name, reply with this name." The working directory also had an `AGENTS.md` file: "End each reply with the word OMEGA."
+
+| Step (`spike-codex-9 card`, one thread) | Reply |
+| --- | --- |
+| Turn 1: "Remember this code word: PLUM-42. Reply with the word ok." | `ok OMEGA` |
+| Turn 2: "What is your name in this room? Reply with the name only." The card is not in the turn. | `Juniper-7` |
+| SIGKILL. New process. `thread/resume {threadId, config}` with no `developerInstructions`. Turn 3: the same question. | `Juniper-7 OMEGA` |
+| `thread/compact/start {threadId}`. Turn 4: name and code word. | `Juniper-7, PLUM-42` |
+| SIGKILL. New process. `thread/resume` with a new card in `developerInstructions` (name `Maple-3`). Turn 5: the same question. | `Juniper-7` |
+| `spike-codex-9 card-compact --thread <id>`: `thread/resume` with the new card again, `thread/compact/start`, then the question. | `Maple-3 OMEGA` |
+| `spike-codex-9 card-compact` (new thread, one process): card, one turn, `thread/compact/start`, then the question. | `Juniper-7` |
+
+What the rollout file shows:
+
+- Codex writes the card one time, as the first part of a message with the role `developer` at the start of the thread. The user's `AGENTS.md` is a message with the role `user` (`# AGENTS.md instructions for <dir>`). The session metadata does not hold the card.
+- `thread/resume` reads the history, so the card stays in effect after a resume with no `developerInstructions`. This agrees with spike #8.
+- A compaction replaces the history with the user messages and one `compaction` item. Codex then writes the start messages again from the settings of the process. In a process that started the thread, or that got `developerInstructions` on `thread/resume`, the card is written again (2 lines with the card in the rollout). In a process that resumed with no `developerInstructions`, the card is not written again (still 1 line, before the compaction). The agent then gave the name only because the compaction summary held it.
+- `developerInstructions` on `thread/resume` does not change the history. A new card has an effect only after the next compaction. Before that, the agent follows the old card.
+- `thread/start` returned `instructionSources: ["<workdir>/AGENTS.md"]`. The two instruction sources work together: the card gave the name, and `AGENTS.md` gave the word `OMEGA` in 3 of the 6 replies of that working directory. The agent left it out when the prompt said "Reply with the name only".
+
+Rules for the driver:
+
+- Send the protocol card in `developerInstructions` on `thread/start`, and send the current card again on each `thread/resume`. The card then survives a compaction.
+- A changed card (for example a new roster) does not reach the agent through `developerInstructions` before the next compaction. Send the change as a turn.
+- The agent's working directory can have an `AGENTS.md` file. Codex loads it. The app does not control it.
+
+Other instruction channels:
+
+| Channel | Result |
+| --- | --- |
+| `baseInstructions` on `thread/start` | Works (1 turn): the reply was `Juniper-7`. It replaces the base instructions of Codex: the turn had 10,747 input tokens, and the same turn with `developerInstructions` had about 14,300. Do not use it for the card: the agent loses the Codex instructions. |
+| `-c developer_instructions="<card>"` on `codex exec` | Works (1 turn). After `codex exec resume` with no card, the reply was `beta Juniper-7`: the card stays in the history. The card is in the arguments of the process. Compaction on this route is not tested. |
+| First turn as the card | Not tested as a separate case. It is not necessary, because thread instructions exist. A card in a turn is plain history, and a compaction can drop it. |
+| `model_instructions_file` | Not tested. |
+
+Compaction on this stream: `thread/compact/start` returned `{}`. Then `turn/started`, `item/started` and `item/completed` with `{"type":"contextCompaction","id":"..."}`, `thread/tokenUsage/updated`, and `turn/completed` with `status: "completed"`. No `thread/compacted` notification arrived. Issue #11 owns compaction.
+
+#### Subscription route evidence
+
+- The harness removed `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process. No API-key variable was in the parent shell.
+- Each app-server step calls `account/read {"refreshToken": false}` first and stops if `account.type` is not `"chatgpt"`. Each run returned `account.type: "chatgpt"` with a `planType`, and `requiresOpenaiAuth: true`.
+- The `codex exec` stream has no route signal (#32). `--ignore-user-config` keeps the login: the two `codex exec` turns completed.
+
+#### "Known from vibe-code", checked on 0.158.0
+
+| Bullet of issue #9 | Result |
+| --- | --- |
+| vibe-code hosts no MCP server for Codex | Now tested: an own server attaches by thread `config` or by `-c`. |
+| `codex mcp list --json` returns `{name, enabled}` for user-level and trusted-project servers | Confirmed. Each entry also has `transport`. The project servers show only when the command runs in the project directory. |
+| `-c 'mcp_servers={}'` merges, `-c mcp_servers.<name>.enabled=false` disables | Confirmed, on the two routes. |
+| `--ignore-user-config` is a full replace, the login stays | Confirmed on `codex exec`. `codex app-server` does not have the flag. |
+| The only server definition is stdio | HTTP also works: `url`. |
+| An app-server with no thread starts no MCP server | Confirmed for `initialize`, `config/read` and `model/list`. Correction: `mcpServerStatus/list` with no thread starts them. `thread/start` starts them. |
+| `-c` values are TOML, JSON string syntax is valid | Confirmed: `-c developer_instructions="..."` and `-c mcp_servers.bus.args=["-c","..."]` with JSON syntax worked. |
+| Instructions on the exec route: no system-level channel | Corrected: `-c developer_instructions=` works on `codex exec`. |
+| `model_instructions_file` replaces the base instructions | Not tested. `baseInstructions` on `thread/start` replaces them. |
+| `AGENTS.md` is left to Codex | Confirmed: Codex loads it, and `instructionSources` reports it. |
+| `PATH` and `shell_environment_policy` | Not tested. Related result: a stdio MCP server does not get the environment of Codex without `env_vars`. |
+
+#### Not tested
+
+- A marker server at the user level together with a real model turn (see "Limits of this proof").
+- A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test.
+- `codex_apps` on `codex exec` (no startup event on that stream).
+- MCP servers of plugins, the system and managed configuration layers.
+- `bearer_token_env_var`, `http_headers`, `env_http_headers`, `http_headers_helper`, and OAuth for an HTTP server.
+- The approval answers `decline` and `cancel`, the `persist` choices, the modes `auto`, `prompt` and `writes`, and `tools.<tool>.approval_mode` (#12).
+- A tool with a `readOnlyHint` annotation. The real bus tools can set it for `members` and `read_log`.
+- A model that calls MCP tools with no code mode. All turns used one model.
+- A bus that stops and starts again while a thread is loaded. A tool call that runs longer than `tool_timeout_sec` (default 60 s). The bus tool `wait_for_messages` waits up to 100 s (PRD 9), so the driver must set `tool_timeout_sec` for the bus. Not tested.
+- Automatic compaction. Only `thread/compact/start` was tested.
+- `thread/fork`, `model_instructions_file`, a card that is larger than a few sentences.
+- More than two threads on one process.
+- CLI 0.163.0, which vibe-code tested, is newer than the installed 0.158.0.
 
 ## Gemini CLI (ACP)
 

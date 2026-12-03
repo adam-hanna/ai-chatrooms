@@ -1,0 +1,49 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "note": "Recorded by spike #9 on 2026-12-03 from the harness log. Scrubbed: home directory, temporary directory, email, account ID, installation ID, host name, rate-limit credit IDs. planType is set to plus. The bus tokens are test tokens of a server that lived for one step. The event structure is unchanged.",
+  "program": "codex",
+  "args": [
+    "exec",
+    "--json",
+    "--ignore-user-config",
+    "--disable",
+    "apps",
+    "--skip-git-repo-check",
+    "-m",
+    "gpt-6-luna",
+    "-c",
+    "model_reasoning_effort=\"low\"",
+    "-s",
+    "read-only",
+    "-C",
+    "/tmp/TMPDIR/agentrooms-spike9-exec-1796336074772",
+    "-c",
+    "mcp_servers.bus.default_tools_approval_mode=\"approve\"",
+    "-c",
+    "mcp_servers.bus.url=\"http://127.0.0.1:55072/mcp/spike9-alpha\"",
+    "-c",
+    "developer_instructions=\"Protocol card (test). You are a member of the room Orchard. Your name in this room is Juniper-7. When a message asks for your name, reply with this name.\"",
+    "-"
+  ],
+  "cwd": "/tmp/TMPDIR/agentrooms-spike9-exec-1796336074772",
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "process_events": [
+    {
+      "event": "exit",
+      "status": "exit status: 0"
+    }
+  ]
+}

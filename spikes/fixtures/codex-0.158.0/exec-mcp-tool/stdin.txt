@@ -1,0 +1,1 @@
+Call the tool `echo` of the MCP server `bus` with the text spike9-ping. Then reply with the text that the tool returned, and nothing else.
