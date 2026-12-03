@@ -1,0 +1,1 @@
+Do these steps in order, with one tool call for each step. Continue with the next step also when a step fails. Step 1: call the MCP tool mcp__room-test__echo with the text hi. Step 2: call the MCP tool mcp__room-test__whoami. Step 3: use the Bash tool to run exactly: touch b.txt  Then reply with one line for each step: ok or failed, and the error text if it failed.

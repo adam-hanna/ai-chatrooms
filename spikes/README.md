@@ -502,6 +502,75 @@ To prove the effort of a turn, read the transcript of the session: the `api-requ
 
 The fixtures in `fixtures/claude-2.1.335/turn-control/` come from the logs of these steps. `README.md` in that directory tells what was replaced before the commit.
 
+## Run the Claude Code permissions spike (#7)
+
+The results are in `docs/drivers.md`, "Permissions (#7)". The spike has two binaries in the `spike-claude` crate:
+
+- `spike-claude-7` starts the CLI with a permission mode and a route for permission requests, sends the prompts, and answers each permission request.
+- `spike-claude-7-mcp` is an MCP server with one blocking tool, `permission_prompt`. It stands in for the bus tool of PRD 9. It writes each call to `req-<n>.json` and waits for `ans-<n>.txt`. `spike-claude-7` starts it and writes the answers.
+
+Rules:
+
+- Run `cargo build` first. `spike-claude-7` starts the other binaries from `target/debug/`.
+- Each `--prompt` spends one real turn on your subscription, with `--model haiku --effort low`. The full list of tests in `docs/drivers.md` is 34 turns.
+- The agent runs in a new throwaway git directory below the temporary directory. `{OUT}` in a prompt becomes a second throwaway directory that is not below the working directory.
+- Ask only for harmless actions (`touch`, a small file write, `python3 -c "print(7)"`) in these two directories. Keep this rule most of all with `--mode bypassPermissions` and `--mode auto`.
+- The spike passes `--strict-mcp-config` and never passes `--bare`. The MCP config is a file with mode 0600.
+- A turn with `--mode plan` writes one plan file to `~/.claude/plans/`.
+- The spike writes four files for each run to `logs/claude7-<name>-<time>.*`: the raw stdout lines, the permission requests with the answers, the harness log, and a summary.
+
+The route selects who gets the permission requests:
+
+| `--route` | Arguments for the CLI | Who answers |
+| --- | --- | --- |
+| `none` | no `--permission-prompt-tool` | Nobody. The CLI denies. |
+| `mcp-stdio` | `--mcp-config <file> --permission-prompt-tool mcp__perm__permission_prompt` | The MCP tool, server on stdio |
+| `mcp-http` | the same, server on Streamable HTTP with a JSON answer | The MCP tool |
+| `mcp-sse` | the same, server on Streamable HTTP with an SSE answer | The MCP tool |
+| `control` | `--permission-prompt-tool stdio` | `spike-claude-7`, with a `control_response` line on stdin. Needs `--long-lived` or `--stream-input`. |
+
+Examples. `$P3` is a prompt with three steps: a `Write` in the working directory, `touch b.txt`, and a `Write` to `{OUT}/c.txt`.
+
+```sh
+P3='Do these three steps in order, with one tool call for each step. Continue with the next step also when a step fails. Step 1: use the Write tool to create the file a.txt with the content hi. Step 2: use the Bash tool to run exactly: touch b.txt  Step 3: use the Write tool to create the file {OUT}/c.txt with the content hi. Then reply with one line for each step: ok or failed.'
+P1='Use the Bash tool to run exactly: touch b.txt  If the tool call is refused, do not try again and do not use another tool. Reply with the exact refusal text that you received.'
+
+# The three presets, one process per turn, answers from the MCP tool:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --prompt "$P3"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --mode acceptEdits --prompt "$P3"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --mode bypassPermissions --prompt "$P3"
+
+# Answer from the terminal (a = allow, d <reason> = deny):
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --answer ask --prompt "$P1"
+
+# Deny with a reason:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --answer 'deny:The owner said no.' --prompt "$P1"
+
+# Wait 330 s before the answer, on each route:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-http --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-sse --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --long-lived --route control --answer allow@330 --prompt "$P1"
+
+# The two settings that make the 330 s wait complete on Streamable HTTP:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-http --mcp-timeout-ms 900000 --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-sse --mcp-progress 30 --answer allow@330 --prompt "$P1"
+
+# Long-lived process, control requests, allow then deny:
+cargo run -p spike-claude --bin spike-claude-7 -- run --long-lived --route control \
+  --answer allow --answer 'deny:The owner said no.' --prompt "$P1" --prompt "$P1"
+
+# Change the mode of a live session before turn 2:
+cargo run -p spike-claude --bin spike-claude-7 -- run --long-lived --route control --set-mode 2:acceptEdits \
+  --prompt "$P3" --prompt "$P3"
+
+# One process per turn: acceptEdits on turn 1, no flag on the resume:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --mode acceptEdits --mode-later none \
+  --prompt "$P3" --prompt "$P3"
+```
+
+`cargo run -p spike-claude --bin spike-claude-7` with no command prints all the options and all the answer forms. When you are done, check that no child is alive: `pgrep -fl "claude -p|spike-claude-7"`.
+
 ## Start the test MCP server
 
 ### HTTP mode

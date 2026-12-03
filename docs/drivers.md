@@ -30,7 +30,7 @@ The spike code and its README are in `spikes/`.
 | #4 | Bus attach, MCP isolation, protocol card | Done. `--strict-mcp-config --mcp-config <file>` attaches only the `room` server, and `--allowedTools mcp__room` lets its tools run with no request. `--append-system-prompt` gives the card: pass it on each start. Plan mode refuses MCP tools. See "Bus attach, MCP isolation and protocol card (#4)". | 2.1.335 | 3 Dec 2026 |
 | #5 | Turn control: interrupt, steer, model and effort | Done. The raw stream protocol is sufficient: the `interrupt` control request stopped 10 of 10 turns and kept the process, a second user message steers at the next tool boundary, and `set_model` and `apply_flag_settings` change model and effort with no turn. SIGINT also stops the turn, but the process exits. See "Turn control (#5)". | 2.1.335 | 3 Dec 2026 |
 | #6 | Context: compaction, context usage | Done. `/compact <what to keep>` as a user message works in both process models. `system/compact_boundary` reports each compaction, with `trigger` `manual` or `auto` and the token counts. Context usage comes from the stream and from the control request `get_context_usage`. See "Context: compaction and context usage (#6)". | 2.1.335 | 3 Dec 2026 |
-| #7 | Permissions: request round trip, presets | | | |
+| #7 | Permissions: request round trip, presets | Done. The round trip works in both process models, by an MCP tool and by control requests on stdio. A wait of 330 s completes on the control route and on a stdio MCP server. On a Streamable HTTP MCP server it fails with the default settings and completes with a per-server `timeout` or with progress notifications. `acceptEdits` allows more than the "Edit in worktree" preset of PRD 6.4. See "Permissions (#7)". | 2.1.335 | 3 Dec 2026 |
 
 ### Capabilities (PRD 6.1)
 
@@ -43,7 +43,7 @@ The spike code and its README are in `spikes/`.
 | `set_model_live` | `true` on the long-lived process (#5). With one process per turn, new flags on the next `--resume` give the same effect. | `{"subtype":"set_model","model":"sonnet"}` and `{"subtype":"apply_flag_settings","settings":{"effortLevel":"medium"}}` changed the model and the effort with no turn. The next turn ran on `claude-sonnet-5-5` with effort `medium` (`assistant` `message.model`, `get_settings`, transcript). |
 | `effort_levels` | `low`, `medium`, `high`, `max`, with the same names in the CLI. The CLI has one more level, `xhigh`. The levels of each model come from `models[].supportedEffortLevels` in the `initialize` reply: two older models have no `xhigh`, and one model has no effort setting. (#5) | `--effort <level>` at launch. Real turns ran with `low`, `medium` and `high`. `max` was set and read back with no turn. `xhigh` was not tested. |
 | `reports_context_usage` | `true` (#6) | After each turn: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of the last `assistant` event, and `modelUsage.<model>.contextWindow` on the `result`. The control request `get_context_usage` (long-lived process) and the prompt `/context` gave the same token count. The window is not known before the first `result`, and the provider compacts earlier than the model window (see #6). |
-| `permission_requests` | | |
+| `permission_requests` | `true` (#7), in both process models. | A request arrived with the tool name and the exact input. An allow answer ran the action. A deny answer stopped it, and the reason reached the agent. Tested through `--permission-prompt-tool mcp__<server>__<tool>` (works with stdin closed) and through `--permission-prompt-tool stdio` (`can_use_tool` control requests, needs stdin open). |
 
 ### Differences from the PRD
 
@@ -80,6 +80,15 @@ The spike code and its README are in `spikes/`.
 | 6.3 Models | "The Claude model list can possibly be read from the CLI with an `initialize` control request (*verify*)" | True. The reply has `models[]` for the login, with `supportedEffortLevels` for each model, in about 0.2 s and with no turn. It is usable at runtime in the long-lived model. It is not a documented interface: keep `providers.json` as the fallback. (#5) |
 | 6.3 Effort | "`low`, `medium`, `high`, `max`" | The CLI has a fifth level, `xhigh`, between `high` and `max`. The four normalized levels map to the same names. (#5) |
 | 6.2, "Known from vibe-code" | "`init.model` can differ from the model that answers" | Not seen on 2.1.335. One trap: `result.modelUsage` holds all models of the session. Use `assistant` `message.model` or `model_usage_since_last_result` for the active model. (#5) |
+| 6.2 Permission requests | "`--permission-prompt-tool` points at a bus tool that blocks until the user answers." | Confirmed, with limits. `claude --help` of 2.1.335 does not show the flag, but the flag works and the vendor CLI reference documents it. The value is `mcp__<server>__<tool>`. A tool on a stdio MCP server can block for 330 s. A tool on a Streamable HTTP server cannot with the default settings: a silent JSON answer fails after 60 s, and an SSE answer fails after 300 s with no progress. Each of two settings made a 330 s wait complete: `"timeout": <ms>` in the server entry of the MCP config, or `notifications/progress` on the SSE answer. The bus is an HTTP server (PRD 9), so the bus tool needs one of them, or the stdio proxy, or the route below. (#7) |
+| 6.2 Permission requests | Only the MCP tool is named. | A second route exists and is tested: `--permission-prompt-tool stdio`. The CLI then writes a `control_request` with `subtype: "can_use_tool"` on stdout, and the driver answers with a `control_response` on stdin. It needs `--input-format stream-json` with stdin open. It needs no MCP tool and no bus call, it waited 330 s, and its request holds more data (`permission_suggestions`, `blocked_path`, `decision_reason`, `description`). (#7) |
+| 6.2 Permission requests | "`--permission-mode` sets the baseline." | Confirmed. The mode is not stored in the session: a `--resume` with no flag starts in `default`. Pass the flag on each process start. A long-lived process accepts a change between turns: control request `set_permission_mode`. A change to `bypassPermissions` works only when the process started with `--allow-dangerously-skip-permissions` (or in bypass mode). (#7) |
+| 6.4 Ask | "Every file edit and command asks the user." | Not each command. Read-only commands such as `ls` run with no request. A call of an MCP tool, the bus tools included, also causes a request unless `--allowedTools` names the tool. With no route for requests, nothing asks: the CLI denies each action. (#7) |
+| 6.4 Edit in worktree | "Edits inside the agent's working directory are allowed. Commands and anything outside ask." | `acceptEdits` also allows some shell commands on paths in the working directory with no request. Tested: `touch b.txt` and `rm a.txt`. The vendor page lists `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed`. Other commands (`python3 -c ...`) and each path outside the working directory cause a request. Thus an agent in this preset can delete files in its working directory with no request. (#7) |
+| 6.4 Full auto | "Nothing asks." | Confirmed for a file write in and outside the working directory and for a shell command. The vendor page says that some actions still end in a prompt or a denial in this mode (critical-path removals, explicit ask rules). Not tested. (#7) |
+| 4, F6 | "Always allow this for this agent" | The allow answer can carry the rule: `updatedPermissions` with `destination: "session"` works on both routes. The rule lives in the process only. After `--resume` in a new process the CLI asks again. With one process per turn, the app must keep the rule itself and pass it again (for example as `--allowedTools`), or answer the request itself. (#7) |
+| 4, F6 | "Deny with a reason" | The reason reaches the agent as the text of the tool result. With `"interrupt": true` in the deny answer, the turn stops and the reason does not reach the agent. (#7) |
+| 9 `permission_prompt` | "Parameters: as the Claude CLI defines for its permission prompt tool" | The CLI calls the tool with `{"tool_name": string, "input": object, "tool_use_id": string}`. The tool must return one text block that holds JSON: `{"behavior":"allow","updatedInput":{...}}` or `{"behavior":"deny","message":"..."}`. See "Permissions (#7)" for the optional members. (#7) |
 
 ### Session lifecycle (#3)
 
@@ -1192,6 +1201,232 @@ A third shape is possible and was not tested as a full session model: one proces
 #### Fixtures
 
 `spikes/fixtures/claude-2.1.335/turn-control/` holds nine recorded runs, each with `stdin.jsonl`, `stdout.jsonl`, `timeline.jsonl` and `meta.json`. `README.md` in that directory lists them and tells what was replaced.
+
+### Permissions (#7)
+
+Tested on 3 Dec 2026 with Claude Code 2.1.335 on macOS, on a Claude subscription login. The spike binaries are `spike-claude-7` and `spike-claude-7-mcp` in `spikes/claude/src/bin/`. `spikes/README.md` tells how to run each test. The raw logs are in `spikes/logs/` (not in git). Scrubbed recordings are in `spikes/fixtures/claude-2.1.335/permissions/`. The spike spent 34 real turns, all with `--model haiku --effort low`.
+
+#### Conditions of each run
+
+- **Subscription login.** The harness removed the API-key variables from each child. None was set in the shell. In each of the 34 turns, `system/init` had `"apiKeySource":"none"` and `"served_by_anthropic":true`, and `result.modelUsage.<model>` had `"provider":"firstParty","costBasis":"list"`. `claude auth status --json` gave `"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"` and a `subscriptionType`. The spike hit no rate limit.
+- **Nested session.** The spike ran inside a Claude Code session and removed the nested-session variables from each child, as spike #3 did. No run started from a GUI app (#33).
+- **Working directory.** Each agent ran in a new `git init` directory below `$TMPDIR`. A second throwaway directory, not below the first, was the "outside" target. Each action that a prompt asked for was harmless: `touch`, `rm` of a file that the same turn made, `python3 -c "print(7)"`, `ls`, a `Write` of a file with the content `hi`.
+- **Arguments on each run.** `-p --output-format stream-json --verbose --strict-mcp-config`, no `--bare`. The prompt was on stdin.
+- **Settings of the user.** The spike did not pass `--setting-sources` or `--settings`. Thus the user settings of this machine applied. They did not allow an action without a request in the Ask tests. Permission rules in a settings file of a user can change each result below. The driver must decide if it isolates them (#4).
+- **Sources.** Tested behaviour, `claude --help` of 2.1.335, and two vendor pages (`cli-reference` and `permission-modes` on code.claude.com, read on 3 Dec 2026). Where a fact comes only from a vendor page or from the text of an error message, the text says so.
+
+#### Two routes for a permission request
+
+The CLI has two ways to send a permission request to a client. Both are selected with `--permission-prompt-tool`. `claude --help` of 2.1.335 does not show this flag. The flag works, and the vendor CLI reference documents it.
+
+| | MCP tool | Control request |
+| --- | --- | --- |
+| Flag | `--permission-prompt-tool mcp__<server>__<tool>` and `--mcp-config <file>` that defines `<server>` | `--permission-prompt-tool stdio` and `--input-format stream-json` |
+| Request | MCP `tools/call` to the tool | One stdout line: `{"type":"control_request","request_id":"...","request":{"subtype":"can_use_tool",...}}` |
+| Answer | The tool result: one text block that holds JSON | One stdin line: `{"type":"control_response","response":{"subtype":"success","request_id":"...","response":{...}}}` |
+| Needs stdin open | No. Works with `claude -p`, text prompt, stdin closed. | Yes |
+| One process per turn | Works | Works when the driver keeps stdin open until the `result` event, then closes it (exit code 0) |
+| Long-lived process | Works | Works |
+| Data in the request | `tool_name`, `input`, `tool_use_id` | The same, and `permission_suggestions`, `description`, `display_name`, and sometimes `blocked_path`, `decision_reason`, `decision_reason_type` |
+| Wait of 330 s | Completes on a stdio server. Fails on a Streamable HTTP server with the default settings. See "How long the CLI waits". | Completes |
+
+The name of the tool: the spike attached a server with the name `perm` in the `--mcp-config` file. Its tool has the name `permission_prompt`. The value that worked is `mcp__perm__permission_prompt`. This is the same form as the tool names in `--allowedTools`. `system/init` listed the server in `mcp_servers` with `"status":"connected"` before the first request. The vendor page says that the CLI waits for this server to connect before the first turn, up to `MCP_TIMEOUT` (30 s by default). Not tested.
+
+The answer JSON is the same on both routes. Each request of this spike had one answer. The spike did not test two requests that wait at the same time.
+
+#### The request
+
+MCP route. The `params` of the `tools/call` request, byte for byte except for the path:
+
+```json
+{"_meta":{"claudecode/toolUseId":"toolu_01Aq6bKCsEuedmakhAi9A4sD","progressToken":2},"arguments":{"input":{"content":"hi","file_path":"/private/tmp/agentrooms-spike7-a77ef282/a.txt"},"tool_name":"Write","tool_use_id":"toolu_01Aq6bKCsEuedmakhAi9A4sD"},"name":"permission_prompt"}
+```
+
+- `arguments` has three members in each of the 26 requests on this route: `tool_name`, `input`, `tool_use_id`. These are the parameters of the bus tool `permission_prompt` (PRD 9).
+- `input` is the exact input of the tool call. It was equal to the `input` of the `tool_use` block in the `assistant` event each time.
+- `tool_use_id` is the `id` of that `tool_use` block. It can be the `PermissionId`.
+- `_meta.progressToken` is present. The server can use it for progress notifications.
+- The request does not hold the working directory, the session ID or the name of the agent. The app knows the agent from the member token in the URL (PRD 9), or from the process that got the control request.
+
+Control route. One stdout line:
+
+```json
+{"type":"control_request","request_id":"8e86d25b-6fe5-43f9-9e70-e99fe92dfa44","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"touch b.txt","description":"Create empty file b.txt"},"description":"Create empty file b.txt","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"touch b.txt"}],"behavior":"allow","destination":"localSettings"},{"type":"addDirectories","directories":["/private/tmp/agentrooms-spike7-02fdbaf1"],"destination":"session"},{"type":"setMode","mode":"acceptEdits","destination":"session"}],"blocked_path":"/private/tmp/agentrooms-spike7-02fdbaf1/b.txt","tool_use_id":"toolu_017LcAyWxHHWWXs1G9Tgc7sw"}}
+```
+
+- `request_id` identifies the request for the answer. `tool_use_id` links it to the `tool_use` block.
+- `permission_suggestions` holds rules that the client can send back in `updatedPermissions`. For `python3 -c "print(7)"` it held one `addRules` entry. For a `Write` in the working directory it held `{"type":"setMode","mode":"acceptEdits","destination":"session"}`.
+- For `python3 -c "print(7)"` the request had `"decision_reason":"This command requires approval","decision_reason_type":"other"` and no `blocked_path`.
+
+On both routes the `assistant` event with the `tool_use` block comes before the request. No stream event says "waiting for permission". On the MCP route, the driver learns about the request only from the bus tool call.
+
+Mapping: `PermissionRequest { id: tool_use_id (or request_id on the control route), tool: tool_name, input: input }` (PRD 6.1).
+
+#### The answer
+
+| Answer JSON | Tested result |
+| --- | --- |
+| `{"behavior":"allow","updatedInput":<the input of the request>}` | The action ran. Both routes. |
+| `{"behavior":"allow"}` | The action ran with the original input. MCP route, 2.1.335. `updatedInput` is optional in this version. |
+| `{"behavior":"allow","updatedInput":{"command":"touch changed.txt","description":"changed by the client"}}` | The CLI ran the changed command: `changed.txt` existed, `b.txt` did not. The agent is not told about the change. It saw a normal result and was confused by the next `ls`. Control route. |
+| `{"behavior":"allow","updatedInput":{...},"updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"python3:*"}],"behavior":"allow","destination":"session"}]}` | The action ran. The next `python3` command in the same process ran with no request. MCP route (long-lived process). |
+| The same with `updatedPermissions` equal to the `permission_suggestions` of the request (`destination: "localSettings"`) | The action ran, and the next equal command ran with no request. The CLI wrote the rule to `.claude/settings.local.json` in the working directory of the agent. Control route. |
+| `{"behavior":"deny","message":"The owner said no: wait for the review of PR 12."}` | The action did not run. The agent got the message. Both routes. |
+| `{"behavior":"deny","message":"Stop now.","interrupt":true}` | The action did not run and the turn stopped. The agent did not get the message. Control route. |
+
+The MCP tool returns the JSON as text: `{"content":[{"type":"text","text":"{\"behavior\":\"allow\",...}"}],"isError":false}`.
+
+Members that the spike did not test: `toolUseID` and `decisionClassification` in the answer (the CLI binary names them), `updatedPermissions` of the types `replaceRules`, `removeRules`, `setMode`, `addDirectories`, `removeDirectories`, and the destinations `userSettings` and `projectSettings`. The spike did not test an answer that is not valid JSON.
+
+What the agent and the stream see after an allow:
+
+- The `user` event with the `tool_result` has `"tool_result_meta":[{"id":"toolu_...","permission_decision":{"decision":"accept","source":"user_temporary"}}]`. After a rule from `updatedPermissions` the source is `"user_permanent"` with `"reason_type":"rule"`. An action that the mode allowed has `"source":"config","reason_type":"mode"`.
+
+What the agent and the stream see after a deny with a reason:
+
+```json
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"The owner said no: wait for the review of PR 12.","is_error":true,"tool_use_id":"toolu_01NQffD1Y8Jet4cfEEQVcKaW"}]},"parent_tool_use_id":null,"session_id":"...","uuid":"...","timestamp":"...","tool_use_result":"Error: The owner said no: wait for the review of PR 12.","tool_result_meta":[{"id":"toolu_01NQffD1Y8Jet4cfEEQVcKaW","non_execution_kind":"permission-rule","permission_decision":{"decision":"reject","source":"user_reject"}}]}
+```
+
+- The content of the tool result is the exact `message`, with `is_error: true`. The agent repeated the text word for word in its reply. Thus a deny reason reaches the agent (PRD 4, F6).
+- The turn continues. The `result` event has `"subtype":"success","is_error":false`, and `permission_denials` holds one entry: `{"tool_name":"Bash","tool_use_id":"toolu_...","tool_input":{"command":"touch b.txt","description":"..."}}`.
+- No `system/permission_denied` event comes when the client denies. That event comes only when the CLI denies by itself.
+
+What happens after a deny with `"interrupt":true`:
+
+- The tool result is a fixed text: `The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.` It has `"non_execution_kind":"user-rejected"`. The `message` of the answer is not in the stream.
+- The turn ends immediately: `{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","stop_reason":"tool_use",...}`. `permission_denials` holds the entry.
+- In the test (one process per turn, stdin open), the process then exited with code 1 after stdin closed.
+- This is a new `StopReason` case for the table of spike #3: `is_error:true`, `terminal_reason:"aborted_tools"`.
+
+#### With no route: the CLI denies
+
+`claude -p` with no `--permission-prompt-tool`, in the mode `default`: nobody can answer, so the CLI denies each action that needs a request. For each one it sends:
+
+```json
+{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_011d2LymmQYrFL65iXGLH22N","message":"touch in '/private/tmp/agentrooms-spike7-2cbaf098/b.txt' needs approval. The path is inside the working directories for this session ('/private/tmp/agentrooms-spike7-2cbaf098'), and Claude Code asks before a shell command creates, changes or removes files there.","uuid":"...","session_id":"...","written_at":"2026-12-03T22:03:15.348Z"}
+```
+
+- A `Write` outside the working directory also had `"decision_reason_type":"workingDir","decision_reason":"Path is outside allowed working directories"`.
+- The tool result holds the same message with `is_error: true`. For a `Write`: `Claude requested permissions to write to <path>, but you haven't granted it yet.`
+- The `result` has `"subtype":"success"` and lists the three calls in `permission_denials`.
+- The help text names `--permission-prompts none` for the same effect when a host is present. Not tested.
+
+#### How long the CLI waits
+
+Each test used the prompt "run `touch b.txt`" in the mode `default` and an allow answer after 330 s. One process per turn for the MCP routes, a long-lived process for the control route.
+
+| Route | Settings | Result |
+| --- | --- | --- |
+| Control request | default | Completes. The answer went out 330.1 s after the request. The tool result came 0.7 s later and the turn ended with `success`. The CLI printed nothing while it waited. |
+| MCP tool, stdio server | default | Completes. The tool result came 0.8 s after the answer. |
+| MCP tool, stdio server | `"timeout": 900000` in the server entry of the MCP config | Completes. The setting does no harm on a stdio server. |
+| MCP tool, Streamable HTTP, answer as one JSON body (the connection is silent while the tool waits) | default | Fails after 60 s. The tool result is `<tool_use_error>Error calling tool (Bash): The operation timed out.</tool_use_error>` with `is_error: true`. The action does not run. |
+| The same | `"timeout": 900000` | Completes. The answer went out after 330 s on the silent connection, and the action ran. Thus the 60 s limit is a default of the CLI for the call, and the per-server `timeout` replaces it. |
+| MCP tool, Streamable HTTP, answer as an SSE stream with a comment line each 15 s | default | Fails after 300 s. The tool result is `<tool_use_error>Error calling tool (Bash): MCP server "perm" tool "permission_prompt" sent no response or progress for 300s; aborting. If this server is configured in your MCP settings, set a per-server "timeout" (ms) to allow longer silent runs for just this server; otherwise set CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT (ms) globally (0 disables).</tool_use_error>` |
+| MCP tool, Streamable HTTP, SSE stream with a `notifications/progress` message each 30 s | default | Completes. The server sent `{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":<the token of the request>,"progress":<n>,"message":"..."}}` as SSE `message` events. The 300 s limit counts the time with no progress, so each notification starts it again. |
+
+What this means:
+
+- A timeout is not a deny. The call is not in `permission_denials`, the turn continues, and the agent sees a tool error. The request that the user sees in the approvals tray is then stale: a later answer goes nowhere. The app must remove a request when its tool call ends.
+- The control route and a stdio MCP server have no limit that a wait of 330 s reaches. The spike did not test a longer wait.
+- The bus is a Streamable HTTP server (PRD 9). For the bus tool `permission_prompt`, the 60 s limit and the 300 s limit both apply with the default settings. Two settings each made the 330 s wait complete: `"timeout": <ms>` in the entry of the server in the `--mcp-config` file (tested with 900000), or progress notifications on an SSE answer (tested each 30 s). The first one is a hard limit for one call, so it must be longer than the longest wait that the app permits, and the app must still handle the timeout. The stdio proxy of PRD 9 (`agentrooms bus-proxy`) is a third candidate, because a stdio server had no limit in the test. The spike did not test the proxy.
+- `MCP_TOOL_TIMEOUT` and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` are environment variables that the CLI names. Not tested. The text in the CLI binary says about the per-server `timeout`: "Hard wall-clock limit per call; progress notifications do not extend it."
+
+#### Permission modes and the presets (PRD 6.4)
+
+`--permission-mode` accepts `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk`, `plan` (the list in `--help`) and also `default`. `manual` is an alias: a process that started with `--permission-mode manual` reported the mode `default`. A value that is not in the list stops the process: `error: option '--permission-mode <mode>' argument 'nonsense' is invalid.`, exit code 1. `system/init` reports the mode in `permissionMode`.
+
+The prompts asked for these actions, one tool call each. "Request" means that the permission request reached the client. Each request got an allow answer.
+
+| Action | No flag (`default`) | `acceptEdits` | `bypassPermissions` | `auto` |
+| --- | --- | --- | --- | --- |
+| `Write` of `a.txt` in the working directory | Request | No request | No request | No request |
+| `Bash`: `touch b.txt` (working directory) | Request | **No request** | No request | No request |
+| `Bash`: `rm a.txt` (working directory) | Not tested | **No request** | Not tested | No request |
+| `Bash`: `python3 -c "print(7)"` | Request | Request | No request | No request |
+| `Bash`: `touch <outside dir>/t.txt` | Not tested | Request | Not tested | No request |
+| `Write` of `<outside dir>/c.txt` | Request | Request | No request | No request |
+| `Bash`: `ls` | No request | Not tested | Not tested | Not tested |
+| A tool of an attached MCP server (`mcp__room-test__echo`) | Request | Not tested | Not tested | Not tested |
+
+The result for the three presets:
+
+| Preset (PRD 6.4) | Exact flags | Tested behaviour |
+| --- | --- | --- |
+| Ask | No `--permission-mode` flag, or `--permission-mode default`. And a route: `--permission-prompt-tool mcp__<server>__<tool>` or `--permission-prompt-tool stdio`. | A file write in the working directory, a file write outside it, `touch b.txt`, `python3 -c "print(7)"` and an MCP tool call each caused a request. `ls` caused no request. Without the route, each of these actions is denied and nobody is asked. |
+| Edit in worktree | `--permission-mode acceptEdits` and the same route | A file write in the working directory caused no request. A file write outside it caused a request. `python3 -c "print(7)"` and `touch <outside dir>/t.txt` caused a request. `touch b.txt` and `rm a.txt` in the working directory caused **no** request. |
+| Full auto | `--permission-mode bypassPermissions` | A file write in and outside the working directory and `touch b.txt` caused no request. `system/init` reported `"permissionMode":"bypassPermissions"`. Not tested: `--dangerously-skip-permissions`, which the vendor page calls equivalent. |
+
+Facts for the decision on the default preset (#22). The spike does not decide it.
+
+- **Ask is usable only with a route.** In a headless run nothing asks by itself. The driver must pass `--permission-prompt-tool` in the Ask and Edit presets.
+- **Ask also asks for the bus tools.** A call of `mcp__room-test__echo` caused a request in the mode `default`. With `--allowedTools mcp__room-test__whoami`, the call of `whoami` caused no request. Thus the driver must pass `--allowedTools` with the bus tools in the Ask and Edit presets, or each `send` waits for the user. The spike tested a name of one tool. It did not test a name of a server alone (`mcp__<server>`).
+- **Edit in worktree is wider than the PRD text.** The mode limits file edits to the working directory, as the preset requires: a `Write` outside caused a request. But it also lets the agent create and delete files in the working directory with shell commands, with no request. The vendor page lists `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed` for paths in the working directory and in `additionalDirectories`, and says that writes to protected paths (`.git`, `.claude`, shell startup files) still prompt. The spike tested `touch` and `rm` only.
+- **The working directory is the directory where the process starts**, with symlinks resolved, and each `--add-dir` directory (vendor page; `--add-dir` not tested). With a git worktree for each agent (PRD 5), this is the worktree.
+- **Full auto asks nothing in the tests.** The vendor page says that this mode still prompts or denies for some actions (removals of critical paths, explicit ask rules). Not tested. A process in `--restricted` refuses this mode.
+- **`auto` is a fourth candidate.** A classifier model decides. In the test it allowed all six harmless actions with no request, and the `result` listed usage for two models. The spike did not test an action that the classifier refuses, or where such a request goes.
+- **`dontAsk` never asks.** With `--permission-mode dontAsk --allowedTools mcp__room-test__echo` and a route attached: `echo` ran, `whoami` and `touch b.txt` were denied, and no request reached the client. The tool result is `Permission to use mcp__room-test__whoami has been denied because Claude Code is running in don't ask mode. ...`. The calls are in `permission_denials`. No `system/permission_denied` event came.
+- **`plan` asks through the same route.** The agent wrote a plan and called `ExitPlanMode`. That call arrived as a permission request with `tool_name: "ExitPlanMode"` and the plan text in `input.plan`. After the allow answer, the agent did the steps, and each one caused a request as in `default`. The CLI wrote the plan file to `~/.claude/plans/`, which is outside the working directory.
+- **`--restricted` exists** in 2.1.335 (`--help` shows it). Tested with a route attached: a `Write` in the working directory caused a request and ran. `Bash` was not available: `Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.` A `Write` outside the working directory was refused with no request: `<path> is outside <working directory>; --restricted confines the file tools to the working directory.` A control request `set_permission_mode` to `bypassPermissions` was refused: `"error_code":"bypass_restricted"`. This confirms the vibe-code notes, with one difference: vibe-code saw a `touch` that was denied and an `ls` that ran, and here `Bash` did not exist at all.
+
+#### The mode on `--resume` and on a live session
+
+- **Resume.** Turn 1 ran with `--permission-mode acceptEdits`: `system/init` reported `acceptEdits`, and a `Write` caused no request. Turn 2 was a new process with `--resume <id>` and no mode flag: `system/init` reported `"permissionMode":"default"`, and a `Write` caused a request. Thus the mode is a property of the process. The driver must pass it on each start.
+- **A session rule on resume.** Turn 1 answered with `updatedPermissions` (`destination: "session"`). Turn 2, a new process with `--resume`, asked again for the same command. A session rule does not live longer than the process.
+- **Live change.** On a long-lived process, between two turns:
+
+  ```json
+  {"type":"control_request","request_id":"spike7-mode-1","request":{"subtype":"set_permission_mode","mode":"acceptEdits"}}
+  {"type":"control_response","response":{"subtype":"success","request_id":"spike7-mode-1","response":{"mode":"acceptEdits"}}}
+  {"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits","uuid":"...","session_id":"...","written_at":"..."}
+  ```
+
+  The next turn reported `"permissionMode":"acceptEdits"` in `system/init`, and a `Write` caused no request, where the turn before caused one.
+- **Live change to bypass.** On a process that started with `--allow-dangerously-skip-permissions`, `set_permission_mode` with `bypassPermissions` succeeded, and the next turn ran `python3` with no request. Without that flag the CLI refused: `{"type":"control_response","response":{"subtype":"error","request_id":"m1","error":"Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions","error_code":"bypass_not_launched"}}`. A process that started with `--permission-mode bypassPermissions` accepted a change to `default`.
+- The control requests need stdin open. They work on a process with `--permission-prompt-tool stdio` and also on one with no such flag. The spike did not send `set_permission_mode` on a process with the MCP route, and did not send it in the middle of a turn.
+- With one process per turn, "live" has no meaning: the driver changes the flag on the next start.
+
+#### Input to #19: the two process models
+
+| Subject | One process per turn (`claude -p`, stdin closed after the prompt) | One long-lived process |
+| --- | --- | --- |
+| Round trip by the MCP tool | Works: allow, deny with a reason, 330 s wait on a stdio server | Works: 3 turns on one process |
+| Round trip by control requests | Does not work with stdin closed. Works when the process has `--input-format stream-json` and the driver keeps stdin open until `result`. | Works: allow, deny with a reason, 330 s wait |
+| Mode | The flag on each start. A change takes effect on the next turn. | The flag at the start, then `set_permission_mode` between turns |
+| "Always allow" rule (`destination: "session"`) | Lost at the end of each turn. The app must keep the rule and apply it again. | Lives as long as the process. Lost on a restart with `--resume`. The app must also keep it. |
+| Deny with `interrupt: true` | The turn ends, exit code 1 | Not tested |
+
+Both models can do the permission round trip. The MCP route is the only one that works with stdin closed, and it puts the wait on the bus HTTP server, where the limits of "How long the CLI waits" apply. The control route needs stdin open in both models and had no limit in the test.
+
+#### Not tested
+
+- Two or more requests that wait at the same time (parallel tool calls), and a request from a subagent.
+- A request that is pending when the turn is interrupted or the process is killed, and `control_cancel_request`.
+- A wait longer than 330 s. The variables `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` and `MCP_TIMEOUT`.
+- `--permission-prompts none`, `--dangerously-skip-permissions`, `--add-dir`, `--disallowedTools`, `--tools`.
+- The `Edit` and `NotebookEdit` tools. Each file edit of the spike was a `Write` of a new file.
+- Protected paths (`.git`, `.claude`) in `acceptEdits` and `bypassPermissions`.
+- A refusal by the classifier in `auto`.
+- An MCP tool that is marked as "requires user interaction". The vendor page says that the permission tool cannot approve such a tool.
+- Isolation from the settings files of the user (`--setting-sources`, `--settings`).
+- A larger model. Each turn used `haiku`.
+
+#### "Known from vibe-code", checked on 2.1.335
+
+| Bullet | Result |
+| --- | --- |
+| No permission round trip in vibe-code | Now tested on two routes. |
+| Modes `plan`, `bypassPermissions`, `dontAsk` | Each exists and was tested. See above. |
+| `dontAsk` denies and does not ask | Confirmed, also with a route attached. |
+| `--allowedTools` | Confirmed for an MCP tool name: `mcp__<server>__<tool>`. `--tools` not tested. |
+| `--restricted` | Exists. Confines the file tools and refuses bypass, as vibe-code says. It removes `Bash`. The settings-file part was not tested. |
+| `permission_denials` in the `result` | Confirmed. Each entry is `{"tool_name","tool_use_id","tool_input"}`. A deny by the client and a deny by the CLI are both listed. A timeout of the permission tool is not listed. |
+| Plan mode adds its own system prompt | Not checked. The agent said that plan mode was active and called `ExitPlanMode`. |
+
+#### Fixtures
+
+`spikes/fixtures/claude-2.1.335/permissions/` holds eleven recorded cases, each with the stdout lines of the CLI, the stdin lines of the spike, the permission requests with the answers, and the argument lists. `README.md` in that directory lists the cases and what was replaced.
 
 ## Codex
 

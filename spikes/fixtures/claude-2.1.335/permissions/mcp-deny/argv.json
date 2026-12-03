@@ -1,0 +1,19 @@
+[
+ [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--mcp-config",
+  "/private/tmp/agentrooms-spike7-ctl-8010e95f/mcp.json",
+  "--strict-mcp-config",
+  "--permission-prompt-tool",
+  "mcp__perm__permission_prompt",
+  "--model",
+  "haiku",
+  "--effort",
+  "low",
+  "--session-id",
+  "3ef34ed9-287f-4fe4-aa36-89e45a062f4b"
+ ]
+]
