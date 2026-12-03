@@ -40,7 +40,7 @@ src/
 | Module | Owns | May import | Must not know |
 | --- | --- | --- | --- |
 | `model` | Shared types | Nothing from the crate | Anything about SQL, Tauri or a provider |
-| `store` | The connection pools, each SQL statement, row mapping | `model` | Routing rules, drivers |
+| `store` | The connection pools, each SQL statement, row mapping | `model`, `process::ProcessIdentity` | Routing rules, drivers |
 | `hub` | All writes to `rooms`, `members`, `messages`, `deliveries` | `model`, `store`, `events::EventSink` | Provider names, drivers, the supervisor types (it sees only the trait `SupervisorLink`) |
 | `supervisor` | The driver of each member, member state, turns. Writes `sessions`, `turns`, `turn_events` | `model`, `store`, `hub::HubHandle`, `drivers` (the traits only), `cli_env::ProviderService`, `bus_mcp::BusEndpoints`, `events::EventSink` | Provider names, CLI flags, protocol messages |
 | `drivers` | Each vendor protocol, each child process of a CLI | `model`, `process`, `cli_env` (types only) | The hub, the store, the UI |
@@ -53,7 +53,7 @@ src/
 Hard rules:
 
 - The strings `claude` and `codex` do not occur in `hub/`, `supervisor/`, `bus_mcp/`, `store/` or `model/`. A provider is a `ProviderId` value that comes from the database or from a `ProviderDescriptor`. The test `tests/architecture.rs` reads the source files and fails on a hit.
-- `unsafe` is permitted only in `process/`, with `#[allow(unsafe_code)]` on each function. The crate lint changes from `forbid` to `deny`.
+- `unsafe` and `cfg(target_os)` are permitted only in `process/platform.rs`, with `#[allow(unsafe_code)]` on each function. The crate lint changes from `forbid` to `deny`.
 - No `sqlx::query!` macro. Use `sqlx::query` and `sqlx::query_as` with hand-written row mapping. The build needs no database.
 
 ## 2. Shared types
@@ -254,7 +254,7 @@ Rules of the contract. PRD 6.1 has the rules for each provider. These rules are 
 - **Each started turn ends one time.** After `TurnStarted`, the driver sends one `TurnCompleted` for that turn, or `Exited`. `Exited` is the last event of a driver. After it the supervisor drops the driver and makes a new one.
 - **`start` and `resume` return after the three checks** of PRD 6.1 (route, bus connection, MCP isolation). They send `SessionReady` before they return. A failed check is `DriverError::StartCheck`. A logged-out CLI is `DriverError::LoginNeeded`.
 - **`prompt` returns when the CLI has the input.** It returns `TurnRunning` if a turn runs. The supervisor never causes this error. It is a guard.
-- **`shutdown` is graceful and has a limit.** It asks the CLI to stop, waits, and then lets `process` kill what is left (section 4.5). It is safe to call two times.
+- **`shutdown` is graceful and has a limit.** It calls `ChildControl::stop`, which is the stop procedure of section 4.5. It is safe to call two times.
 - **A model that is not in `list_models` is `InvalidConfig`** at `start` and `resume`. A driver sends only values from its list (PRD 6.3).
 - **Logging.** A driver logs CLI output only at debug level, and never the outputs of "Never log" in `docs/drivers.md`. `AgentEnv` and `BusUrl` have no `Debug` output of their values.
 
@@ -299,9 +299,11 @@ CREATE TABLE child_processes (
   pid           INTEGER,           -- NULL between the marker write and the start
   pgid          INTEGER,
   started_at_us INTEGER,           -- start time of the process from the OS, microseconds
-  executable    TEXT,
+  executable    TEXT,              -- for the log only. It is not a part of the identity check.
+  descendants_json TEXT NOT NULL DEFAULT '[]',  -- [{pid, started_at_us}], written during a turn
   recorded_at   INTEGER NOT NULL,
-  ended_at      INTEGER            -- set when the child ends under the control of the core
+  ended_at      INTEGER,           -- NULL while the child lives, and after a crash of the core
+  end_reason    TEXT               -- exited | stopped | swept
 );
 ```
 
@@ -387,9 +389,11 @@ impl ProcessLog {
     pub async fn record_spawning(&self, owner: &str, marker: &str) -> StoreResult<String>;
     pub async fn record_started(&self, id: &str, pid: u32, pgid: u32, started_at_us: i64,
                                 executable: &str) -> StoreResult<()>;
-    pub async fn record_ended(&self, id: &str) -> StoreResult<()>;
+    pub async fn record_descendants(&self, id: &str, descendants: &[ProcessIdentity]) -> StoreResult<()>;
+    pub async fn record_ended(&self, id: &str, reason: EndReason) -> StoreResult<()>;
     pub async fn open_children(&self) -> StoreResult<Vec<ChildRow>>;
     pub async fn heartbeat(&self, now: UnixMillis) -> StoreResult<()>;
+    pub async fn last_heartbeat(&self) -> StoreResult<Option<UnixMillis>>;
 }
 ```
 
@@ -610,7 +614,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 **Startup and recovery.** `Core::start` in `state.rs` does these steps in order. A step that fails stops the startup, but steps 4 and 5 only set a status.
 
 1. Open the store and run the migrations.
-2. `process`: sweep the children that an earlier core left (section 4.5).
+2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
 3. `HubWriter::recover` and `SupervisorStore::close_open_turns`. No actor runs at this time.
 4. `cli_env`: probe the login shell, build the agent environment.
 5. `ProviderService::refresh`: discovery, flag check and credential state for each factory.
@@ -625,16 +629,19 @@ The process of a killed core is gone, so each agent gets a new process, a new me
 **Shutdown.** Tauri calls `Core::shutdown` on exit. It has a limit of 5 s.
 
 1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted, calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
-2. `process` stops each child that is still alive.
+2. `ProcessManager::stop_all` runs the stop procedure for each child that is still alive.
 3. The bus server stops. The hub handles its queue, then stops. The store closes.
 
 A quit in a turn thus loses the reply in progress, and no message.
 
 ### 4.5 Process cleanup (`process/`)
 
-Each child process starts through one interface. The drivers and the login-shell probe do not call `tokio::process::Command` themselves.
+Spike #18 gives the mechanism (`docs/drivers.md`, "Process cleanup on macOS (#18)", "Recommendation"). No single part covers each exit path of the core, so the design has three parts: one stop procedure, a watchdog process, and a startup sweep. A kill of the process group alone is not sufficient: each CLI starts a tool command in a new session.
+
+Each child process starts through one interface. The drivers and the login-shell probe do not call `tokio::process::Command` themselves. All platform-specific code is in `process/platform.rs`: the process facts (`proc_pidinfo` on macOS, `/proc` on Linux), the signals, `setsid`, and the only `unsafe` blocks of the crate.
 
 ```rust
+// process/mod.rs: what the drivers see
 #[async_trait]
 pub trait ProcessSpawner: Send + Sync {
     async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError>;
@@ -646,7 +653,9 @@ pub struct ChildSpec {
     pub env: Arc<AgentEnv>,
     pub extra_env: Vec<(String, String)>,
     pub cwd: PathBuf,
+    pub graceful: GracefulSignal,         // the driver decides it
 }
+pub enum GracefulSignal { Term, Int }
 pub struct ManagedChild {
     pub stdin: ChildStdin, pub stdout: ChildStdout, pub stderr: ChildStderr,
     pub control: ChildControl,
@@ -654,25 +663,95 @@ pub struct ManagedChild {
 impl ChildControl {
     pub fn pid(&self) -> u32;
     pub async fn wait(&mut self) -> ExitInfo;
-    /// Waits `grace` for an exit that the caller requested. Then kills what is left.
+    /// The stop procedure with the graceful step. `grace` is the wait of step 2.
     pub async fn stop(&mut self, grace: Duration) -> ExitInfo;
 }
+
 pub struct ProcessManager { /* implements ProcessSpawner */ }
 impl ProcessManager {
-    pub fn new(log: ProcessLog) -> Self;
-    pub async fn sweep(&self) -> SweepReport;       // startup
-    pub async fn stop_all(&self, grace: Duration);  // shutdown
+    /// Starts the watchdog, the heartbeat task and the descendant recorder.
+    pub async fn start(log: ProcessLog, app_executable: &Path) -> Result<Arc<Self>, ProcessError>;
+    /// Startup, before the first agent starts.
+    pub async fn sweep(&self) -> SweepReport;
+    /// Normal quit. The stop procedure for each live child, at the same time.
+    pub async fn stop_all(&self, grace: Duration);
+    /// Installs the panic hook and the handlers for SIGTERM, SIGINT and SIGHUP.
+    /// Each one runs `stop_all_blocking` and then lets the process exit.
+    pub fn install_exit_hooks(self: &Arc<Self>);
+    /// For the panic hook: no async code, no database write.
+    pub fn stop_all_blocking(&self, grace: Duration);
 }
+
+// process/platform.rs
+pub struct ProcessIdentity { pub pid: u32, pub started_at_us: i64 }
+pub struct ProcessFacts { pub pid: u32, pub ppid: u32, pub pgid: u32, pub started_at_us: i64 }
+pub enum IdentityCheck { Same, Gone, Reused }
+pub fn facts(pid: u32) -> Option<ProcessFacts>;           // a zombie counts as gone
+pub fn all_processes() -> Vec<ProcessFacts>;
+pub fn check(identity: &ProcessIdentity) -> IdentityCheck; // equality of the start time, no tolerance
+pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity>;
+/// Sends the signal only if `check` gives `Same`.
+pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool;
+/// Sends the signal to the group only if the leader passes `check` and leads `pgid`.
+pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool;
+pub fn new_session(command: &mut tokio::process::Command);  // setsid in the child
+
+// process/stop.rs: the one stop procedure. Blocking, with no allocation of a runtime.
+pub struct StopTarget {
+    pub leader: ProcessIdentity, pub pgid: u32,
+    pub recorded_descendants: Vec<ProcessIdentity>,
+}
+pub enum Graceful { No, Yes { signal: GracefulSignal, wait: Duration } }
+pub fn stop_tree(target: &StopTarget, graceful: Graceful) -> StopReport;
+
+// process/watchdog.rs
+/// `main` calls this first. If the hidden argument `--watchdog` is present, it runs
+/// the watchdog loop and returns `true`, and `main` then exits.
+pub fn run_if_requested() -> bool;
+pub struct WatchdogLink { /* the write end of the pipe */ }
+pub enum WatchdogEntry {            // one JSON line each, on the stdin of the watchdog
+    Started { id: String, target: StopTarget },
+    Descendants { id: String, descendants: Vec<ProcessIdentity> },
+    Ended { id: String },
+}
+impl WatchdogLink {
+    pub fn start(app_executable: &Path) -> Result<Self, ProcessError>;
+    pub fn send(&self, entry: &WatchdogEntry);
+}
+
+// process/sweep.rs
+pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
 ```
 
-What the interface fixes:
+**The stop procedure** (`stop_tree`), the same code for each caller:
 
-- Each agent process is the leader of its own process group.
-- Before a start, the manager writes a `child_processes` row with a random marker, and puts the marker in the environment of the child. After the start it writes the pid, the group and the start time. When the child ends under the control of the core, it writes `ended_at`.
-- A stop is graceful first: the caller asks the CLI to exit, `stop` waits, and then it kills.
-- At startup, `sweep` reads each row with no `ended_at`. It kills a process only when the pid and the start time are those of the row.
+1. Read the process tree of the agent and add the recorded descendants. Do this before the first signal.
+2. With `Graceful::Yes`: send the graceful signal and wait. The CLI then removes its own children. `Term` is graceful for the two CLIs. `Int` is not graceful for `codex app-server`.
+3. `SIGKILL` the process group, after the identity check of the leader.
+4. `SIGKILL` each process of step 1 that is still alive, each after its own identity check.
 
-What spike #18 decides: the exact kill procedure (a kill of the group does not reach each tool process of an agent), the graceful signal for each CLI, the mechanism for a crash of the core, and the content of the sweep. The issue "Process cleanup" builds them behind this interface, and it can add columns in a new migration. Wave 0 ships a plain implementation: a new process group, `kill_on_drop`, and a kill of the group in `stop`.
+| Exit path | Caller | Graceful step |
+| --- | --- | --- |
+| The supervisor stops or restarts one agent (`driver.shutdown`) | `ChildControl::stop` | Yes |
+| Normal quit, `SIGTERM`, `SIGINT`, `SIGHUP` | `stop_all`, or the signal handler | Yes, 3 s |
+| Panic | The panic hook, `stop_all_blocking` | Yes, 3 s |
+| Crash, `abort`, `SIGKILL`, Force Quit | The watchdog | No |
+| The watchdog was also dead | `sweep` at the next startup | No |
+
+**The record.** Before a start, the manager writes a `child_processes` row with a random marker and puts the marker in the variable `AICHATROOMS_CHILD_MARKER` of the child. Directly after the start it writes the pid, the process group and the start time, and sends `Started` to the watchdog. While a child lives, a task reads its process tree each 2 s and writes the list to `descendants_json` and to the watchdog. When the child ends under the control of the core, the manager writes `ended_at` and sends `Ended`. A task writes a heartbeat time to `app_meta` each 5 s.
+
+**The watchdog** is the app binary with the hidden argument `--watchdog`. The manager starts it one time, before the first agent, in a session of its own, with a pipe as its stdin. The write end has close-on-exec, so no agent holds a copy. The watchdog keeps the open entries in memory. It does not open the database. When the read returns end of file, the core is dead: the watchdog runs `stop_tree` with `Graceful::No` for each open entry and exits.
+
+**The startup sweep.** For each row with no `ended_at`:
+
+1. `check` the recorded pid and start time.
+2. `Reused`: send no signal to the pid and none to the group.
+3. `Same`: `stop_tree` with `Graceful::No`.
+4. `Gone`: kill each live process whose group is the recorded group and whose start time is not after the last heartbeat.
+5. In each case, kill each recorded descendant that passes its own check.
+6. Write `ended_at` with the reason `swept`.
+
+The driver gives the graceful step its best chance: the Codex driver closes stdin before `stop`, and each driver sets `ChildSpec.graceful`. Wave 0 ships `ProcessManager` with a plain body (a new process group, `kill_on_drop`, a group kill in `stop`, no watchdog, an empty sweep). The issue "Process cleanup" replaces the body. The spike did not test these points, so they are acceptance tests of that issue: the panic hook and the signal handlers on a tokio runtime, a Tauri core, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. The Linux code of `platform.rs` must compile. It was never built or run on Linux.
 
 ## 5. Bus MCP server (`bus_mcp/`)
 
@@ -1057,9 +1136,10 @@ The same PR corrects the PRD for each item.
 | 11 | 13, M1 row | No approvals tray exists before M3, but the default preset asks. | The interim rule: each M1 agent runs on Full auto, with the badge. Only the subscription route starts an agent in M1. |
 | 12 | 2 (D12), 5, 8.7, 9, 13 | Old identifiers. | `aichatrooms bus-proxy`, `.aichatrooms/`, the branch prefix `aichatrooms/`, `AICHATROOMS_LIVE_TESTS`. |
 | 13 | 5, layout | The layout has no place for shared types, process code and the environment code. | `model/`, `process/`, `cli_env/` and `state.rs` are added. |
+| 14 | 5 "Process cleanup", 10, 14 | The mechanism was a *verify*. Spike #18 answers it. | The stop procedure with its callers, the watchdog and the startup sweep replace the candidate. PRD 10 gets `child_processes`. The risk "Orphaned processes" names the tested mechanism and its limits. |
+| 15 | 5 "Agent process environment" (a), (b), (c), (f) | The probe, the discovery and the Keychain question were *verify* marks. Spike #33 answers them. | The tested rules replace the marks: the marker rule, key removal after the probe, the fallback list, the Keychain result, and the warning about `open` from a terminal. |
 
 Not changed, and still open:
 
-- PRD 5, "Process cleanup", keeps its *verify* until spike #18 lands. Section 4.5 is the interface, not the mechanism.
 - M1 runs all agents of a room in one working directory, because worktrees are M2. Two agents can edit one file at the same time. The M1 scenario is a review and fix loop with addressed messages, so one agent works at a time in practice.
 - The bus design relies on `rmcp` giving the tool handler access to the HTTP request extensions. The bus issue confirms this with the pinned version first. The fallback is one `rmcp` service for each member, mounted by the axum handler.

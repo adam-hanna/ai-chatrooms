@@ -43,8 +43,8 @@ Moving everything into the app changes the core design: the app drives each agen
 | D8 | Existing sessions | Adopted by resuming the vendor session ID under the app's control. The terminal copy must be closed first. | Two processes on one session diverge. Claude Code does not refuse the second process: the transcript gets a branch (#3). |
 | D9 | Rooms per session | One agent session belongs to one room. | Avoids context from one room leaking into another. |
 | D10 | Code isolation | Each agent that can edit files gets its own git worktree by default. | Agents editing one tree at once corrupt each other's work. |
-| D11 | Driver process model | Codex: one long-lived `codex app-server` process. Claude Code: one long-lived process for each agent, with the raw stream-json protocol spoken by the Rust core. No Node sidecar. One process per turn is the fallback for Claude Code only. Section 6.2. | The M0 spikes tested each trait need on these models, on the subscription login. `codex exec` has no interrupt, no steer, no compaction command and no approval round trip. The owner confirmed this on 2026-12-03 (issue #19). The owner reviews it if spike #18 shows a cleanup reason against long-lived processes. |
-| D12 | Product name | AI Chatrooms, the same as the repository. | The owner decided this on 2026-12-03 (issue #24). Identifiers in this document that still hold the old name, such as `agentrooms bus-proxy`, `.agentrooms/` and `AGENTROOMS_LIVE_TESTS`, wait for a separate rename decision. |
+| D11 | Driver process model | Codex: one long-lived `codex app-server` process. Claude Code: one long-lived process for each agent, with the raw stream-json protocol spoken by the Rust core. No Node sidecar. One process per turn is the fallback for Claude Code only. Section 6.2. | The M0 spikes tested each trait need on these models, on the subscription login. `codex exec` has no interrupt, no steer, no compaction command and no approval round trip. The owner confirmed this on 2026-12-03 (issue #19). Spike #18 found no cleanup reason against long-lived processes: each process model needs the same three cleanup parts (section 5, "Process cleanup"). |
+| D12 | Product name | AI Chatrooms, the same as the repository. | The owner decided this on 2026-12-03 (issue #24). New code and configuration use the identifier `aichatrooms`: the environment variable `AICHATROOMS_LIVE_TESTS`, the directory `.aichatrooms/`, the branch prefix `aichatrooms/` and the subcommand `aichatrooms bus-proxy`. The file name of this document and the code in `spikes/` keep the old name. |
 
 ### Open questions for the owner
 
@@ -55,7 +55,7 @@ Moving everything into the app changes the core design: the app drives each agen
 - [x] The product name is resolved (issue #24): AI Chatrooms (D12).
 - [x] The driver process model is resolved (issue #19): D11.
 
-No question is open on 2026-12-03. Two M0 spikes are not complete: process cleanup (#18) and the Finder-launched app (#33). Their *verify* marks are in section 5.
+No question is open on 2026-12-03. Each M0 spike is complete, and section 5 holds the results of process cleanup (#18) and of the Finder-launched app (#33). One owner step stays open on #33: a run of the spike bundle that starts with a double-click in Finder.
 
 ## 3. Concepts
 
@@ -174,7 +174,7 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 | Drivers | Start, resume, prompt, interrupt and compact a vendor CLI over stdio. | `ClaudeDriver`, `CodexDriver`. Section 6. The Codex members share one CLI process, and each Claude member has its own (D11). |
 | Bus MCP server | Serves the bus tools to agents. | Streamable HTTP on `127.0.0.1`, random port, one URL per member containing its token. |
 | Store | SQLite in WAL mode in the app data directory. | Migrations from day one. Section 10. |
-| Worktree manager | Creates and removes git worktrees for agents. | Under `<repo>/.agentrooms/worktrees/<room>/<member>` by default. |
+| Worktree manager | Creates and removes git worktrees for agents. | Under `<repo>/.aichatrooms/worktrees/<room>/<member>` by default. |
 
 ### Rules the implementation must keep
 
@@ -182,7 +182,7 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 - All hub mutations go through one channel to one task. No other code writes messages, deliveries or routing rows.
 - On startup the core resets every delivery left in `in_turn` to `pending` and resumes sessions for rooms that were running.
 - The UI can be closed and reopened without affecting agents. Agents stop only when the core exits.
-- Child processes are killed when the core exits. Orphans must not survive a crash of the core. See "Process cleanup" below.
+- Child processes are killed when the core exits. Orphans must not survive a crash of the core. Each child process starts and stops through one module of the core. See "Process cleanup" below.
 - The core removes the route variables from the environment of every agent process. These are the API-key and token variables, and the variables that select another provider or endpoint. The tested list for Claude Code and Codex is in `docs/drivers.md`, "Variables to remove". The only exception is a provider that has no subscription login and has an API key: the core keeps the key variables of that provider. See "Agent process environment" below.
 
 ### Launch environments
@@ -193,20 +193,61 @@ Each agent has a launch environment. It is stored in `members.launch_env` and ca
 
 No agent process stays alive after the core exits. This includes a crash of the core. The requirement is the same on every platform.
 
-The mechanism on macOS and Linux is not proven. *verify* in M0. The candidate has two parts:
+Spike #18 tested the mechanism on macOS with Claude Code and `codex app-server` (`docs/drivers.md`, "Process cleanup on macOS (#18)"). No single part covers each exit path of the core. The mechanism has three parts: one stop procedure, a watchdog process, and a startup sweep.
 
-- Start each agent in its own process group. Kill that group when the agent stops and when the core exits.
-- A crash runs no exit code. Thus the core records each child process in the database. On startup it sweeps for recorded processes that are still alive and kills them. Process IDs are reused, so the sweep must confirm that a recorded process is still the agent before it kills it.
+Facts that decide the design (#18):
 
-M0 must also show that the processes an agent starts, such as its tools, die with the agent.
+- Each CLI starts a tool command in a new session. Thus a tool command is not in the process group of its agent, and a kill of that group does not reach it. A `SIGKILL` of the agent alone also leaves it alive.
+- A graceful signal makes a CLI remove its own children. `SIGTERM` is graceful for the two CLIs. `SIGINT` is not graceful for `codex app-server`: the process dies and leaves the tool command alive. A close of stdin does the same as `SIGTERM` for `codex app-server`.
+- When the core dies with no mechanism, `codex app-server` stops itself and its children, because its stdin closes. A long-lived `claude` in a turn does not stop.
+- A process ID alone is not an identity. The check is the process ID together with the start time of the process from the system (`proc_pidinfo` on macOS, with microseconds), compared for equality.
+
+**The stop procedure.** The core has one procedure to stop an agent process:
+
+1. Read the process tree of the agent and add the recorded descendants. Do this before the first signal.
+2. If the core is alive and has time: send the graceful signal of the driver and wait a short time (3 s). The driver decides the signal.
+3. `SIGKILL` the process group of the agent, after the identity check of its leader.
+4. `SIGKILL` each process of step 1 that is still alive, each after its own identity check.
+
+| Exit path | Who runs the stop procedure |
+| --- | --- |
+| The supervisor stops or restarts one agent | The supervisor, through the driver |
+| Normal quit, `SIGTERM`, `SIGINT`, `SIGHUP` | The exit code of the core, for each agent |
+| Panic | The panic hook |
+| Crash, `abort`, `SIGKILL`, Force Quit | The watchdog, without step 2 |
+| The watchdog was also dead | The startup sweep, without step 2, before the core starts an agent |
+
+**Process group.** The core starts each agent as the leader of a process group of its own. This removes what stays in the group, such as the stdio MCP servers of Claude Code. It is not sufficient alone.
+
+**The record.** The core records each agent process in the table `child_processes` (section 10): a random marker before the start, which is also in the environment of the child. Directly after the start: the process ID, the process group ID and the start time. During a turn: the process ID and the start time of each descendant. At a controlled end: the end time. A row with no end time at the next start shows a crash. The core also writes a heartbeat time.
+
+**The watchdog.** A helper process holds the read end of a pipe from the core. It is the app binary with a hidden argument. The core starts it before the first agent, in a session of its own, and sends it each record entry on the pipe (proposed: the spike read a file). When the read returns end of file, the core is dead, and the watchdog runs the stop procedure for each open entry. The write end of the pipe must have close-on-exec, so that no agent holds a copy. With the exit code of the core and the watchdog together, each process of a real `claude` and of a real `codex app-server` was gone less than 0.1 s after each of the four exit paths.
+
+**The startup sweep.** Before the core starts an agent, it reads each open row. It does the identity check on the recorded process ID. If another process has the ID, the sweep sends no signal to the ID and none to the group. If the process is the recorded one, the sweep runs the stop procedure without step 2. If the process is gone, the sweep kills each live process of the recorded group that started before the last heartbeat. In each case it kills each recorded descendant that passes its own check.
+
+Limits and points that are not tested (#18):
+
+- When an agent dies by itself in a tool call, only the recorded descendants link a tool command to that agent. A tool command that starts a daemon leaves the tree. The marker in the environment does not find each process on macOS.
+- The spike used threads and a record file. Not tested: the panic hook and the signal handlers on a tokio runtime, a core that is a Tauri app, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. M1 tests them.
+- Linux: the pipe trigger and the stop procedure are portable. The code for the process facts on Linux was not built or run.
+
+All platform-specific process code is in one module of the core.
 
 ### Agent process environment
 
-Every agent must run on the user's subscription login (D3). The environment that the core gives to an agent process decides whether the CLI is found, whether the login is found, and which route pays for a turn. The facts below that come from vibe-code are not yet tested for this app. See `docs/reference/vibe-code/`.
+Every agent must run on the user's subscription login (D3). The environment that the core gives to an agent process decides whether the CLI is found, whether the login is found, and which route pays for a turn. The spikes #32 and #33 tested the rules below (`docs/drivers.md`, "Subscription route (#32)" and "Agent CLIs from a Finder-launched app (#33)"). The core builds the environment in this order: read the probe, remove the route variables, apply the variables of the app, start the agent.
 
-- **(a) Login-shell environment.** A GUI app that Finder or launchd starts does not have the user's `PATH` or shell variables. Thus the core reads the login-shell environment once at start and uses it as the base for every agent process. Use the approach of vibe-code's `shellenv.rs` (*verify*, `docs/reference/vibe-code/app.md` section 3). Run the user's shell as a login shell. Print a marker, then the output of `env -0`, then a second marker, and read only the bytes between the markers. Apply a timeout. Start the shell with `setsid`, so that an interactive shell cannot stop the app. When `SHELL` is unset, use the shell of the user's account, not `/bin/sh`. The core never logs the values.
-- **(b) CLI discovery.** The core looks for each CLI in this order: the explicit setting, then `PATH`, then known fallback locations. A configured path that does not exist is an error. It is not a fall-through to the next step.
-- **(c) Key stripping.** The core removes the route variables in "Rules the implementation must keep" from each agent process. Spike #32 tested this for Claude Code and Codex. Claude Code uses `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` in place of the login. `codex exec` uses `CODEX_API_KEY` in place of the login. `codex app-server` ignores the Codex key variables. Key stripping does not prove the route, because a settings file can also change it. That is the reason for (d).
+- **(a) Login-shell environment.** A GUI app that Finder or launchd starts does not have the user's `PATH` or shell variables: it gets `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and 10 to 13 variables (#33). Thus the core reads the login-shell environment one time at start and uses it as the base for every agent process. The probe worked from a GUI-launched app with zsh and bash (#33). The rules:
+  - Run the user's shell as a login shell and an interactive shell: `<shell> -l -i -c "printf <marker>; /usr/bin/env -0; printf <marker>"`. Use `/usr/bin/env`, so that an alias of the user cannot replace it. The marker is new for each run.
+  - Read only the bytes between the markers. The closing marker counts only directly after a NUL: a value can hold the marker. Stop at the closing marker, not at end of file: a daemon that an rc file starts can keep the pipe open.
+  - Apply a limit of 10 s. On a timeout, kill the process group of the shell and continue with the environment of the app. Tell the user that the `PATH` of the agents is the system `PATH`. On success, do not kill the group.
+  - Start the shell in a new session (`setsid`), so that an interactive shell cannot stop the app.
+  - When `SHELL` is unset, use the shell of the user's account (`getpwuid`), not `/bin/sh`. zsh does not set `SHELL` in the result, so the core sets it for the agent processes.
+  - Do not pass `_`, `SHLVL`, `PWD` and `OLDPWD` of the probe shell to an agent process.
+  - The core never logs the values.
+  - A start of the app with `open` from a terminal, or from a development server, passes the environment of that shell to the app. It is not a valid test of this rule. Use Finder, `env -i /usr/bin/open -n <bundle>`, or a launchd job (#33).
+- **(b) CLI discovery.** The core looks for each CLI in this order: the explicit setting (an environment variable for one run, then the stored setting), then the `PATH` of the probe, then the fallback list `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A configured path that does not exist is an error. It is not a fall-through to the next step. A directory and a file that is not executable are not hits. The core starts each CLI by its full path and sets the working directory of each agent process: the app itself runs in `/` (#33). With the `PATH` of a GUI app, only the fallback list finds the two CLIs.
+- **(c) Key stripping.** The core removes the route variables in "Rules the implementation must keep" from each agent process. It does this after the probe: an rc file can export a key, so removal before the probe is not sufficient (#33). Spike #32 tested the variables for Claude Code and Codex. Claude Code uses `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` in place of the login. `codex exec` uses `CODEX_API_KEY` in place of the login. `codex app-server` ignores the Codex key variables. Key stripping does not prove the route, because a settings file can also change it. That is the reason for (d).
 - **(d) Positive route check.** Each driver confirms that a session is on the subscription login, and the app shows the route. The driver does the check before the first turn. Spike #32 tested the signals for Claude Code and Codex (`docs/drivers.md`, "Subscription route details (#32)"):
   - Claude: the `account` object in the reply to the `initialize` control request. The session is on the subscription login when `subscriptionType` is present, `apiProvider` is `"firstParty"`, and `apiKeySource` and `tokenSource` are absent. `claude auth status --json` gives the login state with no session and no turn. `apiKeySource` in the init event is not a signal of a login: it is `"none"` also when there is no credential.
   - Codex: `account/read` on `codex app-server`. `account.type` is `"chatgpt"`, `"apiKey"`, or `account` is `null`. `codex login status` gives the same state. The stream of `codex exec` has no route signal.
@@ -217,7 +258,7 @@ Every agent must run on the user's subscription login (D3). The environment that
   - No subscription login, API key present: the agent runs on the key. The core keeps the key variables of that provider. The app shows the route as API key. This is not an error.
   - No subscription login and no API key: an error. The app shows it to the user and names the two ways to fix it.
   - A missing API key is an error only in the last state.
-- **(f) Open question: macOS Keychain.** Can the child processes of a GUI-launched app read a login that the CLI stores in the macOS Keychain? vibe-code gives no evidence. Its recorded output is from Linux, where the login is a file. On macOS, Claude Code keeps the login in the Keychain and Codex keeps it in `~/.codex/auth.json` (#32, from a terminal). *verify* in M0, from a real app bundle (#33).
+- **(f) macOS Keychain.** A child process of a GUI-launched app can read the login that Claude Code keeps in the macOS Keychain, with no prompt (#33). Codex keeps its login in `~/.codex/auth.json`, and that also works. The login needs no special step and does not need the probe: it needs `HOME`, which launchd gives. Tested for a bundle with a linker signature and with an ad-hoc signature, started by LaunchServices (`open`) and by launchd. Not tested: a double-click in Finder (the owner does this run, issue #33), a Developer ID signature, a locked keychain, and a working directory in a protected folder such as Documents. Do not turn on the App Sandbox: it blocks the reads of the CLI directories and the start of the CLIs.
 
 ### Deferred: Gemini CLI and ACP
 
@@ -248,14 +289,20 @@ Crates: `tauri` 2, `tokio`, `sqlx` with SQLite, `axum`, `rmcp` for the MCP serve
 src-tauri/src/
   hub/          rooms, routing, guardrails
   supervisor/   member actor, state machine, turn queue
-  drivers/      mod.rs (trait), claude.rs, codex.rs
+  drivers/      mod.rs (trait), fake.rs, claude/, codex/
   bus_mcp/      MCP server and tool handlers
   store/        migrations, queries
+  model/        shared types
+  cli_env/      login-shell probe, CLI discovery, provider status
+  process/      start and stop of child processes, watchdog, startup sweep
   worktree.rs
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
+  state.rs      startup, recovery, shutdown
 src/            React UI
 ```
+
+`docs/design.md` has the module map, the exact shared types and the actor layout for M1.
 
 ## 6. Agent drivers
 
@@ -269,19 +316,26 @@ The M0 spikes compared this trait with the two CLIs. The sketch below is the cor
 #[async_trait]
 pub trait AgentDriver: Send {
     fn capabilities(&self) -> Capabilities;
-    async fn list_models(&mut self) -> Result<Vec<ModelInfo>>;
-    async fn start(&mut self, cfg: &LaunchConfig) -> Result<SessionId>;
-    async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> Result<()>;
-    async fn list_sessions(&self, cwd: &Path) -> Result<Vec<SessionSummary>>;
-    async fn prompt(&mut self, input: TurnInput) -> Result<TurnId>;
-    async fn steer(&mut self, input: TurnInput) -> Result<()>;
-    async fn interrupt(&mut self) -> Result<()>;
-    async fn compact(&mut self, keep: Option<String>) -> Result<()>;
-    async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> Result<()>;
-    async fn set_model(&mut self, model: &str, effort: Effort) -> Result<()>;
-    async fn set_permission_preset(&mut self, preset: PermissionPreset) -> Result<()>;
-    async fn shutdown(&mut self) -> Result<()>;
-    fn events(&mut self) -> mpsc::Receiver<DriverEvent>;
+    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>>;
+    async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId>;
+    async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()>;
+    async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>>;
+    async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId>;
+    async fn steer(&mut self, input: TurnInput) -> DriverResult<()>;
+    async fn interrupt(&mut self) -> DriverResult<()>;
+    async fn compact(&mut self, keep: Option<String>) -> DriverResult<()>;
+    async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()>;
+    async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()>;
+    async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()>;
+    async fn shutdown(&mut self) -> DriverResult<()>;
+}
+
+/// One for each provider. It makes the driver of one member.
+#[async_trait]
+pub trait DriverFactory: Send + Sync {
+    fn descriptor(&self) -> &ProviderDescriptor;
+    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState;
+    async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>>;
 }
 
 pub struct Capabilities {
@@ -332,7 +386,9 @@ pub enum DriverEvent {
 }
 ```
 
-`LaunchConfig` carries: executable, launch environment (`native` only in v1), working directory, model, effort, the instruction text (protocol card, brief, agent prompt), the bus MCP URL, and the permission preset. A method the provider cannot support returns `Unsupported`, and the UI hides the matching control using `capabilities()`.
+`LaunchConfig` carries the values of one member: launch environment (`native` only in v1), working directory, model, effort, the instruction text (protocol card, brief, agent prompt), the bus MCP URL, and the permission preset. The values that one member does not own go to the driver when `DriverFactory::create` makes it, in `DriverContext`: the executable, the environment of agent processes, a scratch directory, the interface that starts child processes, and the sender of the event channel. The reason is decision D11: one Codex process serves all Codex members. A method the provider cannot support returns `DriverError::Unsupported`, and the UI hides the matching control using `capabilities()`. `docs/design.md`, section 2.2, has the full types and the rules of the contract.
+
+Driver events flow on one bounded channel. The supervisor makes the channel and gives the sender to the factory. The first version of this trait had a method `events()` that returned the receiver. It is removed: such a method can give the receiver only one time, and the supervisor must read events while a driver call is pending.
 
 The session of each CLI stores only a part of `LaunchConfig`. Thus `start` and `resume` both get the full `LaunchConfig`, and the driver sends all of it each time. Section 6.2, row "Send again on each start and resume", gives the list.
 
@@ -438,7 +494,7 @@ More tested facts that the drivers must keep. Each one confirms or corrects a fi
 - **Claude Code: one long-lived process for each agent, with the raw protocol spoken by the Rust core.** It gives steer, a live model and effort change, an interrupt that keeps the process, and the control route for permission requests (#5, #7). No Node sidecar: spike #5 showed that the raw protocol is sufficient.
 - **Fallback, Claude Code only: one process per turn** (`claude -p --resume <id>`, prompt on stdin). It loses steer and the live model change. SIGINT still gives a graceful stop with a `result` and usage (#5). It needs the MCP route for permission requests. A warm long-lived process starts its first text about 0.4 s earlier (#3).
 - Each chosen model ran on the subscription login with no API-key variable in the environment (`docs/drivers.md`, "Evidence of the route" and "Subscription route evidence" of each spike).
-- If spike #18 shows a cleanup reason against long-lived processes, the owner reviews this decision.
+- Spike #18 found no cleanup reason against long-lived processes. A process per turn needs the same three cleanup parts, because a crash in a turn leaves the same processes (section 5, "Process cleanup").
 
 Do not launch Claude with `--bare`. Bare mode does not use the subscription login (#32). Without it, a headless session loads the project's `CLAUDE.md`, the skills and the plugins of the user, which is what an adopted session expects (#4). Hooks were not checked. With `--strict-mcp-config`, the session loads no MCP server but the bus, so an adopted session loses the MCP servers that it had in the terminal. Codex loads the `AGENTS.md` of the working directory (#9). The app does not control these files.
 
@@ -525,7 +581,7 @@ Every message is stored once in its room's log and is visible to every member. R
 | `kind` | enum | `message`, `task`, `result`, `question`, `fyi`, `system`. |
 | `body` | markdown text | Capped at 32 KB. Larger content goes in a file and the message names the path. |
 | `reply_to` | seq, optional | The message this answers. |
-| `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. |
+| `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. A message from an agent in a turn with no input message, such as its first turn, gets 1. |
 | `urgent` | boolean | Human only. Requests steering into a running turn. |
 
 ### 7.2 Routing rules
@@ -557,9 +613,9 @@ The moderator is not given a turn for messages other members address to each oth
 | State | Meaning | Next |
 | --- | --- | --- |
 | `pending` | Waiting for the recipient to be idle, or for the room to be unpaused. | `in_turn` when the supervisor starts a turn containing it. |
-| `in_turn` | Included in the input of a turn that is running. | `done` on `TurnCompleted`. Back to `pending` if the process exits or the app restarts mid-turn. |
+| `in_turn` | Included in the input of a turn that is running. | `done` on `TurnCompleted` with the stop reason `Completed` or `Interrupted`. Back to `pending` if the turn fails, the process exits or the app restarts mid-turn. |
 | `done` | The turn that carried it completed. | Final. |
-| `failed` | Returned to `pending` 3 times without a completed turn. | The human is notified and can retry. |
+| `failed` | Returned to `pending` 3 times without a completed turn. A normal quit of the app, a login error and a stop by the human do not count. | The human is notified and can retry. |
 
 When a member is idle and has pending deliveries, the supervisor puts all of them into one turn. When the member is busy they wait, except that an `urgent` message is steered into the running turn if the driver supports it. Because the app starts the turn, agents the app drives never call a read or acknowledge tool.
 
@@ -611,7 +667,7 @@ The supervisor runs one state machine per agent and is the only code that calls 
 
 | State | Meaning | Leaves when |
 | --- | --- | --- |
-| `starting` | Process spawned, session being created or resumed. | First turn completes, to `idle`. Failure, to `error`. |
+| `starting` | Process spawned, session being created or resumed. | A new session: the first turn completes, to `idle`. A resumed session: `SessionReady` arrives, to `idle`. Failure, to `error`. |
 | `idle` | Waiting. No turn running. | A delivery is pending, to `running`. Compaction is due, to `compacting`. |
 | `running` | A turn is in progress. | `TurnCompleted`, to `idle`. A permission request, to `needs_approval`. |
 | `needs_approval` | Blocked on the human's answer. | The human answers, back to `running`. |
@@ -624,7 +680,8 @@ Notes from the spikes:
 
 - `needs_approval`: Codex reports the wait in `thread/status/changed` with `waitingOnApproval` (#12). The Claude stream has no such event: the driver sets the state when the permission request arrives (#7).
 - A `Compacted` event with the cause `Provider` does not change the state. It can arrive while the member is `running` (#11).
-- A member is `starting` until its first turn completes. Before that turn, the session is not durable and cannot be resumed (#3, #8).
+- A member with a new session is `starting` until its first turn completes. Before that turn, the session is not durable and cannot be resumed (#3, #8). A resumed session needs no first turn.
+- "Login needed" (section 8.6) is the state `error` with its own error kind, so that the UI shows the login instruction.
 
 ### 8.2 Start sequence
 
@@ -713,7 +770,7 @@ Each agent has a context policy setting: `compact`, `restart`, or `manual`. Defa
 
 ### 8.7 Worktrees
 
-- Created with `git worktree add <path> -b agentrooms/<room>/<member>` from the room's base branch.
+- Created with `git worktree add <path> -b aichatrooms/<room>/<member>` from the room's base branch.
 - Removing an agent leaves the worktree. The UI offers Delete worktree and asks for confirmation when it has uncommitted changes.
 - Merging is the user's job in v1. The room view shows each agent's branch name and commits ahead of base.
 
@@ -723,9 +780,9 @@ Agents reach the room through one MCP server named `room`, served by the app at 
 
 | Tool | Listed for | Parameters | Behaviour |
 | --- | --- | --- | --- |
-| `send` | Everyone | `to: string[]`, `body: string`, `kind?: string`, `reply_to?: int` | Stores the message and routes it per section 7.2. Returns `{seq}`. |
+| `send` | Everyone | `to: string[]`, `body: string`, `kind?: string`, `reply_to?: int` | Stores the message and routes it per section 7.2. Returns `{seq, delivered_to}`: `delivered_to` names the members that get a turn, and it is empty when nobody does. `to` holds member names. A leading `@` is ignored, and `all` is a reserved name that means each agent. An agent cannot send the kind `system`. |
 | `members` | Everyone | none | Returns each member's name, role, kind, provider and state. |
-| `read_log` | Everyone | `since_seq?: int`, `limit?: int` (default 20, max 100), `from?: string` | Returns room messages in order. Read-only. |
+| `read_log` | Everyone | `since_seq?: int`, `limit?: int` (default 20, max 100), `from?: string` | Returns room messages in order. Read-only. With `since_seq`, the messages with a greater `seq`. Without it, the last `limit` messages. |
 | `route` | Moderator | `seq: int`, `to: string[]`, `note?: string` | Delivers an unaddressed message to the named members. |
 | `dismiss` | Moderator | `seq: int`, `reason: string` | Marks an unaddressed message as needing no recipient. |
 | `request_compact` | Moderator | `member: string` | Queues compaction or restart for that member per its context policy. |
@@ -737,7 +794,7 @@ Agents reach the room through one MCP server named `room`, served by the app at 
 
 Requirements:
 
-- Tokens are 32 random bytes, stored hashed, and revoked when the member is removed or the room closes.
+- Tokens are 32 random bytes. The core keeps only the hash of a token. An agent that the app drives gets a new token at each start of its process (see the last point of this list), and no agent process outlives the core, so the core keeps these hashes in memory and a token is valid only while the core runs. A token is revoked when the member is removed, the room closes or the member gets a new token. `members.token_hash` is for the deferred external members, which need a token that outlives the core.
 - Tool errors are short and actionable, for example `unknown member "reviwer"; members are: lead, impl, reviewer`.
 - `send` rejects an empty body, a body over 32 KB, a recipient not in the room, and a duplicate within the window in section 7.5.
 - Every tool call is recorded with member, tool, arguments and result status, and is visible in that agent's transcript.
@@ -747,7 +804,7 @@ Requirements:
 - Claude Code defers MCP tools by default: the agent calls the built-in `ToolSearch` before the first use of each bus tool in a session, which costs one more model request. With `ENABLE_TOOL_SEARCH=false` in the environment of the Claude process, the agent called the tool directly (#4). The Claude driver sets this variable (proposed). The spike proved only its effect on 2.1.335: check the name in the vendor documentation before use. With or without it, the driver must accept a `ToolSearch` tool call in the stream.
 - A member token can change between two starts of one session. A resumed session accepted a new URL each time (#4, #9).
 
-The app binary can also run as a stdio MCP proxy, `agentrooms bus-proxy`, which forwards to the HTTP bus. Neither v1 driver needs it: Claude Code and Codex accept the HTTP bus (#4, #9). It stays in the design for an agent that accepts only stdio MCP servers. ACP requires agents to support stdio and makes HTTP optional. The proxy must read the bus URL from an environment variable, not from its arguments, because the URL holds the member token (#9). It is not built before a driver needs it.
+The app binary can also run as a stdio MCP proxy, `aichatrooms bus-proxy`, which forwards to the HTTP bus. Neither v1 driver needs it: Claude Code and Codex accept the HTTP bus (#4, #9). It stays in the design for an agent that accepts only stdio MCP servers. ACP requires agents to support stdio and makes HTTP optional. The proxy must read the bus URL from an environment variable, not from its arguments, because the URL holds the member token (#9). It is not built before a driver needs it.
 
 ## 10. Data model
 
@@ -785,7 +842,8 @@ CREATE TABLE members (
   context_policy    TEXT,               -- compact | restart | manual
   compact_threshold REAL,
   state             TEXT NOT NULL,
-  token_hash        TEXT,
+  status_json       TEXT NOT NULL DEFAULT '{}',  -- the error and the route that the UI shows with the state
+  token_hash        TEXT,               -- external members only (section 9)
   card_reinject_due INTEGER NOT NULL DEFAULT 0,
   joined_seq        INTEGER NOT NULL,
   removed_at        INTEGER,
@@ -799,6 +857,7 @@ CREATE TABLE sessions (
   member_id         TEXT NOT NULL REFERENCES members(id),
   vendor_session_id TEXT NOT NULL,
   origin            TEXT NOT NULL,      -- started | adopted | restarted
+  route             TEXT,               -- subscription | api_key
   handoff_note      TEXT,
   started_at        INTEGER NOT NULL,
   ended_at          INTEGER
@@ -829,7 +888,8 @@ CREATE TABLE deliveries (
   routed_by     TEXT,
   route_note    TEXT,
   attempts      INTEGER NOT NULL DEFAULT 0,
-  turn_id       TEXT,
+  input_id      TEXT,                   -- the turn input that carries it
+  turn_id       TEXT,                   -- set when the turn completes
   PRIMARY KEY (room_id, seq, recipient)
 );
 CREATE INDEX deliveries_by_recipient ON deliveries(recipient, state);
@@ -890,6 +950,20 @@ CREATE TABLE room_events (              -- joins, leaves, compactions, pauses, g
   created_at   INTEGER NOT NULL
 );
 
+CREATE TABLE child_processes (          -- the record for process cleanup (section 5)
+  id               TEXT PRIMARY KEY,
+  owner            TEXT NOT NULL,       -- a member id, or the provider of a shared process
+  marker           TEXT NOT NULL,       -- random, also in the environment of the child
+  pid              INTEGER,             -- NULL between the marker write and the start
+  pgid             INTEGER,
+  started_at_us    INTEGER,             -- start time of the process from the system, microseconds
+  executable       TEXT,                -- for the log only
+  descendants_json TEXT NOT NULL DEFAULT '[]',  -- pid and start time of each descendant
+  recorded_at      INTEGER NOT NULL,
+  ended_at         INTEGER,             -- NULL after a crash of the core
+  end_reason       TEXT                 -- exited | stopped | swept
+);
+
 CREATE TABLE templates (
   id        TEXT PRIMARY KEY,
   name      TEXT NOT NULL UNIQUE,
@@ -905,6 +979,8 @@ Notes:
 - `members.effort` holds a normalized level. `members.model` holds the value that the model list of the provider gave (section 6.3).
 - Text deltas are coalesced into one `text` event per contiguous block before they are written. Do not store one row per token.
 - `rooms.next_seq` is read and incremented in the same transaction that inserts the message.
+- The supervisor claims deliveries with an input ID before the driver returns the turn ID, and one turn can answer two inputs (section 6.1). Thus a delivery in `in_turn` holds `input_id`, and `turn_id` is set when the turn completes.
+- The first migration of M1 creates the tables that M1 uses: `rooms`, `members`, `sessions`, `messages`, `deliveries`, `turns`, `turn_events` and `child_processes`. `routing_decisions`, `room_events` and `templates` come with M2, and `approvals` with M3 (`docs/design.md`, section 3).
 - A room template's `spec_json` and the New room form share one TypeScript and one Rust type.
 
 ## 11. UI
@@ -1020,25 +1096,26 @@ Build in this order. Each milestone ends in something the owner can run, and non
 | Milestone | Scope | Done when |
 | --- | --- | --- |
 | M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code and Codex headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. Every spike runs on the subscription login with no API key in the environment, and records the evidence of the route used. |
-| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
+| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 has no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. M3 adds the other presets and the tray. Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4. No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
 | M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection, restart with handoff. Editing model and effort. Failure handling. | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
 | M4 Breadth | `providers.json`. Export, the settings page, provider detection, notifications, installer. | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. |
 | After v1 | External members (section 6.5). Gemini CLI and the ACP driver. Windows and WSL. | Not planned. Each one needs its own spikes first. |
 
-State of M0 on 2026-12-03:
+State of M0 on 2026-12-03: M0 is complete.
 
-- The spikes #3 to #12 and #32 are complete. For each CLI, each step of the "done when" list passed on the subscription login, and `docs/drivers.md` has the evidence.
-- No *verify* is left in the Claude Code column or the Codex column of section 6.2. The one *verify* in that table is in the deferred ACP column.
+- Each spike is complete: #3 to #12, #18, #32 and #33. For each CLI, each step of the "done when" list passed on the subscription login, and `docs/drivers.md` has the evidence.
+- No *verify* is left in the Claude Code column or the Codex column of section 6.2, and none is left in section 5. The one *verify* in section 6.2 is in the deferred ACP column.
 - The raw-protocol or sidecar choice is made: the raw protocol, no sidecar (D11).
-- Two parts of the M0 test are not complete: the process cleanup mechanism (#18) and the app that is started from Finder (#33). Their *verify* marks are in section 5. M0 is done when these two spikes land.
+- The process cleanup mechanism is tested: with the exit code of the core and the watchdog, no agent process survived a normal exit, a panic, `SIGTERM` or `SIGKILL` of its parent (#18).
+- One owner step stays open on #33: a run of the spike bundle that starts with a double-click in Finder. The spike started the bundle through LaunchServices and launchd, which give the same environment.
 
 ### Test requirements
 
 - A scripted `FakeDriver` makes hub and supervisor tests deterministic. No unit test may need a real CLI.
 - Every routing rule in section 7.2 and every guardrail in section 7.5 has a unit test.
 - A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
-- Tests against real CLIs run only when `AGENTROOMS_LIVE_TESTS=1`.
+- Tests against real CLIs run only when `AICHATROOMS_LIVE_TESTS=1`.
 - For each tested CLI version, the repo holds recorded output of the real CLI. Tests replay it through the driver parsers. A person records these fixtures by hand. CI never records them.
 - At startup, the app checks that the `--help` output of the installed CLI declares each flag that a driver passes. This check is used in place of version floors. One exception is known: `claude --help` of 2.1.335 does not show `--permission-prompt-tool`, although the flag works and the vendor CLI reference documents it (#7). The driver keeps a list of such flags and does not fail the check for them. The Codex driver passes no flag: for `codex app-server` the check is the `initialize` reply and the result of each request.
 
@@ -1069,8 +1146,8 @@ The design depends on two vendor protocols that change often, so the largest ris
 | The moderator routes badly | Work goes to the wrong agent or to too many. | Every decision is visible and the human can re-route. Rooms can run with no moderator. |
 | Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement there is no API-key fallback, so a restriction blocks that provider. | The owner confirmed on 2026-12-03 that this use is acceptable (issue #21). Vendor terms can change: check them again before a public release. |
 | A turn is billed to an API key without the user knowing | Claude Code and `codex exec` use a key in place of the login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Section 5. |
-| The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Read the login-shell environment at start. Test from a real app bundle, not from a terminal. Section 5. |
-| Orphaned processes | A crash could leave agents running and editing files. | Kill each agent's process group on exit, and run a startup sweep for child processes recorded in the database. The mechanism is a *verify* for M0. Section 5. |
+| The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Resolved in M0 (#33): the login-shell probe and the fallback list find the CLIs, and a child of a GUI-launched app reads the Keychain login with no prompt. Not tested: a Developer ID build, a locked keychain, and a working directory in a protected folder. Test from a real app bundle, not with `open` from a terminal. Section 5. |
+| Orphaned processes | A crash could leave agents running and editing files. A kill of the process group of an agent does not reach its tool commands, which run in a new session. | Tested in M0 (#18): one stop procedure that reads the process tree first, a watchdog process for a crash of the core, and a startup sweep with an identity check of process ID and start time. Limits: a tool command that starts a daemon, and the tool commands of an agent that died by itself, are found only from the recorded descendants. Not tested with a tokio runtime, a Tauri core or more than one agent: M1 tests these. Section 5. |
 
 ## Sources
 

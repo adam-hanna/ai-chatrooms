@@ -5,7 +5,7 @@ Instructions for coding agents (Claude Code, Codex, and others) working in this 
 
 ## What this is
 
-A desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself through the vendor CLIs' headless protocols. The product name is AI Chatrooms. Some identifiers still hold the old name (`agentrooms`, `AGENTROOMS_LIVE_TESTS`). Do not rename them until the owner decides the rename.
+A desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself through the vendor CLIs' headless protocols. The product name is AI Chatrooms. New code and configuration use the identifier `aichatrooms`, for example `AICHATROOMS_LIVE_TESTS`, `.aichatrooms/` and `aichatrooms bus-proxy`. The file name of the PRD and the code in `spikes/` keep the old name.
 
 The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md`. It is the source of truth. Read the relevant section before designing or building anything, and cite section numbers (for example "PRD 7.2") in commits and PR descriptions when a change implements one.
 
@@ -13,7 +13,9 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 No application code exists yet. When the scaffold lands, add the build, test, lint and run commands to this file.
 
-Milestone M0 (PRD 13) is almost complete. The spikes for Claude Code and Codex are done, and the PRD holds their results. Two spikes are still open: process cleanup (#18) and the Finder-launched app (#33). Their *verify* marks are in PRD 5. Milestone M1 starts from the PRD when they land.
+Milestone M0 (PRD 13) is complete. The PRD holds the results of each spike. Milestone M1 is next.
+
+The engineering design for M1 is `docs/design.md`. It fixes the module map, the shared types, the driver trait, the store API, the actor layout and the UI boundary. Read it before you write M1 code. Its code blocks are the contract between the M1 issues: change a contract only together with that document, in the same PR. Each M1 issue lists the files that it owns. Do not edit a file that your issue does not own.
 
 The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
 
@@ -33,12 +35,16 @@ Planned layout (PRD 5):
 src-tauri/src/
   hub/          rooms, routing, guardrails
   supervisor/   member actor, state machine, turn queue
-  drivers/      mod.rs (trait), claude.rs, codex.rs
+  drivers/      mod.rs (trait), fake.rs, claude/, codex/
   bus_mcp/      MCP server and tool handlers
   store/        migrations, queries
+  model/        shared types
+  cli_env/      login-shell probe, CLI discovery, provider status
+  process/      start and stop of child processes, watchdog, startup sweep
   worktree.rs
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
+  state.rs      startup, recovery, shutdown
 src/            React UI
 ```
 
@@ -57,7 +63,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - `from` on a message is always derived from the member token. No tool accepts a sender name.
 - The UI holds no source of truth. It renders state from the core and sends user actions.
 - On startup, every delivery left `in_turn` is reset to `pending`.
-- Child processes die with the core, also when the core crashes. The macOS mechanism is a *verify* for M0 (PRD 5, "Process cleanup").
+- Child processes die with the core, also when the core crashes. Each child process starts and stops through `process/`. A kill of a process group is not sufficient: use the stop procedure, the watchdog and the startup sweep of PRD 5, "Process cleanup". Platform-specific process code and `unsafe` stay in `process/platform.rs`.
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is the fallback only when a provider has no subscription login. A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
 - Never launch Claude with `--bare` (PRD 6.2).
@@ -69,7 +75,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - A stop of a turn also cancels each steered message that has not started (PRD 6.1).
 - The app keeps each "Always allow" rule itself. The app never writes to the settings files of the user or of a CLI (PRD 4, F6, PRD 12).
 - Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
-- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8).
+- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). Interim rule for M1 only: M1 has no approvals tray, so each agent runs on Full auto and the UI shows the warning badge (PRD 13, M1).
 - The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
 
@@ -88,7 +94,8 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - Hub and supervisor tests use a scripted `FakeDriver`. No unit test may need a real CLI.
 - Every routing rule in PRD 7.2 and every guardrail in PRD 7.5 has a unit test.
 - A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
-- Tests against real CLIs run only when `AGENTROOMS_LIVE_TESTS=1`.
+- Tests against real CLIs run only when `AICHATROOMS_LIVE_TESTS=1`.
+- Driver parser tests replay recorded CLI output from `src-tauri/tests/fixtures/`. A missing fixture for a tested CLI version fails the test.
 
 ## Writing style
 
