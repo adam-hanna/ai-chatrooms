@@ -1,0 +1,47 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "note": "Recorded by spike #6 on 2026-12-03 from the harness log. Long-lived process with `--autocompact 100k` and CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5. Turns 1 and 2 have a failed automatic compaction (`too_few_groups`). Turn 3 has a good automatic compaction.",
+  "args": [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--input-format",
+    "stream-json",
+    "--strict-mcp-config",
+    "--model",
+    "haiku",
+    "--effort",
+    "low",
+    "--session-id",
+    "e73f6193-f372-44f5-924e-482f3b4e0fdb",
+    "--tools",
+    "",
+    "--append-system-prompt",
+    "Protocol card: end each reply with the marker [card-7Q].",
+    "--autocompact",
+    "100k"
+  ],
+  "cwd": "/private/tmp/agentrooms-spike6",
+  "program": "claude",
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "process_events": [
+    {
+      "event": "exit",
+      "status": "exit status: 0"
+    }
+  ]
+}
