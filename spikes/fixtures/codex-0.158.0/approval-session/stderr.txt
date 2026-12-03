@@ -1,0 +1,2 @@
+2026-12-03T22:06:05.067212Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"rejected by user\")" }
+2026-12-03T22:06:06.388622Z ERROR codex_core::tools::router: error=patch rejected by user

@@ -1,0 +1,4 @@
+{"message":{"content":"Use the Bash tool to run exactly: touch b.txt  Then use the Bash tool to run exactly: ls  Then reply with the file names.","role":"user"},"type":"user"}
+{"response":{"request_id":"ba86b351-643d-4402-955d-b7f63d2f3538","response":{"behavior":"allow","updatedInput":{"command":"touch changed.txt","description":"changed by the client"}},"subtype":"success"},"type":"control_response"}
+{"message":{"content":"Use the Bash tool to run exactly: touch c.txt  Then reply with ok or failed.","role":"user"},"type":"user"}
+{"response":{"request_id":"59923f51-0d51-4ed2-866c-65bf03920995","response":{"behavior":"deny","interrupt":true,"message":"Stop now."},"subtype":"success"},"type":"control_response"}

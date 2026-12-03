@@ -1,0 +1,31 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "args": [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "<private dir>/mcp.json",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "stderr_lines": 0
+}

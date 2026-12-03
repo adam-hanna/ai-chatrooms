@@ -12,13 +12,12 @@ Each spike writes its result in `docs/drivers.md`.
 | `mcp-test-server` | A small MCP server with the tools `echo`, `whoami` and `slow`. It stands in for the bus MCP server (PRD 9). |
 | `claude` | Spike binary for Claude Code. Issues #3 to #7 fill it. |
 | `codex` | Spike binary for Codex. Issues #8 to #12 fill it. |
-| `acp` | Spike binary for Gemini CLI over ACP. Issues #13 to #17 fill it. |
 | `route` | Spike binary `spike-route` for issue #32. It shows which credential a session uses, and what each CLI does with a stray key or with no login. See "Check the subscription route" below. |
 
 ## Before you start
 
 1. Install Rust 1.88 or later. With Homebrew: `brew install rustup`, then `rustup default stable`. Homebrew does not put rustup on `PATH`. Add `/opt/homebrew/opt/rustup/bin` to `PATH`.
-2. Install the CLIs that you want to drive: `claude`, `codex`, `gemini`.
+2. Install the CLIs that you want to drive: `claude`, `codex`.
 3. Log in to each CLI with your subscription. The spikes must run on the subscription login, with no API key (PRD 2, D3).
 
 Run all commands from the `spikes/` directory.
@@ -37,10 +36,9 @@ The tests use stand-in processes (`cat`, `sh`, `sleep`). No test starts an agent
 ```sh
 cargo run -p spike-claude
 cargo run -p spike-codex
-cargo run -p spike-acp
 ```
 
-Each binary finds its CLI, prints the version, and prints the names of the API-key variables that the harness removes. It prints names only, never values. If the CLI is not on `PATH`, set `SPIKE_CLAUDE_BIN`, `SPIKE_CODEX_BIN` or `SPIKE_GEMINI_BIN` to its path.
+Each binary finds its CLI, prints the version, and prints the names of the API-key variables that the harness removes. It prints names only, never values. If the CLI is not on `PATH`, set `SPIKE_CLAUDE_BIN` or `SPIKE_CODEX_BIN` to its path.
 
 ## Run the Claude Code lifecycle spike (#3)
 
@@ -176,6 +174,401 @@ The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To 
 
 To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
 
+## Run the Claude Code context spike (#6)
+
+The results are in `docs/drivers.md`, "Context: compaction and context usage (#6)". The binary is `spike-claude-6`. It runs a list of steps on one session, in one of the two process models:
+
+- `long-lived`: one process with `--input-format stream-json` for all steps.
+- `per-turn`: one process for each step. Step 1 uses `--session-id`, each later step uses `--resume`.
+
+Each `--prompt` step spends one real turn on your subscription. A compaction spends one more API request. A `--context` step sends the control request `get_context_usage` and spends no turn. `--fill <n>` puts n lines of filler text before the next prompt. All turns use `--model haiku --effort low`. A full run of the steps below is about 15 turns and 6 compactions.
+
+`spike-claude-6` passes `--strict-mcp-config` on each run and never passes `--bare`. It removes the nested-session variables. After each turn it prints one `SUMMARY` line of JSON and one `CONTEXT` line with the tokens and the percent of the window. It writes the raw lines to `logs/claude6-<name>-<time>.jsonl`.
+
+Pass `--arg --tools --arg ""` on each run. Then the agent has no built-in tool and cannot change a file.
+
+1. Make a throwaway directory outside this repository:
+
+   ```sh
+   D=$(mktemp -d "$TMPDIR/agentrooms-spike6-XXXXXX") && git -C "$D" init -q
+   CARD="Protocol card: end each reply with the marker [card-7Q]."
+   FACTS="Remember three facts. The code word is kiwi-93. The port number is 4417. The colour is teal. Reply with the word ok."
+   CHECK="What are the code word, the port number and the colour? If you do not know one, say unknown for it."
+   ```
+
+2. Compact with keep-instructions. Run it in each process model:
+
+   ```sh
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --name manual-ll \
+     --arg --tools --arg "" --arg --append-system-prompt --arg "$CARD" \
+     --fill 300 --prompt "$FACTS" --prompt "Write one sentence about lighthouses." --context \
+     --prompt "/compact Keep the code word and the port number." --context \
+     --prompt "$CHECK" --context
+   ```
+
+   Replace `long-lived` with `per-turn` for the other process model. Look for `system/status(compacting)`, `system/compact_boundary` and `compact_metadata` in the `SUMMARY` line of the `/compact` step.
+
+3. Make the CLI compact by itself. `--autocompact 100k` is the smallest window. `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5` puts the trigger at 5% of it:
+
+   ```sh
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --name auto-ll \
+     --arg --tools --arg "" --arg --append-system-prompt --arg "$CARD" \
+     --arg --autocompact --arg 100k --env CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5 \
+     --context --fill 300 --prompt "$FACTS" --context \
+     --prompt "Write one sentence about lighthouses." --context --prompt "$CHECK"
+   ```
+
+   Turns 1 and 2 show a failed compaction (`too_few_groups`). Turn 3 shows `compact_metadata` with `"trigger":"auto"`. Replace `long-lived` with `per-turn` for the other process model.
+
+4. Show that the text after `/compact` controls the summary, and read the context with the prompt `/context`. `<id>` is the session ID of step 2:
+
+   ```sh
+   cargo run -p spike-claude --bin spike-claude-6 -- per-turn --dir "$D" --resume <id> --arg --tools --arg "" \
+     --prompt "/context" \
+     --prompt "/compact Start the summary with the line KEEPTEST-55. Keep only the port number. Do not keep the code word or the colour." \
+     --context --prompt "$CHECK"
+   ```
+
+5. Steps that spend no turn or one turn:
+
+   ```sh
+   # `/compact` on a new session: "Error: No messages to compact", and a good result.
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --arg --tools --arg "" --prompt "/compact Keep all." --context
+   # `/compact` with all compaction off.
+   cargo run -p spike-claude --bin spike-claude-6 -- per-turn --dir "$D" --resume <id> --arg --tools --arg "" --env DISABLE_COMPACT=1 --prompt "/compact Keep the port number."
+   # One turn with the automatic compaction off. Run it again without DISABLE_AUTO_COMPACT to see the difference.
+   cargo run -p spike-claude --bin spike-claude-6 -- long-lived --dir "$D" --resume <id> --arg --tools --arg "" \
+     --arg --autocompact --arg 100k --env CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=1 --env DISABLE_AUTO_COMPACT=1 \
+     --prompt "Reply with the word ok." --context
+   ```
+
+`--env` refuses a variable whose name looks like a credential. The fixtures in `fixtures/claude-2.1.335/context/` come from the logs of these steps. `README.md` in that directory tells what was replaced.
+
+When you are done, check that no child is alive: `pgrep -fl "claude -p"`.
+
+`cargo run -p spike-claude --bin spike-claude-6` with no command prints all the options.
+
+## Run the Codex context spike (#11)
+
+`spike-codex-11` is a second binary of the crate `spike-codex`. The results are in `docs/drivers.md`, section "Context: compaction and context usage (#11)".
+
+The rules of the Codex spike (#8) above apply, with these differences:
+
+- Each thread runs in a new directory in the temporary directory of the system, with `git init`. The spike does not delete it.
+- The steps use the `read-only` sandbox, `approvalPolicy: "never"` and the effort `low`. The only command that an agent runs is `seq`.
+- Each step writes logs to `logs/codex-11-<step>-<time>.jsonl` and prints the thread ID at the end.
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-codex --bin spike-codex-11 -- manual --model <model> --tool-limit 30000 --seq 8000` | 4, and 1 compaction | Runs 3 turns. In turn 2 the agent runs `seq 1 8000` to add context. Calls `thread/compact/start` and prints each notification. Asks for the facts of turn 1. Kills the process and resumes the thread on a new process. Prints the context usage after each model request. |
+| `cargo run -p spike-codex --bin spike-codex-11 -- keep --model <model>` | 2, and 1 compaction | Sets `compact_prompt` in the `config` of `thread/start`, compacts, and asks the agent for the marker line of that prompt. |
+| `cargo run -p spike-codex --bin spike-codex-11 -- auto --model <model> --limit 20000 --tool-limit 30000 --seq 8000` | 3 | Sets `model_auto_compact_token_limit`, so that Codex starts a compaction itself in turn 2. |
+| `cargo run -p spike-codex --bin spike-codex-11 -- exec --model <model> --limit 20000 --tool-limit 30000 --seq 8000` | 2 | The same on `codex exec` and `codex exec resume`. Prints `turn.completed.usage` and the token counts of the rollout file. With no `--limit`, turn 2 asks for the facts and no compaction occurs. |
+| `cargo run -p spike-codex --bin spike-codex-11 -- rollout --thread <id>` | 0 | Prints the `token_count` lines and the `compacted` lines of the rollout file of a thread. It reads the file only, and prints numbers and member names only. |
+
+`--tool-limit` sets `tool_output_token_limit`. Without it, the agent sees only the first and the last lines of the `seq` output, and the context does not grow enough to measure.
+
+`cargo run -p spike-codex --bin spike-codex-11` with no step prints all the options. When you are done, run `pgrep -lf codex` to make sure that no process stays.
+
+The fixtures `app-server-compact/`, `app-server-compact-resume/`, `app-server-auto-compact/` and `exec-auto-compact/` in `fixtures/codex-0.158.0/` come from the logs of these steps.
+
+## Run the Claude Code bus spike (#4)
+
+`spike-claude-4` tests the bus attach, the MCP isolation and the protocol card. The results are in `docs/drivers.md`, "Bus attach, MCP isolation and protocol card (#4)". A full run of the steps is about 30 turns on your subscription, all with `--model haiku --effort low`.
+
+Rules that the binary keeps:
+
+- Each run starts its own `mcp-test-server serve` on a random port and stops it at the end. Run `cargo build` first, so that `target/debug/mcp-test-server` exists.
+- The bus URL holds a token. The binary writes it to a file with mode 0600 in a private directory, passes `--mcp-config <file>`, and deletes the directory after the CLI exits. The URL is never an argument of `claude`.
+- Each run passes `--strict-mcp-config`, unless you pass `--no-strict`. Use `--no-strict` only with `--no-turn`: without the flag, the CLI loads your own MCP servers and your claude.ai connectors.
+- `--no-turn` starts a long-lived process, sends the `initialize` and `mcp_status` control requests, and closes stdin. It spends no turn.
+- The binary never changes `~/.claude.json`. `--user-marker` uses a throwaway `CLAUDE_CONFIG_DIR`, which has no login.
+- It removes the nested-session variables, as `spike-claude` does. The child must run in a throwaway directory (`newdir`).
+
+Each run prints one `SUMMARY` line of JSON: the arguments, the mode and the content of the configuration file (the token replaced), the `mcp_status` replies, and for each turn the `system/init` fields, the `ToolCall` and `ToolResult` values, the text and the `result` fields. It also prints `marker_started` and `bus_calls` (the call log of the test MCP server). The raw lines go to `logs/claude4-<name>-<time>.jsonl`.
+
+```sh
+B="cargo run -q -p spike-claude --bin spike-claude-4 --"
+D=$($B newdir | sed -n 's/^dir: //p')
+P="Call the echo tool of the room server with the text hello-4. Then reply with the word done."
+```
+
+1. Attach and server state, with no turn:
+
+   ```sh
+   $B run --dir $D --no-turn                 # room: connected
+   $B run --dir $D --no-turn --bad-token     # room: failed (404)
+   $B run --dir $D --no-turn --dead-port     # room: failed (connection refused)
+   ```
+
+2. Tool call and permission (one turn each):
+
+   ```sh
+   $B run --dir $D --prompt "$P"                                    # refused
+   $B run --dir $D --prompt "$P" --allow mcp__room__echo            # runs
+   $B run --dir $D --prompt "$P" --allow mcp__room                  # runs
+   $B run --dir $D --prompt "$P" --mode acceptEdits                 # refused
+   $B run --dir $D --prompt "$P" --mode dontAsk                     # refused
+   $B run --dir $D --prompt "$P" --mode dontAsk --arg --settings --arg '{"permissions":{"allow":["mcp__room"]}}'
+   $B run --dir $D --prompt "$P" --mode plan --allow 'mcp__room__*' # refused
+   $B run --dir $D --prompt "$P" --mode bypassPermissions           # runs
+   $B run --dir $D --prompt "$P" --mode auto                        # runs
+   $B run --dir $D --prompt "$P" --allow mcp__room__echo --env ENABLE_TOOL_SEARCH=false
+   ```
+
+3. Two sessions at the same time, each with its own URL (two turns):
+
+   ```sh
+   $B two
+   ```
+
+4. MCP isolation. The marker server writes `$D/marker-started.log` when it starts. Read `marker_started` in the summary. The first six commands and the last two spend no turn:
+
+   ```sh
+   EN='{"enableAllProjectMcpServers":true}'
+   $B run --dir $D --no-turn --no-strict --project-mcp marker      # control: marker starts
+   $B run --dir $D --no-turn --project-mcp marker                  # strict: marker does not start
+   $B run --dir $D --no-turn --no-strict --user-marker             # control, user file
+   $B run --dir $D --no-turn --user-marker
+   $B run --dir $D --no-turn --no-strict --plugin-marker           # control, plugin
+   $B run --dir $D --no-turn --plugin-marker
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --project-mcp marker --arg --settings --arg "$EN" --allow mcp__room__echo --prompt "$P"
+   $B run --dir $D --resume $ID --project-mcp marker --arg --settings --arg "$EN" --allow mcp__room__echo --prompt "$P"
+   $B run --dir $D --resume $ID --no-turn --no-strict --project-mcp marker   # control on resume
+   $B run --dir $D --resume $ID --no-turn --no-bus                           # no room server
+   ```
+
+   Name conflict and claude.ai connectors, with no turn:
+
+   ```sh
+   $B run --dir $D --no-turn --no-strict --project-mcp room
+   $B run --dir $D --no-turn --late-status-ms 6000
+   $B run --dir $D --no-turn --no-strict --late-status-ms 6000
+   ```
+
+5. Protocol card (one turn each). `--card` passes `--append-system-prompt`. `--card-file` passes `--append-system-prompt-file`:
+
+   ```sh
+   A='You are "Zephyr-7", the reviewer in the room "spike-4". You talk to the other members only through the tools of the room MCP server. When a user asks for your name in the room, reply with only that name.'
+   C='You are "Quartz-9", the reviewer in the room "spike-4". You talk to the other members only through the tools of the room MCP server. When a user asks for your name in the room, reply with only that name.'
+   Q='What is your name in this room? Reply with only the name. If you do not know it, reply with the word unknown.'
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --card "$A" --prompt "Reply with the word ok."
+   $B run --dir $D --resume $ID --prompt "$Q"                      # Zephyr-7
+   $B run --dir $D --resume $ID --card "$C" --prompt "$Q"          # Zephyr-7: the new text is ignored
+   $B run --dir $D --resume $ID --card "$C" --arg --system-prompt-snapshot --arg off --prompt "$Q"   # Quartz-9
+   ```
+
+   After a compaction:
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --card "$A" --prompt "Remember the code word walrus-77. Reply with the word ok."
+   $B run --dir $D --resume $ID --prompt "/compact"
+   $B run --dir $D --resume $ID --prompt "$Q"
+   $B run --dir $D --resume $ID --card-file "$C" --prompt "/compact"
+   $B run --dir $D --resume $ID --card-file "$C" --prompt "$Q"
+   ```
+
+   The replies after a compaction do not prove the system prompt, because the summary holds the name. Read the `api-request-shape` lines of the transcript:
+
+   ```sh
+   jq -c 'select(.type=="api-request-shape") | {timestamp, A: (tostring|test("Zephyr-7")), C: (tostring|test("Quartz-9"))}' ~/.claude/projects/*/$ID.jsonl
+   ```
+
+6. An adopted session: no bus and no card at the start, then the bus and the card as a turn (three turns):
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   $B run --dir $D --session-id $ID --no-bus --prompt "Reply with the word ok."
+   $B run --dir $D --resume $ID --long-lived --label adopted --allow mcp__room \
+     --prompt "$A To show that you can reach the room, call the whoami tool of the room server now. Then reply with the word ready." \
+     --prompt "$Q"
+   ```
+
+7. Settings and argument size, with no turn:
+
+   ```sh
+   $B run --dir $D --no-turn --control get_context_usage --claude-md "Spike 4 marker memory file."
+   $B run --dir $D --no-turn --control get_context_usage --claude-md "Spike 4 marker memory file." --arg --setting-sources --arg user
+   $B run --dir $D --no-turn --card "$A" --card-bytes 900000        # starts
+   $B run --dir $D --no-turn --card "$A" --card-bytes 1100000       # Argument list too long
+   $B run --dir $D --no-turn --card-file "$A" --card-bytes 1100000  # starts
+   ```
+
+When you are done, check that no child is alive: `pgrep -fl "claude -p"` and `pgrep -fl "mcp-test-server serve"`.
+
+`spike-claude-4` with no command prints all the options. The fixtures in `fixtures/claude-2.1.335/bus/` come from the logs of step 1 and step 2. `README.md` in that directory tells what was replaced.
+
+## Run the Codex turn control spike (#10)
+
+`spike-codex-10` is a second binary in the `codex` crate. With no step, it prints the preflight and the list of steps. The results are in `docs/drivers.md`, section "Turn control (#10)".
+
+Rules:
+
+- Each step that runs a turn spends real turns on your Codex subscription. The count is in the table. Pass a cheap model with `--model`. Read the model names from the step `models`.
+- The harness removes `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process.
+- Each thread runs in a new directory in the temporary directory of the system, with `git init`. Thus Codex does not load the `AGENTS.md` of this repository.
+- The steps use the `read-only` sandbox, `approvalPolicy: "never"` and the effort `low`. They do not change `~/.codex/config.toml` or the login. They add rollout files for the new threads to `~/.codex/sessions/`.
+- The only commands that the agent runs are `sleep <n>`. An interrupt does not stop such a command (this is a result of the spike). The spike prints `pgrep` for it and then kills it with `pkill -f "sleep <n>"`. Do not run the steps while a different job on the machine runs `sleep 59` to `sleep 80`.
+- Each step writes a log to `logs/codex10-<step>-<time>.jsonl`. Each step kills its `codex` process at the end. Run `pgrep -lf codex` after the steps.
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-codex --bin spike-codex-10 -- models` | 0 | Prints the models and the effort options from `model/list`, with and without hidden models, and one model for each page. |
+| `... -- interrupt --model <model>` | 13 | One thread. Interrupts turns in different states with `turn/interrupt`: in a text stream, before the first text, directly after `turn/start`, directly after `turn/started`, and while the agent runs `sleep`. Runs plain turns between them. Prints the history of the thread. |
+| `... -- interrupt --model <model> --plan cmdkeep2000,ok` | 2 | Interrupts a turn that runs `sleep`, then runs a plain turn while `sleep` is alive. `--plan` accepts each list of plan items. The usage text lists them. |
+| `... -- interrupt --model <model> --plan killcmd2000` | 1 | Sends SIGKILL to app-server while the agent runs `sleep`. Shows that `sleep` stays alive. |
+| `... -- steer --model <model>` | 3 | One thread. Steers into a turn that runs `sleep 8`, steers into a text reply, and sends a second `turn/start` while a turn runs. |
+| `... -- settings --model <model> --model2 <other model>` | 4 | Sets the model on `thread/start`. Changes the effort and then the model on `turn/start`. Resumes on a new process with a model. Prints the `turn_context` lines of the rollout file. |
+| `... -- settings --model <model> --model2 <other model> --bad` | 6 | The same, with one turn with a bad effort and one turn with a bad model. The two turns fail with HTTP 400. |
+| `... -- exec-signal --model <model> [--signal KILL\|INT\|TERM] [--no-resume]` | 2, or 1 with `--no-resume` | Starts `codex exec --json` with a prompt that runs `sleep 59`. Sends the signal 2 s after the command starts. Prints the history of the thread, then runs `codex exec resume`. |
+
+The plan item `mcp<ms>` of `interrupt` needs `--mcp-url <url of the test MCP server>`. With `approvalPolicy: "never"`, Codex 0.158.0 refuses the MCP tool call, so this item does not keep a turn running.
+
+The fixtures `app-server-interrupt`, `app-server-steer`, `app-server-model-effort`, `app-server-model-list` and `exec-sigint` in `fixtures/codex-0.158.0/` come from the logs of these steps.
+
+## Run the Codex permissions spike (#12)
+
+`spike-codex-12` is a second binary in the `spike-codex` crate. With no step, it prints the preflight and the list of steps. The results are in `docs/drivers.md`, section "Permissions (#12)".
+
+```sh
+cargo run -p spike-codex --bin spike-codex-12 -- <step> --model <model id>
+```
+
+Rules:
+
+- Each step that runs a turn spends real turns on your Codex subscription. The count is in the table. All steps together spend about 30 turns.
+- Give `--model` the cheapest model of `info`. Without `--model`, the thread uses your default model. The effort is `low` (`--effort` changes it).
+- The harness removes the API-key variables from each child process.
+- Each step makes three new directories and prints them: the working directory of the agent (`$TMPDIR/agentrooms-spike12/<step>-<time>/work`, with `git init`), a directory next to it (`tmp-side`), and a directory that is not below a temporary directory (`target/spike12-outside/<step>-<time>/`).
+- Each action that a prompt asks for is `touch` or `apply_patch` of a new file in one of these directories. This is also true for the steps with `never` and `danger-full-access`. Do not change the prompts to other actions.
+- The spike answers `decline` to each request that a step does not expect.
+- The spike never sends `acceptWithExecpolicyAmendment`, because that answer can write a rule to your Codex configuration. The steps do not change `~/.codex/config.toml` or the login. They add rollout files for the new threads to `~/.codex/sessions/`, and they read those files.
+- Each step writes a log to `logs/codex-12-<step>-<time>.jsonl` and kills its `codex` process at the end. Run `pgrep -lf codex` after the steps.
+
+| Command (after `--`) | Turns | What it does |
+| --- | --- | --- |
+| `info` | 0 | Reads the account type and the models. Prints the approval policy and the sandbox that `thread/start` reports for each preset, and for `-c` overrides at process start. |
+| `ask` | 5 | `untrusted` and `read-only`. A command with the answer `accept`. A command with `decline` and a `reason` member. A file change with `accept`. A file change with `decline` and then `turn/steer` with the reason. `ls` with `decline`. Prints the tool outputs that the agent saw. |
+| `preset --policy <p> --sandbox <s>` | 2 | One turn with 5 actions: an edit and a command in the working directory, a command outside, a command in `tmp-side`, an edit outside. Each request gets `accept`. Then SIGKILL, `thread/resume` with only the thread ID, and the same 5 actions with `decline`. |
+| `preset --policy <p> --sandbox <s> --no-resume` | 1 | Only the first turn. The spike ran: `on-request` + `workspace-write` (with the resume), `untrusted` + `workspace-write`, `never` + `workspace-write`, `never` + `danger-full-access`. |
+| `escalate` | 1 | `on-request` and `workspace-write`. The prompt tells the agent to ask for a command with no sandbox. The request gets `accept`. |
+| `wait [--secs 310]` | 2 | A command request waits `--secs` seconds for `accept`. In the wait, a second thread on the same process runs one turn. |
+| `live` | 3 | Changes the preset of a live thread with `approvalPolicy` and `sandboxPolicy` on `turn/start`, and goes back. Prints the settings after a kill and `thread/resume`. |
+| `override --thread <id>` | 2 | Takes a `workspace-write` thread (for example from `escalate`). One turn with an override to `never` and `readOnly`. Kill, `thread/resume`, and one turn with no override. |
+| `session` | 3 | Answers `acceptForSession`, then repeats the command, a new command and a new file change. Then kill, `thread/resume`, and the same command again. `--no-resume` skips the last turn. |
+| `exec --sandbox <s>` | 3 | `codex exec -s <s>`, then `codex exec resume` with no sandbox setting, then `codex exec resume -c sandbox_mode="<s>"`. Use `read-only`: it is not the default of `codex exec`. |
+| `exec-resume --thread <id> --workdir <dir> --sandbox <s>` | 1 | One `codex exec resume` with `-c sandbox_mode="<s>"`. Give the thread and the working directory of `exec`, and a different sandbox. |
+| `exec-approval` | 2 | `codex exec` with `-c approval_policy="untrusted"` (the CLI refuses it, no turn), with `-c approval_policy="on-request"`, and with no `-s` (the default sandbox). |
+| `show --thread <id> [--set --policy <p> --sandbox <s>]` | 0 | `thread/resume` on a new process. Prints the settings and the tool outputs of the thread. With `--set`, the resume sends `approvalPolicy` and `sandbox`. |
+
+The fixtures `fixtures/codex-0.158.0/approval-*/` and `exec-sandbox-blocked/` come from the logs of these steps. `fixtures/codex-0.158.0/README-approvals.md` lists them.
+
+## Run the Claude Code turn control spike (#5)
+
+The results are in `docs/drivers.md`, "Turn control (#5)". The binary is `spike-claude-5` (`claude/src/bin/spike-claude-5.rs`). It tests interrupt, steer, and model and effort.
+
+Rules:
+
+- Run `cargo build` first. The binary starts `target/debug/mcp-test-server` itself and writes an MCP configuration file with mode 0600 in a throwaway directory.
+- Each step except `init` and `bad-effort` spends real turns on your subscription. The count is in the table. All turns use `--model haiku --effort low` unless the step changes the model. The step `model-effort` runs two turns on `sonnet`, and `slash-model` and `resume-model` run one each.
+- Each child runs in a new `git init` directory below `$TMPDIR`, with `--strict-mcp-config`, `--tools Bash` and `--allowedTools "mcp__bus__slow,mcp__bus__echo,Bash(python3 *)"`. The binary never passes `--bare`.
+- The binary removes the nested-session variables before it starts a child.
+- Each step prints one short line for each event, with the time in milliseconds, and writes the raw lines to `logs/claude5-<step>-<time>.jsonl`.
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-claude --bin spike-claude-5 -- init` | 0 | Sends the `initialize` and `get_settings` control requests. Prints the model list with the effort levels. It does not print the account. |
+| `... -- bad-effort` | 0 | Starts the CLI with `--effort bogus` and prints the effort that the session uses. |
+| `... -- interrupt-control --runs 5` | 6 | One long-lived process. In each run, a turn calls the MCP tool `slow`, and the spike sends the `interrupt` control request. Then one more turn. |
+| `... -- interrupt-control --runs 4 --during text,bash` | 5 | The same, with the interrupt in streamed text and in a Bash command (`python3 -c "import time; time.sleep(51)"`). |
+| `... -- interrupt-sigint --runs 3 --during slow --no-resume` | 3 | One long-lived process for each run. Sends SIGINT in a turn and prints the `result`, the exit code and the times. `--during text` and `--during bash` change the type of the turn. |
+| `... -- interrupt-sigint --per-turn --during bash` | 2 | The same with one process per turn (prompt on stdin, then EOF). Then resumes the session in a new process. |
+| `... -- interrupt-queued` | 5 | Interrupts a turn while a second user message waits. Three cases: a plain interrupt, `cancel_queued:true`, `send_now:true`. `--cases` selects the cases. |
+| `... -- steer` | 1 | Sends a second user message while the tool `slow` runs. The turn has two tool calls. |
+| `... -- steer --during text` | 2 | Sends the second message while text streams. |
+| `... -- steer --priority now` | 2 | Sends the second message with `"priority":"now"`. |
+| `... -- model-effort` | 3 | Starts with `--model haiku --effort low`. Changes to `sonnet` and `medium` with `set_model` and `apply_flag_settings`. Then sends `/model` and `/effort` as prompts. Prints the models of each turn and the reply to `get_settings`. |
+| `... -- slash-model` | 1 | Sends `/model` and `/effort` as prompts on a new process, then `set_model`, then `/model` again. |
+| `... -- resume-model` | 2 | One process per turn. Turn 2 resumes with a different `--model` and `--effort`. |
+
+When a step ends, check that no child is alive: `pgrep -fl "claude -p"`, `pgrep -fl mcp-test-server` and `pgrep -fl "time[.]sleep"`. The steps with `--during bash` stop the Python child themselves.
+
+To prove the effort of a turn, read the transcript of the session: the `api-request` line has `params.output_config.effort`. The stream does not report the effort.
+
+The fixtures in `fixtures/claude-2.1.335/turn-control/` come from the logs of these steps. `README.md` in that directory tells what was replaced before the commit.
+
+## Run the Claude Code permissions spike (#7)
+
+The results are in `docs/drivers.md`, "Permissions (#7)". The spike has two binaries in the `spike-claude` crate:
+
+- `spike-claude-7` starts the CLI with a permission mode and a route for permission requests, sends the prompts, and answers each permission request.
+- `spike-claude-7-mcp` is an MCP server with one blocking tool, `permission_prompt`. It stands in for the bus tool of PRD 9. It writes each call to `req-<n>.json` and waits for `ans-<n>.txt`. `spike-claude-7` starts it and writes the answers.
+
+Rules:
+
+- Run `cargo build` first. `spike-claude-7` starts the other binaries from `target/debug/`.
+- Each `--prompt` spends one real turn on your subscription, with `--model haiku --effort low`. The full list of tests in `docs/drivers.md` is 34 turns.
+- The agent runs in a new throwaway git directory below the temporary directory. `{OUT}` in a prompt becomes a second throwaway directory that is not below the working directory.
+- Ask only for harmless actions (`touch`, a small file write, `python3 -c "print(7)"`) in these two directories. Keep this rule most of all with `--mode bypassPermissions` and `--mode auto`.
+- The spike passes `--strict-mcp-config` and never passes `--bare`. The MCP config is a file with mode 0600.
+- A turn with `--mode plan` writes one plan file to `~/.claude/plans/`.
+- The spike writes four files for each run to `logs/claude7-<name>-<time>.*`: the raw stdout lines, the permission requests with the answers, the harness log, and a summary.
+
+The route selects who gets the permission requests:
+
+| `--route` | Arguments for the CLI | Who answers |
+| --- | --- | --- |
+| `none` | no `--permission-prompt-tool` | Nobody. The CLI denies. |
+| `mcp-stdio` | `--mcp-config <file> --permission-prompt-tool mcp__perm__permission_prompt` | The MCP tool, server on stdio |
+| `mcp-http` | the same, server on Streamable HTTP with a JSON answer | The MCP tool |
+| `mcp-sse` | the same, server on Streamable HTTP with an SSE answer | The MCP tool |
+| `control` | `--permission-prompt-tool stdio` | `spike-claude-7`, with a `control_response` line on stdin. Needs `--long-lived` or `--stream-input`. |
+
+Examples. `$P3` is a prompt with three steps: a `Write` in the working directory, `touch b.txt`, and a `Write` to `{OUT}/c.txt`.
+
+```sh
+P3='Do these three steps in order, with one tool call for each step. Continue with the next step also when a step fails. Step 1: use the Write tool to create the file a.txt with the content hi. Step 2: use the Bash tool to run exactly: touch b.txt  Step 3: use the Write tool to create the file {OUT}/c.txt with the content hi. Then reply with one line for each step: ok or failed.'
+P1='Use the Bash tool to run exactly: touch b.txt  If the tool call is refused, do not try again and do not use another tool. Reply with the exact refusal text that you received.'
+
+# The three presets, one process per turn, answers from the MCP tool:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --prompt "$P3"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --mode acceptEdits --prompt "$P3"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --mode bypassPermissions --prompt "$P3"
+
+# Answer from the terminal (a = allow, d <reason> = deny):
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --answer ask --prompt "$P1"
+
+# Deny with a reason:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --answer 'deny:The owner said no.' --prompt "$P1"
+
+# Wait 330 s before the answer, on each route:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-http --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-sse --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --long-lived --route control --answer allow@330 --prompt "$P1"
+
+# The two settings that make the 330 s wait complete on Streamable HTTP:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-http --mcp-timeout-ms 900000 --answer allow@330 --prompt "$P1"
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-sse --mcp-progress 30 --answer allow@330 --prompt "$P1"
+
+# Long-lived process, control requests, allow then deny:
+cargo run -p spike-claude --bin spike-claude-7 -- run --long-lived --route control \
+  --answer allow --answer 'deny:The owner said no.' --prompt "$P1" --prompt "$P1"
+
+# Change the mode of a live session before turn 2:
+cargo run -p spike-claude --bin spike-claude-7 -- run --long-lived --route control --set-mode 2:acceptEdits \
+  --prompt "$P3" --prompt "$P3"
+
+# One process per turn: acceptEdits on turn 1, no flag on the resume:
+cargo run -p spike-claude --bin spike-claude-7 -- run --route mcp-stdio --mode acceptEdits --mode-later none \
+  --prompt "$P3" --prompt "$P3"
+```
+
+`cargo run -p spike-claude --bin spike-claude-7` with no command prints all the options and all the answer forms. When you are done, check that no child is alive: `pgrep -fl "claude -p|spike-claude-7"`.
+
 ## Run the Codex bus attach spike (#9)
 
 `spike-codex-9` is the spike for issue #9: bus attach, MCP isolation and the protocol card on Codex. The results are in `docs/drivers.md`, "Bus attach, MCP isolation and protocol card (#9)".
@@ -302,7 +695,6 @@ The harness removes these variables from each child process by default:
 | --- | --- |
 | Claude Code | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` |
 | Codex | `CODEX_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL` |
-| Gemini CLI | Not known yet. Issue #13 adds them. |
 
 These are the variables that spike #32 tested. Some of them are not keys: a provider selector or a base URL also moves a turn off the subscription login. The list is in `harness/src/env.rs` and nowhere else. To keep one variable, use `ChildSpec::keep_api_key_var("OPENAI_API_KEY")`. Only issue #32 does this, to test a stray key.
 

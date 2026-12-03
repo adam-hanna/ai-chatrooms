@@ -1,0 +1,2 @@
+{"message":{"content":"Call the tool mcp__bus__slow with seconds=12. Then call it one more time with seconds=3. Then reply with the word done.","role":"user"},"type":"user","uuid":"31f63666-d3e8-4e2d-a097-3057230ce8a9"}
+{"message":{"content":"New instruction: put the word pineapple in your final reply.","role":"user"},"priority":"now","type":"user","uuid":"9e641efc-1812-4e4e-a1d3-0852f0646315"}

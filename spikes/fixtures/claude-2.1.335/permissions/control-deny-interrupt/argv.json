@@ -1,0 +1,36 @@
+[
+ [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--input-format",
+  "stream-json",
+  "--strict-mcp-config",
+  "--permission-prompt-tool",
+  "stdio",
+  "--model",
+  "haiku",
+  "--effort",
+  "low",
+  "--session-id",
+  "badff8b5-aacb-4974-9cd8-166a09107bdc"
+ ],
+ [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--input-format",
+  "stream-json",
+  "--strict-mcp-config",
+  "--permission-prompt-tool",
+  "stdio",
+  "--model",
+  "haiku",
+  "--effort",
+  "low",
+  "--resume",
+  "badff8b5-aacb-4974-9cd8-166a09107bdc"
+ ]
+]

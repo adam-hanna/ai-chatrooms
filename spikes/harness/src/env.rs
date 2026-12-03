@@ -31,8 +31,6 @@ pub const API_KEY_VARS: &[(&str, &[&str])] = &[
         "codex",
         &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
     ),
-    // Spike #13 must find the variables that Gemini CLI honours and add them.
-    ("gemini", &[]),
 ];
 
 /// All the variable names that the harness removes.

@@ -1582,15 +1582,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spike-acp"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "spike-harness",
- "tokio",
-]
-
-[[package]]
 name = "spike-claude"
 version = "0.0.0"
 dependencies = [
