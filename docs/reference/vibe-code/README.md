@@ -6,7 +6,7 @@ These files are evidence. They are not a spec, and they are not tested facts for
 
 | File | Subject |
 | --- | --- |
-| [claude.md](claude.md) | How vibe-code drives Claude Code |
+| [claude-code.md](claude-code.md) | How vibe-code drives Claude Code |
 | [codex.md](codex.md) | How vibe-code drives Codex |
 | [app.md](app.md) | Everything else: processes, shell environment, persistence, worktrees, frontend, Tauri, build, tests |
 
