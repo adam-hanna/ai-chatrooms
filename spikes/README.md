@@ -132,6 +132,49 @@ When you are done, check that no child is alive: `pgrep -fl "claude -p"`.
 
 `cargo run -p spike-claude` with no command prints all the options.
 
+## Run the Codex spike (issue #8)
+
+`spike-codex` with no step prints the preflight and the list of steps. The results of issue #8 are in `docs/drivers.md`, section "Session lifecycle (#8)".
+
+Rules:
+
+- Each step that runs a turn spends real turns on your Codex subscription. The count is in the table. All steps together spend about 18 turns.
+- The harness removes `CODEX_API_KEY` and `OPENAI_API_KEY` from each child process.
+- Each thread runs in a new directory in `target/tmp/`, with `git init`. Thus Codex does not load the `AGENTS.md` of this repository. Do not set `--workdir` to a directory in this repository.
+- The steps use the `read-only` sandbox and the effort `low`. They do not change `~/.codex/config.toml` or the login. They add rollout files for the new threads to `~/.codex/sessions/`.
+- Each step writes a log to `logs/codex-<step>-<time>.jsonl` and prints the thread ID and the working directory at the end.
+- Each step kills its `codex` process with SIGKILL at the end. Run `pgrep -lf codex` after the steps to make sure that no process stays.
+
+Steps on one long-lived `codex app-server` process:
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-codex -- handshake` | 0 | Tests the framing and the handshake. Reads the account, the rate limits and the models. |
+| `cargo run -p spike-codex -- loggedout` | 0 | Runs the same calls with `CODEX_HOME` set to an empty directory. The turn fails with HTTP 401 after about 15 s. Your login is not changed. |
+| `cargo run -p spike-codex -- lifecycle` | 5 | Starts a thread and runs two turns. Kills the process. Resumes and runs one turn. Kills the process in the middle of a turn. Resumes, prints the turns of the thread, runs one turn, and lists the threads of the working directory. |
+| `cargo run -p spike-codex -- settings --model <not the default model>` | 1 | Starts a thread with a model, an effort, a working directory and an approval policy that are not the defaults. Kills the process. Prints the settings that `thread/resume` returns. |
+| `cargo run -p spike-codex -- multi` | 2 | Runs two threads on one process, with turns at the same time. |
+| `cargo run -p spike-codex -- tool` | 1 | Runs one turn in which the agent runs `echo`. `approvalPolicy` is `never`. |
+| `cargo run -p spike-codex -- list --workdir <dir>` | 0 | Runs `thread/list` with different parameters. It prints the prompt text only for the threads of `<dir>`. |
+| `cargo run -p spike-codex -- as-resume --thread <id> [--prompt <text>]` | 0 or 1 | Resumes a thread on a new process and prints its settings and turns. With `--prompt`, runs one turn. |
+
+Steps with one `codex exec` process for each turn:
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-codex -- exec-new --model <model>` | 1 | `codex exec --json ... -`, with the prompt on stdin. Prints the events with times, and the thread ID. |
+| `cargo run -p spike-codex -- exec-resume --thread <id> --workdir <dir> --model <model>` | 1 | `codex exec resume <id> --json ... -`. Asks for the code word of turn 1. |
+| `... exec-resume --thread <id> --workdir <dir> --proc-cwd <other dir> --bare --prompt "Reply with the word ok."` | 1 | A resume with no `-m` and no effort, from a different process directory. The `turn_context` lines show the settings that the turn used. |
+| `... exec-resume --thread <id> --workdir <dir> --model <model> --kill-ms 1200 --prompt "Write a 400 word story about a lighthouse."` | 1 (killed) | Sends SIGKILL 1200 ms after `turn.started`. Run `exec-resume` or `as-resume` after it to see the state of the thread. |
+| `... exec-resume --thread <id> --workdir <dir> --model <model> --no-dash` | 1 | A resume with no `-` at the end of the arguments. |
+| `cargo run -p spike-codex -- rollout --thread <id>` | 0 | Prints the `session_meta` and `turn_context` lines of the rollout file of a thread. It reads the file only. |
+
+To move a thread between the two routes, give the thread ID of `lifecycle` to `exec-resume`, or the thread ID of `exec-new` to `as-resume`.
+
+The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To make a fixture for a new CLI version, take the `out` lines of a log (`jq -r 'select(.dir=="out")|.line' logs/<file>`), and replace personal data before you commit: the home directory, the email, the account ID, the installation ID, the host name. `fixtures/codex-0.158.0/README.md` lists what was replaced.
+
+To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
+
 ## Start the test MCP server
 
 ### HTTP mode

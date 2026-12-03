@@ -1,0 +1,1 @@
+Run the shell command `echo spike-tool-check` one time. Then reply with the word done.
