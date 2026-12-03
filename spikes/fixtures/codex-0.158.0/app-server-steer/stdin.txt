@@ -1,0 +1,13 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{}}
+{"id":2,"method":"thread/start","params":{"approvalPolicy":"never","cwd":"/tmp/SPIKE/spike10-steer-1796335544728","model":"gpt-6-luna","sandbox":"read-only"}}
+{"id":3,"method":"turn/start","params":{"effort":"low","input":[{"text":"Run the shell command `sleep 8` one time. Then reply with the word ALPHA.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":4,"method":"turn/steer","params":{"expectedTurnId":"00000000-0000-7000-8000-000000000000","input":[{"text":"Reply with the word WRONG.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":5,"method":"turn/steer","params":{"expectedTurnId":"01a23df1-2c41-75e0-88c9-4a1436790123","input":[{"text":"New instruction: when the command ends, reply with the word BRAVO-7 and not with ALPHA.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":6,"method":"turn/start","params":{"effort":"low","input":[{"text":"Write the numbers from 1 to 300 in English words, one number on each line. Do not run a command.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":7,"method":"turn/steer","params":{"expectedTurnId":"01a23df1-5b96-7510-a493-2c9ae3db7767","input":[{"text":"Stop the list now. Reply with the word BRAVO-8.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":8,"method":"turn/start","params":{"effort":"low","input":[{"text":"Run the shell command `sleep 8` one time. Then reply with the word ALPHA.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":9,"method":"turn/start","params":{"input":[{"text":"Reply with the word CHARLIE-9.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":10,"method":"turn/steer","params":{"expectedTurnId":"01a23df1-6966-7310-9be3-c9dfefeed9ce","input":[{"text":"Reply with the word LATE.","text_elements":[],"type":"text"}],"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
+{"id":11,"method":"thread/read","params":{"includeTurns":true,"threadId":"01a23df1-2c00-7db3-ac60-537de73a4b97"}}
