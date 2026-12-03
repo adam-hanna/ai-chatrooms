@@ -3129,10 +3129,245 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 
 | Question | Result |
 | --- | --- |
-| Does the child get the user's `PATH` | |
-| Does the login-shell environment probe work | |
-| Can the child read a login in the macOS Keychain | |
-| macOS permission prompts | |
+| Does the child get the user's `PATH` | No. The app and its children get `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and 10 to 13 variables. `claude`, `codex`, `node`, `gh` and `rg` are not on that `PATH`. The fallback path `~/.local/bin/<name>` finds the two CLIs, and each CLI is a native binary that needs no Node. |
+| Does the login-shell environment probe work | Yes. From the GUI-launched app, `zsh -l -i -c` with the rc files of the owner gave 55 to 58 variables in 0.6 to 0.9 s, with the full `PATH`. The 7 failure modes pass with zsh 5.9, bash 3.2.57 and bash 5.3.20. The app must remove the route variables after the probe. |
+| Can the child read a login in the macOS Keychain | Yes. This answers PRD 5 (f). `claude auth status --json` and one real turn work from a child of the GUI-launched app, with the probe and with no probe, with the linker signature and with an ad-hoc bundle signature. Codex reads `~/.codex/auth.json` and also works. |
+| macOS permission prompts | None came up in 3 GUI starts and 6 real turns. No child waited: each turn ended in 1.1 to 2.9 s. The system log has no TCC request for the bundle and no `SecurityAgent` line. Not tested: a working directory in Documents, Desktop or Downloads. |
+
+Not final: no run started with a double-click in Finder. The 3 GUI starts used LaunchServices (`open`) and launchd. See "How the app started" and "Not tested" below.
+
+#### Finder-launched app details (#33)
+
+Tested on 3 December 2026. macOS 27.2.1 (build 26B131), Apple silicon. Claude Code 2.1.335. codex-cli 0.158.0. Rust 1.100.1. Shells: zsh 5.9 (`/bin/zsh`, the login shell of the owner), bash 3.2.57 (`/bin/bash`), bash 5.3.20 (Homebrew), dash (`/bin/dash`). Launch environment `native`.
+
+The spike is `spikes/finder/` (`spike-finder`). `spikes/README.md`, "Run the Finder launch spike (#33)", gives the commands. The app is a bundle with no window (`LSUIElement`). It gets its settings from a file in the bundle, writes one log file, and exits by itself.
+
+The spike spent 6 real turns: 3 on Claude Code (model alias `haiku`, effort `low`) and 3 on Codex (the cheapest model of `model/list`, effort `low`). No turn failed. The spike did not log in, did not log out, did not read a credential, and did not change a Keychain setting. `~/.codex/config.toml` had the same size and time before and after each run, and it has no new `trust_level` entry.
+
+In the outputs below, `~` replaces the home directory and `$TMPDIR` replaces the temporary directory of the user.
+
+##### How the app started
+
+The issue says that the app must not get the environment of a shell. The app proves this itself: it logs the count and the names of its variables, and a list of terminal variables that are present or absent.
+
+| Start | Variables in the app | Terminal variables | Use as evidence |
+| --- | --- | --- | --- |
+| Terminal (`cargo run`), control | 115 | Present: `TERM`, `TERM_PROGRAM`, `SHLVL`, `TMUX`, and the 11 variables of the parent Claude Code session | No |
+| `open -n SpikeFinder.app` from a shell | 92 | The same variables are present | No. See the warning below. |
+| `/usr/bin/env -i /usr/bin/open -n SpikeFinder.app` | 13 | All absent | Yes |
+| launchd job in the domain `gui/<uid>`, from a temporary job file with no `EnvironmentVariables` key | 10 | All absent | Yes |
+| Double-click in Finder | Not run. The owner does this. | | |
+
+- **Warning: `open` passes the environment of its caller.** A plain `open -n <bundle>` from a shell gave the app 92 of the 115 variables of the shell, with the `PATH` of the shell and the variables of the parent Claude Code session. LaunchServices started the app (the parent was `launchd`), but the environment came from the shell. A test of the product that uses `open` from a terminal, or `cargo tauri dev`, does not show the GUI environment. Use `env -i /usr/bin/open -n <bundle>`, a launchd job, or Finder.
+- In the two clean starts: the parent process is `/sbin/launchd` (pid 1), the app has no arguments, stdin, stdout and stderr are not terminals, and the app has no controlling terminal.
+- `open` start: `XPC_SERVICE_NAME` is `application.dev.agentrooms.spike-finder.<numbers>` and `__CFBundleIdentifier` is the bundle ID. launchd job: `XPC_SERVICE_NAME` is the job label and `__CFBundleIdentifier` is not set.
+- The launchd job was removed after the run. `launchctl print gui/<uid>/<label>` found no job. Nothing was installed in `~/Library/LaunchAgents`.
+
+##### The environment with no probe
+
+Variable names in the app after `env -i open -n` (13): `COMMAND_MODE`, `HOME`, `LOGNAME`, `OSLogRateLimit`, `PATH`, `SHELL`, `SSH_AUTH_SOCK`, `TMPDIR`, `USER`, `XPC_FLAGS`, `XPC_SERVICE_NAME`, `__CFBundleIdentifier`, `__CF_USER_TEXT_ENCODING`.
+
+Variable names in the launchd job (10): the same without `COMMAND_MODE`, `__CFBundleIdentifier` and `__CF_USER_TEXT_ENCODING`.
+
+- `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin` in the two starts. It is not the user's `PATH`. This confirms PRD 5 (a).
+- `SHELL` is set (`/bin/zsh`) in the two starts. vibe-code says that an app that launchd starts "may have none". That did not occur on this macOS version. The `getpwuid` path is tested in case 6 below.
+- `HOME`, `USER` and `TMPDIR` are set. `LANG`, `TERM`, `PWD` and `SHLVL` are not set. No route variable is set.
+- A child gets the same environment as the app when the app changes nothing.
+
+What a child finds with this environment:
+
+| Item | Result |
+| --- | --- |
+| `claude` and `codex` on `PATH` | Not found. A start by the bare name fails with "entity not found" (`ENOENT`). |
+| `claude` and `codex` in the fallback list | Found at `~/.local/bin/claude` and `~/.local/bin/codex`. Each start by the full path works. |
+| Type of each CLI | A native binary (Mach-O). `~/.local/bin/claude` is a link to `~/.local/share/claude/versions/2.1.335`. `~/.local/bin/codex` is a link to `~/.codex/packages/standalone/releases/0.158.0-aarch64-apple-darwin/bin/codex`. Neither needs Node or a different runtime. |
+| `node`, `gh`, `rg` | Not on `PATH`. |
+| `git` | `/usr/bin/git` (the Apple tool), not the Homebrew `git` of the owner. |
+| `claude auth status --json` | Exit 0 in 70 ms: `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`, `subscriptionType` present, `storedClaudeAiLogin: true`. |
+| `codex login status` | Exit 0 in 13 ms: `Logged in using ChatGPT`. |
+| One real turn for each CLI | Completed, on the subscription login. See "One turn on the subscription login". |
+
+Thus the login does not need the probe. It needs `HOME` (and `USER`), which launchd gives. The probe is necessary for `PATH`: without it, an agent that runs `node`, `gh`, `rg` or the user's `git` does not find them, and an npm install of a CLI (a script that starts with `#!/usr/bin/env node`) cannot start. That install type was not present on this machine and is not tested.
+
+##### The login-shell probe
+
+The spike ported the probe of vibe-code to Rust (`spikes/finder/src/probe.rs`). The command is:
+
+```text
+$SHELL -l -i -c "printf '%s' <marker>; /usr/bin/env -0; printf '%s' <marker>"
+```
+
+stdin is `/dev/null`. stderr is discarded. The shell starts in a new session (`setsid` in `pre_exec`). The marker is new for each run.
+
+Results from the GUI-launched app, with the shell and the real rc files of the owner (zsh 5.9 with a prompt theme and several plugins):
+
+| Run | Result |
+| --- | --- |
+| `zsh`, 6 probes in 3 GUI starts | All complete. 55 variables (launchd) or 58 (`open`), in 600 to 900 ms. The shell added 45 names. No text came before the marker. |
+| `PATH` of the result | 19 entries, 7 below the home directory. It has `~/.local/bin` and `/opt/homebrew/bin`. `claude`, `codex`, `node`, `gh` and `rg` are found on it, and `git` is the Homebrew `git`. |
+| `SHELL` removed, shell from `getpwuid` | Completes. The result has no `SHELL` variable: zsh does not set it. |
+| `/bin/bash` and Homebrew bash, with the bash files of the owner (none exist) | Completes in 6 to 11 ms, with 13 to 16 variables. `PATH` has 11 entries from `/etc/profile`. It has `/opt/homebrew/bin` but not `~/.local/bin`, so `claude` and `codex` are not on it. The fallback list is necessary for such a user. |
+| Route variables in the result | None. The rc files of the owner export no key. |
+
+The rc files of the owner start `tmux` automatically in a terminal. The probe did not make a tmux session (the count of sessions was the same before and after) and did not hang.
+
+The 7 failure modes of the issue, and the API-key case. Each case runs a real shell with throwaway rc files: zsh with a throwaway `ZDOTDIR`, bash and dash with a throwaway `HOME` for the probe shell only. No file of the owner is read or changed. The cases ran as `cargo test` tests from a terminal, and again in each of the 3 GUI starts: 24 results, 0 failed, each time.
+
+| # | Failure mode | zsh 5.9 | bash 3.2.57 | bash 5.3.20 | What was tested |
+| --- | --- | --- | --- | --- | --- |
+| 1 | rc files print other text | pass | pass | pass | The rc file prints a clear-screen escape and a banner (55 bytes). The probe reads only the bytes between the markers. Also pass with dash. |
+| 2 | A marker inside a value | pass | pass | pass | The rc file exports a variable whose value is the marker. The rule "the closing marker comes directly after a NUL" reads all the variables. In the GUI starts, a parser that stops at the second marker gets 4 to 11 of the 15 to 23 variables. dash exports `_=<marker>` by itself on macOS, as vibe-code saw on Linux: pass with dash. |
+| 3 | A slow or hung rc file | pass | pass | pass | The rc file runs `sleep 611`. With a 2 s limit, the probe returns a timeout error after 2.0 s and sends SIGKILL to the process group of the shell. The group is empty after that. The caller keeps its own environment. The product limit is 10 s. |
+| 4 | A daemon keeps the pipe open | pass | pass | pass | The rc file starts a background `sleep` that inherits stdout. The probe returns in 35 to 60 ms, while the daemon is alive. The probe does not kill the daemon. |
+| 5 | Interactive shell from a background app (SIGTTIN) | pass | pass | pass | With `setsid`, the shell is the leader of a new session and has no terminal (`ps -o tty=` prints `??`). See the control experiment below. |
+| 6 | `SHELL` not set | pass | not applicable | not applicable | `getpwuid` gives the shell of the account (`/bin/zsh`). The probe runs with `SHELL` removed. The case runs one time, with the shell of the account. |
+| 7 | Values in logs | pass | pass | pass | The rc file exports a fake secret. The probe reads it. The `Debug` text and the summary line of the result hold the shell, the count and the time only. The log file of each GUI start does not hold the fake value. |
+| 8 | Probe and API keys | pass | pass | pass | See "Probe and API keys". |
+
+Control experiment for case 5, from a terminal (not from the GUI app). A background job in a pty ran one probe with no `setsid`:
+
+| Shell | No `setsid` | With `setsid` |
+| --- | --- | --- |
+| bash 5.3.20 | The app and the shell stop (process state `T`). No result. | Completes |
+| bash 3.2.57 | Completes | Completes |
+| zsh 5.9 | Completes | Completes |
+
+Thus the stop that vibe-code recorded is real on macOS with a current bash. In a GUI start the app has no controlling terminal, so the stop cannot occur there. It occurs when a developer starts the app from a terminal in the background. Keep `setsid`.
+
+Additions to PRD 5 (a) from this spike:
+
+- The closing marker counts only directly after a NUL. PRD 5 (a) does not say this.
+- Use `/usr/bin/env -0`, not `env -0`. An alias or a `PATH` entry of the user cannot replace it. Interactive zsh expands aliases in a `-c` command.
+- Stop at the closing marker. Do not wait for end of file.
+- On a timeout, kill the process group of the shell. On success, do not kill the group: a daemon of the user can be in it.
+- Do not pass `_`, `SHLVL`, `PWD` and `OLDPWD` of the probe shell to an agent process.
+- zsh does not set `SHELL`. When the app got the shell from `getpwuid`, the app must set `SHELL` for the agent processes itself.
+- The probe inherits the environment of the app. From a terminal start, the result also holds the variables of that terminal.
+- The probe costs 0.6 to 0.9 s with the rc files of the owner. Run it one time at start, not for each agent.
+
+##### Probe and API keys
+
+Case 8 uses a throwaway rc file that exports `ANTHROPIC_API_KEY`, `CODEX_API_KEY` and `OPENAI_API_KEY` with the fake value `sk-INVALID-spike-33`.
+
+- The probe shell starts with the route variables removed. The result has the three variables again. Thus removal before the probe is not sufficient.
+- The app then removes the route variables from the result (the harness list, `spikes/harness/src/env.rs`). A child process with that environment (`/usr/bin/env`, names only) has no route variable and has `PATH`.
+- Pass with zsh 5.9, bash 3.2.57 and bash 5.3.20, from the terminal and from the 3 GUI starts.
+- In each real turn, the harness removed the 11 route variables again at the start of the child. The rc files of the owner export none of them.
+
+The rule for the product: read the probe, then remove the route variables, then apply the variables of the app, then start the agent. This agrees with PRD 5 (c). The order is new.
+
+##### CLI discovery
+
+`spikes/finder/src/discover.rs` has the order of PRD 5 (b): the configured path, then `PATH`, then the fallback list (`~/.local/bin/<name>`, `/opt/homebrew/bin/<name>`, `/usr/local/bin/<name>`). Unit tests cover each rule.
+
+| Rule | Unit test | In the GUI-launched app |
+| --- | --- | --- |
+| The configured path wins | pass | `~/.local/bin/claude` as the configured path: found by "Override". |
+| A configured path that does not exist is an error, with no fall-through | pass | `/nonexistent/agentrooms-spike33/claude`: error, although `claude` is on the `PATH` of the probe and in the fallback list. |
+| A hit on `PATH` wins over the fallback list | pass | With the `PATH` of the probe: the two CLIs are found by "Path". |
+| The fallback list is used when `PATH` has no hit | pass | With the `PATH` of the app: the two CLIs are found by "Fallback". |
+| A file that is not executable, and a directory, are not hits | pass | Not run |
+
+The app must start a CLI by its full path. A start by the bare name uses the `PATH` of the child and fails with no probe.
+
+##### Stored login
+
+| CLI | Where the login is on macOS | Can a child of the GUI-launched app read it |
+| --- | --- | --- |
+| Claude Code | The macOS Keychain, a generic password item with the service `Claude Code-credentials`. `~/.claude/.credentials.json` does not exist. (Confirms #32.) | Yes. `claude auth status --json` reports the login, and one real turn completes on it. |
+| Codex | The file `~/.codex/auth.json`. (Confirms #32.) | Yes. `codex login status` reports the login, `account/read` returns `type: "chatgpt"`, and one real turn completes on it. |
+
+This answers the open question PRD 5 (f): a child process of a GUI-launched app can read the login that Claude Code keeps in the Keychain. No prompt came up.
+
+- The result is the same with the environment of the probe and with the 13 variables of the app.
+- The result is the same for the two signatures that were tested. See "Signing".
+- From the app, `security find-generic-password -s "Claude Code-credentials"` (attributes only, no `-w`, no `-g`, output discarded) exits with 0. Thus the item is visible in the session of the app.
+- Probable reason that no prompt comes up: Claude Code reads the item through the tool `/usr/bin/security`, not through its own code. The binary holds the text `find-generic-password`, and the system log shows `security` processes at the time of each `claude` child. Thus the process that asks the Keychain is the Apple tool, and the signature of the app is not part of the check. This is an inference. The spike did not read the access list of the item.
+- The login keychain was unlocked, in a normal desktop session of the owner. A locked keychain is not tested.
+
+##### One turn on the subscription login
+
+Each child ran in a throwaway directory `$TMPDIR/agentrooms-spike33-<label>-<time>/work`, outside each repository. The prompt was "Reply with the word ok.". Route evidence as "Subscription route details (#32)" defines it.
+
+| Start | Environment of the turn | Signature | Claude Code | Codex |
+| --- | --- | --- | --- | --- |
+| launchd job | Probe, route variables removed | Linker | One process per turn. `system/init`: `apiKeySource: "none"`, `served_by_anthropic: true`. `rate_limit_event` present. `result`: `is_error: false`, text `ok`, `credential_expires_at` present. Exit 0, 1.3 s. `claude auth status --json` before it: `authMethod: "claude.ai"`. | `codex exec --json`: `thread.started`, `turn.started`, `item.completed` (`ok`), `turn.completed`. Exit 0, 2.9 s. `codex login status` before it: `Logged in using ChatGPT`. |
+| `env -i open -n` | Probe, route variables removed | Linker | Long-lived. `initialize`: the `account` object has the keys `apiProvider`, `email`, `organization`, `subscriptionType`. `apiProvider` is `"firstParty"`. No `apiKeySource`, no `tokenSource`. Then the same signals as above. Exit 0 after stdin closed, 1.1 s. | `codex app-server`. `account/read`: `account.type: "chatgpt"`, `planType` present. `thread/start`: `modelProvider: "openai"`. `turn/completed`: `status: "completed"`, text `ok`. 2.1 s. |
+| `env -i open -n` | The app, no probe (13 variables) | Ad-hoc bundle signature | Long-lived. The same signals. 1.1 s. | `codex app-server`. The same signals. 2.3 s. |
+
+- Arguments for Claude Code: `-p --output-format stream-json --verbose --strict-mcp-config --no-session-persistence --tools "" --effort low --model haiku`, and `--input-format stream-json` for the long-lived process. Never `--bare`. `system/init` reports 0 MCP servers.
+- Arguments for Codex: `exec --json --ephemeral --skip-git-repo-check -s read-only -c model_reasoning_effort="low" -m <model> -`, or `app-server` with `thread/start` (`ephemeral: true`, `sandbox: "read-only"`, `approvalPolicy: "never"`).
+- stderr was empty for each child.
+- **Process models (input to #19).** The long-lived process and the process per turn give the same result from a GUI start. The spike found no difference.
+
+##### Working directory
+
+- The working directory of the app is `/` in each GUI start.
+- A child with no `current_dir` setting inherits `/`. The app must set the working directory of each agent process.
+- A relative path in the app (a log directory, a database) is relative to `/`. Use absolute paths.
+- `system/init` of Claude Code reports the `cwd` as `/private/var/...`, the real path of `$TMPDIR` (`/var/...`). `thread/start` of Codex reports the path as given. A comparison of working directories must use the canonical path.
+
+##### macOS permission prompts
+
+No prompt came up, as far as the spike can know. The agent that ran the spike cannot see the screen. The evidence is:
+
+- No child reached its timeout (30 s for a check, 120 s for a turn). Each check ended in less than 0.1 s and each turn in 1.1 to 2.9 s. A prompt stops the process until a person answers.
+- The system log (`log show`) for the time of the runs has no line of the TCC subsystem that names the bundle or one of the CLIs, and no line of the process `SecurityAgent`, which shows a Keychain prompt.
+- The owner must confirm this in the double-click run. See "Not tested".
+
+What the runs touched: the home directory (`~/.local/bin`, `~/.claude`, `~/.codex`), `$TMPDIR`, the Keychain item, and the network. None of these is a protected folder.
+
+What the product must expect, not tested here: when the working directory of an agent is in Documents, Desktop, Downloads, iCloud Drive or on a removable volume, macOS asks one time for each folder type. The request names the app that is responsible for the process, which is the GUI app and not the CLI. The answer is stored for the bundle ID and the signature. An ad-hoc signature changes with each build, so a development build can ask again after each build. This comes from the macOS privacy rules, not from a test.
+
+##### Signing
+
+| Bundle | `codesign -dv` | Result |
+| --- | --- | --- |
+| Linker signature only (a plain `cargo build`) | `flags=0x20002(adhoc,linker-signed)`, `Sealed Resources=none`, identifier `spike_finder` | The checks and the turns work. No prompt. |
+| `codesign --force --sign - <bundle>` | `flags=0x2(adhoc)`, `Sealed Resources version=2`, identifier `dev.agentrooms.spike-finder` | The same |
+
+No result depends on the signature. A Developer ID signature, the hardened runtime, the App Sandbox and notarization are not tested. The App Sandbox would block the reads of `~/.claude` and `~/.codex` and the start of the CLIs: do not turn it on.
+
+##### What the product must do
+
+1. **Probe.** At start, run the login-shell probe one time, with the rules in "The login-shell probe". Use a 10 s limit. If the probe fails, continue with the environment of the app and tell the user that the `PATH` of the agents is the system `PATH`.
+2. **Environment of an agent.** Start with the result of the probe. Remove `_`, `SHLVL`, `PWD` and `OLDPWD`. Remove the route variables after the probe. Then apply the variables of the app. Set `SHELL` if it is absent.
+3. **Discovery.** The configured path, then the `PATH` of the probe, then the fallback list `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A configured path that does not exist is an error. Start each CLI by its full path.
+4. **Working directory.** Set it for each agent process. The app itself runs in `/`.
+5. **Login.** No special step for the Keychain. Use the no-turn checks of #32. They work from a GUI start.
+6. **Prompts.** No instruction is necessary for the login. For a working directory in a protected folder, tell the user: "macOS asks for access to this folder for Agent Rooms. Select Allow. To change the answer, open System Settings, Privacy & Security, Files & Folders." Test this text in M1 with a signed build.
+7. **Development.** Do not test the environment with `open` from a terminal or with a dev server. Use Finder, `env -i /usr/bin/open -n`, or a launchd job.
+
+##### Differences from the PRD and from vibe-code
+
+| Source | Text | Tested behaviour |
+| --- | --- | --- |
+| PRD 5 (a) | "Read only the bytes between the markers." | Also necessary: the closing marker counts only after a NUL, and the reader stops at the closing marker. |
+| PRD 5 (a) | "When `SHELL` is unset, use the shell of the user's account." | Confirmed with `getpwuid`. But `SHELL` was set in each GUI start on macOS 27.2.1. And zsh does not set `SHELL` in the result. |
+| PRD 5 (c) | The core removes the route variables. | Add the order: after the probe. An rc file can put a key back. |
+| PRD 5 (f) | Open question: can a child of a GUI-launched app read the Keychain login? | Yes, with no prompt, for a bundle with a linker signature or an ad-hoc signature, started by LaunchServices or launchd. A Finder double-click and a Developer ID build are not tested. |
+| vibe-code | An app that launchd starts "may have none" (`SHELL`). | `SHELL` was set by launchd in the two start types. |
+| vibe-code | dash exports `_=<marker>` (seen on Linux). | The same on macOS (`/bin/dash`). |
+| vibe-code | Interactive bash stops the process group with SIGTTIN. | Confirmed for bash 5.3.20 from a terminal. Not for bash 3.2.57 or zsh 5.9. Not possible in a GUI start. |
+| Issue #33 | "Do not use `open` from a shell that passes its environment." | Confirmed: a plain `open` passes 92 of 115 variables. `env -i open` passes none. |
+
+##### Not tested
+
+- **A double-click in Finder.** The agent that ran the spike cannot click. The start with `env -i /usr/bin/open -n` uses LaunchServices, as Finder does, and the app got no shell variable. The owner must do one double-click run (`spikes/README.md`) and confirm: the variable count and names, that no prompt comes up, and that the two turns complete. Until then, the Keychain result and the prompt result are final only for the `open` start and the launchd start.
+- A start from the Dock, from Spotlight, or as a login item.
+- A first start of a downloaded app (quarantine, Gatekeeper), a Developer ID signature, the hardened runtime, notarization, the App Sandbox.
+- A Tauri app. The spike bundle has no window and no WebView.
+- A working directory in Documents, Desktop, Downloads, iCloud Drive or on a removable volume. Thus no folder prompt was seen, and its text is not recorded.
+- A locked login keychain, a start directly after a restart, and a second macOS user.
+- A machine where Claude Code never ran from a terminal. The first read of the Keychain item from a new program can differ.
+- An update of a CLI to a new version, and then a Keychain read. The access list of the item can depend on the program that made it.
+- A CLI that npm installed (a Node script). The two CLIs here are native binaries.
+- A user whose login shell is fish, nushell or another shell. The probe command uses `;` and `printf`. A user whose login shell is bash, with real bash rc files.
+- rc files that need a terminal (for example `read` from the terminal). Case 3 covers the result: a timeout.
+- Variables that the user set with `launchctl setenv`. They reach each GUI app and can hold a route variable. The removal after the probe covers them, but no test did this.
+- A Codex login in the OS credential store (`cli_auth_credentials_store = "keyring"`).
+- Gemini CLI. It is not in the scope (owner decision, 2026-12-03).
+- Linux.
 
 ### Driver process model (#19)
 
