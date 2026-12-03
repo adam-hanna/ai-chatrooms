@@ -889,7 +889,7 @@ Claude Code:
 | --- | --- | --- |
 | Logged in to a subscription | `claude auth status --json`: exit 0, `authMethod: "claude.ai"`, `subscriptionType` present. Then `initialize`: `account.subscriptionType` present, no `apiKeySource`, no `tokenSource`. | The route is the subscription. The plan value is not needed. |
 | Login needed | `claude auth status --json`: exit 1, `loggedIn: false`, with the key variables removed. Or a `result` with `is_error: true` and `Not logged in`, `Login expired` or `Login reached its time limit`. | "Claude Code needs a login. Run `claude auth login` in a terminal, then retry." Do not start a turn. |
-| No subscription login, API key present | Status with the variables removed: `loggedIn: false`. Status with the user's environment: `authMethod: "api_key"`, `"api_key_helper"`, `"oauth_token"` or `"third_party"`. | "No subscription login. An API key is available." The agent runs on the key only after the user selects that route. Show the route as API key. |
+| No subscription login, API key present | Status with the variables removed: `loggedIn: false`. Status with the user's environment: `authMethod: "api_key"`, `"api_key_helper"`, `"oauth_token"` or `"third_party"`. | No error. The agent runs on the key. The app keeps the key variables of that provider for this agent and shows the route as API key. The owner confirmed this rule on 2026-12-03. |
 | No subscription login, no API key | The two status calls give `loggedIn: false`. | An error: "Claude Code has no login and no API key. Run `claude auth login`." |
 
 Codex:
@@ -898,7 +898,7 @@ Codex:
 | --- | --- | --- |
 | Logged in to a subscription | `account/read`: `account.type: "chatgpt"`. Or `codex login status`: exit 0, `Logged in using ChatGPT`. | The route is the subscription. The plan value is not needed. |
 | Login needed | `account/read`: `account: null` with `requiresOpenaiAuth: true`. Or `codex login status`: exit 1. Or a turn error with `httpStatusCode: 401`. | "Codex needs a login. Run `codex login` in a terminal, then retry." Or the app starts `account/login/start`. Do not start a turn. |
-| No subscription login, API key present | `account/read`: `account.type: "apiKey"` (a stored key). Or `account: null` and `CODEX_API_KEY` is in the user's environment (`codex exec` only). | "No subscription login. An API key is available." The agent runs on the key only after the user selects that route. Show the route as API key. |
+| No subscription login, API key present | `account/read`: `account.type: "apiKey"` (a stored key). Or `account: null` and `CODEX_API_KEY` is in the user's environment (`codex exec` only). | No error. The agent runs on the key. The app keeps the key variables of that provider for this agent and shows the route as API key. The owner confirmed this rule on 2026-12-03. |
 | No subscription login, no API key | `account: null` and no `CODEX_API_KEY` in the user's environment. | An error: "Codex has no login and no API key. Run `codex login`." |
 
 Neither CLI tells "never logged in" apart from "logged out", and no test covers "login expired" or "no subscription". The app treats all of them as "login needed".
@@ -907,7 +907,7 @@ For a login that expires while a room runs: the driver maps the login errors abo
 
 ##### Variables to remove
 
-The app removes these variables from each agent process, unless the user selects the API-key route for that provider.
+The app removes these variables from each agent process. The one exception is the state "No subscription login, API key present" in "Credential states": the app then keeps the variables of that provider.
 
 | Variable | Provider | Status | Reason |
 | --- | --- | --- | --- |
@@ -930,7 +930,7 @@ The app removes these variables from each agent process, unless the user selects
 
 Variable removal is not sufficient. A settings file can also change the route: `apiKeyHelper` or `env` in a Claude Code settings file, and `model_provider`, `model_providers` or a profile in the Codex `config.toml`. The positive route check finds these. This is the reason that each driver does the check before the first turn.
 
-The harness default (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY` removed) gives the subscription route for the two CLIs on this machine. The harness list in `spikes/harness/src/env.rs` does not yet have the other confirmed variables. This spike did not change the harness.
+The harness default (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY` removed) gives the subscription route for the two CLIs on this machine. After this spike, the harness list in `spikes/harness/src/env.rs` got the other variables that this table marks as tested.
 
 ##### macOS: where the login is
 

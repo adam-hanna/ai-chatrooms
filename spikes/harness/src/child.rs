@@ -78,6 +78,9 @@ pub enum Line {
 }
 
 impl Line {
+    /// The line as text. For `Line::Json` this is a new serialization: the
+    /// key order and the spacing can differ from what the child printed. Use
+    /// `Child::recv_raw` when the exact text is necessary.
     pub fn raw(&self) -> String {
         match self {
             Line::Json(v) => v.to_string(),
@@ -227,9 +230,15 @@ impl Child {
         self.stdin.take();
     }
 
+    /// The next stdout line, exactly as the child printed it, with no line
+    /// end. `None` when stdout is closed.
+    pub async fn recv_raw(&mut self) -> Option<String> {
+        self.stdout.recv().await
+    }
+
     /// The next stdout line. `None` when stdout is closed.
     pub async fn recv(&mut self) -> Option<Line> {
-        let raw = self.stdout.recv().await?;
+        let raw = self.recv_raw().await?;
         Some(match serde_json::from_str::<Value>(&raw) {
             Ok(value) => Line::Json(value),
             Err(_) => Line::Text(raw),

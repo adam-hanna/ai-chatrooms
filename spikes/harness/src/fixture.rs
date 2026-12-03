@@ -85,9 +85,11 @@ pub async fn record(root: &Path, recording: Recording) -> Result<PathBuf> {
     let deadline = tokio::time::Instant::now() + recording.timeout;
     let mut timed_out = false;
     loop {
-        match tokio::time::timeout_at(deadline, child.recv()).await {
+        // `recv_raw` keeps each line as the CLI printed it. A parsed line
+        // loses the key order.
+        match tokio::time::timeout_at(deadline, child.recv_raw()).await {
             Ok(Some(line)) => {
-                stdout.push_str(&line.raw());
+                stdout.push_str(&line);
                 stdout.push('\n');
                 stdout_lines += 1;
             }
