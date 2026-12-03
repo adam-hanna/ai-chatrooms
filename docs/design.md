@@ -31,6 +31,9 @@ src-tauri/
     events.rs           UiEvent, EventSink, and the Tauri implementation of the sink.
     state.rs            Core: the composition root. Startup, recovery, shutdown.
     error.rs            Error and CommandError (from the scaffold).
+    data_dir.rs         The data directory rule: override, .dev-data/ of the tree, app data (scaffold).
+    logging.rs          The tracing subscriber (scaffold).
+    command_list.rs     The one list of Tauri commands. build.rs and commands.rs read it (scaffold).
   tests/                Integration tests, the property test, live tests, fixtures.
 src/
   bindings/             Generated TypeScript types. Never edit by hand.
@@ -280,7 +283,7 @@ What M1 implements:
 
 ### 3.1 The first real migration
 
-`migrations/0002_m1_core.sql` creates these tables. Each table has all the columns of PRD 10, so that M2 and M3 need few `ALTER TABLE` steps. Columns that M1 does not write keep their default or `NULL`.
+`migrations/0002_m1_core.sql` creates these tables. Its short version is reserved. Each later migration has a UTC timestamp version and comes from `pnpm migration:new` (`AGENTS.md`, "Parallel work"). Each table has all the columns of PRD 10, so that M2 and M3 need few `ALTER TABLE` steps. Columns that M1 does not write keep their default or `NULL`.
 
 | Table | Writer | Columns added to PRD 10 | M1 notes |
 | --- | --- | --- | --- |

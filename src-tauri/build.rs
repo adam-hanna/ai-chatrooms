@@ -1,10 +1,16 @@
 //! Build script. It generates the Tauri context and the permissions for the app commands.
 
-/// The Tauri commands of the app. Tauri generates an `allow-<command>` permission
-/// for each one. A command is not callable from the UI until a capability file in
-/// `capabilities/` grants its permission. Keep this list equal to the list in
-/// `commands::handler`.
-const COMMANDS: &[&str] = &["app_info"];
+/// Makes `COMMANDS` from the list in `src/command_list.rs`.
+macro_rules! command_list {
+    ($($name:ident),* $(,)?) => {
+        /// The Tauri commands of the app. Tauri generates an `allow-<command>`
+        /// permission for each one. A command is not callable from the UI until
+        /// a capability file in `capabilities/` grants its permission.
+        const COMMANDS: &[&str] = &[$(stringify!($name)),*];
+    };
+}
+
+include!("src/command_list.rs");
 
 #[allow(
     clippy::panic,
@@ -13,6 +19,7 @@ const COMMANDS: &[&str] = &["app_info"];
 fn main() {
     // `sqlx::migrate!` embeds the migrations at compile time. Rebuild when they change.
     println!("cargo:rerun-if-changed=migrations");
+    println!("cargo:rerun-if-changed=src/command_list.rs");
 
     tauri_build::try_build(
         tauri_build::Attributes::new()

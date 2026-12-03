@@ -1,5 +1,8 @@
 .worktrees/
 
+# Data of debug builds: one database for each worktree (src-tauri/src/data_dir.rs)
+/.dev-data/
+
 # Frontend
 node_modules/
 dist/

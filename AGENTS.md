@@ -14,8 +14,8 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 The application scaffold exists (issue #49). It has no product behaviour yet:
 
 - `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below. `hub/`, `supervisor/`, `drivers/`, `bus_mcp/` and `worktree.rs` are empty and say what goes in them.
-- `store/` opens SQLite in WAL mode in the app data directory and runs the migrations in `src-tauri/migrations/` at start. The first migration creates only `app_meta`. The PRD 10 schema comes in later migrations.
-- `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`.
+- `store/` opens SQLite in WAL mode in the data directory (see "Data directory" below) and runs the migrations in `src-tauri/migrations/` at start. It has one write connection and a read-only pool. The first migration creates only `app_meta`. The PRD 10 schema comes in `0002_m1_core.sql` (`docs/design.md`, section 3.1).
+- `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`. A panic in the startup task makes the startup fail. It does not leave the UI waiting.
 - One command (`app_info`) and one event (`core://ready`) show the pattern. The UI listens first, then calls the command, because an event sent before the UI listens is lost.
 - `src/` is the React UI. `src/core/` has the typed wrappers for commands and events. The UI calls the core only through them.
 - `src/bindings/` holds TypeScript types that `ts-rs` generates from the Rust types. Do not edit them. A Rust test fails when they are not up to date.
@@ -30,14 +30,14 @@ The driver process model is decided (PRD 2, D11): one long-lived `codex app-serv
 
 ## Commands
 
-You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`), Rust 1.100.1 with `rustfmt` and `clippy`, and the Tauri prerequisites for your OS. On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Tauri CLI is a dev dependency. Run it with `pnpm tauri`, not as a global tool.
+You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`) and the Tauri prerequisites for your OS. On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Rust version is in `rust-toolchain.toml`. rustup installs it, with `rustfmt` and `clippy`, at the first cargo command. The Tauri CLI is a dev dependency. Run it with `pnpm tauri`, not as a global tool.
 
-Run every command from the repository root. Pass `--manifest-path` to cargo instead of a change of directory.
+Run every command from the repository root. Pass `--manifest-path` to cargo instead of a change of directory. rustup reads `rust-toolchain.toml` from the current directory, so a cargo command from another directory can use a different toolchain.
 
 | Task | Command |
 | --- | --- |
 | Install | `pnpm install` |
-| Run the app (dev) | `pnpm tauri dev` |
+| Run the app (dev) | `pnpm dev:app` (a free port) or `pnpm tauri dev` (port 1420) |
 | Build the app bundle (macOS) | `pnpm tauri build --debug --bundles app` |
 | Build the frontend | `pnpm build` (type check, then `vite build`) |
 | Type check | `pnpm typecheck` |
@@ -49,18 +49,40 @@ Run every command from the repository root. Pass `--manifest-path` to cargo inst
 | Rust lint | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` |
 | Rust tests | `cargo test --manifest-path src-tauri/Cargo.toml` |
 | Write the TypeScript bindings again | `UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml bindings` |
+| Make a migration file | `pnpm migration:new <name>` |
 | Spike tests | `cargo test --manifest-path spikes/Cargo.toml` |
 
-Before you push, run the type check, the lint, both test suites, the Rust format check and the Rust lint. CI (`.github/workflows/ci.yml`) runs the same commands on macOS and Linux for each PR and each push to `develop`. CI does not run the spike tests: some of them test the host and fail on the CI runners.
+Before you push, run the type check, the lint, the frontend tests, the Rust format check, the Rust lint and the Rust tests. CI (`.github/workflows/ci.yml`) runs them for each PR and each push to `develop`. The macOS job runs all of them and builds the app bundle. The Linux job runs all of them except the Rust format check, and builds the core and the frontend, but not the bundle. CI does not run the spike tests: some of them test the host and fail on the CI runners.
 
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm tauri dev`. The default is `info`.
 
-Rules for core code:
+### Data directory
+
+The core keeps its database in the data directory (`src-tauri/src/data_dir.rs`). The first match wins:
+
+1. `AICHATROOMS_DATA_DIR`, when it is set and not empty. It must be an absolute path.
+2. A debug build (`pnpm tauri dev`, `pnpm dev:app`, `pnpm tauri build --debug`): `.dev-data/` at the root of the worktree that the binary was built from. git ignores it.
+3. A release build: the app data directory of the OS for `dev.aichatrooms.app`. Only a release build opens the data of the user.
+
+Each worktree thus has its own database. The migrator is strict: a database with a migration that your tree does not have does not open. To start again, delete `.dev-data/`. Tests use a temporary directory, never the data directory.
+
+### Parallel work
+
+Many branches add migrations, commands and events at the same time. These rules keep them from breaking each other:
+
+- **Migrations.** Run `pnpm migration:new <name>`. It makes `src-tauri/migrations/<YYYYMMDDHHMMSS>_<name>.sql` with the UTC time as the version, so two branches cannot take the same version. Only `0001_app_meta.sql` and `0002_m1_core.sql` have short versions. Do not edit a migration after it is merged into `develop`. Before the merge, you can rename your migration to a new timestamp. The migrator also applies a migration with a version lower than the last applied one, so branches can merge out of timestamp order. A new database applies the migrations in version order: if your migration needs one that is on `develop` with a later version, rename yours to a new timestamp. Tests fail on a duplicate version, a bad file name, or a reversible migration. The other migration rules are in the module documentation of `src-tauri/src/store/mod.rs`.
+- **Commands.** `src-tauri/src/command_list.rs` is the only list of Tauri commands. `build.rs` and `commands.rs` both read it. Follow the steps at the top of `src-tauri/src/commands.rs`. A Rust test fails when `capabilities/main.json` does not grant exactly the listed commands. A frontend test fails when `COMMANDS` in `src/core/commands.ts` differs from the list.
+- **Events.** A frontend test fails when `EVENTS` in `src/core/events.ts` differs from the constants in `src-tauri/src/events.rs`.
+- **Lists.** In `command_list.rs`, `capabilities/main.json`, `COMMANDS` and `EVENTS`, keep one entry on each line, in alphabetical order. Then git can merge two additions in most cases.
+- **Dev runs.** `pnpm dev:app` takes the first free port from 1420 and passes it to Vite and Tauri. Each worktree has its own `.dev-data/`. Vite refuses a second dev server for the same directory, so run one dev run in each worktree.
+
+### Rules for core code
 
 - Do not use `unwrap`, `expect` or `panic!` outside tests. Clippy denies them. Return `ai_chatrooms::Error`. A Tauri command returns `CommandError`.
 - Do not use the `sqlx::query!` macros. They need a database at build time. Use `sqlx::query` and `sqlx::query_as`.
-- To add a Tauri command, follow the steps at the top of `src-tauri/src/commands.rs`. The capability in `src-tauri/capabilities/main.json` grants each command by name. Grant only what the UI uses.
-- To add a migration, add a new file `src-tauri/migrations/<NNNN>_<name>.sql` with the next number.
+- Grant only what the UI uses in `src-tauri/capabilities/main.json`.
+- The bundle uses a strict content security policy with no inline styles. `pnpm tauri dev` uses `devCsp`, which permits inline styles for Vite. A UI library that adds a `<style>` element thus works in `tauri dev` and fails in the bundle. Test each new UI dependency with `pnpm tauri build --debug --bundles app`.
+- A startup step that waits for something outside the core must have its own time limit. Commands wait until the startup ends.
 - The product name is in one place: `productName` in `src-tauri/tauri.conf.json`. The window title and the UI read it from there.
 
 ## Stack
@@ -87,6 +109,10 @@ src-tauri/src/
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
   state.rs      startup, recovery, shutdown
+  error.rs      Error and CommandError
+  data_dir.rs   the data directory rule
+  logging.rs    tracing setup
+  command_list.rs  the one list of Tauri commands
 src/            React UI
 ```
 

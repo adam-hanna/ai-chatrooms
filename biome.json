@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["src/**", "!src/bindings", "*.ts", "*.json", "index.html"]
+    "includes": ["src/**", "!src/bindings", "scripts/**", "*.ts", "*.json", "index.html"]
   },
   "formatter": {
     "enabled": true,

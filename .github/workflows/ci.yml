@@ -13,31 +13,36 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Keep equal to the toolchain in AGENTS.md. A new clippy can add lints, so
-  # change the version on purpose, in its own PR.
-  RUST_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
+
+# Each action is pinned to a commit SHA, with its tag in a comment. To update an
+# action, resolve the new tag to its commit and change both.
+#
+# The Rust toolchain comes from rust-toolchain.toml. `rustup toolchain install`
+# with no argument installs the toolchain and the components in that file.
+#
+# CI does not run the M0 spikes. Some spike tests test the host: the Finder
+# spike (#33) fails on Linux, and the process cleanup spike (#18) fails on the
+# GitHub macOS runner. Run them locally (spikes/README.md).
 
 jobs:
   macos:
     name: macOS (all checks and app bundle)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
@@ -64,7 +69,7 @@ jobs:
     name: Linux (build, test and frontend checks)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the system packages that Tauri needs
         run: |
@@ -80,19 +85,17 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
@@ -113,4 +116,3 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: cargo build
         run: cargo build --manifest-path src-tauri/Cargo.toml
-

@@ -2,12 +2,17 @@
 //!
 //! To add a command:
 //!
-//! 1. Write the function here. It returns `Result<T, CommandError>`.
-//! 2. Add it to [`handler`].
-//! 3. Add its name to `COMMANDS` in `build.rs`.
-//! 4. Grant `allow-<command-name>` in `capabilities/main.json`.
-//! 5. Derive `ts_rs::TS` on new payload types, add them to the bindings test in
-//!    `lib.rs`, and write a typed wrapper in `src/core/commands.ts`.
+//! 1. Write the function here, or in a new file for its area. It returns
+//!    `Result<T, CommandError>`.
+//! 2. Add its name to `src/command_list.rs`. That file is the only list of
+//!    commands: `build.rs` and [`handler`] both read it.
+//! 3. Grant `allow-<command-name>` in `capabilities/main.json`. A test fails when
+//!    the capability and the list do not agree.
+//! 4. Derive `ts_rs::TS` on new payload types and add them to the bindings test
+//!    in `lib.rs`.
+//! 5. Add the name to `COMMANDS` in `src/core/commands.ts` and write a typed
+//!    wrapper there. A frontend test fails when the names do not agree.
+//! 6. Add a test through the IPC layer, as in `tests/ipc.rs`.
 
 use serde::Serialize;
 use tauri::{Runtime, State, ipc::Invoke};
@@ -44,7 +49,17 @@ pub async fn app_info(core: State<'_, CoreState>) -> Result<AppInfo, CommandErro
     })
 }
 
-/// Returns the invoke handler with all commands of the app.
-pub fn handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
-    tauri::generate_handler![app_info]
+/// Makes [`COMMAND_NAMES`] and [`handler`] from the list in `command_list.rs`.
+macro_rules! command_list {
+    ($($name:ident),* $(,)?) => {
+        /// The names of all commands, from `src/command_list.rs`.
+        pub const COMMAND_NAMES: &[&str] = &[$(stringify!($name)),*];
+
+        /// Returns the invoke handler with all commands of the app.
+        pub fn handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
+            tauri::generate_handler![$($name),*]
+        }
+    };
 }
+
+include!("command_list.rs");

@@ -21,6 +21,10 @@ pub enum Error {
     #[error("tauri error: {0}")]
     Tauri(#[from] tauri::Error),
 
+    /// The data directory setting is not valid.
+    #[error("data directory: {0}")]
+    DataDir(String),
+
     /// The core did not start. The text tells why.
     #[error("the core did not start: {0}")]
     Startup(String),
@@ -60,7 +64,7 @@ pub struct CommandError {
 impl From<Error> for CommandError {
     fn from(error: Error) -> Self {
         let kind = match &error {
-            Error::Startup(_) => ErrorKind::Startup,
+            Error::Startup(_) | Error::DataDir(_) => ErrorKind::Startup,
             Error::Database(_) | Error::Migration(_) => ErrorKind::Database,
             Error::Io(_) => ErrorKind::Io,
             Error::Tauri(_) => ErrorKind::Internal,

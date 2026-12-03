@@ -4,6 +4,7 @@
 //! capabilities, so they also prove that the capability grants the command. They
 //! open no window and use a temporary data directory.
 
+use std::collections::BTreeSet;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -132,4 +133,73 @@ fn app_info_payload_matches_the_typescript_binding_fields() {
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, ["name", "schemaVersion", "version"]);
+}
+
+#[test]
+fn a_panic_in_the_startup_task_fails_the_startup() {
+    let app = app();
+    let window = main_window(&app);
+
+    // Without the guard, the status stays "starting" and each command waits
+    // forever.
+    tauri::async_runtime::block_on(state::run_guarded(app.handle().clone(), async {
+        panic!("a startup step failed");
+    }));
+
+    let error = invoke(&window, "app_info").unwrap_err();
+    assert_eq!(error["kind"], "startup");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("the startup task stopped"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_capability_grants_exactly_the_commands_in_the_command_list() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/main.json");
+    let capability: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+
+    // App command permissions have no `plugin:` prefix.
+    let granted: BTreeSet<String> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|permission| permission.as_str().unwrap().to_owned())
+        .filter(|permission| !permission.contains(':'))
+        .collect();
+    let expected: BTreeSet<String> = commands::COMMAND_NAMES
+        .iter()
+        .map(|name| format!("allow-{}", name.replace('_', "-")))
+        .collect();
+
+    assert_eq!(
+        granted, expected,
+        "capabilities/main.json must grant allow-<command> for each command in src/command_list.rs, and nothing else"
+    );
+}
+
+#[test]
+fn each_listed_command_is_registered_and_granted() {
+    let app = app();
+    let window = main_window(&app);
+    let data_dir = tempfile::tempdir().unwrap();
+    tauri::async_runtime::block_on(state::start_in(app.handle(), data_dir.path()));
+
+    // Each command runs with no arguments against a core in a temporary
+    // directory, so it has no effect outside this test. A command that the ACL
+    // rejects or that has no handler fails before it runs.
+    // Any other result, also an error of the command itself, shows that both are
+    // in place.
+    for name in commands::COMMAND_NAMES {
+        if let Err(error) = invoke(&window, name) {
+            let text = error.to_string();
+            assert!(
+                !text.contains("not allowed") && !text.contains("not found"),
+                "command {name}: {text}"
+            );
+        }
+    }
 }

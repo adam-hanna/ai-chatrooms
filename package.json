@@ -13,7 +13,9 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "dev:app": "node scripts/tauri-dev.mjs",
+    "migration:new": "node scripts/new-migration.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

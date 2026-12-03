@@ -1,14 +1,47 @@
-//! The store: one SQLite database in the app data directory (PRD 5, "Components").
+//! The store: one SQLite database in the data directory (PRD 5, "Components").
+//! `crate::data_dir` selects the directory.
 //!
-//! The database uses WAL mode and enforces foreign keys. The queries of the hub
-//! and of the supervisor will live in this module. The schema of PRD 10 comes in
-//! later migrations.
+//! The database uses WAL mode, `synchronous = FULL` and foreign keys. The queries
+//! of the hub and of the supervisor will live in this module. The schema of
+//! PRD 10 comes in later migrations.
 //!
-//! Every database change is a migration in `src-tauri/migrations/`. Do not edit a
-//! migration that is committed. Add a new one.
+//! # Writes and reads
 //!
-//! Do not use the `sqlx::query!` macros. They need a live database or committed
-//! offline data at build time. Use `sqlx::query` and `sqlx::query_as`.
+//! The store has two pools (docs/design.md, section 3.2). Both are private:
+//! this module is the only module that holds SQL.
+//!
+//! - The write pool has one connection. All writes use it, so writes never run
+//!   at the same time. With one write connection, a transaction that reads and
+//!   then writes cannot fail with `SQLITE_BUSY_SNAPSHOT`, and `busy_timeout`
+//!   covers the rest. Only the hub task writes messages, deliveries and routing
+//!   rows (PRD 5).
+//! - The read pool has read-only connections. A write through it fails.
+//!
+//! # Migrations
+//!
+//! Every database change is a migration in `src-tauri/migrations/`. The rules:
+//!
+//! - Name a new file `<YYYYMMDDHHMMSS>_<name>.sql`, with the UTC time as the
+//!   version. Run `pnpm migration:new <name>` to make one. Two branches thus
+//!   cannot take the same version.
+//! - Two short versions are reserved: `0001_app_meta.sql` (the scaffold) and
+//!   `0002_m1_core.sql` (the M1 schema, docs/design.md, section 3.1). They sort
+//!   before each timestamp, so each later migration can depend on them.
+//! - Do not edit a migration after it is merged into `develop`. Add a new one.
+//!   Before the merge, you can rename your own migration to a new timestamp.
+//! - The migrator applies each missing migration, also one with a version lower
+//!   than the last applied one. Thus branches can merge out of timestamp order.
+//!   A new database applies the migrations in version order. If your migration
+//!   needs a migration that is now on `develop` and has a later version, rename
+//!   yours to a new timestamp before the merge.
+//! - sqlx runs each migration in a transaction. `PRAGMA foreign_keys` has no
+//!   effect in a transaction. A migration that rebuilds a table must start with
+//!   the line `-- no-transaction` and manage its own transaction.
+//! - Do not use the `sqlx::query!` macros. They need a live database or
+//!   committed offline data at build time. Use `sqlx::query` and
+//!   `sqlx::query_as`.
+//!
+//! The tests in this module check the names and versions of the migration files.
 
 use std::path::Path;
 use std::time::Duration;
@@ -19,35 +52,36 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use crate::error::Result;
 
-/// The name of the database file in the app data directory.
+/// The name of the database file in the data directory.
 pub const DATABASE_FILE: &str = "ai-chatrooms.db";
 
 /// The migrations in `src-tauri/migrations/`, embedded at compile time.
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// The time that a connection waits for a lock that another connection holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The maximum number of open connections. SQLite has one writer at a time. The
-/// other connections are for reads.
-const MAX_CONNECTIONS: u32 = 4;
+/// The maximum number of read-only connections.
+const MAX_READERS: u32 = 4;
 
-/// A handle to the database. Clones share one connection pool.
+/// A handle to the database. Clones share the connection pools.
 #[derive(Debug, Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    writer: SqlitePool,
+    reader: SqlitePool,
 }
 
 impl Store {
     /// Opens the database at `path` and runs the migrations that are not applied.
     ///
     /// The function creates the file and its parent directories if they do not
-    /// exist. It sets WAL mode, `synchronous = FULL` and foreign keys on.
+    /// exist.
     ///
     /// # Errors
     ///
     /// Returns an error when the directory or the file cannot be created, when
-    /// SQLite cannot open the file, or when a migration fails.
+    /// SQLite cannot open the file, or when a migration fails. A database with a
+    /// migration that this binary does not have is an error.
     pub async fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
@@ -58,20 +92,24 @@ impl Store {
         // for it starts (PRD 5, "Rules the implementation must keep").
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(MAX_CONNECTIONS)
-            .connect_with(options)
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone().create_if_missing(true))
             .await?;
 
-        MIGRATOR.run(&pool).await?;
+        MIGRATOR.run(&writer).await?;
 
-        Ok(Self { pool })
+        let reader = SqlitePoolOptions::new()
+            .max_connections(MAX_READERS)
+            .connect_with(options.read_only(true))
+            .await?;
+
+        Ok(Self { writer, reader })
     }
 
     /// Returns the version of the last migration that is applied, or 0 when no
@@ -83,31 +121,39 @@ impl Store {
     pub async fn schema_version(&self) -> Result<i64> {
         let version: Option<i64> =
             sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.reader)
                 .await?;
         Ok(version.unwrap_or(0))
     }
 
     /// Closes all connections. SQLite then merges the WAL file into the database.
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.reader.close().await;
+        self.writer.close().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use sqlx::migrate::MigrationType;
+
     use super::*;
 
-    async fn journal_mode(store: &Store) -> String {
+    /// The reserved short versions and the only name that each may have.
+    const RESERVED: &[(&str, i64, &str)] = &[("0001", 1, "app_meta"), ("0002", 2, "m1_core")];
+
+    async fn journal_mode(pool: &SqlitePool) -> String {
         sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(&store.pool)
+            .fetch_one(pool)
             .await
             .unwrap()
     }
 
-    async fn foreign_keys(store: &Store) -> i64 {
+    async fn foreign_keys(pool: &SqlitePool) -> i64 {
         sqlx::query_scalar("PRAGMA foreign_keys")
-            .fetch_one(&store.pool)
+            .fetch_one(pool)
             .await
             .unwrap()
     }
@@ -117,10 +163,14 @@ mod tests {
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?",
         )
         .bind(table)
-        .fetch_one(&store.pool)
+        .fetch_one(&store.reader)
         .await
         .unwrap();
         count == 1
+    }
+
+    fn last_embedded_version() -> i64 {
+        MIGRATOR.iter().map(|m| m.version).max().unwrap()
     }
 
     #[tokio::test]
@@ -131,10 +181,15 @@ mod tests {
         let store = Store::open(&path).await.unwrap();
 
         assert!(path.is_file(), "the database file exists");
-        assert_eq!(journal_mode(&store).await, "wal");
-        assert_eq!(foreign_keys(&store).await, 1);
+        for pool in [&store.writer, &store.reader] {
+            assert_eq!(journal_mode(pool).await, "wal");
+            assert_eq!(foreign_keys(pool).await, 1);
+        }
         assert!(table_exists(&store, "app_meta").await);
-        assert_eq!(store.schema_version().await.unwrap(), 1);
+        assert_eq!(
+            store.schema_version().await.unwrap(),
+            last_embedded_version()
+        );
         store.close().await;
     }
 
@@ -145,19 +200,189 @@ mod tests {
 
         let store = Store::open(&path).await.unwrap();
         sqlx::query("INSERT INTO app_meta (key, value) VALUES ('probe', 'kept')")
-            .execute(&store.pool)
+            .execute(&store.writer)
             .await
             .unwrap();
         store.close().await;
 
         let store = Store::open(&path).await.unwrap();
         let value: String = sqlx::query_scalar("SELECT value FROM app_meta WHERE key = 'probe'")
-            .fetch_one(&store.pool)
+            .fetch_one(&store.reader)
             .await
             .unwrap();
         assert_eq!(value, "kept");
-        assert_eq!(journal_mode(&store).await, "wal");
-        assert_eq!(store.schema_version().await.unwrap(), 1);
+        assert_eq!(
+            store.schema_version().await.unwrap(),
+            last_embedded_version()
+        );
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_reader_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+
+        let result = sqlx::query("INSERT INTO app_meta (key, value) VALUES ('k', 'v')")
+            .execute(&store.reader)
+            .await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("readonly"), "{error}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_database_from_a_newer_branch_is_an_error() {
+        // The migrator stays strict: data_dir.rs gives each tree its own database
+        // so that this case does not occur between worktrees.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let store = Store::open(&path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES (99991231235959, 'from another branch', 1, x'00', 0)",
+        )
+        .execute(&store.writer)
+        .await
+        .unwrap();
+        store.close().await;
+
+        let error = Store::open(&path).await.unwrap_err().to_string();
+        assert!(error.contains("99991231235959"), "{error}");
+    }
+
+    /// The version and the name of a migration file, from its file name.
+    fn parse_file_name(file_name: &str) -> std::result::Result<(i64, &str), String> {
+        let stem = file_name
+            .strip_suffix(".sql")
+            .ok_or_else(|| format!("{file_name}: the extension must be .sql"))?;
+        if stem.ends_with(".up") || stem.ends_with(".down") {
+            return Err(format!("{file_name}: reversible migrations are not used"));
+        }
+        let (version, name) = stem
+            .split_once('_')
+            .ok_or_else(|| format!("{file_name}: the name must be <version>_<name>.sql"))?;
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!(
+                "{file_name}: the name must use a-z, 0-9 and _ only"
+            ));
+        }
+        if let Some(&(_, number, reserved_name)) =
+            RESERVED.iter().find(|(short, _, _)| *short == version)
+        {
+            if name != reserved_name {
+                return Err(format!(
+                    "{file_name}: version {version} is reserved for {version}_{reserved_name}.sql"
+                ));
+            }
+            return Ok((number, name));
+        }
+        if !is_timestamp(version) {
+            return Err(format!(
+                "{file_name}: the version must be a UTC time YYYYMMDDHHMMSS. Run `pnpm migration:new <name>`"
+            ));
+        }
+        let version = version
+            .parse()
+            .map_err(|error| format!("{file_name}: {error}"))?;
+        Ok((version, name))
+    }
+
+    fn is_timestamp(version: &str) -> bool {
+        if version.len() != 14 || !version.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let field = |range: std::ops::Range<usize>| version[range].parse::<u32>().unwrap_or(0);
+        (2026..=2100).contains(&field(0..4))
+            && (1..=12).contains(&field(4..6))
+            && (1..=31).contains(&field(6..8))
+            && field(8..10) <= 23
+            && field(10..12) <= 59
+            && field(12..14) <= 59
+    }
+
+    fn migration_files() -> BTreeMap<i64, Vec<String>> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut versions: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        let mut errors = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let file_name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            match parse_file_name(&file_name) {
+                Ok((version, _)) => versions.entry(version).or_default().push(file_name),
+                Err(error) => errors.push(error),
+            }
+        }
+        assert!(
+            errors.is_empty(),
+            "bad migration files:\n{}",
+            errors.join("\n")
+        );
+        versions
+    }
+
+    #[test]
+    fn each_migration_file_has_a_unique_version() {
+        // sqlx accepts two files with one version. A new database then fails with
+        // "UNIQUE constraint failed: _sqlx_migrations.version". Two branches that
+        // both add a migration merge without a git conflict, so this test is the
+        // check.
+        let duplicates: Vec<_> = migration_files()
+            .into_values()
+            .filter(|files| files.len() > 1)
+            .collect();
+        assert!(
+            duplicates.is_empty(),
+            "migrations with the same version: {duplicates:?}. Give one of them a new timestamp with `pnpm migration:new`."
+        );
+    }
+
+    #[test]
+    fn the_embedded_migrations_equal_the_files() {
+        let files: Vec<i64> = migration_files().into_keys().collect();
+        let embedded: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+        assert_eq!(
+            embedded, files,
+            "rebuild: the embedded migrations are stale"
+        );
+    }
+
+    #[test]
+    fn each_migration_is_a_simple_migration() {
+        for migration in MIGRATOR.iter() {
+            assert_eq!(
+                migration.migration_type,
+                MigrationType::Simple,
+                "migration {} must be a simple .sql migration",
+                migration.version
+            );
+        }
+    }
+
+    #[test]
+    fn the_file_name_rule_accepts_and_rejects_the_right_names() {
+        assert_eq!(parse_file_name("0001_app_meta.sql"), Ok((1, "app_meta")));
+        assert_eq!(parse_file_name("0002_m1_core.sql"), Ok((2, "m1_core")));
+        assert_eq!(
+            parse_file_name("20261204093000_rooms.sql"),
+            Ok((20_261_204_093_000, "rooms"))
+        );
+        for bad in [
+            "0002_rooms.sql",
+            "0003_rooms.sql",
+            "2026120409_rooms.sql",
+            "20261304093000_rooms.sql",
+            "20261204093000_Rooms.sql",
+            "20261204093000_rooms.up.sql",
+            "20261204093000.sql",
+            "20261204093000_rooms.txt",
+        ] {
+            assert!(parse_file_name(bad).is_err(), "{bad} must be rejected");
+        }
     }
 }

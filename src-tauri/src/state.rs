@@ -5,10 +5,15 @@
 //! complete, the core sends the `core://ready` event.
 //!
 //! An event that the core sends before the UI listens is lost. Thus the UI first
-//! listens to the events and then calls a command for the current state. Later
-//! startup work, for example the reset of deliveries left `in_turn` (PRD 5), goes
-//! into [`Core::start`].
+//! listens to the events and then calls a command for the current state.
+//!
+//! Later startup work, for example the reset of deliveries left `in_turn`
+//! (PRD 5), goes into [`Core::start`]. Each step that waits for something outside
+//! the core, such as a child process, must have its own time limit. Commands wait
+//! until the startup ends, so a step that never ends blocks the UI. A panic in the
+//! startup task is reported as a startup failure (see [`run_guarded`]).
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +21,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::watch;
 
 use crate::commands::AppInfo;
+use crate::data_dir::{self, Build};
 use crate::error::{Error, Result};
 use crate::events;
 use crate::store::{DATABASE_FILE, Store};
@@ -94,7 +100,7 @@ impl CoreState {
         }
     }
 
-    /// Waits until the startup is complete. Returns the core.
+    /// Waits until the startup ends. Returns the core.
     ///
     /// # Errors
     ///
@@ -112,18 +118,64 @@ impl CoreState {
         }
     }
 
+    /// Returns the core if the startup is complete. It does not wait.
+    pub fn current(&self) -> Option<Arc<Core>> {
+        match &*self.status.borrow() {
+            Status::Ready(core) => Some(Arc::clone(core)),
+            Status::Starting | Status::Failed(_) => None,
+        }
+    }
+
     fn set(&self, status: Status) {
         self.status.send_replace(status);
     }
+
+    /// Sets the status to failed, but only while the core is still starting.
+    fn fail_if_starting(&self, reason: String) {
+        self.status.send_if_modified(|status| {
+            if matches!(status, Status::Starting) {
+                *status = Status::Failed(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
-/// Starts the core with its database in the app data directory.
+/// Runs `startup` in its own task. If the task panics before it sets the
+/// status, the status becomes failed, so that commands do not wait forever.
+pub async fn run_guarded<R, F>(app: AppHandle<R>, startup: F)
+where
+    R: Runtime,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let task = tauri::async_runtime::spawn(startup);
+    if let Err(error) = task.await {
+        tracing::error!(%error, "the startup task stopped");
+        match app.try_state::<CoreState>() {
+            Some(state) => state.fail_if_starting(format!("the startup task stopped: {error}")),
+            None => tracing::error!("the app does not manage a CoreState"),
+        }
+    }
+}
+
+/// Starts the core in the data directory of `crate::data_dir`.
 ///
-/// Call it once, from a background task. The app must manage a [`CoreState`].
+/// Call it once, from a background task (see [`run_guarded`]). The app must
+/// manage a [`CoreState`].
 pub async fn start<R: Runtime>(app: &AppHandle<R>) {
-    match app.path().app_data_dir() {
-        Ok(data_dir) => start_in(app, &data_dir).await,
-        Err(error) => fail(app, &Error::from(error)),
+    // Read the variable here, once. Never log the environment.
+    let override_value = std::env::var_os(data_dir::DATA_DIR_VAR);
+    let resolved = data_dir::resolve(override_value, Build::CURRENT, || {
+        Ok(app.path().app_data_dir()?)
+    });
+    match resolved {
+        Ok((dir, source)) => {
+            tracing::info!(data_dir = %dir.display(), ?source, "data directory");
+            start_in(app, &dir).await;
+        }
+        Err(error) => fail(app, &error),
     }
 }
 
