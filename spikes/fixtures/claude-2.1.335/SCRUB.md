@@ -1,0 +1,13 @@
+# Scrub note
+
+This fixture is the output of one real turn of Claude Code 2.1.335 on a subscription login, recorded on 3 Dec 2026 with `spike-claude fixture --partial` (issue #3).
+
+The files were changed by hand before the commit. The event structure is intact.
+
+- The home directory is `/Users/USER`.
+- The working directory of the turn is `/private/tmp/agentrooms-spike3`. The transcript directory name in `memory_paths` uses the same replacement.
+- `credential_expires_at` on the `result` event is a fixed time.
+
+The files contained no e-mail address, account ID, organization ID or host name. The IDs that remain (`session_id`, `uuid`, message ID, request ID) name one throwaway session.
+
+The harness recorder parses each stdout line and writes it again. Thus the keys of each object are in alphabetical order, not in the order that the CLI wrote them.
