@@ -1602,6 +1602,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-finder"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde_json",
+ "spike-harness",
+ "tokio",
+]
+
+[[package]]
 name = "spike-harness"
 version = "0.0.0"
 dependencies = [
