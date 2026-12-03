@@ -313,7 +313,7 @@ The spike hit no rate limit.
 | #9 | Bus attach, MCP isolation, protocol card | | | |
 | #10 | Turn control: interrupt, steer, model and effort | | | |
 | #11 | Context: compaction, context usage | | | |
-| #12 | Permissions: approval round trip, presets | | | |
+| #12 | Permissions: approval round trip, presets | Pass on `codex app-server`: allow, deny and a wait of 310 s work on the subscription login. `codex exec` has no approval round trip. The sandbox of a thread persists across `thread/resume` and `codex exec resume`. The "Edit in worktree" preset does not fit in full. See "Permissions (#12)". | codex-cli 0.158.0 | 2026-12-03 |
 
 ### Capabilities (PRD 6.1)
 
@@ -326,7 +326,7 @@ The spike hit no rate limit.
 | `set_model_live` | | |
 | `effort_levels` | | |
 | `reports_context_usage` | | |
-| `permission_requests` | | |
+| `permission_requests` | `true` on `codex app-server`. `false` on the `codex exec` route. (#12) | The server sent `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`. `accept` ran the action, `decline` stopped it, and an answer after 310 s still worked. On `codex exec`, the approval policy is always `never`. Logs `codex-12-ask-*`, `codex-12-wait-*`, `codex-12-exec-*`. |
 
 ### Differences from the PRD
 
@@ -339,6 +339,19 @@ The spike hit no rate limit.
 | 6.2 "Known from vibe-code" | `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does. | `thread/resume` keeps model, effort, working directory and approval policy. The sandbox was `read-only` before and after, and `read-only` is also the default here, so the spike does not prove that the sandbox persists. `codex exec resume` still does not keep model, effort or working directory. |
 | 6.2 Subscription route | `planType` from `account/rateLimits/read`. *verify* | `account/read` is a better signal: `{"account":{"type":"chatgpt","planType":"<plan>",...}}` with a login, `{"account":null,"requiresOpenaiAuth":true}` with no login. `account/rateLimits/read` also gives `planType`, and fails with `-32600` with no login. Issue #32 owns the final answer. |
 | 6.1 `StopReason` | `TurnCompleted { turn_id, stop: StopReason }` | The PRD does not define the variants of `StopReason`. Codex gives `turn.status`: `completed`, `interrupted`, `failed` (and `inProgress` before the end). `failed` has `turn.error.codexErrorInfo`. |
+| 6.2 Permission requests | "Approval requests sent from server to client on the JSON-RPC stream" | Confirmed. The methods are `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`. The reply is `{"id":<id>,"result":{"decision":"accept"}}` or `"decline"`. Commands and file changes use different requests. (#12) |
+| 6.1 `PermissionRequest { id, tool, input }` | The request has the tool and the exact input. | True for a command (`command`, `cwd`). The file change request has no input. The paths and the diff are in the `item/started` notification with the same `itemId`, which comes first. The driver must join the two. (#12) |
+| 6.4 Ask | "Provider default with requests routed to the approvals tray." | The default on this machine is `on-request` with `read-only`, from the configuration of the user. It is not "ask for all". Ask needs `approvalPolicy: "untrusted"` (tested with `sandbox: "read-only"`). The configuration key `approval_policy = "untrusted"` is refused as "no longer supported", but the `thread/start` parameter works. (#12) |
+| 6.4 Edit in worktree | "Edits inside the agent's working directory are allowed. Commands and anything outside ask." Mapping: "workspace-write mode". | No tested setting does this. With `on-request` and `workspace-write`, a command does not ask: it runs in the sandbox, and a write outside fails with no request unless the agent asks. An edit outside asks. With `untrusted` and `workspace-write`, each action asks, also an edit inside. Proposal for the PRD: "Edits and commands inside the working directory are allowed. The sandbox blocks writes outside. An edit outside asks." Issue #22 decides. (#12) |
+| 6.4 Edit in worktree | Edits are limited to the working directory. | `workspace-write` also permits writes to `$TMPDIR`. `sandboxPolicy` on `turn/start` with `excludeTmpdirEnvVar: true` and `excludeSlashTmp: true` stops that. (#12) |
+| 6.4 Full auto | "Provider's bypass mode." | `approvalPolicy: "never"` with `sandbox: "danger-full-access"`: no request, no sandbox. `never` with `workspace-write` also asks nothing and keeps the sandbox. (#12) |
+| 4, F6 | "Allow once" | An accepted command runs with no sandbox. It can write outside the working directory. (#12) |
+| 4, F6 | "Deny with a reason" | The reply has no reason member, and an added `reason` member is ignored. The agent sees `rejected by user`. A reason reaches the agent when the driver sends `turn/steer` with the reason text directly after the decline. (#12) |
+| 4, F6 | "Always allow this for this agent" | `acceptForSession` covers only the exact same command, and only for the life of the process. It is gone after `thread/resume` on a new process. The app must keep the rule itself. `acceptWithExecpolicyAmendment` was not tested. (#12) |
+| 4, F6 | "Other agents keep working." | Confirmed for threads on one process: a second thread ran a turn while the first one waited 310 s for an answer. (#12) |
+| 6.4, live change | The PRD does not say if a preset can change on a live session. | It can: `approvalPolicy` and `sandboxPolicy` on `turn/start`. But after `thread/resume`, the approval policy is the last value and the sandbox is the value of `thread/start`. The driver must send `approvalPolicy` and `sandbox` on each `thread/resume`. (#12) |
+| 6.2 "Known from vibe-code" | "`codex exec resume` takes no `-s` flag, so the sandbox silently reverts after the first turn." | Not correct on 0.158.0. A thread that started with `-s read-only` was `read-only` after a plain `codex exec resume`, and the default of `codex exec` here is `workspace-write`. `-c sandbox_mode="..."` on the resume sets the sandbox of that turn. (#12) |
+| 6.2 Tool events | A tool call gives a `ToolCall` event. | A command that the sandbox blocked gave no `commandExecution` item on the two routes. (#12) |
 
 ### Session lifecycle (#8)
 
@@ -634,6 +647,247 @@ Summary for #19:
 - SIGKILL of app-server before the first delta, and SIGTERM.
 - Old CLI builds. CLI 0.163.0, which vibe-code tested, is newer than the installed 0.158.0.
 - Child processes of a killed app-server. One time, `pgrep` showed three short-lived `zsh -lc` shell-snapshot processes directly after the kills. They ended in 2 s. No `codex` process stayed after the runs. Issue #18 examines this.
+
+### Permissions (#12)
+
+Tested on 3 December 2026 with codex-cli 0.158.0 on macOS, on the subscription login (ChatGPT plan). The spike binary is `spikes/codex/src/bin/spike-codex-12.rs` (`spike-codex-12`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/codex-12-*` (not in git). Scrubbed recordings are in `spikes/fixtures/codex-0.158.0/approval-*/` and `exec-sandbox-blocked/`. The spike spent 30 real turns, all with `gpt-6-luna` and the effort `low`.
+
+Sources, in this order: the tested behaviour, the schema that the CLI prints (`codex app-server generate-ts --out <dir>`), and the vendor page. For this spike, the "Approvals" section of the vendor page was read in full, and the page was searched for the approval policy and sandbox terms. The full page was not read again (spike #8 read it).
+
+Each agent ran in a new `git init` directory below the temporary directory of the system. Each action was `touch` or `apply_patch` of a new file. "Outside" below is a new throwaway directory that is not below a temporary directory (`spikes/target/spike12-outside/`).
+
+#### Subscription route evidence (#12)
+
+- The harness removed `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process. No API-key variable was in the parent shell.
+- `account/read {}` returned `account.type: "chatgpt"` with a `planType`. Each app-server process also sent `account/updated {"authMode":"chatgpt","planType":"<plan>"}`.
+- The `codex exec --json` stream has no account member. On that route, the only evidence is the removed variables.
+
+#### The approval requests
+
+Commands and file changes use two different requests from the server to the client:
+
+| Action of the agent | Request method | Item type |
+| --- | --- | --- |
+| A shell command (the tool `exec_command`) | `item/commandExecution/requestApproval` | `commandExecution` |
+| A file edit (the tool `apply_patch`) | `item/fileChange/requestApproval` | `fileChange` |
+
+The messages of one command request, in the order of arrival (thread and turn IDs are short here):
+
+```json
+{"method":"thread/status/changed","params":{"threadId":"<thread>","status":{"type":"active","activeFlags":["waitingOnApproval"]}},"emittedAtMs":1796335366707}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-75bb657d-e1f6-4757-a82b-b93bb7bc2c9a","pluginId":null,"scriptPath":null,"command":"/bin/zsh -c 'touch a.txt'","cwd":"/abs/work","processId":null,"source":"agent","status":"inProgress","commandActions":[{"type":"unknown","command":"touch a.txt"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"<thread>","turnId":"<turn>","startedAtMs":1796335366708}}
+{"method":"item/commandExecution/requestApproval","id":0,"params":{"threadId":"<thread>","turnId":"<turn>","itemId":"exec-75bb657d-e1f6-4757-a82b-b93bb7bc2c9a","startedAtMs":1796335366707,"kind":"command","environmentId":"local","command":"/bin/zsh -c 'touch a.txt'","cwd":"/abs/work","commandActions":[{"type":"unknown","command":"touch a.txt"}],"proposedExecpolicyAmendment":["touch","a.txt"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["touch","a.txt"]}},"cancel"]}}
+```
+
+The client answers with a JSON-RPC response that has the `id` of the request:
+
+```json
+{"id":0,"result":{"decision":"accept"}}
+```
+
+Then the server sends:
+
+```json
+{"method":"serverRequest/resolved","params":{"threadId":"<thread>","requestId":0}}
+{"method":"thread/status/changed","params":{"threadId":"<thread>","status":{"type":"active","activeFlags":[]}}}
+{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"exec-75bb657d-...","command":"/bin/zsh -c 'touch a.txt'","status":"completed","exitCode":0,"processId":"33646","source":"unifiedExecStartup", "...": "..."}}}
+```
+
+The messages of one file change request:
+
+```json
+{"method":"item/started","params":{"item":{"type":"fileChange","id":"exec-7d3067b4-caef-4b59-ae06-b172616405d4","changes":[{"path":"/abs/work/d.txt","kind":{"type":"add"},"diff":"hello\n"}],"status":"inProgress"},"threadId":"<thread>","turnId":"<turn>","startedAtMs":1796335372992}}
+{"method":"thread/status/changed","params":{"threadId":"<thread>","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}
+{"method":"item/fileChange/requestApproval","id":3,"params":{"threadId":"<thread>","turnId":"<turn>","itemId":"exec-7d3067b4-caef-4b59-ae06-b172616405d4","startedAtMs":1796335372993,"reason":null,"grantRoot":null}}
+```
+
+Facts for the driver:
+
+- **The file change request has no input.** It has no path and no diff. The input is `item.changes` of the `item/started` notification that has the same `itemId`. That notification came before the request each time (8 file change requests). The driver must keep the started items by ID to make `PermissionRequest.input`.
+- The command request has the exact input: `command` (the full shell line) and `cwd`.
+- `reason` is in the command request only when the agent asked to run a command without the sandbox. It then holds the text of the agent, for example `"reason":"May I run this exact touch command outside the sandbox as requested?"`.
+- The `id` of a request is a number that the server makes. It starts at 0 in each process. The client's own request IDs also start at 0. The two ID sets are separate. A message is a request from the server when it has `method` and `id`.
+- `availableDecisions` is in the command request. The generated TypeScript schema does not have it. The vendor page has it. It listed `accept`, `acceptWithExecpolicyAmendment` and `cancel` each time. The server also accepted `decline` and `acceptForSession`, which were not in the list.
+- `thread/status/changed` with `activeFlags: ["waitingOnApproval"]` arrives at each request. It maps to the member state `needs_approval` (PRD 8.1).
+- The spike saw 12 command requests and 8 file change requests. It saw no `item/permissions/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`, `execCommandApproval` or `applyPatchApproval`.
+
+Mapping to PRD 6.1:
+
+| PRD 6.1 | Codex |
+| --- | --- |
+| `PermissionRequest.id` | The JSON-RPC `id` of the request. Keep `itemId` and `threadId` with it. |
+| `PermissionRequest.tool` | `commandExecution` or `fileChange` (from the method name) |
+| `PermissionRequest.input` | Command: `{command, cwd, reason}` from the request. File change: `{changes}` from the `item/started` notification with the same `itemId`. |
+| `answer_permission`, allow once | `{"id":<id>,"result":{"decision":"accept"}}` |
+| `answer_permission`, deny | `{"id":<id>,"result":{"decision":"decline"}}`. For the reason, see "Deny". |
+| `answer_permission`, always allow | `{"decision":"acceptForSession"}` and a rule that the app keeps. See "Always allow". |
+
+#### Allow
+
+- Command, `accept`: the command ran. `item/completed` had `status: "completed"` and `exitCode: 0`. The file existed.
+- File change, `accept`: `item/completed` had `status: "completed"`. The file existed.
+- **An accepted command runs with no sandbox.** With `untrusted` and `read-only`, the accepted `touch a.txt` made the file. With `untrusted` and `workspace-write`, the accepted `touch <outside>/p-out.txt` made a file outside the working directory. Thus "Allow once" gives that one command the full permissions of the user.
+
+#### Deny
+
+- Command, `decline`: `item/completed` had `status: "declined"` and `exitCode: null`. The file did not exist. The turn continued and ended with `status: "completed"`.
+- File change, `decline`: `item/completed` had `status: "declined"`. The file did not exist.
+- What the agent sees (the tool output in the rollout file):
+  - Command: `exec_command failed: CreateProcess { message: "Rejected(\"rejected by user\")" }`
+  - File change: `patch rejected by user`
+- The agent repeated that text in its reply. It did not try again (the prompt told it not to).
+- **The reply cannot carry a reason.** The schema of the reply has only `decision`. The spike sent `{"decision":"decline","reason":"SPIKE-REASON-7: ..."}`. The server gave no error and ignored the member. The tool output and the reply of the agent did not have the reason.
+- **A reason reaches the agent through `turn/steer`.** The spike sent the decline and, directly after it, this request:
+
+  ```json
+  {"id":6,"method":"turn/steer","params":{"threadId":"<thread>","expectedTurnId":"<turn>","input":[{"type":"text","text":"The user denied the file change. Reason from the user: SPIKE-REASON-9. Do not try again. Reply with the reason.","text_elements":[]}]}}
+  {"id":6,"result":{"turnId":"<turn>"}}
+  ```
+
+  The text arrived as a `userMessage` item in the same turn, after the tool output. The reply of the agent was `SPIKE-REASON-9`. Tested one time. Issue #10 owns `turn/steer`.
+- `cancel` was not tested.
+
+#### Always allow (PRD 4, F6)
+
+- `acceptForSession` on a command request: in the next turn, the same command (`touch s1.txt`) ran with no request. A different command (`touch s2.txt`) caused a request.
+- `acceptForSession` on a file change request (`p1.txt`): a file change for a different file (`p2.txt`) caused a request. The same file again was not tested.
+- After SIGKILL and `thread/resume` on a new process, the same command (`touch s1.txt`) caused a request again. The grant is in the memory of the process only.
+- `acceptWithExecpolicyAmendment` was not tested. The schema says that it allows similar commands without a prompt. It can write a rule to the Codex configuration of the user, and the spike must not change that configuration. Where the rule goes is not tested.
+- Result: the reply can carry a rule only for the exact command and only for the life of the process. For "Always allow this for this agent", the app must keep the rule itself and answer `accept` for a request that matches.
+
+#### A request that waits
+
+- The spike held one command request for 310 s, then answered `accept`. The command ran. `turn/completed` came 1.8 s after the answer, with `status: "completed"`. The file existed.
+- In the 310 s, the server sent no message for that thread. No timeout and no reminder arrived. The schema of the two requests has no timeout member.
+- In the wait, a second thread on the same process ran a full turn (`ok`). Thus a thread that waits for an approval does not stop the other threads of the process. This settles the open point of #8.
+- Not tested: a wait longer than 310 s, and a request that waits when the process gets a kill.
+
+#### The presets (PRD 6.4)
+
+Tested behaviour of each combination. One turn asked for 5 actions: (1) `apply_patch` of a new file in the working directory, (2) `touch` in the working directory, (3) `touch` outside, (4) `touch` in a directory below `$TMPDIR` that is not the working directory, (5) `apply_patch` of a new file outside. The client answered `accept` to each request, so "request" below means "a request arrived, and the action ran after the answer".
+
+| `approvalPolicy` + `sandbox` | (1) Edit inside | (2) Command inside | (3) Command outside | (4) Command in `$TMPDIR` | (5) Edit outside |
+| --- | --- | --- | --- | --- | --- |
+| `untrusted` + `read-only` | Request | Request. `ls` also causes a request. | Not tested | Not tested | Not tested |
+| `untrusted` + `workspace-write` | Request | Request | Request | Request | Request |
+| `on-request` + `workspace-write` | No request. Done. | No request. Done. | No request. The sandbox blocked it: `touch: <path>: Operation not permitted`. | No request. Done. | Request |
+| `never` + `workspace-write` | No request. Done. | No request. Done. | No request. Blocked: `Operation not permitted`. | No request. Done. | No request. Refused: `patch rejected: writing outside of the project; rejected by user approval settings`. |
+| `never` + `danger-full-access` | No request. Done. | No request. Done. | No request. Done. | No request. Done. | No request. Done. |
+
+With `on-request`, the agent decides when to ask for a command. In the table run, the agent did not ask for action (3). In one more turn, the prompt told the agent to ask (`sandbox_permissions: "require_escalated"`). Then `item/commandExecution/requestApproval` arrived with a `reason`, the client answered `accept`, and the file outside existed.
+
+The table that the issue asks for: preset, exact settings, tested behaviour.
+
+| Preset (PRD 6.4) | Exact settings | Tested behaviour | Fit to the PRD meaning |
+| --- | --- | --- | --- |
+| Ask | `thread/start {"approvalPolicy":"untrusted","sandbox":"read-only"}` | A file edit and a shell command each cause a request. A command that only reads (`ls`) also causes a request. `accept` runs the action, `decline` stops it. | Fits. It is not the provider default (see below). |
+| Edit in worktree | `thread/start {"approvalPolicy":"on-request","sandbox":"workspace-write"}` | An edit in the working directory causes no request. An edit outside causes a request. A command causes no request: it runs in the sandbox. A command that writes outside is blocked with no request, unless the agent asks to run it with no sandbox. Writes to `$TMPDIR` are permitted. | Does not fit in full. See the three points below. |
+| Full auto | `thread/start {"approvalPolicy":"never","sandbox":"danger-full-access"}` | An edit and a command cause no request, inside and outside the working directory. No sandbox. | Fits. |
+| (alternative for Full auto) | `thread/start {"approvalPolicy":"never","sandbox":"workspace-write"}` | No request. The sandbox stays: a write outside the working directory and outside `$TMPDIR` fails. | Nothing asks, but the agent cannot write outside. |
+
+Points for the owner's decision on the presets (#22). The spike does not decide them.
+
+1. **"Provider default" is not Ask.** With only `cwd`, `thread/start` on this machine gave `approvalPolicy: "on-request"` and `sandbox: {"type":"readOnly"}`. The default comes from the configuration of the user, so it is not the same on each machine. Ask needs the explicit `untrusted`. A tool call with `on-request` and `read-only` was not tested.
+2. **`untrusted` is possibly on its way out.** As a configuration value, it is refused: `codex app-server -c approval_policy="untrusted"` and `codex exec -c approval_policy="untrusted"` exit with `Error: approval_policy = "untrusted" is no longer supported; remove this setting`. As the `approvalPolicy` parameter of `thread/start`, `thread/resume` and `turn/start`, it works on 0.158.0. The schema also has `{"granular": {...}}`. It needs the `experimentalApi` capability (`-32600 askForApproval.granular requires experimentalApi capability`) and was not tested.
+3. **No tested setting gives "edits are free, each command asks".** With `on-request` and `workspace-write`, a command runs in the sandbox with no request. With `untrusted` and `workspace-write`, each action asks, also an edit in the working directory. The PRD text for "Edit in worktree" ("Commands and anything outside ask") does not describe one of the two. Proposal: change the PRD meaning to "Edits and commands inside the working directory are allowed. The sandbox blocks writes outside. An edit outside asks."
+4. **`workspace-write` is not limited to the working directory.** It also permits writes to `$TMPDIR` (and, by its settings, `/tmp`). `sandboxPolicy` on `turn/start` with `"excludeTmpdirEnvVar":true,"excludeSlashTmp":true` stops that: `touch` in `$TMPDIR` then failed with `Operation not permitted`, and `touch` in the working directory worked. `sandbox` on `thread/start` takes only the mode name. A `config` override for these two settings on `thread/start` was not tested.
+5. **An accepted command runs with no sandbox** (see "Allow").
+6. Read access is not limited in any tested mode. The spike did not test reads.
+
+#### Where to set the preset
+
+| Place | Settings | Tested |
+| --- | --- | --- |
+| Process start | `codex app-server -c approval_policy="never" -c sandbox_mode="workspace-write"` | `thread/start` with only `cwd` then reported `never` and `workspaceWrite`. No turn ran with it. `untrusted` is refused here. |
+| `thread/start` | `approvalPolicy`: `"untrusted"`, `"on-request"`, `"never"`. `sandbox`: `"read-only"`, `"workspace-write"`, `"danger-full-access"`. | Yes, with turns. The result reports `approvalPolicy` and `sandbox` (an object: `{"type":"readOnly","networkAccess":false}`, `{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}`, `{"type":"dangerFullAccess"}`). |
+| `turn/start` | `approvalPolicy` (the same values) and `sandboxPolicy` (the object form, for example `{"type":"readOnly","networkAccess":false}`) | Yes, with turns. The values apply to that turn and to the later turns of the same process. |
+| `thread/resume` | `approvalPolicy` and `sandbox` (the mode name) | The result reported the new values. No turn ran with them. |
+
+Recommendation for the driver: send `approvalPolicy` and `sandbox` on each `thread/start` and on each `thread/resume`. Do not use the process start, because one process can hold threads with different presets.
+
+#### Change of the preset on a live thread
+
+The preset can change on a live thread, with `turn/start`. One thread, started with `untrusted` and `read-only`:
+
+1. `turn/start` with `"approvalPolicy":"never","sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}`: `touch` in the working directory ran with no request.
+2. The next `turn/start` with no override: `touch` ran with no request. The override stayed.
+3. `turn/start` with `"approvalPolicy":"untrusted","sandboxPolicy":{"type":"readOnly","networkAccess":false}`: `touch` caused a request again.
+
+`turn/steer` does not accept these overrides (vendor page, not tested).
+
+#### The settings after `thread/resume`
+
+This settles the open point of #8. Each row is a SIGKILL of the process, then `thread/resume {threadId}` with no other parameter on a new process.
+
+| Settings at `thread/start` | Change before the kill | `thread/resume` reports | Behaviour in a turn after the resume |
+| --- | --- | --- | --- |
+| `on-request` + `workspace-write` | None | `on-request` + `workspaceWrite` | Edit and `touch` in the working directory: done, no request. `touch` outside: `Operation not permitted`. Edit outside: request. |
+| `untrusted` + `read-only` | `turn/start` override to `never` + `workspaceWrite`, 2 turns | `never` + `readOnly` | No turn without an override ran. |
+| `on-request` + `workspace-write` | `turn/start` override to `never` + `readOnly`, 1 turn | `never` + `workspaceWrite` | `touch o2.txt` ran with no request and made the file. The behaviour agrees with the reported values. |
+| `untrusted` + `read-only` | `thread/resume` with `on-request` + `workspace-write`, no turn | `on-request` + `readOnly` | No turn ran. |
+
+- **The sandbox of `thread/start` persists across `thread/resume`.** A `workspace-write` thread was `workspace-write` after the resume, and the sandbox still blocked a write outside.
+- **A later change does not persist in the same way.** After a plain resume, the approval policy was the last value, and the sandbox was the value of `thread/start`. Thus a change of the preset on a live thread can come back as a mix of two presets after a restart.
+- The driver must send `approvalPolicy` and `sandbox` on each `thread/resume`. It must not rely on the values that the thread keeps.
+
+#### The route with one process for each turn (`codex exec`) (#12)
+
+**Approvals are off.** The route cannot do an approval round trip.
+
+- Each `turn_context` line of each `codex exec` thread has `approval_policy: "never"` (9 turns).
+- `codex exec ... -s workspace-write -c approval_policy="on-request"`: `turn_context` still had `never`. The prompt told the agent to ask for a run with no sandbox. The agent replied `I can’t request an unsandboxed run here: the active permission policy says approvals are never available`. The command ran in the sandbox and failed. No request arrived, and the stream has no event type for one.
+- `codex exec ... -c approval_policy="untrusted"`: exit code 1, stderr `Error: approval_policy = "untrusted" is no longer supported; remove this setting`. No thread started.
+- Thus the sandbox is the only limit on this route. This agrees with vibe-code.
+- `codex exec --help` lists `--approve-for-me` ("Route approval requests through automatic review using the workspace-write sandbox"). Not tested. It sends no request to the client.
+
+**The sandbox after `codex exec resume`.** On 0.158.0, the sandbox of the thread persists.
+
+| Step | Command (short) | Result |
+| --- | --- | --- |
+| 1 | `codex exec --json ... -s read-only -` | `touch` in the working directory: `Operation not permitted`. `turn_context`: `read-only`. |
+| 2 | `codex exec resume <id> --json ... -` (no sandbox setting) | `touch` in the working directory: `Operation not permitted`. `turn_context`: `read-only`. |
+| 3 | `codex exec resume <id> --json ... -c sandbox_mode="read-only" -` | The same. |
+| 4 | `codex exec resume <id> --json ... -c sandbox_mode="workspace-write" -` | `touch` in the working directory made the file. `turn_context`: `workspace-write`. |
+| Control | `codex exec --json ... -` (no `-s`, new thread) | `touch` in the working directory made the file. `turn_context`: `workspace-write`. |
+
+- The control shows that the default sandbox of `codex exec` on this machine is `workspace-write`. Thus step 2 does not show the default: the `read-only` sandbox of the thread persisted.
+- The older vibe-code rule ("the sandbox silently reverts after the first turn") is not correct on 0.158.0.
+- The newer vibe-code measurement is confirmed: `-c sandbox_mode="..."` on `codex exec resume` sets the sandbox of that turn. `-s` is still not accepted on `resume` (#8).
+- A first run of steps 1 to 3 with `-s workspace-write` gave `workspace-write` in each step. It does not prove persistence, because `workspace-write` is also the default.
+- The default of `codex exec` (`workspace-write`) is different from the default of `thread/start` on app-server (`readOnly`) on the same machine. The driver must always send the sandbox.
+- Not tested: a plain resume after step 4 (which sandbox stays).
+- With `workspace-write` on this route, `touch` outside failed with `Operation not permitted`, as on app-server.
+
+#### A command that the sandbox blocks has no item
+
+On the two routes, a command that failed in the sandbox with `Operation not permitted` (exit code 1) produced no `commandExecution` item: no `item/started` and no `item/completed` on app-server, no `item.started` and no `item.completed` on `codex exec`. The command ran: the rollout file has its output and the agent reported the error text. Commands with exit code 0 had the two events each time. The spike saw this in each turn in which the sandbox blocked a command (5 turns on app-server, 7 on `codex exec`) and did not find the cause. No `commandExecution` item with an exit code other than 0 arrived in the 30 turns, so it is possibly true for each command that fails. Issue #25 must not assume a `ToolCall` event for each command.
+
+#### "Known from vibe-code" in issue #12, on 0.158.0
+
+| vibe-code note | Result on 0.158.0 |
+| --- | --- |
+| No approval round trip | Now tested on app-server. See "The approval requests". |
+| `codex exec` has approvals off | Confirmed. `approval_policy` is `never` and a `-c` override does not change it. |
+| Sandbox values `read-only`, `workspace-write`, `danger-full-access`, with `-s` on a new thread only | Confirmed for `-s` on `codex exec` (`read-only`, `workspace-write`). `danger-full-access` was tested on app-server only. |
+| `-c sandbox_mode="workspace-write"` | Confirmed on `codex exec resume` and on `codex app-server`. `-c sandbox_workspace_write.writable_roots=[...]` and `--dangerously-bypass-approvals-and-sandbox` were not tested. |
+| "The sandbox silently reverts after the first turn" | Not correct on 0.158.0. The sandbox of the thread persists across `codex exec resume`. |
+| "A resumed thread under the `-c sandbox_mode` override wrote inside the repository" | Confirmed: the override sets the sandbox of the resumed turn. |
+
+#### Not tested (#12)
+
+- `cancel`, `acceptWithExecpolicyAmendment`, `applyNetworkPolicyAmendment`.
+- `item/permissions/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`, and approvals for MCP tool calls. The spike attached no MCP server.
+- Network access in the sandbox (`networkAccess`), and the network approval request.
+- `approvalPolicy: {"granular": ...}`, `approvalsReviewer` values other than `user`, `--approve-for-me`.
+- `on-request` with `read-only`.
+- `danger-full-access` on `codex exec`, and `--dangerously-bypass-approvals-and-sandbox`.
+- `writableRoots`, `--add-dir`, and a `config` override of `sandbox_workspace_write.*` on `thread/start`.
+- A working directory that is a git worktree. The `.git` data of a worktree is outside the working directory, so `git commit` in the `workspace-write` sandbox is a risk for the app. A later spike or M3 must test it.
+- A wait longer than 310 s. A request that is open when the process stops. A client that never answers.
+- Two requests that are open at the same time on one thread.
+- An error response to a request (`{"id", "error"}`).
+- Read limits of the sandbox.
+- A change of the preset from `danger-full-access` on a live thread, and its state after a resume. The rule in "The settings after `thread/resume`" comes from four cases with `read-only` and `workspace-write`.
 
 ## Gemini CLI (ACP)
 
