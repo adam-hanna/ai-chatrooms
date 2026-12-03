@@ -431,6 +431,43 @@ The plan item `mcp<ms>` of `interrupt` needs `--mcp-url <url of the test MCP ser
 
 The fixtures `app-server-interrupt`, `app-server-steer`, `app-server-model-effort`, `app-server-model-list` and `exec-sigint` in `fixtures/codex-0.158.0/` come from the logs of these steps.
 
+## Run the Codex permissions spike (#12)
+
+`spike-codex-12` is a second binary in the `spike-codex` crate. With no step, it prints the preflight and the list of steps. The results are in `docs/drivers.md`, section "Permissions (#12)".
+
+```sh
+cargo run -p spike-codex --bin spike-codex-12 -- <step> --model <model id>
+```
+
+Rules:
+
+- Each step that runs a turn spends real turns on your Codex subscription. The count is in the table. All steps together spend about 30 turns.
+- Give `--model` the cheapest model of `info`. Without `--model`, the thread uses your default model. The effort is `low` (`--effort` changes it).
+- The harness removes the API-key variables from each child process.
+- Each step makes three new directories and prints them: the working directory of the agent (`$TMPDIR/agentrooms-spike12/<step>-<time>/work`, with `git init`), a directory next to it (`tmp-side`), and a directory that is not below a temporary directory (`target/spike12-outside/<step>-<time>/`).
+- Each action that a prompt asks for is `touch` or `apply_patch` of a new file in one of these directories. This is also true for the steps with `never` and `danger-full-access`. Do not change the prompts to other actions.
+- The spike answers `decline` to each request that a step does not expect.
+- The spike never sends `acceptWithExecpolicyAmendment`, because that answer can write a rule to your Codex configuration. The steps do not change `~/.codex/config.toml` or the login. They add rollout files for the new threads to `~/.codex/sessions/`, and they read those files.
+- Each step writes a log to `logs/codex-12-<step>-<time>.jsonl` and kills its `codex` process at the end. Run `pgrep -lf codex` after the steps.
+
+| Command (after `--`) | Turns | What it does |
+| --- | --- | --- |
+| `info` | 0 | Reads the account type and the models. Prints the approval policy and the sandbox that `thread/start` reports for each preset, and for `-c` overrides at process start. |
+| `ask` | 5 | `untrusted` and `read-only`. A command with the answer `accept`. A command with `decline` and a `reason` member. A file change with `accept`. A file change with `decline` and then `turn/steer` with the reason. `ls` with `decline`. Prints the tool outputs that the agent saw. |
+| `preset --policy <p> --sandbox <s>` | 2 | One turn with 5 actions: an edit and a command in the working directory, a command outside, a command in `tmp-side`, an edit outside. Each request gets `accept`. Then SIGKILL, `thread/resume` with only the thread ID, and the same 5 actions with `decline`. |
+| `preset --policy <p> --sandbox <s> --no-resume` | 1 | Only the first turn. The spike ran: `on-request` + `workspace-write` (with the resume), `untrusted` + `workspace-write`, `never` + `workspace-write`, `never` + `danger-full-access`. |
+| `escalate` | 1 | `on-request` and `workspace-write`. The prompt tells the agent to ask for a command with no sandbox. The request gets `accept`. |
+| `wait [--secs 310]` | 2 | A command request waits `--secs` seconds for `accept`. In the wait, a second thread on the same process runs one turn. |
+| `live` | 3 | Changes the preset of a live thread with `approvalPolicy` and `sandboxPolicy` on `turn/start`, and goes back. Prints the settings after a kill and `thread/resume`. |
+| `override --thread <id>` | 2 | Takes a `workspace-write` thread (for example from `escalate`). One turn with an override to `never` and `readOnly`. Kill, `thread/resume`, and one turn with no override. |
+| `session` | 3 | Answers `acceptForSession`, then repeats the command, a new command and a new file change. Then kill, `thread/resume`, and the same command again. `--no-resume` skips the last turn. |
+| `exec --sandbox <s>` | 3 | `codex exec -s <s>`, then `codex exec resume` with no sandbox setting, then `codex exec resume -c sandbox_mode="<s>"`. Use `read-only`: it is not the default of `codex exec`. |
+| `exec-resume --thread <id> --workdir <dir> --sandbox <s>` | 1 | One `codex exec resume` with `-c sandbox_mode="<s>"`. Give the thread and the working directory of `exec`, and a different sandbox. |
+| `exec-approval` | 2 | `codex exec` with `-c approval_policy="untrusted"` (the CLI refuses it, no turn), with `-c approval_policy="on-request"`, and with no `-s` (the default sandbox). |
+| `show --thread <id> [--set --policy <p> --sandbox <s>]` | 0 | `thread/resume` on a new process. Prints the settings and the tool outputs of the thread. With `--set`, the resume sends `approvalPolicy` and `sandbox`. |
+
+The fixtures `fixtures/codex-0.158.0/approval-*/` and `exec-sandbox-blocked/` come from the logs of these steps. `fixtures/codex-0.158.0/README-approvals.md` lists them.
+
 ## Start the test MCP server
 
 ### HTTP mode
