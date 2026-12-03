@@ -21,3 +21,10 @@ Each directory holds:
 | `exec-resume/` | `codex exec resume <id> --json` | One more turn on the thread of `exec/`. |
 | `exec-resume-other-model/` | `codex exec resume <id> --json` | A resume with no `-m`. The stream has an item of type `error` that warns about the model change. The turn completes. |
 | `exec-tool/` | `codex exec --json` | One turn with a `command_execution` item. |
+| `app-server-interrupt/` | `codex app-server` | Spike #10. `turn/interrupt` while the agent runs `sleep 60`: `turn/completed` with `status: "interrupted"`. Then a plain turn, two `turn/interrupt` requests with no active turn (errors), the late `item/completed` of the command, and `thread/read`. |
+| `app-server-steer/` | `codex app-server` | Spike #10. Three turns: `turn/steer` while a command runs (with one refused steer before it), `turn/steer` in a text reply, and a second `turn/start` while a turn runs. Then a `turn/steer` with no active turn (error). |
+| `app-server-model-effort/` | `codex app-server` | Spike #10. `model` on `thread/start`. Turns with `effort: "low"`, `effort: "max"` (a `reasoning` item), a new `model` on `turn/start`, a bad effort and a bad model (two turns with `status: "failed"`). |
+| `app-server-model-list/` | `codex app-server` | Spike #10. `model/list` with `{}`, with `includeHidden: true`, and with `limit: 1` and a cursor. No turn. |
+| `exec-sigint/` | `codex exec --json` | Spike #10. The agent runs `sleep 59`. The spike sent SIGINT to the process. The stream ends with no `turn.completed`. The exit code is 1. |
+
+The directories of spike #10 are scrubbed in the same way. In them, the working directory of a thread is `/tmp/SPIKE/<name>`, and `meta.json` lists all variables that the harness removed at that time.

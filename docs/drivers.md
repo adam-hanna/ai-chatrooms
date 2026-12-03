@@ -311,7 +311,7 @@ The spike hit no rate limit.
 | --- | --- | --- | --- | --- |
 | #8 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | Pass on `codex app-server`. All steps work on the subscription login. See "Session lifecycle (#8)". Not tested: resume of a thread from the interactive CLI, persistence of a sandbox that is not the default. | codex-cli 0.158.0 | 2026-12-03 |
 | #9 | Bus attach, MCP isolation, protocol card | | | |
-| #10 | Turn control: interrupt, steer, model and effort | | | |
+| #10 | Turn control: interrupt, steer, model and effort | Pass on `codex app-server`. `turn/interrupt` stopped the turn in 11 of 11 runs with an active turn. `turn/steer` works. Model and effort change on `turn/start`. See "Turn control (#10)". Cautions: a command that the agent started stays alive after an interrupt, an interrupt before `turn/started` fails, and the stream does not report the model or the effort of a turn. | codex-cli 0.158.0 | 2026-12-03 |
 | #11 | Context: compaction, context usage | | | |
 | #12 | Permissions: approval round trip, presets | | | |
 
@@ -321,10 +321,10 @@ The spike hit no rate limit.
 | --- | --- | --- |
 | `resume` | `true` | `thread/resume {threadId}` on a new process, after SIGKILL of the old process when idle and in the middle of a turn. The next turn gave the code word from turn 1. Logs `codex-lifecycle-b-*`, `codex-lifecycle-c-*`. |
 | `list_sessions` | `true` | `thread/list {cwd, sourceKinds}` returned the thread of that working directory with `preview`, `cwd`, `updatedAt`. Log `codex-list-*`. |
-| `steer` | | |
+| `steer` | `true` | `turn/steer {threadId, expectedTurnId, input}` returned `{turnId}` in 3 of 3 runs. The agent got the text in the same turn, after the model request or the command that was in progress. The reply followed the steered text in 2 of 3 runs. A second `turn/start` on an active turn does the same. Fixture `app-server-steer`. |
 | `compact` | | |
-| `set_model_live` | | |
-| `effort_levels` | | |
+| `set_model_live` | `true` | `model` on `turn/start` changed the model for that turn and for the later turns, on a live thread and with no restart. The rollout file shows the new model for the turn. `model` on `thread/resume` also changes it. Caution: the server does not check the name. A bad name fails the turn and stays on the thread. Fixture `app-server-model-effort`. |
+| `effort_levels` | `[low, medium, high, max]` for each model in the list on 2026-12-03. Read it from `model/list` at runtime, for each model. | `supportedReasoningEfforts` of each model holds `low`, `medium`, `high`, `xhigh`, `max`, and for some models also `ultra`. The normalized levels map to the Codex values of the same name. Real turns ran with `low` and with `max`. `medium` and `high` are in the list, but this spike ran no turn with them. `xhigh` and `ultra` have no normalized level. Fixture `app-server-model-list`. |
 | `reports_context_usage` | | |
 | `permission_requests` | | |
 
@@ -338,6 +338,11 @@ The spike hit no rate limit.
 | 6.2 Model and effort | `model` on `thread/start`, `effort` on `turn/start` | Correct. `effort` on one `turn/start` also applies to the later turns and stays after `thread/resume`. `thread/start` has no `effort` member, but `config: {"model_reasoning_effort": "<level>"}` on `thread/start` sets it. |
 | 6.2 "Known from vibe-code" | `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does. | `thread/resume` keeps model, effort, working directory and approval policy. The sandbox was `read-only` before and after, and `read-only` is also the default here, so the spike does not prove that the sandbox persists. `codex exec resume` still does not keep model, effort or working directory. |
 | 6.2 Subscription route | `planType` from `account/rateLimits/read`. *verify* | `account/read` is a better signal: `{"account":{"type":"chatgpt","planType":"<plan>",...}}` with a login, `{"account":null,"requiresOpenaiAuth":true}` with no login. `account/rateLimits/read` also gives `planType`, and fails with `-32600` with no login. Issue #32 owns the final answer. |
+| 6.2 Steer | `turn/steer` | Correct. The parameters are `{threadId, expectedTurnId, input}`. The steered text is not injected at once. The agent gets it when the model request or the tool call in progress ends, in the same turn. No new `turn/started` arrives. A second `turn/start` on a thread with an active turn does not fail and does not start a turn: it behaves as a steer and returns the ID of the active turn. Thus the supervisor must keep "one turn at a time" itself. (#10) |
+| 6.2 Interrupt | `turn/interrupt` | Correct, with three conditions. (1) The request fails with `-32600 no active turn to interrupt` when it arrives before the notification `turn/started`, and the turn then runs to its end. The driver must wait for `turn/started`. (2) A shell command that the agent started stays alive after the interrupt. The server does not stop it. (3) The `item/completed` notification of that command arrives after `turn/completed`, when the process ends. (#10) |
+| 6.2 Model and effort | `model` on `thread/start`, `effort` on `turn/start`. `model/list` returns each model's effort options. | Correct, and there is more. `model` is also a member of `turn/start` and of `thread/resume`. The two values apply to that turn and to the later turns. The server does not check them: a bad value fails the turn with HTTP 400 and stays on the thread. No notification of a turn holds the model or the effort. The notification `thread/settings/updated` is in the schema, but it did not arrive. The proof of the values is the `thread/start` and `thread/resume` results and the `turn_context` lines of the rollout file. (#10) |
+| 6.3 Effort levels | `low`, `medium`, `high`, `max` | Codex has six values: `low`, `medium`, `high`, `xhigh`, `max`, `ultra` (`ultra` only for some models). The four normalized levels map by name. `xhigh` and `ultra` are not available through the normalized setting. Proposal: keep the four levels for v1, and let the driver ignore values that it does not know. (#10) |
+| 6.1 `set_model` | `async fn set_model(&mut self, model: &str, effort: Effort)` | Codex has no separate request for this. The driver keeps the two values and sends them as `model` and `effort` on the next `turn/start`. (#10) |
 | 6.1 `StopReason` | `TurnCompleted { turn_id, stop: StopReason }` | The PRD does not define the variants of `StopReason`. Codex gives `turn.status`: `completed`, `interrupted`, `failed` (and `inProgress` before the end). `failed` has `turn.error.codexErrorInfo`. |
 
 ### Session lifecycle (#8)
@@ -634,6 +639,271 @@ Summary for #19:
 - SIGKILL of app-server before the first delta, and SIGTERM.
 - Old CLI builds. CLI 0.163.0, which vibe-code tested, is newer than the installed 0.158.0.
 - Child processes of a killed app-server. One time, `pgrep` showed three short-lived `zsh -lc` shell-snapshot processes directly after the kills. They ended in 2 s. No `codex` process stayed after the runs. Issue #18 examines this.
+
+### Turn control (#10)
+
+Tested on 3 December 2026 with codex-cli 0.158.0 on macOS, on the subscription login (ChatGPT plan). The spike code is `spikes/codex/src/bin/spike-codex-10.rs`. `spikes/README.md` tells how to run it. The raw logs are in `spikes/logs/` (not in git). Scrubbed recordings are in `spikes/fixtures/codex-0.158.0/`: `app-server-interrupt`, `app-server-steer`, `app-server-model-effort`, `app-server-model-list`, `exec-sigint`.
+
+The spike started 33 turns: 30 on app-server and 3 on `codex exec`. Two of them failed on purpose with HTTP 400 before the model ran. All turns used `gpt-6-luna` or `gpt-5.6-luna`. All but one used the effort `low`. Each thread ran in a new directory in the temporary directory of the system, with `git init`, the `read-only` sandbox and `approvalPolicy: "never"`.
+
+The sources are the tested behaviour, the schema that the CLI prints (`codex app-server generate-ts --out <dir>`), and the vendor page. The sections "Steer an active turn", "Interrupt a turn" and "Start a turn" of the vendor page were read. They agree with the tested behaviour, unless the text says otherwise.
+
+#### Subscription route evidence
+
+- The harness removed `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process. No API-key variable was in the parent shell.
+- Each app-server process of this spike returned `account.type: "chatgpt"` and a `planType` (`<plan>`) from `account/read {}`. This is the signal of issue #32.
+- The `codex exec` stream has no account member (see "Session lifecycle (#8)"). On that route the evidence is the removed variables.
+- One failed turn confirms the route. The error of the turn with a bad model name was `The 'spike-no-such-model' model is not supported when using Codex with a ChatGPT account.`
+
+#### `turn/interrupt`
+
+```json
+{"id":4,"method":"turn/interrupt","params":{"threadId":"<thread id>","turnId":"<turn id>"}}
+{"id":4,"result":{}}
+{"method":"thread/status/changed","params":{"threadId":"<thread id>","status":{"type":"idle"}},"emittedAtMs":1796335539279}
+{"method":"turn/completed","params":{"threadId":"<thread id>","turn":{"id":"<turn id>","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1796335534,"completedAt":1796335539,"durationMs":4433}},"emittedAtMs":1796335539279}
+```
+
+- The parameters are `threadId` and `turnId`. The two are necessary. The result is `{}`.
+- The final notification of an interrupted turn is `turn/completed` with `turn.status: "interrupted"`, `turn.error: null` and `turn.items: []`. Map it to `StopReason::Interrupted`.
+- `thread/status/changed {type: "idle"}` comes directly before it.
+- Time from the send of `turn/interrupt` to `turn/completed`: 2 to 14 ms in the 11 runs.
+- No text delta arrived after `turn/completed`.
+
+Runs. Each run is one turn with one interrupt. The threads stayed usable: a plain turn (`Reply with the word ok.`) completed after runs 1, 2, 7, 10 and 11.
+
+| Run | State of the turn at the interrupt | Result |
+| --- | --- | --- |
+| 1 | Text stream, after 9 deltas | `interrupted` |
+| 2 | A shell command (`sleep 60`) in progress for 2 s | `interrupted` |
+| 3 | 600 ms after `turn/start`, before the first text | `interrupted` |
+| 4 | Text stream, after 47 deltas. Two `turn/interrupt` requests, one directly after the other. | `interrupted`. The two requests got `{}`. One `turn/completed` arrived. |
+| 5 | A shell command in progress for 0.3 s | `interrupted` |
+| 6 | Text stream, after 2 deltas | `interrupted` |
+| 7 | A model request after a refused MCP tool call | `interrupted` |
+| 8 | A shell command in progress for 2 s | `interrupted` |
+| 9 | Directly after the notification `turn/started` (27 ms after `turn/start`) | `interrupted` after 2 ms |
+| 10 | A shell command in progress for 4 s, after a text item | `interrupted` |
+| 11 | A shell command in progress for 2 s. The spike did not kill the command. | `interrupted`. The next turn completed while `sleep` was alive. |
+
+The interrupt worked in 11 of 11 runs in which the turn was active. Three more runs gave no valid interrupt:
+
+- **Interrupt before `turn/started`.** The spike sent `turn/interrupt` 1 ms after the `turn/start` response, before the notification `turn/started`. The request failed: `{"code":-32600,"message":"no active turn to interrupt"}`. The turn then ran to its end (24 s, 1,306 deltas). The driver must wait for `turn/started` before it sends `turn/interrupt`, or it must send the request again after `turn/started`.
+- In one run the agent did not run the command and replied `done`. In one run the MCP tool call was refused and the turn completed before the trigger. No interrupt was sent in these two runs.
+
+Errors:
+
+| Request | Response |
+| --- | --- |
+| `turn/interrupt` with a wrong `turnId`, while a turn runs | `{"code":-32600,"message":"expected active turn id <wrong id> but found <active id>"}`. The turn continues. |
+| `turn/interrupt` when no turn runs (correct or wrong `turnId`) | `{"code":-32600,"message":"no active turn to interrupt"}` |
+| A second `turn/interrupt` for the same turn, sent before the first response | `{}` |
+
+What an interrupted turn holds in the history (`thread/read {threadId, includeTurns: true}`):
+
+- The turn has `status: "interrupted"` and `error: null`.
+- It holds the `userMessage` item, each item that was complete (for example a `commentary` text before a command), and the `commandExecution` or `mcpToolCall` item that was in progress.
+- It does not hold the partial text of a reply that was streaming. The client must keep the deltas if the user must see them.
+- The turn of run 9 has no items. The prompt of a turn that is interrupted that early is not in the thread.
+- An interrupt in a text stream gives no `thread/tokenUsage/updated` for the stopped model request. The tokens of that request are not reported.
+- The next turn knows about the interrupt. On a later `codex exec resume` of a killed turn, the agent said that the command "was aborted".
+
+**A command that the agent started stays alive.** This is an input to issue #18.
+
+- In runs 2, 5, 8, 10 and 11, the agent ran `/bin/zsh -lc 'sleep <n>'`. After `turn/completed` with `interrupted`, `pgrep` still showed the `sleep` process. In runs 8 and 10 the spike checked 0.5 s, 2 s and 5 s after the end of the turn. The process was alive each time. The spike then killed it with `pkill`.
+- The server sends the `item/completed` notification of the command only when the process ends. It arrived after `turn/completed`, with the `turnId` of the interrupted turn, `status: "failed"` and `exitCode: 143` (the exit code is from the `pkill` of the spike). The driver must accept an item notification for a turn that is complete.
+- The `commandExecution` item has `source: "unifiedExecStartup"` and a `processId`. The spike did not find how to stop such a process through the protocol. Not tested: `command/exec/terminate`, `thread/unsubscribe`, and a normal exit of app-server.
+- SIGKILL of the app-server process while a command runs also leaves the `sleep` process alive (one run, checked for 5 s).
+- Thus `turn/interrupt` stops the turn, not the work of a tool. The supervisor needs its own process cleanup.
+
+#### `turn/steer`
+
+```json
+{"id":5,"method":"turn/steer","params":{"threadId":"<thread id>","expectedTurnId":"<active turn id>","input":[{"type":"text","text":"New instruction: when the command ends, reply with the word BRAVO-7 and not with ALPHA.","text_elements":[]}]}}
+{"id":5,"result":{"turnId":"<active turn id>"}}
+```
+
+- The parameters are `threadId`, `expectedTurnId` and `input`. `input` has the same form as on `turn/start`. The schema also has an optional `clientUserMessageId`. Not tested.
+- The result is `{turnId}`, the ID of the active turn. The response came in 1 to 3 ms.
+- No `turn/started` arrives. The vendor page says that `turn/steer` accepts no `model`, `cwd`, `sandboxPolicy` or `outputSchema`.
+
+When the agent sees the steered text. The response to `turn/steer` only says that the server accepted the text. The server gives the text to the model at the next model request of the turn. The notifications that show this are a second `userMessage` item in the same turn:
+
+```json
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"<item id>","clientId":null,"content":[{"type":"text","text":"New instruction: ...","text_elements":[]}]},"threadId":"<thread id>","turnId":"<active turn id>","startedAtMs":1796335600814},"emittedAtMs":1796335600814}
+{"method":"item/completed","params":{"item":{"type":"userMessage", ...},"threadId":"<thread id>","turnId":"<active turn id>","completedAtMs":1796335600815},"emittedAtMs":1796335600815}
+```
+
+| Run | State of the turn at the steer | When the `userMessage` item arrived | Reply |
+| --- | --- | --- | --- |
+| 1 | `sleep 8` in progress for 2 s. Prompt: run the command, then reply `ALPHA`. Steer: reply `BRAVO-7`, not `ALPHA`. | 5.9 s after the steer, 3 ms after the `item/completed` of the command | `ALPHA`. The agent got the text and did not follow it. |
+| 2 | The same as run 1, on a new thread | 5.9 s after the steer, 5 ms after the `item/completed` of the command | `BRAVO-7` |
+| 3 | A text reply in progress (after 10 deltas). Steer: `Stop the list now. Reply with the word BRAVO-8.` | 0.35 s after the steer, 9 ms after the `item/completed` of the text item | A second `agentMessage` item in the same turn: `BRAVO-8` |
+
+- The steered text does not stop the model request or the command in progress. It waits for the end of that step. The command ran its full 8 s.
+- After the steered text, the turn continues with a new model request. The turn has one `turn/completed`. `thread/read` shows the items in order: `userMessage`, `commandExecution`, `userMessage` (the steer), `agentMessage`.
+- In run 3 the text item was short (the agent refused the long list), so the spike does not show if a steer waits for the end of a long text reply. It is probable, because the text arrived only after `item/completed`. Not tested with a long stream.
+- For the supervisor: a steer is not an interrupt. To change the work of the agent at once, send `turn/interrupt` and then a new turn.
+
+Errors:
+
+| Request | Response |
+| --- | --- |
+| `turn/steer` with a wrong `expectedTurnId`, while a turn runs | ``{"code":-32600,"message":"expected active turn id `<wrong id>` but found `<active id>`"}``. The turn continues. |
+| `turn/steer` when no turn runs | `{"code":-32600,"message":"no active turn to steer"}` |
+
+The schema has the error `activeTurnNotSteerable {turnKind: "review" | "compact"}`. Thus a compaction turn (#11) does not accept a steer. Not tested.
+
+**A second `turn/start` while a turn runs.** The spike sent `turn/start` with the text `Reply with the word CHARLIE-9.` while `sleep 8` was in progress. The response was a normal `turn/start` result, but `turn.id` was the ID of the active turn. No `turn/started` arrived. The text arrived as a `userMessage` item after the command, as with `turn/steer`, and the reply was `CHARLIE-9`. Thus the server does not refuse and does not queue a second turn. It steers. A comment in the schema of `turn/start` agrees ("Ignored when this request steers an already-active turn"). The vendor page does not describe this. The driver must use `turn/steer`, because `expectedTurnId` protects against a steer into the wrong turn.
+
+#### Model and effort
+
+At the start:
+
+- `thread/start {model: "gpt-6-luna", ...}`. The result has `model: "gpt-6-luna"` and `reasoningEffort: "high"`. `high` is the value of the user's `config.toml`, not the `defaultReasoningEffort` of the model (`medium`).
+- `thread/start` has no `effort` member. Send `effort` on the first `turn/start`, or `config: {"model_reasoning_effort": "<level>"}` on `thread/start` (tested in #8).
+
+On a live thread, on one process, with no restart:
+
+| Turn | Members on `turn/start` | `turn_context` line of the rollout file | Other evidence |
+| --- | --- | --- | --- |
+| 1 | `effort: "low"` | `model: "gpt-6-luna"`, `effort: "low"` | `reasoningOutputTokens: 0`. No `reasoning` item. |
+| 2 | `effort: "max"` | `model: "gpt-6-luna"`, `effort: "max"` | One `reasoning` item (`item/started`, `item/completed`, with empty `summary` and `content`). `reasoningOutputTokens: 9`. |
+| 3 | `model: "gpt-5.6-luna"`, `effort: "low"` | `model: "gpt-5.6-luna"`, `effort: "low"` | `inputTokens` changed from 14,671 to 18,797 for a prompt of the same size. The agent said "I'm Codex, based on GPT-5." |
+| 4 | `effort: "spike-bad-effort"` | `model: "gpt-5.6-luna"`, `effort: "spike-bad-effort"` | The turn failed. The line also shows that the model of turn 3 stayed. |
+| 5 | `model: "spike-no-such-model"`, `effort: "low"` | `model: "spike-no-such-model"`, `effort: "low"` | The turn failed. |
+| 6, new process | none. Before it: `thread/resume {threadId, model: "gpt-6-luna", config: {"model_reasoning_effort": "low"}}` | `model: "gpt-6-luna"`, `effort: "low"` | The `thread/resume` result has `model: "gpt-6-luna"`, `reasoningEffort: "low"`. The turn completed. |
+
+- The effort changes between two turns: `effort` on `turn/start`. Proven by turns 1 and 2.
+- The model changes on a live thread: `model` on `turn/start`. Proven by turn 3. The change stays for the later turns (turn 4, and the `thread/resume` result below).
+- The model also changes on `thread/resume` with `model`. The server then sends ``warning {message: "This session was recorded with model `<old>` but is resuming with `<new>`. ..."}``. The turn completes.
+- `thread/resume {threadId}` on a new process after turn 5 returned `model: "spike-no-such-model"`, `reasoningEffort: "low"`. Thus the last values of `turn/start` persist, also bad values.
+
+Where the values are visible. Issue #10 asks to prove the two values from the stream. The stream does not hold them:
+
+- No notification of a turn has a `model` or an `effort` member: not `turn/started`, not `turn/completed`, not the items.
+- The schema has the notification `thread/settings/updated {threadId, threadSettings: {model, effort, ...}}`. It did not arrive in this spike. The spike sent no capability in `initialize`. Not tested: `initialize` with `capabilities.experimentalApi`.
+- `model/rerouted {threadId, turnId, fromModel, toModel, reason}` is in the schema. It did not arrive.
+- The values are in the `thread/start` result, in the `thread/resume` result, in `thread/read` and `thread/list` (`thread.model`, `thread.reasoningEffort`), and in the `turn_context` lines of the rollout file.
+- The only signs in the stream are indirect: the `reasoning` item and `reasoningOutputTokens` for the effort, and the errors below for bad values.
+- For the driver: record the model and the effort that the driver sent. To check them, call `thread/read {threadId}`. It spends no turn.
+
+Bad values. The server accepts each string and the turn starts. The vendor refuses the model request, and the turn fails in 0.2 to 0.7 s:
+
+```json
+{"method":"error","params":{"error":{"message":"{\"type\":\"error\",\"error\":{\"message\":\"Invalid response.create payload: Invalid value: 'spike-bad-effort'. Supported values are: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null},\"status\":400}","codexErrorInfo":"other","additionalDetails":null,"misalignment":null},"willRetry":false,"threadId":"<thread id>","turnId":"<turn id>"},"emittedAtMs":1796335619810}
+```
+
+- Then `turn/completed` with `status: "failed"` and the same object in `turn.error`. `thread/status/changed` gives `{type: "systemError"}`.
+- A bad model gives ``warning {message: "Model metadata for `spike-no-such-model` not found. ..."}`` before the `turn/start` response, and then the error `The 'spike-no-such-model' model is not supported when using Codex with a ChatGPT account.` with `code: "model_not_found"`. `codexErrorInfo` is `"other"` in the two cases. The error text is JSON in a string.
+- The bad value stays on the thread. Each later turn fails until a `turn/start` or a `thread/resume` sends a good value. The driver must send only values from `model/list`, and after such a failure it must send the model and the effort again.
+- The error for the effort lists `none` and `minimal`. `model/list` does not list them. Not tested.
+
+#### `model/list`
+
+`model/list` spends no turn. Parameters, all optional: `cursor`, `limit`, `includeHidden`.
+
+```json
+{"id":2,"method":"model/list","params":{}}
+```
+
+One entry of `result.data`, complete:
+
+```json
+{"id":"gpt-6-astra","model":"gpt-6-astra","upgrade":null,"upgradeInfo":null,"availabilityNux":null,"displayName":"GPT-6-Astra","description":"Previous generation model for complex coding and professional work.","modelSpecialty":null,"hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Fast responses with lighter reasoning"},{"reasoningEffort":"medium","description":"Balances speed and reasoning depth for everyday tasks"},{"reasoningEffort":"high","description":"Greater reasoning depth for complex problems"},{"reasoningEffort":"xhigh","description":"Extra high reasoning depth for complex problems"},{"reasoningEffort":"max","description":"Maximum reasoning depth for the hardest problems"},{"reasoningEffort":"ultra","description":"Maximum reasoning with automatic task delegation"}],"defaultReasoningEffort":"medium","inputModalities":["text","image"],"supportsPersonality":false,"multiAgentVersion":"v2","additionalSpeedTiers":["fast"],"serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}],"defaultServiceTier":null,"availableAccessPrograms":{"cyber":["standard"]},"isDefault":true}
+```
+
+The models on this login on 3 December 2026 (`model/list {includeHidden: true}`, in the order of the result):
+
+| `model` | `hidden` | `isDefault` | `defaultReasoningEffort` | `supportedReasoningEfforts` |
+| --- | --- | --- | --- | --- |
+| `gpt-reserve` | `true` | `false` | `medium` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `gpt-6-astra` | `false` | `true` | `medium` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| `gpt-6-sol` | `false` | `false` | `medium` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| `gpt-6-luna` | `false` | `false` | `medium` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `gpt-5.6-sol` | `true` | `false` | `low` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| `gpt-5.6-terra` | `true` | `false` | `medium` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| `gpt-5.6-luna` | `false` | `false` | `medium` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `codex-auto-review` | `true` | `false` | `medium` | `low`, `medium`, `high`, `xhigh`, `max` |
+
+- `model/list {}` returns only the 4 models with `hidden: false`. A hidden model is in the result only with `includeHidden: true`.
+- `id` and `model` were equal for each entry. Send `model` on `thread/start` and `turn/start`.
+- PRD 6.2 is correct: each entry has its effort options, in `supportedReasoningEfforts`, as objects `{reasoningEffort, description}`. vibe-code did not read this member.
+- Pagination works: `{limit: 1}` returned one model and `nextCursor: "1"`. `{limit: 1, cursor: "1"}` returned the next model. The last page has `nextCursor: null`. With no `limit`, all models came in one page.
+- No entry has a context-window member. The context window is in `thread/tokenUsage/updated` (`modelContextWindow`, #11).
+- The list is data of the vendor and it changes. The default model here is `gpt-6-astra`, and its description is "Previous generation model". Do not put a model name or an effort list in the source.
+
+Mapping of the normalized effort levels (PRD 6.3):
+
+| Normalized level | Codex value | Tested |
+| --- | --- | --- |
+| `low` | `low` | Yes, in real turns (`effort` on `turn/start`, and `-c model_reasoning_effort="low"` on `codex exec`). |
+| `medium` | `medium` | In `model/list` for each model. No turn in this spike. |
+| `high` | `high` | In `model/list` for each model. `high` is the value of the `thread/start` result here (from `config.toml`). No turn in this spike. |
+| `max` | `max` | Yes. One real turn on `gpt-6-luna` with `effort: "max"`. The rollout file shows `effort: "max"`, and the turn had a `reasoning` item. |
+| none | `xhigh` | Not tested. No normalized level maps to it. |
+| none | `ultra` | Not tested. "Maximum reasoning with automatic task delegation". Only for some models. Do not offer it. |
+
+`Capabilities.effort_levels` for a model is the set of normalized levels whose Codex value is in `supportedReasoningEfforts` of that model.
+
+#### Kill of a `codex exec` process, compared with `turn/interrupt` (input to #19)
+
+The spike started `codex exec --json -m gpt-6-luna -c model_reasoning_effort="low" -s read-only --skip-git-repo-check -C <cwd> -` with a prompt that runs `sleep 59`. It sent a signal to the `codex` process 2 s after `item.started` of the command. One run for each signal.
+
+| Question | `turn/interrupt` on app-server | SIGKILL of `codex exec` | SIGINT to `codex exec` |
+| --- | --- | --- | --- |
+| How the turn stops | A request. The result is `{}`. | The process dies. | The process exits by itself. |
+| Time to stop | 2 to 14 ms to `turn/completed` | 4 ms to the exit | 530 ms to the exit |
+| Signal to the client | `turn/completed` with `status: "interrupted"` | None. Stdout closes. Exit by signal 9. | None on stdout: no `turn.completed` and no `turn.failed`. Exit code 1. One `ERROR` log line on stderr. |
+| The command of the agent (`sleep`) | Stays alive | Stays alive (checked for 5 s) | Stopped. `pgrep` found no process 0.5 s after the exit. |
+| The turn in the history | `interrupted`, with the user message and the command item | `interrupted`, with the user message only. The command item is lost. | `interrupted`, with the user message and the command item |
+| The next turn | A new `turn/start` on the same process. It completed in 0.6 to 1.2 s. | `codex exec resume <id>`: a new process. The turn completed. The agent said: "I last ran `sleep 59`; it was aborted, so I don't have a completed result." Stderr had one line: `ERROR codex_core::util: Custom tool call output is missing for call id: <id>`. | Not tested. |
+| Partial text of the reply | The deltas that arrived before the interrupt. Not in the history. | None. This route has no deltas. | None. |
+| Steer | `turn/steer` | Not possible | Not possible |
+| Model and effort for the next turn | Members of `turn/start`. The values stay. | `-m` and `-c model_reasoning_effort` on each `codex exec resume` (#8). | The same. |
+
+Summary for #19:
+
+- On app-server, an interrupt is a clean protocol step. The client gets a final notification with a stop reason, and the thread and the process stay usable.
+- On `codex exec`, a stop has no final event. The driver must make the stop reason itself from the exit status. SIGINT is the better signal on that route: the process stops the command of the agent and records the command item. SIGKILL does neither.
+- On app-server, the command of the agent stays alive after `turn/interrupt`. This is the one point where `codex exec` with SIGINT did better. Issue #18 must solve it for the app-server route.
+- Steer exists only on app-server.
+
+#### "Known from vibe-code" in issue #10, checked on 0.158.0
+
+| vibe-code note | Result on 0.158.0 |
+| --- | --- |
+| No interrupt and no steer. The stop is SIGKILL of `codex exec`. | `turn/interrupt` and `turn/steer` work on app-server. See above. |
+| State after a kill: not measured | Measured for SIGKILL and SIGINT of `codex exec` (table above), and for SIGKILL of app-server (#8). The thread resumes after SIGKILL. A resume after SIGINT was not run. |
+| Model on the exec route: `-m <name>` | Confirmed with `-m gpt-6-luna` (3 runs). |
+| Effort on the exec route: `-c model_reasoning_effort="<effort>"`; `max` not proven | `low` confirmed. `max` on the exec route was not tested. `max` is in `model/list` for each model, and `effort: "max"` on `turn/start` works. |
+| Send model and effort again on each `codex exec resume` | Not tested again. #8 confirmed it. |
+| `model/list`: parameters `{}` or `{cursor}`, result `{data:[{model\|id, displayName, description, hidden, isDefault}], nextCursor}` | Confirmed. More parameters: `limit`, `includeHidden`. More members: see the complete entry above. `model/list {}` returns no hidden entry, so the rule "ignore `hidden: true`" has an effect only with `includeHidden: true`. |
+| It works on the subscription login and spends no tokens. No context-window member. | Confirmed. |
+| Effort options in `model/list` | Confirmed: `supportedReasoningEfforts` and `defaultReasoningEffort`. |
+| Not a promised interface | No change. Keep the parser strict and keep no fallback list. |
+| Drift of the default model | The default model is `gpt-6-astra` today. Read it from `isDefault`. |
+
+#### Other findings
+
+- **An MCP tool call needs an approval.** The issue proposes the `slow` tool of the test MCP server to keep a turn running. The spike added the server with `config: {"mcp_servers": {"spikebus": {"url": "http://127.0.0.1:<port>/mcp/<token>"}}}` on `thread/start`. The server started (`mcpServer/startupStatus/updated {name: "spikebus", status: "ready"}`) and the agent called the tool. With `approvalPolicy: "never"`, the call failed at once: `mcpToolCall` item with `error: {"message": "MCP tool call requires approval, but approval policy is never"}`. The test server got no call. Thus the spike used `sleep` to keep a turn running. Issues #9 and #12 own this question: the bus tools must run with no approval prompt.
+- **The agent does not always run the command.** In one run the agent replied `done` and ran no command. A test that waits for a tool call needs a timeout.
+- **`thread/status/changed`** gives `{type: "systemError"}` after a failed turn. The thread is still usable: the next turn with good values completed.
+
+#### Not tested
+
+- A steer into a long text stream, and a steer into a compaction or review turn (`activeTurnNotSteerable`).
+- More than one steer in one turn. Input types other than `text`.
+- An interrupt while an approval request waits (#12), and an interrupt in a compaction turn (#11).
+- An interrupt of a real MCP tool call in progress. The call was refused before it started (see "Other findings").
+- How to stop the command of an interrupted turn through the protocol. `command/exec/terminate`, `thread/unsubscribe` and a normal exit of app-server (closed stdin, SIGTERM) are candidates for #18.
+- `codex exec resume` after SIGINT. SIGTERM to `codex exec`.
+- The efforts `medium`, `high`, `xhigh`, `ultra`, `none` and `minimal` in a real turn. `max` on the `codex exec` route.
+- `thread/settings/updated` with `capabilities.experimentalApi`. `model/rerouted`.
+- The other members of `turn/start`: `cwd`, `approvalPolicy`, `sandboxPolicy`, `summary`, `serviceTier`, `outputSchema`.
+- A model change in the middle of a turn. The protocol has no request for it: `turn/steer` accepts no `model`.
+- A rate limit. The spike hit none: `usedPercent` stayed 0.
+- Old CLI builds, and CLI 0.163.0, which vibe-code tested.
 
 ## Gemini CLI (ACP)
 

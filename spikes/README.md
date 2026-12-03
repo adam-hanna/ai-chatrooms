@@ -176,6 +176,34 @@ The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To 
 
 To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
 
+## Run the Codex turn control spike (#10)
+
+`spike-codex-10` is a second binary in the `codex` crate. With no step, it prints the preflight and the list of steps. The results are in `docs/drivers.md`, section "Turn control (#10)".
+
+Rules:
+
+- Each step that runs a turn spends real turns on your Codex subscription. The count is in the table. Pass a cheap model with `--model`. Read the model names from the step `models`.
+- The harness removes `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from each child process.
+- Each thread runs in a new directory in the temporary directory of the system, with `git init`. Thus Codex does not load the `AGENTS.md` of this repository.
+- The steps use the `read-only` sandbox, `approvalPolicy: "never"` and the effort `low`. They do not change `~/.codex/config.toml` or the login. They add rollout files for the new threads to `~/.codex/sessions/`.
+- The only commands that the agent runs are `sleep <n>`. An interrupt does not stop such a command (this is a result of the spike). The spike prints `pgrep` for it and then kills it with `pkill -f "sleep <n>"`. Do not run the steps while a different job on the machine runs `sleep 59` to `sleep 80`.
+- Each step writes a log to `logs/codex10-<step>-<time>.jsonl`. Each step kills its `codex` process at the end. Run `pgrep -lf codex` after the steps.
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-codex --bin spike-codex-10 -- models` | 0 | Prints the models and the effort options from `model/list`, with and without hidden models, and one model for each page. |
+| `... -- interrupt --model <model>` | 13 | One thread. Interrupts turns in different states with `turn/interrupt`: in a text stream, before the first text, directly after `turn/start`, directly after `turn/started`, and while the agent runs `sleep`. Runs plain turns between them. Prints the history of the thread. |
+| `... -- interrupt --model <model> --plan cmdkeep2000,ok` | 2 | Interrupts a turn that runs `sleep`, then runs a plain turn while `sleep` is alive. `--plan` accepts each list of plan items. The usage text lists them. |
+| `... -- interrupt --model <model> --plan killcmd2000` | 1 | Sends SIGKILL to app-server while the agent runs `sleep`. Shows that `sleep` stays alive. |
+| `... -- steer --model <model>` | 3 | One thread. Steers into a turn that runs `sleep 8`, steers into a text reply, and sends a second `turn/start` while a turn runs. |
+| `... -- settings --model <model> --model2 <other model>` | 4 | Sets the model on `thread/start`. Changes the effort and then the model on `turn/start`. Resumes on a new process with a model. Prints the `turn_context` lines of the rollout file. |
+| `... -- settings --model <model> --model2 <other model> --bad` | 6 | The same, with one turn with a bad effort and one turn with a bad model. The two turns fail with HTTP 400. |
+| `... -- exec-signal --model <model> [--signal KILL\|INT\|TERM] [--no-resume]` | 2, or 1 with `--no-resume` | Starts `codex exec --json` with a prompt that runs `sleep 59`. Sends the signal 2 s after the command starts. Prints the history of the thread, then runs `codex exec resume`. |
+
+The plan item `mcp<ms>` of `interrupt` needs `--mcp-url <url of the test MCP server>`. With `approvalPolicy: "never"`, Codex 0.158.0 refuses the MCP tool call, so this item does not keep a turn running.
+
+The fixtures `app-server-interrupt`, `app-server-steer`, `app-server-model-effort`, `app-server-model-list` and `exec-sigint` in `fixtures/codex-0.158.0/` come from the logs of these steps.
+
 ## Start the test MCP server
 
 ### HTTP mode
