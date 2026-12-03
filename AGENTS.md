@@ -51,6 +51,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - On startup, every delivery left `in_turn` is reset to `pending`.
 - Child processes die with the core, also when the core crashes. The macOS mechanism is a *verify* for M0 (PRD 5, "Process cleanup").
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
+- Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default (PRD 5, "Agent process environment").
 - Never launch Claude with `--bare` (PRD 6.2).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
 
@@ -60,6 +61,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - M0 spikes are throwaway. Their job is to replace every *verify* in PRD 5 and 6.2 with a tested answer.
 - When a vendor protocol differs from PRD 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`. Vendor protocols change often, so check the docs instead of relying on memory.
 - Stop and ask the owner before building on any of the open questions in PRD 2 (vendor terms, default permission preset, external members in v1, product name).
+- `docs/reference/vibe-code/` holds lessons from the owner's earlier app. Read it before you work on a driver, on process handling or on the Tauri shell. It is evidence, not a spec.
 - If the PRD is wrong or incomplete, say so and propose the change. Do not silently diverge from it.
 
 ## Tests
@@ -88,3 +90,4 @@ Clarity and accuracy come first. Break an STE rule when the rule makes the text 
 - Create the worktree from `develop`: `git worktree add .worktrees/<name> -b <branch> develop`. Then make every edit and run every command inside that worktree.
 - `.worktrees/` is ignored by git. Do not commit anything from the root that points into it.
 - Commit or push only when asked.
+- A PR that completes an issue says `Closes #N` in its description. Repeat the keyword before every issue number (`Closes #1, closes #2`). GitHub closes only the first issue otherwise.

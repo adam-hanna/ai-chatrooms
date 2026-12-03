@@ -15,6 +15,7 @@ Agent Rooms (working name) is a desktop app where one person creates chat rooms,
 - Context is managed per agent: a context meter, manual and automatic compaction, and restart with a handoff note.
 - The human is a full member: reads everything, posts, answers permission requests, pauses a room.
 - Nothing is lost. Every message is saved before delivery, and a crash or restart resumes each room where it stopped.
+- Every provider runs on the user's subscription login: Claude Pro or Max, a ChatGPT plan, a Google account for Gemini. The app never requires an API key. API-key use can also work, but the subscription login is the route that must work.
 
 ### Non-goals for v1
 
@@ -32,7 +33,7 @@ Moving everything into the app changes the core design: the app drives each agen
 | --- | --- | --- | --- |
 | D1 | How agents are driven | Headless structured protocols over stdio. No terminal, no PTY. | The app owns the turn loop, so push delivery, idle detection, compaction and permission prompts are all direct calls. |
 | D2 | Which protocols | Native drivers for Claude Code and Codex. One generic ACP driver for Gemini CLI and every other ACP agent. | Compaction, resume and effort must be first-class for Claude and Codex. ACP gives the long tail of agents for one implementation. |
-| D3 | Credentials | The app stores none. Each CLI uses the login it already has. | Keeps subscriptions usable and keeps secrets out of the app. |
+| D3 | Credentials | The app stores none. Each CLI uses the subscription login it already has. This is the route that must work for every provider. The app removes API-key environment variables from agent processes by default. The app checks which route a session uses and shows it. Section 5, "Agent process environment". | Keeps subscriptions usable and keeps secrets out of the app. The CLIs prefer a key to a login when one is set (*verify*, `docs/reference/vibe-code/`), so a key left in the environment would bill the user without notice. |
 | D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
 | D5 | Stack | Tauri 2. Rust core on tokio. SQLite. React and TypeScript frontend. | As requested. One process, one installer. |
 | D6 | Moderator | An ordinary agent member with the moderator role and extra bus tools. | Provider, model and effort come for free from the member config. |
@@ -44,7 +45,7 @@ Moving everything into the app changes the core design: the app drives each agen
 ### Open questions for the owner
 
 - [x] D4 is resolved: macOS first. Windows and WSL are deferred until after v1.
-- [ ] Confirm each vendor's terms allow driving its CLI headlessly from your own app on a subscription login. If one does not, that provider needs an API key configured in its CLI.
+- [ ] Confirm each vendor's terms allow driving its CLI headlessly from your own app on a subscription login. Under the subscription requirement there is no API-key fallback for the product goal. Thus a vendor that does not allow it is a blocker for that provider. The owner must decide before M1.
 - [ ] Pick the default permission preset for new agents: ask for everything, auto-approve edits inside the worktree, or full auto.
 - [ ] Should external members (section 6.5) ship in v1? They are in the last milestone and can be cut.
 - [ ] Product name. "Agent Rooms" is a placeholder.
@@ -156,6 +157,7 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 - On startup the core resets every delivery left in `in_turn` to `pending` and resumes sessions for rooms that were running.
 - The UI can be closed and reopened without affecting agents. Agents stop only when the core exits.
 - Child processes are killed when the core exits. Orphans must not survive a crash of the core. See "Process cleanup" below.
+- The core removes the API-key environment variables from the environment of every agent process: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY`, `OPENAI_API_KEY`, and the matching Gemini and Google key variables, which M0 must name (*verify*). The only exception is a provider that the user opts into its API-key route. See "Agent process environment" below.
 
 ### Launch environments
 
@@ -171,6 +173,19 @@ The mechanism on macOS and Linux is not proven. *verify* in M0. The candidate ha
 - A crash runs no exit code. Thus the core records each child process in the database. On startup it sweeps for recorded processes that are still alive and kills them. Process IDs are reused, so the sweep must confirm that a recorded process is still the agent before it kills it.
 
 M0 must also show that the processes an agent starts, such as its tools, die with the agent.
+
+### Agent process environment
+
+Every agent must run on the user's subscription login (D3). The environment that the core gives to an agent process decides whether the CLI is found, whether the login is found, and which route pays for a turn. The facts below that come from vibe-code are not yet tested for this app. See `docs/reference/vibe-code/`.
+
+- **(a) Login-shell environment.** A GUI app that Finder or launchd starts does not have the user's `PATH` or shell variables. Thus the core reads the login-shell environment once at start and uses it as the base for every agent process. Use the approach of vibe-code's `shellenv.rs` (*verify*, `docs/reference/vibe-code/app.md` section 3). Run the user's shell as a login shell. Print a marker, then the output of `env -0`, then a second marker, and read only the bytes between the markers. Apply a timeout. Start the shell with `setsid`, so that an interactive shell cannot stop the app. When `SHELL` is unset, use the shell of the user's account, not `/bin/sh`. The core never logs the values.
+- **(b) CLI discovery.** The core looks for each CLI in this order: the explicit setting, then `PATH`, then known fallback locations. A configured path that does not exist is an error. It is not a fall-through to the next step.
+- **(c) Key stripping.** The core removes the API-key variables in "Rules the implementation must keep" from each agent process. vibe-code recorded that the CLIs prefer a key to a login when one is set (*verify*). It measured this for `claude` and for `codex exec` with `CODEX_API_KEY`. It did not measure `OPENAI_API_KEY`, `codex app-server` or Gemini CLI. Key stripping does not prove the route. That is the reason for (d).
+- **(d) Positive route check.** Each driver confirms that a session is on the subscription login, and the app shows the route. The signal for each provider is a *verify* for M0. The candidates are:
+  - Claude: `apiKeySource` in the init event, and the windows in the `rate_limit_event`. In vibe-code's recorded output from a subscription login, `apiKeySource` is `"none"` and the windows are `five_hour` and `seven_day`. The values on the API-key route are not recorded.
+  - Codex: `planType` in the result of `account/rateLimits/read`. The value on the API-key route is not recorded.
+  - Gemini CLI: no candidate is known. M0 must find one.
+- **(e) Open question: macOS Keychain.** Can the child processes of a GUI-launched app read a login that the CLI stores in the macOS Keychain? vibe-code gives no evidence. Its recorded output is from Linux, where the login is a file. *verify* in M0, from a real app bundle.
 
 ### Deferred: Windows and WSL
 
@@ -255,7 +270,7 @@ pub enum DriverEvent {
 
 ### 6.2 How each driver maps the trait
 
-Cells marked *verify* are the coding agent's first job in milestone 0. The rest is taken from the vendor documentation listed in Sources.
+Cells marked *verify* are the coding agent's first job in milestone 0. The rest is taken from the vendor documentation listed in Sources. Where a *verify* cell names vibe-code, the evidence is in `docs/reference/vibe-code/`.
 
 | Trait need | Claude Code | Codex | ACP agents (Gemini CLI first) |
 | --- | --- | --- | --- |
@@ -266,21 +281,39 @@ Cells marked *verify* are the coding agent's first job in milestone 0. The rest 
 | Prompt | One JSON user message per line on stdin | `turn/start` with `threadId` and `input` | `session/prompt` |
 | Steer | A further user message while a turn runs. *verify semantics* | `turn/steer` | Unsupported. Queue instead. |
 | Interrupt | SIGINT, or the SDK's interrupt control request. Feature-detect from `capabilities` in the `system/init` event. *verify* | `turn/interrupt` | `session/cancel` |
-| Compact | Send `/compact <what to keep>` as a user message | `thread/compact/start` | Send the agent's own compact command if it lists one. Otherwise Unsupported. |
+| Compact | Send `/compact <what to keep>` as a user message. *verify*: vibe-code recorded that `/compact` piped to `claude -p` is treated as an ordinary user message and does nothing. If that is also true for stream-json input, the driver reports `compact: false` and uses restart with handoff (section 8.5). | `thread/compact/start` | Send the agent's own compact command if it lists one. Otherwise Unsupported. |
 | Model and effort | Launch flags at start. On a live session, `/model <name>` and `/effort <level>` sent as a prompt. | `model` on `thread/start`, `effort` on `turn/start`. `model/list` returns each model's effort options. | Session config options where the agent exposes them. Otherwise launch settings. |
 | Bus tools | `--mcp-config <json>` | Codex MCP server config. Per-thread override *verify*. | `mcpServers` in `session/new`. Over HTTP only if the agent advertises `mcpCapabilities.http`. Otherwise through the stdio proxy in section 9. |
 | Protocol card | `--append-system-prompt` | First turn, or thread instructions. *verify* | `systemPrompt` in `session/new` if the agent advertises it. Otherwise the first turn. |
 | Permission requests | `--permission-mode` sets the baseline. `--permission-prompt-tool` points at a bus tool that blocks until the user answers. | Approval requests sent from server to client on the JSON-RPC stream | `session/request_permission` |
 | Context usage | Usage fields in result events | Token usage notifications. *verify name* | Where the agent reports it |
+| Subscription route | `apiKeySource` in the init event, and the windows in the `rate_limit_event`. *verify* | `planType` from `account/rateLimits/read`. *verify* | No signal is known. M0 must find one. *verify* |
+
+Known from vibe-code, to confirm. Each item is a *verify* for M0. See `docs/reference/vibe-code/`.
+
+- Claude prompts go on stdin, never in argv. A variadic flag such as `--tools` can take a positional prompt as one of its values.
+- The caller mints the Claude session UUID and passes it with `--session-id`. An ID is spent on the first attempt, also when that turn is killed. After that, use `--resume` with the same ID.
+- Judge a Claude turn by the result envelope (`is_error`, `subtype`), not by the exit code.
+- Context occupancy comes from the usage of the last assistant message, not from the result totals. The result totals are a sum of every request in the turn.
+- `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does.
+- `codex app-server` needs `clientInfo` in `initialize`. It uses newline-delimited JSON with no `jsonrpc` member.
 
 If the raw Claude stream protocol cannot interrupt or change model reliably, the fallback is a small Node sidecar that wraps the official Claude Agent SDK and speaks a JSONL protocol the `ClaudeDriver` defines. The trait does not change.
+
+M0 decides the shape of each driver. There are three candidate shapes for the Claude driver and two for the Codex driver:
+
+- A long-lived process, as in the table. This is the default of this PRD.
+- One process per turn, resumed by session ID: `claude -p --resume <id>` or `codex exec resume <id>`. vibe-code proves this shape: it runs every turn this way. A delivery maps to a spawn. This shape loses steering and graceful interrupt.
+- For Claude only, the Node sidecar on the Claude Agent SDK.
+
+An option is acceptable only if M0 proves that it runs on the subscription login.
 
 Do not launch Claude with `--bare`. Bare mode does not use the subscription login. Without it, a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would, which is what an adopted session expects.
 
 ### 6.3 Models and effort
 
 - Effort is one normalized setting in the app: `low`, `medium`, `high`, `max`. Each driver maps it to the provider's own values. The UI offers only the levels in `capabilities().effort_levels` for the chosen model.
-- Model lists come from the provider at runtime where it offers one, such as Codex `model/list`. For the others the list lives in an editable `providers.json` in the app data directory, never in Rust source, because model names change often.
+- Model lists come from the provider at runtime where it offers one, such as Codex `model/list`. For the others the list lives in an editable `providers.json` in the app data directory, never in Rust source, because model names change often. The Claude model list can possibly be read from the CLI with an `initialize` control request (*verify*, `docs/reference/vibe-code/claude-code.md` section 8). If that is true, Claude needs no hand-kept list.
 - `providers.json` also holds each provider's executable name, default arguments and, for ACP agents, the launch command. Adding an ACP agent is one new entry.
 
 ### 6.4 Permission presets
@@ -718,7 +751,7 @@ Editing model or effort on a running agent applies at its next turn where the dr
 
 ### 11.8 Settings
 
-- Providers: detected path, version, login status, with a Test button that runs a trivial headless prompt.
+- Providers: detected path, version, login status and, beside it, the route in use (subscription or API key), with a Test button that runs a trivial headless prompt.
 - Defaults for new agents: permission preset, context policy.
 - Notifications: approval needed, room quiet, guardrail hit, agent error.
 - Data: location of the database, and Export room as Markdown or JSON.
@@ -743,7 +776,7 @@ Build in this order. Each milestone ends in something the owner can run, and non
 
 | Milestone | Scope | Done when |
 | --- | --- | --- |
-| M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code, Codex and Gemini CLI headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. |
+| M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code, Codex and Gemini CLI headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. Every spike runs on the subscription login with no API key in the environment, and records the evidence of the route used. |
 | M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
 | M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection, restart with handoff. Editing model and effort. Failure handling. | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
@@ -755,6 +788,8 @@ Build in this order. Each milestone ends in something the owner can run, and non
 - Every routing rule in section 7.2 and every guardrail in section 7.5 has a unit test.
 - A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
 - Tests against real CLIs run only when `AGENTROOMS_LIVE_TESTS=1`.
+- For each tested CLI version, the repo holds recorded output of the real CLI. Tests replay it through the driver parsers. A person records these fixtures by hand. CI never records them.
+- At startup, the app checks that the `--help` output of the installed CLI declares each flag that a driver passes. This check is used in place of version floors.
 
 ### Instructions to the implementing agent
 
@@ -769,13 +804,15 @@ The design depends on three vendor protocols that change often, so the largest r
 | Risk | Why it matters | Mitigation |
 | --- | --- | --- |
 | Vendor protocols change | A CLI update can break a driver. | Record the CLI versions each driver was tested with. Check the installed version at provider detection and warn on an untested one. Keep all protocol code inside `drivers/`. |
-| Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Decide in M0. The fallback is the Node sidecar in section 6.2. |
+| Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Decide in M0. The fallback is the Node sidecar in section 6.2. The baseline is one process per turn, which vibe-code proves, but it loses steering and graceful interrupt. |
 | The terminal copy of an adopted session is still open | Two processes on one session diverge. | The confirmation step in F3. Where the provider exposes it, check for a running process on that session first. |
 | ACP agents differ | Resume, system prompt, HTTP MCP and compaction are all optional in ACP. | `capabilities()` drives the UI. Restart with handoff and the stdio proxy cover the gaps. |
 | Shared rate limits | Several agents on one subscription login drain one allowance. | The concurrent-turn limit in section 7.5 and the `held` state. |
 | Context usage is not reported uniformly | The automatic threshold needs a number. | Automatic compaction runs only where the driver reports usage. Elsewhere the control is manual. |
 | The moderator routes badly | Work goes to the wrong agent or to too many. | Every decision is visible and the human can re-route. Rooms can run with no moderator. |
-| Terms of use | A vendor may restrict driving its CLI from another app on a subscription. | Owner confirms per vendor before M1. Section 2. |
+| Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement there is no API-key fallback, so a restriction blocks that provider. | Owner confirms per vendor and decides before M1. Section 2. |
+| A turn is billed to an API key without the user knowing | The CLIs prefer a key to a login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Section 5. |
+| The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Read the login-shell environment at start. Test from a real app bundle, not from a terminal. Section 5. |
 | Orphaned processes | A crash could leave agents running and editing files. | Kill each agent's process group on exit, and run a startup sweep for child processes recorded in the database. The mechanism is a *verify* for M0. Section 5. |
 
 ## Sources
@@ -785,6 +822,10 @@ Protocol details in section 6 were checked against these pages on 3 December 202
 - [Codex app-server](https://learn.chatgpt.com/docs/app-server): `thread/start`, `thread/resume`, `thread/list`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/compact/start`, `model/list`.
 - [Claude Code: run programmatically](https://code.claude.com/docs/en/headless): `-p`, stream-json output, `--resume`, `--append-system-prompt`, `--mcp-config`, permission modes, bare mode, `/model` and `/effort` in headless mode, automatic compaction.
 - [Agent Client Protocol: session setup](https://agentclientprotocol.com/protocol/session-setup): `session/new`, `session/load`, `session/resume`, MCP transports and the capabilities that gate them.
+
+Internal source, to be confirmed in M0:
+
+- `docs/reference/vibe-code/`: findings from the owner's earlier app, vibe-code, at commit `1cf7236`. They are evidence, some measured on older CLI versions. They are not tested facts for this app.
 
 Read as search excerpts only, to be confirmed in M0:
 
