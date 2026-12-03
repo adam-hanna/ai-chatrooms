@@ -1619,6 +1619,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-route"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "spike-harness",
+ "tokio",
+]
+
+[[package]]
 name = "sse-stream"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

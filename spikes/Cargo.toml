@@ -1,7 +1,7 @@
 # Throwaway M0 spike code (PRD 13). This is not product code.
 [workspace]
 resolver = "3"
-members = ["harness", "mcp-test-server", "claude", "codex", "acp"]
+members = ["harness", "mcp-test-server", "claude", "codex", "acp", "route"]
 
 [workspace.package]
 edition = "2024"
