@@ -313,6 +313,11 @@ mod tests {
         let mut errors = Vec::new();
         for entry in std::fs::read_dir(&dir).unwrap() {
             let file_name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            // sqlx ignores each file that does not end in `.sql`. Skip hidden
+            // files such as `.DS_Store` here too, and check every other name.
+            if file_name.starts_with('.') {
+                continue;
+            }
             match parse_file_name(&file_name) {
                 Ok((version, _)) => versions.entry(version).or_default().push(file_name),
                 Err(error) => errors.push(error),
@@ -345,10 +350,12 @@ mod tests {
     #[test]
     fn the_embedded_migrations_equal_the_files() {
         let files: Vec<i64> = migration_files().into_keys().collect();
-        let embedded: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+        let mut embedded: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+        // A duplicate version is the subject of its own test.
+        embedded.dedup();
         assert_eq!(
             embedded, files,
-            "rebuild: the embedded migrations are stale"
+            "the embedded migrations differ from the files in migrations/. Run `cargo clean -p ai-chatrooms` and build again."
         );
     }
 

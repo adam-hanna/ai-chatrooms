@@ -36,7 +36,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// The kind of a [`CommandError`]. The UI can make decisions on the kind. It must
 /// not make decisions on the message text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// The core did not start.
@@ -52,7 +52,7 @@ pub enum ErrorKind {
 /// The error that a Tauri command returns. Tauri serializes it, and the `invoke`
 /// promise in the UI rejects with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct CommandError {
     /// The kind of the error.

@@ -35,6 +35,17 @@ test("the UI knows exactly the commands in command_list.rs", () => {
   expect([...Object.values(COMMANDS)].sort()).toEqual([...rust].sort());
 });
 
+test("command_list.rs has one command on each line, in alphabetical order", () => {
+  // rustfmt does not read command_list.rs, so this test keeps the merge rule.
+  const body = /command_list!\s*\{\n([^}]*)\}/.exec(commandList)?.[1] ?? "";
+  const lines = body.split("\n").filter((line) => line.trim().length > 0);
+  for (const line of lines) {
+    expect(line).toMatch(/^ {4}[a-z][a-z0-9_]*,$/);
+  }
+  const names = rustCommandNames(commandList);
+  expect(names).toEqual([...names].sort());
+});
+
 test("the UI knows exactly the events in events.rs", () => {
   const rust = rustEventNames(eventsSource);
   expect(rust.length).toBeGreaterThan(0);

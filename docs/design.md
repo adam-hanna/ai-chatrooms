@@ -16,7 +16,7 @@ Rules for a reader who builds from this document:
 
 ```
 src-tauri/
-  migrations/           SQL migrations. Never edit a committed file.
+  migrations/           SQL migrations. Never edit one after it is merged into develop.
   templates/            protocol_card.txt, first_turn.txt
   src/
     model/              IDs, rows, enums, UI payload types. No logic. Imports nothing from the crate.
@@ -950,7 +950,7 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 ## 8. UI boundary
 
-**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. The test `typescript_bindings_are_up_to_date` in `lib.rs` fails when a file is old. Run `UPDATE_BINDINGS=1 cargo test bindings` to write the files. Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
+**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. Each type has `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`, and `cargo test` writes its file. CI fails when the committed files differ from the Rust types. Run `pnpm bindings` to write the files again (`AGENTS.md`, "Generated files"). Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
 
 ### 8.1 Payload types (`model/view.rs`)
 

@@ -10,7 +10,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel an old run of a PR. Never cancel a run of a push to develop: each
+  # merge commit must get its own result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,12 +60,22 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - name: cargo clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Remove the TypeScript bindings before the tests write them again
+        run: find src/bindings -name '*.ts' -delete
       - name: cargo test
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Check that the committed bindings equal the Rust types
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all -- src/bindings)" ]; then
+            git status --short -- src/bindings
+            git diff -- src/bindings
+            echo "::error::src/bindings/ differs from the Rust types. Run 'pnpm bindings' and commit the result."
+            exit 1
+          fi
 
       - name: Build the app bundle
-        run: pnpm tauri build --debug --bundles app
+        run: pnpm tauri build --debug --bundles app -- --locked
 
   linux:
     name: Linux (build, test and frontend checks)
@@ -111,8 +123,18 @@ jobs:
         run: pnpm build
 
       - name: cargo clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Remove the TypeScript bindings before the tests write them again
+        run: find src/bindings -name '*.ts' -delete
       - name: cargo test
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Check that the committed bindings equal the Rust types
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all -- src/bindings)" ]; then
+            git status --short -- src/bindings
+            git diff -- src/bindings
+            echo "::error::src/bindings/ differs from the Rust types. Run 'pnpm bindings' and commit the result."
+            exit 1
+          fi
       - name: cargo build
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml

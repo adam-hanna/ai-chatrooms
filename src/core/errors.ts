@@ -1,14 +1,6 @@
 import type { CommandError } from "../bindings/CommandError";
 import type { ErrorKind } from "../bindings/ErrorKind";
 
-// `satisfies` fails the type check when a kind is added in Rust and not here.
-const ERROR_KINDS = {
-  startup: true,
-  database: true,
-  io: true,
-  internal: true,
-} as const satisfies Record<ErrorKind, true>;
-
 /** An error from the core. Make decisions on `kind`, never on `message`. */
 export class CoreError extends Error {
   readonly kind: ErrorKind;
@@ -20,7 +12,12 @@ export class CoreError extends Error {
   }
 }
 
-/** Tells if a value has the shape of the `CommandError` that Rust commands return. */
+/**
+ * Tells if a value has the shape of the `CommandError` that Rust commands return.
+ * Tauri rejects with a plain string, so the shape is enough to tell the two
+ * apart. The values of `kind` come from the generated `ErrorKind`. This file
+ * keeps no copy of them, so a new kind in Rust needs no change here.
+ */
 export function isCommandError(value: unknown): value is CommandError {
   return (
     typeof value === "object" &&
@@ -28,7 +25,6 @@ export function isCommandError(value: unknown): value is CommandError {
     "kind" in value &&
     "message" in value &&
     typeof value.kind === "string" &&
-    Object.hasOwn(ERROR_KINDS, value.kind) &&
     typeof value.message === "string"
   );
 }

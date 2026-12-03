@@ -4,15 +4,18 @@
 //!
 //! 1. Write the function here, or in a new file for its area. It returns
 //!    `Result<T, CommandError>`.
-//! 2. Add its name to `src/command_list.rs`. That file is the only list of
-//!    commands: `build.rs` and [`handler`] both read it.
-//! 3. Grant `allow-<command-name>` in `capabilities/main.json`. A test fails when
-//!    the capability and the list do not agree.
-//! 4. Derive `ts_rs::TS` on new payload types and add them to the bindings test
-//!    in `lib.rs`.
-//! 5. Add the name to `COMMANDS` in `src/core/commands.ts` and write a typed
+//! 2. Add its name to `src/command_list.rs`, one name on each line, in
+//!    alphabetical order. That file is the only list of commands. `build.rs`
+//!    makes the `allow-<command>` permission and grants it to the main window
+//!    in the generated `capabilities/commands.json`. [`handler`] registers it.
+//!    You edit no other list in Rust.
+//! 3. Give each new payload type `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`.
+//!    `cargo test` then writes its file in `src/bindings/`. Commit that file.
+//! 4. Add the name to `COMMANDS` in `src/core/commands.ts` and write a typed
 //!    wrapper there. A frontend test fails when the names do not agree.
-//! 6. Add a test through the IPC layer, as in `tests/ipc.rs`.
+//! 5. Test the command through the IPC layer, as `tests/ipc.rs` does. The test
+//!    `each_listed_command_is_registered_and_granted` already covers the
+//!    registration and the grant of each listed command.
 
 use serde::Serialize;
 use tauri::{Runtime, State, ipc::Invoke};
@@ -23,7 +26,7 @@ use crate::state::CoreState;
 /// The facts about the app that the UI shows. The `core://ready` event carries
 /// the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     /// The product name from `tauri.conf.json`.

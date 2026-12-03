@@ -4,7 +4,16 @@ import { defineConfig } from "vitest/config";
 // `pnpm dev:app` (scripts/tauri-dev.mjs) sets this variable to a free port, so
 // that two worktrees can run the app at the same time. `pnpm tauri dev` uses
 // 1420, the port in `devUrl` and `devCsp` in src-tauri/tauri.conf.json.
-const DEV_PORT = Number(process.env.AICHATROOMS_DEV_PORT ?? "1420");
+const DEFAULT_DEV_PORT = 1420;
+
+function devPort(value: string | undefined): number {
+  const port = Number(value);
+  // An empty value gives 0, and Vite would then take a port that Tauri does not
+  // know. Use the default for each value that is not a valid port.
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : DEFAULT_DEV_PORT;
+}
+
+const DEV_PORT = devPort(process.env.AICHATROOMS_DEV_PORT);
 
 export default defineConfig({
   plugins: [react()],

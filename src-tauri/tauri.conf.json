@@ -43,7 +43,7 @@
         "form-action": "'none'",
         "frame-ancestors": "'none'"
       },
-      "capabilities": ["main"]
+      "capabilities": ["commands", "main"]
     }
   },
   "bundle": {

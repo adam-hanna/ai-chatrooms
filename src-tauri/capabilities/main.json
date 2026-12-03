@@ -1,10 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The permissions of the main window. Grant only what the UI uses. No shell, file system, HTTP or process permission. Keep one entry on each line, in alphabetical order.",
+  "description": "The permissions of the main window that are not app commands. Grant only what the UI uses. No shell, file system, HTTP or process permission. build.rs generates commands.json, which grants the app commands of src/command_list.rs. Keep one entry on each line, in alphabetical order.",
   "windows": ["main"],
   "permissions": [
-    "allow-app-info",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

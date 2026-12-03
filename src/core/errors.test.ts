@@ -6,8 +6,8 @@ describe("isCommandError", () => {
     expect(isCommandError({ kind: "database", message: "locked" })).toBe(true);
   });
 
-  test("rejects an unknown kind and other shapes", () => {
-    expect(isCommandError({ kind: "toString", message: "x" })).toBe(false);
+  test("rejects other shapes", () => {
+    expect(isCommandError({ kind: 1, message: "x" })).toBe(false);
     expect(isCommandError({ kind: "database" })).toBe(false);
     expect(isCommandError("database")).toBe(false);
     expect(isCommandError(null)).toBe(false);

@@ -4,7 +4,6 @@
 //! capabilities, so they also prove that the capability grants the command. They
 //! open no window and use a temporary data directory.
 
-use std::collections::BTreeSet;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -16,6 +15,30 @@ use serde_json::{Value, json};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
 use tauri::{App, Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+
+/// The version of the last embedded migration. Each migration PR changes it, so
+/// no test writes it as a literal.
+fn last_migration_version() -> i64 {
+    store::MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap()
+}
+
+/// Tells if `error` is the text that Tauri sends when it rejects a request for
+/// the command `name`: no grant in the ACL, or no handler. An error of the
+/// command itself is a `CommandError` object, never one of these texts.
+fn is_tauri_rejection(name: &str, error: &Value) -> bool {
+    let Some(text) = error.as_str() else {
+        return false;
+    };
+    // Debug builds: "<name> not allowed. ...". Release builds: "Command <name>
+    // not allowed by ACL". No handler: "Command <name> not found".
+    text.starts_with(&format!("{name} not allowed"))
+        || text == format!("Command {name} not allowed by ACL")
+        || text == format!("Command {name} not found")
+}
 
 fn app() -> App<MockRuntime> {
     mock_builder()
@@ -78,7 +101,7 @@ fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
     let expected = json!({
         "name": package.name,
         "version": package.version.to_string(),
-        "schemaVersion": 1,
+        "schemaVersion": last_migration_version(),
     });
     assert_eq!(event, expected);
 
@@ -109,11 +132,14 @@ fn the_capability_denies_a_command_that_it_does_not_grant() {
     // it looks for the command. Without the manifest, the command handler runs
     // and the error is only "Command not_a_command not found".
     let error = invoke(&window, "not_a_command").unwrap_err();
-    let message = error.as_str().unwrap();
     assert!(
-        message.contains("not_a_command not allowed"),
-        "the ACL rejects the request: {message}"
+        error
+            .as_str()
+            .unwrap()
+            .starts_with("not_a_command not allowed"),
+        "the ACL rejects the request: {error}"
     );
+    assert!(is_tauri_rejection("not_a_command", &error));
 }
 
 #[test]
@@ -158,26 +184,21 @@ fn a_panic_in_the_startup_task_fails_the_startup() {
 }
 
 #[test]
-fn the_capability_grants_exactly_the_commands_in_the_command_list() {
+fn main_capability_grants_no_app_command() {
+    // build.rs grants the app commands in the generated `commands.json`. A grant
+    // by hand in `main.json` is a second list that can disagree.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/main.json");
     let capability: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-
-    // App command permissions have no `plugin:` prefix.
-    let granted: BTreeSet<String> = capability["permissions"]
+    let app_permissions: Vec<&str> = capability["permissions"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|permission| permission.as_str().unwrap().to_owned())
+        .map(|permission| permission.as_str().unwrap())
         .filter(|permission| !permission.contains(':'))
         .collect();
-    let expected: BTreeSet<String> = commands::COMMAND_NAMES
-        .iter()
-        .map(|name| format!("allow-{}", name.replace('_', "-")))
-        .collect();
-
-    assert_eq!(
-        granted, expected,
-        "capabilities/main.json must grant allow-<command> for each command in src/command_list.rs, and nothing else"
+    assert!(
+        app_permissions.is_empty(),
+        "capabilities/main.json must not grant app commands: {app_permissions:?}. Add the command to src/command_list.rs."
     );
 }
 
@@ -189,16 +210,15 @@ fn each_listed_command_is_registered_and_granted() {
     tauri::async_runtime::block_on(state::start_in(app.handle(), data_dir.path()));
 
     // Each command runs with no arguments against a core in a temporary
-    // directory, so it has no effect outside this test. A command that the ACL
-    // rejects or that has no handler fails before it runs.
-    // Any other result, also an error of the command itself, shows that both are
-    // in place.
+    // directory, so it has no effect outside this test. A command with
+    // arguments fails on the missing arguments, and a command can fail on its
+    // own, for example with "room not found". Only a rejection by Tauri itself
+    // shows a missing grant or a missing handler.
     for name in commands::COMMAND_NAMES {
         if let Err(error) = invoke(&window, name) {
-            let text = error.to_string();
             assert!(
-                !text.contains("not allowed") && !text.contains("not found"),
-                "command {name}: {text}"
+                !is_tauri_rejection(name, &error),
+                "command {name} is not granted or not registered: {error}"
             );
         }
     }

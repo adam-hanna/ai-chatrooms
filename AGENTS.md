@@ -18,7 +18,7 @@ The application scaffold exists (issue #49). It has no product behaviour yet:
 - `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`. A panic in the startup task makes the startup fail. It does not leave the UI waiting.
 - One command (`app_info`) and one event (`core://ready`) show the pattern. The UI listens first, then calls the command, because an event sent before the UI listens is lost.
 - `src/` is the React UI. `src/core/` has the typed wrappers for commands and events. The UI calls the core only through them.
-- `src/bindings/` holds TypeScript types that `ts-rs` generates from the Rust types. Do not edit them. A Rust test fails when they are not up to date.
+- `src/bindings/` holds the TypeScript types that `ts-rs` generates from the Rust types. Do not edit them. `cargo test` writes them, and CI fails when the committed files differ from the Rust types.
 
 Milestone M0 (PRD 13) is complete. The PRD holds the results of each spike. Milestone M1 is next.
 
@@ -32,7 +32,7 @@ The driver process model is decided (PRD 2, D11): one long-lived `codex app-serv
 
 You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`) and the Tauri prerequisites for your OS. On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Rust version is in `rust-toolchain.toml`. rustup installs it, with `rustfmt` and `clippy`, at the first cargo command. The Tauri CLI is a dev dependency. Run it with `pnpm tauri`, not as a global tool.
 
-Run every command from the repository root. Pass `--manifest-path` to cargo instead of a change of directory. rustup reads `rust-toolchain.toml` from the current directory, so a cargo command from another directory can use a different toolchain.
+Run every command from the root of your worktree (`.worktrees/<name>/`), never from the main checkout. Pass `--manifest-path` to cargo instead of a change of directory. cargo and rustup read `.cargo/config.toml` and `rust-toolchain.toml` from the current directory. If your shell cannot start in the worktree root, set `RUSTUP_TOOLCHAIN` to the `channel` of `rust-toolchain.toml` and `TS_RS_EXPORT_DIR` to the absolute path of `src/bindings`, or rustup uses its default toolchain with no message.
 
 | Task | Command |
 | --- | --- |
@@ -48,11 +48,11 @@ Run every command from the repository root. Pass `--manifest-path` to cargo inst
 | Rust format | `cargo fmt --manifest-path src-tauri/Cargo.toml` |
 | Rust lint | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` |
 | Rust tests | `cargo test --manifest-path src-tauri/Cargo.toml` |
-| Write the TypeScript bindings again | `UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml bindings` |
+| Write the TypeScript bindings again | `pnpm bindings` (removes the old files, then runs the export tests) |
 | Make a migration file | `pnpm migration:new <name>` |
 | Spike tests | `cargo test --manifest-path spikes/Cargo.toml` |
 
-Before you push, run the type check, the lint, the frontend tests, the Rust format check, the Rust lint and the Rust tests. CI (`.github/workflows/ci.yml`) runs them for each PR and each push to `develop`. The macOS job runs all of them and builds the app bundle. The Linux job runs all of them except the Rust format check, and builds the core and the frontend, but not the bundle. CI does not run the spike tests: some of them test the host and fail on the CI runners.
+Before you push, run the type check, the lint, the frontend tests, the Rust format check, the Rust lint and the Rust tests, and commit each changed file in `src/bindings/`. CI (`.github/workflows/ci.yml`) runs them for each PR and each push to `develop`, with `--locked`: commit `Cargo.lock` with each change of `Cargo.toml`. The macOS job runs all of them and builds the app bundle. The Linux job runs all of them except the Rust format check, and builds the core and the frontend, but not the bundle. Both jobs remove `src/bindings/*.ts` before `cargo test` and fail when the files that the tests write differ from the commit. CI does not run the spike tests: some of them test the host and fail on the CI runners.
 
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm tauri dev`. The default is `info`.
 
@@ -64,23 +64,30 @@ The core keeps its database in the data directory (`src-tauri/src/data_dir.rs`).
 2. A debug build (`pnpm tauri dev`, `pnpm dev:app`, `pnpm tauri build --debug`): `.dev-data/` at the root of the worktree that the binary was built from. git ignores it.
 3. A release build: the app data directory of the OS for `dev.aichatrooms.app`. Only a release build opens the data of the user.
 
-Each worktree thus has its own database. The migrator is strict: a database with a migration that your tree does not have does not open. To start again, delete `.dev-data/`. Tests use a temporary directory, never the data directory.
+Each worktree thus has its own database. The migrator is strict. The database does not open when it has a migration that your tree does not have (`VersionMissing`), or when you edited or renamed a migration after the app applied it (`VersionMismatch`, `VersionMissing`). To start again, delete `.dev-data/`. Tests use a temporary directory, never the data directory.
+
+### Generated files
+
+- The Rust build writes `src-tauri/permissions/autogenerated/`, `src-tauri/capabilities/commands.json` and `src-tauri/gen/` again at each build. git ignores them. Do not commit them.
+- `cargo test` writes `src/bindings/`. Commit these files, because the frontend needs them without a Rust build. Run `pnpm bindings` after you remove or rename a type.
 
 ### Parallel work
 
 Many branches add migrations, commands and events at the same time. These rules keep them from breaking each other:
 
 - **Migrations.** Run `pnpm migration:new <name>`. It makes `src-tauri/migrations/<YYYYMMDDHHMMSS>_<name>.sql` with the UTC time as the version, so two branches cannot take the same version. Only `0001_app_meta.sql` and `0002_m1_core.sql` have short versions. Do not edit a migration after it is merged into `develop`. Before the merge, you can rename your migration to a new timestamp. The migrator also applies a migration with a version lower than the last applied one, so branches can merge out of timestamp order. A new database applies the migrations in version order: if your migration needs one that is on `develop` with a later version, rename yours to a new timestamp. Tests fail on a duplicate version, a bad file name, or a reversible migration. The other migration rules are in the module documentation of `src-tauri/src/store/mod.rs`.
-- **Commands.** `src-tauri/src/command_list.rs` is the only list of Tauri commands. `build.rs` and `commands.rs` both read it. Follow the steps at the top of `src-tauri/src/commands.rs`. A Rust test fails when `capabilities/main.json` does not grant exactly the listed commands. A frontend test fails when `COMMANDS` in `src/core/commands.ts` differs from the list.
+- **Commands.** `src-tauri/src/command_list.rs` is the only list of Tauri commands. `build.rs` makes the permission of each command and grants it to the main window in the generated `capabilities/commands.json`. `commands.rs` registers the handler from the same list. Follow the steps at the top of `src-tauri/src/commands.rs`. To add a command, edit `command_list.rs`, your command file and `src/core/commands.ts`, nothing else. A frontend test fails when `COMMANDS` in `src/core/commands.ts` differs from the list, or when the list is not one name on each line in alphabetical order.
+- **Bindings.** Give each payload type `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`. Each type has its own file in `src/bindings/`, so two branches do not edit the same file. No central list exists.
+- **Tests.** Do not write a value that the next migration, command or event changes as a literal in a test. Derive it from its one source: `store::MIGRATOR`, `commands::COMMAND_NAMES`, the generated bindings.
 - **Events.** A frontend test fails when `EVENTS` in `src/core/events.ts` differs from the constants in `src-tauri/src/events.rs`.
-- **Lists.** In `command_list.rs`, `capabilities/main.json`, `COMMANDS` and `EVENTS`, keep one entry on each line, in alphabetical order. Then git can merge two additions in most cases.
-- **Dev runs.** `pnpm dev:app` takes the first free port from 1420 and passes it to Vite and Tauri. Each worktree has its own `.dev-data/`. Vite refuses a second dev server for the same directory, so run one dev run in each worktree.
+- **Lists.** In `command_list.rs`, `COMMANDS` and `EVENTS`, keep one entry on each line, in alphabetical order. Then git can merge two additions in most cases.
+- **Dev runs.** `pnpm dev:app` takes the first free port from 1420 and passes it to Vite and Tauri. Each worktree has its own `.dev-data/`. Vite refuses a second dev server for the same directory, so run one dev run in each worktree. Two runs that start at the same moment can take the same port. Then the second one stops with a port error: start it again.
 
 ### Rules for core code
 
 - Do not use `unwrap`, `expect` or `panic!` outside tests. Clippy denies them. Return `ai_chatrooms::Error`. A Tauri command returns `CommandError`.
 - Do not use the `sqlx::query!` macros. They need a database at build time. Use `sqlx::query` and `sqlx::query_as`.
-- Grant only what the UI uses in `src-tauri/capabilities/main.json`.
+- `src-tauri/capabilities/main.json` holds the permissions that are not app commands. Grant only what the UI uses. A test fails when it grants an app command.
 - The bundle uses a strict content security policy with no inline styles. `pnpm tauri dev` uses `devCsp`, which permits inline styles for Vite. A UI library that adds a `<style>` element thus works in `tauri dev` and fails in the bundle. Test each new UI dependency with `pnpm tauri build --debug --bundles app`.
 - A startup step that waits for something outside the core must have its own time limit. Commands wait until the startup ends.
 - The product name is in one place: `productName` in `src-tauri/tauri.conf.json`. The window title and the UI read it from there.
@@ -145,7 +152,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
 - The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). Interim rule for M1 only: M1 has no approvals tray, so each agent runs on Full auto and the UI shows the warning badge (PRD 13, M1).
 - The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
-- Database changes are migrations from day one. Do not edit a migration that has been committed.
+- Database changes are migrations from day one. Do not edit or rename a migration after it is merged into `develop`. Add a new one ("Parallel work" above).
 
 ## Process
 

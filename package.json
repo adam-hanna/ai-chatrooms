@@ -15,6 +15,7 @@
     "test": "vitest run",
     "tauri": "tauri",
     "dev:app": "node scripts/tauri-dev.mjs",
+    "bindings": "node scripts/bindings.mjs",
     "migration:new": "node scripts/new-migration.mjs"
   },
   "dependencies": {
