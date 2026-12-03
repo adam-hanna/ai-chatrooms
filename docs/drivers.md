@@ -267,7 +267,7 @@ Not tested in the comparison: a second user message while a turn runs, a long co
 
 The spike did not log out. It simulated a CLI with no login by pointing `CLAUDE_CONFIG_DIR` at an empty directory for one child. This is an approximation of a real logout.
 
-- `claude auth status` printed JSON with `"loggedIn": false, "authMethod": "none"` and exit code 0. With the real configuration it printed `"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"`. This command spends no turn.
+- `claude auth status` printed JSON with `"loggedIn": false, "authMethod": "none"` and exit code 0. With the real configuration it printed `"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "<plan>"`. This command spends no turn.
 - A turn gave `system/init` (with `"apiKeySource":"none"`), an `assistant` event with the text `Not logged in · Please run /login`, and a `result` with `"is_error":true`, `"subtype":"success"`, `"terminal_reason":"api_error"`. The exit code was 1. The transcript of that turn went to the empty directory, not to the real configuration.
 
 #### Evidence of the route
@@ -277,7 +277,7 @@ Each good turn had these values:
 - `system/init`: `"apiKeySource":"none"`.
 - `rate_limit_event`: `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796662800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"resetsAt":1796662800,"status":"allowed","utilization":0.22}}}}`. Only the `seven_day` window showed. vibe-code recorded `five_hour` and `seven_day`.
 - `result.modelUsage.<model>`: `"provider":"firstParty","costBasis":"list"`.
-- `claude auth status`: `"authMethod": "claude.ai"`, `"subscriptionType": "max"`.
+- `claude auth status`: `"authMethod": "claude.ai"`, `"subscriptionType": "<plan>"`.
 
 The spike hit no rate limit.
 
@@ -337,7 +337,7 @@ The spike hit no rate limit.
 | 6.2 List sessions | `thread/list` | Correct, with a condition. With no `sourceKinds`, the list holds only threads with the source `cli` or `vscode`. A thread from `codex exec` has the source `exec` and is in the list only when `sourceKinds` includes `exec`. A thread that this app starts through app-server has the source `vscode`. |
 | 6.2 Model and effort | `model` on `thread/start`, `effort` on `turn/start` | Correct. `effort` on one `turn/start` also applies to the later turns and stays after `thread/resume`. `thread/start` has no `effort` member, but `config: {"model_reasoning_effort": "<level>"}` on `thread/start` sets it. |
 | 6.2 "Known from vibe-code" | `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does. | `thread/resume` keeps model, effort, working directory and approval policy. The sandbox was `read-only` before and after, and `read-only` is also the default here, so the spike does not prove that the sandbox persists. `codex exec resume` still does not keep model, effort or working directory. |
-| 6.2 Subscription route | `planType` from `account/rateLimits/read`. *verify* | `account/read` is a better signal: `{"account":{"type":"chatgpt","planType":"prolite",...}}` with a login, `{"account":null,"requiresOpenaiAuth":true}` with no login. `account/rateLimits/read` also gives `planType`, and fails with `-32600` with no login. Issue #32 owns the final answer. |
+| 6.2 Subscription route | `planType` from `account/rateLimits/read`. *verify* | `account/read` is a better signal: `{"account":{"type":"chatgpt","planType":"<plan>",...}}` with a login, `{"account":null,"requiresOpenaiAuth":true}` with no login. `account/rateLimits/read` also gives `planType`, and fails with `-32600` with no login. Issue #32 owns the final answer. |
 | 6.1 `StopReason` | `TurnCompleted { turn_id, stop: StopReason }` | The PRD does not define the variants of `StopReason`. Codex gives `turn.status`: `completed`, `interrupted`, `failed` (and `inProgress` before the end). `failed` has `turn.error.codexErrorInfo`. |
 
 ### Session lifecycle (#8)
@@ -349,9 +349,9 @@ The source of the protocol facts is, in this order: the tested behaviour, the sc
 #### Subscription route evidence
 
 - The harness removed `CODEX_API_KEY` and `OPENAI_API_KEY` from each child process. No API-key variable was in the parent shell.
-- `account/read {}` returned `{"account":{"type":"chatgpt","email":"...","planType":"prolite"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com",...}}`.
-- `account/rateLimits/read` returned `rateLimits.planType: "prolite"` with `primary: {usedPercent, windowDurationMins: 10080, resetsAt}`.
-- The server also sent the notification `account/updated {"authMode":"chatgpt","planType":"prolite"}` in each process.
+- `account/read {}` returned `{"account":{"type":"chatgpt","email":"...","planType":"<plan>"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com",...}}`.
+- `account/rateLimits/read` returned `rateLimits.planType: "<plan>"` with `primary: {usedPercent, windowDurationMins: 10080, resetsAt}`.
+- The server also sent the notification `account/updated {"authMode":"chatgpt","planType":"<plan>"}` in each process.
 - `getAuthStatus {"includeToken":false,"refreshToken":false}` returned `{"authMethod":"chatgpt","authToken":null,"requiresOpenaiAuth":true}`.
 - The `codex exec --json` stream has no account or auth member. On that route, the only evidence is the removed variables.
 
@@ -690,7 +690,7 @@ Signal 1, before a turn, long-lived process model only. Send `{"type":"control_r
 
 | Case | `account` |
 | --- | --- |
-| Subscription login, no key | `{"apiProvider":"firstParty","email":"<email>","organization":"<org>","subscriptionType":"Claude Ultra"}` |
+| Subscription login, no key | `{"apiProvider":"firstParty","email":"<email>","organization":"<org>","subscriptionType":"<plan name>"}` |
 | `ANTHROPIC_API_KEY` set (environment, or `env` in a settings file) | `{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY","tokenSource":"claude.ai"}` |
 | `ANTHROPIC_AUTH_TOKEN` set | `{"apiProvider":"firstParty","tokenSource":"ANTHROPIC_AUTH_TOKEN"}` |
 | `CLAUDE_CODE_OAUTH_TOKEN` set | `{"apiProvider":"firstParty","tokenSource":"CLAUDE_CODE_OAUTH_TOKEN"}` |
@@ -701,7 +701,7 @@ Signal 1, before a turn, long-lived process model only. Send `{"type":"control_r
 | No credential, `ANTHROPIC_API_KEY` set | `apiKeySource` is `"ANTHROPIC_API_KEY"` (from `system/init` and `claude auth status`) |
 | `ANTHROPIC_BASE_URL` set, subscription login | The same as the subscription login. This signal does not show a changed endpoint. |
 
-The driver rule: the session is on the subscription login only if `subscriptionType` is present, `apiProvider` is `"firstParty"`, and `apiKeySource` and `tokenSource` are absent. The `subscriptionType` value here is a display name (`"Claude Ultra"` for a login that `claude auth status` reports as `subscriptionType: "max"`). Do not compare it with a fixed list.
+The driver rule: the session is on the subscription login only if `subscriptionType` is present, `apiProvider` is `"firstParty"`, and `apiKeySource` and `tokenSource` are absent. The value of `subscriptionType` is a display name here, and `claude auth status` reports a different string for the same login. Test only that the field is present. The app does not need the plan: it needs only the route (subscription login, API key, or no credential). Do not compare the value with a fixed list, and do not store it. This file replaces all plan values with `<plan>`.
 
 Signal 2, at the start of each turn, in the two process models. `system/init` has `apiKeySource` and `served_by_anthropic`:
 
@@ -737,7 +737,7 @@ Recommendation: use signal 1 before the first turn, and check signal 2 (`apiKeyS
 
 | Case | Exit code | Fields |
 | --- | --- | --- |
-| Subscription login | 0 | `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`, `subscriptionType: "max"`, `planTier`, `storedClaudeAiLogin: true`, `loginExpiresAt: "<ISO time>"`, `email`, `orgId`, `orgName` |
+| Subscription login | 0 | `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`, `subscriptionType: "<plan>"`, `planTier`, `storedClaudeAiLogin: true`, `loginExpiresAt: "<ISO time>"`, `email`, `orgId`, `orgName` |
 | `ANTHROPIC_API_KEY` set | 0 | `loggedIn: true`, `authMethod: "api_key"`, `apiKeySource: "ANTHROPIC_API_KEY"`, `loginExpiresAt: null` |
 | `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` set | 0 | `loggedIn: true`, `authMethod: "oauth_token"` |
 | `apiKeyHelper` in the user settings | 0 | `loggedIn: true`, `authMethod: "api_key_helper"`, `apiKeySource: "apiKeyHelper"` |
@@ -803,14 +803,14 @@ Not tested. A safe test of an expired login is not possible, because it needs a 
 
 | Case | Result |
 | --- | --- |
-| ChatGPT login | `{"account":{"type":"chatgpt","email":"<email>","planType":"prolite"},"requiresOpenaiAuth":true,"workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"<id>"}}` |
+| ChatGPT login | `{"account":{"type":"chatgpt","email":"<email>","planType":"<plan>"},"requiresOpenaiAuth":true,"workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"<id>"}}` |
 | ChatGPT login, `CODEX_API_KEY` or `OPENAI_API_KEY` or `OPENAI_BASE_URL` in the environment | The same as the ChatGPT login |
 | API key stored by `codex login --with-api-key` (a bogus key in `auth.json` of a throwaway `CODEX_HOME`) | `{"account":{"type":"apiKey"},"requiresOpenaiAuth":true,"workspaceRouting":null}` |
 | No credential | `{"account":null,"requiresOpenaiAuth":true,"workspaceRouting":null}` |
 | No credential, `CODEX_API_KEY` or `OPENAI_API_KEY` in the environment | The same as no credential |
 | A custom `model_provider` in the configuration | `{"account":null,"requiresOpenaiAuth":false,"workspaceRouting":null}` |
 
-- The server also sends the notification `account/updated` with `{"authMode":"chatgpt","planType":"prolite"}` after `initialize` when a ChatGPT login is present. It does not send it when there is no credential.
+- The server also sends the notification `account/updated` with `{"authMode":"chatgpt","planType":"<plan>"}` after `initialize` when a ChatGPT login is present. It does not send it when there is no credential.
 - The schema of 0.158.0 lists the account types `chatgpt`, `apiKey` and `amazonBedrock`.
 - The driver rule: the session is on the subscription login only if `account.type` is `"chatgpt"`. `thread/start` also returns `modelProvider`. The driver must check that it is `"openai"`.
 
@@ -818,7 +818,7 @@ Not tested. A safe test of an expired login is not possible, because it needs a 
 
 | Case | Result |
 | --- | --- |
-| ChatGPT login | `rateLimits.planType: "prolite"`, `rateLimits.limitId: "codex"`, `primary: {"usedPercent":0,"windowDurationMins":10080,"resetsAt":1796930675}`, `secondary: null`, `rateLimitReachedType: null`, `credits: {"balance":"0","hasCredits":false,"unlimited":false}`. Also `rateLimitsByLimitId`, `rateLimitResetCredits`, `ordinaryUsageAllowed`, `accountId`. |
+| ChatGPT login | `rateLimits.planType: "<plan>"`, `rateLimits.limitId: "codex"`, `primary: {"usedPercent":0,"windowDurationMins":10080,"resetsAt":1796930675}`, `secondary: null`, `rateLimitReachedType: null`, `credits: {"balance":"0","hasCredits":false,"unlimited":false}`. Also `rateLimitsByLimitId`, `rateLimitResetCredits`, `ordinaryUsageAllowed`, `accountId`. |
 | Stored API key | Error `-32600`, `chatgpt authentication required to read rate limits` |
 | No credential | Error `-32600`, `codex account authentication required to read rate limits` |
 
@@ -887,7 +887,7 @@ Claude Code:
 
 | State | How the driver detects it | What the app tells the user |
 | --- | --- | --- |
-| Logged in to a subscription | `claude auth status --json`: exit 0, `authMethod: "claude.ai"`, `subscriptionType` present. Then `initialize`: `account.subscriptionType` present, no `apiKeySource`, no `tokenSource`. | The route is the subscription. Show the plan and `loginExpiresAt`. |
+| Logged in to a subscription | `claude auth status --json`: exit 0, `authMethod: "claude.ai"`, `subscriptionType` present. Then `initialize`: `account.subscriptionType` present, no `apiKeySource`, no `tokenSource`. | The route is the subscription. The plan value is not needed. |
 | Login needed | `claude auth status --json`: exit 1, `loggedIn: false`, with the key variables removed. Or a `result` with `is_error: true` and `Not logged in`, `Login expired` or `Login reached its time limit`. | "Claude Code needs a login. Run `claude auth login` in a terminal, then retry." Do not start a turn. |
 | No subscription login, API key present | Status with the variables removed: `loggedIn: false`. Status with the user's environment: `authMethod: "api_key"`, `"api_key_helper"`, `"oauth_token"` or `"third_party"`. | "No subscription login. An API key is available." The agent runs on the key only after the user selects that route. Show the route as API key. |
 | No subscription login, no API key | The two status calls give `loggedIn: false`. | An error: "Claude Code has no login and no API key. Run `claude auth login`." |
@@ -896,7 +896,7 @@ Codex:
 
 | State | How the driver detects it | What the app tells the user |
 | --- | --- | --- |
-| Logged in to a subscription | `account/read`: `account.type: "chatgpt"`. Or `codex login status`: exit 0, `Logged in using ChatGPT`. | The route is the subscription. Show `planType`. |
+| Logged in to a subscription | `account/read`: `account.type: "chatgpt"`. Or `codex login status`: exit 0, `Logged in using ChatGPT`. | The route is the subscription. The plan value is not needed. |
 | Login needed | `account/read`: `account: null` with `requiresOpenaiAuth: true`. Or `codex login status`: exit 1. Or a turn error with `httpStatusCode: 401`. | "Codex needs a login. Run `codex login` in a terminal, then retry." Or the app starts `account/login/start`. Do not start a turn. |
 | No subscription login, API key present | `account/read`: `account.type: "apiKey"` (a stored key). Or `account: null` and `CODEX_API_KEY` is in the user's environment (`codex exec` only). | "No subscription login. An API key is available." The agent runs on the key only after the user selects that route. Show the route as API key. |
 | No subscription login, no API key | `account: null` and no `CODEX_API_KEY` in the user's environment. | An error: "Codex has no login and no API key. Run `codex login`." |
