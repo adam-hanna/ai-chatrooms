@@ -1,0 +1,1148 @@
+# Engineering design for M1
+
+This document fixes the contracts that the M1 code is built on. It covers only what the PRD leaves open. Read the PRD first (`docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md`), then "Summary for the drivers" in `docs/drivers.md`.
+
+Many agents build M1 in parallel, each from one issue. Thus the code blocks below are the contract. The issue "Core contracts" (wave 0) puts them in the repository, and it creates each source file of the module map as a stub, so that the module tree and `Cargo.toml` are complete. After that, an issue changes a contract only with a change to this document in the same PR, and it edits only the files that it owns.
+
+The M1 issues are #56 to #76. Issue #27 has the wave plan with the files that each issue owns.
+
+Rules for a reader who builds from this document:
+
+- Where this document and the PRD differ, section 10 lists the difference, and the PRD is corrected in the same PR.
+- A code block gives names, fields and signatures. Derives, doc comments and private helpers are the work of the issue.
+- Items with the mark "M3" or "M2" exist in the types. M1 code does not implement them.
+
+## 1. Module map and ownership
+
+```
+src-tauri/
+  migrations/           SQL migrations. Never edit a committed file.
+  templates/            protocol_card.txt, first_turn.txt
+  src/
+    model/              IDs, rows, enums, UI payload types. No logic. Imports nothing from the crate.
+    store/              The only module that holds SQL.
+    hub/                Rooms, members, message log, routing, deliveries. One actor.
+    supervisor/         One actor for each agent member. State machine, turn queue.
+    drivers/            The driver trait, FakeDriver, claude/, codex/.
+    bus_mcp/            Bus MCP server: tokens, tools, HTTP transport.
+    cli_env/            Login-shell probe, agent environment, CLI discovery, flag check, provider status.
+    process/            Start and stop of child processes. All platform-specific process code.
+    commands.rs         Tauri commands. Thin: one call to a handle or to a store read.
+    events.rs           UiEvent, EventSink, and the Tauri implementation of the sink.
+    state.rs            Core: the composition root. Startup, recovery, shutdown.
+    error.rs            Error and CommandError (from the scaffold).
+  tests/                Integration tests, the property test, live tests, fixtures.
+src/
+  bindings/             Generated TypeScript types. Never edit by hand.
+  core/                 Typed wrappers for commands and events.
+  state/                The reducer and the store hook. Pure functions.
+  features/             setup/, timeline/, composer/, members/. React components.
+```
+
+| Module | Owns | May import | Must not know |
+| --- | --- | --- | --- |
+| `model` | Shared types | Nothing from the crate | Anything about SQL, Tauri or a provider |
+| `store` | The connection pools, each SQL statement, row mapping | `model`, `process::ProcessIdentity` | Routing rules, drivers |
+| `hub` | All writes to `rooms`, `members`, `messages`, `deliveries` | `model`, `store`, `events::EventSink` | Provider names, drivers, the supervisor types (it sees only the trait `SupervisorLink`) |
+| `supervisor` | The driver of each member, member state, turns. Writes `sessions`, `turns`, `turn_events` | `model`, `store`, `hub::HubHandle`, `drivers` (the traits only), `cli_env::ProviderService`, `bus_mcp::BusEndpoints`, `events::EventSink` | Provider names, CLI flags, protocol messages |
+| `drivers` | Each vendor protocol, each child process of a CLI | `model`, `process`, `cli_env` (types only) | The hub, the store, the UI |
+| `bus_mcp` | Tokens, the tool schemas, the HTTP server | `model`, `store` (reads only), `hub::HubHandle` | Drivers, provider names |
+| `cli_env` | The environment of each agent process, the path of each CLI, the provider status | `model`, `process`, `drivers::DriverFactory` (the trait only) | Provider names. They come from `ProviderDescriptor`. |
+| `process` | Spawn, stop, the record of each child, the startup sweep. Writes `child_processes` | `model`, `store` | What the child is |
+| `commands`, `events` | The UI boundary | Handles of all modules | Nothing durable. No logic. |
+| `src/` (UI) | Rendering and user input | `src/bindings`, `src/core` | Any state that the core does not send |
+
+Hard rules:
+
+- The strings `claude` and `codex` do not occur in `hub/`, `supervisor/`, `bus_mcp/`, `store/` or `model/`. A provider is a `ProviderId` value that comes from the database or from a `ProviderDescriptor`. The test `tests/architecture.rs` reads the source files and fails on a hit.
+- `unsafe` and `cfg(target_os)` are permitted only in `process/platform.rs`, with `#[allow(unsafe_code)]` on each function. The crate lint changes from `forbid` to `deny`.
+- No `sqlx::query!` macro. Use `sqlx::query` and `sqlx::query_as` with hand-written row mapping. The build needs no database.
+
+## 2. Shared types
+
+### 2.1 IDs and enums (`model/`)
+
+Each ID is a newtype of `String` with `#[serde(transparent)]`. The core makes `RoomId`, `MemberId`, `SessionRowId` and `InputId` as UUID v7 text. A driver makes or reports `SessionId` (the vendor session), `TurnId` and `PermissionId`. A `TurnId` is unique in the database: each driver returns a UUID.
+
+```rust
+pub struct RoomId(pub String);      pub struct MemberId(pub String);
+pub struct SessionRowId(pub String); pub struct SessionId(pub String);
+pub struct TurnId(pub String);      pub struct InputId(pub String);
+pub struct PermissionId(pub String); pub struct ProviderId(pub String);
+pub type Seq = i64;                  // 1, 2, 3, ... in one room
+pub type UnixMillis = i64;
+
+pub enum RoomState     { Running, Paused, Closed }
+pub enum MemberKind    { Agent, Human, External }
+pub enum MemberState   { Starting, Idle, Running, NeedsApproval, Compacting, Held, Error, Stopped }
+pub enum MessageKind   { Message, Task, Result, Question, Fyi, System }
+pub enum RoutingState  { Addressed, NeedsRouting, Routed, Dismissed, StoredOnly }
+pub enum DeliveryState { Pending, InTurn, Done, Failed }
+pub enum Effort        { Low, Medium, High, Max }
+pub enum PermissionPreset { Ask, EditWorktree, FullAuto }
+pub enum LaunchEnv     { Native }
+pub enum Route         { Subscription, ApiKey }
+pub enum SessionOrigin { Started, Adopted, Restarted }
+pub enum MemberErrorKind { LoginNeeded, ProviderNotFound, StartCheckFailed, ProcessExited, Other }
+```
+
+Each enum has `#[serde(rename_all = "snake_case")]`, `fn as_str(&self) -> &'static str` and `FromStr`. The store writes `as_str()`. The same text goes to the UI.
+
+```rust
+pub struct Room {
+    pub id: RoomId, pub name: String, pub brief: String,
+    pub repo_path: Option<String>, pub state: RoomState,
+    pub next_seq: Seq, pub created_at: UnixMillis,
+}
+
+pub struct Member {
+    pub id: MemberId, pub room_id: RoomId, pub name: String,
+    pub kind: MemberKind, pub role: String, pub is_moderator: bool,
+    pub provider: Option<ProviderId>, pub model: Option<String>, pub effort: Option<Effort>,
+    pub prompt: String, pub permission_preset: Option<PermissionPreset>,
+    pub launch_env: LaunchEnv, pub cwd: Option<String>,
+    pub status: MemberStatus, pub joined_seq: Seq, pub removed_at: Option<UnixMillis>,
+}
+
+/// The state of a member with the facts that the UI shows beside it.
+pub struct MemberStatus {
+    pub state: MemberState,
+    pub error: Option<MemberError>,   // set only when state is Error
+    pub route: Option<Route>,         // from SessionReady
+}
+pub struct MemberError { pub kind: MemberErrorKind, pub message: String }
+
+pub struct Message {
+    pub room_id: RoomId, pub seq: Seq, pub from: MemberId,
+    pub to: Vec<MemberId>,            // after the expansion of "all"
+    pub kind: MessageKind, pub body: String, pub reply_to: Option<Seq>,
+    pub depth: u32, pub urgent: bool, pub routing_state: RoutingState,
+    pub sent_in_turn: Option<TurnId>, pub created_at: UnixMillis,
+}
+
+pub struct Delivery {
+    pub room_id: RoomId, pub seq: Seq, pub recipient: MemberId,
+    pub state: DeliveryState, pub attempts: u32,
+    pub input_id: Option<InputId>,    // the turn input that carries it
+    pub turn_id: Option<TurnId>,      // set when the turn completes
+}
+```
+
+Limits (constants in `model`): `MAX_BODY_BYTES = 32 * 1024`, `MAX_DELIVERY_ATTEMPTS = 3`, `MAX_NAME_LEN = 24`. A member name matches `[a-z0-9-]{1,24}`. The name `all` is reserved.
+
+### 2.2 The driver contract (`drivers/mod.rs`)
+
+The trait is the corrected sketch of PRD 6.1 with three changes (section 10, items 1 to 3). It uses the `async-trait` crate, so `Box<dyn AgentDriver>` is object safe and each future is `Send`.
+
+```rust
+pub type DriverResult<T> = Result<T, DriverError>;
+
+#[async_trait]
+pub trait AgentDriver: Send {
+    fn capabilities(&self) -> Capabilities;
+    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>>;
+    async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId>;
+    async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()>;
+    async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>>;
+    async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId>;
+    async fn steer(&mut self, input: TurnInput) -> DriverResult<()>;
+    async fn interrupt(&mut self) -> DriverResult<()>;
+    async fn compact(&mut self, keep: Option<String>) -> DriverResult<()>;
+    async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()>;
+    async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()>;
+    async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()>;
+    async fn shutdown(&mut self) -> DriverResult<()>;
+}
+
+/// One for each provider. Lives as long as the core.
+#[async_trait]
+pub trait DriverFactory: Send + Sync {
+    fn descriptor(&self) -> &ProviderDescriptor;
+    /// The no-turn check of PRD 5 (d). `env` has no route variable.
+    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState;
+    /// Makes the driver of one member. It starts no session.
+    async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>>;
+}
+
+pub struct ProviderDescriptor {
+    pub id: ProviderId,
+    pub display_name: &'static str,
+    pub executable_name: &'static str,
+    pub version_args: &'static [&'static str],
+    pub help_args: &'static [&'static str],
+    pub required_flags: &'static [&'static str],   // each flag that the driver passes
+    pub undeclared_flags: &'static [&'static str], // work, but are not in --help (PRD 13)
+    pub route_variables: &'static [&'static str],  // docs/drivers.md, "Variables to remove"
+    pub login_command: &'static str,
+}
+
+pub struct DriverContext {
+    pub member: MemberId,
+    pub executable: PathBuf,              // full path, from cli_env
+    pub env: Arc<AgentEnv>,               // section 6
+    pub spawner: Arc<dyn ProcessSpawner>, // section 4.5
+    pub scratch_dir: PathBuf,             // mode 0700, owned by the app, one for each member
+    pub events: mpsc::Sender<DriverEvent>,
+}
+
+pub struct LaunchConfig {
+    pub launch_env: LaunchEnv,
+    pub cwd: PathBuf,
+    pub model: Option<String>,            // None: the default of the CLI
+    pub effort: Option<Effort>,           // None: the default of the CLI
+    pub instructions: String,             // protocol card, brief, agent prompt
+    pub bus_url: BusUrl,                  // holds the member token
+    pub permission_preset: PermissionPreset,
+}
+
+pub struct TurnInput { pub id: InputId, pub text: String }
+
+pub struct Capabilities {
+    pub resume: bool, pub list_sessions: bool, pub steer: bool,
+    pub compact: bool, pub compact_keep: bool, pub set_model_live: bool,
+    pub effort_levels: Vec<Effort>,
+    pub reports_context_usage: bool, pub permission_requests: bool,
+}
+pub struct ModelInfo { pub id: String, pub display_name: String, pub is_default: bool, pub effort_levels: Vec<Effort> }
+pub struct SessionSummary { pub id: SessionId, pub first_prompt: String, pub cwd: PathBuf, pub last_active: UnixMillis }
+
+pub enum Decision { Allow, Deny { reason: Option<String> } }
+pub enum StopReason { Completed, Interrupted, Failed }
+pub enum CompactionCause { Requested, Provider }
+pub enum ErrorKind { LoginNeeded, Other }
+pub enum CredentialState { Subscription, LoginNeeded, ApiKey, NoCredential, Unknown }
+
+pub enum DriverEvent {
+    SessionReady { session_id: SessionId, route: Route },
+    TurnStarted { turn_id: TurnId },
+    TextDelta { text: String },
+    ToolCall { id: String, name: String, input: serde_json::Value },
+    ToolResult { id: String, ok: bool, summary: String },
+    PermissionRequest { id: PermissionId, tool: String, input: serde_json::Value },
+    PermissionClosed { id: PermissionId },
+    Usage { context_tokens: u64, context_window: Option<u64>, input: u64, output: u64 },
+    TurnCompleted { turn_id: TurnId, stop: StopReason, inputs: Vec<InputId> },
+    Compacted { cause: CompactionCause, before_tokens: Option<u64> },
+    Error { message: String, kind: ErrorKind, recoverable: bool },
+    Exited { code: Option<i32> },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DriverError {
+    #[error("the driver does not support {0}")]          Unsupported(&'static str),
+    #[error("login needed: {0}")]                          LoginNeeded(String),
+    #[error("start check failed: {check}: {message}")]     StartCheck { check: StartCheck, message: String },
+    #[error("configuration not valid: {0}")]               InvalidConfig(String),
+    #[error("no session")]                                 NoSession,
+    #[error("unknown session {0}")]                        UnknownSession(String),
+    #[error("a turn runs")]                                TurnRunning,
+    #[error("protocol error: {0}")]                        Protocol(String),
+    #[error("the CLI did not answer in {0:?}")]            Timeout(Duration),
+    #[error("the process exited (code {code:?})")]         Exited { code: Option<i32> },
+    #[error("process error: {0}")]                         Process(#[from] ProcessError),
+}
+pub enum StartCheck { Route, BusConnection, McpIsolation }
+
+/// A URL that holds a member token. `Debug` and `Display` print `<bus url>`.
+pub struct BusUrl(String);
+impl BusUrl { pub fn expose(&self) -> &str; }
+```
+
+Rules of the contract. PRD 6.1 has the rules for each provider. These rules are for both sides:
+
+- **Events flow on one bounded channel** (`mpsc::channel(256)`). The supervisor makes the channel and gives the sender to `DriverFactory::create`. The trait has no `events()` method. The driver sends events in the order in which the CLI produced them.
+- **Backpressure.** The reader task of a driver awaits `send`. When the supervisor is slow, the reader stops, and the pipe of the CLI fills. No event is dropped.
+- **The supervisor drains events while a driver call is pending.** It runs each call in a `select!` with `recv()` of the channel. A driver method can thus send events before it returns.
+- **Each started turn ends one time.** After `TurnStarted`, the driver sends one `TurnCompleted` for that turn, or `Exited`. `Exited` is the last event of a driver. After it the supervisor drops the driver and makes a new one.
+- **`start` and `resume` return after the three checks** of PRD 6.1 (route, bus connection, MCP isolation). They send `SessionReady` before they return. A failed check is `DriverError::StartCheck`. A logged-out CLI is `DriverError::LoginNeeded`.
+- **`prompt` returns when the CLI has the input.** It returns `TurnRunning` if a turn runs. The supervisor never causes this error. It is a guard.
+- **`shutdown` is graceful and has a limit.** It calls `ChildControl::stop`, which is the stop procedure of section 4.5. It is safe to call two times.
+- **A model that is not in `list_models` is `InvalidConfig`** at `start` and `resume`. A driver sends only values from its list (PRD 6.3).
+- **Logging.** A driver logs CLI output only at debug level, and never the outputs of "Never log" in `docs/drivers.md`. `AgentEnv` and `BusUrl` have no `Debug` output of their values.
+
+One `codex app-server` process serves all Codex members (PRD D11). The factory owns that process. Each driver is one thread on it. When the process exits, the factory sends `Exited` to each driver. The next `create` starts a new process.
+
+What M1 implements:
+
+| Item | M1 | Later |
+| --- | --- | --- |
+| `capabilities`, `list_models`, `start`, `resume`, `prompt`, `shutdown` | Both drivers, and `FakeDriver` | |
+| `interrupt`, `steer`, `compact`, `answer_permission`, `set_model`, `set_permission_preset`, `list_sessions` | Return `Unsupported` in the two real drivers. `FakeDriver` implements `interrupt` and `steer`. | M3 |
+| `Capabilities` | Each driver reports what its code does in M1: `resume` and `reports_context_usage` are `true`, the others are `false`. | M3 sets the tested values of PRD 6.1 |
+| Events | `SessionReady`, `TurnStarted`, `TextDelta`, `ToolCall`, `ToolResult`, `Usage`, `TurnCompleted`, `Error`, `Exited`. A provider-initiated `Compacted` is sent and the supervisor only logs it. | `PermissionRequest`, `PermissionClosed` in M3 |
+| `PermissionPreset` | `FullAuto` only. `start` with a different preset returns `Unsupported`. | M3 |
+
+**Interim rule for M1 (decided).** M1 has no approvals tray. Thus each agent runs on Full auto. The hub writes `full_auto` to `members.permission_preset`, the UI shows the Full auto warning badge on each agent, and `LaunchConfig` carries the preset. M3 adds the other presets and the tray, with no change to the trait. The default preset of the product stays "Edit in worktree" (PRD 6.4).
+
+**Interim rule for M1 (from issue #25).** A member starts only when its provider is in the state `Subscription`. The API-key fallback of PRD 5 (e) is M4.
+
+## 3. Store
+
+### 3.1 The first real migration
+
+`migrations/0002_m1_core.sql` creates these tables. Each table has all the columns of PRD 10, so that M2 and M3 need few `ALTER TABLE` steps. Columns that M1 does not write keep their default or `NULL`.
+
+| Table | Writer | Columns added to PRD 10 | M1 notes |
+| --- | --- | --- | --- |
+| `rooms` | hub | none | `settings_json` is `{}` |
+| `members` | hub | `status_json TEXT NOT NULL DEFAULT '{}'` (`error` and `route` of `MemberStatus`) | `permission_preset` is `full_auto` for an agent. `token_hash` stays `NULL` (section 5.1). |
+| `messages` | hub | none | |
+| `deliveries` | hub | `input_id TEXT` | |
+| `sessions` | supervisor | `route TEXT` | A row is written at the first `TurnStarted` (PRD 6.1). |
+| `turns` | supervisor | none | `trigger` is `start` or `delivery` |
+| `turn_events` | supervisor | none | Text deltas are joined before the write |
+| `child_processes` | process | New table | Section 4.5 |
+
+```sql
+CREATE TABLE child_processes (
+  id            TEXT PRIMARY KEY,
+  owner         TEXT NOT NULL,     -- a member id, or 'provider:<provider id>' for a shared process
+  marker        TEXT NOT NULL,     -- random, also in the environment of the child
+  pid           INTEGER,           -- NULL between the marker write and the start
+  pgid          INTEGER,
+  started_at_us INTEGER,           -- start time of the process from the OS, microseconds
+  executable    TEXT,              -- for the log only. It is not a part of the identity check.
+  descendants_json TEXT NOT NULL DEFAULT '[]',  -- [{pid, started_at_us}], written during a turn
+  recorded_at   INTEGER NOT NULL,
+  ended_at      INTEGER,           -- NULL while the child lives, and after a crash of the core
+  end_reason    TEXT               -- exited | stopped | swept
+);
+```
+
+Tables that wait: `routing_decisions`, `room_events`, `templates` (M2), `approvals` (M3). The key-value table `app_meta` of the scaffold holds settings such as `cli.path.<provider id>` and the heartbeat time.
+
+### 3.2 One writer
+
+SQLite has one writer at a time. The store makes this structural:
+
+- `Store` has two pools. The **write pool** has one connection. The **read pool** has four. A write never gets `SQLITE_BUSY`.
+- Each write to `rooms`, `members`, `messages` and `deliveries` is a method of `HubWriter`. `Store::take_hub_writer` returns the value one time. A second call returns `StoreError::HubWriterTaken`. `HubWriter` is not `Clone`, and each method takes `&mut self`. Only the hub task holds it.
+- `SupervisorStore` and `ProcessLog` are `Clone`. They write only their own tables.
+- `tests/architecture.rs` fails if an `INSERT`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`.
+
+### 3.3 The store API
+
+Each method is one transaction. `StoreResult<T>` is `Result<T, StoreError>`.
+
+```rust
+impl Store {
+    pub async fn open(path: &Path) -> Result<Self>;                    // scaffold
+    pub fn take_hub_writer(&self) -> StoreResult<HubWriter>;
+    pub fn supervisor(&self) -> SupervisorStore;
+    pub fn process_log(&self) -> ProcessLog;
+
+    // Reads. Any task can call them.
+    pub async fn rooms(&self) -> StoreResult<Vec<Room>>;
+    pub async fn room(&self, id: &RoomId) -> StoreResult<Option<Room>>;
+    pub async fn members(&self, room: &RoomId) -> StoreResult<Vec<Member>>;
+    pub async fn member(&self, id: &MemberId) -> StoreResult<Option<Member>>;
+    /// Messages with `seq > after`, in order. `after: None` gives the last `limit` messages.
+    pub async fn messages(&self, room: &RoomId, after: Option<Seq>, limit: u32,
+                          from: Option<&MemberId>) -> StoreResult<Vec<Message>>;
+    pub async fn deliveries(&self, room: &RoomId, seq: Seq) -> StoreResult<Vec<Delivery>>;
+    pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>>;
+    pub async fn setting(&self, key: &str) -> StoreResult<Option<String>>;
+}
+
+impl HubWriter {
+    /// Startup. Each delivery in `in_turn` goes to `pending` with `attempts + 1`,
+    /// or to `failed` at `MAX_DELIVERY_ATTEMPTS`. Each agent member of a room that
+    /// is not closed gets the state `starting`.
+    pub async fn recover(&mut self) -> StoreResult<RecoveryReport>;
+    pub async fn create_room(&mut self, room: &Room, members: &[Member]) -> StoreResult<()>;
+    /// Reads and increments `rooms.next_seq`, inserts the message and one `pending`
+    /// delivery for each recipient. One transaction.
+    pub async fn append_message(&mut self, draft: &NewMessage, recipients: &[MemberId])
+        -> StoreResult<Message>;
+    /// Sets each `pending` delivery of the member to `in_turn` with this input.
+    /// Returns the deliveries with their messages, in `seq` order.
+    pub async fn claim_deliveries(&mut self, member: &MemberId, input: &InputId)
+        -> StoreResult<Vec<(Delivery, Message)>>;
+    pub async fn finish_inputs(&mut self, member: &MemberId, inputs: &[InputId],
+                               turn: Option<&TurnId>, outcome: InputOutcome)
+        -> StoreResult<Vec<Delivery>>;
+    pub async fn set_member_status(&mut self, member: &MemberId, status: &MemberStatus)
+        -> StoreResult<()>;
+}
+
+pub enum InputOutcome { Done, Retry { count_attempt: bool } }
+pub struct NewMessage {
+    pub room_id: RoomId, pub from: MemberId, pub to: Vec<MemberId>, pub kind: MessageKind,
+    pub body: String, pub reply_to: Option<Seq>, pub depth: u32, pub urgent: bool,
+    pub routing_state: RoutingState, pub sent_in_turn: Option<TurnId>,
+}
+pub struct RecoveryReport { pub reset_to_pending: u32, pub failed: u32 }
+
+impl SupervisorStore {
+    pub async fn open_session(&self, member: &MemberId, vendor: &SessionId,
+                              origin: SessionOrigin, route: Route) -> StoreResult<SessionRowId>;
+    pub async fn open_session_of(&self, member: &MemberId) -> StoreResult<Option<SessionRow>>;
+    pub async fn end_session(&self, id: &SessionRowId) -> StoreResult<()>;
+    pub async fn begin_turn(&self, turn: &NewTurn) -> StoreResult<()>;
+    pub async fn end_turn(&self, turn: &TurnId, stop: StopReason, usage: Option<&TurnUsage>)
+        -> StoreResult<()>;
+    pub async fn append_turn_event(&self, turn: &TurnId, idx: u32, kind: TurnEventKind,
+                                   payload: &serde_json::Value) -> StoreResult<()>;
+    /// Startup. Each turn in `running` goes to `interrupted`.
+    pub async fn close_open_turns(&self) -> StoreResult<u32>;
+}
+
+impl ProcessLog {
+    pub async fn record_spawning(&self, owner: &str, marker: &str) -> StoreResult<String>;
+    pub async fn record_started(&self, id: &str, pid: u32, pgid: u32, started_at_us: i64,
+                                executable: &str) -> StoreResult<()>;
+    pub async fn record_descendants(&self, id: &str, descendants: &[ProcessIdentity]) -> StoreResult<()>;
+    pub async fn record_ended(&self, id: &str, reason: EndReason) -> StoreResult<()>;
+    pub async fn open_children(&self) -> StoreResult<Vec<ChildRow>>;
+    pub async fn heartbeat(&self, now: UnixMillis) -> StoreResult<()>;
+    pub async fn last_heartbeat(&self) -> StoreResult<Option<UnixMillis>>;
+}
+```
+
+`rooms.next_seq` is read and incremented in the transaction that inserts the message. A failed transaction leaves it as it was. This, with the one hub task, gives a `seq` with no gaps.
+
+## 4. Actors and channels
+
+```
+ UI (webview)
+   |  Tauri commands                         ^ Tauri events
+   v                                         |
+ commands.rs ---------------------------> EventSink <----------------+
+   |        \                                ^                      |
+   | reads   \ HubCommand (mpsc 256)         | UiEvent              | UiEvent
+   v          v                              |                      |
+ Store <--- Hub actor (one task, HubWriter) -+                      |
+   ^          |  ^                                                  |
+   |          |  | HubCommand: claim, finish, status                |
+   |  SupervisorLink (wake, member_added: never blocks)             |
+   |          v  |                                                  |
+   |        Supervisor manager --- MemberCommand (mpsc 32) --> Member actor (one for each agent)
+   |                                                           |   ^
+   |  sessions, turns, turn_events                             |   | DriverEvent (mpsc 256)
+   +-----------------------------------------------------------+   |
+                                                 AgentDriver calls v   |
+ Bus MCP server (axum, rmcp) -- HubCommand::Post --> Hub      Driver tasks (reader, writer)
+        ^                                                          |  stdin, stdout
+        +------------------- HTTP on 127.0.0.1 ------------------ CLI process
+```
+
+No cycle of waits exists. The hub waits only for the store. The member actors and the bus wait for the hub. The hub signals the supervisor through `SupervisorLink`, which never blocks.
+
+### 4.1 Hub (`hub/mod.rs`)
+
+```rust
+pub type Reply<T> = oneshot::Sender<Result<T, HubError>>;
+
+pub enum HubCommand {
+    CreateRoom { spec: NewRoom, reply: Reply<RoomSnapshot> },
+    Post { origin: PostOrigin, draft: MessageDraft, reply: Reply<PostReceipt> },
+    ClaimDeliveries { member: MemberId, input: InputId, reply: Reply<Option<TurnBatch>> },
+    FinishInputs { member: MemberId, inputs: Vec<InputId>, turn: Option<TurnId>,
+                   outcome: InputOutcome, reply: Reply<()> },
+    SetMemberStatus { member: MemberId, status: MemberStatus, reply: Reply<()> },
+    Shutdown { reply: oneshot::Sender<()> },
+}
+
+/// Who sends. The bus derives `Member` from the token. The UI command gives `Human`.
+pub enum PostOrigin { Human { room: RoomId }, Member(MemberId) }
+
+/// What the supervisor needs to write one turn input (PRD 7.4).
+pub struct TurnBatch {
+    pub room_name: String,
+    pub recipient_name: String,
+    pub items: Vec<TurnItem>,                 // in seq order
+    pub roster: Option<Vec<RosterEntry>>,     // Some only when the roster changed. M1: always None.
+}
+pub struct TurnItem {
+    pub seq: Seq, pub from_name: String, pub from_kind: MemberKind,
+    pub kind: MessageKind, pub reply_to: Option<Seq>, pub body: String,
+}
+pub struct RosterEntry { pub name: String, pub role: String, pub kind: MemberKind }
+
+/// The link from the hub to the supervisor. Each method returns at once.
+pub trait SupervisorLink: Send + Sync {
+    /// A new agent member exists in a running room.
+    fn member_added(&self, member: MemberId);
+    /// The member can have pending deliveries.
+    fn wake(&self, member: MemberId);
+}
+
+#[derive(Clone)]
+pub struct HubHandle { tx: mpsc::Sender<HubCommand> }
+impl HubHandle {
+    pub async fn create_room(&self, spec: NewRoom) -> Result<RoomSnapshot, HubError>;
+    pub async fn post(&self, origin: PostOrigin, draft: MessageDraft) -> Result<PostReceipt, HubError>;
+    pub async fn claim_deliveries(&self, member: MemberId, input: InputId) -> Result<Option<TurnBatch>, HubError>;
+    pub async fn finish_inputs(&self, member: MemberId, inputs: Vec<InputId>, turn: Option<TurnId>,
+                               outcome: InputOutcome) -> Result<(), HubError>;
+    pub async fn set_member_status(&self, member: MemberId, status: MemberStatus) -> Result<(), HubError>;
+    pub async fn shutdown(&self);
+}
+
+pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
+                 events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
+```
+
+The hub task owns the `HubWriter` and a small cache (rooms, members by name, the depths of the open inputs of each member). `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
+
+1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
+2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
+3. Compute `depth`: 0 for the human. For an agent: 1 plus the highest depth of the messages that its deliveries in `in_turn` carry. With no such delivery, 1. M1 leaves `sent_in_turn` empty: the hub does not know the turn ID while the turn runs, and nothing in M1 reads the column.
+4. `append_message`: the message and its deliveries, in one transaction.
+5. Answer the caller. Emit `UiEvent::MessageAppended` and `UiEvent::MemberChanged` for each recipient (the pending count). Call `link.wake` for each recipient.
+
+Step 4 comes before step 5. This is the rule "a message is committed before any delivery for it is attempted".
+
+`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake`.
+
+### 4.2 Supervisor (`supervisor/mod.rs`)
+
+```rust
+pub enum SupervisorCommand {
+    MemberAdded(MemberId),
+    Wake(MemberId),
+    Retry { member: MemberId, reply: oneshot::Sender<Result<(), SupervisorError>> },
+    Shutdown { reply: oneshot::Sender<()> },
+}
+
+/// The inbox of one member actor.
+pub enum MemberCommand { Wake, Retry, Shutdown { reply: oneshot::Sender<()> } }
+
+#[derive(Clone)]
+pub struct SupervisorHandle { tx: mpsc::UnboundedSender<SupervisorCommand> }
+impl SupervisorLink for SupervisorHandle { /* sends MemberAdded and Wake */ }
+impl SupervisorHandle {
+    pub async fn retry(&self, member: MemberId) -> Result<(), SupervisorError>;
+    pub async fn shutdown(&self);
+}
+
+pub struct SupervisorDeps {
+    pub store: Store,
+    pub hub: HubHandle,
+    pub providers: Arc<ProviderService>,      // section 6
+    pub bus: Arc<dyn BusEndpoints>,           // section 5.1
+    pub spawner: Arc<dyn ProcessSpawner>,
+    pub events: Arc<dyn EventSink>,
+    pub scratch_root: PathBuf,
+}
+/// Makes the channel first, so that the hub can get the link before the manager runs.
+pub fn supervisor_channel() -> (SupervisorHandle, mpsc::UnboundedReceiver<SupervisorCommand>);
+pub fn spawn_supervisor(rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: SupervisorDeps)
+    -> JoinHandle<()>;                                                   // supervisor/manager.rs
+```
+
+The **manager** owns a map from `MemberId` to the inbox of a member actor. It starts an actor on `MemberAdded`, and at startup for each agent member of a running room. The command channel is unbounded because each command is a small signal and the hub must never wait for it. The manager sends a `Wake` to a member inbox with `try_send`: a full inbox already holds a wake.
+
+A **member actor** owns one `Box<dyn AgentDriver>`, the receiver of its events, and its state machine. It is the only code that calls that driver. Its loop is a `select!` over the inbox and the driver events.
+
+The state machine is a pure function in `supervisor/machine.rs`. The actor (`supervisor/actor.rs`) does the effects:
+
+```rust
+pub fn step(machine: &mut Machine, input: Input) -> Vec<Effect>;
+
+pub enum Input {
+    Command(MemberCommand),
+    Driver(DriverEvent),
+    Started(DriverResult<SessionId>),         // result of start
+    Resumed(DriverResult<()>),                // result of resume
+    Prompted(InputId, DriverResult<TurnId>),  // result of prompt
+    Claimed(InputId, Option<TurnBatch>),      // answer of the hub
+}
+pub enum Effect {
+    Start, Resume(SessionId), PromptFirstTurn(InputId), Claim(InputId),
+    Prompt(InputId, TurnBatch), FinishInputs { inputs: Vec<InputId>, turn: Option<TurnId>, outcome: InputOutcome },
+    SetStatus(MemberStatus), OpenSession { vendor: SessionId, route: Route },
+    BeginTurn { turn: TurnId, input: InputId }, EndTurn { turn: TurnId, stop: StopReason },
+    Transcript(TranscriptItem), DropDriver, Log(String),
+}
+```
+
+The M1 transitions:
+
+| State | Input | Next state | Effects |
+| --- | --- | --- | --- |
+| (new), no open session row | actor starts | `starting` | `Start` |
+| (new), open session row | actor starts | `starting` | `Resume` |
+| `starting` | `SessionReady` after `start` | `starting` | `PromptFirstTurn` |
+| `starting` | first `TurnStarted` | `starting` | `OpenSession`, `BeginTurn` |
+| `starting` | `TurnCompleted` of the first turn | `idle` | `EndTurn`, `Claim` |
+| `starting` | `SessionReady` after `resume` | `idle` | `Claim` |
+| `idle` | `Wake` | `idle` | `Claim` |
+| `idle` | `Claimed(Some(batch))` | `running` | `Prompt`, then `BeginTurn` on `TurnStarted` |
+| `idle` | `Claimed(None)` | `idle` | none |
+| `running` | `TurnCompleted { Completed or Interrupted }` | `idle` | `EndTurn`, `FinishInputs(Done)`, `Claim` |
+| `running` | `TurnCompleted { Failed }` | `idle`, or `error` after a login error | `EndTurn`, `FinishInputs(Retry, count)` |
+| `running` | `Wake` | `running` | none. The deliveries wait. |
+| any | `Exited`, first time | `starting` | `FinishInputs(Retry, count)`, `DropDriver`, `Resume` (or `Start` with no session row) |
+| any | `Exited` or a failed `Resume` directly after an automatic resume | `error` | `SetStatus(Error)` |
+| any | `Error { LoginNeeded }` or `DriverError::LoginNeeded` | `error` (`LoginNeeded`) | `FinishInputs(Retry, no count)` |
+| `error` | `Retry` | `starting` | `Resume` or `Start` |
+| any | `Shutdown` | `stopped` | `FinishInputs(Retry, no count)`, driver `shutdown`, reply |
+
+One turn at a time: `Claim` and `Prompt` occur only in `idle`, and the member leaves `idle` before `prompt` is called. `needs_approval`, `compacting` and `held` are not reached in M1. A `ToolResult` after `TurnCompleted` is accepted and stored with the turn of its tool call (PRD 6.1).
+
+The actor builds the turn input from a `TurnBatch` with `supervisor/turn_input.rs`, in the exact shape of PRD 7.4. It builds the instruction text from `templates/protocol_card.txt` with `supervisor/card.rs`. The first turn text is `templates/first_turn.txt`.
+
+### 4.3 Driver events to the store and the UI
+
+For each `DriverEvent`, in the order of arrival, the member actor:
+
+1. Runs `step` and does the effects.
+2. Writes the transcript. It joins text deltas into one `text` event and writes it when a different event arrives or the turn ends. `ToolCall`, `ToolResult` and `Error` are one `turn_events` row each. `Usage` goes to the `turns` row at `EndTurn`.
+3. Emits `UiEvent::Activity`. It joins text deltas for at most 50 ms before an emit.
+
+The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview drops nothing in the core, because the UI reads state again with a command when it sees a gap (section 8).
+
+Order: the hub emits `MessageAppended` in `seq` order, after the commit, from one task. The actor of one member emits the activity of that member in order. No order exists between two members, and none is necessary.
+
+### 4.4 Sequences
+
+**A human message for an agent.** The room has the agents `impl` and `reviewer`.
+
+1. The UI calls `post_message` with `to: ["impl"]`. The command sends `HubCommand::Post { origin: Human }`.
+2. The hub checks, routes (rule 3), and commits message #1 with one `pending` delivery for `impl`.
+3. The hub answers `{seq: 1}`, emits `MessageAppended`, and calls `link.wake(impl)`.
+4. The actor of `impl` is `idle`. It makes an `InputId` and sends `ClaimDeliveries`.
+5. The hub sets the delivery to `in_turn` with that input and answers with the `TurnBatch`.
+6. The actor sets the status `running`, builds the turn input and calls `driver.prompt`.
+7. The driver writes the input to the CLI. `TurnStarted` arrives. The actor writes the `turns` row.
+8. The agent calls the bus tool `send` with `to: ["reviewer"]`. The CLI makes an HTTP request to the bus URL of `impl`.
+9. The bus resolves the token to the member `impl` and sends `HubCommand::Post { origin: Member(impl) }`.
+10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
+11. The actor of `reviewer` claims and starts its turn. Steps 4 to 7 run for `reviewer`, at the same time as the rest of the turn of `impl`.
+12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
+13. The actor sets the status `idle` and claims again. The answer is `None`.
+
+**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. `Core::start_with(CoreConfig)` takes the data directory, the driver factories and the event sink, so that a test gives fake providers. `Core::from_parts(CoreParts)` builds a core from handles, for tests of the commands. A step that fails stops the startup, but steps 4 and 5 only set a status.
+
+1. Open the store and run the migrations.
+2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
+3. `HubWriter::recover` and `SupervisorStore::close_open_turns`. No actor runs at this time.
+4. `ProviderService::start`: probe the login shell and build the agent environment.
+5. Its first `refresh`: discovery, flag check and credential state for each factory.
+6. Start the bus server on a free loopback port.
+7. Start the hub. Start the supervisor manager.
+8. The manager starts one actor for each agent member of each room in `running`. An actor with an open session row calls `resume`. An actor with none calls `start`.
+9. Each actor that reaches `idle` claims. The deliveries that step 3 reset go into a new turn.
+10. Send `core://ready`.
+
+The process of a killed core is gone, so each agent gets a new process, a new member token and a new bus URL at step 8. On Codex the agent sees the messages of a killed turn two times (PRD 7.4).
+
+**Shutdown.** Tauri calls `Core::shutdown` on exit. It has a limit of 5 s.
+
+1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted, calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
+2. `ProcessManager::stop_all` runs the stop procedure for each child that is still alive.
+3. The bus server stops. The hub handles its queue, then stops. The store closes.
+
+A quit in a turn thus loses the reply in progress, and no message.
+
+### 4.5 Process cleanup (`process/`)
+
+Spike #18 gives the mechanism (`docs/drivers.md`, "Process cleanup on macOS (#18)", "Recommendation"). No single part covers each exit path of the core, so the design has three parts: one stop procedure, a watchdog process, and a startup sweep. A kill of the process group alone is not sufficient: each CLI starts a tool command in a new session.
+
+Each agent process starts through one interface. A driver does not call `tokio::process::Command` itself. The short commands of `cli_env` (the probe shell, `--help`, `--version`, the credential check) are not agents: they run with a time limit and `kill_on_drop`, and the probe uses `platform::new_session`. All platform-specific code is in `process/platform.rs`: the process facts (`proc_pidinfo` on macOS, `/proc` on Linux), the signals, `setsid`, and the only `unsafe` blocks of the crate.
+
+```rust
+// process/mod.rs: what the drivers see
+#[async_trait]
+pub trait ProcessSpawner: Send + Sync {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError>;
+}
+pub struct ChildSpec {
+    pub owner: String,                    // a member id, or "provider:<provider id>"
+    pub program: PathBuf,                 // full path
+    pub args: Vec<OsString>,
+    pub env: Arc<AgentEnv>,
+    pub extra_env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub graceful: GracefulSignal,         // the driver decides it
+}
+pub enum GracefulSignal { Term, Int }
+pub struct ManagedChild {
+    pub stdin: ChildStdin, pub stdout: ChildStdout, pub stderr: ChildStderr,
+    pub control: ChildControl,
+}
+impl ChildControl {
+    pub fn pid(&self) -> u32;
+    pub async fn wait(&mut self) -> ExitInfo;
+    /// The stop procedure with the graceful step. `grace` is the wait of step 2.
+    pub async fn stop(&mut self, grace: Duration) -> ExitInfo;
+}
+
+pub struct ProcessManager { /* implements ProcessSpawner */ }
+impl ProcessManager {
+    /// Starts the watchdog, the heartbeat task and the descendant recorder.
+    pub async fn start(log: ProcessLog, app_executable: &Path) -> Result<Arc<Self>, ProcessError>;
+    /// Startup, before the first agent starts.
+    pub async fn sweep(&self) -> SweepReport;
+    /// Normal quit. The stop procedure for each live child, at the same time.
+    pub async fn stop_all(&self, grace: Duration);
+    /// Installs the panic hook and the handlers for SIGTERM, SIGINT and SIGHUP.
+    /// Each one runs `stop_all_blocking` and then lets the process exit.
+    pub fn install_exit_hooks(self: &Arc<Self>);
+    /// For the panic hook: no async code, no database write.
+    pub fn stop_all_blocking(&self, grace: Duration);
+}
+
+// process/platform.rs
+pub struct ProcessIdentity { pub pid: u32, pub started_at_us: i64 }
+pub struct ProcessFacts { pub pid: u32, pub ppid: u32, pub pgid: u32, pub started_at_us: i64 }
+pub enum IdentityCheck { Same, Gone, Reused }
+pub fn facts(pid: u32) -> Option<ProcessFacts>;           // a zombie counts as gone
+pub fn all_processes() -> Vec<ProcessFacts>;
+pub fn check(identity: &ProcessIdentity) -> IdentityCheck; // equality of the start time, no tolerance
+pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity>;
+/// Sends the signal only if `check` gives `Same`.
+pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool;
+/// Sends the signal to the group only if the leader passes `check` and leads `pgid`.
+pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool;
+pub fn new_session(command: &mut tokio::process::Command);  // setsid in the child
+
+// process/stop.rs: the one stop procedure. Blocking, with no allocation of a runtime.
+pub struct StopTarget {
+    pub leader: ProcessIdentity, pub pgid: u32,
+    pub recorded_descendants: Vec<ProcessIdentity>,
+}
+pub enum Graceful { No, Yes { signal: GracefulSignal, wait: Duration } }
+pub fn stop_tree(target: &StopTarget, graceful: Graceful) -> StopReport;
+
+// process/watchdog.rs
+/// `main` calls this first. If the hidden argument `--watchdog` is present, it runs
+/// the watchdog loop and returns `true`, and `main` then exits.
+pub fn run_if_requested() -> bool;
+pub struct WatchdogLink { /* the write end of the pipe */ }
+pub enum WatchdogEntry {            // one JSON line each, on the stdin of the watchdog
+    Started { id: String, target: StopTarget },
+    Descendants { id: String, descendants: Vec<ProcessIdentity> },
+    Ended { id: String },
+}
+impl WatchdogLink {
+    pub fn start(app_executable: &Path) -> Result<Self, ProcessError>;
+    pub fn send(&self, entry: &WatchdogEntry);
+}
+
+// process/sweep.rs
+pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
+```
+
+**The stop procedure** (`stop_tree`), the same code for each caller:
+
+1. Read the process tree of the agent and add the recorded descendants. Do this before the first signal.
+2. With `Graceful::Yes`: send the graceful signal and wait. The CLI then removes its own children. `Term` is graceful for the two CLIs. `Int` is not graceful for `codex app-server`.
+3. `SIGKILL` the process group, after the identity check of the leader.
+4. `SIGKILL` each process of step 1 that is still alive, each after its own identity check.
+
+| Exit path | Caller | Graceful step |
+| --- | --- | --- |
+| The supervisor stops or restarts one agent (`driver.shutdown`) | `ChildControl::stop` | Yes |
+| Normal quit, `SIGTERM`, `SIGINT`, `SIGHUP` | `stop_all`, or the signal handler | Yes, 3 s |
+| Panic | The panic hook, `stop_all_blocking` | Yes, 3 s |
+| Crash, `abort`, `SIGKILL`, Force Quit | The watchdog | No |
+| The watchdog was also dead | `sweep` at the next startup | No |
+
+**The record.** Before a start, the manager writes a `child_processes` row with a random marker and puts the marker in the variable `AICHATROOMS_CHILD_MARKER` of the child. Directly after the start it writes the pid, the process group and the start time, and sends `Started` to the watchdog. While a child lives, a task reads its process tree each 2 s and writes the list to `descendants_json` and to the watchdog. When the child ends under the control of the core, the manager writes `ended_at` and sends `Ended`. A task writes a heartbeat time to `app_meta` each 5 s.
+
+**The watchdog** is the app binary with the hidden argument `--watchdog`. The manager starts it one time, before the first agent, in a session of its own, with a pipe as its stdin. The write end has close-on-exec, so no agent holds a copy. The watchdog keeps the open entries in memory. It does not open the database. When the read returns end of file, the core is dead: the watchdog runs `stop_tree` with `Graceful::No` for each open entry and exits.
+
+**The startup sweep.** For each row with no `ended_at`:
+
+1. `check` the recorded pid and start time.
+2. `Reused`: send no signal to the pid and none to the group.
+3. `Same`: `stop_tree` with `Graceful::No`.
+4. `Gone`: kill each live process whose group is the recorded group and whose start time is not after the last heartbeat.
+5. In each case, kill each recorded descendant that passes its own check.
+6. Write `ended_at` with the reason `swept`.
+
+The driver gives the graceful step its best chance: the Codex driver closes stdin before `stop`, and each driver sets `ChildSpec.graceful`. Wave 0 ships `ProcessManager` with a plain body (a new process group, `kill_on_drop`, a group kill in `stop`, no watchdog, an empty sweep). The issue "Process cleanup" replaces the body. The spike did not test these points, so they are acceptance tests of that issue: the panic hook and the signal handlers on a tokio runtime, a Tauri core, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. The Linux code of `platform.rs` must compile. It was never built or run on Linux.
+
+## 5. Bus MCP server (`bus_mcp/`)
+
+### 5.1 Transport and identity
+
+- `axum` with the Streamable HTTP server of `rmcp`, on `127.0.0.1` and a random port. The server name is `room`.
+- The URL of a member is `http://127.0.0.1:<port>/mcp/<token>`. The token is 32 random bytes as 64 hex characters.
+- An axum layer reads the token from the path, resolves it, and puts the `MemberRef` in the request extensions. An unknown token gets `404` with an empty body. No CORS header. No tool has a sender parameter: `from` is always the member of the token.
+- The server answers each call with one JSON response. `send`, `members` and `read_log` do not wait (PRD 9).
+
+```rust
+pub struct MemberRef { pub member: MemberId, pub room: RoomId }
+
+/// The supervisor gets member URLs through this trait.
+pub trait BusEndpoints: Send + Sync {
+    /// Makes a new token for the member and revokes its earlier token.
+    fn issue(&self, member: &MemberRef) -> BusUrl;
+    fn revoke(&self, member: &MemberId);
+}
+
+pub struct BusServer { /* TokenTable, HubHandle, Store */ }
+impl BusServer {
+    pub async fn start(hub: HubHandle, store: Store) -> Result<Arc<Self>, BusError>;
+    pub fn port(&self) -> u16;
+    pub async fn stop(&self);
+    /// The tool logic with no HTTP. Tests and FakeDriver use it.
+    pub async fn call(&self, member: &MemberRef, tool: &str, args: serde_json::Value) -> ToolOutcome;
+}
+impl BusEndpoints for BusServer {}
+pub type ToolOutcome = Result<serde_json::Value, ToolError>;
+pub struct ToolError { pub message: String }
+```
+
+**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, in a map from hash to `MemberRef`. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+
+### 5.2 Tools in M1
+
+`tools/list` returns these three tools. The moderator tools are M2.
+
+**`send`**
+
+```json
+{ "type": "object", "required": ["to", "body"], "additionalProperties": false,
+  "properties": {
+    "to":       { "type": "array", "items": { "type": "string" },
+                  "description": "Member names. An empty list gives nobody a turn." },
+    "body":     { "type": "string", "minLength": 1, "description": "Markdown. At most 32 KB." },
+    "kind":     { "type": "string", "enum": ["message", "task", "result", "question", "fyi"],
+                  "default": "message" },
+    "reply_to": { "type": "integer", "minimum": 1, "description": "The seq of the message that this answers." } } }
+```
+
+Result: `{"seq": 42, "delivered_to": ["reviewer"]}`. `delivered_to` is empty for `fyi` and for an empty `to`. A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
+
+**`members`**: no parameters. Result:
+
+```json
+{ "members": [ { "name": "impl", "role": "implementer", "kind": "agent", "provider": "<provider id>", "state": "idle" } ] }
+```
+
+**`read_log`**
+
+```json
+{ "type": "object", "additionalProperties": false,
+  "properties": {
+    "since_seq": { "type": "integer", "minimum": 0, "description": "Return messages with seq greater than this." },
+    "limit":     { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+    "from":      { "type": "string", "description": "Only messages of this member." } } }
+```
+
+Result: `{"messages": [{"seq": 41, "from": "impl", "to": ["reviewer"], "kind": "task", "reply_to": 38, "body": "..."}]}`, in `seq` order. With no `since_seq`, the result is the last `limit` messages.
+
+Each result is one MCP text block that holds the JSON, and the same value as `structuredContent`.
+
+### 5.3 Tool errors
+
+A tool error is a normal MCP result with `isError: true` and one short text. It tells the agent what to do. The text is the `Display` of `HubError`:
+
+| `HubError` | Text for the agent |
+| --- | --- |
+| `RoomClosed` | `the room is closed; do not send more messages` |
+| `UnknownMember` | `unknown member "reviwer"; members are: impl, reviewer, human` |
+| `EmptyBody` | `the body is empty` |
+| `BodyTooLarge` | `the body has 40112 bytes; the limit is 32768. Put the content in a file and send the path` |
+| `AllNotAllowed` | `only the human can send to all; name the members` |
+| `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
+| `InvalidArguments` (schema) | `invalid arguments: <reason>` |
+| `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
+
+### 5.4 What each driver passes
+
+This is from `docs/drivers.md`, "One tested answer for each row of PRD 6.2". The driver does it on each `start` and each `resume`.
+
+| | Claude driver | Codex driver |
+| --- | --- | --- |
+| Where the URL goes | A file `{"mcpServers":{"room":{"type":"http","url":"<bus URL>"}}}` in `scratch_dir`, mode 0600, removed when the process exits. `--mcp-config <file>`. | `config.mcp_servers.room` on `thread/start` and `thread/resume`: `{"url": "<bus URL>", "required": true, "default_tools_approval_mode": "approve"}`. On stdin only. |
+| Only the bus | `--strict-mcp-config` | `config/read {cwd}`, then `{"enabled": false}` for each server name, and `"features.apps": false` |
+| No request for a bus tool | `--allowedTools mcp__room` | `default_tools_approval_mode` above |
+| Check before `SessionReady` | The `mcp_status` control reply: `room` is connected and is the only server | The started servers: only `room` |
+| Other | `ENABLE_TOOL_SEARCH=false` in `extra_env`. A different flag follows each variadic flag. | Remove the token from each error text about the bus server. |
+
+## 6. Environment and CLI discovery (`cli_env/`)
+
+One module gives each agent process its environment and its executable. It holds the results of #32 and #33 (`docs/drivers.md`, "What the product must do").
+
+```rust
+/// The environment of agent processes. `Debug` prints only the count of variables.
+pub struct AgentEnv { /* BTreeMap<OsString, OsString> */ }
+impl AgentEnv {
+    pub fn get(&self, name: &str) -> Option<&OsStr>;
+    pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)>;
+    pub fn len(&self) -> usize;
+}
+
+pub struct ProbeReport { pub shell: PathBuf, pub count: usize, pub elapsed: Duration }
+pub enum ProbeError { Timeout, Spawn(String), NoMarkers, NoShell }
+
+/// Runs `<shell> -l -i -c "printf <m>; /usr/bin/env -0; printf <m>"` in a new session.
+pub async fn probe_login_shell(limit: Duration)
+    -> Result<(BTreeMap<OsString, OsString>, ProbeReport), ProbeError>;       // probe.rs
+
+/// `base` is the probe result, or the environment of the app when the probe failed.
+pub fn build_agent_env(base: BTreeMap<OsString, OsString>, route_variables: &[&str],
+                       shell: Option<&Path>) -> AgentEnv;                    // build.rs
+
+pub enum FoundBy { Override, Setting, Path, Fallback }
+pub struct Discovered { pub path: PathBuf, pub found_by: FoundBy }
+pub enum DiscoverError { ConfiguredPathMissing(PathBuf), NotFound }
+pub fn discover(executable_name: &str, override_path: Option<&Path>, setting: Option<&Path>,
+                path_var: Option<&OsStr>, home: &Path) -> Result<Discovered, DiscoverError>; // discover.rs
+
+/// The flags of `required` that `help_text` does not declare, without `undeclared`.
+pub fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) -> Vec<String>; // help.rs
+
+pub struct ProviderService { /* factories, AgentEnv, statuses */ }                   // service.rs
+impl ProviderService {
+    /// Runs the probe, builds the environment, and does the first `refresh`.
+    pub async fn start(factories: Vec<Arc<dyn DriverFactory>>, store: Store,
+                       events: Arc<dyn EventSink>) -> Arc<Self>;
+    pub async fn refresh(&self) -> Vec<ProviderStatus>;
+    pub fn statuses(&self) -> Vec<ProviderStatus>;
+    pub fn env(&self) -> Arc<AgentEnv>;
+    /// Fails unless the provider is installed, has each flag, and is on the subscription login.
+    pub async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError>;
+}
+pub struct ReadyProvider { pub factory: Arc<dyn DriverFactory>, pub executable: PathBuf }
+```
+
+Rules:
+
+- **Probe.** One time at startup, with a limit of 10 s. Read only the bytes between the markers. The closing marker counts only directly after a NUL. Stop at the closing marker, not at end of file. On a timeout, kill the process group of the shell. On success, do not. When `SHELL` is not set, use the shell of the account (`getpwuid`), not `/bin/sh`. If the probe fails, use the environment of the app and set `ProviderStatus.probe_failed`.
+- **Build.** In this order: take the probe result. Remove `_`, `SHLVL`, `PWD` and `OLDPWD`. Remove each route variable of each `ProviderDescriptor`. Set `SHELL` if it is absent. The removal comes after the probe, because an rc file can put a key back. Do not remove `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
+- **One environment for all agents.** In M1 the route variables of all providers are removed from it.
+- **Discovery order.** (1) The environment variable `AICHATROOMS_CLI_<EXECUTABLE NAME IN UPPER CASE>`. (2) The setting `cli.path.<provider id>` in `app_meta`. M1 has no UI for it. (3) The `PATH` of the probe. (4) `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A path from (1) or (2) that does not exist is `ConfiguredPathMissing`. It is not a fall-through. A directory and a file that is not executable are not hits. The core starts each CLI by its full path.
+- **Flag check.** Run the CLI with `help_args`. Each flag of `required_flags` must be in the output, except those in `undeclared_flags`. A missing flag makes the provider not usable. A descriptor with no `required_flags` skips the check.
+- **Credential state.** `DriverFactory::credential_state`, with the agent environment. `ready` returns the provider only for `Subscription` (interim rule, section 2.2).
+- **Never log** a value of the environment. Log the shell, the count and the time.
+- **Working directory.** The app runs in `/` when Finder starts it. Each path in the core is absolute, and each child gets an explicit `cwd`.
+
+## 7. Error model
+
+| Layer | Type | Recoverable | Who handles it |
+| --- | --- | --- | --- |
+| Store | `StoreError` (`Database`, `NotFound`, `Conflict`, `HubWriterTaken`, `Corrupt`) | No. The caller gets it. | The hub answers its command with `HubError::Store`. The message is not committed, and `seq` does not move. |
+| Hub | `HubError` | Yes, by the sender | The bus makes a tool error. A command makes a `CommandError`. |
+| Driver call | `DriverError` | See the table below | The member actor |
+| Driver stream | `DriverEvent::Error`, `DriverEvent::Exited` | See the table below | The member actor |
+| Process | `ProcessError` (`Spawn`, `Io`) | No | The driver returns `DriverError::Process` |
+| Environment | `ProbeError`, `DiscoverError`, `ProviderError` | Yes: the app runs, the provider is not usable | `ProviderStatus`, shown in the UI |
+| Bus | `ToolError` to the agent. `404` for a bad token. | Yes, by the agent | The agent |
+| UI boundary | `CommandError { kind, message }` | By `kind` | The UI |
+
+From a driver error to a member state (PRD 8.1, 8.6):
+
+| What occurs | Member status | Deliveries of the turn | What comes next |
+| --- | --- | --- | --- |
+| `ProviderService::ready` fails | `error`: `ProviderNotFound`, `LoginNeeded` or `StartCheckFailed` (missing flag) | Stay `pending` | The user corrects it and clicks Retry |
+| `start` or `resume` returns `LoginNeeded`, or `Error { kind: LoginNeeded }` arrives | `error`: `LoginNeeded`, with the login command | `pending`, no attempt counted | Retry runs the credential check again |
+| `start` or `resume` returns `StartCheck` | `error`: `StartCheckFailed` | Stay `pending` | Retry |
+| `resume` returns `UnknownSession` | `starting` | Stay `pending` | The actor ends the session row and calls `start` |
+| `Exited` while the member is not stopping | `starting` | `pending`, one attempt counted | One automatic resume. If it fails: `error`: `ProcessExited`, Retry. |
+| `TurnCompleted { Failed }` | `idle` | `pending`, one attempt counted. `failed` at the third. | The actor claims again |
+| `Error { recoverable: true }` | No change | No change | Shown as activity |
+| `Error { recoverable: false }`, kind `Other` | No change | No change | The driver then sends `TurnCompleted { Failed }` or `Exited` |
+| `prompt` returns an error | `error`: `Other` | `pending`, one attempt counted | Retry |
+| `Unsupported`, `InvalidConfig` | `error`: `Other` | Stay `pending` | The user changes the agent. M1: make a new room. |
+
+What the UI shows: the member card shows the state. In `error` it shows `MemberError.message` and a Retry button. For `LoginNeeded` it shows the login command of the provider. A message with a `failed` delivery shows "not delivered" in the timeline. A rejected command shows its `message` near the control that sent it. The UI decides on `kind`, never on the message text.
+
+`error.rs` gets these `ErrorKind` values for `CommandError`: `startup`, `database`, `io`, `internal` (scaffold), and `invalid` (a `HubError` that the user can correct), `not_found`, `unavailable` (an actor stopped).
+
+## 8. UI boundary
+
+**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. The test `typescript_bindings_are_up_to_date` in `lib.rs` fails when a file is old. Run `UPDATE_BINDINGS=1 cargo test bindings` to write the files. Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
+
+### 8.1 Payload types (`model/view.rs`)
+
+```ts
+type RoomSummary = { id: string; name: string; brief: string; repoPath: string | null;
+                     state: RoomState; lastSeq: number; createdAt: number };
+type MemberView  = { id: string; roomId: string; name: string; kind: MemberKind; role: string;
+                     provider: string | null; model: string | null; effort: Effort | null;
+                     permissionPreset: PermissionPreset | null;
+                     state: MemberState; error: MemberError | null; route: Route | null;
+                     pendingDeliveries: number };
+type MemberError = { kind: MemberErrorKind; message: string };
+type MessageView = { roomId: string; seq: number; from: string; to: string[];  // member ids
+                     kind: MessageKind; body: string; replyTo: number | null; depth: number;
+                     urgent: boolean; routingState: RoutingState;
+                     failedFor: string[];                                        // member ids
+                     createdAt: number };
+type RoomSnapshot = { room: RoomSummary; members: MemberView[] };
+
+type NewRoom  = { name: string; brief: string; repoPath: string; agents: NewAgent[] };
+type NewAgent = { name: string; role: string; provider: string;
+                  model: string | null; effort: Effort | null; prompt: string };
+type MessageDraft = { to: string[]; body: string; kind: MessageKind | null; replyTo: number | null };
+type PostReceipt  = { seq: number; deliveredTo: string[] };
+
+type ActivityEvent = { roomId: string; memberId: string; turnId: string | null;
+                       kind: "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error";
+                       text: string | null; tool: string | null; ok: boolean | null;
+                       stop: StopReason | null };
+
+type ProviderStatus = { id: string; displayName: string;
+                        install: { state: "installed"; path: string; version: string }
+                               | { state: "not_found" }
+                               | { state: "configured_path_missing"; path: string };
+                        missingFlags: string[]; credential: CredentialState;
+                        loginCommand: string; probeFailed: boolean; usable: boolean };
+```
+
+`MessageDraft.to` holds member names. `all` means each agent. The Rust `MessageDraft` is also the input of the bus tool `send`.
+
+### 8.2 Commands and events
+
+| Command | Arguments | Returns |
+| --- | --- | --- |
+| `app_info` | none | `AppInfo` |
+| `list_providers` | `{ refresh: boolean }` | `ProviderStatus[]` |
+| `list_rooms` | none | `RoomSummary[]` |
+| `create_room` | `{ spec: NewRoom }` | `RoomSnapshot` |
+| `get_room` | `{ roomId: string }` | `RoomSnapshot` |
+| `read_messages` | `{ roomId: string; afterSeq: number \| null; limit: number \| null }` | `MessageView[]` |
+| `post_message` | `{ roomId: string; draft: MessageDraft }` | `PostReceipt` |
+| `retry_member` | `{ memberId: string }` | `null` |
+
+Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages.
+
+| Event | Payload | Sent when |
+| --- | --- | --- |
+| `core://ready` | `AppInfo` | The startup is complete |
+| `room://changed` | `RoomSummary` | A room is made or its state changes |
+| `member://changed` | `MemberView` | The status or the pending count of a member changes. The payload is the full view. |
+| `message://appended` | `MessageView` | A message is committed, and again when one of its deliveries fails |
+| `member://activity` | `ActivityEvent` | A driver event of a turn |
+| `providers://changed` | `ProviderStatus[]` | A refresh ends |
+
+```rust
+pub enum UiEvent {
+    RoomChanged(RoomSummary), MemberChanged(MemberView), MessageAppended(MessageView),
+    Activity(ActivityEvent), ProvidersChanged(Vec<ProviderStatus>),
+}
+pub trait EventSink: Send + Sync { fn emit(&self, event: UiEvent); }   // never waits
+pub struct TauriSink<R: Runtime> { /* AppHandle<R> */ }
+pub struct RecordingSink { /* tests */ }
+```
+
+### 8.3 State on the React side
+
+The UI holds no source of truth. It keeps a cache that a pure reducer builds from snapshots and events (`src/state/reducer.ts`, tested with Vitest and no DOM). Nothing goes into `localStorage`.
+
+```ts
+type UiState = {
+  core: { state: "starting" } | { state: "ready"; info: AppInfo } | { state: "failed"; error: CoreError };
+  providers: ProviderStatus[];
+  rooms: Record<string, RoomSummary>;
+  activeRoomId: string | null;
+  room: null | {
+    members: Record<string, MemberView>;
+    messages: MessageView[];                 // in seq order, no gaps
+    activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
+    stale: boolean;                          // a gap was seen: read again
+  };
+};
+type Action =
+  | { type: "snapshot"; snapshot: RoomSnapshot; messages: MessageView[] }
+  | { type: "event"; event: CoreEvent }      // one of the six events
+  | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
+  | { type: "core"; core: UiState["core"] };
+```
+
+Rules of the reducer:
+
+- Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
+- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale`. The store hook then calls `read_messages` with `afterSeq` and merges. Thus a lost event costs one read.
+- `member://changed` replaces the member. The UI computes no state of its own.
+- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form.
+
+## 9. Testing plan
+
+**`FakeDriver` (`drivers/fake.rs`).** A scripted driver with no process. A test gives it a script and reads a log of each call.
+
+```rust
+pub struct FakeProvider { /* implements DriverFactory */ }
+impl FakeProvider {
+    pub fn new(id: &str) -> (Arc<Self>, FakeControl);
+}
+impl FakeControl {
+    /// The script of a member, by the working directory name or by start order.
+    pub fn script(&self, member: &MemberId, script: FakeScript);
+    pub fn default_script(&self, script: FakeScript);
+    pub fn set_credential_state(&self, state: CredentialState);
+    pub fn bus(&self, bus: Arc<dyn FakeBus>);
+    pub fn calls(&self, member: &MemberId) -> Vec<FakeCall>;     // Start, Resume(id), Prompt(text), ...
+    pub fn release(&self, gate: &str);                           // lets a `Wait` step continue
+    pub fn exit(&self, member: &MemberId, code: Option<i32>);    // simulates a crash
+}
+pub struct FakeScript {
+    pub start: FakeStart,                // Ok { route }, LoginNeeded, StartCheck(..), Hang
+    pub resume: FakeResume,              // Ok, UnknownSession, Fail
+    pub first_turn: FakeTurn,
+    pub turns: Vec<FakeTurn>,            // used in order
+    pub then: FakeTurn,                  // used when `turns` is empty
+}
+pub struct FakeTurn { pub steps: Vec<FakeStep> }
+pub enum FakeStep {
+    Text(String),
+    Send { to: Vec<String>, body: String, kind: Option<MessageKind> },   // calls the bus tool `send`
+    Tool { tool: String, args: serde_json::Value },                      // a different bus tool
+    Wait(String),                        // waits for FakeControl::release
+    Error { message: String, kind: ErrorKind, recoverable: bool },
+    Exit(Option<i32>),                   // the process exits in the turn
+    End(StopReason),                     // default at the end: Completed
+}
+#[async_trait]
+pub trait FakeBus: Send + Sync {
+    async fn call(&self, url: &BusUrl, tool: &str, args: serde_json::Value) -> ToolOutcome;
+}
+```
+
+`FakeDriver` panics when `prompt` is called while a turn runs. Each test with it thus checks "one turn at a time". It needs no sleep: a `Wait` step and `FakeControl` make each interleaving exact.
+
+| Test set | Where | Needs |
+| --- | --- | --- |
+| Unit tests of each module | Beside the code | Nothing external. A temporary database. |
+| Routing rules 1 to 3 (PRD 7.2), one test for each rule and each reject | `hub/routing.rs`, `hub/actor.rs` | |
+| State machine, one test for each row of the table in 4.2 | `supervisor/machine.rs` | |
+| Turn input and protocol card, compared with the exact text of PRD 7.4 and 8.3 | `supervisor/turn_input.rs`, `card.rs` | |
+| Property test (PRD 13) | `tests/hub_property.rs` | `proptest`, the real hub and store |
+| Parser replay | `drivers/claude/`, `drivers/codex/` | `tests/fixtures/` |
+| M1 scenario | `tests/m1_scenario.rs` | The real core with `FakeProvider` and the HTTP bus |
+| Architecture | `tests/architecture.rs` | The source files |
+| UI reducer and components | `src/**/*.test.ts(x)` | Vitest |
+| Live tests | `tests/live_*.rs` | Real CLIs. Only with `AICHATROOMS_LIVE_TESTS=1`. |
+
+**Property test.** The test plays the supervisor against the real hub and a temporary database. `proptest` makes a list of operations: a human send to a set of agents, an agent send in a turn, a claim, a finish with `Done`, a finish with `Retry`, a crash (drop the hub and the store, open the file again, run `recover`). After the list, the test runs each member until nothing is pending. It checks: the `seq` values of each room are 1 to n with no gap. Each delivery is `done` or `failed`. A `failed` delivery has three attempts. No delivery exists for the sender of its message. Each message that was acknowledged before a crash is in the log after it.
+
+**Fixture replay.** Each driver has a list `TESTED_VERSIONS`. For each version, a test reads the recorded files in `src-tauri/tests/fixtures/<cli>-<version>/` and runs each line through the real parser. A missing directory fails the test. The driver issues copy the fixtures that they need from `spikes/fixtures/`. `spikes/` is throwaway. A person records fixtures. CI never does.
+
+**M1 scenario.** The test starts the real core in a temporary directory with two `FakeProvider` values, and the fake agents call the bus over HTTP with an MCP client. The scripts do three review and fix round trips. Then the test drops the core in the middle of a turn, starts it again on the same directory, and checks that each agent resumed its session, that the turn ran again, and that no message is lost.
+
+**Live tests.** They run the two real drivers on the subscription login with the cheapest model of `list_models` and low effort: start, one turn with a `send` to the bus, a kill of the process and a resume. One test runs the "done when" scenario of M1 with one agent of each provider.
+
+**CI** runs on each PR, on macOS: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (all sets but the live tests), the TypeScript type check, the linter and Vitest. CI has no CLI and no login.
+
+## 10. PRD problems found
+
+The same PR corrects the PRD for each item.
+
+| # | PRD | Problem | Change |
+| --- | --- | --- | --- |
+| 1 | 6.1, `fn events(&mut self) -> mpsc::Receiver<DriverEvent>` | A method that can give the receiver only one time is a trap. The supervisor must also drain events while a driver call is pending. | The supervisor makes the channel. The driver gets the sender when the factory makes it. The method is removed. |
+| 2 | 6.1, `Result<T>` and "returns `Unsupported`" | The error type is not defined. | `DriverResult<T>` with `DriverError`. `list_sessions` takes `&mut self`, so the trait needs no `Sync` bound. |
+| 3 | 6.1, "`LaunchConfig` carries: executable ..." | One Codex process serves all members, so the executable and the environment are not values of one member. | The executable, the environment and the scratch directory go to the driver through `DriverFactory::create`. `LaunchConfig` keeps the values of one member. The PRD names `DriverFactory`. |
+| 4 | 10, `deliveries.turn_id` | The supervisor claims deliveries before `prompt` returns the turn ID, and one turn can answer two inputs. | New column `deliveries.input_id`. `turn_id` is set when the turn completes. |
+| 5 | 9 and 12, "Tokens are ... stored hashed" | Each start of an agent gets a new token (PRD 9), and no agent process outlives the core. A stored hash has no reader. | The hash lives in memory. A token is valid while the core runs. `members.token_hash` stays for external members. |
+| 6 | 10 | No place for the error and the route of a member, for the route of a session, or for the record of child processes. | New columns `members.status_json` and `sessions.route`. New table `child_processes`. |
+| 7 | 7.4, "`done` on `TurnCompleted`" | A turn that failed did not handle its messages. | `Completed` and `Interrupted` give `done`. `Failed` returns the deliveries to `pending` and counts one attempt. A shutdown of the app and a login error count no attempt. |
+| 8 | 7.1, `depth` | Not defined for an agent message in a turn with no input message, such as the first turn. | The depth is 1. |
+| 9 | 8.1, `starting` | "First turn completes, to `idle`" is not true for a resumed session. It needs no first turn. | A resumed member goes to `idle` at `SessionReady`. |
+| 10 | 9, `send` and `read_log` | The result of `send` does not tell an agent that nobody got a turn. `since_seq` does not say if it is inclusive. The form of "all" in `to` is not defined. | `send` returns `{seq, delivered_to}`. `read_log` returns messages with `seq` greater than `since_seq`. `all` is a reserved name, and a leading `@` is ignored. |
+| 11 | 13, M1 row | No approvals tray exists before M3, but the default preset asks. | The interim rule: each M1 agent runs on Full auto, with the badge. Only the subscription route starts an agent in M1. |
+| 12 | 2 (D12), 5, 8.7, 9, 13 | Old identifiers. | `aichatrooms bus-proxy`, `.aichatrooms/`, the branch prefix `aichatrooms/`, `AICHATROOMS_LIVE_TESTS`. |
+| 13 | 5, layout | The layout has no place for shared types, process code and the environment code. | `model/`, `process/`, `cli_env/` and `state.rs` are added. |
+| 14 | 5 "Process cleanup", 10, 14 | The mechanism was a *verify*. Spike #18 answers it. | The stop procedure with its callers, the watchdog and the startup sweep replace the candidate. PRD 10 gets `child_processes`. The risk "Orphaned processes" names the tested mechanism and its limits. |
+| 15 | 5 "Agent process environment" (a), (b), (c), (f) | The probe, the discovery and the Keychain question were *verify* marks. Spike #33 answers them. | The tested rules replace the marks: the marker rule, key removal after the probe, the fallback list, the Keychain result, and the warning about `open` from a terminal. |
+
+Not changed, and still open:
+
+- M1 runs all agents of a room in one working directory, because worktrees are M2. Two agents can edit one file at the same time. The M1 scenario is a review and fix loop with addressed messages, so one agent works at a time in practice.
+- The bus design relies on `rmcp` giving the tool handler access to the HTTP request extensions. The bus issue confirms this with the pinned version first. The fallback is one `rmcp` service for each member, mounted by the axum handler.
