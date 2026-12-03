@@ -20,7 +20,6 @@ The spike code and its README are in `spikes/`.
 | Rust | |
 | Claude Code version | 2.1.335 (`claude --version` prints `2.1.335 (Claude Code)`) |
 | Codex version | codex-cli 0.158.0 (spike #8, 2026-12-03) |
-| Gemini CLI version | |
 
 ## Claude Code
 
@@ -2521,32 +2520,7 @@ On the two routes, a command that failed in the sandbox with `Operation not perm
 
 ## Gemini CLI (ACP)
 
-| Issue | Subject | Result | CLI version | Date |
-| --- | --- | --- | --- | --- |
-| #13 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | | | |
-| #14 | Bus attach, MCP isolation, protocol card | | | |
-| #15 | Turn control: interrupt, steer, model and effort | | | |
-| #16 | Context: compaction, context usage | | | |
-| #17 | Permissions: request round trip, presets | | | |
-
-### Capabilities (PRD 6.1)
-
-| Capability | Tested value | Evidence |
-| --- | --- | --- |
-| `resume` | | |
-| `list_sessions` | | |
-| `steer` | | |
-| `compact` | | |
-| `set_model_live` | | |
-| `effort_levels` | | |
-| `reports_context_usage` | | |
-| `permission_requests` | | |
-
-### Differences from the PRD
-
-| PRD section | PRD text | Tested behaviour |
-| --- | --- | --- |
-| | | |
+Not in the scope. The owner decided on 2026-12-03 to consider only Claude Code and Codex. The issues #13 to #17 are closed as not planned. See PRD 5, "Deferred: Gemini CLI and ACP".
 
 ## All providers
 
@@ -2556,7 +2530,6 @@ On the two routes, a command that failed in the sandbox with `Operation not perm
 | --- | --- | --- | --- | --- | --- |
 | Claude Code | The `account` object in the reply to the `initialize` control request: `subscriptionType` is present, `apiProvider` is `"firstParty"`, and `apiKeySource` and `tokenSource` are absent. Available before the first turn. `apiKeySource: "none"` in `system/init` is necessary but not sufficient. | `claude auth status --json`: exit 0 and `authMethod: "claude.ai"` with a `subscriptionType`. Exit 1 and `loggedIn: false` when there is no credential. No network call, about 0.1 s. | The CLI uses the key and not the login. No silent success: a bogus key gives a 401. The signal changes (`apiKeySource`, `tokenSource`, `authMethod`). stderr gets a warning. | One-shot and long-lived: a `result` event with `is_error: true` and `result: "Not logged in · Please run /login"`. One-shot exits with code 1. No browser, no wait. | Confirmed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`. More from the vendor documentation: see "Variables to remove". |
 | Codex | `account/read` on `codex app-server`: `account.type` is `"chatgpt"`, with `planType`. Available before the first turn. `codex exec` has no route signal in its stream. | `account/read` (with `refreshToken: false`), or `codex login status`: exit 0 and `Logged in using ChatGPT` on stderr. Exit 1 and `Not logged in` when there is no credential. | `codex exec` uses `CODEX_API_KEY` and not the login: a bogus key gives a 401. `codex exec` ignores `OPENAI_API_KEY`. `codex app-server` ignores the two variables. | `account/read` returns `account: null`. A turn fails with a 401, `Missing bearer or basic authentication in header`, after about 15 to 25 s of retries. `codex exec` exits with code 1. No browser, no wait. | Confirmed: `CODEX_API_KEY`. Tested and ignored by 0.158.0, remove for safety: `OPENAI_API_KEY`, `OPENAI_BASE_URL`. |
-| Gemini CLI | Not tested. The CLI is not installed. Issue #13. | Not tested. | Not tested. | Not tested. | Not tested. |
 
 #### Subscription route details (#32)
 
@@ -2843,7 +2816,7 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 
 ##### Not tested
 
-- Gemini CLI: all items. The CLI is not installed. Issue #13.
+- Gemini CLI: all items. It is not in the scope (owner decision, 2026-12-03).
 - Expired login, for the two CLIs. A safe test is not possible. The documented behaviour is above.
 - A long-lived session whose login expires in the middle.
 - A rate limit at the limit, for the two CLIs.
