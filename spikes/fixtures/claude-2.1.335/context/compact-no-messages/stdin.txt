@@ -1,0 +1,2 @@
+{"message":{"content":"/compact Keep all.","role":"user"},"type":"user"}
+{"request":{"subtype":"get_context_usage"},"request_id":"ctx-2","type":"control_request"}

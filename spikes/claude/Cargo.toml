@@ -4,6 +4,8 @@ version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
+# The crate has more than one binary. `cargo run -p spike-claude` runs this one.
+default-run = "spike-claude"
 
 [dependencies]
 anyhow.workspace = true

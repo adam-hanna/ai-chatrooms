@@ -21,3 +21,16 @@ Each directory holds:
 | `exec-resume/` | `codex exec resume <id> --json` | One more turn on the thread of `exec/`. |
 | `exec-resume-other-model/` | `codex exec resume <id> --json` | A resume with no `-m`. The stream has an item of type `error` that warns about the model change. The turn completes. |
 | `exec-tool/` | `codex exec --json` | One turn with a `command_execution` item. |
+| `app-server-compact/` | `codex app-server` | Spike #11. Three turns (one with a long tool output), `thread/compact/start` with its `contextCompaction` item, `thread/read`, then one turn. Each model request has a `thread/tokenUsage/updated` notification. |
+| `app-server-compact-resume/` | `codex app-server` | Spike #11. `thread/resume` of the compacted thread on a new process. The history has a turn with one `contextCompaction` item. |
+| `app-server-auto-compact/` | `codex app-server` | Spike #11. `config.model_auto_compact_token_limit` is 20000. Codex starts a compaction in the middle of turn 2. |
+| `exec-auto-compact/` | `codex exec resume <id> --json` | Spike #11. Codex compacts in the middle of the turn, and the stream has no event for it. `rollout-excerpt.jsonl` holds the `token_count` lines and the `compacted` line of the rollout file of this thread. |
+| `app-server-interrupt/` | `codex app-server` | Spike #10. `turn/interrupt` while the agent runs `sleep 60`: `turn/completed` with `status: "interrupted"`. Then a plain turn, two `turn/interrupt` requests with no active turn (errors), the late `item/completed` of the command, and `thread/read`. |
+| `app-server-steer/` | `codex app-server` | Spike #10. Three turns: `turn/steer` while a command runs (with one refused steer before it), `turn/steer` in a text reply, and a second `turn/start` while a turn runs. Then a `turn/steer` with no active turn (error). |
+| `app-server-model-effort/` | `codex app-server` | Spike #10. `model` on `thread/start`. Turns with `effort: "low"`, `effort: "max"` (a `reasoning` item), a new `model` on `turn/start`, a bad effort and a bad model (two turns with `status: "failed"`). |
+| `app-server-model-list/` | `codex app-server` | Spike #10. `model/list` with `{}`, with `includeHidden: true`, and with `limit: 1` and a cursor. No turn. |
+| `exec-sigint/` | `codex exec --json` | Spike #10. The agent runs `sleep 59`. The spike sent SIGINT to the process. The stream ends with no `turn.completed`. The exit code is 1. |
+
+Spike #11 scrubbed its files in the same way. It also replaced the temporary directory with `/tmp`, the response IDs, and `plan_type`. In `rollout-excerpt.jsonl` the `compacted` line is reduced: each item of `replacement_history` has only `type` and `role`, and the IDs are replaced. The `token_count` lines are complete.
+
+The directories of spike #10 are scrubbed in the same way. In them, the working directory of a thread is `/tmp/SPIKE/<name>`, and `meta.json` lists all variables that the harness removed at that time.
