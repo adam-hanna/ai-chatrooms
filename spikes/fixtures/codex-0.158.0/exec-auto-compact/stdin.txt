@@ -1,0 +1,1 @@
+Run the shell command `seq 1 8000` one time, with no limit on the size of its output. Do not run other commands. Then reply with the word done. Then give the code word.

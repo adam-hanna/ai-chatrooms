@@ -3,6 +3,8 @@ name = "spike-codex"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+# The crate has more than one binary. `cargo run -p spike-codex` runs this one.
+default-run = "spike-codex"
 license.workspace = true
 
 [dependencies]
