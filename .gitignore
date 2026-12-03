@@ -1,1 +1,17 @@
 .worktrees/
+
+# Frontend
+node_modules/
+dist/
+*.tsbuildinfo
+*.local
+
+# Rust core (Cargo and Tauri build output)
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.log

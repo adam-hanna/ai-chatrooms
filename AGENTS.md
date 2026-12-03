@@ -11,7 +11,14 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 ## Current state
 
-No application code exists yet. When the scaffold lands, add the build, test, lint and run commands to this file.
+The application scaffold exists (issue #49). It has no product behaviour yet:
+
+- `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below. `hub/`, `supervisor/`, `drivers/`, `bus_mcp/` and `worktree.rs` are empty and say what goes in them.
+- `store/` opens SQLite in WAL mode in the app data directory and runs the migrations in `src-tauri/migrations/` at start. The first migration creates only `app_meta`. The PRD 10 schema comes in later migrations.
+- `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`.
+- One command (`app_info`) and one event (`core://ready`) show the pattern. The UI listens first, then calls the command, because an event sent before the UI listens is lost.
+- `src/` is the React UI. `src/core/` has the typed wrappers for commands and events. The UI calls the core only through them.
+- `src/bindings/` holds TypeScript types that `ts-rs` generates from the Rust types. Do not edit them. A Rust test fails when they are not up to date.
 
 Milestone M0 (PRD 13) is complete. The PRD holds the results of each spike. Milestone M1 is next.
 
@@ -20,6 +27,41 @@ The engineering design for M1 is `docs/design.md`. It fixes the module map, the 
 The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
 
 The driver process model is decided (PRD 2, D11): one long-lived `codex app-server` process, and one long-lived `claude` process for each agent, with no Node sidecar.
+
+## Commands
+
+You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`), Rust 1.100.1 with `rustfmt` and `clippy`, and the Tauri prerequisites for your OS. On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Tauri CLI is a dev dependency. Run it with `pnpm tauri`, not as a global tool.
+
+Run every command from the repository root. Pass `--manifest-path` to cargo instead of a change of directory.
+
+| Task | Command |
+| --- | --- |
+| Install | `pnpm install` |
+| Run the app (dev) | `pnpm tauri dev` |
+| Build the app bundle (macOS) | `pnpm tauri build --debug --bundles app` |
+| Build the frontend | `pnpm build` (type check, then `vite build`) |
+| Type check | `pnpm typecheck` |
+| Lint and format check (Biome) | `pnpm lint` |
+| Format (Biome, writes files) | `pnpm format` |
+| Frontend tests (Vitest) | `pnpm test` |
+| Rust format check | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` |
+| Rust format | `cargo fmt --manifest-path src-tauri/Cargo.toml` |
+| Rust lint | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` |
+| Rust tests | `cargo test --manifest-path src-tauri/Cargo.toml` |
+| Write the TypeScript bindings again | `UPDATE_BINDINGS=1 cargo test --manifest-path src-tauri/Cargo.toml bindings` |
+| Spike tests | `cargo test --manifest-path spikes/Cargo.toml` |
+
+Before you push, run the type check, the lint, both test suites, the Rust format check and the Rust lint. CI (`.github/workflows/ci.yml`) runs the same commands on macOS and Linux for each PR and each push to `develop`.
+
+The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm tauri dev`. The default is `info`.
+
+Rules for core code:
+
+- Do not use `unwrap`, `expect` or `panic!` outside tests. Clippy denies them. Return `ai_chatrooms::Error`. A Tauri command returns `CommandError`.
+- Do not use the `sqlx::query!` macros. They need a database at build time. Use `sqlx::query` and `sqlx::query_as`.
+- To add a Tauri command, follow the steps at the top of `src-tauri/src/commands.rs`. The capability in `src-tauri/capabilities/main.json` grants each command by name. Grant only what the UI uses.
+- To add a migration, add a new file `src-tauri/migrations/<NNNN>_<name>.sql` with the next number.
+- The product name is in one place: `productName` in `src-tauri/tauri.conf.json`. The window title and the UI read it from there.
 
 ## Stack
 
