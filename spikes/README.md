@@ -13,6 +13,7 @@ Each spike writes its result in `docs/drivers.md`.
 | `claude` | Spike binary for Claude Code. Issues #3 to #7 fill it. |
 | `codex` | Spike binary for Codex. Issues #8 to #12 fill it. |
 | `acp` | Spike binary for Gemini CLI over ACP. Issues #13 to #17 fill it. |
+| `route` | Spike binary `spike-route` for issue #32. It shows which credential a session uses, and what each CLI does with a stray key or with no login. See "Check the subscription route" below. |
 
 ## Before you start
 
@@ -290,3 +291,64 @@ The arguments above are an example. Each lifecycle spike (#3, #8, #13) finds the
 ## Logs
 
 Put spike logs in `spikes/logs/`. Git ignores that directory.
+
+## Check the subscription route
+
+`spike-route` is the spike for issue #32. Each step starts one CLI in one credential state and prints the scrubbed output. The results are in `docs/drivers.md`, "Subscription route (#32)".
+
+The spike keeps these safety rules. Keep them when you change it.
+
+- It never starts a login or a logout. It never reads a credential file or a Keychain item.
+- "No credential" is an empty, throwaway configuration directory (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`). The spike deletes it at the end of the step. It never changes `~/.claude`, `~/.claude.json` or `~/.codex`.
+- A variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL` accepts only a value that contains `INVALID`. Thus no step can send a real key to a vendor.
+- The child runs in a throwaway git repository, not in this repository.
+- The spike removes `CLAUDECODE` and the `CLAUDE_CODE_*` variables of a parent Claude Code session from each child. It prints their names, never their values.
+- The spike prints scrubbed output: no email, no organization, no IDs, no paths. The raw lines go to `spikes/logs/`, which git ignores. Do not commit a raw log.
+
+### Steps that spend no turn
+
+```sh
+cargo run -p spike-route -- claude-status
+cargo run -p spike-route -- claude-status --empty-config
+cargo run -p spike-route -- claude-status --env ANTHROPIC_API_KEY=sk-ant-INVALID-spike-32
+cargo run -p spike-route -- claude-turn --long-lived --no-turn
+cargo run -p spike-route -- claude-turn --long-lived --no-turn --settings '{"apiKeyHelper":"echo sk-ant-INVALID-spike-32"}'
+cargo run -p spike-route -- codex-status
+cargo run -p spike-route -- codex-status --empty-config
+cargo run -p spike-route -- codex-app
+cargo run -p spike-route -- codex-app --empty-config
+cargo run -p spike-route -- codex-app --config-file 'auth.json={"OPENAI_API_KEY":"sk-INVALID-spike-32"}'
+```
+
+- `claude-status` runs `claude auth status --json`. `codex-status` runs `codex login status`.
+- `claude-turn --long-lived --no-turn` sends the `initialize` control request and stops. `codex-app` sends `initialize`, `account/read` and `account/rateLimits/read`.
+- `--config-file NAME=CONTENT` writes one file in the throwaway configuration directory.
+
+### Steps that spend one turn on your subscription
+
+```sh
+cargo run -p spike-route -- claude-turn
+cargo run -p spike-route -- claude-turn --long-lived
+cargo run -p spike-route -- codex-exec
+cargo run -p spike-route -- codex-app --turn
+```
+
+The prompt is "Reply with the word ok.". Claude Code uses the model alias `haiku`. Codex uses the model of your configuration, with low effort.
+
+### Steps that fail on purpose
+
+These steps send a bogus key or no credential. The vendor refuses the request, and nothing is billed. Each CLI repeats a refused request several times by itself, so do not run these steps in a loop.
+
+```sh
+cargo run -p spike-route -- claude-turn --env ANTHROPIC_API_KEY=sk-ant-INVALID-spike-32
+cargo run -p spike-route -- claude-turn --env ANTHROPIC_AUTH_TOKEN=sk-ant-INVALID-spike-32
+cargo run -p spike-route -- claude-turn --empty-config
+cargo run -p spike-route -- codex-exec --env CODEX_API_KEY=sk-INVALID-spike-32
+cargo run -p spike-route -- codex-exec --env OPENAI_API_KEY=sk-INVALID-spike-32
+cargo run -p spike-route -- codex-exec --empty-config
+cargo run -p spike-route -- codex-app --turn --empty-config
+```
+
+Note: with Codex 0.158.0, the step with `OPENAI_API_KEY` does not fail. Codex ignores the variable, and the turn runs on your subscription. A `codex-app --turn` step with a key variable does the same.
+
+Run `cargo run -p spike-route` with no step to see all options. Do not add `--bare` to a Claude step, except to record again that bare mode cannot use the subscription login (PRD 6.2).

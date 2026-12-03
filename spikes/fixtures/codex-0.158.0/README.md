@@ -2,7 +2,7 @@
 
 Spike #8 recorded these files on 3 December 2026 from the harness logs of real runs on the subscription login. No API-key variable was in the environment of the child process.
 
-The files are scrubbed. The home directory is `/Users/USER`. The email, the account ID, the installation ID, the host name, the rate-limit credit IDs, and the `cf-ray` and request IDs are replaced. The event structure is unchanged.
+The files are scrubbed. The home directory is `/Users/USER`. The email, the account ID, the installation ID, the host name, the rate-limit credit IDs, and the `cf-ray` and request IDs are replaced. `planType` is set to `"plus"`. The event structure is unchanged.
 
 Each directory holds:
 
