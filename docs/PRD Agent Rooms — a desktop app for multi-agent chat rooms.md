@@ -1,10 +1,10 @@
-# PRD: Agent Rooms — a desktop app for multi-agent chat rooms
+# PRD: AI Chatrooms — a desktop app for multi-agent chat rooms
 
 Dec 3, 2026 · @Adam Hanna
 
 ## 1. Summary
 
-Agent Rooms (working name) is a desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself. There is no terminal and no polling: when a message arrives for an agent, the app starts that agent's next turn with the message in it.
+AI Chatrooms is a desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself. There is no terminal and no polling: when a message arrives for an agent, the app starts that agent's next turn with the message in it.
 
 ### Goals for v1
 
@@ -25,6 +25,7 @@ Agent Rooms (working name) is a desktop app where one person creates chat rooms,
 - Agents on other machines, mobile clients, cloud sync.
 - Automatic merging between agents' git worktrees.
 - Gemini CLI, and the generic Agent Client Protocol (ACP) driver. The owner removed them from the scope on 2026-12-03. See section 5, "Deferred: Gemini CLI and ACP".
+- External members: agents that the app does not drive. The owner moved them to a milestone after v1 on 2026-12-03. See section 6.5.
 
 ## 2. Decisions and open questions
 
@@ -38,18 +39,23 @@ Moving everything into the app changes the core design: the app drives each agen
 | D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
 | D5 | Stack | Tauri 2. Rust core on tokio. SQLite. React and TypeScript frontend. | As requested. One process, one installer. |
 | D6 | Moderator | An ordinary agent member with the moderator role and extra bus tools. | Provider, model and effort come for free from the member config. |
-| D7 | How agents talk to the room | An MCP server hosted by the app on localhost. Each member's connection carries a token that fixes its room and name. | MCP is the one interface all three CLIs share. Agents cannot misstate who they are. |
-| D8 | Existing sessions | Adopted by resuming the vendor session ID under the app's control. The terminal copy must be closed first. | Two processes on one session diverge. |
+| D7 | How agents talk to the room | An MCP server hosted by the app on localhost. Each member's connection carries a token that fixes its room and name. | MCP is the one interface that the CLIs share. Claude Code and Codex both connect to a Streamable HTTP server on loopback (#4, #9). Agents cannot misstate who they are. |
+| D8 | Existing sessions | Adopted by resuming the vendor session ID under the app's control. The terminal copy must be closed first. | Two processes on one session diverge. Claude Code does not refuse the second process: the transcript gets a branch (#3). |
 | D9 | Rooms per session | One agent session belongs to one room. | Avoids context from one room leaking into another. |
 | D10 | Code isolation | Each agent that can edit files gets its own git worktree by default. | Agents editing one tree at once corrupt each other's work. |
+| D11 | Driver process model | Codex: one long-lived `codex app-server` process. Claude Code: one long-lived process for each agent, with the raw stream-json protocol spoken by the Rust core. No Node sidecar. One process per turn is the fallback for Claude Code only. Section 6.2. | The M0 spikes tested each trait need on these models, on the subscription login. `codex exec` has no interrupt, no steer, no compaction command and no approval round trip. The owner confirmed this on 2026-12-03 (issue #19). The owner reviews it if spike #18 shows a cleanup reason against long-lived processes. |
+| D12 | Product name | AI Chatrooms, the same as the repository. | The owner decided this on 2026-12-03 (issue #24). Identifiers in this document that still hold the old name, such as `agentrooms bus-proxy`, `.agentrooms/` and `AGENTROOMS_LIVE_TESTS`, wait for a separate rename decision. |
 
 ### Open questions for the owner
 
 - [x] D4 is resolved: macOS first. Windows and WSL are deferred until after v1.
-- [ ] Confirm each vendor's terms allow driving its CLI headlessly from your own app on a subscription login. Under the subscription requirement there is no API-key fallback for the product goal. Thus a vendor that does not allow it is a blocker for that provider. The owner must decide before M1.
-- [ ] Pick the default permission preset for new agents: ask for everything, auto-approve edits inside the worktree, or full auto. The owner decided on 2026-12-03 that Full auto must be available for each agent, as in vibe-code. Which preset is the default is still open.
-- [ ] Should external members (section 6.5) ship in v1? They are in the last milestone and can be cut.
-- [ ] Product name. "Agent Rooms" is a placeholder.
+- [x] Vendor terms are resolved (issue #21). The owner confirmed on 2026-12-03 that headless use of each CLI from this app on a subscription login is acceptable.
+- [x] The default permission preset is resolved (issue #22). The owner decided on 2026-12-03: "Edit in worktree" is the default for a new agent, the user can change the default in the settings, and Full auto must be available for each agent. Section 6.4 has the definition of the preset and the tested mapping.
+- [x] External members are resolved (issue #23). The owner decided on 2026-12-03 that they do not ship in v1. Section 6.5 stays as a design note.
+- [x] The product name is resolved (issue #24): AI Chatrooms (D12).
+- [x] The driver process model is resolved (issue #19): D11.
+
+No question is open on 2026-12-03. Two M0 spikes are not complete: process cleanup (#18) and the Finder-launched app (#33). Their *verify* marks are in section 5.
 
 ## 3. Concepts
 
@@ -69,20 +75,20 @@ These terms are used with exactly these meanings in the rest of the document and
 | Delivery | Handing a message to a recipient by starting, or queuing for, a turn that contains it. |
 | Bus tools | The MCP tools each agent uses to talk to its room. |
 | Protocol card | Short standing instructions given to every agent: its name, the roster, how to use the bus tools, the room rules. |
-| External member | An agent the app does not drive. It joins over MCP from its own terminal, with reduced features. |
+| External member | An agent the app does not drive. It joins over MCP from its own terminal, with reduced features. Not in v1 (section 6.5). |
 
 The request used "moderator/supervisor" as one thing. This document splits them: the moderator is an agent you configure, and the supervisor is app code.
 
 ## 4. User flows
 
-Seven flows define v1. Each is something the user does entirely inside the app.
+Seven flows define v1. Each is something the user does entirely inside the app. Where a spike changed a flow, the step names the spike.
 
 ### F1. Create a room
 
 1. The user clicks New room and enters a name, a brief, and optionally a repo path.
 2. The user adds agents, from scratch or from a saved template. Each agent has: name, role, provider, model, effort, prompt, permission preset, and worktree on or off.
 3. The user marks one agent as moderator, or chooses no moderator.
-4. The user clicks Start. The supervisor creates worktrees and starts every agent's session with the protocol card, the brief and the agent's prompt. Each agent shows Ready when its first turn completes.
+4. The user clicks Start. The supervisor creates worktrees and starts every agent's session with the protocol card, the brief and the agent's prompt (section 8.2). Each agent shows Ready when its first turn completes.
 5. The user posts the first message, which is normally the task.
 
 An agent that fails to start shows its error and a Retry button. It does not block the others.
@@ -100,35 +106,54 @@ Removing an agent ends its session, keeps its messages, and leaves its worktree 
 This covers two agents the user has been coordinating by hand in terminals.
 
 1. The user clicks Add agent, then Existing session, and picks the provider.
-2. The app lists that provider's recent sessions with first prompt, working directory and last-active time, filtered to the room's repo path. The user can also paste a session ID.
-3. The app tells the user to exit that session in the terminal, and the user confirms.
-4. The supervisor resumes the session through the driver, attaches the bus tools, and sends the protocol card as the session's next turn.
+2. The app lists that provider's recent sessions with first prompt, working directory and last-active time, filtered to the room's repo path. The user can also paste a session ID. The Claude driver reads the transcript files of the CLI for this list, and the Codex driver calls `thread/list` (#3, #8).
+3. The app tells the user to exit that session in the terminal, and the user confirms. Neither CLI refuses a second process on one session (#3), so this step is the only protection.
+4. The supervisor resumes the session through the driver, attaches the bus tools, and sends the protocol card as the session's next turn. The driver also passes the card in the instruction channel, so that the card is in effect after the next compaction (section 8.2).
 5. The agent appears in the room with its earlier context intact.
 
-Model and effort are editable at adoption only where the provider allows changing them on resume. Otherwise they are shown read-only.
+Tested for Claude Code: a session that started with no bus and no card got the bus tools at the resume, and the card that was sent as a turn was in effect in the next turn (#4). Not tested: a Claude session that an interactive terminal started. For Codex, a thread from the interactive CLI was in the list, and a thread from `codex exec` resumed with its context. The resume of a thread from the interactive CLI is not tested (#8). M3 tests the two cases.
+
+What an adopted session keeps and loses:
+
+- It keeps its context, its working directory, and the instruction files of that directory (`CLAUDE.md`, `AGENTS.md`).
+- It loses the MCP servers that it had in the terminal. The app attaches only the bus (section 12).
+- It gets the permission preset of the agent form. Neither CLI stores the permission mode in the session (#7, #12).
+
+Model and effort are editable at adoption. Both CLIs accept a new model and a new effort on resume (#5, #10).
 
 ### F4. Post as the human
 
 - The composer supports `@name` and `@all`. A message with a recipient goes straight to it.
 - A message with no recipient goes to the moderator. In a room with no moderator the composer requires a recipient.
-- The user can stop any agent's running turn, and can mark a message urgent so it is injected into a running turn where the driver supports steering.
+- The user can stop any agent's running turn. A stop also cancels each urgent message that the agent has not started (#5). On Codex, a shell command that the agent started can stay alive after the stop (#10, #18).
+- The user can mark a message urgent so it is injected into a running turn where the driver supports steering. Both drivers support it. An urgent message does not stop the work in progress: the agent gets it when the tool call or the model request in progress ends (#5, #10). The longest wait is the run time of that tool. To change the work of an agent at once, the user stops the turn and then posts.
 
 ### F5. Compact or restart an agent
 
-1. Each agent shows a context meter. The user clicks Compact and may type what to keep.
-2. The supervisor waits until the agent is idle, runs the compaction, re-sends the protocol card, and posts a system event with the before and after sizes.
+1. Each agent shows a context meter. The user clicks Compact and may type what to keep. Claude Code uses that text to make the summary (#6). Codex accepts no such text: the app gives the text to the agent with its next turn (#11, section 8.4).
+2. The supervisor waits until the agent is idle, runs the compaction, and posts a system event with the size before the compaction. The size after it is added when the driver reports it: at once for Claude Code, after the next turn for Codex (section 8.4). The protocol card stays in effect through the compaction, so the supervisor does not send it again (#6, #9, #11).
 3. Restart with handoff is offered beside it: the agent writes a handoff note, its session ends, and a fresh session starts from the card, the brief and the note.
 
 ### F6. Answer a permission request
 
 1. An agent asks to do something outside its permission preset.
 2. The approvals tray shows the agent, the tool, the exact input and the working directory. The choices are Allow once, Always allow this for this agent, and Deny with a reason.
-3. That agent shows Needs approval until answered. Other agents keep working.
+3. That agent shows Needs approval until answered. Other agents keep working. This is tested for two Codex threads on one process (#12).
+
+What the spikes add (#7, #12):
+
+- **Always allow.** The app keeps the rule, in the `approvals` table. Neither CLI keeps such a rule longer than its process. When a later request of the same agent matches a rule, the supervisor answers Allow itself and the tray does not show the request. A request matches when it has the same tool and the same input (proposed). A wider match needs its own design.
+- **Deny with a reason.** The reason reaches the agent on both CLIs, and the turn continues. On Codex the driver sends the reason as a steered message after the deny (tested one time).
+- **Allow once on Codex.** An accepted command runs with no sandbox, so it can write outside the working directory. The tray says this on each Codex command request.
+- **A request can close with no answer.** When the turn stops or the tool call of the request ends, the driver reports it and the tray removes the request.
+- **Waiting.** A request waited more than 300 s on each CLI and the answer still worked. A longer wait is not tested.
+- **Bus tools never cause a request**, in each preset (section 6.4).
+- **Not tested:** two requests of one agent that are open at the same time.
 
 ### F7. Pause, close and reopen
 
 - Pause stops all deliveries in a room. Running turns finish. Messages keep queuing.
-- Close ends every session in the room and marks it read-only. It can be reopened, which resumes each session by ID.
+- Close ends every session in the room and marks it read-only. It can be reopened, which resumes each session by ID. Each resume sends the full launch settings again (section 6.2).
 - Quitting the app pauses every room. On launch, rooms that were running resume and undelivered messages are delivered.
 
 ## 5. Architecture
@@ -145,8 +170,8 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 | --- | --- | --- |
 | UI | Renders rooms, members, transcripts, approvals. Sends user actions. | React and TypeScript in the Tauri webview. Holds no source of truth. Uses Tauri commands for requests and Tauri events for streams. |
 | Hub | Rooms, members, the message log, routing, deliveries, guardrails. | One actor owns all writes, so message order per room is total. |
-| Supervisor | One actor per agent member. Owns that member's driver, state machine and turn queue. | A member runs one turn at a time. |
-| Drivers | Start, resume, prompt, interrupt and compact a vendor CLI over stdio. | `ClaudeDriver`, `CodexDriver`. Section 6. |
+| Supervisor | One actor per agent member. Owns that member's driver, state machine and turn queue. | A member runs one turn at a time. The supervisor enforces this itself: neither CLI refuses a second turn (section 7.4). |
+| Drivers | Start, resume, prompt, interrupt and compact a vendor CLI over stdio. | `ClaudeDriver`, `CodexDriver`. Section 6. The Codex members share one CLI process, and each Claude member has its own (D11). |
 | Bus MCP server | Serves the bus tools to agents. | Streamable HTTP on `127.0.0.1`, random port, one URL per member containing its token. |
 | Store | SQLite in WAL mode in the app data directory. | Migrations from day one. Section 10. |
 | Worktree manager | Creates and removes git worktrees for agents. | Under `<repo>/.agentrooms/worktrees/<room>/<member>` by default. |
@@ -211,7 +236,7 @@ Windows is not part of v1. These notes keep the design work done so far. They ar
 - **Process cleanup.** Use a job object so that orphans cannot survive a crash of the core. Keep the startup sweep.
 - **Bus networking.** Under WSL2's default networking, loopback inside a distro is not the Windows host, so the bus can be unreachable from WSL. Test these options: mirrored networking, binding the bus to the WSL adapter as well, or resolving the host address from inside the distro. Pick one and document it. The token is required on every path.
 - **Adopted sessions.** A session lives where it was created. A session started inside WSL can only be resumed inside WSL, with paths as that side sees them. Set the launch environment from where the session was found. Scan session stores in each environment separately.
-- **Interrupt.** SIGINT is awkward for a child process on Windows. Verify how the `ClaudeDriver` interrupts a turn there. The Node sidecar in section 6.2 is the fallback.
+- **Interrupt.** SIGINT is awkward for a child process on Windows. The `ClaudeDriver` interrupts a turn with a control request on stdin, which is portable (#5). The fallback with one process per turn uses SIGINT and has no tested answer for Windows.
 - **Spikes.** Run the M0 spikes again, natively on Windows and inside WSL, before a Windows release.
 - **Open question.** Are the owner's Claude Code and Codex installs on Windows native, in WSL, or mixed?
 
@@ -223,7 +248,7 @@ Crates: `tauri` 2, `tokio`, `sqlx` with SQLite, `axum`, `rmcp` for the MCP serve
 src-tauri/src/
   hub/          rooms, routing, guardrails
   supervisor/   member actor, state machine, turn queue
-  drivers/      mod.rs (trait), claude.rs, codex.rs, external.rs
+  drivers/      mod.rs (trait), claude.rs, codex.rs
   bus_mcp/      MCP server and tool handlers
   store/        migrations, queries
   worktree.rs
@@ -238,10 +263,13 @@ Every provider sits behind one Rust trait. The hub and supervisor never mention 
 
 ### 6.1 The trait
 
+The M0 spikes compared this trait with the two CLIs. The sketch below is the corrected trait. Each change from the first version of this PRD has a reason in the notes after it. `docs/drivers.md`, "Summary for the drivers", gives the tested mechanism for each item.
+
 ```rust
 #[async_trait]
 pub trait AgentDriver: Send {
     fn capabilities(&self) -> Capabilities;
+    async fn list_models(&mut self) -> Result<Vec<ModelInfo>>;
     async fn start(&mut self, cfg: &LaunchConfig) -> Result<SessionId>;
     async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> Result<()>;
     async fn list_sessions(&self, cwd: &Path) -> Result<Vec<SessionSummary>>;
@@ -251,6 +279,7 @@ pub trait AgentDriver: Send {
     async fn compact(&mut self, keep: Option<String>) -> Result<()>;
     async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> Result<()>;
     async fn set_model(&mut self, model: &str, effort: Effort) -> Result<()>;
+    async fn set_permission_preset(&mut self, preset: PermissionPreset) -> Result<()>;
     async fn shutdown(&mut self) -> Result<()>;
     fn events(&mut self) -> mpsc::Receiver<DriverEvent>;
 }
@@ -260,86 +289,185 @@ pub struct Capabilities {
     pub list_sessions: bool,
     pub steer: bool,
     pub compact: bool,
+    pub compact_keep: bool,            // false: compact() accepts no keep text
     pub set_model_live: bool,
-    pub effort_levels: Vec<Effort>,
+    pub effort_levels: Vec<Effort>,    // the levels that the driver can map
     pub reports_context_usage: bool,
     pub permission_requests: bool,
 }
 
+pub struct ModelInfo {
+    pub id: String,                    // the value for LaunchConfig.model and set_model
+    pub display_name: String,
+    pub is_default: bool,
+    pub effort_levels: Vec<Effort>,    // empty: the model has no effort setting
+}
+
+pub struct TurnInput {
+    pub id: InputId,                   // made by the supervisor
+    pub text: String,
+}
+
+pub enum Effort { Low, Medium, High, Max }
+pub enum PermissionPreset { Ask, EditWorktree, FullAuto }
+pub enum Decision { Allow, Deny { reason: Option<String> } }
+pub enum Route { Subscription, ApiKey }
+pub enum StopReason { Completed, Interrupted, Failed }
+pub enum CompactionCause { Requested, Provider }
+pub enum ErrorKind { LoginNeeded, Other }
+
 pub enum DriverEvent {
-    SessionReady { session_id: SessionId },
+    SessionReady { session_id: SessionId, route: Route },
     TurnStarted { turn_id: TurnId },
     TextDelta { text: String },
     ToolCall { id: String, name: String, input: Value },
     ToolResult { id: String, ok: bool, summary: String },
     PermissionRequest { id: PermissionId, tool: String, input: Value },
-    Usage { context_tokens: u64, context_window: u64, input: u64, output: u64 },
-    TurnCompleted { turn_id: TurnId, stop: StopReason },
-    Compacted { before_tokens: u64, after_tokens: u64 },
-    Error { message: String, recoverable: bool },
+    PermissionClosed { id: PermissionId },
+    Usage { context_tokens: u64, context_window: Option<u64>, input: u64, output: u64 },
+    TurnCompleted { turn_id: TurnId, stop: StopReason, inputs: Vec<InputId> },
+    Compacted { cause: CompactionCause, before_tokens: Option<u64> },
+    Error { message: String, kind: ErrorKind, recoverable: bool },
     Exited { code: Option<i32> },
 }
 ```
 
-`LaunchConfig` carries: executable, launch environment (`native` only in v1), working directory, model, effort, the text to append to the system prompt (protocol card, brief, agent prompt), the bus MCP URL, and the permission preset. A method the provider cannot support returns `Unsupported`, and the UI hides the matching control using `capabilities()`.
+`LaunchConfig` carries: executable, launch environment (`native` only in v1), working directory, model, effort, the instruction text (protocol card, brief, agent prompt), the bus MCP URL, and the permission preset. A method the provider cannot support returns `Unsupported`, and the UI hides the matching control using `capabilities()`.
+
+The session of each CLI stores only a part of `LaunchConfig`. Thus `start` and `resume` both get the full `LaunchConfig`, and the driver sends all of it each time. Section 6.2, row "Send again on each start and resume", gives the list.
+
+Tested values of `Capabilities` for the process models of decision D11 (`docs/drivers.md`, "Capabilities" of each provider):
+
+| Field | Claude Code (long-lived process) | Codex (`codex app-server`) |
+| --- | --- | --- |
+| `resume` | `true` (#3) | `true` (#8) |
+| `list_sessions` | `true`. The driver scans the transcript files itself (#3). | `true` (#8) |
+| `steer` | `true` (#5). `false` in the fallback with one process per turn. | `true` (#10) |
+| `compact` | `true` (#6) | `true` (#11) |
+| `compact_keep` | `true` (#6) | `false` (#11) |
+| `set_model_live` | `true` (#5) | `true` (#10) |
+| `effort_levels` | `low`, `medium`, `high`, `max` (#5) | `low`, `medium`, `high`, `max` (#10) |
+| `reports_context_usage` | `true` (#6) | `true` (#11) |
+| `permission_requests` | `true` (#7) | `true` (#12) |
+
+What the spikes changed, and the rules that each driver and the supervisor must keep:
+
+- **`list_models` is new (proposed).** Section 6.3 needs the model list and the effort levels of each model at runtime. The Claude driver reads `models[]` in the reply to the `initialize` control request (#5). The Codex driver calls `model/list` (#10). Neither spends a turn. `Capabilities.effort_levels` gives only the levels that the driver can map. The levels of one model come from `ModelInfo.effort_levels`.
+- **`start` makes the session usable, and does three checks before it sends `SessionReady`.** It does the positive route check of section 5 (d). It checks that the bus MCP server is connected, and it fails if not: a CLI with no bus connection still runs (#4, #9). On Codex it checks that only the bus MCP server started (#9). `SessionReady.route` is new (proposed): it gives the route to the UI (section 11.8).
+- **A session is durable only after its first turn starts.** Claude Code creates the transcript file in the first turn (#3). Codex creates the rollout file in the first turn, and `thread/resume` of a thread with no turn fails (#8). The supervisor must not record a session as resumable before the first `TurnStarted`.
+- **The Claude session ID is made by the driver** and passed with `--session-id`. An ID is spent when the CLI creates the transcript file. After a failed start, the driver tries `--resume <id>` first. If the CLI reports `No conversation found with session ID`, the driver starts again with `--session-id <id>` (#3). The Codex thread ID is made by the server (#8).
+- **`prompt` starts one turn, and the supervisor never calls it while a turn runs.** Neither CLI enforces one turn at a time. A second `turn/start` on Codex does not fail: it steers the active turn (#10). A second user message on Claude Code waits in a queue and then runs (#5). Two resumes of one Claude session at the same time make a branch in the transcript (#3).
+- **The turn ID of a Claude turn is made by the driver.** The Claude stream has no turn ID (#3). The Codex turn ID is `turn.id` (#8).
+- **`steer` does not stop work in progress.** On Claude Code the model gets the steered message at the next tool boundary of the running turn. If the turn has no later tool boundary, the CLI holds the message and runs it as a new turn directly after the running turn (#5). On Codex the model gets the message when the model request or the tool call in progress ends, in the same turn (#10). The driver always uses `turn/steer` on Codex, with `expectedTurnId`. To change the work of an agent at once, the supervisor calls `interrupt` and then `prompt`.
+- **`TurnInput.id` and `TurnCompleted.inputs` are new (proposed).** A turn that takes a steered message gives one `TurnCompleted` for two inputs. A steered message that Claude Code holds gets a turn of its own. `inputs` tells the supervisor which inputs the completed turn answered, so that it can set the correct deliveries to `done` (section 7.4). The Claude driver puts the ID in `uuid` of the user message and reads `command_lifecycle` events or `user_message_uuids` of the `result` (#5). On Codex each accepted steer is in the active turn (#10).
+- **`interrupt` stops the running turn and cancels each steered input that has not started.** The Claude driver sends the `interrupt` control request with `cancel_queued: true`. Without that member, a steered message that waits starts a new turn after the stop (#5). The Codex driver sends `turn/interrupt` only after the notification `turn/started`: an earlier request fails with `no active turn to interrupt`, and the turn then runs to its end (#10). An interrupt with no running turn returns `Ok` and gives no `TurnCompleted` (#5). The supervisor returns each cancelled input to `pending`.
+- **An interrupt does not always stop the tool of the agent.** On Claude Code the Bash child was gone after the interrupt (#5). On Codex a shell command that the agent started stays alive after `turn/interrupt`, and its `item/completed` arrives after `turn/completed` (#10). Thus the supervisor must accept a `ToolResult` for a turn that is complete. The cleanup of that command belongs to "Process cleanup" in section 5 (#18).
+- **`StopReason` has three values: `Completed`, `Interrupted`, `Failed`.** The Codex driver maps `turn.status` of `turn/completed` directly (#8, #10). The Claude driver judges the `result` event in this order (#3, #5, #7):
+  1. An event with `num_turns: 0` and a `local_command` key is the reply to a slash command. It is not a turn.
+  2. `terminal_reason` is `aborted_tools` or `aborted_streaming`: `Interrupted`. Such a result can have `is_error: true` and `subtype: "error_during_execution"`, or `is_error: false` and `subtype: "success"`.
+  3. `is_error` is `true`: `Failed`. A turn with no login has `subtype: "success"` together with `is_error: true`.
+  4. `terminal_reason` is `completed`: `Completed`.
+  5. No `result` and the process exited: the driver supplies `Failed` and sends `Exited`. Some failures are one line on stderr and exit code 1.
+
+  The driver never uses the exit code or `subtype` alone.
+- **`Error.kind` is new (proposed).** `LoginNeeded` is necessary for the credential state "Login needed" of section 5 (e). Claude Code: a `result` with `is_error: true` and the text `Not logged in`, `Login expired` or `Login reached its time limit`. Codex: `account/read` with `account: null`, or a turn error with HTTP status 401 (#32). The form of a rate limit failure is not tested for either CLI (#32, "Not tested"), so this PRD defines no kind for it.
+- **`compact(keep)`:** Claude Code accepts the keep text (`/compact <keep>`), and the text controls the summary (#6). Codex accepts none: `thread/compact/start` has only `threadId`, and the vendor service makes the summary (#11). Thus `Capabilities.compact_keep` is new. When it is `false`, the supervisor calls `compact(None)` and section 8.4 says what it does with the keep text.
+- **`compact` reports success only when the CLI confirms a compaction.** On Claude Code a `/compact` that does nothing ends with a good `result`. The driver returns `Ok` only if `system/compact_boundary` or `compact_result: "success"` came before that `result` (#6). On Codex the compaction is a turn of its own with one `contextCompaction` item, and `turn/completed` ends it (#11). The driver does not send `TurnStarted`, `TextDelta` or `TurnCompleted` for a compaction step.
+- **`Compacted` changed.** It has a cause, and it has no after value. The Codex stream gives no before and after pair (#11). On Claude Code, `post_tokens` does not count the system prompt, so it is not the context size (#6). `before_tokens` is `pre_tokens` on Claude Code and the last `context_tokens` on Codex. The size after the compaction comes with the next `Usage` event: the Claude driver asks `get_context_usage` directly after the compaction, and the Codex driver has it after the first model request of the next turn. The Codex driver must not send the usage notification inside a compaction as `Usage`: it is an estimate with no base instructions (5,271 against a real 14,917).
+- **`Compacted` can arrive in each member state.** Codex can compact in the middle of a turn (#11). Claude Code compacts at the start of a turn (#6). The cause is `Provider` when the driver did not request the compaction: `trigger: "auto"` on Claude Code, and on Codex a `contextCompaction` item while no `thread/compact/start` of the driver is open.
+- **`Usage.context_window` is optional.** Claude Code reports no window before the first `result` (#6). The Codex schema permits `null` (#11). With no window, the UI shows tokens and no percent. Section 8.4 says which window each driver reports.
+- **`PermissionRequest.input` for a Codex file change comes from a joined item.** `item/fileChange/requestApproval` has no path and no diff. The driver keeps each started item by ID and takes `changes` from the `item/started` notification with the same `itemId` (#12). The working directory of a request is the working directory of the member: the Claude request does not hold it (#7).
+- **`PermissionClosed` is new (proposed).** A request can end with no answer: the turn is interrupted, the process exits, or a CLI timeout ends the tool call (#7). The driver then sends `PermissionClosed`, and the approvals tray removes the request.
+- **`Decision` has `Allow` and `Deny`.** "Always allow" is not a driver decision. Neither CLI keeps such a rule longer than its process: a Claude session rule and a Codex `acceptForSession` are both gone after a resume in a new process (#7, #12). Thus the supervisor keeps the rule and answers `Allow` itself (section 4, F6). The Claude driver must not answer with `updatedPermissions` whose `destination` is `localSettings`: the CLI then writes a file in the working directory of the agent (#7).
+- **A deny reason reaches the agent in a different way on each CLI.** Claude Code: the `message` of the deny answer is the text of the tool result (#7). Codex: the reply has no reason member. The driver sends `decline` and then `turn/steer` with the reason text (#12, tested one time).
+- **`set_model` applies from the next turn.** Claude Code: the control requests `set_model` and `apply_flag_settings` (`effortLevel`). `apply_flag_settings` replies `success` also for a bad value, so the driver reads `get_settings` to confirm (#5). The driver does not use the `/model` and `/effort` prompts. Codex: there is no request. The driver keeps the two values and sends them as `model` and `effort` on the next `turn/start` (#10). Codex does not check the values: a bad value fails the turn and stays on the thread. Thus the driver sends only values from `list_models`.
+- **`set_permission_preset` is new (proposed).** The preset of a running agent can change (section 11.6), and it applies from the next turn. Claude Code: the control request `set_permission_mode` between turns. A change to Full auto is refused unless the process started in that mode, so for that change the driver starts a new process with `--resume` and the new mode (#7). Codex: `approvalPolicy` and `sandboxPolicy` on the next `turn/start` (#12).
+- **`ToolCall` and `ToolResult` are not complete on Codex.** A command that the sandbox blocked gave no item at all (#12). The transcript drawer must not assume one `ToolCall` for each command.
+- **`TextDelta` needs `--include-partial-messages` on Claude Code.** With it, the `assistant` event repeats the text of the deltas, and the driver must not send that text again. Claude Code sends one `assistant` event for each content block: the driver removes duplicates by `message.id` (#3).
+- **`Exited` on Codex belongs to all members of the process** (decision D11). Each of them resumes its thread on a new process.
 
 ### 6.2 How each driver maps the trait
 
-Cells marked *verify* are the coding agent's first job in milestone 0. The rest is taken from the vendor documentation listed in Sources. Where a *verify* cell names vibe-code, the evidence is in `docs/reference/vibe-code/`.
+The M0 spikes tested each cell of the Claude Code column and of the Codex column on macOS, with Claude Code 2.1.335 and codex-cli 0.158.0, on the subscription login. A cell names its spike. `docs/drivers.md` has the exact messages and the evidence. The ACP column is not tested (section 5, "Deferred: Gemini CLI and ACP").
 
 | Trait need | Claude Code | Codex | ACP agents (deferred, not tested) |
 | --- | --- | --- | --- |
-| Process | `claude -p --input-format stream-json --output-format stream-json --verbose`, kept open | `codex app-server`, JSON-RPC over stdio | The agent's ACP command, such as `gemini --acp`, JSON-RPC over stdio |
-| Start | First user message line on stdin. The driver makes the session UUID and passes `--session-id`. The init event comes only after the first user message, and a long-lived process sends it again on each turn (#3). | `initialize`, `initialized`, then `thread/start` | `initialize`, then `session/new` with `cwd` and `mcpServers` |
-| Resume | `--resume <session-id>` | `thread/resume` | `session/resume` if the agent advertises `sessionCapabilities.resume`. Otherwise `session/load` if it advertises `loadSession`. |
-| List sessions | Scan the CLI's `.jsonl` transcript files. `--resume` accepts a session ID or a transcript path. | `thread/list` | `session/list` where offered. Otherwise paste an ID. |
-| Prompt | One JSON user message per line on stdin | `turn/start` with `threadId` and `input` | `session/prompt` |
-| Steer | A further user message while a turn runs. *verify semantics* | `turn/steer` | Unsupported. Queue instead. |
-| Interrupt | SIGINT, or the SDK's interrupt control request. Feature-detect from `capabilities` in the `system/init` event. *verify* | `turn/interrupt` | `session/cancel` |
-| Compact | Send `/compact <what to keep>` as a user message. *verify*: vibe-code recorded that `/compact` piped to `claude -p` is treated as an ordinary user message and does nothing. If that is also true for stream-json input, the driver reports `compact: false` and uses restart with handoff (section 8.5). | `thread/compact/start` | Send the agent's own compact command if it lists one. Otherwise Unsupported. |
-| Model and effort | Launch flags at start. On a live session, `/model <name>` and `/effort <level>` sent as a prompt. | `model` on `thread/start`, `effort` on `turn/start`. `model/list` returns each model's effort options. | Session config options where the agent exposes them. Otherwise launch settings. |
-| Bus tools | `--mcp-config <json>` | Codex MCP server config. Per-thread override *verify*. | `mcpServers` in `session/new`. Over HTTP only if the agent advertises `mcpCapabilities.http`. Otherwise through the stdio proxy in section 9. |
-| Protocol card | `--append-system-prompt` | First turn, or thread instructions. *verify* | `systemPrompt` in `session/new` if the agent advertises it. Otherwise the first turn. |
-| Permission requests | `--permission-mode` sets the baseline. `--permission-prompt-tool` points at a bus tool that blocks until the user answers. | Approval requests sent from server to client on the JSON-RPC stream | `session/request_permission` |
-| Context usage | Usage fields in result events | Token usage notifications. *verify name* | Where the agent reports it |
+| Process | One process for each agent: `claude -p --input-format stream-json --output-format stream-json --verbose`, kept open. `--verbose` is necessary (#3). The Rust core speaks the raw protocol. | One `codex app-server` process, JSON-RPC over stdio. One JSON value on each line, no `jsonrpc` member. Each member is one thread (#8, #9). | The agent's ACP command, such as `gemini --acp`, JSON-RPC over stdio |
+| Start | The driver makes the session UUID and passes `--session-id`. The process prints nothing before the first user message. `system/init` comes after that message, and again on each turn: the driver sends `SessionReady` one time (#3). Control requests work before the first turn (#5). | `initialize` with `clientInfo`, then `initialized`, one time for each process. Then `thread/start`. The thread ID is `result.thread.id` (#8). | `initialize`, then `session/new` with `cwd` and `mcpServers` |
+| Resume | `--resume <session-id>` on a new process. It works from each working directory, after a kill while idle and after a kill in a turn. The CLI repairs the transcript (#3). | `thread/resume {threadId}`, necessary on a new process before `turn/start`. A turn that was killed is in the history as `interrupted`, with its user message and with no reply (#8). | `session/resume` if the agent advertises `sessionCapabilities.resume`. Otherwise `session/load` if it advertises `loadSession`. |
+| List sessions | No list command. The driver scans `<config dir>/projects/<directory name>/*.jsonl`. The format is not a documented interface. Some lines hold personal data (#3). `--resume` accepts a session ID or a transcript path. | `thread/list {cwd, sourceKinds}`. The first prompt is `preview`. With no `sourceKinds`, threads from `codex exec` are not in the list (#8). | `session/list` where offered. Otherwise paste an ID. |
+| Prompt | One JSON line on stdin: `{"type":"user","message":{"role":"user","content":"..."},"uuid":"<input id>"}`. The prompt never goes in the arguments (#3, #5). | `turn/start` with `threadId` and `input`. The turn ID is `result.turn.id` (#8). | `session/prompt` |
+| Text stream | `stream_event` with `content_block_delta` and `text_delta`. Needs `--include-partial-messages` (#3). | `item/agentMessage/delta` (#8). | Not tested |
+| End of a turn | The `result` event. Judge it as section 6.1 says: `terminal_reason`, then `is_error`, then `subtype` (#3, #5). | `turn/completed` with `turn.status`: `completed`, `interrupted` or `failed` (#8, #10). | Not tested |
+| Steer | A further user message line while a turn runs. The model gets it at the next tool boundary. If there is none, it runs as the next turn. `"priority":"now"` stops the turn and runs the message at once (#5). | `turn/steer {threadId, expectedTurnId, input}`. The model gets it when the step in progress ends, in the same turn (#10). | Unsupported. Queue instead. |
+| Interrupt | The control request `{"subtype":"interrupt","cancel_queued":true}` on stdin. It stopped 10 of 10 turns and kept the process. Detect it from the `success` reply, not from `capabilities`. SIGINT also stops the turn, but the process then exits with code 0 (#5). | `turn/interrupt {threadId, turnId}`, sent after `turn/started`. It stopped 11 of 11 active turns. A command that the agent started stays alive (#10). | `session/cancel` |
+| Compact | The user message `/compact <what to keep>` while idle. Success only with `system/compact_boundary`. `trigger` is `manual` (#6). | `thread/compact/start {threadId}`. No keep text. The compaction is a turn with one `contextCompaction` item (#11). | Send the agent's own compact command if it lists one. Otherwise Unsupported. |
+| Provider-initiated compaction | `system/compact_boundary` with `trigger: "auto"`, in a normal turn, before the first `assistant` event. `system/status` with `"compacting"` alone is not a compaction: it can fail (#6). | An `item/started` and `item/completed` pair with `item.type: "contextCompaction"`, in a turn that the driver started with `turn/start`. It can come in the middle of a turn (#11). | Not tested |
+| Model and effort | `--model` and `--effort` at each process start. On a live session: the control requests `set_model` and `apply_flag_settings`, checked with `get_settings` (#5). | `model` and `config.model_reasoning_effort` on `thread/start`. On a live thread: `model` and `effort` on `turn/start`. They stay for the later turns (#8, #10). | Session config options where the agent exposes them. Otherwise launch settings. |
+| Model list | `models[]` in the reply to the `initialize` control request, with `supportedEffortLevels` for each model. Not a documented interface (#5). | `model/list`, with `supportedReasoningEfforts` for each model (#10). | Not tested |
+| Bus tools | `--mcp-config <file>` with `{"mcpServers":{"room":{"type":"http","url":"<bus URL>"}}}`. The file has mode 0600, because the URL holds the member token. Check `mcp_servers` in `system/init` or the `mcp_status` reply (#4). | A thread override: `config.mcp_servers.room` on `thread/start`, with `url` and `"required": true`. The URL goes on stdin, not in the arguments. Two threads on one process had different URLs (#9). | `mcpServers` in `session/new`. Over HTTP only if the agent advertises `mcpCapabilities.http`. Otherwise through the stdio proxy in section 9. |
+| Bus tool allowance | `--allowedTools mcp__room`. Without it, each bus tool call is refused or asks, in the modes of the presets Ask and Edit in worktree (#4, #7). | `"default_tools_approval_mode": "approve"` in the bus entry. Without it, a bus tool call asks, or fails when the approval policy is `never` (#9). | Not tested |
+| MCP isolation | `--strict-mcp-config`. With it, no server of `.mcp.json`, of the user file, of a plugin or of claude.ai loads (#4). | No strict flag exists. Read the names with `config/read {cwd}`. Then send `{"enabled": false}` for each name and `"features.apps": false`. Then check that only the bus started (#9). | Not tested |
+| Protocol card | `--append-system-prompt <text>`, or `--append-system-prompt-file <file>`, on each process start. For an adopted session, also as a turn (#4, #6). | `developerInstructions` on `thread/start`, and again on each `thread/resume` (#9, #11). | `systemPrompt` in `session/new` if the agent advertises it. Otherwise the first turn. |
+| Permission preset | `--permission-mode <mode>` on each process start. Section 6.4 (#7). | `approvalPolicy` and `sandbox` on `thread/start` and on each `thread/resume`. Section 6.4 (#12). | Not tested |
+| Permission requests | `--permission-prompt-tool stdio`: the CLI writes a `can_use_tool` control request on stdout, and the driver answers with a control response on stdin. A wait of 330 s completed. A second route, an MCP tool, is the fallback: see below (#7). | Requests from the server: `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`. The reply is `{"decision":"accept"}` or `{"decision":"decline"}`. A wait of 310 s completed, and a second thread ran a turn in that time (#12). | `session/request_permission` |
+| Context usage | After each `result`: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of the last `assistant` event. The control request `get_context_usage` gives the same count and the window `maxTokens`. The `usage` of the `result` is the spend of the turn (#6). | `thread/tokenUsage/updated`. `context_tokens` is `tokenUsage.last.totalTokens`. `context_window` is `tokenUsage.modelContextWindow` (#11). | Where the agent reports it |
 | Subscription route | The `account` object in the reply to the `initialize` control request. `claude auth status --json` with no turn (#32). | `account/read`: `account.type` (#32). | No signal is known. M0 must find one. *verify* |
+| Send again on each start and resume | The session stores none of these: the MCP flags, `--allowedTools`, the card text, `--permission-mode`, the permission route, `--model`, `--effort` (#4, #5, #6, #7). | The thread does not store all of these: the thread `config` (bus entry, disabled servers, `features.apps`), `developerInstructions`, `approvalPolicy`, `sandbox`, `model` (#9, #10, #12). | Not tested |
 
-Known from vibe-code, to confirm. Each item is a *verify* for M0. See `docs/reference/vibe-code/`.
+The one *verify* that stays in the table is in the ACP column. No spike ran against an ACP agent, and the issues for Gemini CLI (#13 to #17) are closed as not planned.
 
-- Claude prompts go on stdin, never in argv. A variadic flag such as `--tools` can take a positional prompt as one of its values.
-- The caller mints the Claude session UUID and passes it with `--session-id`. Confirmed by #3, with one correction: an ID is spent when the CLI creates the transcript file, not on the first attempt. After that, use `--resume` with the same ID.
-- Judge a Claude turn by the result envelope, not by the exit code. Read `is_error` before `subtype`: a turn with no login has `"subtype":"success"` and `"is_error":true` (#3). Some failures have no `result` event: they are one line on stderr and exit code 1.
-- Context occupancy comes from the usage of the last assistant message, not from the result totals. The result totals are a sum of every request in the turn.
-- `codex exec resume` does not inherit model, effort, working directory or sandbox. Check whether `thread/resume` does.
-- `codex app-server` needs `clientInfo` in `initialize`. It uses newline-delimited JSON with no `jsonrpc` member.
+More tested facts that the drivers must keep. Each one confirms or corrects a finding of vibe-code (`docs/reference/vibe-code/`).
 
-If the raw Claude stream protocol cannot interrupt or change model reliably, the fallback is a small Node sidecar that wraps the official Claude Agent SDK and speaks a JSONL protocol the `ClaudeDriver` defines. The trait does not change.
+- Claude prompts go on stdin, never in the arguments. `--mcp-config` and `--allowedTools` are variadic: put a different flag after each one (#4). The case "a variadic flag takes a positional prompt" is not tested (#3).
+- `--mcp-config` takes a file, not inline JSON, and the Codex bus URL goes in the thread `config`. The bus URL holds the member token, so it must not be in the arguments of a process (#4, #9).
+- Without `--strict-mcp-config`, `claude -p` starts each server of a project `.mcp.json` with no approval (#4). A repository can thus start any command. This is the reason that the isolation is a hard rule (section 12).
+- The Claude system prompt is recorded one time for each session. A different text on `--resume` has no effect until the next compaction. The record ends at a compaction, and the next request makes a new record from the flags of its process (#4, #6). Codex is the same: a new card on `thread/resume` has an effect only after the next compaction (#9).
+- Claude Code defers MCP tools: the agent calls the built-in `ToolSearch` before the first use of each bus tool in a session. Section 9 says how the driver removes this step (#4).
+- Plan mode of Claude Code refuses each MCP tool call, also with a rule. The driver never starts a member in plan mode (#4).
+- Context occupancy on Claude Code comes from the usage of the last assistant message, not from the result totals. `result.modelUsage` holds all models of the session: use `assistant` `message.model` for the active model (#5, #6).
+- `thread/resume` keeps model, effort and working directory. After a plain resume, the approval policy is the last value and the sandbox is the value of `thread/start`, which can be a mix of two presets (#8, #12). This is the reason for the row "Send again on each start and resume".
+- `codex app-server` needs `clientInfo` in `initialize`. The server accepts a request with or without a `jsonrpc` member. A message with `method` and `id` is a request from the server, and its IDs are in a different number space from the IDs of the client (#8, #12).
+- The Codex stream reports neither the model nor the effort of a turn. The driver records the values that it sent. `thread/read` confirms them with no turn (#10).
 
-M0 decides the shape of each driver. There are three candidate shapes for the Claude driver and two for the Codex driver:
+**The two permission routes of Claude Code (#7).** The control route (`--permission-prompt-tool stdio`) is the route of this PRD. It needs stdin open, which the long-lived process has. The second route is `--permission-prompt-tool mcp__<server>__<tool>`: the CLI calls an MCP tool and waits for its result. It works with stdin closed, so it is the route of the fallback with one process per turn. On a Streamable HTTP server such as the bus, a silent answer fails after 60 s with the default settings, and an SSE answer with no progress fails after 300 s. Each of two settings made a wait of 330 s complete: `"timeout": <ms>` in the server entry of the MCP config, or `notifications/progress` on the SSE answer. A timeout is not a deny: the agent sees a tool error and the request in the approvals tray is stale.
 
-- A long-lived process, as in the table. This is the default of this PRD.
-- One process per turn, resumed by session ID: `claude -p --resume <id>` or `codex exec resume <id>`. vibe-code proves this shape: it runs every turn this way. A delivery maps to a spawn. This shape loses steering and graceful interrupt.
-- For Claude only, the Node sidecar on the Claude Agent SDK.
+**Driver process model (decision D11, issue #19).** The owner confirmed this on 2026-12-03. `docs/drivers.md`, "Driver process model (#19)", has the evidence.
 
-An option is acceptable only if M0 proves that it runs on the subscription login.
+- **Codex: one long-lived `codex app-server` process.** `codex exec` is rejected. It has no interrupt, no steer, no compaction command, no context usage on its stream, no approval round trip and no text deltas, and an HTTP MCP entry puts the member token in the arguments (#8, #9, #10, #11, #12). All Codex members share the one process, one thread for each member (proposed). The spikes tested two threads on one process: different bus URLs, turns at the same time, and an approval wait that did not stop the other thread (#8, #9, #12). More than two threads is not tested. One process for each member uses the same protocol and is the alternative.
+- **Claude Code: one long-lived process for each agent, with the raw protocol spoken by the Rust core.** It gives steer, a live model and effort change, an interrupt that keeps the process, and the control route for permission requests (#5, #7). No Node sidecar: spike #5 showed that the raw protocol is sufficient.
+- **Fallback, Claude Code only: one process per turn** (`claude -p --resume <id>`, prompt on stdin). It loses steer and the live model change. SIGINT still gives a graceful stop with a `result` and usage (#5). It needs the MCP route for permission requests. A warm long-lived process starts its first text about 0.4 s earlier (#3).
+- Each chosen model ran on the subscription login with no API-key variable in the environment (`docs/drivers.md`, "Evidence of the route" and "Subscription route evidence" of each spike).
+- If spike #18 shows a cleanup reason against long-lived processes, the owner reviews this decision.
 
-Do not launch Claude with `--bare`. Bare mode does not use the subscription login. Without it, a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would, which is what an adopted session expects.
+Do not launch Claude with `--bare`. Bare mode does not use the subscription login (#32). Without it, a headless session loads the project's `CLAUDE.md`, the skills and the plugins of the user, which is what an adopted session expects (#4). Hooks were not checked. With `--strict-mcp-config`, the session loads no MCP server but the bus, so an adopted session loses the MCP servers that it had in the terminal. Codex loads the `AGENTS.md` of the working directory (#9). The app does not control these files.
 
 ### 6.3 Models and effort
 
-- Effort is one normalized setting in the app: `low`, `medium`, `high`, `max`. Each driver maps it to the provider's own values. The UI offers only the levels in `capabilities().effort_levels` for the chosen model.
-- Model lists come from the provider at runtime where it offers one, such as Codex `model/list`. For the others the list lives in an editable `providers.json` in the app data directory, never in Rust source, because model names change often. The Claude model list can possibly be read from the CLI with an `initialize` control request (*verify*, `docs/reference/vibe-code/claude-code.md` section 8). If that is true, Claude needs no hand-kept list.
+- Effort is one normalized setting in the app: `low`, `medium`, `high`, `max`. Each driver maps it to the provider's own values. For Claude Code and for Codex, the four levels map to the values of the same name (#5, #10).
+- The CLIs have more levels. Claude Code has `xhigh`, between `high` and `max`. Codex has `xhigh`, and `ultra` for some models. v1 does not offer them (proposed). A driver ignores a level that it cannot map.
+- The UI offers only the levels of the chosen model, from `ModelInfo.effort_levels`. A model can have fewer levels, or no effort setting: one Claude model in the list of 2.1.335 has none (#5).
+- Real turns ran with `low`, `medium` and `high` on Claude Code, and with `low` and `max` on Codex. The other levels were set or listed, and no turn ran with them (#5, #10).
+- Model lists come from the provider at runtime, through `list_models`. Claude Code: `models[]` in the reply to the `initialize` control request, about 0.2 s and no turn (#5). Codex: `model/list`, which also gives the default model in `isDefault` (#10). The lists belong to the login of the user and they change. Model names never go in Rust source.
+- The Claude list is not a documented interface. The parser must fail closed, and an editable `providers.json` in the app data directory holds the fallback list for Claude Code. Codex needs no fallback list.
+- An unknown effort value is not an error on Claude Code: the CLI prints a warning and uses its default (#5). An unknown model or effort on Codex fails the turn and stays on the thread (#10). Thus a driver sends only values from its model list.
 - `providers.json` also holds each provider's executable name and default arguments.
 
 ### 6.4 Permission presets
 
 | Preset | Meaning | Driver mapping |
 | --- | --- | --- |
-| Ask | Every file edit and command asks the user. | Provider default with requests routed to the approvals tray. |
-| Edit in worktree | Edits inside the agent's working directory are allowed. Commands and anything outside ask. | Provider's accept-edits or workspace-write mode. |
+| Ask | Every file edit and command asks the user. | The provider's strictest ask mode, with requests routed to the approvals tray. It is not the provider default (#12). |
+| Edit in worktree | The agent works freely inside its working directory and asks before anything outside it. Claude Code asks more often than Codex: it asks before most commands. This is the default preset. | Provider's accept-edits or workspace-write mode. |
 | Full auto | Nothing asks. The agent runs with the safety checks of its CLI off. | Provider's bypass mode. The UI shows a warning badge on the agent. |
 
-Full auto must be available for each agent. The owner decided this on 2026-12-03. It is the mode that vibe-code uses for its implementer. The tested mapping (`docs/drivers.md`, "Permissions (#7)" and "Permissions (#12)"):
+The owner decided these points on 2026-12-03 (issue #22):
+
+- "Edit in worktree" is the default preset for a new agent. The user can change the default in the settings (section 11.8), and the preset of each agent in the agent form (section 11.6).
+- The preset "Edit in worktree" is defined by its limit: the working directory of the agent. The two CLIs keep that limit in different ways, and the tables below give the tested behaviour of each.
+- Full auto must be available for each agent. It is the mode that vibe-code uses for its implementer.
+
+The tested mapping (`docs/drivers.md`, "Permissions (#7)" and "Permissions (#12)"):
 
 | Preset | Claude Code | Codex (`codex app-server`) |
 | --- | --- | --- |
@@ -350,9 +478,32 @@ Full auto must be available for each agent. The owner decided this on 2026-12-03
 - The mode is not stored in the session of either CLI. The driver sends it on each start and each resume.
 - Full auto does not change the MCP isolation. An agent on Full auto still reaches only the bus MCP server (`--strict-mcp-config` for Claude Code).
 - Full auto does not change the worktree or the working directory. On this preset nothing stops a write outside them.
-- "Edit in worktree" is not the same on the two CLIs. Claude Code asks before most commands. Codex runs commands in the working directory with no request, and the sandbox is the limit. Issue #22 owns the wording.
+- "Edit in worktree" is not the same on the two CLIs. Claude Code asks before most commands. Codex runs commands in the working directory with no request, and the sandbox is the limit.
 
-### 6.5 External members
+Tested behaviour of each preset (#7, #12):
+
+| Preset | Claude Code | Codex |
+| --- | --- | --- |
+| Ask | A file write, `touch`, `python3 -c ...` and an MCP tool call each cause a request. A read-only command such as `ls` causes no request. | A file edit and a shell command each cause a request. `ls` also causes a request. |
+| Edit in worktree | A file write in the working directory causes no request. A file write outside it causes a request. `touch` and `rm` on paths in the working directory cause no request. Other commands (`python3 -c ...`) cause a request. | An edit in the working directory causes no request. An edit outside causes a request. A command causes no request: it runs in the sandbox. A command that writes outside is blocked with no request, unless the agent asks to run it with no sandbox. |
+| Full auto | A file write in and outside the working directory, and a shell command, cause no request. | An edit and a command cause no request, in and outside the working directory. There is no sandbox. |
+
+More facts for the drivers:
+
+- **A preset that asks needs a route on Claude Code.** In a headless run nothing asks by itself. With no `--permission-prompt-tool`, the CLI denies each action that needs a request (#7).
+- **The bus tools never ask.** The bus tool allowance of section 6.2 is necessary in the presets Ask and Edit in worktree. Without it, each `send` waits for the user or fails (#4, #7, #9).
+- **Claude Code, Edit in worktree:** an agent can create and delete files in its working directory with shell commands, with no request. The vendor page lists `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed`. Only `touch` and `rm` are tested (#7).
+- **Codex, Edit in worktree:** no tested setting gives "edits are free, each command asks". The sandbox also permits writes to `$TMPDIR`. `sandboxPolicy` on `turn/start` with `excludeTmpdirEnvVar: true` and `excludeSlashTmp: true` stops that (#12).
+- **Codex, outside the working directory:** an edit outside asks. A command that writes outside does not ask by itself: the sandbox blocks it, and the agent can then ask to run it with no sandbox, which causes a request (#12).
+- **Codex, "Allow once":** an accepted command runs with no sandbox. It can write outside the working directory (#12). The approvals tray says so (section 11.7).
+- **Codex, Ask:** `untrusted` works as the `approvalPolicy` parameter. The same value as a configuration key is refused as "no longer supported", so the vendor can remove it (#12, section 14).
+- **Full auto:** the vendor page of Claude Code says that some actions still end in a prompt or a denial in this mode. Not tested (#7).
+- **A change of the preset on a live session** works on the two CLIs (section 6.1, `set_permission_preset`).
+- **Not tested:** a Codex working directory that is a git worktree. The `.git` data of a worktree is outside the working directory, so `git commit` in the `workspace-write` sandbox can fail (#12). Test it when worktrees land in M2 (section 14).
+
+### 6.5 External members (deferred)
+
+External members are not part of v1. The owner decided this on 2026-12-03 (issue #23). They move to a milestone after v1. The text below stays as a design note, as the Gemini CLI and ACP notes do. It is not a v1 requirement, no milestone in section 13 builds it, and none of it is tested. `drivers/external.rs` is not in the planned layout.
 
 An external member is an agent the app cannot or should not drive: a CLI with no driver, or a session the user wants to keep in a terminal.
 
@@ -412,6 +563,13 @@ The moderator is not given a turn for messages other members address to each oth
 
 When a member is idle and has pending deliveries, the supervisor puts all of them into one turn. When the member is busy they wait, except that an `urgent` message is steered into the running turn if the driver supports it. Because the app starts the turn, agents the app drives never call a read or acknowledge tool.
 
+Rules that come from the spikes:
+
+- **The supervisor enforces one turn at a time.** It calls `prompt` only when the member is `idle`. Neither CLI refuses a second turn: Codex steers the active turn with it, and Claude Code puts it in a queue (#5, #10).
+- **A steered delivery is `in_turn`.** It becomes `done` when a `TurnCompleted` lists its input in `inputs` (section 6.1). This is normally the running turn. On Claude Code it can be a turn that the CLI starts directly after the running turn, when that turn had no later tool boundary (#5). The driver reports that turn with `TurnStarted` and `TurnCompleted`, and the member stays `running`.
+- **A stop returns steered deliveries that did not start to `pending`.** This does not count as an attempt.
+- **After a crash in a turn on Codex, the agent sees the messages of that turn two times.** The prompt of the killed turn stays in the thread, and the delivery is sent again (#8).
+
 The turn input uses this exact shape, so agents learn one format:
 
 ```
@@ -462,12 +620,25 @@ The supervisor runs one state machine per agent and is the only code that calls 
 | `error` | Process exited or the driver failed. | Auto-resume succeeds, to `idle`. Otherwise waits for the user. |
 | `stopped` | Removed from the room, or the room is closed. | Room reopened, to `starting`. |
 
+Notes from the spikes:
+
+- `needs_approval`: Codex reports the wait in `thread/status/changed` with `waitingOnApproval` (#12). The Claude stream has no such event: the driver sets the state when the permission request arrives (#7).
+- A `Compacted` event with the cause `Provider` does not change the state. It can arrive while the member is `running` (#11).
+- A member is `starting` until its first turn completes. Before that turn, the session is not durable and cannot be resumed (#3, #8).
+
 ### 8.2 Start sequence
 
 1. Create the worktree if enabled. An adopted session keeps its original working directory and gets no worktree.
-2. Build the `LaunchConfig` and call `start` or `resume`.
-3. Send the first turn: protocol card, room brief, the agent's own prompt, and for a late joiner the catch-up. Where the driver can append to the system prompt, the card goes there instead and survives compaction.
+2. Build the `LaunchConfig` and call `start` or `resume`. The instruction text of the `LaunchConfig` is the protocol card, the room brief and the agent's own prompt. The driver puts it in the instruction channel of the CLI: `--append-system-prompt` for Claude Code, `developerInstructions` for Codex (#4, #9). The driver does the checks of section 6.1 (route, bus connection, MCP isolation) and fails the start if one fails.
+3. Send the first turn. The first turn is necessary: the session of each CLI is durable only after its first turn starts (#3, #8).
+   - A new session (proposed): one short fixed text that tells the agent that the room is open and that messages arrive as its next input. For a late joiner, the catch-up follows it.
+   - A session after a restart with handoff: the handoff note (section 8.5).
+   - An adopted session: the instruction text itself, as the turn. Both CLIs keep the instructions that the session started with until the next compaction, so the instruction channel has no effect before that (#4, #9). A card that is sent as a turn was in effect in the next turn (#4, Claude Code). This is not tested for Codex.
 4. On `TurnCompleted` the member is `idle` and shows Ready.
+
+The driver passes the same instruction text on each later start and resume of the session, also for an adopted session. This is a hard rule. The text survives a compaction only if the process that compacts has it (#4, #6, #9). When each start has it, the text is in effect again after each compaction, and for an adopted session it moves into the instruction channel at the first compaction.
+
+A changed instruction text, for example a new roster, has no effect through the instruction channel before the next compaction (#4, #9). Thus roster changes reach an agent through the header line of its next turn input (section 7.4).
 
 ### 8.3 The protocol card
 
@@ -499,15 +670,26 @@ Assign work with kind "task". When the room's goal is met, call close_room
 with a summary.
 ```
 
+The bus tools are the tools of the MCP server `room`. Each CLI shows a tool to its agent as `mcp__room__<tool>`, for example `mcp__room__send` (#4, #9). The card can keep the short names.
+
+The working directory of an agent can hold instruction files that the app does not control: `CLAUDE.md` for Claude Code and `AGENTS.md` for Codex. Each CLI loads its file together with the card (#4, #9).
+
 ### 8.4 Compaction
 
-- **Triggers.** The Compact button. An automatic threshold, default 75% of the context window, editable per agent. The moderator's `request_compact`. Claude Code and Codex also compact on their own in headless mode. The app's threshold exists so that compaction happens at an idle moment, with the app's keep-instructions, before the provider's own trigger.
+- **Triggers.** The Compact button. An automatic threshold, default 75% of the context window, editable per agent. The moderator's `request_compact`. Claude Code and Codex also compact on their own in headless mode (#6, #11). The app's threshold exists so that compaction happens at an idle moment, with the app's keep-instructions, before the provider's own trigger.
+- **The window (proposed).** The context window of the meter and of the threshold is the window at which the provider compacts. It is not always the window of the model. The provider's own compaction stays on. It is the safety net for a turn that fills the context before the agent is idle.
+  - Claude Code: the driver reads `maxTokens` and `totalTokens` from the control request `get_context_usage` after each turn, and reports them as `context_window` and `context_tokens`. In the test, the model window was 1,000,000 tokens, `maxTokens` was 400,000, and the CLI compacts at about 367,000 (#6). 75% of the model window is 750,000, which comes after the provider's trigger. 75% of `maxTokens` is 300,000, which comes before it. `maxTokens` is correct only after the first reply of the model in a process, so the driver reports no window before that.
+  - Codex: `context_window` is `modelContextWindow` of `thread/tokenUsage/updated` (258,400 in each test). The default threshold of Codex's own compaction is not tested (#11). If Codex compacts first, the supervisor handles it as a provider-initiated compaction.
+  - Tested options that this rule does not use: `--autocompact <tokens>` sets the Claude window for one launch (smallest value 100k, and the CLI then compacts at 67,000). `DISABLE_AUTO_COMPACT=1` stops the compaction of Claude Code. `model_auto_compact_token_limit` in the thread `config` sets the Codex trigger (tested with 20,000). The fallback with one process per turn has no `get_context_usage` after a turn in the same process: it passes `--autocompact <tokens>` and uses that value as the window (#6).
 - **Timing.** A request is recorded and runs when the agent is next `idle`. A running turn is never interrupted to compact.
-- **Procedure.** Set `compacting`. Call `compact(keep)`, where `keep` is the user's text plus the default: name and role, room rules, current task, open questions, commit hashes. Wait for completion. Mark the card for re-injection unless it lives in the system prompt. Post a system event with before and after token counts.
+- **Procedure.** Set `compacting`. Call `compact(keep)`, where `keep` is the user's text plus the default: name and role, room rules, current task, open questions, commit hashes. Wait for completion. Post a system event with the token count before the compaction. Add the count after the compaction to that event when the next `Usage` event arrives: at once for Claude Code, and after the next turn for Codex (section 6.1). Until then the context meter keeps its last value and shows it as stale.
+- **Keep text when `compact_keep` is false (proposed).** Codex accepts no keep text (#11). The supervisor calls `compact(None)`. It puts the user's keep text at the start of that agent's next turn input, labelled as a note from the human. It does not send the default list: the name, the role and the room rules are in the card, and the vendor service makes the summary. In the tested threads, a Codex compaction kept each earlier user message word for word. This is tested only for threads with 1 to 3 user messages.
+- **The card after a compaction.** The card lives in the instruction channel of each CLI and survives a compaction under the rule of section 8.2: the process that compacts has the card. Tested for a manual and for a provider-initiated compaction on both CLIs (#6, #9, #11). Thus v1 does not send the card again after a compaction. `members.card_reinject_due` and the re-injection below stay in the design for a later driver that has no instruction channel.
 - **Re-injection.** The card is prepended to the agent's next turn input. It does not start a turn of its own.
-- **Provider-initiated compaction.** When a driver reports a compaction the supervisor did not request, the card is marked for re-injection the same way.
+- **Provider-initiated compaction.** When a driver reports a compaction with the cause `Provider`, the supervisor posts the same system event. The member state does not change: such a compaction can arrive while the member is `running` (#6, #11). The vendor documentation of Claude Code also names a compaction of an idle session. It is not tested (#6).
+- **What must not reach the room.** The compaction step of Claude Code prints the summary as a synthetic user event, and that text holds the path of the transcript file. The driver does not post it and does not send it as `TextDelta` (#6, section 12).
 - **Unsupported.** If `capabilities().compact` is false, the button reads Restart with handoff.
-- Deliveries that arrive during compaction stay `pending`.
+- Deliveries that arrive during compaction stay `pending`. A Codex compaction is a turn that accepts no steer (from the schema, not tested, #10).
 
 ### 8.5 Restart with handoff
 
@@ -515,16 +697,19 @@ This works for every provider and is the recommended policy for the moderator, w
 
 1. The supervisor sends one turn asking for a handoff note: current task, state of the work, decisions made, open items, relevant files and commits.
 2. The note is stored.
-3. The session is shut down and a new one started with the same config. The old session ID is kept in history.
-4. The first turn is the card, the brief, the agent's prompt and the note, plus the seq from which `read_log` has the rest.
+3. The session is shut down and a new one started with the same config. The old session ID is kept in history. The new session has a new session ID: a Claude session ID cannot be used again (#3).
+4. The instruction text (card, brief, agent's prompt) goes in the instruction channel as for each start. The first turn is the note, plus the seq from which `read_log` has the rest.
 
 Each agent has a context policy setting: `compact`, `restart`, or `manual`. Default `compact` for workers and `restart` for the moderator.
 
 ### 8.6 Failures
 
-- Unexpected process exit: one automatic `resume` of the same session. If that fails the member shows the error with Retry and Start fresh.
-- Provider rate limit: the member goes to `held`, shows the reset time when the provider gives one, and retries after it.
-- A turn running longer than 30 minutes with no events raises a warning on the member. It is not killed automatically.
+- Unexpected process exit: one automatic `resume` of the same session. If that fails the member shows the error with Retry and Start fresh. An exit of the Codex process is an exit for each Codex member, and each one resumes its thread on the new process (decision D11).
+- A process that exits in a turn: the session is usable after the resume on both CLIs. The reply in progress is lost, and no usage arrives for that turn (#3, #8). The deliveries of that turn return to `pending` (section 7.4). On Codex the prompt of the killed turn stays in the thread, so the agent sees those messages two times (#8).
+- A kill of a CLI process can leave the commands of the agent alive (#3, #10). "Process cleanup" in section 5 owns this (#18).
+- Login needed: when a driver reports `ErrorKind::LoginNeeded`, the supervisor stops the turn queue of that member and the app shows the instruction of section 5 (e). It checks the state again with the no-turn check when the user retries (#32).
+- Provider rate limit: the member goes to `held`, shows the reset time when the provider gives one, and retries after it. Below the limit, both CLIs report the windows and the reset times: `rate_limit_event` on Claude Code, and `account/rateLimits/updated` on Codex. No spike reached a limit, so the form of the failure at the limit is not tested (#32). The drivers must find it in M3.
+- A turn running longer than 30 minutes with no events raises a warning on the member. It is not killed automatically. A permission request that waits is not such a turn: neither CLI sends an event while it waits (#7, #12).
 
 ### 8.7 Worktrees
 
@@ -534,7 +719,7 @@ Each agent has a context policy setting: `compact`, `restart`, or `manual`. Defa
 
 ## 9. Bus tools
 
-Agents reach the room through one MCP server named `room`, served by the app at `http://127.0.0.1:<port>/mcp/<member-token>`. The token decides the room, the member and which tools are listed.
+Agents reach the room through one MCP server named `room`, served by the app at `http://127.0.0.1:<port>/mcp/<member-token>`. The token decides the room, the member and which tools are listed. Claude Code and Codex both connect to it over Streamable HTTP on loopback, with no header and no OAuth step (#4, #9). Each CLI shows a tool to its agent as `mcp__room__<tool>`, and the drivers report tool calls with that name.
 
 | Tool | Listed for | Parameters | Behaviour |
 | --- | --- | --- | --- |
@@ -545,10 +730,10 @@ Agents reach the room through one MCP server named `room`, served by the app at 
 | `dismiss` | Moderator | `seq: int`, `reason: string` | Marks an unaddressed message as needing no recipient. |
 | `request_compact` | Moderator | `member: string` | Queues compaction or restart for that member per its context policy. |
 | `close_room` | Moderator | `summary: string` | Posts a close proposal for the human to accept. |
-| `read` | External members | none | Returns that member's pending deliveries. |
-| `ack` | External members | `seqs: int[]` | Marks those deliveries done. |
-| `wait_for_messages` | External members | `timeout_s?: int` (max 100) | Blocks until a delivery is pending, then returns it as `read` does. Returns `NO_MESSAGES` on timeout. |
-| `permission_prompt` | Claude driver only | As the Claude CLI defines for its permission prompt tool | Blocks until the human answers in the approvals tray, then returns the allow or deny payload. |
+| `read` | External members (deferred, not in v1) | none | Returns that member's pending deliveries. |
+| `ack` | External members (deferred, not in v1) | `seqs: int[]` | Marks those deliveries done. |
+| `wait_for_messages` | External members (deferred, not in v1) | `timeout_s?: int` (max 100) | Blocks until a delivery is pending, then returns it as `read` does. Returns `NO_MESSAGES` on timeout. |
+| `permission_prompt` | Claude driver, fallback only | `tool_name: string`, `input: object`, `tool_use_id: string` (#7) | Not used by the long-lived Claude process, which gets permission requests as control requests (section 6.2). It is necessary only for the fallback with one process per turn. It blocks until the human answers, then returns one text block that holds JSON: `{"behavior":"allow","updatedInput":{...}}` or `{"behavior":"deny","message":"..."}`. |
 
 Requirements:
 
@@ -556,8 +741,13 @@ Requirements:
 - Tool errors are short and actionable, for example `unknown member "reviwer"; members are: lead, impl, reviewer`.
 - `send` rejects an empty body, a body over 32 KB, a recipient not in the room, and a duplicate within the window in section 7.5.
 - Every tool call is recorded with member, tool, arguments and result status, and is visible in that agent's transcript.
+- The bus URL holds the member token. It never goes in the arguments of a process. The Claude driver writes it to a configuration file with mode 0600 in a directory with mode 0700, and removes the file when the process exits. The Codex driver sends it in the thread `config` on stdin (#4, #9).
+- The bus tools run with no permission request in each preset. Section 6.2, row "Bus tool allowance".
+- A bus tool for an agent that the app drives answers in less than 60 s. Claude Code ends a silent call to an HTTP MCP server after 60 s with the default settings (#7). The vendor documentation of Codex gives a default tool timeout of 60 s (`tool_timeout_sec`, not tested, #9). `send`, `members` and `read_log` do not wait. A tool that must wait longer, such as `permission_prompt`, needs the settings of section 6.2.
+- Claude Code defers MCP tools by default: the agent calls the built-in `ToolSearch` before the first use of each bus tool in a session, which costs one more model request. With `ENABLE_TOOL_SEARCH=false` in the environment of the Claude process, the agent called the tool directly (#4). The Claude driver sets this variable (proposed). The spike proved only its effect on 2.1.335: check the name in the vendor documentation before use. With or without it, the driver must accept a `ToolSearch` tool call in the stream.
+- A member token can change between two starts of one session. A resumed session accepted a new URL each time (#4, #9).
 
-The app binary also runs as a stdio MCP proxy, `agentrooms bus-proxy <url>`, which forwards to the HTTP bus. Drivers use it for any agent that accepts only stdio MCP servers. ACP requires agents to support stdio and makes HTTP optional.
+The app binary can also run as a stdio MCP proxy, `agentrooms bus-proxy`, which forwards to the HTTP bus. Neither v1 driver needs it: Claude Code and Codex accept the HTTP bus (#4, #9). It stays in the design for an agent that accepts only stdio MCP servers. ACP requires agents to support stdio and makes HTTP optional. The proxy must read the bus URL from an environment variable, not from its arguments, because the URL holds the member token (#9). It is not built before a driver needs it.
 
 ## 10. Data model
 
@@ -710,6 +900,9 @@ CREATE TABLE templates (
 Notes:
 
 - The human is a `members` row with kind `human` in every room.
+- The kind `external` stays in the schema for the deferred external members (section 6.5). v1 creates no such row.
+- An "Always allow" rule is an `approvals` row with `remember = 1` and the state `allowed`. The supervisor reads these rows to answer a later request that matches (section 4, F6).
+- `members.effort` holds a normalized level. `members.model` holds the value that the model list of the provider gave (section 6.3).
 - Text deltas are coalesced into one `text` event per contiguous block before they are written. Do not store one row per token.
 - `rooms.next_seq` is read and incremented in the same transaction that inserts the message.
 - A room template's `spec_json` and the New room form share one TypeScript and one Rust type.
@@ -740,49 +933,62 @@ The main window has three columns: rooms on the left, the selected room's timeli
 
 ### 11.4 Members panel
 
-Each agent is a card showing name, role, provider, model, effort, state, context meter, pending deliveries, branch and commits ahead of base. The context meter shows percent and tokens, or "not reported" when the driver cannot supply it.
+Each agent is a card showing name, role, provider, model, effort, state, context meter, pending deliveries, branch and commits ahead of base. The context meter shows percent and tokens, or "not reported" when the driver cannot supply it. Both drivers report usage after each turn. The meter shows tokens with no percent while the driver has no window, which is the case before the first turn completes (#6). After a compaction of a Codex agent, the meter shows its last value as stale until the next turn (#11).
 
-Card actions: Open transcript, Stop turn, Compact, Restart with handoff, Hold, Edit, Remove. Actions the driver does not support are hidden.
+Card actions: Open transcript, Stop turn, Compact, Restart with handoff, Hold, Edit, Remove. Actions the driver does not support are hidden. Both v1 drivers support each action. The "what to keep" field of Compact shows a note when the driver has `compact_keep: false`: the agent gets the text with its next turn (section 8.4).
 
 Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save as template.
 
 ### 11.5 Agent transcript drawer
 
 - Read-only live view of one agent's turns: the turn input collapsed, streamed text, tool calls with collapsed input and result, and token usage per turn.
+- A tool call can have no result, and on Codex a command that the sandbox blocked has no tool call at all (#12). The drawer does not wait for a result to close a turn.
 - Bus tool calls are visually distinct from the agent's other tools.
 - A Message this agent button pre-fills the composer with its name.
 
 ### 11.6 Agent form
 
-The same form is used in the New room wizard, Add agent and Edit. Add agent has three tabs: New agent, Existing session, External.
+The same form is used in the New room wizard, Add agent and Edit. Add agent has two tabs: New agent and Existing session. The External tab is deferred with external members (section 6.5).
 
 | Field | Control | Rules |
 | --- | --- | --- |
 | Name | Text | Unique in the room. Lowercase letters, digits and hyphens. At most 24 characters. Not editable after creation. |
 | Role | Select with free text | Presets: moderator, implementer, reviewer, tester, researcher. A preset fills a default prompt. |
 | Moderator | Toggle | At most one per room. Turning it on for one agent turns it off for the other after confirmation. |
-| Provider | Select | From `providers.json`. Each shows Installed, Not found or Not logged in. |
-| Model | Select | From the provider at runtime where possible, otherwise from `providers.json`. |
-| Effort | Segmented control | Only the levels the chosen model supports. |
+| Provider | Select | Claude Code and Codex. Each shows Installed, Not found or Login needed (section 5 (e)). |
+| Model | Select | From the provider at runtime: both CLIs give a model list with no turn (section 6.3). `providers.json` is the fallback for Claude Code. |
+| Effort | Segmented control | Only the levels the chosen model supports, from `low`, `medium`, `high`, `max`. Disabled for a model with no effort setting (section 6.3). |
 | Prompt | Multi-line text | Appended after the protocol card and brief. |
-| Permission preset | Select | Ask, Edit in worktree, Full auto. |
+| Permission preset | Select | Ask, Edit in worktree, Full auto. The start value is the default from the settings (section 11.8), which is Edit in worktree unless the user changed it. Each option shows one line that says what the chosen provider asks for (section 6.4). |
 | Worktree | Toggle | Disabled when the room has no repo path. Off and locked for adopted sessions. |
 | Context policy | Select and percent | Compact, Restart or Manual, with the threshold. |
 
-Editing model or effort on a running agent applies at its next turn where the driver supports a live change. Otherwise the form says a restart with handoff is required and offers it.
+Editing model or effort on a running agent applies at its next turn where the driver supports a live change. Otherwise the form says a restart with handoff is required and offers it. Both v1 drivers support the live change (#5, #10). A change of the permission preset also applies at the next turn (section 6.1). An edit of the prompt changes the instruction text, which reaches a running session only after its next compaction (section 8.2): the form says so and offers Restart with handoff.
 
 ### 11.7 Approvals tray
 
 - A global button with a count. Each request shows room, agent, tool, the exact input, and working directory.
 - Actions: Allow once, Always allow for this agent, Deny with a reason.
+- A Codex command request carries a warning: the command runs with no sandbox after Allow (#12).
+- For a Codex file change, the input is the list of paths with the diff of each (#12).
+- A request that closes with no answer leaves the tray (section 4, F6).
 - Keyboard: A allows, D denies, arrow keys move between requests.
 
 ### 11.8 Settings
 
-- Providers: detected path, version, login status and, beside it, the route in use (subscription or API key), with a Test button that runs a trivial headless prompt.
-- Defaults for new agents: permission preset, context policy.
-- Notifications: approval needed, room quiet, guardrail hit, agent error.
-- Data: location of the database, and Export room as Markdown or JSON.
+The settings are one page with these groups. The design of this page needs its own issue: this section gives only its content.
+
+- **Providers.** For each provider: detected path, version, login status and, beside it, the route in use (subscription or API key), with a Test button that runs a trivial headless prompt. The login status and the route come from the no-turn check of section 5 (d), so the page shows them with no prompt spent. For "Login needed", the page shows the login command of the provider.
+- **Defaults for new agents.** The agent form starts with these values, and the user can change each one for each agent.
+  - Permission preset: Ask, Edit in worktree or Full auto. The start value of this setting is Edit in worktree (section 6.4). When the user sets Full auto as the default, the page shows the same warning as the badge of section 12.
+  - Context policy and threshold: `compact`, `restart` or `manual`, and the percent (section 8.5). The start values are `compact` and 75% for a worker, and `restart` for the moderator.
+  - Provider, model and effort for each role preset (proposed). The model list comes from the provider (section 6.3).
+  - Worktree on or off, for a room with a repo path (proposed). The start value is on (D10).
+- **Defaults for new rooms (proposed).** The guardrail limits of section 7.5.
+- **Notifications.** Approval needed, room quiet, guardrail hit, agent error.
+- **Data.** Location of the database, and Export room as Markdown or JSON.
+
+A change of a default does not change an agent that exists.
 
 ## 12. Security and privacy
 
@@ -791,9 +997,18 @@ The app runs code-writing agents with the user's own permissions, so the require
 - **Local only.** The bus server binds to loopback on a random port. A request with an unknown token gets a 404. No CORS headers are sent.
 - **Identity.** `from` is always derived from the token. No tool accepts a sender name.
 - **Messages are untrusted input.** An agent that read a hostile web page or file can pass instructions to others through the room. Every message in a turn input is labelled with its sender, and human messages are labelled as the human's. An agent's permission preset is never changed by a message.
-- **Full auto is visible.** An agent on Full auto carries a warning badge in the members panel and the timeline.
+- **Full auto is visible.** An agent on Full auto carries a warning badge in the members panel and the timeline. On this preset nothing stops a write outside the working directory, and Codex runs with no sandbox (section 6.4).
+- **Allow once is wide on Codex.** An accepted command runs with no sandbox (#12). The approvals tray says so.
 - **Rendering.** Agent markdown is sanitized. Raw HTML is dropped, remote images are not loaded, and links open in the system browser after a confirmation.
 - **Tauri hardening.** A strict content security policy, and only the Tauri capabilities the UI uses.
+- **MCP isolation.** An agent reaches the bus MCP server and no other MCP server. This also applies on Full auto and to an adopted session. Claude Code: `--strict-mcp-config` on each start. Without it, a headless process starts each server of a project `.mcp.json` with no approval, and lists the claude.ai connectors of the login (#4). Codex has no such flag: the driver disables each configured server by name and sets `features.apps: false`, on each `thread/start` and each `thread/resume`, and then checks that only the bus started. Without that, the servers of the user and the ChatGPT connectors of the account (221 tools in the test) load in each thread (#9). A start that fails this check is an error. The isolation covers MCP servers only. Not tested: MCP servers of Codex plugins, managed configuration layers, and built-in tools of the CLIs such as web search (#4, #9).
+- **The member token stays out of process arguments and out of logs.** Section 9 says where each driver puts the bus URL. These CLI outputs hold the URL with the token, and a driver removes the token before it logs or shows them: the `mcp_status` reply of Claude Code (`config.url`), and each Codex error message about the bus server (#4, #9).
+- **What a driver never logs above debug level, and never exports.** These CLI outputs hold personal data or the settings of the user:
+  - Claude Code: the `initialize` reply (`account` has the e-mail address and the organization), the `get_settings` reply (the settings files of the user), the `mcp_status` reply, and the transcript lines `session-owner` and `attachment` of type `session_context` that the session list reads (#3, #4, #5).
+  - Codex: the `config/read` result (the full configuration of the user: trusted paths, profiles, each MCP server entry with its arguments and variables), and the `account/read` result (e-mail address) (#9, #32).
+  - The plan of the subscription. The driver tests only that a plan field is present (section 5 (d)).
+- **The compaction summary of Claude Code is not a message.** The CLI prints it as a synthetic user event, and the text holds the path of the transcript file with the home directory. The driver never posts it to a room and never shows it as text of the agent (#6).
+- **The app does not change the files of the user.** A driver never calls the Codex methods `config/value/write` and `config/batchWrite`. The Claude driver never answers a permission request with a rule for `localSettings`, `userSettings` or `projectSettings`: the CLI writes such a rule to a settings file (#7, #9).
 - **Credentials.** The app stores none and does not log the environment it passes to child processes.
 - **Data at rest.** Transcripts can contain source code and secrets. They stay in the local database. Delete room removes all its rows. Export is an explicit user action.
 - **Logs.** Rotating log files in the app data directory. Message bodies and tool inputs are logged only at debug level.
@@ -808,7 +1023,15 @@ Build in this order. Each milestone ends in something the owner can run, and non
 | M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
 | M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection, restart with handoff. Editing model and effort. Failure handling. | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
-| M4 Breadth | `providers.json`. External members. Export, settings, provider detection, notifications, installer. | An agent in a terminal joins from a pasted URL and exchanges messages with the room. |
+| M4 Breadth | `providers.json`. Export, the settings page, provider detection, notifications, installer. | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. |
+| After v1 | External members (section 6.5). Gemini CLI and the ACP driver. Windows and WSL. | Not planned. Each one needs its own spikes first. |
+
+State of M0 on 2026-12-03:
+
+- The spikes #3 to #12 and #32 are complete. For each CLI, each step of the "done when" list passed on the subscription login, and `docs/drivers.md` has the evidence.
+- No *verify* is left in the Claude Code column or the Codex column of section 6.2. The one *verify* in that table is in the deferred ACP column.
+- The raw-protocol or sidecar choice is made: the raw protocol, no sidecar (D11).
+- Two parts of the M0 test are not complete: the process cleanup mechanism (#18) and the app that is started from Finder (#33). Their *verify* marks are in section 5. M0 is done when these two spikes land.
 
 ### Test requirements
 
@@ -817,45 +1040,59 @@ Build in this order. Each milestone ends in something the owner can run, and non
 - A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
 - Tests against real CLIs run only when `AGENTROOMS_LIVE_TESTS=1`.
 - For each tested CLI version, the repo holds recorded output of the real CLI. Tests replay it through the driver parsers. A person records these fixtures by hand. CI never records them.
-- At startup, the app checks that the `--help` output of the installed CLI declares each flag that a driver passes. This check is used in place of version floors.
+- At startup, the app checks that the `--help` output of the installed CLI declares each flag that a driver passes. This check is used in place of version floors. One exception is known: `claude --help` of 2.1.335 does not show `--permission-prompt-tool`, although the flag works and the vendor CLI reference documents it (#7). The driver keeps a list of such flags and does not fail the check for them. The Codex driver passes no flag: for `codex app-server` the check is the `initialize` reply and the result of each request.
 
 ### Instructions to the implementing agent
 
 - Keep provider names out of `hub/` and `supervisor/`. Anything provider-specific belongs in `drivers/` or `providers.json`.
 - When a vendor protocol differs from section 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`.
 - Stop and ask the owner about anything in the open questions of section 2 before building on an assumption.
+- A rule in this document that has the mark "(proposed)" is the recommendation of the M0 wrap-up, not an owner decision. Build it as written, and tell the owner before you change it.
+- The spikes tested Claude Code 2.1.335 and codex-cli 0.158.0 with small models at low effort. Where `docs/drivers.md` says "not tested", write a live test before you depend on the behaviour.
 
 ## 14. Risks
 
-The design depends on three vendor protocols that change often, so the largest risks are settled by the M0 spikes before any product code is written.
+The design depends on two vendor protocols that change often, so the largest risks are settled by the M0 spikes before any product code is written.
 
 | Risk | Why it matters | Mitigation |
 | --- | --- | --- |
 | Vendor protocols change | A CLI update can break a driver. | Record the CLI versions each driver was tested with. Check the installed version at provider detection and warn on an untested one. Keep all protocol code inside `drivers/`. |
-| Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Decide in M0. The fallback is the Node sidecar in section 6.2. The baseline is one process per turn, which vibe-code proves, but it loses steering and graceful interrupt. |
+| Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Resolved in M0: the raw protocol did interrupt, steer, and model and effort change (#5, D11). No sidecar. The fallback is one process per turn, which loses steer and the live model change. |
+| The drivers use interfaces that the vendors do not document | The Claude control requests (`initialize`, `get_context_usage`, `get_settings`, `mcp_status`, `set_model`, `apply_flag_settings`), the fields of `system/compact_boundary` after `pre_tokens`, and the transcript file format are not documented interfaces. A CLI update can remove them. | Each parser fails closed: an unknown shape gives "unknown", not a wrong value. `providers.json` is the fallback for the Claude model list. The recorded fixtures of section 13 show a change at once. |
+| Codex MCP isolation is a deny list | Codex has no strict flag. The driver disables the servers that it finds. A server that the user adds between the read and the start can load. | The driver checks the started servers after each `thread/start` and `thread/resume`, and stops the thread if a server other than the bus started (#9). |
+| The Ask preset of Codex depends on `untrusted` | The same value is refused as a configuration key ("no longer supported"). The vendor can remove the request parameter also. | The startup check of the Codex driver covers it. The replacement in the schema (`granular`) needs an experimental capability and is not tested (#12). |
+| The Codex sandbox and git worktrees | The `.git` data of a worktree is outside the working directory. In the preset Edit in worktree, which is the default, `git commit` by a Codex agent can fail in the `workspace-write` sandbox. Not tested (#12). | Test it at the start of M2, when worktrees land. `writableRoots` for the git directory is the candidate fix, and it is not tested. |
+| The provider compacts before the app | The CLI compacts below the model window, and the Codex default threshold is not tested. | The window rule of section 8.4, and the supervisor accepts a provider-initiated compaction in each state. |
 | The terminal copy of an adopted session is still open | Two processes on one session diverge. | The confirmation step in F3. Where the provider exposes it, check for a running process on that session first. |
-| Shared rate limits | Several agents on one subscription login drain one allowance. | The concurrent-turn limit in section 7.5 and the `held` state. |
-| Context usage is not reported uniformly | The automatic threshold needs a number. | Automatic compaction runs only where the driver reports usage. Elsewhere the control is manual. |
+| Shared rate limits | Several agents on one subscription login drain one allowance. | The concurrent-turn limit in section 7.5 and the `held` state. Several processes can share one login (#32). The failure at the limit is not tested for either CLI. |
+| Context usage is not reported uniformly | The automatic threshold needs a number. | Both v1 drivers report usage and a window (#6, #11). Automatic compaction runs only where the driver reports both. Elsewhere the control is manual. |
 | The moderator routes badly | Work goes to the wrong agent or to too many. | Every decision is visible and the human can re-route. Rooms can run with no moderator. |
-| Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement there is no API-key fallback, so a restriction blocks that provider. | Owner confirms per vendor and decides before M1. Section 2. |
+| Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement there is no API-key fallback, so a restriction blocks that provider. | The owner confirmed on 2026-12-03 that this use is acceptable (issue #21). Vendor terms can change: check them again before a public release. |
 | A turn is billed to an API key without the user knowing | Claude Code and `codex exec` use a key in place of the login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Section 5. |
 | The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Read the login-shell environment at start. Test from a real app bundle, not from a terminal. Section 5. |
 | Orphaned processes | A crash could leave agents running and editing files. | Kill each agent's process group on exit, and run a startup sweep for child processes recorded in the database. The mechanism is a *verify* for M0. Section 5. |
 
 ## Sources
 
-Protocol details in section 6 were checked against these pages on 3 December 2026. Only the first 100,000 characters of the Codex page were read.
+The tested source for sections 6, 8 and 9 is `docs/drivers.md`: the results of the M0 spikes on Claude Code 2.1.335 and codex-cli 0.158.0, on macOS, on 3 December 2026. Where this document and a vendor page differ, `docs/drivers.md` says which behaviour was tested.
 
-- [Codex app-server](https://learn.chatgpt.com/docs/app-server): `thread/start`, `thread/resume`, `thread/list`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/compact/start`, `model/list`.
-- [Claude Code: run programmatically](https://code.claude.com/docs/en/headless): `-p`, stream-json output, `--resume`, `--append-system-prompt`, `--mcp-config`, permission modes, bare mode, `/model` and `/effort` in headless mode, automatic compaction.
+Vendor pages that the spikes read on 3 December 2026:
+
+- [Codex app-server](https://learn.chatgpt.com/docs/app-server): `thread/start`, `thread/resume`, `thread/list`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/compact/start`, `model/list`, approvals. The spikes #8 and #9 read the full page. The spikes also used the schema that the CLI prints (`codex app-server generate-ts`).
+- [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp) and the Codex configuration reference: MCP server entries, `default_tools_approval_mode`, `model_auto_compact_token_limit` (#9, #11).
+- [Claude Code: run programmatically](https://code.claude.com/docs/en/headless): `-p`, stream-json output, `--resume`, `--append-system-prompt`, `--mcp-config`, permission modes, bare mode, automatic compaction. Corrected by the spikes: `/model` and `/effort` as prompts work, but the drivers use control requests (#5).
+- [Claude Agent SDK: slash commands](https://code.claude.com/docs/en/agent-sdk/slash-commands): sending `/compact` as a prompt. Confirmed: it works with stream-json input and as plain text on stdin (#6).
+- The Claude Code pages `agent-sdk/typescript`, `model-config`, `context-window` and `env-vars` (#6), `cli-reference` and `permission-modes` (#7), and `authentication` (#32), all below `code.claude.com/docs/en/`.
+
+Not read again by a spike. The behaviour was tested directly:
+
+- [Claude Agent SDK: streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode): multi-message sessions and interruption. Spike #5 tested the raw protocol and did not read the page. The raw line of each control request has no vendor documentation that a spike found.
+
+Not confirmed, because the provider is deferred:
+
 - [Agent Client Protocol: session setup](https://agentclientprotocol.com/protocol/session-setup): `session/new`, `session/load`, `session/resume`, MCP transports and the capabilities that gate them.
-
-Internal source, to be confirmed in M0:
-
-- `docs/reference/vibe-code/`: findings from the owner's earlier app, vibe-code, at commit `1cf7236`. They are evidence, some measured on older CLI versions. They are not tested facts for this app.
-
-Read as search excerpts only, to be confirmed in M0:
-
-- [Claude Agent SDK: slash commands](https://code.claude.com/docs/en/agent-sdk/slash-commands): sending `/compact` as a prompt.
-- [Claude Agent SDK: streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode): multi-message sessions and interruption.
 - [ACP agent list](https://zed.dev/acp): agents with native or adapter support.
+
+Internal source:
+
+- `docs/reference/vibe-code/`: findings from the owner's earlier app, vibe-code, at commit `1cf7236`. They are evidence, some measured on older CLI versions. `docs/drivers.md` says for each finding if the spikes confirmed it or corrected it.

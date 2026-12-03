@@ -1,23 +1,27 @@
-# Agent Rooms
+# AI Chatrooms
 
 Instructions for coding agents (Claude Code, Codex, and others) working in this repo.
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 
 ## What this is
 
-A desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself through the vendor CLIs' headless protocols. "Agent Rooms" is a placeholder name.
+A desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself through the vendor CLIs' headless protocols. The product name is AI Chatrooms. Some identifiers still hold the old name (`agentrooms`, `AGENTROOMS_LIVE_TESTS`). Do not rename them until the owner decides the rename.
 
 The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md`. It is the source of truth. Read the relevant section before designing or building anything, and cite section numbers (for example "PRD 7.2") in commits and PR descriptions when a change implements one.
 
 ## Current state
 
-No application code exists yet. Work starts at milestone M0 (PRD 13). When the scaffold lands, add the build, test, lint and run commands to this file.
+No application code exists yet. When the scaffold lands, add the build, test, lint and run commands to this file.
 
-The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`.
+Milestone M0 (PRD 13) is almost complete. The spikes for Claude Code and Codex are done, and the PRD holds their results. Two spikes are still open: process cleanup (#18) and the Finder-launched app (#33). Their *verify* marks are in PRD 5. Milestone M1 starts from the PRD when they land.
+
+The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
+
+The driver process model is decided (PRD 2, D11): one long-lived `codex app-server` process, and one long-lived `claude` process for each agent, with no Node sidecar.
 
 ## Stack
 
-The providers are Claude Code and Codex only. Gemini CLI and the generic ACP driver are deferred (PRD 5, "Deferred: Gemini CLI and ACP"). Do not build or test them.
+The providers are Claude Code and Codex only. Gemini CLI and the generic ACP driver are deferred (PRD 5, "Deferred: Gemini CLI and ACP"). External members are deferred until after v1 (PRD 6.5). Do not build or test them.
 
 Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, React and TypeScript frontend. Verify current crate versions before pinning.
 
@@ -29,7 +33,7 @@ Planned layout (PRD 5):
 src-tauri/src/
   hub/          rooms, routing, guardrails
   supervisor/   member actor, state machine, turn queue
-  drivers/      mod.rs (trait), claude.rs, codex.rs, external.rs
+  drivers/      mod.rs (trait), claude.rs, codex.rs
   bus_mcp/      MCP server and tool handlers
   store/        migrations, queries
   worktree.rs
@@ -48,7 +52,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 
 - A message is committed to SQLite before any delivery for it is attempted.
 - All hub mutations go through one channel to one task. No other code writes messages, deliveries or routing rows.
-- The supervisor is the only code that calls a driver. A member runs one turn at a time.
+- The supervisor is the only code that calls a driver. A member runs one turn at a time. The supervisor enforces this itself: neither CLI refuses a second turn (PRD 7.4).
 - Provider names stay out of `hub/` and `supervisor/`. Anything provider-specific belongs in `drivers/` or `providers.json`. Model names never go in Rust source.
 - `from` on a message is always derived from the member token. No tool accepts a sender name.
 - The UI holds no source of truth. It renders state from the core and sends user actions.
@@ -57,6 +61,15 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is the fallback only when a provider has no subscription login. A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
 - Never launch Claude with `--bare` (PRD 6.2).
+- An agent reaches the bus MCP server and no other MCP server, on each preset. Claude Code: `--strict-mcp-config` on each start. Codex: disable each configured server by name and set `features.apps: false`, then check that only the bus started (PRD 12).
+- A driver sends the full launch settings on each start and each resume: MCP configuration, bus tool allowance, protocol card, permission preset, model and effort. The session of a CLI does not store them (PRD 6.2).
+- The bus URL holds the member token. It never goes in the arguments of a process or in a log (PRD 9, PRD 12).
+- A driver never logs the CLI outputs in the "Never log" list of `docs/drivers.md` above debug level, and never posts the compaction summary of a CLI to a room (PRD 12).
+- A driver judges a Claude turn by `terminal_reason`, then `is_error`, then `subtype`. It never uses the exit code alone (PRD 6.1).
+- A stop of a turn also cancels each steered message that has not started (PRD 6.1).
+- The app keeps each "Always allow" rule itself. The app never writes to the settings files of the user or of a CLI (PRD 4, F6, PRD 12).
+- Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
+- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8).
 - The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
 
@@ -64,8 +77,9 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 
 - Build milestones in order. Do not start one until the previous one meets its "done when" test (PRD 13).
 - M0 spikes are throwaway. Their job is to replace every *verify* in PRD 5 and 6.2 with a tested answer.
+- Where `docs/drivers.md` says "not tested", write a live test before you depend on the behaviour.
 - When a vendor protocol differs from PRD 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`. Vendor protocols change often, so check the docs instead of relying on memory.
-- Stop and ask the owner before building on any of the open questions in PRD 2 (vendor terms, default permission preset, external members in v1, product name).
+- Stop and ask the owner before building on an open question in PRD 2. No question is open on 2026-12-03. A PRD rule with the mark "(proposed)" is a recommendation: build it as written, and tell the owner before you change it.
 - `docs/reference/vibe-code/` holds lessons from the owner's earlier app. Read it before you work on a driver, on process handling or on the Tauri shell. It is evidence, not a spec.
 - If the PRD is wrong or incomplete, say so and propose the change. Do not silently diverge from it.
 

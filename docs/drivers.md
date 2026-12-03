@@ -1,6 +1,6 @@
 # Driver findings
 
-This file records what the M0 spikes (PRD 13) prove about each agent CLI. Each spike fills its part. Issue #20 then uses this file to replace every *verify* in PRD 5 and PRD 6.2.
+This file records what the M0 spikes (PRD 13) prove about each agent CLI. Each spike fills its part. Issue #20 then uses this file to replace every *verify* in PRD 5 and PRD 6.2. "Summary for the drivers" is the result of that work. The product name is now AI Chatrooms (PRD 2, D12). The spike sections keep the names that the spike code used.
 
 Rules for an entry:
 
@@ -16,10 +16,137 @@ The spike code and its README are in `spikes/`.
 
 | Item | Value |
 | --- | --- |
-| Machine | macOS (the only M0 platform) |
-| Rust | |
+| Machine | macOS 27.2.1, build 26B131 (the only M0 platform). Recorded by spike #32. |
+| Rust | 1.100.1 (recorded by spike #32) |
 | Claude Code version | 2.1.335 (`claude --version` prints `2.1.335 (Claude Code)`) |
 | Codex version | codex-cli 0.158.0 (spike #8, 2026-12-03) |
+
+## Summary for the drivers
+
+This section is the M0 wrap-up (issue #20). It gives one tested answer for each need of the two drivers, for the process models of decision #19: one long-lived `claude` process for each agent, and one long-lived `codex app-server` process. Each answer names its spike. The spike sections below have the exact messages, the evidence and the "Not tested" lists. This section adds no new test result.
+
+The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Decision`) are those of PRD 6.1 after the wrap-up. The "Differences from the PRD" tables below compare the spikes with the PRD text before the wrap-up.
+
+### Capabilities (PRD 6.1), both providers
+
+| Field | Claude Code, long-lived process | Codex, `codex app-server` |
+| --- | --- | --- |
+| `resume` | `true` (#3) | `true` (#8) |
+| `list_sessions` | `true`. The driver scans the transcript files. (#3) | `true`: `thread/list` (#8) |
+| `steer` | `true` (#5). `false` with one process per turn. | `true`: `turn/steer` (#10) |
+| `compact` | `true` (#6) | `true` (#11). `false` on `codex exec`. |
+| `compact_keep` | `true`: the text after `/compact` controls the summary (#6) | `false`: `thread/compact/start` has only `threadId` (#11) |
+| `set_model_live` | `true` (#5) | `true` (#10) |
+| `effort_levels` | `low`, `medium`, `high`, `max`. The levels of one model come from the model list. `xhigh` exists and has no normalized level. (#5) | `low`, `medium`, `high`, `max`. The levels of one model come from `model/list`. `xhigh` and `ultra` exist and have no normalized level. (#10) |
+| `reports_context_usage` | `true` (#6) | `true` (#11). On `codex exec`: only from the rollout file. |
+| `permission_requests` | `true` (#7) | `true` (#12). `false` on `codex exec`. |
+
+### One tested answer for each row of PRD 6.2
+
+| Row | Claude Code 2.1.335 | Codex 0.158.0 |
+| --- | --- | --- |
+| Process | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`, stdin open. One JSON line for each message. (#3) | `codex app-server`, pipes for stdin, stdout and stderr. One JSON value on each line, no `jsonrpc` member. Log lines go to stderr. (#8) |
+| Start | `--session-id <uuid>` that the driver makes. No event before the first user message. `system/init` comes on each turn: send `SessionReady` one time. An ID is spent when the transcript file exists. (#3) | `initialize` with `clientInfo`, `initialized`, then `thread/start`. The thread ID is `result.thread.id`. A thread has no rollout file before its first turn. (#8) |
+| Resume | `--resume <session-id>` on a new process. Unknown ID: one `result` with `error_during_execution`, stderr `No conversation found with session ID`, exit code 1. (#3) | `thread/resume {threadId}` before `turn/start` on a new process. Unknown ID or a thread with no turn: `-32600 no rollout found for thread id <id>`. (#8) |
+| List sessions | Scan `~/.claude/projects/<directory name>/*.jsonl`, or `$CLAUDE_CONFIG_DIR/projects`. See "List sessions". (#3) | `thread/list {cwd, sourceKinds}`: `preview`, `cwd`, `updatedAt`. (#8) |
+| Prompt | `{"type":"user","message":{"role":"user","content":"..."},"uuid":"<uuid>"}` on stdin. (#3, #5) | `turn/start {threadId, input:[{type:"text",text,text_elements:[]}]}`. The turn ID is `result.turn.id`. (#8) |
+| Steer | A second user message line while a turn runs. Taken at the next tool boundary, or run as the next turn. (#5) | `turn/steer {threadId, expectedTurnId, input}`. Taken when the step in progress ends. A second `turn/start` also steers: do not use it. (#10) |
+| Interrupt | `{"type":"control_request","request_id":"...","request":{"subtype":"interrupt","cancel_queued":true}}`. 10 of 10. The process stays. No `result` comes if no turn runs. (#5) | `turn/interrupt {threadId, turnId}` after `turn/started`. 11 of 11. An earlier request fails. A command of the agent stays alive. (#10) |
+| Compact | User message `/compact <keep>` while idle. Success only with `system/compact_boundary` or `compact_result: "success"` before the `result`. (#6) | `thread/compact/start {threadId}`. A turn of its own with one `contextCompaction` item. No keep text. (#11) |
+| Provider-initiated compaction | `system/compact_boundary` with `compact_metadata.trigger: "auto"`, at the start of a normal turn. (#6) | A `contextCompaction` item in a turn that the driver started with `turn/start`. It can come in the middle of a turn. (#11) |
+| Model and effort | `--model`, `--effort` at each process start. Live: `set_model` and `apply_flag_settings` (`effortLevel`), then `get_settings`. (#5) | `model` and `config.model_reasoning_effort` on `thread/start`. Live: `model` and `effort` on `turn/start`. The server does not check them. (#8, #10) |
+| Model list | `models[]` in the `initialize` reply. (#5) | `model/list`. (#10) |
+| Bus tools | `--strict-mcp-config --mcp-config <file>`, file mode 0600. Check `mcp_servers` in `system/init` or `mcp_status`. (#4) | `config.mcp_servers.<name>` on `thread/start`: `{"url", "required": true}`. (#9) |
+| Bus tool allowance | `--allowedTools mcp__room` (#4) | `"default_tools_approval_mode": "approve"` in the bus entry (#9) |
+| MCP isolation | `--strict-mcp-config` on each start (#4) | `config/read {cwd}`, then `{"enabled": false}` for each server name and `"features.apps": false`, on each `thread/start` and `thread/resume`. Then check the started servers. (#9) |
+| Protocol card | `--append-system-prompt <text>` or `--append-system-prompt-file <file>` on each process start (#4, #6) | `developerInstructions` on `thread/start` and on each `thread/resume` (#9, #11) |
+| Permission requests | `--permission-prompt-tool stdio`: `can_use_tool` control request, answered with a control response. Fallback: `--permission-prompt-tool mcp__<server>__<tool>`. (#7) | `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`, answered with `{"decision":"accept"}` or `{"decision":"decline"}`. (#12) |
+| Context usage | Last `assistant` event: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `get_context_usage`: `totalTokens`, `maxTokens`. (#6) | `thread/tokenUsage/updated`: `tokenUsage.last.totalTokens`, `tokenUsage.modelContextWindow`. (#11) |
+| Subscription route | `account` in the `initialize` reply. `claude auth status --json`. (#32) | `account/read`. `codex login status`. (#32) |
+
+### Observed events to `DriverEvent`
+
+| `DriverEvent` | Claude Code | Codex |
+| --- | --- | --- |
+| `SessionReady` | After the checks at the start (route, `mcp_status`). The first `system/init` confirms `session_id`. (#3, #4) | The `thread/start` result, or the `thread/resume` result (#8) |
+| `TurnStarted` | When the driver writes the user message. The driver makes the turn ID. Also when the CLI starts a steered message as a new turn (`command_lifecycle` `started` and a new `system/init`). (#3, #5) | `turn/started` (`turn.id`). Not for the turn of a `thread/compact/start`. (#8, #11) |
+| `TextDelta` | `stream_event` with `content_block_delta` and `text_delta`. Not the `assistant` event, and not an `assistant` event of a `/compact` step. (#3, #6) | `item/agentMessage/delta` (#8) |
+| `ToolCall` | `assistant` with a `tool_use` block. One event for each block: remove duplicates by `message.id`. (#3, #4) | `item/started` with `commandExecution`, `fileChange` or `mcpToolCall`. The name of an MCP tool is `mcp__<server>__<tool>`. A command that the sandbox blocked has no item. (#8, #9, #12) |
+| `ToolResult` | `user` with a `tool_result` block. `ok` is `!is_error`. `content` is a string, a list of text blocks, or a list of `tool_reference` blocks. (#3, #4) | `item/completed` of the same item. It can arrive after `turn/completed`. (#8, #10) |
+| `PermissionRequest` | `control_request` with `subtype: "can_use_tool"`: `tool_name`, `input`, `tool_use_id`, `request_id` (#7) | The two approval requests. For a file change, `input` is `changes` of the `item/started` with the same `itemId`. (#12) |
+| `Usage` | After each `result`, and after a compaction from `get_context_usage` (#6) | `thread/tokenUsage/updated`, but not the one inside a compaction (#11) |
+| `TurnCompleted` | `result`, but not one with `num_turns: 0` and a `local_command` key. `StopReason`: `terminal_reason` first (`aborted_tools`, `aborted_streaming` give interrupted), then `is_error` (failed), then `completed`. (#3, #5, #7) | `turn/completed`: `turn.status` is `completed`, `interrupted` or `failed` (#8, #10) |
+| `Compacted` | `system/compact_boundary`. `before_tokens` is `pre_tokens`. The cause is `trigger`. Not `system/status` with `"compacting"` alone. (#6) | `item/completed` with `contextCompaction`. `before_tokens` is the last `context_tokens`. The cause is provider when no `thread/compact/start` of the driver is open. (#11) |
+| `Error` | `result` with `is_error: true` and no abort reason. A stderr line with exit code 1. Login needed: the text `Not logged in`. (#3, #32) | `error` notification: `recoverable` is `willRetry`. `turn.error` of a failed turn. Login needed: HTTP status 401 in `codexErrorInfo`. (#8, #32) |
+| `Exited` | stdout closes and the process exits (#3) | The same. It applies to each thread of the process. (#8) |
+| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block, the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved` (#8, #12) |
+
+### Permission presets (PRD 6.4)
+
+| Preset | Claude Code: settings | Claude Code: tested behaviour (#7) | Codex: settings | Codex: tested behaviour (#12) |
+| --- | --- | --- | --- | --- |
+| Ask | `--permission-mode default`, `--permission-prompt-tool stdio`, `--allowedTools mcp__room` | A file write, `touch` and `python3 -c ...` each cause a request. `ls` causes none. | `approvalPolicy: "untrusted"`, `sandbox: "read-only"`, bus entry with `default_tools_approval_mode: "approve"` | A file edit and a shell command each cause a request, also `ls`. |
+| Edit in worktree (the default, issue #22) | `--permission-mode acceptEdits`, the same route and rule | A write in the working directory, `touch` and `rm` in it: no request. A write outside, `python3 -c ...`: a request. | `approvalPolicy: "on-request"`, `sandbox: "workspace-write"`, the same bus entry | An edit or a command in the working directory: no request. An edit outside: a request. A command that writes outside: blocked by the sandbox, no request. Writes to `$TMPDIR` are permitted. |
+| Full auto | `--permission-mode bypassPermissions` | No request, in and outside the working directory. | `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, the same bus entry | No request, in and outside the working directory. No sandbox. |
+
+- The bus allowance was tested by #4 (the rule `mcp__room` in the mode `default`, and the same rule as a settings value in `dontAsk`; `bypassPermissions` needs no rule; the rule together with `acceptEdits` was not run) and by #9 (`approve`, with `on-request` and `never`). The Codex combination of `untrusted` with the bus entry was not run.
+- Each Claude flag in the table was tested. The spikes did not run all of them together in one process.
+
+### Send again on each start and resume
+
+Neither session stores these settings in full. A driver that leaves one out gets a session with a wrong setting and no error.
+
+| Claude Code: on each process start, also with `--resume` | Reason |
+| --- | --- |
+| `--strict-mcp-config` | A resume without it starts the servers of the user and of the project (#4) |
+| `--mcp-config <file>` | A resume without it has no bus (#4) |
+| `--allowedTools mcp__room` | A rule lives in the process only (#4, #7) |
+| `--append-system-prompt <card>` | The card survives a compaction only if the process that compacts has it (#4, #6) |
+| `--permission-mode <mode>` | A resume with no flag starts in `default` (#7) |
+| `--permission-prompt-tool stdio` | With no route, the CLI denies each action that needs a request (#7) |
+| `--model`, `--effort` | A live change holds for the process. A later process was not tested. (#5) |
+| The "Always allow" rules that the app keeps | A session rule is gone after a resume (#7) |
+
+| Codex: on each `thread/start` and each `thread/resume` | Reason |
+| --- | --- |
+| `config.mcp_servers.<bus>` with `url`, `required`, `default_tools_approval_mode` | The thread does not store the MCP part of its `config` (#9) |
+| `config.mcp_servers.<name>.enabled: false` for each name of `config/read`, and `"features.apps": false` | A resume with no `config` loads the servers of the user and `codex_apps` (#9) |
+| `developerInstructions` | After a compaction, Codex writes the card again only if the process got it (#9) |
+| `approvalPolicy` and `sandbox` | After a plain resume, the approval policy is the last value and the sandbox is the value of `thread/start` (#12) |
+| `model`, and the effort (`config.model_reasoning_effort`, or `effort` on the next `turn/start`) | The thread keeps the last values, also bad values (#10) |
+| The "Always allow" rules that the app keeps | `acceptForSession` is gone after a resume on a new process (#12) |
+
+`initialize` and `initialized` are necessary one time for each `codex app-server` process (#8).
+
+### Never log
+
+A driver does not write these outputs to a log above debug level, does not show them in the UI, and does not export them.
+
+| Output | What it holds | Spike |
+| --- | --- | --- |
+| Claude Code: the `mcp_status` control reply | The bus URL with the member token, in `config.url` | #4 |
+| Claude Code: the `initialize` control reply | The e-mail address and the organization, in `account` | #5, #32 |
+| Claude Code: the `get_settings` control reply | The settings files of the user (`effective`, `sources`) | #5 |
+| Claude Code: the synthetic `user` event of a compaction (`isSynthetic: true`) | The summary, with the path of the transcript file and the home directory. Never post it to a room. | #6 |
+| Claude Code: the transcript lines `session-owner` and `attachment` of type `session_context` | Account IDs and the e-mail address | #3 |
+| Claude Code: the MCP configuration file | The bus URL with the member token. Mode 0600. Delete it after the process exits. | #4 |
+| Codex: the `config/read` result | The full configuration of the user. Read only the keys of `config.mcp_servers`. | #9 |
+| Codex: each error message about the bus server, for example from `thread/start` with `"required": true` | The bus URL with the member token | #9 |
+| Codex: the `account/read` result and `account/updated` | The e-mail address and the plan | #8, #32 |
+| Both: the environment of a child process | Keys and tokens | PRD 12 |
+| Both: the value of a plan field | The driver tests only that the field is present | #32 |
+
+### Contradictions between spikes
+
+Where two spikes disagree, the PRD uses the more careful version.
+
+| Subject | First statement | Second statement | Used |
+| --- | --- | --- | --- |
+| How to judge a Claude `result` | #3: read `is_error` first | #5: an interrupted turn also has `is_error: true`. Read `terminal_reason` first. | #5 |
+| `claude auth status` with no credential | #3: exit code 0, with `loggedIn: false` | #32: exit code 1, with `loggedIn: false` | Read `loggedIn` and `authMethod` in the JSON. Do not use the exit code alone. |
+| Codex settings after `thread/resume` | #8: `thread/resume` keeps model, effort, working directory and approval policy | #12: after a change on a live thread, the approval policy is the last value and the sandbox is the value of `thread/start` | #12: send `approvalPolicy` and `sandbox` on each resume |
+| The Codex card after a compaction | #8 and #11: `developerInstructions` stays in effect with no second send | #9: after a compaction it stays only if the process got it on `thread/start` or `thread/resume` | #9: send it on each resume |
+| The bus rule for Claude Code | #7: tested a rule for one tool, and did not test a server name alone | #4: `--allowedTools mcp__room` allows each tool of the server | #4 |
 
 ## Claude Code
 
@@ -91,7 +218,7 @@ The spike code and its README are in `spikes/`.
 
 ### Session lifecycle (#3)
 
-Tested on 3 Dec 2026 with Claude Code 2.1.335 on macOS, on a Claude Max subscription login. The spike binary is `spikes/claude` (`spike-claude`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/` (not in git). The spike spent 27 real turns, all with `--model haiku --effort low`.
+Tested on 3 Dec 2026 with Claude Code 2.1.335 on macOS, on a Claude subscription login (`<plan>`). The spike binary is `spikes/claude` (`spike-claude`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/` (not in git). The spike spent 27 real turns, all with `--model haiku --effort low`.
 
 #### Conditions of each run
 
@@ -2820,7 +2947,7 @@ Not in the scope. The owner decided on 2026-12-03 to consider only Claude Code a
 
 #### Subscription route details (#32)
 
-Tested on 3 December 2026. macOS 27.2.1 (build 26B131). Claude Code 2.1.335, on a Claude Max login. codex-cli 0.158.0, on a ChatGPT plan login. Rust 1.100.1. Launch environment `native`, from a terminal. The spike is `spikes/route/` (`spike-route`). `spikes/README.md`, "Check the subscription route", gives the commands.
+Tested on 3 December 2026. macOS 27.2.1 (build 26B131). Claude Code 2.1.335, on a Claude subscription login (`<plan>`). codex-cli 0.158.0, on a ChatGPT plan login. Rust 1.100.1. Launch environment `native`, from a terminal. The spike is `spikes/route/` (`spike-route`). `spikes/README.md`, "Check the subscription route", gives the commands.
 
 All outputs below are scrubbed. `<email>`, `<org>` and `<id>` replace identity data. The bogus keys are `sk-ant-INVALID-spike-32` and `sk-INVALID-spike-32`. "No credential" is an empty, throwaway `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. The spike did not log out, did not log in, and did not read a credential.
 
@@ -2834,7 +2961,7 @@ Signal 1, before a turn, long-lived process model only. Send `{"type":"control_r
 
 | Case | `account` |
 | --- | --- |
-| Subscription login, no key | `{"apiProvider":"firstParty","email":"<email>","organization":"<org>","subscriptionType":"<plan name>"}` |
+| Subscription login, no key | `{"apiProvider":"firstParty","email":"<email>","organization":"<org>","subscriptionType":"<plan>"}` |
 | `ANTHROPIC_API_KEY` set (environment, or `env` in a settings file) | `{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY","tokenSource":"claude.ai"}` |
 | `ANTHROPIC_AUTH_TOKEN` set | `{"apiProvider":"firstParty","tokenSource":"ANTHROPIC_AUTH_TOKEN"}` |
 | `CLAUDE_CODE_OAUTH_TOKEN` set | `{"apiProvider":"firstParty","tokenSource":"CLAUDE_CODE_OAUTH_TOKEN"}` |
@@ -3136,7 +3263,16 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 
 ### Driver process model (#19)
 
+The owner confirmed this decision on 2026-12-03 (issue #19, PRD 2, D11).
+
 | Provider | Decision | Reason |
 | --- | --- | --- |
-| Claude Code | | |
-| Codex | | |
+| Claude Code | One long-lived process for each agent: `claude -p --input-format stream-json --output-format stream-json --verbose`. The Rust core speaks the raw protocol. No Node sidecar. | The raw protocol did each trait need in the tests. Interrupt by control request: 10 of 10, and the process stays (#5). Steer works (#5). Model and effort change with no turn (#5). Permission requests arrive as control requests and waited 330 s (#7). Compaction and context usage work, and `get_context_usage` gives the window at any idle moment (#6). The bus attach, the isolation and the card work (#4). A warm process starts its first text about 0.4 s earlier than a new process (#3). |
+| Claude Code, fallback | One process per turn: `claude -p --resume <id>`, prompt on stdin. | Tested in each Claude spike. It loses steer and the live model change. SIGINT still gives a graceful stop with a `result` and usage (#5). Permission requests need the MCP route, with the timeout settings of "How long the CLI waits" (#7). The window at which the provider compacts needs `--autocompact <tokens>` (#6). |
+| Codex | One long-lived `codex app-server` process, JSON-RPC over stdio. Each member is one thread. | Each lifecycle step passed (#8). `turn/interrupt`: 11 of 11 (#10). `turn/steer` works (#10). `thread/compact/start` and `thread/tokenUsage/updated` work (#11). The approval round trip works and waited 310 s (#12). A thread gets its own bus URL on stdin (#9). |
+| Codex, rejected | `codex exec`, one process per turn. | It has no interrupt (a stop is a kill or SIGINT with no final event), no steer, no compaction command, no context usage and no compaction signal on its stream, no approval round trip (the approval policy is always `never`), and no text deltas. An HTTP MCP entry puts the member token in the arguments of the process. `codex exec resume` does not keep model, effort or working directory. (#8, #9, #10, #11, #12) |
+
+- **Subscription login.** Each chosen model ran on the subscription login with no API-key variable in the environment. Claude Code: the `account` object of the `initialize` reply in the long-lived runs of #4 and #5, and `apiKeySource: "none"` with `provider: "firstParty"` in each turn. Codex: `account/read` returned `account.type: "chatgpt"` in each app-server process of #8 to #12. No run started from a Finder-launched app: that is #33.
+- **One Codex process for all members** is the PRD rule, with the mark "(proposed)". The tests cover two threads on one process: different bus URLs (#9), turns at the same time (#8), and an approval wait of 310 s that did not stop the other thread (#12). More than two threads is not tested. A crash of the process stops each thread, and each one resumes (#8).
+- **Known costs of the long-lived models.** One idle process for each Claude agent: memory use was not measured (#3). A command that a Codex agent started stays alive after `turn/interrupt` and after a kill of app-server (#10). A kill of a Claude process leaves the Bash child of a tool alive (#3). These are inputs to #18.
+- **Review.** If spike #18 shows a cleanup reason against long-lived processes, the owner reviews this decision.
