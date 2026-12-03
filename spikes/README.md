@@ -12,13 +12,12 @@ Each spike writes its result in `docs/drivers.md`.
 | `mcp-test-server` | A small MCP server with the tools `echo`, `whoami` and `slow`. It stands in for the bus MCP server (PRD 9). |
 | `claude` | Spike binary for Claude Code. Issues #3 to #7 fill it. |
 | `codex` | Spike binary for Codex. Issues #8 to #12 fill it. |
-| `acp` | Spike binary for Gemini CLI over ACP. Issues #13 to #17 fill it. |
 | `route` | Spike binary `spike-route` for issue #32. It shows which credential a session uses, and what each CLI does with a stray key or with no login. See "Check the subscription route" below. |
 
 ## Before you start
 
 1. Install Rust 1.88 or later. With Homebrew: `brew install rustup`, then `rustup default stable`. Homebrew does not put rustup on `PATH`. Add `/opt/homebrew/opt/rustup/bin` to `PATH`.
-2. Install the CLIs that you want to drive: `claude`, `codex`, `gemini`.
+2. Install the CLIs that you want to drive: `claude`, `codex`.
 3. Log in to each CLI with your subscription. The spikes must run on the subscription login, with no API key (PRD 2, D3).
 
 Run all commands from the `spikes/` directory.
@@ -37,10 +36,9 @@ The tests use stand-in processes (`cat`, `sh`, `sleep`). No test starts an agent
 ```sh
 cargo run -p spike-claude
 cargo run -p spike-codex
-cargo run -p spike-acp
 ```
 
-Each binary finds its CLI, prints the version, and prints the names of the API-key variables that the harness removes. It prints names only, never values. If the CLI is not on `PATH`, set `SPIKE_CLAUDE_BIN`, `SPIKE_CODEX_BIN` or `SPIKE_GEMINI_BIN` to its path.
+Each binary finds its CLI, prints the version, and prints the names of the API-key variables that the harness removes. It prints names only, never values. If the CLI is not on `PATH`, set `SPIKE_CLAUDE_BIN` or `SPIKE_CODEX_BIN` to its path.
 
 ## Run the Claude Code lifecycle spike (#3)
 
@@ -656,7 +654,6 @@ The harness removes these variables from each child process by default:
 | --- | --- |
 | Claude Code | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` |
 | Codex | `CODEX_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL` |
-| Gemini CLI | Not known yet. Issue #13 adds them. |
 
 These are the variables that spike #32 tested. Some of them are not keys: a provider selector or a base URL also moves a turn off the subscription login. The list is in `harness/src/env.rs` and nowhere else. To keep one variable, use `ChildSpec::keep_api_key_var("OPENAI_API_KEY")`. Only issue #32 does this, to test a stray key.
 

@@ -17,7 +17,9 @@ The M0 spike code is in `spikes/`. It is throwaway and is not the application. `
 
 ## Stack
 
-Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, `agent-client-protocol` for ACP, React and TypeScript frontend. Verify current crate versions before pinning.
+The providers are Claude Code and Codex only. Gemini CLI and the generic ACP driver are deferred (PRD 5, "Deferred: Gemini CLI and ACP"). Do not build or test them.
+
+Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, React and TypeScript frontend. Verify current crate versions before pinning.
 
 macOS is the first release target. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1 (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists, so that Linux and a later Windows port stay possible. Where paths, signals or process handling must be platform-specific, keep that code in one place.
 
@@ -27,7 +29,7 @@ Planned layout (PRD 5):
 src-tauri/src/
   hub/          rooms, routing, guardrails
   supervisor/   member actor, state machine, turn queue
-  drivers/      mod.rs (trait), claude.rs, codex.rs, acp.rs, external.rs
+  drivers/      mod.rs (trait), claude.rs, codex.rs, external.rs
   bus_mcp/      MCP server and tool handlers
   store/        migrations, queries
   worktree.rs
@@ -55,6 +57,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is the fallback only when a provider has no subscription login. A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
 - Never launch Claude with `--bare` (PRD 6.2).
+- The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
 - Database changes are migrations from day one. Do not edit a migration that has been committed.
 
 ## Process
