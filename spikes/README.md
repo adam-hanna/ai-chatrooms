@@ -41,6 +41,97 @@ cargo run -p spike-acp
 
 Each binary finds its CLI, prints the version, and prints the names of the API-key variables that the harness removes. It prints names only, never values. If the CLI is not on `PATH`, set `SPIKE_CLAUDE_BIN`, `SPIKE_CODEX_BIN` or `SPIKE_GEMINI_BIN` to its path.
 
+## Run the Claude Code lifecycle spike (#3)
+
+The results are in `docs/drivers.md`, "Session lifecycle (#3)". Each command below that starts the CLI spends real turns on your subscription. All turns use `--model haiku --effort low` unless you pass `--model` and `--effort`. A full run of the steps is about 27 turns.
+
+`spike-claude` passes `--strict-mcp-config` on each run and never passes `--bare`. It puts the prompt on stdin. It prints the text while a turn runs, then one `SUMMARY` line of JSON with the events, the times in milliseconds, the session IDs and the `result` fields. It writes the raw lines to `logs/claude-<name>-<time>.jsonl`.
+
+If you run it from inside a Claude Code session, it removes the nested-session variables (`CLAUDECODE`, `CLAUDE_CODE_*`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `AI_AGENT`) before it starts a child. Set `SPIKE_KEEP_NESTED_ENV=1` to keep them. It prints the names only.
+
+1. Make a throwaway directory. Do not use a directory in this repository: the CLI would load the `CLAUDE.md` of this project, and `spike-claude` refuses such a directory.
+
+   ```sh
+   cargo run -p spike-claude -- newdir          # prints "dir: <path>"
+   D=<path>
+   ```
+
+2. Start a session and read the session ID from `system/init` (one turn, no partial messages):
+
+   ```sh
+   cargo run -p spike-claude -- turn --dir $D --prompt "Reply with the word ok."
+   ```
+
+3. Run the two-turn test (three turns) in each process model, with text deltas:
+
+   ```sh
+   cargo run -p spike-claude -- per-turn --dir $D --partial
+   cargo run -p spike-claude -- long-lived --dir $D --partial --wait-init-secs 4
+   ```
+
+   `per-turn` makes a UUID, passes `--session-id` on turn 1 and `--resume` on turns 2 and 3. `long-lived` starts one process with `--input-format stream-json`, sends three user messages in three JSON shapes, checks that the process stays alive between turns, then closes stdin.
+
+4. Kill an idle long-lived process and resume it in a new long-lived process:
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   cargo run -p spike-claude -- long-lived --dir $D --partial --session-id $ID --kill-idle \
+     --prompt "Remember the code word walrus-77. Reply with the word ok."
+   cargo run -p spike-claude -- long-lived --dir $D --partial --resume $ID \
+     --prompt "What is the code word? Reply with only the code word."
+   ```
+
+5. Kill in the middle of a turn, try the same `--session-id` again (it fails with "already in use"), then resume:
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   cargo run -p spike-claude -- turn --dir $D --partial --session-id $ID --kill-after-deltas 5 \
+     --prompt "Count from 1 to 400. Write one number on each line. Do not write other text."
+   cargo run -p spike-claude -- turn --dir $D --session-id $ID --prompt "Reply with the word ok."
+   cargo run -p spike-claude -- turn --dir $D --partial --resume $ID \
+     --prompt "What did I ask you in my first message, and what was the last number that you wrote?"
+   ```
+
+   To kill before the CLI creates the transcript, use `--kill-after-ms 100`. The same `--session-id` then works again.
+
+6. Kill in the middle of a tool call, then resume. `--arg` adds one argument for the CLI:
+
+   ```sh
+   ID=$(uuidgen | tr A-Z a-z)
+   cargo run -p spike-claude -- turn --dir $D --session-id $ID --kill-after-tool-ms 4000 \
+     --arg --allowedTools --arg "Bash(python3 *)" \
+     --prompt 'Run exactly this Bash command in the foreground and then reply with the word done: python3 -c "import time; time.sleep(53)"'
+   pgrep -fl "time.sleep"      # the tool process stays alive after the kill. Kill it by hand.
+   cargo run -p spike-claude -- turn --dir $D --resume $ID \
+     --prompt "Do not run a tool. What was the last tool call that you made, and do you have its result?"
+   ```
+
+7. Resume from a different working directory, by ID and by transcript path:
+
+   ```sh
+   cargo run -p spike-claude -- newdir          # a second directory, D2
+   cargo run -p spike-claude -- turn --dir $D2 --resume <id> --prompt "What is the code word?"
+   cargo run -p spike-claude -- turn --dir $D2 --resume ~/.claude/projects/<directory name>/<id>.jsonl --prompt "What is the code word?"
+   ```
+
+8. List the sessions of one working directory. This reads the transcript files. It spends no turn:
+
+   ```sh
+   cargo run -p spike-claude -- list --dir $D
+   ```
+
+9. Record the fixture for this CLI version. This uses the harness recorder with the throwaway directory as the working directory:
+
+   ```sh
+   cargo run -p spike-claude -- fixture --dir $D --partial
+   ```
+
+   Then read `fixtures/claude-<version>/stdout.jsonl`, replace the personal data, and update `SCRUB.md` in that directory.
+
+When you are done, check that no child is alive: `pgrep -fl "claude -p"`.
+
+`cargo run -p spike-claude` with no command prints all the options.
+
 ## Start the test MCP server
 
 ### HTTP mode
