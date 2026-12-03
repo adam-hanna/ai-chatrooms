@@ -28,7 +28,7 @@ The spike code and its README are in `spikes/`.
 | --- | --- | --- | --- | --- |
 | #3 | Session lifecycle: start, two turns, streamed text, kill and resume, list sessions | Done. The long-lived process and the process per turn both work on the subscription login. See "Session lifecycle (#3)". | 2.1.335 | 3 Dec 2026 |
 | #4 | Bus attach, MCP isolation, protocol card | | | |
-| #5 | Turn control: interrupt, steer, model and effort | | | |
+| #5 | Turn control: interrupt, steer, model and effort | Done. The raw stream protocol is sufficient: the `interrupt` control request stopped 10 of 10 turns and kept the process, a second user message steers at the next tool boundary, and `set_model` and `apply_flag_settings` change model and effort with no turn. SIGINT also stops the turn, but the process exits. See "Turn control (#5)". | 2.1.335 | 3 Dec 2026 |
 | #6 | Context: compaction, context usage | | | |
 | #7 | Permissions: request round trip, presets | | | |
 
@@ -38,10 +38,10 @@ The spike code and its README are in `spikes/`.
 | --- | --- | --- |
 | `resume` | `true` (#3) | `--resume <session-id>` gave the earlier context in both process models, after an idle SIGKILL, after a SIGKILL in the middle of a turn, and from a different working directory. |
 | `list_sessions` | `true` (#3). The driver must do the scan itself. | The CLI has no headless list command that this spike found. A scan of `~/.claude/projects/<directory name>/*.jsonl` gave the first prompt, the working directory and the last-active time for 12 sessions. |
-| `steer` | | |
+| `steer` | `true` on the long-lived process. `false` with one process per turn. (#5) | A user message line that is written while a turn runs gets to the model at the next tool boundary of that turn (after the `tool_result`), and the turn gives one `result`. If the turn has no later tool boundary, the message runs as the next turn. With `"priority":"now"` it stops the running turn and runs immediately. |
 | `compact` | | |
-| `set_model_live` | | |
-| `effort_levels` | | |
+| `set_model_live` | `true` on the long-lived process (#5). With one process per turn, new flags on the next `--resume` give the same effect. | `{"subtype":"set_model","model":"sonnet"}` and `{"subtype":"apply_flag_settings","settings":{"effortLevel":"medium"}}` changed the model and the effort with no turn. The next turn ran on `claude-sonnet-5-5` with effort `medium` (`assistant` `message.model`, `get_settings`, transcript). |
+| `effort_levels` | `low`, `medium`, `high`, `max`, with the same names in the CLI. The CLI has one more level, `xhigh`. The levels of each model come from `models[].supportedEffortLevels` in the `initialize` reply: two older models have no `xhigh`, and one model has no effort setting. (#5) | `--effort <level>` at launch. Real turns ran with `low`, `medium` and `high`. `max` was set and read back with no turn. `xhigh` was not tested. |
 | `reports_context_usage` | | |
 | `permission_requests` | | |
 
@@ -57,6 +57,17 @@ The spike code and its README are in `spikes/`.
 | 6.2, "Known from vibe-code" | "Judge a Claude turn by the result envelope (`is_error`, `subtype`)" | Use `is_error` first. With no login, the `result` has `"subtype":"success"` together with `"is_error":true`. Some failures have no `result` event: they are one line on stderr and exit code 1. (#3) |
 | 6.2, shape of the driver | "One process per turn ... loses steering and graceful interrupt." | Not tested here (#5). This spike adds the measured cost: a process per turn started its first text about 0.4 s later than a warm long-lived process. (#3) |
 | 5, "Agent process environment" (d) | `apiKeySource` in the init event is a candidate signal for the route. | `apiKeySource` is `"none"` on the subscription login, and it is also `"none"` when the CLI has no login. Thus `"none"` shows that no API key is in use. It does not show a login. `claude auth status` shows the login with no turn. #32 owns this subject. (#3) |
+| 6.2 Interrupt | "SIGINT, or the SDK's interrupt control request." | Both stop the turn (10 of 10 runs each) and give a `result` with `terminal_reason` `aborted_tools` or `aborted_streaming`. They are not equal: after SIGINT the process exits with code 0, also the long-lived process. Only the control request `{"type":"control_request","request_id":"...","request":{"subtype":"interrupt"}}` keeps the process and the session for the next turn. (#5) |
+| 6.2 Interrupt | "Feature-detect from `capabilities` in the `system/init` event." | `capabilities` does not name the basic interrupt. It names additions: `interrupt_receipt_v1` (the reply has `still_queued`), `interrupt_cancel_queued_v1` (`cancel_queued:true`), `interrupt_send_now_v1`. The basic request worked with no detection. Detect it from the `success` reply. (#5) |
+| 6.2 Steer | "A further user message while a turn runs. *verify semantics*" | Confirmed, with these semantics: the message is used in the running turn at the next tool boundary. It does not stop a tool that runs. If the turn has no later tool boundary, the message is held and runs as the next turn. `"priority":"now"` on the message stops the turn and runs the message immediately. A Stop must send `"cancel_queued":true`, or a steered message that waits starts a new turn. (#5) |
+| 6.2 Model and effort | "On a live session, `/model <name>` and `/effort <level>` sent as a prompt." | They work and start no model turn, but they give a `result` event (`num_turns:0`, `local_command`) that is not a turn, an error is text only, and `/model` had no effect after a `set_model` control request. Use the control requests `set_model` and `apply_flag_settings` (`effortLevel`) and read the values back with `get_settings`. (#5) |
+| 6.2 Model and effort | "Launch flags at start." | `--model <name>` and `--effort <low\|medium\|high\|xhigh\|max>`. An unknown effort value is a warning on stderr and the default effort, not an error. `system/init` reports the model and never the effort. (#5) |
+| 6.2, shape of the driver | "One process per turn ... loses steering and graceful interrupt." | It loses steer. It keeps a graceful interrupt: SIGINT gives a `result` with usage, removes the Bash child of the tool and exits with code 0, and `--resume` then works. It loses only the interrupt that keeps the process. (#5) |
+| 6.2, fallback | "If the raw Claude stream protocol cannot interrupt or change model reliably, the fallback is a small Node sidecar" | The raw protocol did both. The sidecar is not necessary for interrupt, steer, or model and effort change. (#5) |
+| 6.1 `StopReason` | An interrupted turn | The `result` of an interrupted turn has `"subtype":"error_during_execution"` and `"is_error":true`. The driver must read `terminal_reason` first (`aborted_tools`, `aborted_streaming`) and report "interrupted", not "failed". A turn that a `priority:"now"` message stopped has `"subtype":"success"`, `"is_error":false` and `terminal_reason:"aborted_tools"`. (#5) |
+| 6.3 Models | "The Claude model list can possibly be read from the CLI with an `initialize` control request (*verify*)" | True. The reply has `models[]` for the login, with `supportedEffortLevels` for each model, in about 0.2 s and with no turn. It is usable at runtime in the long-lived model. It is not a documented interface: keep `providers.json` as the fallback. (#5) |
+| 6.3 Effort | "`low`, `medium`, `high`, `max`" | The CLI has a fifth level, `xhigh`, between `high` and `max`. The four normalized levels map to the same names. (#5) |
+| 6.2, "Known from vibe-code" | "`init.model` can differ from the model that answers" | Not seen on 2.1.335. One trap: `result.modelUsage` holds all models of the session. Use `assistant` `message.model` or `model_usage_since_last_result` for the active model. (#5) |
 
 ### Session lifecycle (#3)
 
@@ -304,6 +315,319 @@ The spike hit no rate limit.
 #### Fixture
 
 `spikes/fixtures/claude-2.1.335/` holds one recorded turn (`--include-partial-messages`, prompt "Reply with the word ok."). Personal paths were replaced by hand. See `SCRUB.md` in that directory.
+
+### Turn control (#5)
+
+Tested on 3 Dec 2026 with Claude Code 2.1.335 on macOS, on a subscription login. The spike binary is `spikes/claude/src/bin/spike-claude-5.rs` (`spike-claude-5`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/` (not in git). The spike spent 52 real turns: 48 on `haiku` with effort `low`, and 4 on `sonnet`. Most turns were stopped after one model request. This is more than the 30 turns that were planned. The 10 runs of each interrupt mechanism needed about 27 turns, and about 10 turns were lost to errors in the test code.
+
+#### Conditions of each run
+
+- **Subscription login.** The harness removed the API-key variables from each child. None was set in the shell. See "Evidence of the route" at the end of this section.
+- **Nested session.** The spike ran inside a Claude Code session. `spike-claude-5` removes the nested-session variables (`CLAUDECODE`, `CLAUDE_CODE_*`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `AI_AGENT`) before it starts a child. No run started from a GUI app (#33).
+- **Working directory.** Each child ran in a new `git init` directory below `$TMPDIR`.
+- **Arguments.** Long-lived process:
+
+  ```
+  claude -p --output-format stream-json --verbose --include-partial-messages --strict-mcp-config --input-format stream-json --mcp-config <file> --tools Bash --allowedTools "mcp__bus__slow,mcp__bus__echo,Bash(python3 *)" --model haiku --effort low
+  ```
+
+  One process per turn: the same without `--input-format stream-json`, with `--session-id <uuid>` or `--resume <uuid>`, and the prompt as plain text on stdin, then EOF. The steer steps add `--replay-user-messages`.
+- **MCP.** `<file>` has mode 0600 and holds one server, the test MCP server of `spikes/mcp-test-server`: `{"mcpServers":{"bus":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<token>"}}}`. `system/init` reported `"mcp_servers":[{"name":"bus","status":"connected","source":"dynamic"}]` and the tools `Bash`, `mcp__bus__echo`, `mcp__bus__slow`, `mcp__bus__whoami`.
+- **Long turns.** Three types: the MCP tool `slow` with `seconds=25`; the Bash command `python3 -c "import time; time.sleep(51)"`; a story of 700 words (streamed text). Note: the CLI refuses a Bash command that is only `sleep 47` (`Blocked: standalone sleep 47`), so the spike uses Python.
+- **Sources.** Tested behaviour, `claude --help`, and the schema text that is in the CLI binary (`strings`). The spike did not read the vendor web pages. Each statement below is from a real run, unless it says "from the schema text".
+
+#### Control requests on stdin
+
+The long-lived process accepts control requests on stdin between and during turns. One request is one JSON line:
+
+```json
+{"type":"control_request","request_id":"<any string>","request":{"subtype":"<name>", ...}}
+```
+
+The reply is one stdout line with the same `request_id`:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{...}}}
+{"type":"control_response","response":{"subtype":"error","request_id":"<id>","error":"<text>","error_code":"<code>", ...}}
+```
+
+The subtypes that the spike tested: `initialize`, `interrupt`, `set_model`, `apply_flag_settings`, `get_settings`. None of them starts a model turn. A request needs no earlier `initialize` request.
+
+#### Interrupt with the control request
+
+Request and reply:
+
+```json
+{"type":"control_request","request_id":"spike5-1","request":{"subtype":"interrupt"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"spike5-1","response":{"still_queued":[]}}}
+```
+
+Result: 10 of 10 interrupts of a running turn stopped the turn. The process stayed alive each time, and a later turn on the same process completed. The spike checked this on each of the 4 processes with a last turn (the reply was `ok`, `"subtype":"success"`), and each later run on a process was also a new turn that started normally.
+
+| Where the interrupt came | Runs | `terminal_reason` | `stop_reason` |
+| --- | --- | --- | --- |
+| The MCP tool `slow` was running | 5 | `aborted_tools` | `tool_use` |
+| A Bash command was running | 2 | `aborted_tools` | `tool_use` |
+| Text was streaming | 2 | `aborted_streaming` | `null` |
+| The model request after a tool error was in progress | 1 | `aborted_streaming` | `tool_use` |
+
+- **Time.** The reply came 0 to 13 ms after the request. The `result` came 3 to 35 ms after the request.
+- **Events of an interrupted tool call**, in this sequence: the `control_response`; a `user` event with a `tool_result` block (`is_error:true`); a `user` event with the text `[Request interrupted by user for tool use]`; the `result`. Nothing comes after the `result`.
+- **The `tool_result` text**: `The user doesn't want to proceed with this tool use. The tool use was rejected (...). STOP what you are doing and wait for the user to tell you how to proceed. Correction to the text above: this call was stopped while running, not refused before it ran. It may have run in part or in full, ...`.
+- **Events of interrupted text**: the `control_response`; an `assistant` event with the text that had streamed (for example `The Keeper of the Narrow Light\n\nFor for`); a `user` event with the text `[Request interrupted by user]`; the `result`.
+- **The Bash child.** Before the interrupt, `pgrep` showed the `zsh` process of the tool and its Python child. 1.5 s after the interrupt, both were gone (2 of 2 runs). Compare with SIGKILL of the CLI in #3, where they stayed alive.
+- **Interrupt with no running turn** (5 runs, not planned: in 2 runs the agent had refused to call the tool, and in 3 runs the text had ended before the interrupt, so the turn had ended). The reply was the same `success` with `still_queued:[]`. No `result` event came. The next turn ran normally. Thus the driver must not wait for a `result` after an interrupt if the turn has ended.
+- **`reason`** in the request: from the schema text only, not tested.
+
+The final event of an interrupted turn (keys shortened):
+
+```json
+{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"tool_use","terminal_reason":"aborted_tools","num_turns":3,"duration_ms":2545,"duration_api_ms":842,"errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"],"queued_turn_count":0,"result_index":0,"total_cost_usd":0.0013107,"usage":{...},"modelUsage":{...},"model_usage_since_last_result":{...},"permission_denials":[],"session_id":"..."}
+```
+
+It has no `result` key. It has usage, so an interrupted turn keeps its usage. A turn that gets SIGKILL loses it (#3).
+
+`StopReason` for PRD 6.1. Read `terminal_reason` before `is_error`:
+
+| `result` fields | `StopReason` |
+| --- | --- |
+| `terminal_reason` is `aborted_tools` or `aborted_streaming`, with `subtype:"error_during_execution"`, `is_error:true` | interrupted (by the `interrupt` control request or by SIGINT) |
+| `terminal_reason:"aborted_tools"`, with `subtype:"success"`, `is_error:false`, `result:""` | interrupted (by a user message with `priority:"now"`, see "Steer") |
+| `terminal_reason:"completed"` | completed (#3) |
+| `terminal_reason:null`, `num_turns:0`, a `local_command` key | Not a turn: the reply to a slash command. See "Model and effort on a live session". |
+
+This corrects the rule of #3 "use `is_error` first": an interrupted turn has `is_error:true` and `subtype:"error_during_execution"`, the same as a failed resume. The driver must not report it as failed.
+
+#### Interrupt with SIGINT
+
+Result: 10 of 10 SIGINT signals stopped the turn, and the process then exited. 7 runs were on a long-lived process (3 in the tool `slow`, 3 in streamed text, 1 in a Bash command). 3 runs were on a process per turn (one of each type).
+
+- The events were the same as for the control request, with the same `result` fields (`error_during_execution`, `is_error:true`, `aborted_tools` or `aborted_streaming`). The `result` came 10 to 51 ms after the signal.
+- stdout then closed, and the process exited with **code 0**, 455 to 825 ms after the signal. stderr was empty. The long-lived process did not stay alive, although stdin was open.
+- The Bash child was gone after the signal (2 of 2 runs).
+- The `tool_result` text was shorter than with the control request: it ends at `...wait for the user to tell you how to proceed.` and does not have the sentence `Correction to the text above: this call was stopped while running`. After a resume, the agent said that the command "never ran". That statement is wrong: the command had run for 1.5 s. With the control request, the text tells the agent that the call can have run in part.
+- Resume after SIGINT: `--resume <id>` in a new process worked (2 runs), and the agent knew the last tool call.
+
+Which mechanism is reliable: both stopped the turn in 10 of 10 runs. Only the control request keeps the process. SIGINT is a graceful stop of the process: it gives a `result` with usage and removes the tool child, then the process exits.
+
+#### Interrupt while a user message waits
+
+`interrupt_receipt_v1` and `interrupt_cancel_queued_v1` are in `capabilities`. Tested with a turn in the tool `slow` and a second user message (with a `uuid`) in the queue:
+
+| Request | Reply `response` | What happened |
+| --- | --- | --- |
+| `{"subtype":"interrupt"}` | `{"still_queued":["<uuid of the second message>"]}` | The turn stopped (`aborted_tools`). The second message then ran as a turn of its own, immediately. |
+| `{"subtype":"interrupt","cancel_queued":true}` | `{"cancelled":["<uuid>"],"still_queued":[]}` | The turn stopped. The second message got `command_lifecycle` `cancelled` and did not run. The process was silent after that. |
+| `{"subtype":"interrupt","send_now":true,"message_uuid":"<uuid>"}` | `{"send_now":"stopped","still_queued":["<uuid>"]}` | The same as the plain interrupt: the turn stopped and the second message ran. |
+| The same `send_now` request when no message waited | `{"send_now":"nothing_waiting","still_queued":[]}` | Nothing stopped. The running turn continued. |
+
+Thus a Stop in the app must send `cancel_queued:true` if the driver has steered a message that has not started. Without it, the steered message starts a new turn after the stop.
+
+#### `capabilities`, `messaging_socket_path` and `per_turn_effort_active`
+
+`capabilities` in `system/init` (and in the `initialize` reply) of 2.1.335, in each turn:
+
+```json
+["interrupt_receipt_v1","interrupt_cancel_queued_v1","interrupt_send_now_v1","interrupt_requeue_taken_v1","msg_lifecycle_v1","request_marker_lists_v1","ask_user_question_unanswered_v1","lifecycle_wakeup_source_v1","sdk_mcp_tools_list_changed","sdk_mcp_manifests","mcp_read_resource_v1","mcp_tool_ui_meta_v1","ui_surface_v1","mcp_call_result_not_for_model_v1","mcp_call_soft_error_result_v1","mcp_call_check_permissions_v1","voice_call_talk_line_v1","withdrawn_files_note_v2","withdrawn_tools_v1","ui_pane_widget_v1","reload_plugins_refuse_if_busy_v1","get_usage_detached_v1","silent_resend_files_v1","lifecycle_idle_v1","comment_images_v1"]
+```
+
+| Item | What it does | Evidence |
+| --- | --- | --- |
+| The `interrupt` control request | Stops the running turn. | Tested. No capability names the request itself. The capabilities below name additions to it. Thus the driver cannot feature-detect the basic interrupt from `capabilities`. It can detect it from a `success` reply. |
+| `interrupt_receipt_v1` | The reply to `interrupt` has `still_queued`: the UUIDs of the user messages that stay in the queue. | Tested, see the table above. |
+| `interrupt_cancel_queued_v1` | `interrupt` accepts `cancel_queued:true` and the reply has `cancelled`. | Tested. |
+| `interrupt_send_now_v1` | `interrupt` accepts `send_now:true` (with `message_uuid`), and the reply has `send_now`: `stopped`, `delivering` or `nothing_waiting`. The schema text marks it as internal. | `stopped` and `nothing_waiting` tested. `delivering` not seen. The app does not need it: a user message with `priority:"now"` does the same in one step. |
+| `interrupt_requeue_taken_v1` | A user message can have `requeue_if_interrupted_within_ms`. | From the schema text only. Not tested. |
+| `msg_lifecycle_v1` | A user message that has a `uuid` gets `command_lifecycle` events. See "Steer". | Tested (the events came). The spike did not test a CLI without the capability. |
+| `messaging_socket_path` | The value was `/tmp/cc-socks/<pid of the CLI>.sock`. The directory has mode 0700 and holds one Unix socket (mode 0600) for each Claude Code process of the user. The code in the binary names it a messaging socket between Claude Code sessions, and the parent session passes `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` to its children. | The path and the file type were seen. **The protocol was not tested.** It has no documentation, it needs a token, and the app does not need it: stdin does interrupt, steer and model change. The driver must ignore it. |
+| `per_turn_effort_active` | `true` in each `system/init`. From the schema text: the CLI sends the effort with each turn, so a change of effort does not rewrite the cached prefix. The event `system/per_turn_effort_changed` reports a change to `false`. | The value was seen. The spike changed the effort between turns and the next request used the new value. The event was not seen. |
+
+#### Steer: a second user message while a turn runs
+
+The second message is a normal user message line on stdin (#3). With a `uuid` on the line, the CLI reports the state of the message. With `--replay-user-messages`, the CLI prints the message again on stdout (`"isReplay":true`) at the moment the model gets it:
+
+```json
+{"type":"user","message":{"role":"user","content":"New instruction: put the word pineapple in your final reply."},"uuid":"<uuid>"}
+{"type":"command_lifecycle","command_uuid":"<uuid>","state":"queued","uuid":"...","session_id":"...","written_at":"..."}
+```
+
+`state` values seen: `queued`, `started`, `completed`, `cancelled`.
+
+| Case | Tested semantics | Events that show it |
+| --- | --- | --- |
+| A plain message while a tool runs. The turn had two tool calls (12 s and 3 s). The message came 2 s after the first call started. | **Used in the running turn**, at the next tool boundary. The running tool was not stopped. The message got to the model together with the result of the first tool, 10 s later. The turn made the second tool call and ended with `done, pineapple`. One `result` for the two messages. | `command_lifecycle` `queued` at once. After the `tool_result` of the first call: the replay of the message, then `started`. One `result` (`num_turns:3`). Then `completed` for the two UUIDs. No second `system/init`. |
+| A plain message while text streams (a turn with no tool call) | **Held until the turn ends.** Then it runs as a new turn. The first reply did not change. | `queued` at once. The first `result`. Then `completed` (first), `started` (second), a new `system/init`, the replay, and a second `result`. |
+| A message with `"priority":"now"` while a tool runs | **Stops the turn** and runs immediately as a new turn. The agent got an error result for the stopped tool call and called the tool again. | 3 ms after `queued`: a `tool_result` with `is_error:true` and the text `The tool call was interrupted before a result was received. It may or may not have completed on the server ...`. Then a `result` with `"subtype":"success","is_error":false,"terminal_reason":"aborted_tools","result":""`. Then `cancelled` (first), `started` (second), `system/init`, and a normal turn. |
+
+- `priority` accepts `now`, `next` and `later` (from the schema text). `next` and `later` were not tested.
+- A turn that takes a message at a tool boundary gives one `result` only. Thus the driver must not count one `result` for each message that it wrote. `command_lifecycle` `completed` or the `user_message_uuids` key of the `result` tells which messages a turn answered.
+- The second message does not stop a running tool, unless it has `priority:"now"`. An urgent message (PRD 7) thus waits for the tool that runs. The longest wait is the run time of that tool.
+- In the one-process-per-turn model, stdin is closed, so steer is not possible.
+- Not tested: a steer message while the model streams text in a turn that later calls a tool; images; two steer messages in one turn.
+
+`Capabilities.steer` is `true` for the long-lived process, with these semantics: taken at the next tool boundary, or run as the next turn when the turn has no later tool boundary.
+
+#### Model and effort at launch
+
+- Flags: `--model <alias or full name>` and `--effort <low|medium|high|xhigh|max>` (`claude --help`). They work in both process models.
+- `--effort bogus` is not an error. stderr gets `Warning: Unknown --effort value 'bogus' — ignoring it and using the default effort. Valid values: low, medium, high, xhigh, max.` and the session runs with `medium` (from `get_settings`, model `haiku`).
+- In the one-process-per-turn model, each `--resume` can have different flags. Tested: turn 1 with `--model haiku --effort low`, turn 2 with `--resume <id> --model sonnet --effort medium`. Turn 2 ran on `claude-sonnet-5-5` with effort `medium`.
+
+How to read the values back:
+
+| Value | Where | Notes |
+| --- | --- | --- |
+| Model | `system/init` `model`, at the start of each turn | The full name (`claude-haiku-5-5` for `haiku`). It showed the new model in the first turn after each change. |
+| Model | `assistant` `message.model` | The model that answered. `<synthetic>` for a message that the CLI made (slash command reply). |
+| Model | `result` `model_usage_since_last_result` (keys) | Only the models of this turn. |
+| Model | `result` `modelUsage` (keys) | **All models of the session until now**, also after a `--resume`. After a change from `haiku` to `sonnet` it had the two keys. Do not use it to find the active model. |
+| Model and effort | The reply to `{"subtype":"get_settings"}`: `response.response.applied.model` and `applied.effort` | No turn. Works before the first turn. This is the only place on the stream that reports the effort. The reply also holds the settings files of the user (`effective`, `sources`): do not log it. |
+| Effort | The transcript file: the `api-request` line has `params.output_config.effort`, and the `assistant` line has `effort` and `perTurnEffort` | The spike used this as proof that the API request had the effort. It is not a stream event. |
+
+`system/init` has no `effort` key. The stream events of a turn do not report the effort.
+
+The mismatch between `init.model` and the model that answers (vibe-code, 2.1.307): **not seen** on 2.1.335. In each real turn of this spike, `system/init` `model`, `assistant` `message.model` and the keys of `model_usage_since_last_result` were the same: `claude-haiku-5-5` for `--model haiku`, and `claude-sonnet-5-5` for `sonnet`. The one difference that can look like a mismatch is `modelUsage`, which is a total for the session.
+
+#### Model and effort on a live session
+
+Control requests (long-lived process). Neither starts a model turn:
+
+```json
+{"type":"control_request","request_id":"spike5-2","request":{"subtype":"set_model","model":"sonnet"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"spike5-2","response":{"model":"claude-sonnet-5-5"}}}
+
+{"type":"control_request","request_id":"spike5-3","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"medium"}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"spike5-3"}}
+```
+
+- After the two requests, `get_settings` gave `applied.model:"claude-sonnet-5-5"` and `applied.effort:"medium"`. The next turn had `claude-sonnet-5-5` in `system/init`, in `assistant` `message.model` and in `model_usage_since_last_result`. The transcript had `output_config.effort:"medium"` for that request. The turn before had `claude-haiku-5-5` and `low`.
+- `set_model` also prints one `user` event before the reply: `<local-command-stdout>Set model to \`sonnet (claude-sonnet-5-5)\`</local-command-stdout>` with `"isReplay":true` and `"local_command_run":{"command":"model","args":"sonnet"}`.
+- A model that does not exist: `{"subtype":"error","error":"Model 'no-such-model-spike5' not found","error_code":"not_found","model":"claude-sonnet-5-5"}`. The model did not change.
+- `"model":"default"` set the model to `claude-opus-5-5`, the `default` row of the model list. It is not the model of the launch flag.
+- `apply_flag_settings` with `"effortLevel":"bogus"` replies `success` and changes nothing. Read `get_settings` after the request to confirm the effort.
+- The change holds for the process. The spike did not test if a later `--resume` in a new process keeps it. The driver must pass the flags again at each process start.
+
+Slash commands as prompts (the mechanism of PRD 6.2), sent as a normal user message with the content `/model sonnet` or `/effort medium`:
+
+- They work on a new process, and they do **not** start a model turn. The stream gives `system/init`, an `assistant` event with `"model":"<synthetic>"`, and a `result` with `"subtype":"success","is_error":false,"num_turns":0,"stop_reason":null,"duration_ms":6,"duration_api_ms":0,"local_command":"model"` and `"result":"Set model to \`Sonnet 5.5\` for this session only"`. `get_settings` then showed the new model and effort, and the next real turn ran on `claude-sonnet-5-5` with `medium`.
+- The driver must not report this `result` as a turn of the agent.
+- An error is text only: `/effort bogus` gives the same `success` result with `"result":"Unknown option: bogus. Options: low, medium, high, xhigh, max, auto, ultracode [on|off]"`.
+- **`/model` has no effect after a `set_model` control request.** Seen 2 times. After `set_model haiku`, the prompt `/model sonnet` replied `Set model to \`Sonnet 5.5\` for this session only`, but `get_settings` still gave `claude-haiku-5-5`. In the other run (`set_model sonnet`, then `/model haiku`), the next real turn ran on `claude-sonnet-5-5`. `/effort` still worked after `apply_flag_settings`.
+
+Recommendation: use `set_model` and `apply_flag_settings`, not the slash commands. They give a reply with an error code, they make no false `result`, and the two mechanisms must not be mixed.
+
+`Capabilities.set_model_live` is `true` for the long-lived process. In the one-process-per-turn model there is no live session: the driver passes new flags on the next `--resume`, which gives the same effect at the next turn.
+
+#### Effort levels
+
+The CLI has five levels: `low`, `medium`, `high`, `xhigh`, `max`. The names of the normalized levels of PRD 6.3 map to the same names:
+
+| Normalized (PRD 6.3) | Claude Code value |
+| --- | --- |
+| `low` | `low` |
+| `medium` | `medium` |
+| `high` | `high` |
+| `max` | `max` |
+| none | `xhigh` (between `high` and `max`) |
+
+Which levels each model accepts comes from `supportedEffortLevels` in the model list of the `initialize` reply (2.1.335, this login):
+
+| Models (`value`) | `supportedEffortLevels` |
+| --- | --- |
+| `default`, `opus`, `fable`, `sonnet`, `haiku`, `claude-fable-5-1`, `claude-sonnet-5`, `claude-opus-5`, `claude-fable-5`, `claude-opus-4-8`, `claude-opus-4-7` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | `low`, `medium`, `high`, `max` |
+| `claude-haiku-4-5-20251001` | Absent, and `supportsEffort` is absent: no effort setting |
+
+What was tested with a real turn: `low` on `haiku`, `medium` and `high` on `sonnet` (the transcript showed each value in the API request). `max` was set on a live session and `get_settings` reported it, but no turn ran with it. `xhigh` was not tested. The spike did not test a level that the model list does not give for a model.
+
+`Capabilities.effort_levels` for the models that this login lists as aliases (`opus`, `fable`, `sonnet`, `haiku`): `low`, `medium`, `high`, `max`. The driver must take the levels of each model from the model list, because some models have no `xhigh` and one has no effort.
+
+#### The `initialize` control request and the model list
+
+```json
+{"type":"control_request","request_id":"spike5-1","request":{"subtype":"initialize"}}
+```
+
+- The reply came after 168 ms, as the first stdout line. It spends no turn. After stdin closed, the process exited with code 0 and no `result`. This confirms vibe-code.
+- Keys of `response.response`: `account`, `agents`, `analytics_disabled`, `available_output_styles`, `capabilities`, `claude_code_version`, `commands`, `current_permission_mode`, `fast_mode_disabled_reason`, `fast_mode_state`, `feedback_mode`, `hook_on_failure_supported`, `hooks_when_unanswered_kept`, `ide_rc_auto_enable_gate`, `models`, `other_hook_ask_outranks_host`, `output_style`, `pid`, `remote_control_auto_connect_default`, `remote_control_auto_enable`, `remote_control_auto_on_by_default`, `remote_control_available`, `sandbox_enabled`, `session_state`, `user_output_styles_dir`.
+- `models[]` has 14 rows. Keys of a row: `value`, `resolvedModel`, `displayName`, `description`, `supportsEffort`, `supportedEffortLevels`, and more `supports*` flags. Example: `{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"], ...}`.
+- `account` holds the e-mail address and the organization of the user. Do not log the reply.
+
+Is the model list usable at runtime (PRD 6.3)? **Yes, in the long-lived model.** It costs no turn and about 0.2 s, on the process that the session uses. It gives what the UI needs: the value for `--model` or `set_model`, a display name, and the effort levels of each model. Limits: it is not a documented interface, so the parser must fail closed and `providers.json` must stay as the fallback. The list is for the login of the user, so it can differ between users. In the one-process-per-turn model it needs one more short process.
+
+#### Interrupt compared with kill and resume (input to #19)
+
+| Subject | `interrupt` control request, long-lived process | SIGINT, either process model | SIGKILL, then `--resume` (#3) |
+| --- | --- | --- | --- |
+| The turn stops | Yes, 10 of 10 | Yes, 10 of 10 | Yes |
+| Final event | `result`, `terminal_reason` `aborted_tools` or `aborted_streaming` | The same `result` | None |
+| Usage of the stopped turn | In the `result` | In the `result` | Lost |
+| Time to the end of the turn | 3 to 35 ms | 10 to 51 ms to the `result`, 455 to 825 ms to the exit | Immediate |
+| The process after it | Alive. The next turn starts with no start-up cost. | Exits with code 0 | Dead |
+| Next turn | A user message on the same process | A new process with `--resume <id>` (worked) | A new process with `--resume <id>` (worked, #3) |
+| What the agent knows about the stopped tool call | A `tool_result` that says the call was stopped while it ran and can have run in part | A `tool_result` that says the call was rejected. The agent then said that it never ran. | At the resume, the CLI adds a `tool_result`: `[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. ...]` |
+| Text that had streamed | An `assistant` event with the partial text comes before the `result` | The same | Lost: the transcript has no assistant text (#3) |
+| The Bash child of the tool | Gone (2 of 2) | Gone (2 of 2) | Stays alive, parent PID 1 (#3, #18) |
+| A message that waits in the queue | Runs after the stop, or is cancelled with `cancel_queued:true` | Not tested | Does not apply |
+| Platform | A line on stdin: portable | A Unix signal (PRD 5, "Interrupt": awkward on Windows) | Portable |
+
+The stopped MCP call: the spike did not check what the test MCP server saw when the CLI stopped a `slow` call.
+
+#### Is the raw protocol sufficient? (input to #19)
+
+**Yes.** The raw stream-json protocol of `claude -p --input-format stream-json` did interrupt (10 of 10), steer, and model and effort change with no SDK and no Node sidecar. The sidecar fallback of PRD 6.2 is not necessary for these functions.
+
+What each process model gives:
+
+| Function | Long-lived process | One process per turn (stdin closed) |
+| --- | --- | --- |
+| Interrupt that keeps the session warm | Yes: the `interrupt` control request | No |
+| Graceful stop with a `result` and usage | Yes | Yes: SIGINT. The process exits with code 0. |
+| Steer | Yes | No |
+| Model and effort change | Yes: `set_model`, `apply_flag_settings`, for the next turn | Yes: new flags on the next `--resume` |
+| Read the model and effort with no turn | Yes: `get_settings` | No stream method. The driver knows the flags that it passed. |
+| Model list with no turn | Yes: `initialize` on the same process | One more short process |
+
+Thus only steer needs the long-lived process. The PRD statement that one process per turn "loses steering and graceful interrupt" is half correct: it loses steer, and it keeps a graceful interrupt through SIGINT.
+
+A third shape is possible and was not tested as a full session model: one process per turn that is started with `--input-format stream-json` and whose stdin stays open until the `result`. The control requests were tested only on a process that runs several turns.
+
+#### Evidence of the route
+
+- `system/init` in each turn: `"apiKeySource":"none"`, `"served_by_anthropic":true`.
+- The `initialize` reply: `account` had the keys `apiProvider` (`"firstParty"`), `email`, `organization` and `subscriptionType`. It had no `apiKeySource` and no `tokenSource`. This is signal 1 of #32 for the subscription login.
+- `get_settings`: `applied.apiProvider:"firstParty"`.
+- `rate_limit_event` in the first turn of each process: `"status":"allowed"`, `"rateLimitType":"seven_day"`, `"isUsingOverage":false`. `utilization` went from 0.27 to 0.29 during the spike (eight spikes ran at the same time).
+- `model_usage_since_last_result.<model>`: `"provider":"firstParty","costBasis":"list"`.
+- The spike hit no rate limit.
+
+#### "Known from vibe-code", checked on 2.1.335
+
+| Bullet | Result |
+| --- | --- |
+| `init` advertises `interrupt_receipt_v1`, `interrupt_send_now_v1` and `messaging_socket_path` | Confirmed, and tested. See the capabilities table. |
+| Stop in vibe-code is SIGKILL, with no `result` | A graceful stop exists in both process models: SIGINT gives a `result` and exit code 0. |
+| No steering | Steer works on the long-lived process. |
+| `--model <value>`, `--effort <low\|medium\|high\|xhigh\|max>` | Confirmed. An unknown effort value is a warning, not an error. |
+| `per_turn_effort_active: true` | Confirmed. |
+| Model list from an `initialize` control request | Confirmed: 168 ms, exit code 0, no `result`. `models[]` now also has `supportsEffort` and `supportedEffortLevels`. |
+| `init.model` can differ from the model that answers | Not seen on 2.1.335. |
+
+#### Not tested
+
+- The protocol of `messaging_socket_path`.
+- `priority` `next` and `later`, `requeue_if_interrupted_within_ms`, the `reason` member of `interrupt`, the `cancel_async_message` control request.
+- A real turn with effort `xhigh` or `max`, and an effort level that a model does not support.
+- A model that the login cannot use, and a fallback model (`--fallback-model`).
+- If a live model change holds after `--resume` in a new process.
+- Interrupt of a subagent, of a background Bash task, and of a turn that waits for a permission reply (#7).
+- What the MCP server sees when a tool call is stopped.
+- A session with a long context, a larger model in a long turn, and several agents at the same time.
+- A start from a GUI app (#33), Linux, and Windows.
+
+#### Fixtures
+
+`spikes/fixtures/claude-2.1.335/turn-control/` holds nine recorded runs, each with `stdin.jsonl`, `stdout.jsonl`, `timeline.jsonl` and `meta.json`. `README.md` in that directory lists them and tells what was replaced.
 
 ## Codex
 

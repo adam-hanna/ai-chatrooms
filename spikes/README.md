@@ -176,6 +176,40 @@ The fixtures in `fixtures/codex-0.158.0/` come from the logs of these steps. To 
 
 To read the protocol of the installed CLI, run `codex app-server generate-ts --out <dir>` or `codex app-server generate-json-schema --out <dir>`.
 
+## Run the Claude Code turn control spike (#5)
+
+The results are in `docs/drivers.md`, "Turn control (#5)". The binary is `spike-claude-5` (`claude/src/bin/spike-claude-5.rs`). It tests interrupt, steer, and model and effort.
+
+Rules:
+
+- Run `cargo build` first. The binary starts `target/debug/mcp-test-server` itself and writes an MCP configuration file with mode 0600 in a throwaway directory.
+- Each step except `init` and `bad-effort` spends real turns on your subscription. The count is in the table. All turns use `--model haiku --effort low` unless the step changes the model. The step `model-effort` runs two turns on `sonnet`, and `slash-model` and `resume-model` run one each.
+- Each child runs in a new `git init` directory below `$TMPDIR`, with `--strict-mcp-config`, `--tools Bash` and `--allowedTools "mcp__bus__slow,mcp__bus__echo,Bash(python3 *)"`. The binary never passes `--bare`.
+- The binary removes the nested-session variables before it starts a child.
+- Each step prints one short line for each event, with the time in milliseconds, and writes the raw lines to `logs/claude5-<step>-<time>.jsonl`.
+
+| Command | Turns | What it does |
+| --- | --- | --- |
+| `cargo run -p spike-claude --bin spike-claude-5 -- init` | 0 | Sends the `initialize` and `get_settings` control requests. Prints the model list with the effort levels. It does not print the account. |
+| `... -- bad-effort` | 0 | Starts the CLI with `--effort bogus` and prints the effort that the session uses. |
+| `... -- interrupt-control --runs 5` | 6 | One long-lived process. In each run, a turn calls the MCP tool `slow`, and the spike sends the `interrupt` control request. Then one more turn. |
+| `... -- interrupt-control --runs 4 --during text,bash` | 5 | The same, with the interrupt in streamed text and in a Bash command (`python3 -c "import time; time.sleep(51)"`). |
+| `... -- interrupt-sigint --runs 3 --during slow --no-resume` | 3 | One long-lived process for each run. Sends SIGINT in a turn and prints the `result`, the exit code and the times. `--during text` and `--during bash` change the type of the turn. |
+| `... -- interrupt-sigint --per-turn --during bash` | 2 | The same with one process per turn (prompt on stdin, then EOF). Then resumes the session in a new process. |
+| `... -- interrupt-queued` | 5 | Interrupts a turn while a second user message waits. Three cases: a plain interrupt, `cancel_queued:true`, `send_now:true`. `--cases` selects the cases. |
+| `... -- steer` | 1 | Sends a second user message while the tool `slow` runs. The turn has two tool calls. |
+| `... -- steer --during text` | 2 | Sends the second message while text streams. |
+| `... -- steer --priority now` | 2 | Sends the second message with `"priority":"now"`. |
+| `... -- model-effort` | 3 | Starts with `--model haiku --effort low`. Changes to `sonnet` and `medium` with `set_model` and `apply_flag_settings`. Then sends `/model` and `/effort` as prompts. Prints the models of each turn and the reply to `get_settings`. |
+| `... -- slash-model` | 1 | Sends `/model` and `/effort` as prompts on a new process, then `set_model`, then `/model` again. |
+| `... -- resume-model` | 2 | One process per turn. Turn 2 resumes with a different `--model` and `--effort`. |
+
+When a step ends, check that no child is alive: `pgrep -fl "claude -p"`, `pgrep -fl mcp-test-server` and `pgrep -fl "time[.]sleep"`. The steps with `--during bash` stop the Python child themselves.
+
+To prove the effort of a turn, read the transcript of the session: the `api-request` line has `params.output_config.effort`. The stream does not report the effort.
+
+The fixtures in `fixtures/claude-2.1.335/turn-control/` come from the logs of these steps. `README.md` in that directory tells what was replaced before the commit.
+
 ## Start the test MCP server
 
 ### HTTP mode
