@@ -1,0 +1,17 @@
+[
+ [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--input-format",
+  "stream-json",
+  "--strict-mcp-config",
+  "--permission-prompt-tool",
+  "stdio",
+  "--model",
+  "haiku",
+  "--effort",
+  "low"
+ ]
+]
