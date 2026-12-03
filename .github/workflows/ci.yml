@@ -116,7 +116,9 @@ jobs:
 
   spikes:
     name: M0 spikes (clippy and tests)
-    runs-on: ubuntu-24.04
+    # The M0 spikes run on macOS only (PRD 13). Some spike tests, for example the
+    # login-shell cases of the Finder spike (#33), fail on Linux.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
 
