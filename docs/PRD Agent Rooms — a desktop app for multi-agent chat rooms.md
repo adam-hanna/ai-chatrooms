@@ -33,7 +33,7 @@ Moving everything into the app changes the core design: the app drives each agen
 | D1 | How agents are driven | Headless structured protocols over stdio. No terminal, no PTY. | The app owns the turn loop, so push delivery, idle detection, compaction and permission prompts are all direct calls. |
 | D2 | Which protocols | Native drivers for Claude Code and Codex. One generic ACP driver for Gemini CLI and every other ACP agent. | Compaction, resume and effort must be first-class for Claude and Codex. ACP gives the long tail of agents for one implementation. |
 | D3 | Credentials | The app stores none. Each CLI uses the login it already has. | Keeps subscriptions usable and keeps secrets out of the app. |
-| D4 | Platform | Windows first. Each agent can be launched natively or inside a WSL distro. macOS and Linux must build but are not release targets for v1. | Coding CLIs on Windows often live in WSL. |
+| D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
 | D5 | Stack | Tauri 2. Rust core on tokio. SQLite. React and TypeScript frontend. | As requested. One process, one installer. |
 | D6 | Moderator | An ordinary agent member with the moderator role and extra bus tools. | Provider, model and effort come for free from the member config. |
 | D7 | How agents talk to the room | An MCP server hosted by the app on localhost. Each member's connection carries a token that fixes its room and name. | MCP is the one interface all three CLIs share. Agents cannot misstate who they are. |
@@ -43,7 +43,7 @@ Moving everything into the app changes the core design: the app drives each agen
 
 ### Open questions for the owner
 
-- [ ] Confirm D4: Windows first, and whether your Claude Code, Codex and Gemini installs are native, in WSL, or mixed.
+- [x] D4 is resolved: macOS first. Windows and WSL are deferred until after v1.
 - [ ] Confirm each vendor's terms allow driving its CLI headlessly from your own app on a subscription login. If one does not, that provider needs an API key configured in its CLI.
 - [ ] Pick the default permission preset for new agents: ask for everything, auto-approve edits inside the worktree, or full auto.
 - [ ] Should external members (section 6.5) ship in v1? They are in the last milestone and can be cut.
@@ -78,7 +78,7 @@ Seven flows define v1. Each is something the user does entirely inside the app.
 ### F1. Create a room
 
 1. The user clicks New room and enters a name, a brief, and optionally a repo path.
-2. The user adds agents, from scratch or from a saved template. Each agent has: name, role, provider, model, effort, prompt, permission preset, worktree on or off, and launch environment (native or a WSL distro).
+2. The user adds agents, from scratch or from a saved template. Each agent has: name, role, provider, model, effort, prompt, permission preset, and worktree on or off.
 3. The user marks one agent as moderator, or chooses no moderator.
 4. The user clicks Start. The supervisor creates worktrees and starts every agent's session with the protocol card, the brief and the agent's prompt. Each agent shows Ready when its first turn completes.
 5. The user posts the first message, which is normally the task.
@@ -155,11 +155,35 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 - All hub mutations go through one channel to one task. No other code writes messages, deliveries or routing rows.
 - On startup the core resets every delivery left in `in_turn` to `pending` and resumes sessions for rooms that were running.
 - The UI can be closed and reopened without affecting agents. Agents stop only when the core exits.
-- Child processes are killed when the core exits. On Windows use a job object so orphans cannot survive a crash.
+- Child processes are killed when the core exits. Orphans must not survive a crash of the core. See "Process cleanup" below.
 
 ### Launch environments
 
-Each agent has a launch environment. `native` spawns the CLI directly. `wsl:<distro>` spawns `wsl.exe -d <distro> --cd <path> -- <cli> <args>` and talks to it over the same stdio pipes. The core translates paths between Windows and WSL forms when passing a working directory or a worktree path.
+Each agent has a launch environment. It is stored in `members.launch_env` and carried in `LaunchConfig`. In v1 the only value is `native`, which spawns the CLI directly as a child process of the core. The v1 UI has no launch environment control. The field stays in the data model so that the later Windows and WSL work needs no schema change.
+
+### Process cleanup
+
+No agent process stays alive after the core exits. This includes a crash of the core. The requirement is the same on every platform.
+
+The mechanism on macOS and Linux is not proven. *verify* in M0. The candidate has two parts:
+
+- Start each agent in its own process group. Kill that group when the agent stops and when the core exits.
+- A crash runs no exit code. Thus the core records each child process in the database. On startup it sweeps for recorded processes that are still alive and kills them. Process IDs are reused, so the sweep must confirm that a recorded process is still the agent before it kills it.
+
+M0 must also show that the processes an agent starts, such as its tools, die with the agent.
+
+### Deferred: Windows and WSL
+
+Windows is not part of v1. These notes keep the design work done so far. They are not v1 requirements, and no milestone in section 13 tests them.
+
+- **Launch environments.** Coding CLIs on Windows often live in WSL, so on Windows an agent runs natively or inside a WSL distro. `launch_env` gets a second form, `wsl:<distro>`. It spawns `wsl.exe -d <distro> --cd <path> -- <cli> <args>` and talks to it over the same stdio pipes. The agent form (section 11.6), the settings defaults (section 11.8) and flow F1 get a Launch environment select: Native, or one entry per installed WSL distro.
+- **Path translation.** The core translates paths between Windows and WSL forms when it passes a working directory or a worktree path.
+- **Process cleanup.** Use a job object so that orphans cannot survive a crash of the core. Keep the startup sweep.
+- **Bus networking.** Under WSL2's default networking, loopback inside a distro is not the Windows host, so the bus can be unreachable from WSL. Test these options: mirrored networking, binding the bus to the WSL adapter as well, or resolving the host address from inside the distro. Pick one and document it. The token is required on every path.
+- **Adopted sessions.** A session lives where it was created. A session started inside WSL can only be resumed inside WSL, with paths as that side sees them. Set the launch environment from where the session was found. Scan session stores in each environment separately.
+- **Interrupt.** SIGINT is awkward for a child process on Windows. Verify how the `ClaudeDriver` interrupts a turn there. The Node sidecar in section 6.2 is the fallback.
+- **Spikes.** Run the M0 spikes again, natively on Windows and inside WSL, before a Windows release.
+- **Open question.** Are the owner's Claude Code, Codex and Gemini installs on Windows native, in WSL, or mixed?
 
 ### Suggested crates and layout
 
@@ -227,7 +251,7 @@ pub enum DriverEvent {
 }
 ```
 
-`LaunchConfig` carries: executable, launch environment, working directory, model, effort, the text to append to the system prompt (protocol card, brief, agent prompt), the bus MCP URL, and the permission preset. A method the provider cannot support returns `Unsupported`, and the UI hides the matching control using `capabilities()`.
+`LaunchConfig` carries: executable, launch environment (`native` only in v1), working directory, model, effort, the text to append to the system prompt (protocol card, brief, agent prompt), the bus MCP URL, and the permission preset. A method the provider cannot support returns `Unsupported`, and the UI hides the matching control using `capabilities()`.
 
 ### 6.2 How each driver maps the trait
 
@@ -241,7 +265,7 @@ Cells marked *verify* are the coding agent's first job in milestone 0. The rest 
 | List sessions | Scan the CLI's `.jsonl` transcript files. `--resume` accepts a session ID or a transcript path. | `thread/list` | `session/list` where offered. Otherwise paste an ID. |
 | Prompt | One JSON user message per line on stdin | `turn/start` with `threadId` and `input` | `session/prompt` |
 | Steer | A further user message while a turn runs. *verify semantics* | `turn/steer` | Unsupported. Queue instead. |
-| Interrupt | SIGINT, or the SDK's interrupt control request. Feature-detect from `capabilities` in the `system/init` event. *verify on Windows* | `turn/interrupt` | `session/cancel` |
+| Interrupt | SIGINT, or the SDK's interrupt control request. Feature-detect from `capabilities` in the `system/init` event. *verify* | `turn/interrupt` | `session/cancel` |
 | Compact | Send `/compact <what to keep>` as a user message | `thread/compact/start` | Send the agent's own compact command if it lists one. Otherwise Unsupported. |
 | Model and effort | Launch flags at start. On a live session, `/model <name>` and `/effort <level>` sent as a prompt. | `model` on `thread/start`, `effort` on `turn/start`. `model/list` returns each model's effort options. | Session config options where the agent exposes them. Otherwise launch settings. |
 | Bus tools | `--mcp-config <json>` | Codex MCP server config. Per-thread override *verify*. | `mcpServers` in `session/new`. Over HTTP only if the agent advertises `mcpCapabilities.http`. Otherwise through the stdio proxy in section 9. |
@@ -503,7 +527,7 @@ CREATE TABLE members (
   effort            TEXT,               -- low | medium | high | max
   prompt            TEXT NOT NULL DEFAULT '',
   permission_preset TEXT,               -- ask | edit_worktree | full_auto
-  launch_env        TEXT,               -- native | wsl:<distro>
+  launch_env        TEXT,               -- native (the only value in v1)
   cwd               TEXT,
   worktree_path     TEXT,
   branch            TEXT,
@@ -681,7 +705,6 @@ The same form is used in the New room wizard, Add agent and Edit. Add agent has 
 | Effort | Segmented control | Only the levels the chosen model supports. |
 | Prompt | Multi-line text | Appended after the protocol card and brief. |
 | Permission preset | Select | Ask, Edit in worktree, Full auto. |
-| Launch environment | Select | Native, or one entry per installed WSL distro. |
 | Worktree | Toggle | Disabled when the room has no repo path. Off and locked for adopted sessions. |
 | Context policy | Select and percent | Compact, Restart or Manual, with the threshold. |
 
@@ -696,7 +719,7 @@ Editing model or effort on a running agent applies at its next turn where the dr
 ### 11.8 Settings
 
 - Providers: detected path, version, login status, with a Test button that runs a trivial headless prompt.
-- Defaults for new agents: permission preset, context policy, launch environment.
+- Defaults for new agents: permission preset, context policy.
 - Notifications: approval needed, room quiet, guardrail hit, agent error.
 - Data: location of the database, and Export room as Markdown or JSON.
 
@@ -720,7 +743,7 @@ Build in this order. Each milestone ends in something the owner can run, and non
 
 | Milestone | Scope | Done when |
 | --- | --- | --- |
-| M0 Spikes | Throwaway Rust binaries, run both natively on Windows and inside WSL, that drive Claude Code, Codex and Gemini CLI headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. |
+| M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code, Codex and Gemini CLI headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. |
 | M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
 | M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection, restart with handoff. Editing model and effort. Failure handling. | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
@@ -746,16 +769,14 @@ The design depends on three vendor protocols that change often, so the largest r
 | Risk | Why it matters | Mitigation |
 | --- | --- | --- |
 | Vendor protocols change | A CLI update can break a driver. | Record the CLI versions each driver was tested with. Check the installed version at provider detection and warn on an untested one. Keep all protocol code inside `drivers/`. |
-| Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel, and SIGINT is awkward for a child process on Windows. | Decide in M0. The fallback is the Node sidecar in section 6.2. |
-| The bus is unreachable from WSL | Under WSL2's default networking, loopback inside a distro is not the Windows host. | Test in M0: mirrored networking, binding the bus to the WSL adapter as well, or resolving the host address from inside the distro. Pick one and document it. The token is required on every path. |
-| Adopted sessions live where they were created | A session started inside WSL can only be resumed inside WSL, with paths as that side sees them. | Set the launch environment from where the session was found. Scan session stores in each environment separately. |
+| Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Decide in M0. The fallback is the Node sidecar in section 6.2. |
 | The terminal copy of an adopted session is still open | Two processes on one session diverge. | The confirmation step in F3. Where the provider exposes it, check for a running process on that session first. |
 | ACP agents differ | Resume, system prompt, HTTP MCP and compaction are all optional in ACP. | `capabilities()` drives the UI. Restart with handoff and the stdio proxy cover the gaps. |
 | Shared rate limits | Several agents on one subscription login drain one allowance. | The concurrent-turn limit in section 7.5 and the `held` state. |
 | Context usage is not reported uniformly | The automatic threshold needs a number. | Automatic compaction runs only where the driver reports usage. Elsewhere the control is manual. |
 | The moderator routes badly | Work goes to the wrong agent or to too many. | Every decision is visible and the human can re-route. Rooms can run with no moderator. |
 | Terms of use | A vendor may restrict driving its CLI from another app on a subscription. | Owner confirms per vendor before M1. Section 2. |
-| Orphaned processes on Windows | A crash could leave agents running and editing files. | Job objects, and a startup sweep for child processes recorded in the database. |
+| Orphaned processes | A crash could leave agents running and editing files. | Kill each agent's process group on exit, and run a startup sweep for child processes recorded in the database. The mechanism is a *verify* for M0. Section 5. |
 
 ## Sources
 
