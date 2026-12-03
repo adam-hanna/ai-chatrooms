@@ -1,0 +1,4 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{}}
+{"id":2,"method":"thread/resume","params":{"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}

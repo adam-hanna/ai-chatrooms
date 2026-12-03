@@ -21,3 +21,9 @@ Each directory holds:
 | `exec-resume/` | `codex exec resume <id> --json` | One more turn on the thread of `exec/`. |
 | `exec-resume-other-model/` | `codex exec resume <id> --json` | A resume with no `-m`. The stream has an item of type `error` that warns about the model change. The turn completes. |
 | `exec-tool/` | `codex exec --json` | One turn with a `command_execution` item. |
+| `app-server-compact/` | `codex app-server` | Spike #11. Three turns (one with a long tool output), `thread/compact/start` with its `contextCompaction` item, `thread/read`, then one turn. Each model request has a `thread/tokenUsage/updated` notification. |
+| `app-server-compact-resume/` | `codex app-server` | Spike #11. `thread/resume` of the compacted thread on a new process. The history has a turn with one `contextCompaction` item. |
+| `app-server-auto-compact/` | `codex app-server` | Spike #11. `config.model_auto_compact_token_limit` is 20000. Codex starts a compaction in the middle of turn 2. |
+| `exec-auto-compact/` | `codex exec resume <id> --json` | Spike #11. Codex compacts in the middle of the turn, and the stream has no event for it. `rollout-excerpt.jsonl` holds the `token_count` lines and the `compacted` line of the rollout file of this thread. |
+
+Spike #11 scrubbed its files in the same way. It also replaced the temporary directory with `/tmp`, the response IDs, and `plan_type`. In `rollout-excerpt.jsonl` the `compacted` line is reduced: each item of `replacement_history` has only `type` and `role`, and the IDs are replaced. The `token_count` lines are complete.
