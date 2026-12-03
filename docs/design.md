@@ -2,7 +2,9 @@
 
 This document fixes the contracts that the M1 code is built on. It covers only what the PRD leaves open. Read the PRD first (`docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md`), then "Summary for the drivers" in `docs/drivers.md`.
 
-Many agents build M1 in parallel, each from one issue. Thus the code blocks below are the contract. The issue "Core contracts" (wave 0) puts them in the repository. After that, an issue changes a contract only with a change to this document in the same PR.
+Many agents build M1 in parallel, each from one issue. Thus the code blocks below are the contract. The issue "Core contracts" (wave 0) puts them in the repository, and it creates each source file of the module map as a stub, so that the module tree and `Cargo.toml` are complete. After that, an issue changes a contract only with a change to this document in the same PR, and it edits only the files that it owns.
+
+The M1 issues are #56 to #76. Issue #27 has the wave plan with the files that each issue owns.
 
 Rules for a reader who builds from this document:
 
@@ -481,11 +483,11 @@ pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                  events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
 ```
 
-The hub task owns the `HubWriter` and a small cache (rooms, members by name, the current input of each member). It handles one command at a time. For `Post` it does these steps in this order:
+The hub task owns the `HubWriter` and a small cache (rooms, members by name, the depths of the open inputs of each member). `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
 
 1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
 2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
-3. Compute `depth`: 0 for the human. For an agent: 1 plus the highest depth of the messages that its deliveries in `in_turn` carry. With no such delivery, 1.
+3. Compute `depth`: 0 for the human. For an agent: 1 plus the highest depth of the messages that its deliveries in `in_turn` carry. With no such delivery, 1. M1 leaves `sent_in_turn` empty: the hub does not know the turn ID while the turn runs, and nothing in M1 reads the column.
 4. `append_message`: the message and its deliveries, in one transaction.
 5. Answer the caller. Emit `UiEvent::MessageAppended` and `UiEvent::MemberChanged` for each recipient (the pending count). Call `link.wake` for each recipient.
 
@@ -611,13 +613,13 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
 
-**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. A step that fails stops the startup, but steps 4 and 5 only set a status.
+**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. `Core::start_with(CoreConfig)` takes the data directory, the driver factories and the event sink, so that a test gives fake providers. `Core::from_parts(CoreParts)` builds a core from handles, for tests of the commands. A step that fails stops the startup, but steps 4 and 5 only set a status.
 
 1. Open the store and run the migrations.
 2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
 3. `HubWriter::recover` and `SupervisorStore::close_open_turns`. No actor runs at this time.
-4. `cli_env`: probe the login shell, build the agent environment.
-5. `ProviderService::refresh`: discovery, flag check and credential state for each factory.
+4. `ProviderService::start`: probe the login shell and build the agent environment.
+5. Its first `refresh`: discovery, flag check and credential state for each factory.
 6. Start the bus server on a free loopback port.
 7. Start the hub. Start the supervisor manager.
 8. The manager starts one actor for each agent member of each room in `running`. An actor with an open session row calls `resume`. An actor with none calls `start`.
@@ -638,7 +640,7 @@ A quit in a turn thus loses the reply in progress, and no message.
 
 Spike #18 gives the mechanism (`docs/drivers.md`, "Process cleanup on macOS (#18)", "Recommendation"). No single part covers each exit path of the core, so the design has three parts: one stop procedure, a watchdog process, and a startup sweep. A kill of the process group alone is not sufficient: each CLI starts a tool command in a new session.
 
-Each child process starts through one interface. The drivers and the login-shell probe do not call `tokio::process::Command` themselves. All platform-specific code is in `process/platform.rs`: the process facts (`proc_pidinfo` on macOS, `/proc` on Linux), the signals, `setsid`, and the only `unsafe` blocks of the crate.
+Each agent process starts through one interface. A driver does not call `tokio::process::Command` itself. The short commands of `cli_env` (the probe shell, `--help`, `--version`, the credential check) are not agents: they run with a time limit and `kill_on_drop`, and the probe uses `platform::new_session`. All platform-specific code is in `process/platform.rs`: the process facts (`proc_pidinfo` on macOS, `/proc` on Linux), the signals, `setsid`, and the only `unsafe` blocks of the crate.
 
 ```rust
 // process/mod.rs: what the drivers see
@@ -875,7 +877,7 @@ pub async fn probe_login_shell(limit: Duration)
 
 /// `base` is the probe result, or the environment of the app when the probe failed.
 pub fn build_agent_env(base: BTreeMap<OsString, OsString>, route_variables: &[&str],
-                       shell: Option<&Path>) -> AgentEnv;                    // mod.rs
+                       shell: Option<&Path>) -> AgentEnv;                    // build.rs
 
 pub enum FoundBy { Override, Setting, Path, Fallback }
 pub struct Discovered { pub path: PathBuf, pub found_by: FoundBy }
@@ -888,8 +890,9 @@ pub fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) ->
 
 pub struct ProviderService { /* factories, AgentEnv, statuses */ }                   // service.rs
 impl ProviderService {
+    /// Runs the probe, builds the environment, and does the first `refresh`.
     pub async fn start(factories: Vec<Arc<dyn DriverFactory>>, store: Store,
-                       spawner: Arc<dyn ProcessSpawner>, events: Arc<dyn EventSink>) -> Arc<Self>;
+                       events: Arc<dyn EventSink>) -> Arc<Self>;
     pub async fn refresh(&self) -> Vec<ProviderStatus>;
     pub fn statuses(&self) -> Vec<ProviderStatus>;
     pub fn env(&self) -> Arc<AgentEnv>;
