@@ -117,10 +117,12 @@ impl CheckedDraft {
 /// - The room name has a visible character, has no white space at its
 ///   start or end, has no control character and no other character that a
 ///   body cannot have, and has at most [`MAX_ROOM_NAME_CHARS`] characters.
+/// - The room name has no row of more than 8 hidden characters, and at most
+///   8 more hidden characters than visible characters.
 /// - The room name is unique by its key (`room_name_key`): the comparison
-///   ignores the case and each hidden character, and takes each row of blank
-///   characters as one space. It does not normalise (`docs/design.md`,
-///   section 5.3).
+///   folds the case, ignores each hidden character, and takes each row of
+///   blank characters as one space. It does not normalise (`docs/design.md`,
+///   section 5.3). The error names the room that exists.
 /// - The room has at least one agent.
 /// - Each agent name matches `[a-z0-9-]{1,24}`, is unique in the room, and is
 ///   not `all` or `human`. Each agent has a provider.
@@ -167,8 +169,9 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
 /// characters other than tab, line feed, carriage return and form feed, the
 /// bidirectional controls, U+2028, U+2029, the tag characters, the
 /// interlinear annotations and the deprecated format characters), has a
-/// visible character, and has no row of more than 8 hidden characters
-/// (`docs/design.md`, section 5.3); each name
+/// visible character, has no row of more than 8 hidden characters plus 1
+/// for each line feed in the row, and has at most 64 more hidden characters
+/// than visible characters (`docs/design.md`, section 5.3); each name
 /// of `to` is a member or `all`, and only the human sends to `all`; `reply_to`
 /// is a `seq` of the room.
 ///
@@ -258,22 +261,87 @@ fn check_room_name(name: &str, existing_room_names: &[String]) -> Result<(), Hub
             "the room name has {chars} characters; the limit is {MAX_ROOM_NAME_CHARS}"
         )));
     }
-    let key = room_name_key(name);
-    if existing_room_names
-        .iter()
-        .any(|existing| room_name_key(existing) == key)
-    {
+    let longest_row = longest_hidden_row(name);
+    let hidden = name.chars().filter(|c| is_hidden(*c)).count();
+    let visible = name.chars().filter(|c| !is_invisible(*c)).count();
+    if longest_row > MAX_HIDDEN_RUN || hidden > visible + MAX_EXTRA_HIDDEN_IN_NAME {
         return Err(invalid_room(format!(
-            "a room with the name {name:?} exists; use a different name"
+            "the room name has {hidden} hidden characters, {longest_row} of them with no \
+             visible character between them; a room name can have at most {MAX_HIDDEN_RUN} in \
+             a row, and at most {MAX_EXTRA_HIDDEN_IN_NAME} more than its visible characters. \
+             Type the name again"
         )));
     }
+    let key = room_name_key(name);
+    if let Some(existing) = existing_room_names
+        .iter()
+        .find(|existing| room_name_key(existing) == key)
+    {
+        let new = plain(name);
+        let existing = plain(existing);
+        return Err(invalid_room(if new == existing {
+            format!("a room with the name \"{existing}\" exists; use a different name")
+        } else {
+            format!(
+                "the name \"{new}\" is too much like the room \"{existing}\": the comparison \
+                 ignores case, hidden characters and the number of spaces; use a different name"
+            )
+        }));
+    }
     Ok(())
+}
+
+/// The most hidden characters in a room name more than its visible
+/// characters. An emoji sequence has up to about 1.5 hidden characters for
+/// each visible one, so a name of only one flag sequence (2 visible, 3
+/// hidden) passes.
+const MAX_EXTRA_HIDDEN_IN_NAME: usize = 8;
+
+/// The longest row of hidden characters in `text`, with no line feed
+/// allowance: a visible character ends a row, white space and blank letters
+/// do not.
+fn longest_hidden_row(text: &str) -> usize {
+    let mut longest = 0;
+    let mut row = 0;
+    for c in text.chars() {
+        if is_hidden(c) {
+            row += 1;
+            longest = longest.max(row);
+        } else if !(c.is_whitespace() || is_blank(c)) {
+            row = 0;
+        }
+    }
+    longest
+}
+
+/// A room name for an error text, as plain text: only `\` and `"` are
+/// escaped, and each control character or refused character (a name from
+/// before the current rule can have one) is written as `\u{..}`. A name that
+/// passed [`check_room_name`] thus shows as the human typed it.
+fn plain(name: &str) -> String {
+    let mut text = String::with_capacity(name.len());
+    for c in name.chars().take(MAX_ROOM_NAME_CHARS) {
+        match c {
+            '\\' | '"' => {
+                text.push('\\');
+                text.push(c);
+            }
+            c if c.is_control() || refused(c).is_some() => {
+                text.extend(c.escape_unicode());
+            }
+            c => text.push(c),
+        }
+    }
+    if name.chars().count() > MAX_ROOM_NAME_CHARS {
+        text.push_str("...");
+    }
+    text
 }
 
 /// The form of a room name for the unique check. The stored name stays as
 /// the human typed it.
 ///
-/// The key is lowercase. It has no hidden character ([`is_hidden`]), so
+/// The key is case folded ([`fold_case`]). It has no hidden character ([`is_hidden`]), so
 /// that `billing` and `billing` with U+200B or U+FE0F get the same key. Each
 /// row of blank characters (white space, [`is_blank`] and the Hangul fillers,
 /// which some fonts show as a blank) becomes one space, and the key has no
@@ -294,10 +362,21 @@ fn room_name_key(name: &str) -> String {
                 key.push(' ');
             }
             blank_row = false;
-            key.extend(c.to_lowercase());
+            key.extend(fold_case(c));
         }
     }
     key
+}
+
+/// A case fold of `c` from the standard library: the lowercase of the
+/// uppercase of the lowercase. It gives the result of the full case folding
+/// of Unicode (`CaseFolding.txt`, status C and F) for `ß` and `ẞ` (`ss`), the
+/// final sigma (`σ`), ligatures such as `ﬁ` (`fi`), the long `ſ` (`s`) and
+/// `İ` (`i` and U+0307). It differs for the dotless `ı`, which gives `i`.
+fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
 }
 
 /// True for the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0. They are
@@ -369,6 +448,9 @@ fn check_body(body: &str) -> Result<(), HubError> {
         return Err(HubError::EmptyBody);
     }
     if let Some(report) = hidden_run_report(body) {
+        return Err(HubError::InvalidArguments(report));
+    }
+    if let Some(report) = hidden_total_report(body) {
         return Err(HubError::InvalidArguments(report));
     }
     Ok(())
@@ -647,6 +729,39 @@ fn refused_report(body: &str) -> Option<String> {
         "the body has {total} {noun} that a message cannot have: {}. \
          Remove each of them and send the message again.{ansi} \
          Tab, line feed, carriage return and form feed are permitted.",
+        list_entries(&found)
+    ))
+}
+
+/// The most hidden characters in a body more than its visible characters.
+/// The rows of [`MAX_HIDDEN_RUN`] get an allowance for each line feed; this
+/// total bounds the payload that line feeds can carry. Honest text has at
+/// most about 1.5 hidden characters for each visible one (an emoji flag
+/// sequence), or a few separator lines of U+200B or U+FEFF.
+const MAX_EXTRA_HIDDEN: usize = 64;
+
+/// The error text when the body has more than [`MAX_EXTRA_HIDDEN`] hidden
+/// characters more than its visible characters, or `None`.
+fn hidden_total_report(body: &str) -> Option<String> {
+    let hidden = body.chars().filter(|c| is_hidden(*c)).count();
+    let visible = body.chars().filter(|c| !is_invisible(*c)).count();
+    if hidden <= visible + MAX_EXTRA_HIDDEN {
+        return None;
+    }
+    let found = tally(
+        with_lines(body)
+            .filter(|(c, _)| is_hidden(*c))
+            .map(|(c, line)| (c, "hidden", line)),
+    );
+    let bom = if found.iter().any(|each| each.c == '\u{feff}') {
+        " U+FEFF is the byte order mark at the start of a pasted file."
+    } else {
+        ""
+    };
+    Some(format!(
+        "the body has {hidden} hidden characters and {visible} visible characters: {}. \
+         A message can have at most {MAX_EXTRA_HIDDEN} more hidden characters than visible \
+         characters.{bom} Remove the hidden characters, and send the message again.",
         list_entries(&found)
     ))
 }
@@ -1512,14 +1627,113 @@ mod tests {
             room_err(&spec, &["other", "billing"]),
             "a room with the name \"billing\" exists; use a different name"
         );
-        // The comparison ignores the case.
-        assert!(room_err(&spec, &["Billing"]).starts_with("a room with the name"));
-        // The comparison ignores invisible characters, so that two names
-        // that look the same cannot both exist.
+        // The comparison folds the case. The text names the room that
+        // exists.
+        assert_eq!(
+            room_err(&spec, &["Billing"]),
+            "the name \"billing\" is too much like the room \"Billing\": the comparison \
+             ignores case, hidden characters and the number of spaces; use a different name"
+        );
+        // The comparison ignores hidden characters, so that two names that
+        // look the same cannot both exist.
         let mut s = spec.clone();
         s.name = "bill\u{200b}ing".into();
-        assert!(room_err(&s, &["billing"]).starts_with("a room with the name"));
-        assert!(room_err(&spec, &["bil\u{ad}ling"]).starts_with("a room with the name"));
+        assert!(room_err(&s, &["billing"]).starts_with("the name \"bill\u{200b}ing\" is too much"));
+        assert!(room_err(&spec, &["bil\u{ad}ling"]).ends_with(
+            "like the room \"bil\u{ad}ling\": \
+             the comparison ignores case, hidden characters and the number of spaces; use a \
+             different name"
+        ));
+    }
+
+    #[test]
+    fn the_collision_text_shows_both_names_as_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        // A Persian name with U+200C against the same name without it: the
+        // text has the characters, not escapes such as `\u{200c}`.
+        s.name = "\u{646}\u{627}\u{645}\u{647}\u{200c}\u{627}\u{6cc}".into();
+        let existing = "\u{646}\u{627}\u{645}\u{647}\u{627}\u{6cc}";
+        assert_eq!(
+            room_err(&s, &[existing]),
+            format!(
+                "the name \"{}\" is too much like the room \"{existing}\": the comparison \
+                 ignores case, hidden characters and the number of spaces; use a different name",
+                s.name
+            )
+        );
+        // Hindi with a vowel sign, an exact duplicate.
+        s.name = "\u{915}\u{94d}\u{937}\u{947}\u{924}\u{94d}\u{930}".into();
+        assert_eq!(
+            room_err(&s, &[s.name.as_str()]),
+            format!(
+                "a room with the name \"{}\" exists; use a different name",
+                s.name
+            )
+        );
+        // Only `\` and `"` are escaped.
+        s.name = "a \"b\" \\ c".into();
+        assert_eq!(
+            room_err(&s, &["A \"B\" \\ C"]),
+            "the name \"a \\\"b\\\" \\\\ c\" is too much like the room \"A \\\"B\\\" \\\\ C\": \
+             the comparison ignores case, hidden characters and the number of spaces; use a \
+             different name"
+        );
+        // An existing name from before the current rule is written safely.
+        assert!(plain("old\u{1b}[2Jname").contains("\\u{1b}[2J"));
+        assert!(plain(&"x".repeat(200)).ends_with("x..."));
+    }
+
+    #[test]
+    fn the_room_name_key_folds_the_case() {
+        assert_eq!(room_name_key("ABC Déf"), "abc déf");
+        for (a, b) in [
+            ("STRASSE", "stra\u{df}e"),
+            ("STRA\u{1e9e}E", "stra\u{df}e"),
+            (
+                "\u{39f}\u{394}\u{39f}\u{3a3}",
+                "\u{3bf}\u{3b4}\u{3bf}\u{3c2}",
+            ),
+            ("\u{fb01}le", "FILE"),
+            ("\u{17f}ea", "sea"),
+        ] {
+            assert_eq!(room_name_key(a), room_name_key(b), "{a:?} {b:?}");
+        }
+        assert_eq!(room_name_key("STRASSE"), "strasse");
+        assert_eq!(
+            room_name_key("\u{130}stanbul"),
+            room_name_key("i\u{307}stanbul")
+        );
+        // The one difference from the full case folding (design 5.3).
+        assert_eq!(room_name_key("\u{131}stanbul"), room_name_key("istanbul"));
+    }
+
+    #[test]
+    fn reject_a_room_name_with_too_many_hidden_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        s.name = format!("a{}b", "\u{e0100}".repeat(78));
+        assert_eq!(
+            room_err(&s, &[]),
+            "the room name has 78 hidden characters, 78 of them with no visible character between \
+             them; a room name can have at most 8 in a row, and at most 8 more than its visible \
+             characters. Type the name again"
+        );
+        // Rows of 8, but 16 hidden characters and 3 visible ones.
+        s.name = format!("a{0}b{0}c", "\u{200b}".repeat(8));
+        assert!(room_err(&s, &[]).starts_with("the room name has 16 hidden characters, 8 of them"));
+        // A row of 9.
+        s.name = format!("a{}", "\u{200b}".repeat(9));
+        assert!(room_err(&s, &[]).starts_with("the room name has 9 hidden characters, 9 of them"));
+        // White space does not end a row in a name.
+        s.name = format!("a{}b", "\u{200b} ".repeat(9));
+        assert!(room_err(&s, &[]).starts_with("the room name has 9 hidden characters, 9 of them"));
+        // A name of only a flag sequence passes: 2 visible, 3 hidden.
+        s.name = "\u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}".into();
+        validate_new_room(&s, &[]).unwrap();
+        // 8 more hidden than visible passes.
+        s.name = format!("a{0}b{0}", "\u{200b}".repeat(5));
+        validate_new_room(&s, &[]).unwrap();
     }
 
     #[test]
@@ -1552,6 +1766,8 @@ mod tests {
             ("my room", "my  room"),
             ("my room", "my\u{3000}room"),
             ("my room", "my\u{3164}room"),
+            ("my room", "my\u{ffa0}room"),
+            ("my room", "my\u{115f}\u{1160}room"),
             ("my room", "my\u{2800}room"),
             ("my room", "My Room"),
             // A blank letter at an end is not white space, so `trim` keeps
@@ -1580,7 +1796,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = spec(dir.path(), &["impl"]);
         s.name = "my\u{a0}room".into();
-        assert!(room_err(&s, &["My Room"]).starts_with("a room with the name"));
+        assert!(room_err(&s, &["My Room"]).ends_with(
+            "like the room \"My Room\": the comparison \
+             ignores case, hidden characters and the number of spaces; use a different name"
+        ));
         s.name = "myroom".into();
         assert!(validate_new_room(&s, &["my room".into()]).is_ok());
     }
@@ -1930,6 +2149,93 @@ mod tests {
                             for each line feed in the row.";
 
     #[test]
+    fn a_long_row_with_one_line_feed_is_refused_with_its_count() {
+        // 10 hidden characters and 1 line feed: the limit of the row is 9.
+        let body = format!("a{}\n{}b", "\u{200b}".repeat(5), "\u{200b}".repeat(5));
+        assert!(refused_text(&body).starts_with(
+            "invalid arguments: the body has 10 hidden characters and 1 line feed with no \
+             visible character between them:"
+        ));
+        // A lone carriage return is not a line feed.
+        let body = format!("a{}b", "\u{200b}\r".repeat(9));
+        assert!(refused_text(&body).starts_with(
+            "invalid arguments: the body has 9 hidden characters with no visible character"
+        ));
+    }
+
+    #[test]
+    fn reject_a_long_hidden_payload_spread_over_line_feeds() {
+        // The two bodies of review round 3: each row passes, the total does
+        // not.
+        let body = format!("ok{}{}", "\n".repeat(6_000), "\u{e0100}".repeat(6_000));
+        assert!(body.len() <= MAX_BODY_BYTES);
+        assert!(refused_text(&body).starts_with(
+            "invalid arguments: the body has 6000 hidden characters and 2 visible characters: \
+             U+E0100 (hidden) 6000 times, first on line 6001."
+        ));
+        let body = format!("ok\n{}", "\u{fe01}\n".repeat(8_000));
+        assert!(body.len() <= MAX_BODY_BYTES);
+        assert!(refused_text(&body).starts_with(
+            "invalid arguments: the body has 8000 hidden characters and 2 visible characters:"
+        ));
+        // The limit: 64 more hidden characters than visible ones.
+        let at_limit = format!("ok{}", "\u{200b}\n".repeat(66));
+        assert!(check(&draft(&["reviewer"], &at_limit), "impl").is_ok());
+        let over = format!("ok{}", "\u{200b}\n".repeat(67));
+        assert_eq!(
+            refused_text(&over),
+            "invalid arguments: the body has 67 hidden characters and 2 visible characters: \
+             U+200B (hidden) 67 times, first on line 1. A message can have at most 64 more \
+             hidden characters than visible characters. Remove the hidden characters, and send \
+             the message again."
+        );
+        let boms = format!("ok{}", "\u{feff}\n".repeat(67));
+        assert!(refused_text(&boms).contains(
+            " characters. U+FEFF is the byte order mark at the start of a pasted file. Remove"
+        ));
+    }
+
+    #[test]
+    fn the_honest_probes_of_review_round_3_pass() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        let trans_flag = "\u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}";
+        let kiss =
+            "\u{1f469}\u{1f3fd}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}\u{1f3fb}";
+        let probes = [
+            family.repeat(10),
+            format!("{family}\n").repeat(10),
+            trans_flag.repeat(20),
+            // An emoji-only body at the limit: 64 flags, 128 visible, 192
+            // hidden.
+            trans_flag.repeat(64),
+            "\u{2764}\u{fe0f}".repeat(30),
+            kiss.repeat(10),
+            format!("Silben{}trennung", "\u{ad}tren".repeat(11)),
+            // Markdown with separator lines of U+200B, and 30 such lines at
+            // the end.
+            format!(
+                "# Title\n\u{200b}\ntext\n\u{200b}\nmore{}",
+                "\n\u{200b}".repeat(30)
+            ),
+            format!("out:\n{}end", "\u{feff}\u{200b}\n".repeat(9)),
+            format!("a\r\n{}b", "\u{200b}\r\n".repeat(9)),
+            "\u{1820}\u{180b}\u{1821}\u{180c}\u{1822}\u{180d}\u{180e}\u{1823}\u{180f}".to_owned(),
+            "\u{1100}\u{1160}\u{115f}\u{1161} \u{3164}\u{ffa0}".to_owned(),
+            "\u{e20}\u{e32}\u{e29}\u{e32}\u{200b}\u{e44}\u{e17}\u{e22}".to_owned(),
+            "a\u{2060}b\u{2061}c\u{2062}d\u{2063}e\u{2064}f\u{34f}g".to_owned(),
+            format!("ok{}", "\u{2065}".repeat(8)),
+        ];
+        for body in probes {
+            let checked = check(&draft(&["reviewer"], &body), "impl");
+            assert!(checked.is_ok(), "{body:?}: {checked:?}");
+        }
+        // 65 flags with nothing else: the cost of the total (design 5.3).
+        assert!(
+            refused_text(&trans_flag.repeat(65)).contains("195 hidden characters and 130 visible")
+        );
+    }
+
+    #[test]
     fn the_honest_probes_of_review_round_2_pass() {
         // A Braille drawing with rows of blank cells (U+2800 is a blank
         // letter, not hidden).
@@ -2220,6 +2526,26 @@ mod tests {
             prop_assert!(text.starts_with("invalid arguments: the body has 1 character "), "{}", text);
             // The error text itself has no refused character.
             prop_assert!(text.chars().all(|c| refused(c).is_none()));
+        }
+
+        #[test]
+        fn the_hidden_total_is_at_most_64_more_than_the_visible_characters(
+            visible in 1usize..200,
+            hidden in 0usize..400,
+            c in proptest::sample::select(hidden_chars()),
+        ) {
+            // One hidden character on each line, so that no row is too long.
+            let body = format!("{}{}", "x".repeat(visible), format!("{c}\n").repeat(hidden));
+            let result = check(&draft(&["reviewer"], &body), "impl");
+            if hidden <= visible + MAX_EXTRA_HIDDEN {
+                prop_assert!(result.is_ok(), "{:?}", result);
+            } else {
+                let text = result.unwrap_err().to_string();
+                let start = format!(
+                    "invalid arguments: the body has {hidden} hidden characters and {visible} visible characters: "
+                );
+                prop_assert!(text.starts_with(&start), "{}", text);
+            }
         }
 
         #[test]

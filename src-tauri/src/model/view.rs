@@ -64,6 +64,9 @@ pub struct MemberView {
     pub route: Option<Route>,
     /// The count of deliveries to this member in `pending`.
     pub pending_deliveries: u32,
+    /// The member left the room. `get_room` also returns a removed member,
+    /// so that the UI can show the name of each sender. M1 removes no member.
+    pub removed: bool,
 }
 
 impl MemberView {
@@ -83,6 +86,7 @@ impl MemberView {
             error: member.status.error.clone(),
             route: member.status.route,
             pending_deliveries,
+            removed: member.removed_at.is_some(),
         }
     }
 }
@@ -308,9 +312,17 @@ mod tests {
                 "role": "implementer", "provider": "p1", "model": null, "effort": "high",
                 "permissionPreset": "full_auto", "state": "error",
                 "error": { "kind": "login_needed", "message": "log in" },
-                "route": "subscription", "pendingDeliveries": 2
+                "route": "subscription", "pendingDeliveries": 2, "removed": false
             })
         );
+    }
+
+    #[test]
+    fn member_view_says_when_the_member_left_the_room() {
+        let mut left = member();
+        assert!(!MemberView::from_member(&left, 0).removed);
+        left.removed_at = Some(7);
+        assert!(MemberView::from_member(&left, 0).removed);
     }
 
     #[test]
