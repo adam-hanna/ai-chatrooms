@@ -1,0 +1,114 @@
+/*
+ * The Markdown of a message body (src/features/markdown/Markdown.tsx).
+ *
+ * A body is untrusted text. The rules keep it inside its own box: each long
+ * word wraps, code wraps, and nothing paints outside the box.
+ */
+
+.md {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  /* Many combining marks can paint above or below the line. Clip them. */
+  overflow: clip;
+  unicode-bidi: isolate;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md p,
+.md ul,
+.md ol,
+.md blockquote,
+.md pre,
+.md table {
+  margin: 0 0 var(--space-2);
+}
+
+.md ul,
+.md ol {
+  padding-inline-start: var(--space-6);
+}
+
+.md blockquote {
+  padding-inline-start: var(--space-3);
+  border-inline-start: 3px solid var(--color-border);
+  color: var(--color-muted);
+}
+
+.md code {
+  padding: 0 2px;
+  background: var(--color-surface-muted);
+  border-radius: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+/* Code wraps, so that a long line cannot make the timeline scroll to the side. */
+.md pre {
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-muted);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+}
+
+.md-heading {
+  font-weight: 700;
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.md table {
+  border-collapse: collapse;
+  max-width: 100%;
+}
+
+.md th,
+.md td {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border);
+  text-align: start;
+  vertical-align: top;
+}
+
+.md .md-align-left {
+  text-align: left;
+}
+
+.md .md-align-center {
+  text-align: center;
+}
+
+.md .md-align-right {
+  text-align: right;
+}
+
+.md-link {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+}
+
+.md-address,
+.md-image {
+  color: var(--color-muted);
+}
+
+.md-address {
+  unicode-bidi: isolate;
+}
+
+.md input[type="checkbox"] {
+  width: auto;
+  margin: 0 var(--space-1) 0 0;
+  vertical-align: middle;
+}
