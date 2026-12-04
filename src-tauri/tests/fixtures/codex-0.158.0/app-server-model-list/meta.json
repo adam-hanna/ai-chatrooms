@@ -1,0 +1,32 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "note": "Recorded by spike #10 on 2026-12-03 from the harness log. Scrubbed: home directory, temporary directory, email, account ID, installation ID, host name, plan type, rate-limit credit IDs. The event structure is unchanged.",
+  "program": "codex",
+  "args": [
+    "app-server"
+  ],
+  "cwd": null,
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "process_events": [
+    {
+      "event": "kill"
+    },
+    {
+      "event": "exit",
+      "status": "signal: 9 (SIGKILL)"
+    }
+  ]
+}
