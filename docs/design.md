@@ -919,6 +919,8 @@ impl ProcessManager {
     pub fn install_exit_hooks(self: &Arc<Self>);
     /// For the panic hook: no async code, no database write.
     pub fn stop_all_blocking(&self, grace: Duration);
+    /// The pid of the watchdog that runs now (#68: tests and live tests).
+    pub fn watchdog_pid(&self) -> Option<u32>;
 }
 
 // process/platform.rs
@@ -938,6 +940,12 @@ pub fn new_session(command: &mut tokio::process::Command);  // setsid in the chi
 pub fn account_shell() -> Option<PathBuf>;                  // getpwuid_r, for cli_env (section 6)
 pub fn new_process_group(command: &mut tokio::process::Command); // a new group, no new session
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32>;
+// Added by #68:
+pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<ProcessIdentity>;
+/// The group of a child that the caller holds and did not reap (the handle is the identity).
+pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool;
+pub fn ensure_close_on_exec(fd: impl AsFd) -> io::Result<()>;
+pub fn exit_signal_pipe() -> io::Result<File>;  // handlers for SIGTERM, SIGINT, SIGHUP
 
 // process/stop.rs: the one stop procedure. Blocking, with no allocation of a runtime.
 pub struct StopTarget {
@@ -961,10 +969,15 @@ pub enum WatchdogEntry {            // one JSON line each, on the stdin of the w
 impl WatchdogLink {
     pub fn start(app_executable: &Path) -> Result<Self, ProcessError>;
     pub fn send(&self, entry: &WatchdogEntry);
+    pub fn pid(&self) -> Option<u32>;   // added by #68
 }
+pub fn read_entries(reader: impl BufRead) -> BTreeMap<String, StopTarget>; // the loop of the watchdog
 
 // process/sweep.rs
-pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
+pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32,
+                         pub alive_core: u32 }   // alive_core: added by #68 (I3)
+pub fn marker_for(core: &ProcessIdentity, random: &str) -> String;   // added by #68
+pub fn core_of_marker(marker: &str) -> Option<ProcessIdentity>;      // added by #68
 ```
 
 **The stop procedure** (`stop_tree`), the same code for each caller:
@@ -986,14 +999,39 @@ pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
 
 **The watchdog** is the app binary with the hidden argument `--watchdog`. The manager starts it one time, before the first agent, in a session of its own, with a pipe as its stdin. The write end has close-on-exec, so no agent holds a copy. The watchdog keeps the open entries in memory. It does not open the database. When the read returns end of file, the core is dead: the watchdog runs `stop_tree` with `Graceful::No` for each open entry and exits.
 
-**The startup sweep.** For each row with no `ended_at`:
+**The startup sweep.** For each row with no `ended_at` whose core is dead (I3 below; a row of a core that is alive or unknown stays as it is):
 
 1. `check` the recorded pid and start time.
 2. `Reused`: send no signal to the pid and none to the group.
 3. `Same`: `stop_tree` with `Graceful::No`.
-4. `Gone`: kill each live process whose group is the recorded group and whose start time is not after the last heartbeat.
+4. `Gone`: no group signal (I2). A live member of the recorded group that is not a recorded descendant stays alive, and the sweep logs it. (Changed by #68: the first text killed each member that started before the last heartbeat. A group ID alone is not an identity.)
 5. In each case, kill each recorded descendant that passes its own check.
 6. Write `ended_at` with the reason `swept`.
+
+Steps 1 to 5 are one call of `stop_tree` with `Graceful::No`: each of its signals follows an identity check.
+
+**The invariants of the record (#68).** The record of a child has three copies: the live entry of the manager, the entry of the watchdog, and the `child_processes` row. They can differ from the real process tree (a child can end by itself, a future can be cancelled, a write can fail, the core can crash between two steps). Each cleanup path keeps these rules:
+
+- **I1. A recorded descendant is stopped before its record goes, whichever way the leader ended.** `ChildControl::wait` looks for the exit of the leader (each 50 ms) before it reaps it. Then it signals the group through the handle that is not reaped (`signal_unreaped_group`), reaps the child, and sends `SIGKILL` to each recorded descendant after its own check. Only then does it remove the live entry, send `Ended` and queue the end of the row. `stop`, `Drop`, `stop_all` and `stop_all_blocking` run `stop_tree` first. Test: `an_agent_that_exits_by_itself_leaves_no_recorded_descendant`.
+- **I2. No signal goes to a process unless its identity was checked directly before**: pid and start time (`signal`, `signal_group` with a live leader), or a child handle that is not reaped (`signal_unreaped_group`, `kill_on_drop`). A group ID alone is never an identity: the sweep and the watchdog give no group signal for a leader that is gone. The end of a row does not depend on the future of the caller: it goes to a queue with no await between the reap and the queue, and a task of the runtime of the manager writes it; a failed write stays in the queue, and the heartbeat task writes no heartbeat while the queue has an end. `wait` and `stop` are safe to cancel at each await. Tests: `the_heartbeat_is_written_and_the_sweep_kills_only_identified_group_members`, `the_end_is_recorded_when_wait_is_cancelled_or_dropped_without_a_runtime`, `signal_and_signal_group_send_nothing_for_reused_and_gone`, `sweep_sends_no_signal_to_a_reused_pid`.
+- **I3. A sweep never acts on the rows of a core that is alive.** The marker of each row is `<core pid>.<core start time µs>.<32 hex>` (`sweep::marker_for`): the store has no column for the core, so the marker carries it, and the child gets it in `AICHATROOMS_CHILD_MARKER`. The sweep acts on a row only when that core is `Gone` or `Reused`. A row of a core that is `Same` (this core, or a second instance on the same data directory) or that has no core in its marker counts in `alive_core` and stays as it is. This module does not depend on a single-instance guard (#78). Test: `a_sweep_never_touches_the_children_of_a_live_core`.
+
+**Decisions of #68.** These rules complete the contract above:
+
+- **The panic hook and a panic that the core survives.** A panic in a tokio task ends only that task: tokio catches it, and the core continues. A panic on a thread that is not the main thread ends only that thread. Thus the panic hook stops the agents only for a panic that ends the process: a panic on the main thread (the thread with the name `main`, which runs the Tauri event loop), or any panic when the build has `panic = "abort"`. For another panic the hook only calls the earlier hook, which prints the message. The test `a_panic_in_a_tokio_task_does_not_stop_the_agents` shows it. A task that owns a `ChildControl` and panics drops it, and the drop stops that one child (below).
+- **The signal handlers.** `install_exit_hooks` installs a handler for `SIGTERM`, `SIGINT` and `SIGHUP` that writes the signal number to a pipe (`platform::exit_signal_pipe`, made under the spawn lock). A thread of its own reads the pipe, runs `stop_all_blocking(QUIT_GRACE)` for each registered manager and exits with the code `128 + signal`. It needs no async runtime, so it works also when each worker thread is blocked. The ends go to the queue; the process can exit before a task writes them, and then the next sweep closes the rows (reason `swept`) with identity-checked steps only. The hooks are global to the process and are installed one time. Call `install_exit_hooks` after any other code that sets a panic hook. #74 decides if the Tauri core wants a different end after the stop (for example `AppHandle::exit`).
+- **A dropped `ChildControl`.** When the control is dropped before its end is complete, the drop runs `stop_tree` with `Graceful::No` and the group signal through the handle, on the thread of the drop (some milliseconds), and queues the end (reason `exited` when the child had ended by itself, else `stopped`). Tokio then reaps the child. The queue is written by a task of the runtime of the manager, also for a drop on a thread with no runtime. A child whose end is complete gets no signal: `stop` and `wait` then return the same exit status.
+- **The graceful step and the group (P2-4 of the review).** When the leader ends in the graceful step, the group signal of step 3 needs a live leader. `ChildControl::stop` therefore signals the group through the handle after `stop_tree`. `stop_all` and the exit hooks do not hold the handle: a member that starts in the group during their graceful wait, and that the recorder did not see, is stopped only by a task that waits on the child (I1) or by the drop of the control.
+- **Zombies on macOS.** `proc_pidinfo` fails with `ESRCH` for a zombie (tested), so `facts` cannot give the start time of a zombie. A zombie thus counts as gone, and no code uses a zombie as an identity.
+- **The record of descendants.** One read of the process list for each run (`descendants_in`). A recorded descendant stays in the list while it is alive, also when it leaves the tree (its parent died). The list goes to the row and to the watchdog only when it changed.
+- **The start.** A failed start queues the end of its marker row (reason `exited`). When the `started` row cannot be written, `spawn` stops the child and returns `ProcessError::Store`: no agent runs without a record. The watchdog gets `Started` before the `started` row is written.
+- **The pipe of the watchdog.** macOS has no `pipe2`. The standard library makes a pipe and sets close-on-exec in a second call, so a spawn on another thread between the two calls gets a copy of the write end. Each spawn of the manager and of the watchdog holds one lock (`watchdog::spawn_lock`). After the start, `ensure_close_on_exec` checks the write end. The short commands of `cli_env` do not hold the lock: a copy in one of them delays the end of file only until its time limit.
+- **The writer of the link (P2-6 of the review).** `WatchdogLink::send` never blocks on the pipe: it changes the wanted state (the open entries) and wakes a writer thread. The writer writes the difference between what the watchdog has and the wanted state (`Ended`, `Started`, `Descendants`), outside the lock. A watchdog that does not read blocks only the writer. There is no queue that can be full: the memory is one entry for each open child, and changes while the writer waits are joined into one difference. A drop of the link lets the writer write the last difference, then closes the pipe: the watchdog stops each entry that is still open and exits.
+- **A watchdog that dies before the core.** The monitor thread waits for the watchdog. When it exits while the link lives, the thread starts a new one (after 100 ms, doubled after each failure, at most 10 s). The writer then writes the full state to it.
+- **The heartbeat.** The manager writes it each 5 s, after the queued ends. The sweep does not use it any more (I2 replaces the time bound of step 4). This changes the acceptance item "the sweep uses the last heartbeat" of #68.
+- **`StopReport::killed`** counts each live process that got `SIGKILL` in step 3 (each member of the group, counted before `killpg`) or in step 4, one time each.
+- **The tests.** `tests/process_cleanup.rs` has `harness = false`: the binary is also the stand-in agent and the parent core, and it runs the real app binary as the watchdog (`CARGO_BIN_EXE_ai-chatrooms`).
+- **Limits.** A process that the tree starts in the few milliseconds between the read of the tree and the kill of its parent is not found. A process that leaves both the tree and the group (a new session) less than 2 s before its agent ends, before the recorder saw it, is not found. A tool command that starts a daemon leaves the tree. After a crash with no watchdog, a group member that was not recorded stays alive (I2).
 
 The driver gives the graceful step its best chance: the Codex driver closes stdin before `stop`, and each driver sets `ChildSpec.graceful`. Wave 0 ships `ProcessManager` with a plain body (a new process group, `kill_on_drop`, the stop procedure in `stop` and `stop_all`, no record, no watchdog, no exit hooks, an empty sweep). Because `signal_group` needs `facts` and `check`, wave 0 also ports each function of `platform.rs` and a plain `stop_tree` from spike #18. The issue "Process cleanup" replaces the body. The spike did not test these points, so they are acceptance tests of that issue: the panic hook and the signal handlers on a tokio runtime, a Tauri core, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. The Linux code of `platform.rs` must compile. It was never built or run on Linux.
 
@@ -1452,6 +1490,8 @@ type Action =
   | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
   | { type: "core"; core: UiState["core"] }
   | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }  // one page of the read after a gap
+  | { type: "older"; roomId: string; messages: MessageView[] }   // a page before the first cached message
+  | { type: "refresh"; roomId: string; messages: MessageView[] } // cached messages read again
   | { type: "reading"; read: ReadName } | { type: "readFailed"; read: ReadName; error: CoreError };
 ```
 
@@ -1460,21 +1500,28 @@ Rules of the reducer:
 - Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
 - The controller (`src/state/controller.ts`) keeps the state, runs the reducer and starts the reads. The hook `useCore` (`src/state/useCore.ts`) gives its state to React (`useSyncExternalStore`). The controller checks after each change of the state, and after each read ends, if the state needs a read: no snapshot of the active room and no error (read the room), or `stale` and no error (read the missing messages). It does not use a React render to see a change, so a change that React would merge into one render is not lost. The table at the top of `controller.ts` lists the states and the next step of each.
 - While a read runs, the controller holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
+- `readPart` keeps one read of each part (providers, rooms, room) at a time (see below). Other reads can overlap it: a re-read of missing messages, an older page, a read again of kept older messages, `create_room`, and a refresh of the providers. Each gate numbers its events, and a read takes the mark (the next number) just before it is sent. When a full snapshot is applied (`list_providers`, `list_rooms`, `get_room` with its page), the controller drops the held events of that part that arrived before its mark: the snapshot already holds their change, and applied after it they could go back to an old value. Live activity is never dropped.
+- `readPart` keeps one read of each part in flight. A read that is asked for while one runs (a resync, `reload`) sets "again": one more read starts when the read in flight ends, because that read can be older than the reason of the new one (design 8.2). Thus a storm of resyncs gives at most two reads of each part, and `resync()` resolves when the last read of each part ends. `create_room` gives a snapshot, so it is a read of the room too: a resync that arrives while it waits reads the room after its snapshot.
+- Each snapshot read (a room read, `create_room`) takes a ticket in the order of its call. A snapshot with an older ticket than the last applied snapshot of its room is dropped. A room read whose room is no longer the active room is dropped.
+- A value of a room summary has a time on the `rooms` gate: the number of its event or the mark of its read. A `list_rooms` result or a snapshot that is older than the summary in the cache does not replace it. A `list_providers` result that arrives after a newer one (a plain read and a refresh) is dropped.
+- A read of messages (a re-read or an older page) that was sent before a snapshot of the room arrived gives a page and an error that are older than the snapshot. The controller drops both.
 - A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The controller then calls `read_messages` with `afterSeq` and merges each page (`messages`). A full page (200 messages) has `complete: false`, so `stale` stays set until the last page. Thus a lost event costs one read. A lost event of the newest message shows at the next event.
 - A read of the missing messages that fails sets `readErrors.messages` and keeps `stale`. The controller does not read again by itself. "Read again" (`reload`) reads from the last cached `seq`. Each page must move the end of the cache or close the gap. A page that does neither (a page with nothing new while the gap stays, or a full page that does not join the cache) is an error of the same kind ("The messages after #n are missing."). Thus each run of reads has at most one read more than the count of missing messages, and a core that does not agree with itself cannot cause a loop of reads.
 - `member://changed` replaces the member. The UI computes no state of its own.
 - The UI takes the last `seq` from its cached messages, never from `RoomSummary.lastSeq`, which is the value at the time of the read.
-- A snapshot of the active room keeps the older cached messages that join its list with no gap. The list of the snapshot wins for a `seq` that both have.
-- `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room. It holds the events of each part during its read. When a room read already runs, the controller reads the room again after it, because that read can be older than the lost events. The UI calls `resync()` when the core says that it lost state events (`core://resync`, issue #102). An event name that the UI does not know changes nothing and is never held, so a new event of the core does not break the UI build.
+- A snapshot of the active room replaces the message cache with its page (design 8.2), with one exception for the older pages that the user loaded (`loadOlder`): the cached messages before the page stay when they join the page with no gap, and the room read then reads them again in pages (`refresh`), so that no kept message keeps a lost change (`failedFor`). The page wins for a `seq` that both have. When the older part does not join the page (many new messages), the snapshot drops it, and `hasOlder` is again `true`: the timeline can load the older pages again. The live activity of the members stays.
+- `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room, with the rules above. The controller calls it on `core://resync`, and the hook when the window comes back to the front (`visibilitychange` to `visible`, or `focus`). Before the listeners exist it reads nothing. The switches on the event name have no `default` branch: a new event of the core fails the build until the UI handles it.
+- `loadOlder()` reads the page before the first cached message (`read_messages` with `afterSeq` = first − 1 − limit) and puts the messages that join before it (`older`). It holds the room events during the read. Two calls share one read. A page that does not join, or a failed read, rejects with a `CoreError`: it is an action of the user.
 - M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
-- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
+- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. A failed room or rooms read of a resync, while the room shows, shows above the timeline ("The room could not be read again"), and `reload()` reads that part again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
 
 ### 8.4 The room view and its parts
 
 `RoomView` (`src/features/room/RoomView.tsx`) owns the layout of a room (PRD 11). The timeline (#70), the composer (#70) and the members panel (#71) each own one directory and fill one slot. Their props are their whole contract:
 
 ```ts
-function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView> }): JSX.Element;
+function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView>;
+  onLoadOlder?: () => Promise<void>; hasOlder?: boolean }): JSX.Element;
 function Composer(props: { members: MemberView[]; disabled: boolean;
   onSend: (draft: MessageDraft) => Promise<void> }): JSX.Element;
 function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[];
@@ -1484,9 +1531,10 @@ function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[
 
 - `messages` is in `seq` order with no gap. `members` holds each member, also the human, by ID (`Timeline`) or in snapshot order (`Composer`, `MembersPanel`). `Timeline` and `MembersPanel` also get a removed member (`MemberView.removed`, PR #110), so that the timeline can show the name of each sender. `MembersPanel` must not show a removed member as active. `Composer` gets only the members that are not removed. `isRemoved` (`src/state/members.ts`) is the check.
 - `disabled` is `true` when the room state is not `running`. `onSend` and `onRetry` reject with a `CoreError`. The part shows the message near its control.
+- `onLoadOlder` and `hasOlder` (optional, added by issue #115): `hasOlder` is `true` when the core has messages before the first one in `messages` (its `seq` is above 1). `onLoadOlder` reads the page before it (at most 200 messages); the new messages then arrive in `messages`. It rejects with a `CoreError`. A resync (also each focus of the window) keeps the loaded older pages when they still join the new last page (design 8.3); else it drops them, and `hasOlder` is `true` again. `RoomView` passes both props with a spread, so a `Timeline` that does not declare them still builds.
 - **Timeline slot**: a flex column box with a fixed height that does not scroll. The root element of `Timeline` fills it (`flex: 1 1 auto; min-height: 0`) and scrolls (`overflow-y: auto`). `Timeline` owns its scroll element, for example with a ref to its root, to keep the view at the end or to go to the message of `replyTo`.
 - **Composer slot**: below the timeline, with the height of its content. It does not scroll. `Composer` limits the height of its text box.
-- **Header**: the room name, the state, a Full auto badge and the brief. The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
+- **Header**: the room name, the state, a Full auto badge and the brief. The Full auto badge (`FullAutoBadge`, `src/features/setup/FullAuto.tsx`) has a warning icon, the visible text "Full auto", and the accessible name `FULL_AUTO_NAME`. It never shrinks. It fails closed: it shows when an agent that is not removed has no preset or a preset that the UI does not know (`presetWarning`, `src/state/members.ts`). The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
 - **Members slot**: a box with a fixed height that scrolls. `MembersPanel` needs no scroll code. A failed read of the providers shows above it.
 - The slots keep a fixed height also in a small window (below 720 px wide the members go below the timeline).
 - No part reads a class name or an element of `RoomView`. Each part keeps its styles in a CSS file in its own directory. It can use the tokens on `:root` and the classes `badge`, `badge-warning`, `muted`, `hint` and `field-error` of `src/styles.css`.

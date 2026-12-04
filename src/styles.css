@@ -192,6 +192,19 @@ fieldset {
   color: var(--color-warning);
 }
 
+/* The Full auto badge: icon and text, never shrunk or hidden by long text next to it. */
+.badge-full-auto {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  border-width: 2px;
+}
+
+.badge-full-auto-icon {
+  flex: none;
+}
+
 /* The shell. */
 
 .app {

@@ -137,6 +137,27 @@ export class FakeCore {
     this.take(name).reply.resolve(value);
   }
 
+  /**
+   * Answers the waiting call of a command at `index` (0 is the oldest). The
+   * real `invoke` can answer calls out of order.
+   */
+  resolveAt<Name extends CommandName>(name: Name, index: number, value: Results[Name]): void {
+    this.takeAt(name, index).reply.resolve(value);
+  }
+
+  /** Rejects the waiting call of a command at `index` (0 is the oldest). */
+  rejectAt(name: CommandName, index: number, reason: unknown): void {
+    this.takeAt(name, index).reply.reject(reason);
+  }
+
+  private takeAt<Name extends CommandName>(name: Name, index: number): Pending<Name> {
+    const [item] = this.pending[name].splice(index, 1);
+    if (item === undefined) {
+      throw new Error(`no call ${index} of ${name} waits for an answer`);
+    }
+    return item;
+  }
+
   /** Rejects the oldest waiting call of a command. */
   reject(name: CommandName, reason: unknown): void {
     this.take(name).reply.reject(reason);
