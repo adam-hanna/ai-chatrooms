@@ -7,6 +7,16 @@ use super::rows::{
 use super::{Store, StoreResult};
 use crate::model::{Delivery, DeliveryState, Member, MemberId, Message, Room, RoomId, Seq};
 
+/// The query of [`Store::pending_counts`]. The hub runs it for each post, so
+/// it must not read the full history of the room. It starts from the members
+/// of the room (the index of `UNIQUE (room_id, name)`) and reads only the
+/// `pending` deliveries of each member (the index `deliveries_by_recipient`).
+/// A member is in one room, so its deliveries are deliveries of that room. A
+/// test checks the query plan.
+const PENDING_COUNTS: &str = "SELECT m.id AS recipient, COUNT(*) AS pending FROM members m \
+     JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 \
+     WHERE m.room_id = ?1 GROUP BY m.id ORDER BY m.id";
+
 impl Store {
     /// Each room, in the order of creation.
     ///
@@ -142,14 +152,11 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>> {
-        let rows = sqlx::query(
-            "SELECT recipient, COUNT(*) AS pending FROM deliveries \
-             WHERE room_id = ? AND state = ? GROUP BY recipient ORDER BY recipient",
-        )
-        .bind(room.as_str())
-        .bind(DeliveryState::Pending.as_str())
-        .fetch_all(&self.reader)
-        .await?;
+        let rows = sqlx::query(PENDING_COUNTS)
+            .bind(room.as_str())
+            .bind(DeliveryState::Pending.as_str())
+            .fetch_all(&self.reader)
+            .await?;
         rows.iter()
             .map(|row| {
                 Ok((
@@ -665,5 +672,260 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, MessageKind::ALL.to_vec());
+    }
+
+    #[tokio::test]
+    async fn in_turn_deliveries_returns_only_the_in_turn_deliveries_of_the_member() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        send(&mut writer, &room, &h, &[&a, &b]).await;
+        send(&mut writer, &room, &h, &[&b]).await;
+        send(&mut writer, &room, &h, &[&a]).await;
+        writer
+            .claim_deliveries(&b.id, &InputId::from("b-in"))
+            .await
+            .unwrap();
+        // A pending delivery of `a` is not in the result either.
+        assert_eq!(store.in_turn_deliveries(&a.id).await.unwrap(), vec![]);
+        writer
+            .claim_deliveries(&a.id, &InputId::from("a-in"))
+            .await
+            .unwrap();
+        send(&mut writer, &room, &h, &[&a]).await;
+
+        let for_a = store.in_turn_deliveries(&a.id).await.unwrap();
+        let rows: Vec<(Seq, &MemberId, Seq)> = for_a
+            .iter()
+            .map(|(delivery, message)| (delivery.seq, &delivery.recipient, message.seq))
+            .collect();
+        assert_eq!(rows, vec![(1, &a.id, 1), (3, &a.id, 3)]);
+        let for_b: Vec<Seq> = store
+            .in_turn_deliveries(&b.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|(delivery, _)| delivery.seq)
+            .collect();
+        assert_eq!(for_b, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn pending_counts_counts_only_the_pending_deliveries_of_the_room() {
+        let (_dir, store, mut writer) = open().await;
+        let (first, second) = (room("alpha"), room("beta"));
+        let (h, a, b) = (
+            human(&first),
+            agent(&first, "impl"),
+            agent(&first, "review"),
+        );
+        let (h2, c) = (human(&second), agent(&second, "other"));
+        writer
+            .create_room(&first, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        writer
+            .create_room(&second, &[h2.clone(), c.clone()])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            send(&mut writer, &first, &h, &[&a]).await;
+        }
+        send(&mut writer, &second, &h2, &[&c]).await;
+        // An `in_turn` delivery of `b` is not pending.
+        send(&mut writer, &first, &h, &[&b]).await;
+        writer
+            .claim_deliveries(&b.id, &InputId::from("in"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.pending_counts(&first.id).await.unwrap(),
+            vec![(a.id.clone(), 2)]
+        );
+        assert_eq!(
+            store.pending_counts(&second.id).await.unwrap(),
+            vec![(c.id.clone(), 1)]
+        );
+        assert_eq!(
+            store.pending_counts(&RoomId::from("none")).await.unwrap(),
+            vec![]
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_counts_uses_the_recipient_index_and_reads_no_room_history() {
+        let (_dir, store, _writer) = open().await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {PENDING_COUNTS}"
+        )))
+        .bind("room")
+        .bind(DeliveryState::Pending.as_str())
+        .fetch_all(&store.reader)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| rows::get_text(row, "detail").unwrap())
+        .collect();
+        let text = plan.join("\n");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("deliveries_by_recipient")),
+            "{text}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH m USING") && step.contains("room_id=?")),
+            "{text}"
+        );
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_room_reads_keep_the_rooms_apart() {
+        let (_dir, store, mut writer) = open().await;
+        let mut rooms = Vec::new();
+        for name in ["alpha", "beta"] {
+            let room = room(name);
+            let (h, a) = (human(&room), agent(&room, "impl"));
+            writer
+                .create_room(&room, &[h.clone(), a.clone()])
+                .await
+                .unwrap();
+            let mut message = draft(&room, &h, &[&a]);
+            message.body = format!("for {name}");
+            writer
+                .append_message(&message, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+            rooms.push((room, h, a));
+        }
+        let (alpha, alpha_human, a) = &rooms[0];
+        let (beta, _, b) = &rooms[1];
+
+        // `members`.
+        let ids: Vec<MemberId> = store
+            .members(&alpha.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|member| member.id)
+            .collect();
+        assert_eq!(ids, vec![alpha_human.id.clone(), a.id.clone()]);
+        // `deliveries`: both rooms have `seq` 1.
+        let recipients: Vec<MemberId> = store
+            .deliveries(&beta.id, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|delivery| delivery.recipient)
+            .collect();
+        assert_eq!(recipients, vec![b.id.clone()]);
+        // `in_turn_deliveries` joins the message of the same room.
+        writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        let in_turn = store.in_turn_deliveries(&a.id).await.unwrap();
+        assert_eq!(in_turn.len(), 1);
+        assert_eq!(in_turn[0].1.room_id, alpha.id);
+        assert_eq!(in_turn[0].1.body, "for alpha");
+    }
+
+    #[tokio::test]
+    async fn rooms_and_members_come_in_their_order() {
+        let (_dir, store, mut writer) = open().await;
+        // Rooms written in an order that is not the order of creation.
+        for (name, created_at) in [("late", 3), ("early", 1), ("middle", 2)] {
+            let mut room = room(name);
+            room.created_at = created_at;
+            writer.create_room(&room, &[]).await.unwrap();
+        }
+        let names: Vec<String> = store
+            .rooms()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|room| room.name)
+            .collect();
+        assert_eq!(names, vec!["early", "middle", "late"]);
+
+        // Members written in an order that is not the order of joining.
+        let extra = super::super::hub::testing::room("members");
+        let mut in_extra = Vec::new();
+        for (name, joined_seq) in [("third", 9), ("first", 0), ("second", 4)] {
+            let mut member = agent(&extra, name);
+            member.joined_seq = joined_seq;
+            in_extra.push(member);
+        }
+        writer.create_room(&extra, &in_extra).await.unwrap();
+        let names: Vec<String> = store
+            .members(&extra.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(names, vec!["first", "second", "third"]);
+    }
+
+    #[tokio::test]
+    async fn failed_deliveries_of_one_message_come_in_the_order_of_the_recipients() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        // `b` first, so that the order of the recipients differs from the
+        // order of the member IDs.
+        writer
+            .append_message(&draft(&room, &h, &[&b, &a]), &[b.id.clone(), a.id.clone()])
+            .await
+            .unwrap();
+        for member in [&a, &b] {
+            for round in 0..3 {
+                let input = InputId::from(format!("{}-{round}", member.name));
+                writer.claim_deliveries(&member.id, &input).await.unwrap();
+                writer
+                    .finish_inputs(
+                        &member.id,
+                        &[input],
+                        None,
+                        InputOutcome::Retry {
+                            count_attempt: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            store.failed_deliveries(&room.id, 1, 1).await.unwrap(),
+            vec![(1, b.id.clone()), (1, a.id.clone())]
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_reads_only_its_own_key() {
+        let (_dir, store, _writer) = open().await;
+        for (key, value) in [("cli.path.aaa", "/opt/aaa"), ("cli.path.zzz", "/opt/zzz")] {
+            sqlx::query("INSERT INTO app_meta (key, value) VALUES (?, ?)")
+                .bind(key)
+                .bind(value)
+                .execute(&store.writer)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.setting("cli.path.zzz").await.unwrap().as_deref(),
+            Some("/opt/zzz")
+        );
+        assert_eq!(store.setting("cli.path.none").await.unwrap(), None);
     }
 }
