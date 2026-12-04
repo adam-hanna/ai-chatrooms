@@ -1036,16 +1036,52 @@ The driver gives the graceful step its best chance: the Codex driver closes stdi
 
 - `axum` with the Streamable HTTP server of `rmcp`, on `127.0.0.1` and a random port. The server name is `room`.
 - The URL of a member is `http://127.0.0.1:<port>/mcp/<token>`. The token is 32 random bytes as 64 hex characters.
-- An axum layer reads the token from the path, resolves it, and puts the `MemberRef` in the request extensions. An unknown token gets `404` with an empty body. No CORS header. No tool has a sender parameter: `from` is always the member of the token.
-- The server answers each call with one JSON response. `send`, `members` and `read_log` do not wait (PRD 9).
+- **The boundary is loopback and the member token.** Each local process can connect to the port. Only a process with a token can call a tool. The rules for connections follow one principle: a connection that has not proved a valid token costs the server almost nothing, and takes the place of a connection that did only when no connection with no valid request is open (each other connection is proven or busy).
+- The layer in front of `rmcp` checks each request in this order. Each refusal has an empty body and `connection: close`, so the connection closes after it.
+  1. The path is `/mcp/<token>` with a valid token. Else `404`, also for each other path. A caller with no token thus learns nothing from the other checks.
+  2. Exactly one `Host` header, `127.0.0.1:<port>` or `localhost:<port>`, a request target with no authority (`POST http://...` is refused), and no `Origin` header. Else `403`. This refuses a browser: a browser sends `Origin` with each `POST`, also from a form or a "no-cors" request, and a page that uses DNS rebinding sends its own host name. The CLIs send no `Origin` (not tested). The `rmcp` configuration repeats the checks (`allowed_hosts` with the port, `enforce_origin_validation`).
+  3. The method is `POST`. Else `405` with `Allow: POST`. A browser can send a `GET` or a `HEAD` with no `Origin` (an image, a link), so this check does not depend on `rmcp`.
+  4. The member has fewer than `MAX_MEMBER_REQUESTS` requests in progress. Else `429`.
+- The layer gives `rmcp` a new request (`mcp_request`): the path `/mcp` with no token and no query, the method, the version, the headers, the body, and the `MemberRef` as the only extension. `rmcp` and the tools thus never see the token. The tool handler reads the `MemberRef` from the extensions of the HTTP request (`http::request::Parts`; issue #65 confirmed this with `rmcp` 3.12.1, section 10), and refuses a request whose path is not `/mcp`.
+- `rmcp` runs stateless (`legacy_session_mode: false`, `json_response: true`, `NeverSessionManager`): no MCP session, and one JSON response for each call. Thus no session expires while an agent is idle, and no session stays after its token is revoked.
+- Other answers. Before the layer, `hyper` answers a URI that is too long with `414`, more than 100 headers or a head over `READ_BUFFER_BYTES` with `431`, and a request that it cannot parse with `400`, each with an empty body. After the layer, `rmcp` answers a caller with a valid token with a short text body: `400` (a JSON-RPC batch, bad JSON), `413` (a body over `MAX_REQUEST_BYTES`, 256 KiB), `500` (a body that it cannot read). No answer holds a token.
+
+**Connections and limits.** The server accepts each connection itself and serves it with `hyper` (HTTP/1.1 only). A test sets each value (`Limits`). The production values:
+
+| Limit | Value | Rule |
+| --- | --- | --- |
+| `MAX_CONNECTIONS` | 64 | At the cap, a new connection replaces a connection with no request in progress, in this order: a connection that made no valid request, the oldest accept first, whatever it sent (nothing or a part of a head); else a connection that made a valid request, the one idle for the longest time first. Only when each connection has a request in progress is the new one closed. |
+| `FIRST_HEAD_LIMIT` | 3 s | From the accept to the first full request head. Then the connection closes. A slow head does not extend it: the time counts from the accept, not from the last byte. |
+| `IDLE_LIMIT` | 30 s | For a connection that made a request with a valid token: from the end of a handler to the next full request head. The time includes the write of the answer, so a client that does not read its answers is closed. |
+| `REQUEST_LIMIT` | 30 s | A full request: the body and the tool. Then `408`. It is more than two times `ANSWER_LIMIT` and less than the 60 s of the CLIs (a `const` assertion). |
+| `MAX_MEMBER_REQUESTS` | 4 | Requests in progress of one member, over all its connections. One more gets `429`. Thus one agent cannot hold the connections of the others with slow bodies. |
+| `READ_BUFFER_BYTES` | 16 KiB | `hyper` reads at most this much ahead of the request in progress: a bound on pipelined requests. A longer head gets `431`. |
+| `STOP_GRACE` | 2 s | After a stop, the time for a `503` to go out. Then each connection that is left is aborted. |
+
+At the cap the server writes one warning at the start of an episode, at most one each `PRESSURE_LOG_INTERVAL` (10 s) while it lasts, and one with the counts of replaced and refused connections at its end. An episode ends only when the count of connections stayed below the cap for `PRESSURE_LOG_INTERVAL`, so a count that goes over the cap and back gives no new line. `const` assertions keep each production limit in a safe range (for example `MAX_CONNECTIONS` from 16 to 128, below the 256 file descriptors of a GUI app on macOS).
+
+The timer of a connection: while a request is in a handler, no time limit runs (the `REQUEST_LIMIT` of the handler applies). When the handler returns, the idle time starts: `FIRST_HEAD_LIMIT` for a connection that made no valid request, else `IDLE_LIMIT`. A request that starts late in the idle time is not cut. A connection counts as busy from the start of `handle`, also before the token check; this is safe only because no step before the `404` waits. When the HTTP request ends first (`408`, or the client closes the connection), the tool of the request ends too, so a member never has more tools at work than `MAX_MEMBER_REQUESTS`. A `send` that reached the hub is still committed: the hub keeps the post when the reply is dropped. The agent must call `read_log` before it sends again.
+
+**What a local process with no token can still do.** Loopback and the token are the boundary. Each local process can connect to the port, also a process of another user of the machine. A process with no token:
+
+- Cannot call a tool, read a room, or learn if a token is valid: each request with no valid token gets `404`, and its connection closes. The `403`, `405` and `429` checks come after the token check.
+- Cannot take the place of a connection that made a valid request while a connection with no valid request and no request in progress is open, also while the next head of the proven connection is half sent. When each other connection is proven or busy, a new connection with no token replaces the proven connection that is idle for the longest time; that needs about `MAX_CONNECTIONS` open member connections. It cannot make a member get `429`.
+- Can replace a new connection of a member before the connection task reads its first request head. A new connection of a member goes only after each older connection with no valid request, whatever that connection sent. Thus a flood must make, in that short time, as many accepts as there are older connections with no valid request and no request in progress: at most the cap, fewer when proven or busy connections fill the cap. Bytes give an attacker no better place: a part of a head is not a class of its own. The review of `883f439` measured this order: with a cap of 4, 15 of 34 requests on new connections got a reset (about 18 000 connections a second); with the cap of 64, 0 of 73 and 0 of 22 (about 25 000 connections a second). A reset of a new connection before any answer means that no request ran: the client can send again.
+- Can make the server do work: each connection costs one accept and one task. A flood uses CPU of the core, fills the listen queue of the port, and uses the ephemeral ports of the machine (each closed connection holds a port in `TIME_WAIT`).
+
+Availability against a hostile local process is not a goal (PRD 12). The tests open a few hundred connections in one run, with small caps.
+
+**Stop.** `stop` and a drop of the server revoke each token. `stop` closes each connection with no request in progress at once (idle, or a part of a head or a body before the handler), gives a request in progress `503`, waits for it at most `STOP_GRACE`, and stops the tool of the request. A second `stop` waits until the first one ends. A drop closes each connection at once, with no answer or with a `503`: `Drop` sends the stop signal before it aborts the serve task, and on a multi-thread runtime a request in progress can answer `503` first. A `send` in progress at a stop gets `503` while the hub can still commit the post: the agent must call `read_log` before it sends again. The same is true for a `408` of a `send` whose body arrived just before `REQUEST_LIMIT`. An answer in its write at a stop can be cut (only a large `read_log` result is long enough).
+- `send`, `members` and `read_log` do not wait (PRD 9). A tool waits at most `ANSWER_LIMIT` (10 s) for the hub or the store, then gives a tool error ("Answers in time" below). The CLIs end a silent call after 60 s.
 
 ```rust
 pub struct MemberRef { pub member: MemberId, pub room: RoomId }
 
 /// The supervisor gets member URLs through this trait.
 pub trait BusEndpoints: Send + Sync {
-    /// Makes a new token for the member and revokes its earlier token.
-    fn issue(&self, member: &MemberRef) -> BusUrl;
+    /// Makes a new token for the member and revokes its earlier token. `NoRandom` when
+    /// the OS gives no random bytes: then the member has no token. Never a URL with no token.
+    fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError>;
     fn revoke(&self, member: &MemberId);
 }
 
@@ -1058,15 +1094,36 @@ impl BusServer {
     pub async fn stop(&self);
     /// The tool logic with no HTTP. Tests and FakeDriver use it.
     pub async fn call(&self, member: &MemberRef, tool: &str, args: serde_json::Value) -> ToolOutcome;
+    /// The member of a URL that this server issued and did not revoke. A fake bus finds
+    /// the caller of `call` with it (#75).
+    pub fn resolve(&self, url: &BusUrl) -> Option<MemberRef>;
+    pub fn local_addr(&self) -> SocketAddr;   // always 127.0.0.1
+    pub fn is_running(&self) -> bool;         // false after `stop`
 }
 impl BusEndpoints for BusServer {}
 pub type ToolOutcome = Result<serde_json::Value, ToolError>;
 pub struct ToolError { pub message: String }      // ToolError::new(text)
-pub enum BusError { Bind(io::Error), Serve(String), NotImplemented(&'static str) }   // permanent
+pub enum BusError { Bind(io::Error), NoRandom(String), Serve(String),
+                   NotImplemented(&'static str) }   // NotImplemented: permanent, never returned
 pub const SERVER_NAME: &str = "room";
 ```
 
-**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, in a map from hash to `MemberRef`. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, with its `MemberRef`, one entry for each member. A lookup compares the hash of the request token with each entry in constant time. `Debug` shows only the count. `stop` and a drop of the server revoke each token. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+
+**Answers in time.** These tool errors add to the texts of section 5.3:
+
+| Case | Text for the agent |
+| --- | --- |
+| The hub does not answer `send` in `ANSWER_LIMIT`. The hub can still commit the message. | `the room did not answer in time; call read_log to see if the message is stored before you send it again` |
+| The store does not answer a read in `ANSWER_LIMIT` | `the room did not answer in time; try one more time` |
+| The store refuses a read | `the room cannot read the log now; try one more time` |
+| A caller that is removed, or not in the room of its token, calls `members` or `read_log` | `you are not a member of this room now; do not use the room tools again` (a `send` of such a caller goes to the hub, which refuses it) |
+| A tool name that the server does not have | `unknown tool "route"; the tools are: send, members, read_log` |
+| An argument of a JSON type other than the schema type, also `null` (a number with a zero fraction, such as `20.0`, is an integer) | `invalid arguments: limit must be an integer` |
+
+An `invalid arguments` reason repeats a part of the input (for example an unknown field name) with each character that is not printable ASCII escaped (`\u{1b}`), and cut to 200 characters.
+
+**Size of `read_log`.** One result holds at most 100 messages of at most 32 KB each: about 3.3 MB of JSON, more with escapes, two times (the text block and `structuredContent`). The drivers (#66, #67) must check the tool output limit of each CLI before M2. If a CLI cuts the result, lower `MAX_LOG_LIMIT`.
 
 ### 5.2 Tools in M1
 
@@ -1211,6 +1268,20 @@ This is from `docs/drivers.md`, "One tested answer for each row of PRD 6.2". The
 | No request for a bus tool | `--allowedTools mcp__room` | `default_tools_approval_mode` above |
 | Check before `SessionReady` | The `mcp_status` control reply: `room` is connected and is the only server | The started servers: only `room` |
 | Other | `ENABLE_TOOL_SEARCH=false` in `extra_env`. A different flag follows each variadic flag. | Remove the token from each error text about the bus server. |
+
+The Claude driver (issue #66) adds these rules to section 2.2:
+
+- **Launch files.** For each process the driver makes a new directory `claude-<uuid>` with mode 0700 in `scratch_dir` (`process::platform::create_private_dir`). It writes the MCP configuration file and the instruction text in it, each with mode 0600 from the moment it exists (`process::platform::write_private_file`, `O_CREAT | O_EXCL`). The instruction text goes in `--append-system-prompt-file`, so that no argument holds it. The directory is removed when the process exits, at `shutdown` and at the drop of the driver. Before its first process, a driver removes each `claude-*` directory in its `scratch_dir`: an earlier core that crashed left it. `--append-system-prompt-file` is in `undeclared_flags`: `--help` of 2.1.335 names it only in the text of `--bare`.
+- **IDs for the CLI are UUIDv4**, as in each spike: the session ID and the `uuid` of each user message. The driver maps the `uuid` of a message back to the `InputId` of the supervisor in `TurnCompleted.inputs`. UUIDv7 is not tested (#76).
+- **Start checks, in this order.** `initialize`: the route (`account`), then the model list, then the model and the effort of `LaunchConfig` against the list (`InvalidConfig`; with no model, the effort must be a level of the default row). `mcp_status`: no other server (`McpIsolation`), then the bus `connected` (`BusConnection`). While the bus is `pending`, the driver asks again for at most `Limits::bus_connect`. Then `SessionReady`.
+- **One deadline for `start` and `resume`** (`Limits::open`, 40 s). Each step waits at most its own limit and at most to the deadline. A wait that ends while the bus is `pending` is `StartCheck::BusConnection`, not `Timeout`. Each wait of the start, also the wait for the cause of a broken pipe, ends at the deadline. A failed start then stops the process in at most `Limits::stop_limit` (8 s), and the tasks get 1 s together. The whole call thus ends in at most about 49 s, before the limit of the supervisor (60 s), and the specific error reaches the supervisor.
+- **A failed `start` or `resume`** sends no event (also no `Exited`), stops the process, removes the launch files and closes the driver: each later call but `shutdown` returns `NoSession`. A resume that exits with `No conversation found with session ID` on stderr is `UnknownSession`. A non-UUID ID for `resume` is `UnknownSession` with no process. A failed check of a `system/init` before `SessionReady` is `Protocol` with the reason.
+- **The end of a process** is its exit status from the process task, not the end of stdout: a process that the CLI started can keep a copy of stdout or stderr. At the exit, the reader reads the lines that stay in stdout for at most `Limits::exit_drain` (1 s), and then gives each of them to the parser and to the supervisor. The limit counts only the reading, never the wait for room in the event channel, so a slow supervisor loses no line. stderr gets the same drain from the exit. A running turn then gives `Error`, `TurnCompleted { Failed }` with the input of the turn, and `Exited`. An exit with no turn and a stderr line gives `Error`, then `Exited`.
+- **A silent turn (PRD 8.6).** A running turn with no event for `Limits::silence_warning` (30 min) gets one warning: `Error { kind: Other, recoverable: true }` (section 7: "No change, shown as activity"). The driver does not stop the turn. The warning comes again only after a new event and a new silence. A turn with a permission request that waits (`can_use_tool`, M3) gets no warning. Each other request of the CLI keeps the warning: M1 answers none, and the user must see the wait.
+- **A lost line (PR #91).** The only timer that stops a turn arms when the driver cannot read a stdout line of a running turn: cut at `MAX_LINE_BYTES`, not UTF-8, or a line whose first and last characters are not `{` and `}` (no second parse of the line). Such a line can be the lost `result`. A later line of the turn that gives an event or a request shows that it was not, and disarms the timer. A `command_lifecycle` or `control_response` line can come after a lost `result`, so it does not disarm it. When the CLI gives no stdout line for `Limits::lost_line` (5 min) while the timer is armed, the driver sends `Error { recoverable: false }` and stops the process, which gives `TurnCompleted { Failed }` and `Exited`.
+- **Checks of each `system/init`.** Another session ID, a route signal that is not the subscription login, or an MCP server other than the bus gives `Error` and a stop of the process. The restart runs the start checks again.
+- **`list_models` with no session** starts a short process with no session flag, sends only `initialize`, and stops it. After a start it returns the list of the `initialize` reply.
+- **No turn input starts with `/`** (`DriverError::Protocol`): the CLI runs such an input as a slash command.
 
 ## 6. Environment and CLI discovery (`cli_env/`)
 
@@ -1690,4 +1761,4 @@ The same PR corrects the PRD for each item.
 Not changed, and still open:
 
 - M1 runs all agents of a room in one working directory, because worktrees are M2. Two agents can edit one file at the same time. The M1 scenario is a review and fix loop with addressed messages, so one agent works at a time in practice.
-- The bus design relies on `rmcp` giving the tool handler access to the HTTP request extensions. The bus issue confirms this with the pinned version first. The fallback is one `rmcp` service for each member, mounted by the axum handler.
+- Closed by #65: `rmcp` 3.12.1 gives the tool handler the extensions of the HTTP request (`http::request::Parts`), so one `rmcp` service serves each member. The HTTP tests of `bus_mcp/server.rs` prove it.
