@@ -210,7 +210,9 @@ export function installFacts(install: ProviderInstall): { path: string; version:
 }
 
 const HOME_PREFIXES = [
-  /^\/Users\/[^/]+(?=\/|$)/,
+  // `/Users/Shared` is not a home. macOS paths ignore case, and a home can
+  // be on another volume.
+  /^(?:\/Volumes\/[^/]+)?\/[Uu]sers\/(?!Shared(?:\/|$))[^/]+(?=\/|$)/,
   /^\/home\/[^/]+(?=\/|$)/,
   /^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/,
 ];
@@ -232,10 +234,14 @@ export function shortenHome(path: string): string {
 // directory starts after the start of the text or after a character that
 // cannot be in a path name (so also after `file://`, a bracket, a comma or an
 // angle bracket), and not after a letter, a digit, `.`, `~` or `-`. The
-// account name ends at a character that cannot be in it.
-const NAME = String.raw`[^/\\\s"'\`()[\]{}<>,;:|]+`;
+// account name ends at a character that cannot be in it (also `=` and `&`,
+// which start the value of a query). macOS paths ignore case (`/users`), and
+// a home can be on another volume (`/Volumes/Data/Users/name`).
+// `/Users/Shared` is not a home. Not found (rare): a home path right after a
+// letter, for example `-C/Users/name` in an argument of git.
+const NAME = String.raw`(?!Shared\b)[^/\\\s"'\`()[\]{}<>,;:|=&]+`;
 const HOME_IN_TEXT = [
-  new RegExp(String.raw`(^|[^\w.~-])\/Users\/(${NAME})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])(?:\/Volumes\/[^/\s]+)?\/[Uu]sers\/(${NAME})`, "g"),
   new RegExp(String.raw`(^|[^\w.~-])\/home\/(${NAME})`, "g"),
   new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${NAME})`, "g"),
 ];
@@ -243,15 +249,15 @@ const HOME_IN_TEXT = [
 /**
  * Replaces each home directory in a text of the core (for example an error
  * that names the configured path of a CLI) with `~`, as `shortenHome` does
- * for a path. A full stop after the account name stays (the end of a
- * sentence). The core is meant to send safe texts. This only keeps the name
+ * for a path. The punctuation at the end of a sentence after the account
+ * name stays (`.`, `?`, `!`, `…`). The core is meant to send safe texts. This only keeps the name
  * of the user account out of a screenshot.
  */
 export function shortenHomePaths(text: string): string {
   let result = text;
   for (const pattern of HOME_IN_TEXT) {
     result = result.replace(pattern, (_match, before: string, name: string) => {
-      const stops = /\.+$/.exec(name)?.[0] ?? "";
+      const stops = /[.?!…]+$/.exec(name)?.[0] ?? "";
       return `${before}~${stops}`;
     });
   }

@@ -184,6 +184,26 @@ describe("providers", () => {
     // A full stop after the account name stays.
     expect(shortenHomePaths("at /Users/someone.")).toBe("at ~.");
     expect(shortenHomePaths("at /Users/someone/x.")).toBe("at ~/x.");
+    // The other punctuation of the end of a sentence also stays (issue #137).
+    expect(shortenHomePaths("Not found: /Users/someone?")).toBe("Not found: ~?");
+    expect(shortenHomePaths("Not found: /Users/someone!")).toBe("Not found: ~!");
+    expect(shortenHomePaths("at /Users/someone…")).toBe("at ~…");
+    // A closing character right after the account name (issue #137).
+    expect(shortenHomePaths("(/Users/someone)")).toBe("(~)");
+    expect(shortenHomePaths("[/Users/someone]")).toBe("[~]");
+    expect(shortenHomePaths('"/Users/someone",')).toBe('"~",');
+    expect(shortenHomePaths("{/home/someone}")).toBe("{~}");
+    expect(shortenHomePaths("</home/someone>")).toBe("<~>");
+    // The value of a query is not a part of the account name.
+    expect(shortenHomePaths("/home/someone=1&b")).toBe("~=1&b");
+    expect(shortenHomePaths("/home/someone&b")).toBe("~&b");
+    // /Users/Shared is not a home.
+    expect(shortenHomePaths("/Users/Shared/tool")).toBe("/Users/Shared/tool");
+    expect(shortenHomePaths("/Users/Shared")).toBe("/Users/Shared");
+    expect(shortenHomePaths("/Users/Sharedname/x")).toBe("~/x");
+    // macOS paths ignore case, and a home on another volume.
+    expect(shortenHomePaths("/users/someone/x")).toBe("~/x");
+    expect(shortenHomePaths("/Volumes/Data/Users/someone/x")).toBe("~/x");
     // An account name with a dot in it.
     expect(shortenHomePaths("/Users/first.last/x")).toBe("~/x");
     // Not after a letter, a digit, a dot, a tilde or a hyphen.
@@ -199,6 +219,9 @@ describe("providers", () => {
     expect(shortenHome("C:\\Users\\someone\\bin\\cli.exe")).toBe("~\\bin\\cli.exe");
     expect(shortenHome("/usr/local/bin/cli")).toBe("/usr/local/bin/cli");
     expect(shortenHome("/opt/Users/someone/cli")).toBe("/opt/Users/someone/cli");
+    expect(shortenHome("/Users/Shared/cli")).toBe("/Users/Shared/cli");
+    expect(shortenHome("/users/someone/cli")).toBe("~/cli");
+    expect(shortenHome("/Volumes/Data/Users/someone/cli")).toBe("~/cli");
   });
 });
 

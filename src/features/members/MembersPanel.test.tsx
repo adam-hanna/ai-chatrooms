@@ -488,9 +488,11 @@ describe("the error and Retry", () => {
     expect(busy.getAttribute("aria-disabled")).toBe("true");
     await settle(() => fireEvent.click(busy));
     expect(onRetry).toHaveBeenCalledTimes(1);
-    // The reply: the newest value is the one to wait on.
+    // The reply. A new value in `error` came while the call ran: the panel
+    // takes it as the result (it says "Error" again), and the card agrees and
+    // does not wait for another value (issue #137).
     await settle(() => reply.resolve());
-    expect(within(card("impl")).getByRole("button", { name: "Retrying… impl" })).toBeTruthy();
+    expect(within(card("impl")).getByRole("button", { name: "Retry impl" })).toBeTruthy();
   });
 
   test("Retry stays busy after the reply when the card renders again with the same member", async () => {
@@ -875,6 +877,10 @@ describe("announcements", () => {
     await settle(() => reply.resolve());
     expect(liveText()).toBe("impl: Error.");
     expect(liveElements()[0]).not.toBe(first);
+    // The screen reader hears "Error", and Retry is active again at once, not
+    // after the time limit (issue #137).
+    const button = within(card("impl")).getByRole("button", { name: "Retry impl" });
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
   });
 
   test("say nothing more after a Retry that the core rejects, or that starts the agent", async () => {

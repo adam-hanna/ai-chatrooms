@@ -118,7 +118,7 @@ function MemberRow(props: {
   member: MemberView;
   provider: ProviderStatus | undefined;
   activity: MemberActivity | undefined;
-  onRetry: (memberId: string) => Promise<void>;
+  onRetry: (memberId: string) => Promise<boolean>;
 }): JSX.Element {
   const { member } = props;
   if (isRemoved(member)) {
@@ -181,7 +181,7 @@ type RetryMark = { replied: boolean; errorAgain: boolean };
 function useStateAnnouncements(
   members: MemberView[],
   onRetry: (memberId: string) => Promise<void>,
-): { announcements: Announcement[]; retry: (memberId: string) => Promise<void> } {
+): { announcements: Announcement[]; retry: (memberId: string) => Promise<boolean> } {
   const previous = useRef<Map<string, MemberView> | null>(null);
   const marks = useRef(new Map<string, RetryMark>());
   const nextKey = useRef(0);
@@ -224,16 +224,18 @@ function useStateAnnouncements(
       }
       const mark = marks.current.get(memberId);
       if (mark === undefined) {
-        return;
+        return false;
       }
       const member = latest.current.find((item) => item.id === memberId);
       if (mark.errorAgain && member?.state === "error" && hasCard(member)) {
-        // The member went to `error` again before the reply.
+        // The member went to `error` again before the reply: the result has
+        // come. The card then does not wait for another value.
         marks.current.delete(memberId);
         announce([member]);
-      } else {
-        mark.replied = true;
+        return true;
       }
+      mark.replied = true;
+      return false;
     },
     [onRetry, announce],
   );

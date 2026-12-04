@@ -59,8 +59,9 @@ function joinPath(from: string, spec: string): string {
  * with no `${…}`). With `values`, a type-only import (`import type`,
  * `export type … from`) does not count: it has no effect at run time.
  *
- * Not found: `vi.importActual`, `vi.mock` factories, `import.meta.glob` and
- * an import path that is computed at run time.
+ * Also the path of `vi.mock`, `vi.doMock`, `vi.importActual` and
+ * `vi.importMock`, and each file that a relative `import.meta.glob` pattern
+ * matches. Not found: an import path that is computed at run time.
  */
 function importsOf(
   path: string,
@@ -70,7 +71,17 @@ function importsOf(
 ): string[] {
   const found: string[] = [];
   const source = values ? text.replace(/^\s*(?:import|export)\s+type\b[^;]*;/gm, "") : text;
-  for (const match of source.matchAll(/(?:from|import)\s*\(?\s*["'`](\.{1,2}\/[^"'`?$]+)["'`]/g)) {
+  const specs = [
+    ...source.matchAll(/(?:from|import)\s*\(?\s*["'`](\.{1,2}\/[^"'`?$]+)["'`]/g),
+    ...source.matchAll(
+      /\b(?:mock|doMock|importActual|importMock)\s*(?:<[^>]*>)?\(\s*["'`](\.{1,2}\/[^"'`?$]+)["'`]/g,
+    ),
+  ];
+  for (const pattern of globPatterns(source)) {
+    const matcher = globToRegExp(joinPath(path, pattern));
+    found.push(...Object.keys(files).filter((file) => matcher.test(file)));
+  }
+  for (const match of specs) {
     // Vite and tsc resolve `./x.js` to `./x.ts` (or `.tsx`).
     const base = joinPath(path, (match[1] ?? "").replace(/\.jsx?$/, ""));
     const hit = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]
@@ -81,6 +92,42 @@ function importsOf(
     }
   }
   return found;
+}
+
+/** The relative patterns of each `import.meta.glob` call (one string, or an array of strings). */
+function globPatterns(source: string): string[] {
+  const patterns: string[] = [];
+  for (const call of source.matchAll(
+    /import\.meta\.glob\s*(?:<[^>]*>)?\(\s*(\[[^\]]*\]|["'`][^"'`]*["'`])/g,
+  )) {
+    for (const literal of (call[1] ?? "").matchAll(/["'`](\.{1,2}\/[^"'`]+)["'`]/g)) {
+      patterns.push(literal[1] ?? "");
+    }
+  }
+  return patterns;
+}
+
+/** A glob pattern as a regular expression: `**` is any path, `*` any part of a name. */
+function globToRegExp(pattern: string): RegExp {
+  let out = "";
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern[index] ?? "";
+    if (char === "*" && pattern[index + 1] === "*") {
+      out += ".*";
+      index += pattern[index + 2] === "/" ? 2 : 1;
+    } else if (char === "*") {
+      out += "[^/]*";
+    } else if (char === "{") {
+      out += "(?:";
+    } else if (char === "}") {
+      out += ")";
+    } else if (char === ",") {
+      out += "|";
+    } else {
+      out += char.replace(/[.+?^$()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`^${out}$`);
 }
 
 /** Each file that `starts` reach through relative imports, the starts included. */
@@ -307,6 +354,29 @@ describe("the rules", () => {
     expect(clockWaits(files["/src/zz/pause.ts"] ?? "")).toEqual(["setTimeout("]);
   });
 
+  test("vi.mock, vi.importActual and import.meta.glob reach a helper (issue #137)", () => {
+    const files: Record<string, string> = {
+      "/src/main.tsx": "",
+      "/src/zz/mocked.ts": "",
+      "/src/zz/actual.ts": "",
+      "/src/zz/pause.ts": "",
+      "/src/zz/pages/one.ts": "",
+      "/src/zz/other.ts": "",
+      "/src/zz/a.test.ts": [
+        'vi.mock("./mocked", async () => ({}));',
+        'const real = await vi.importActual<typeof import("./x")>("./actual");',
+        'const all = import.meta.glob("./pau*.ts", { eager: true });',
+        'const deep = import.meta.glob(["./pages/**/*.ts"]);',
+      ].join("\n"),
+    };
+    expect([...testHelpers(files, [])].sort()).toEqual([
+      "/src/zz/actual.ts",
+      "/src/zz/mocked.ts",
+      "/src/zz/pages/one.ts",
+      "/src/zz/pause.ts",
+    ]);
+  });
+
   test("a .js ending, a template import() and a type-only import of the app (review round 2, P3-2)", () => {
     const files: Record<string, string> = {
       "/src/main.tsx": 'import type { Pause } from "./zz/pause";\nimport { App } from "./App";',
@@ -350,6 +420,15 @@ describe("the test files and the test helpers of the UI", () => {
       .filter(([path, text]) => renders(path, text) && !callsFailOnConsoleErrors(text))
       .map(([path]) => path);
     expect(missing).toEqual([]);
+  });
+
+  test("no module of the app imports Vitest or React Testing Library (a helper in the app)", () => {
+    const app = reach(["/src/main.tsx"], sources, true);
+    expect(app.size).toBeGreaterThan(5);
+    const leaking = [...app].filter((path) =>
+      /from\s+["'](vitest|@testing-library\/[\w-]+)["']/.test(sources[path] ?? ""),
+    );
+    expect(leaking).toEqual([]);
   });
 
   test("no test file and no helper waits on the real clock", () => {
