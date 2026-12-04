@@ -176,7 +176,19 @@ impl ProcessLog {
         )
         .fetch_all(&self.reader)
         .await?;
-        rows.iter().map(child_from_row).collect()
+        // A row that does not decode is skipped and logged, so that one bad
+        // row does not stop the startup sweep for each other row (#131).
+        Ok(rows
+            .iter()
+            .filter_map(|row| match child_from_row(row) {
+                Ok(child) => Some(child),
+                Err(error) => {
+                    let id = rows::get_text(row, "id").unwrap_or_default();
+                    tracing::warn!(%error, row = %id, "a child_processes row does not decode: skipped");
+                    None
+                }
+            })
+            .collect())
     }
 
     /// Writes the heartbeat time to `app_meta`.
@@ -314,6 +326,26 @@ mod tests {
         ] {
             assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn open_children_skips_a_row_that_does_not_decode() {
+        let (_dir, _store, log) = open().await;
+        let bad = log.record_spawning("member-1", "m1").await.unwrap();
+        let good = log.record_spawning("member-2", "m2").await.unwrap();
+        sqlx::query("UPDATE child_processes SET descendants_json = 'not json' WHERE id = ?")
+            .bind(&bad)
+            .execute(&log.writer)
+            .await
+            .unwrap();
+        let open: Vec<String> = log
+            .open_children()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(open, vec![good]);
     }
 
     #[tokio::test]
