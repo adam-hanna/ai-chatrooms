@@ -54,9 +54,10 @@
 //! - **Each claimed input is finished one time.** Each input that the hub
 //!   answered with a batch gets one `FinishInputs` that succeeds: `Done` for a
 //!   turn that ended `Completed` or `Interrupted`, a counted retry for a turn
-//!   that failed or whose process exited, and a retry that is not counted for
-//!   a login error, a shutdown, or a batch that the machine cannot run. A
-//!   failed `FinishInputs` is sent again.
+//!   that failed or whose process exited after the turn began (`TurnStarted`),
+//!   and a retry that is not counted for a login error, a shutdown, an exit
+//!   before the turn began (issue #150), or a batch that the machine cannot
+//!   run. A failed `FinishInputs` is sent again.
 //! - **No secret in a `Log` text or a `Debug` output** (design 4.2, issue
 //!   #127). They hold no message body, no agent text, no tool input and no
 //!   error text of a driver or a provider. IDs go through [`SafeId`], errors
@@ -1569,11 +1570,18 @@ impl Machine {
     }
 
     /// The process of the driver exited (design 7, PRD 8.6).
+    ///
+    /// The exit counts one attempt of the inputs of the open turn only when
+    /// the turn began (`TurnStarted`): the agent then got the input. A
+    /// prompt that the driver accepted just before its process exited never
+    /// ran, so its inputs return with no attempt counted (issue #150). The
+    /// restart bound still applies: each exit uses one automatic restart.
     fn on_exit(&mut self, code: Option<i32>, out: &mut Vec<Effect>) {
         self.exit_seen = None;
         self.launch = None;
         self.new_session = None;
-        self.abort_turn(StopReason::Failed, true, out);
+        let began = self.turn.as_ref().is_some_and(|turn| turn.begun);
+        self.abort_turn(StopReason::Failed, began, out);
         // `SetStatus` comes before `DropDriver` on each path: the shutdown of a
         // driver can take its full limit. `advance` and `launch` drop it.
         if self.restarting {
@@ -3862,6 +3870,8 @@ mod tests {
 
     #[test]
     fn an_exit_while_a_call_is_pending_waits_for_the_result() {
+        // No `TurnStarted` came: the agent never got the input, so the exit
+        // counts no attempt (issue #150).
         for (result, turn_id) in [
             (Ok(turn("t1")), Some(turn("t1"))),
             (Err(DriverError::Exited { code: None }), None),
@@ -3877,7 +3887,7 @@ mod tests {
                     Effect::FinishInputs {
                         inputs: vec![input(1)],
                         turn: turn_id,
-                        outcome: retry(true)
+                        outcome: retry(false)
                     },
                     Effect::SetStatus(status(MemberState::Starting)),
                     Effect::DropDriver,
@@ -3885,6 +3895,118 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// Issue #150: an exit counts an attempt only when the turn began.
+    #[test]
+    fn an_exit_counts_an_attempt_only_after_the_turn_began() {
+        let restart = || {
+            vec![
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0")),
+            ]
+        };
+        // The prompt returned, but the turn did not begin: no attempt.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        let mut expected = vec![Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: retry(false),
+        }];
+        expected.extend(restart());
+        assert_eq!(run(&mut m, exited()), expected);
+
+        // The driver refused the prompt with `Exited`: no attempt.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        let mut expected = vec![Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: None,
+            outcome: retry(false),
+        }];
+        expected.extend(restart());
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Prompted(input(1), Err(DriverError::Exited { code: Some(1) }))
+            ),
+            expected
+        );
+
+        // The turn began: one attempt, also when `TurnStarted` came before
+        // the result of `prompt`.
+        for started_first in [false, true] {
+            let mut m = idle_resumed();
+            run(&mut m, Input::Claimed(input(1), Some(batch())));
+            if started_first {
+                run(&mut m, started("t1"));
+                run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+            } else {
+                run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+                run(&mut m, started("t1"));
+            }
+            let mut expected = vec![
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Failed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: retry(true),
+                },
+            ];
+            expected.extend(restart());
+            assert_eq!(run(&mut m, exited()), expected, "{started_first}");
+        }
+    }
+
+    /// Issue #150: a driver that always exits before the turn begins costs
+    /// no attempt, and the restart bound still ends the loop in `error`.
+    #[test]
+    fn a_driver_that_always_exits_before_the_turn_begins_ends_in_error() {
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        let mut prompts = 0;
+        loop {
+            let effects = run(&mut m, Input::Claimed(claim.clone(), Some(batch())));
+            let Some(Effect::Prompt(prompt, _)) = effects.last().cloned() else {
+                panic!("no prompt: {effects:?}");
+            };
+            prompts += 1;
+            let effects = run(
+                &mut m,
+                Input::Prompted(prompt.clone(), Err(DriverError::Exited { code: Some(1) })),
+            );
+            assert_eq!(
+                effects[0],
+                Effect::FinishInputs {
+                    inputs: vec![prompt],
+                    turn: None,
+                    outcome: retry(false),
+                },
+                "an exit before the turn counts no attempt"
+            );
+            if m.state() == MemberState::Error {
+                assert_eq!(error_status(&effects, 1), MemberErrorKind::ProcessExited);
+                break;
+            }
+            assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            claim = next;
+            assert!(
+                prompts <= MAX_RESTARTS_WITHOUT_PROGRESS,
+                "no end of the loop"
+            );
+        }
+        assert_eq!(prompts, MAX_RESTARTS_WITHOUT_PROGRESS + 1);
     }
 
     #[test]
@@ -4445,6 +4567,9 @@ mod tests {
         enum Cause {
             Completed(StopReason),
             Exited,
+            /// `Prompted(_, Err(Exited))`: the driver refused the prompt
+            /// because its process exited.
+            PromptExited,
             CallResult,
             LoginEvent,
             Claimed,
@@ -4527,6 +4652,7 @@ mod tests {
                         Cause::Completed(*stop)
                     }
                     Input::Driver(DriverEvent::Exited { .. }) => Cause::Exited,
+                    Input::Prompted(_, Err(DriverError::Exited { .. })) => Cause::PromptExited,
                     Input::Driver(DriverEvent::Error {
                         kind: ErrorKind::LoginNeeded,
                         ..
@@ -4667,9 +4793,23 @@ mod tests {
                         self.claims.push(id.clone());
                     }
                     Effect::FinishInputs {
-                        inputs, outcome, ..
+                        inputs,
+                        outcome,
+                        turn,
                     } => {
                         assert!(!inputs.is_empty());
+                        // Issue #150: at an exit, an attempt counts only
+                        // when the turn began.
+                        let began = turn.as_ref().is_some_and(|turn| self.begun.contains(turn));
+                        if matches!(cause, Cause::Exited | Cause::PromptExited) {
+                            assert_eq!(
+                                *outcome,
+                                InputOutcome::Retry {
+                                    count_attempt: began
+                                },
+                                "an exit counts an attempt only after TurnStarted"
+                            );
+                        }
                         for id in inputs {
                             let n = self.finished.entry(id.clone()).or_default();
                             *n += 1;
@@ -4697,6 +4837,7 @@ mod tests {
                                             cause,
                                             Cause::Completed(StopReason::Failed)
                                                 | Cause::Exited
+                                                | Cause::PromptExited
                                                 | Cause::CallResult
                                         ),
                                         "a counted retry from {cause:?}"
@@ -4712,6 +4853,8 @@ mod tests {
                                                 | Cause::LoginEvent
                                                 | Cause::CallResult
                                                 | Cause::Claimed
+                                                | Cause::Exited
+                                                | Cause::PromptExited
                                         ),
                                         "a retry with no count from {cause:?}"
                                     );
