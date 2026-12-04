@@ -19,9 +19,11 @@
 //! - After `shutdown` returns, the driver sends no event.
 //!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
-//! while a turn runs (it also panics, as design 9 says), a call after
-//! `Exited`, a call after `shutdown`, and a call other than `shutdown` after
-//! the future of an earlier call was dropped. [`FakeControl::violations`]
+//! while a turn runs (it also panics, as design 9 says), a call after a call
+//! returned `DriverError::Exited`, a call after `shutdown`, and a call other
+//! than `shutdown` after the future of an earlier call was dropped. A call
+//! after the exit and before the supervisor can read `Exited` is correct: it
+//! gets `DriverError::Exited` and is no violation. [`FakeControl::violations`]
 //! lists them, so that a test sees a panic in a task that it does not join.
 //!
 //! # Scripts and member IDs
@@ -144,7 +146,10 @@ pub struct FakeTurn {
     pub steps: Vec<FakeStep>,
     /// `prompt` sends this many `TextDelta` events after `TurnStarted` and
     /// before it returns. With more than 256, a supervisor that does not read
-    /// events while `prompt` is pending blocks.
+    /// events while `prompt` is pending blocks. Each event of the driver goes
+    /// out under one lock, so `interrupt` and `shutdown` then block too: a
+    /// test that hangs in these calls has a supervisor that does not read
+    /// its events.
     pub deltas_before_return: usize,
     /// `prompt` returns `DriverError::Protocol` and starts no turn
     /// (`docs/design.md`, section 7, "`prompt` returns an error").
@@ -406,6 +411,7 @@ impl DriverFactory for FakeProvider {
             first_turn_due: false,
             in_call: false,
             abandoned: false,
+            saw_exited: false,
         }))
     }
 }
@@ -718,7 +724,12 @@ impl Live {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     let _order = self.send_lock.lock().await;
-                    self.deliver(DriverEvent::Exited { code }).await;
+                    // `shutdown` takes the same lock. After it returned, the
+                    // driver sends nothing, also not this `Exited`.
+                    let closed = self.lock().closed;
+                    if !closed {
+                        self.deliver(DriverEvent::Exited { code }).await;
+                    }
                 });
             }
             Err(_) => tracing::warn!("FakeControl::exit with no tokio runtime: no Exited event"),
@@ -739,6 +750,9 @@ struct FakeDriver {
     in_call: bool,
     /// The future of a call was dropped. Only `shutdown` is valid now.
     abandoned: bool,
+    /// A call returned `DriverError::Exited`: the supervisor knows of the
+    /// exit. A call after that, other than `shutdown`, is a violation.
+    saw_exited: bool,
 }
 
 impl FakeDriver {
@@ -759,10 +773,13 @@ impl FakeDriver {
             let state = self.live.lock();
             (state.exited.is_some(), state.closed)
         };
+        // A call after the exit and before the supervisor can know of it (the
+        // `Exited` event can still be in the channel) is correct: it gets
+        // `DriverError::Exited`. Only a call after such an error is wrong.
         let problem = if self.abandoned {
             Some("after a dropped call future (only shutdown is valid)")
-        } else if exited {
-            Some("after Exited (drop the driver)")
+        } else if exited && self.saw_exited {
+            Some("after a call returned Exited (drop the driver)")
         } else if closed {
             Some("after shutdown")
         } else {
@@ -779,9 +796,10 @@ impl FakeDriver {
     }
 
     /// Fails after `Exited` and after `shutdown`.
-    fn check_alive(&self) -> DriverResult<()> {
+    fn check_alive(&mut self) -> DriverResult<()> {
         let state = self.live.lock();
         if let Some(code) = state.exited {
+            self.saw_exited = true;
             return Err(DriverError::Exited { code });
         }
         if state.closed {
@@ -887,6 +905,7 @@ impl FakeDriver {
                 if self.live.mark_exited(code, None) {
                     self.live.deliver(DriverEvent::Exited { code }).await;
                 }
+                self.saw_exited = true;
                 Err(DriverError::Exited { code })
             }
         }
@@ -947,7 +966,12 @@ impl FakeDriver {
                 break;
             }
         }
+        // The task waits for `go`, so that it cannot end its turn before its
+        // abort handle is stored. Thus a turn that is not ours here was ended
+        // by an exit, and only then is the task aborted (it has sent nothing).
+        let (go, wait_for_go) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(run_turn(
+            wait_for_go,
             Arc::clone(&self.shared),
             Arc::clone(&self.live),
             self.member.clone(),
@@ -955,10 +979,20 @@ impl FakeDriver {
             turn_id.clone(),
             turn.steps,
         ));
-        let mut state = self.live.lock();
-        match state.turn.as_mut() {
-            Some(running) if running.id == turn_id => running.task = Some(task.abort_handle()),
-            _ => task.abort(),
+        let ours = {
+            let mut state = self.live.lock();
+            match state.turn.as_mut() {
+                Some(running) if running.id == turn_id => {
+                    running.task = Some(task.abort_handle());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if ours {
+            let _ = go.send(());
+        } else {
+            task.abort();
         }
         Ok(turn_id)
     }
@@ -1085,6 +1119,7 @@ impl AgentDriver for FakeDriver {
 /// `TurnCompleted`, or with `Exited` for an `Exit` step. It stops when an
 /// interrupt, an exit or a shutdown ended the turn first.
 async fn run_turn(
+    go: tokio::sync::oneshot::Receiver<()>,
     shared: Arc<Shared>,
     live: Arc<Live>,
     member: MemberId,
@@ -1092,6 +1127,9 @@ async fn run_turn(
     turn_id: TurnId,
     steps: Vec<FakeStep>,
 ) {
+    if go.await.is_err() {
+        return;
+    }
     let gate = SendGate::Turn(&turn_id);
     let mut steps = steps.into_iter().enumerate();
     let mut stop = StopReason::Completed;

@@ -190,6 +190,11 @@ pub struct PostReceipt {
     /// The names of the members that get a turn. Empty when nobody does. The
     /// bus tool `send` returns these names as `delivered_to`.
     pub delivered_to: Vec<String>,
+    /// True when `to` names the human. The human gets no delivery and no
+    /// turn, and is never in `delivered_to`, but sees the message in the
+    /// room. The bus tool `send` returns it as `to_human`
+    /// (`docs/design.md`, section 5.2).
+    pub to_human: bool,
 }
 
 /// The kind of an [`ActivityEvent`].
