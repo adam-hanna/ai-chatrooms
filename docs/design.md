@@ -1148,6 +1148,17 @@ This is from `docs/drivers.md`, "One tested answer for each row of PRD 6.2". The
 | Check before `SessionReady` | The `mcp_status` control reply: `room` is connected and is the only server | The started servers: only `room` |
 | Other | `ENABLE_TOOL_SEARCH=false` in `extra_env`. A different flag follows each variadic flag. | Remove the token from each error text about the bus server. |
 
+The Claude driver (issue #66) adds these rules to section 2.2:
+
+- **Launch files.** For each process the driver makes a new directory with mode 0700 in `scratch_dir` (`process::platform::create_private_dir`). It writes the MCP configuration file and the instruction text in it, each with mode 0600 from the moment it exists (`process::platform::write_private_file`, `O_CREAT | O_EXCL`). The instruction text goes in `--append-system-prompt-file`, so that no argument holds it. The directory is removed when the process exits, at `shutdown` and at the drop of the driver. `--append-system-prompt-file` is in `undeclared_flags`: `--help` of 2.1.335 names it only in the text of `--bare`.
+- **Start checks, in this order.** `initialize`: the route (`account`), then the model list, then the model and the effort of `LaunchConfig` against the list (`InvalidConfig`; with no model, the effort must be a level of the default row). `mcp_status`: no other server (`McpIsolation`), then the bus `connected` (`BusConnection`). While the bus is `pending`, the driver asks again for at most `Limits::bus_connect`. Then `SessionReady`. Each wait has a limit (`Limits`, `DriverError::Timeout`).
+- **A failed `start` or `resume`** sends no event (also no `Exited`), stops the process with its limit, removes the launch files and closes the driver: each later call but `shutdown` returns `NoSession`. A resume that exits with `No conversation found with session ID` on stderr is `UnknownSession`. A non-UUID ID for `resume` is `UnknownSession` with no process.
+- **The end of a process with a running turn** gives `Error`, `TurnCompleted { Failed }` with the input of the turn, then `Exited`. An exit with no turn and a stderr line gives `Error`, then `Exited`.
+- **The time limit of a turn.** When a turn gives no stdout line for `Limits::turn_stall` (20 min), the driver sends `Error` and stops the process. A lost `result` line thus ends the turn.
+- **Checks of each `system/init`.** Another session ID, a route signal that is not the subscription login, or an MCP server other than the bus gives `Error` and a stop of the process. The restart runs the start checks again.
+- **`list_models` with no session** starts a short process with no session flag, sends only `initialize`, and stops it. After a start it returns the list of the `initialize` reply.
+- **No turn input starts with `/`** (`DriverError::Protocol`): the CLI runs such an input as a slash command.
+
 ## 6. Environment and CLI discovery (`cli_env/`)
 
 One module gives each agent process its environment and its executable. It holds the results of #32 and #33 (`docs/drivers.md`, "What the product must do").

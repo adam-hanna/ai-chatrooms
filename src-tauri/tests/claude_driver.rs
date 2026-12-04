@@ -1,0 +1,1468 @@
+//! Tests of the Claude Code driver process part (issue #66): `launch.rs`,
+//! `factory.rs` and `driver.rs`.
+//!
+//! No test starts the real `claude` CLI. The process tests start the fake CLI
+//! `tests/fake_cli/claude/claude`, a POSIX shell script that checks its own
+//! arguments and environment and replays the recorded lines of
+//! `tests/fixtures/claude-2.1.335/`. `FAKE_CLAUDE_SCENARIO` in the agent
+//! environment selects its behaviour (`tests/fake_cli/claude/README.md`).
+//!
+//! Each test starts at most a few processes, one after the other, and only
+//! checks the processes that its own `ProcessManager` started.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ai_chatrooms::cli_env::AgentEnv;
+use ai_chatrooms::drivers::claude::driver::Limits;
+use ai_chatrooms::drivers::claude::factory::{self, new_factory, new_factory_with_limits};
+use ai_chatrooms::drivers::claude::launch::{
+    self, FLAGS, LaunchFiles, SessionArg, mcp_config_json, write_launch_files,
+};
+use ai_chatrooms::drivers::claude::parser::{Parsed, StreamParser, models_from_initialize};
+use ai_chatrooms::drivers::claude::protocol::user_message;
+use ai_chatrooms::drivers::{
+    AgentDriver, BusUrl, CredentialState, DriverContext, DriverError, DriverEvent, DriverFactory,
+    EVENT_CHANNEL_CAPACITY, ErrorKind, LaunchConfig, StartCheck, StopReason, TurnInput,
+};
+use ai_chatrooms::model::{
+    Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId, TurnId,
+};
+use ai_chatrooms::process::platform::{self, IdentityCheck};
+use ai_chatrooms::process::{ProcessIdentity, ProcessManager};
+use ai_chatrooms::store::{DATABASE_FILE, Store};
+use tokio::sync::mpsc;
+
+/// The token of the bus URL of each test. Each check for a leak searches it.
+const TOKEN: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
+
+/// The instruction text of each test. It must never be an argument or be
+/// logged.
+const INSTRUCTIONS: &str = "INSTRUCTION-TEXT: you are the reviewer in the room.";
+
+/// The e-mail address that the fake puts in the `initialize` reply.
+const EMAIL: &str = "fake.user@example.com";
+
+/// The longest wait of a test for one event or one exit. A test with this
+/// wait fails instead of hanging.
+const WAIT: Duration = Duration::from_secs(20);
+
+fn bus_url() -> String {
+    format!("http://127.0.0.1:4100/mcp/{TOKEN}")
+}
+
+fn fake_cli() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_cli")
+        .join("claude")
+        .join("claude")
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("claude-2.1.335")
+}
+
+fn member() -> MemberId {
+    MemberId::from("member-1")
+}
+
+fn cfg(cwd: &Path) -> LaunchConfig {
+    LaunchConfig {
+        launch_env: LaunchEnv::Native,
+        cwd: cwd.to_path_buf(),
+        model: None,
+        effort: None,
+        instructions: INSTRUCTIONS.to_owned(),
+        bus_url: BusUrl::new(bus_url()),
+        permission_preset: PermissionPreset::FullAuto,
+    }
+}
+
+fn input(id: &str, text: &str) -> TurnInput {
+    TurnInput {
+        id: InputId::from(id),
+        text: text.to_owned(),
+    }
+}
+
+/// One test: a temporary directory, a process manager with no watchdog, and
+/// the paths of the fake.
+struct Rig {
+    dir: tempfile::TempDir,
+    manager: Arc<ProcessManager>,
+    _store: Store,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+        Self {
+            dir,
+            manager,
+            _store: store,
+        }
+    }
+
+    fn scratch(&self) -> PathBuf {
+        self.dir.path().join("scratch")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    fn record(&self) -> PathBuf {
+        self.dir.path().join("record.txt")
+    }
+
+    fn env(&self, scenario: &str) -> Arc<AgentEnv> {
+        self.env_with(scenario, &[])
+    }
+
+    fn env_with(&self, scenario: &str, extra: &[(&str, &str)]) -> Arc<AgentEnv> {
+        let mut vars = BTreeMap::new();
+        vars.insert(OsString::from("PATH"), OsString::from("/usr/bin:/bin"));
+        vars.insert(
+            OsString::from("FAKE_CLAUDE_SCENARIO"),
+            OsString::from(scenario),
+        );
+        vars.insert(
+            OsString::from("FAKE_CLAUDE_RECORD"),
+            self.record().into_os_string(),
+        );
+        for (name, value) in extra {
+            vars.insert(OsString::from(name), OsString::from(value));
+        }
+        Arc::new(AgentEnv::from_vars(vars))
+    }
+
+    async fn driver(&self, scenario: &str) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+        self.driver_with(new_factory(), scenario, EVENT_CHANNEL_CAPACITY)
+            .await
+    }
+
+    async fn driver_with(
+        &self,
+        factory: Arc<dyn DriverFactory>,
+        scenario: &str,
+        capacity: usize,
+    ) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+        let (events, receiver) = mpsc::channel(capacity);
+        let driver = factory
+            .create(DriverContext {
+                member: member(),
+                executable: fake_cli(),
+                env: self.env(scenario),
+                spawner: Arc::clone(&self.manager) as _,
+                scratch_dir: self.scratch(),
+                events,
+            })
+            .await
+            .unwrap();
+        (driver, receiver)
+    }
+
+    /// The lines of the record of the fake.
+    fn recorded(&self) -> Vec<String> {
+        std::fs::read_to_string(self.record())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The stdin lines that the fake read.
+    fn stdin_lines(&self) -> Vec<String> {
+        self.recorded()
+            .into_iter()
+            .filter_map(|line| line.strip_prefix("IN ").map(str::to_owned))
+            .collect()
+    }
+
+    /// The failed checks of the fake. Each test asserts that none failed.
+    fn fake_failures(&self) -> Vec<String> {
+        self.recorded()
+            .into_iter()
+            .filter(|line| line.starts_with("FAIL "))
+            .collect()
+    }
+
+    /// The identity of the one live child of this test.
+    fn live_child(&self) -> ProcessIdentity {
+        let live = self.manager.live_children();
+        assert_eq!(live.len(), 1, "{live:?}");
+        live[0].leader
+    }
+
+    /// The entries of the scratch directory: the launch directories.
+    fn launch_dirs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.scratch())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+}
+
+/// Waits until the process is gone, with a limit.
+async fn assert_gone(identity: ProcessIdentity) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while platform::check(&identity) == IdentityCheck::Same {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the process {} is still alive",
+            identity.pid
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn next(events: &mut mpsc::Receiver<DriverEvent>) -> DriverEvent {
+    tokio::time::timeout(WAIT, events.recv())
+        .await
+        .expect("an event in time")
+        .expect("the channel is open")
+}
+
+/// Reads events until `last` matches one, and returns them all.
+async fn until(
+    events: &mut mpsc::Receiver<DriverEvent>,
+    last: impl Fn(&DriverEvent) -> bool,
+) -> Vec<DriverEvent> {
+    let mut out = Vec::new();
+    loop {
+        let event = next(events).await;
+        let done = last(&event);
+        out.push(event);
+        if done {
+            return out;
+        }
+    }
+}
+
+/// No event arrives in a short time.
+async fn assert_quiet(events: &mut mpsc::Receiver<DriverEvent>) {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let more = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+    assert!(
+        !matches!(more, Ok(Some(_))),
+        "an unexpected event: {more:?}"
+    );
+}
+
+fn is_exited(event: &DriverEvent) -> bool {
+    matches!(event, DriverEvent::Exited { .. })
+}
+
+fn is_turn_end(event: &DriverEvent) -> bool {
+    matches!(event, DriverEvent::TurnCompleted { .. })
+}
+
+/// The events that the parser gives for the recorded turn, with the session
+/// ID of the driver: the expected events of a replayed turn.
+fn expected_turn(file: &Path, session: &SessionId, input: &InputId) -> Vec<DriverEvent> {
+    let text = std::fs::read_to_string(file).unwrap();
+    let recorded = text
+        .lines()
+        .next()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|value| value["session_id"].as_str().map(str::to_owned))
+        .unwrap();
+    let mut parser = StreamParser::new();
+    let turn_id = parser.on_prompt(input).unwrap();
+    let mut events = vec![DriverEvent::TurnStarted { turn_id }];
+    for line in text.lines() {
+        for parsed in parser.on_line(&line.replace(&recorded, session.as_str())) {
+            if let Parsed::Event(event) = parsed {
+                events.push(event);
+            }
+        }
+    }
+    events
+}
+
+/// Replaces each turn ID with one value, so that two runs compare.
+fn normalized(events: &[DriverEvent]) -> Vec<DriverEvent> {
+    let fixed = TurnId::from("turn");
+    events
+        .iter()
+        .cloned()
+        .map(|event| match event {
+            DriverEvent::TurnStarted { .. } => DriverEvent::TurnStarted {
+                turn_id: fixed.clone(),
+            },
+            DriverEvent::TurnCompleted { stop, inputs, .. } => DriverEvent::TurnCompleted {
+                turn_id: fixed.clone(),
+                stop,
+                inputs,
+            },
+            other => other,
+        })
+        .collect()
+}
+
+/// Starts a session and reads its `SessionReady`.
+async fn started(
+    rig: &Rig,
+    scenario: &str,
+) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>, SessionId) {
+    let (mut driver, mut events) = rig.driver(scenario).await;
+    let id = driver.start(&cfg(&rig.work())).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            session_id: id.clone(),
+            route: Route::Subscription
+        }
+    );
+    (driver, events, id)
+}
+
+// ---------------------------------------------------------------------------
+// launch.rs
+// ---------------------------------------------------------------------------
+
+fn files() -> LaunchFiles {
+    LaunchFiles {
+        mcp_config: PathBuf::from("/scratch/launch/mcp.json"),
+        instructions: PathBuf::from("/scratch/launch/instructions.txt"),
+    }
+}
+
+fn strings(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_str().unwrap().to_owned())
+        .collect()
+}
+
+const SESSION: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+#[test]
+fn launch_gives_the_exact_arguments_of_a_start_and_of_a_resume() {
+    let id = SessionId::from(SESSION);
+    let mut config = cfg(Path::new("/repo"));
+    let start = launch::launch(&config, SessionArg::New(&id), &files()).unwrap();
+    let common_head = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ];
+    let common_tail = [
+        "--strict-mcp-config",
+        "--mcp-config",
+        "/scratch/launch/mcp.json",
+        "--allowedTools",
+        "mcp__room",
+        "--append-system-prompt-file",
+        "/scratch/launch/instructions.txt",
+        "--permission-mode",
+        "bypassPermissions",
+    ];
+    let expected = |session: [&str; 2], extra: &[&str]| -> Vec<String> {
+        common_head
+            .iter()
+            .chain(session.iter())
+            .chain(common_tail.iter())
+            .chain(extra.iter())
+            .map(|text| (*text).to_owned())
+            .collect()
+    };
+    assert_eq!(
+        strings(&start.args),
+        expected(["--session-id", SESSION], &[])
+    );
+    assert_eq!(
+        start.extra_env,
+        vec![("ENABLE_TOOL_SEARCH".to_owned(), "false".to_owned())]
+    );
+
+    config.model = Some("model-x".to_owned());
+    config.effort = Some(Effort::Max);
+    let resume = launch::launch(&config, SessionArg::Resume(&id), &files()).unwrap();
+    assert_eq!(
+        strings(&resume.args),
+        expected(
+            ["--resume", SESSION],
+            &["--model", "model-x", "--effort", "max"]
+        )
+    );
+}
+
+#[test]
+fn launch_never_passes_bare_plan_the_url_or_the_instructions() {
+    let id = SessionId::from(SESSION);
+    let mut config = cfg(Path::new("/repo"));
+    config.model = Some("model-x".to_owned());
+    config.effort = Some(Effort::Low);
+    for session in [SessionArg::New(&id), SessionArg::Resume(&id)] {
+        let args = strings(&launch::launch(&config, session, &files()).unwrap().args);
+        assert!(!args.iter().any(|arg| arg == "--bare"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "plan"), "{args:?}");
+        for arg in &args {
+            assert!(!arg.contains(TOKEN), "{arg}");
+            assert!(!arg.contains("127.0.0.1"), "{arg}");
+            assert!(!arg.contains("INSTRUCTION-TEXT"), "{arg}");
+        }
+        // A different flag follows each variadic flag.
+        for variadic in ["--mcp-config", "--allowedTools"] {
+            let at = args.iter().position(|arg| arg == variadic).unwrap();
+            let after = args.get(at + 2).expect("an argument after the value");
+            assert!(after.starts_with("--") && after != variadic, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn launch_refuses_other_presets_and_bad_values() {
+    let id = SessionId::from(SESSION);
+    let mut config = cfg(Path::new("/repo"));
+    for preset in [PermissionPreset::Ask, PermissionPreset::EditWorktree] {
+        config.permission_preset = preset;
+        assert!(matches!(
+            launch::launch(&config, SessionArg::New(&id), &files()),
+            Err(DriverError::Unsupported(_))
+        ));
+    }
+    config.permission_preset = PermissionPreset::FullAuto;
+    config.model = Some("--bare".to_owned());
+    assert!(matches!(
+        launch::launch(&config, SessionArg::New(&id), &files()),
+        Err(DriverError::InvalidConfig(_))
+    ));
+    config.model = None;
+    let bad = SessionId::from("--bare");
+    assert!(matches!(
+        launch::launch(&config, SessionArg::Resume(&bad), &files()),
+        Err(DriverError::UnknownSession(_))
+    ));
+    assert!(matches!(
+        launch::launch(&config, SessionArg::New(&bad), &files()),
+        Err(DriverError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn the_launch_files_are_private_and_hold_the_content_of_design_5_4() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch_dir = dir.path().join("launch");
+    let config = cfg(Path::new("/repo"));
+    let files = write_launch_files(&launch_dir, &config).unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&launch_dir), 0o700);
+    assert_eq!(mode(&files.mcp_config), 0o600);
+    assert_eq!(mode(&files.instructions), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(&files.mcp_config).unwrap(),
+        format!(
+            r#"{{"mcpServers":{{"room":{{"type":"http","url":"{}"}}}}}}"#,
+            bus_url()
+        )
+    );
+    assert_eq!(
+        mcp_config_json(&config),
+        std::fs::read_to_string(&files.mcp_config).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&files.instructions).unwrap(),
+        INSTRUCTIONS
+    );
+    // The directory must be new: an existing directory or file is refused.
+    assert!(write_launch_files(&launch_dir, &config).is_err());
+}
+
+#[test]
+fn the_required_flags_are_the_flags_that_launch_passes() {
+    let id = SessionId::from(SESSION);
+    let mut config = cfg(Path::new("/repo"));
+    config.model = Some("model-x".to_owned());
+    config.effort = Some(Effort::High);
+    let mut passed: Vec<String> = Vec::new();
+    for session in [SessionArg::New(&id), SessionArg::Resume(&id)] {
+        for arg in strings(&launch::launch(&config, session, &files()).unwrap().args) {
+            if arg.starts_with('-') && !passed.contains(&arg) {
+                passed.push(arg);
+            }
+        }
+    }
+    let descriptor = factory::descriptor();
+    for flag in &passed {
+        assert!(
+            descriptor.required_flags.contains(&flag.as_str()),
+            "{flag} is not in required_flags"
+        );
+    }
+    for flag in descriptor.required_flags {
+        assert!(
+            passed.iter().any(|arg| arg == flag),
+            "{flag} is never passed"
+        );
+    }
+    assert_eq!(descriptor.required_flags, FLAGS);
+}
+
+/// The flags of `required` that `help_text` does not declare as a whole
+/// word, without `undeclared`. A copy of `cli_env::missing_flags` of PR #85,
+/// which is not merged: the wave 0 stub reports each flag as missing.
+fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) -> Vec<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let declares = |flag: &str| {
+        help_text.match_indices(flag).any(|(at, _)| {
+            let before = help_text[..at].chars().next_back();
+            let after = help_text[at + flag.len()..].chars().next();
+            !before.is_some_and(word) && !after.is_some_and(word)
+        })
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for flag in required {
+        if undeclared.contains(flag) || declares(flag) || missing.iter().any(|m| m == flag) {
+            continue;
+        }
+        missing.push((*flag).to_owned());
+    }
+    missing
+}
+
+#[test]
+fn the_help_text_of_2_1_335_declares_each_required_flag() {
+    let help = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_cli/claude/help-2.1.335.txt"),
+    )
+    .unwrap();
+    let descriptor = factory::descriptor();
+    assert_eq!(
+        missing_flags(
+            &help,
+            descriptor.required_flags,
+            descriptor.undeclared_flags
+        ),
+        Vec::<String>::new()
+    );
+    // The check itself finds a missing flag, and `--print` does not declare
+    // `-p`.
+    assert_eq!(missing_flags("  --print  ", &["-p"], &[]), ["-p"]);
+    assert_eq!(
+        missing_flags(&help, &["--no-such-flag"], &[]),
+        ["--no-such-flag"]
+    );
+}
+
+#[test]
+fn no_descriptor_lists_a_login_directory_as_a_route_variable() {
+    let descriptors = [
+        ai_chatrooms::drivers::claude::factory::new_factory()
+            .descriptor()
+            .clone(),
+        ai_chatrooms::drivers::codex::factory::new_factory()
+            .descriptor()
+            .clone(),
+    ];
+    for descriptor in descriptors {
+        for keep in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+            assert!(
+                !descriptor.route_variables.contains(&keep),
+                "{} lists {keep}",
+                descriptor.id
+            );
+        }
+        // A descriptor with required flags needs help arguments (PR #85).
+        if !descriptor.required_flags.is_empty() {
+            assert!(!descriptor.help_args.is_empty(), "{}", descriptor.id);
+        }
+    }
+    let claude = factory::descriptor();
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        assert!(claude.route_variables.contains(&name), "{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// factory.rs: the credential check
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn credential_state_reads_the_json_of_auth_status() {
+    let rig = Rig::new().await;
+    let factory = new_factory();
+    let cases: &[(&str, &str, CredentialState)] = &[
+        (
+            r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"<plan>","email":"fake.user@example.com"}"#,
+            "0",
+            CredentialState::Subscription,
+        ),
+        (
+            r#"{"loggedIn":false,"authMethod":"none","loginExpiresAt":null}"#,
+            "1",
+            CredentialState::LoginNeeded,
+        ),
+        (
+            r#"{"loggedIn":false,"authMethod":"none","loginExpiresAt":null}"#,
+            "0",
+            CredentialState::LoginNeeded,
+        ),
+        (
+            r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            "0",
+            CredentialState::ApiKey,
+        ),
+        ("Logged in as somebody", "0", CredentialState::Unknown),
+    ];
+    for (json, code, state) in cases {
+        let env = rig.env_with(
+            "normal",
+            &[
+                ("FAKE_CLAUDE_AUTH_JSON", json),
+                ("FAKE_CLAUDE_AUTH_CODE", code),
+            ],
+        );
+        assert_eq!(
+            factory.credential_state(&fake_cli(), &env).await,
+            *state,
+            "{json} {code}"
+        );
+    }
+    // A CLI that cannot start is `Unknown`.
+    assert_eq!(
+        factory
+            .credential_state(Path::new("/nonexistent/claude"), &rig.env("normal"))
+            .await,
+        CredentialState::Unknown
+    );
+}
+
+// ---------------------------------------------------------------------------
+// driver.rs: start and resume
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, id) = started(&rig, "normal").await;
+    let lines = rig.stdin_lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains(r#""subtype":"initialize""#), "{lines:?}");
+    assert!(lines[1].contains(r#""subtype":"mcp_status""#), "{lines:?}");
+    let args = rig
+        .recorded()
+        .into_iter()
+        .find(|line| line.starts_with("ARGS "))
+        .unwrap();
+    assert!(args.contains(&format!("--session-id {id}")), "{args}");
+    // The fake read the bus URL from the file.
+    assert!(
+        rig.recorded()
+            .iter()
+            .any(|line| line.starts_with("MCP ") && line.contains(TOKEN))
+    );
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+    // The model list comes from the `initialize` reply.
+    let reply: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(fixtures().join("turn-control/initialize/stdout.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let models = models_from_initialize(&reply["response"]["response"]).unwrap();
+    assert_eq!(driver.list_models().await.unwrap(), models);
+    let capabilities = driver.capabilities();
+    assert!(capabilities.resume && capabilities.reports_context_usage);
+    assert!(!capabilities.steer && !capabilities.compact && !capabilities.permission_requests);
+    assert_quiet(&mut events).await;
+    let child = rig.live_child();
+    driver.shutdown().await.unwrap();
+    assert_gone(child).await;
+    assert!(rig.launch_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn start_with_a_model_of_the_list_passes_it() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("normal").await;
+    let reply: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(fixtures().join("turn-control/initialize/stdout.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let models = models_from_initialize(&reply["response"]["response"]).unwrap();
+    let model = models
+        .iter()
+        .find(|m| !m.effort_levels.is_empty() && !m.is_default)
+        .unwrap();
+    let mut config = cfg(&rig.work());
+    config.model = Some(model.id.clone());
+    config.effort = Some(model.effort_levels[0]);
+    driver.start(&config).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let args = rig
+        .recorded()
+        .into_iter()
+        .find(|l| l.starts_with("ARGS "))
+        .unwrap();
+    assert!(args.contains(&format!("--model {}", model.id)), "{args}");
+    driver.shutdown().await.unwrap();
+}
+
+/// Each failed start check gives its error, sends no event, stops the
+/// process and removes the launch files.
+#[tokio::test]
+async fn each_failed_start_check_gives_its_error_and_leaves_nothing() {
+    let rig = Rig::new().await;
+    type Check = fn(&DriverError) -> bool;
+    let cases: &[(&str, Check)] = &[
+        ("route_api_key", |e| {
+            matches!(
+                e,
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    ..
+                }
+            )
+        }),
+        ("route_bedrock", |e| {
+            matches!(
+                e,
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    ..
+                }
+            )
+        }),
+        ("no_credential", |e| {
+            matches!(e, DriverError::LoginNeeded(_))
+        }),
+        ("bus_failed", |e| {
+            matches!(
+                e,
+                DriverError::StartCheck {
+                    check: StartCheck::BusConnection,
+                    ..
+                }
+            )
+        }),
+        ("isolation", |e| {
+            matches!(
+                e,
+                DriverError::StartCheck {
+                    check: StartCheck::McpIsolation,
+                    ..
+                }
+            )
+        }),
+        ("control_error", |e| matches!(e, DriverError::Protocol(_))),
+        ("exit_on_start", |e| {
+            matches!(e, DriverError::Exited { code: Some(1) })
+        }),
+        ("exit_on_init", |e| {
+            matches!(e, DriverError::Exited { code: Some(3) })
+        }),
+        ("login_on_init", |e| {
+            matches!(e, DriverError::LoginNeeded(_))
+        }),
+    ];
+    for (scenario, check) in cases {
+        let (mut driver, mut events) = rig.driver(scenario).await;
+        let error = driver.start(&cfg(&rig.work())).await.unwrap_err();
+        assert!(check(&error), "{scenario}: {error:?}");
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains(TOKEN), "{scenario}: {text}");
+        assert!(!text.contains(EMAIL), "{scenario}: {text}");
+        assert!(rig.manager.live_children().is_empty(), "{scenario}");
+        assert!(rig.launch_dirs().is_empty(), "{scenario}");
+        assert_quiet(&mut events).await;
+        // The driver is closed: a call returns `NoSession`, `shutdown` works.
+        assert!(matches!(
+            driver.prompt(input("i1", "hello")).await,
+            Err(DriverError::NoSession)
+        ));
+        driver.shutdown().await.unwrap();
+        assert_eq!(rig.fake_failures(), Vec::<String>::new(), "{scenario}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_is_not_in_the_list_is_invalid_config() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("normal").await;
+    let mut config = cfg(&rig.work());
+    config.model = Some("no-such-model".to_owned());
+    let error = driver.start(&config).await.unwrap_err();
+    assert!(matches!(error, DriverError::InvalidConfig(_)), "{error:?}");
+    assert!(rig.manager.live_children().is_empty());
+    assert_quiet(&mut events).await;
+}
+
+#[tokio::test]
+async fn start_waits_while_the_bus_is_pending() {
+    let rig = Rig::new().await;
+    let (mut driver, _events, _id) = started(&rig, "bus_pending").await;
+    let polls = rig
+        .stdin_lines()
+        .iter()
+        .filter(|line| line.contains("mcp_status"))
+        .count();
+    assert_eq!(polls, 3);
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_answer_inside_the_limit_works_and_stderr_noise_does_not_block() {
+    let rig = Rig::new().await;
+    let (mut driver, _events, _id) = started(&rig, "slow_init").await;
+    driver.shutdown().await.unwrap();
+
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
+    let (mut driver, _events, _id) = started(&rig, "stderr_noise").await;
+    driver.shutdown().await.unwrap();
+    let text = logs.text();
+    // The stderr lines are logged at debug level, with the token replaced.
+    assert!(text.contains("claude: stderr"), "no stderr line in the log");
+    assert!(text.contains("/mcp/<token>"), "the token is not replaced");
+    assert!(!text.contains(TOKEN), "the token is in the log");
+}
+
+/// A CLI that never answers: the wait has a limit. The clock is paused, so
+/// the test needs no real wait.
+#[tokio::test]
+async fn a_silent_cli_gives_timeout_and_is_stopped() {
+    for scenario in ["silent_init", "silent_mcp"] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) = rig.driver(scenario).await;
+        tokio::time::pause();
+        let error = driver.start(&cfg(&rig.work())).await.unwrap_err();
+        tokio::time::resume();
+        assert!(
+            matches!(error, DriverError::Timeout(_)),
+            "{scenario}: {error:?}"
+        );
+        assert!(rig.manager.live_children().is_empty(), "{scenario}");
+        assert!(rig.launch_dirs().is_empty(), "{scenario}");
+        assert_quiet(&mut events).await;
+    }
+    // The bus stays `pending`: short real limits, because the fake answers
+    // through real pipes, and a paused clock would end the wait for each
+    // answer.
+    let rig = Rig::new().await;
+    let limits = Limits {
+        bus_connect: Duration::from_millis(300),
+        bus_poll: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    let (mut driver, _events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "bus_pending_forever",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    let error = driver.start(&cfg(&rig.work())).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DriverError::StartCheck {
+                check: StartCheck::BusConnection,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(rig.manager.live_children().is_empty());
+}
+
+#[tokio::test]
+async fn resume_passes_the_id_and_sends_session_ready() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("normal").await;
+    let id = SessionId::from(SESSION);
+    driver.resume(&cfg(&rig.work()), &id).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            session_id: id.clone(),
+            route: Route::Subscription
+        }
+    );
+    let args = rig
+        .recorded()
+        .into_iter()
+        .find(|l| l.starts_with("ARGS "))
+        .unwrap();
+    assert!(args.contains(&format!("--resume {SESSION}")), "{args}");
+    assert!(!args.contains("--session-id"), "{args}");
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_of_an_unknown_session_is_unknown_session() {
+    for scenario in ["unknown_session", "unknown_session_late"] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) = rig.driver(scenario).await;
+        let id = SessionId::from(SESSION);
+        let error = driver.resume(&cfg(&rig.work()), &id).await.unwrap_err();
+        assert!(
+            matches!(&error, DriverError::UnknownSession(got) if got == SESSION),
+            "{scenario}: {error:?}"
+        );
+        assert!(rig.manager.live_children().is_empty());
+        assert!(rig.launch_dirs().is_empty());
+        assert_quiet(&mut events).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// driver.rs: turns
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn prompt_writes_the_exact_line_and_the_turn_events_arrive_in_order() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, id) = started(&rig, "normal").await;
+    let turn_input = input(
+        "0193b2c4-0000-7000-8000-000000000001",
+        "Reply with the word ok.\nSecond line \"quoted\"",
+    );
+    let turn_id = driver.prompt(turn_input.clone()).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(
+        got[0],
+        DriverEvent::TurnStarted {
+            turn_id: turn_id.clone()
+        }
+    );
+    let expected = expected_turn(&fixtures().join("stdout.jsonl"), &id, &turn_input.id);
+    assert_eq!(normalized(&got), normalized(&expected));
+    assert!(
+        got.iter()
+            .any(|e| matches!(e, DriverEvent::TextDelta { .. }))
+    );
+    assert!(got.iter().any(|e| matches!(e, DriverEvent::Usage { .. })));
+    let DriverEvent::TurnCompleted {
+        turn_id: done,
+        stop,
+        inputs,
+    } = got.last().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (done, *stop, inputs),
+        (
+            &turn_id,
+            StopReason::Completed,
+            &vec![turn_input.id.clone()]
+        )
+    );
+    let user_line = rig.stdin_lines().pop().unwrap();
+    assert_eq!(user_line, user_message(&turn_input.id, &turn_input.text));
+
+    // A second turn on the same process.
+    let second = driver.prompt(input("i2", "again")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(got[0], DriverEvent::TurnStarted { turn_id: second });
+    assert_quiet(&mut events).await;
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_turn_with_a_bus_tool_call_gives_tool_events() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, id) = started(&rig, "tool").await;
+    let turn_input = input("i1", "Call the echo tool.");
+    driver.prompt(turn_input.clone()).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    let expected = expected_turn(
+        &fixtures().join("bus/mcp-echo/stdout.jsonl"),
+        &id,
+        &turn_input.id,
+    );
+    assert_eq!(normalized(&got), normalized(&expected));
+    assert!(
+        got.iter()
+            .any(|e| matches!(e, DriverEvent::ToolCall { name, .. } if name == "mcp__room__echo"))
+    );
+    assert!(
+        got.iter()
+            .any(|e| matches!(e, DriverEvent::ToolResult { ok: true, .. }))
+    );
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_prompt_in_a_turn_is_turn_running() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "hang_turn").await;
+    driver.prompt(input("i1", "first")).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        driver.prompt(input("i2", "second")).await,
+        Err(DriverError::TurnRunning)
+    ));
+    // A turn input that starts with `/` is refused.
+    assert!(matches!(
+        driver.prompt(input("i3", "  /compact")).await,
+        Err(DriverError::Protocol(_))
+    ));
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_turn_and_a_login_error_end_the_turn_failed() {
+    for (scenario, kind) in [
+        ("failed_turn", ErrorKind::Other),
+        ("login_turn", ErrorKind::LoginNeeded),
+    ] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events, _id) = started(&rig, scenario).await;
+        let turn_id = driver.prompt(input("i1", "hello")).await.unwrap();
+        let got = until(&mut events, is_turn_end).await;
+        let n = got.len();
+        assert!(
+            matches!(&got[n - 2], DriverEvent::Error { kind: k, recoverable: false, .. } if *k == kind),
+            "{scenario}: {got:?}"
+        );
+        assert_eq!(
+            got[n - 1],
+            DriverEvent::TurnCompleted {
+                turn_id,
+                stop: StopReason::Failed,
+                inputs: vec![InputId::from("i1")]
+            }
+        );
+        driver.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_cli_exits_in_a_turn_the_turn_fails_then_exited_and_nothing_after() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "exit_mid_turn").await;
+    let child = rig.live_child();
+    let turn_id = driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_exited).await;
+    let n = got.len();
+    assert!(
+        matches!(&got[n - 3], DriverEvent::Error { message, recoverable: false, .. } if message.contains("fake crash in a turn")),
+        "{got:?}"
+    );
+    assert_eq!(
+        got[n - 2],
+        DriverEvent::TurnCompleted {
+            turn_id,
+            stop: StopReason::Failed,
+            inputs: vec![InputId::from("i1")]
+        }
+    );
+    assert_eq!(got[n - 1], DriverEvent::Exited { code: Some(1) });
+    assert_quiet(&mut events).await;
+    assert_gone(child).await;
+    // Each call after the exit returns `Exited`.
+    assert!(matches!(
+        driver.prompt(input("i2", "again")).await,
+        Err(DriverError::Exited { code: Some(1) })
+    ));
+    assert!(matches!(
+        driver.interrupt().await,
+        Err(DriverError::Exited { .. })
+    ));
+    // The launch files go with the process.
+    assert!(rig.launch_dirs().is_empty());
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_and_an_over_long_line_do_not_break_the_turn() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "malformed").await;
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        matches!(
+            got.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    driver.shutdown().await.unwrap();
+}
+
+/// A lost `result` line: the time limit of the turn stops the process, and
+/// the turn ends. The limit is short and real: the fake answers through real
+/// pipes, so a paused clock would also end the waits of the test.
+#[tokio::test]
+async fn a_lost_result_line_ends_the_turn_at_its_time_limit() {
+    let rig = Rig::new().await;
+    let limits = Limits {
+        turn_stall: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "lost_result",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let child = rig.live_child();
+    let turn_id = driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_exited).await;
+    let n = got.len();
+    assert!(
+        matches!(&got[n - 3], DriverEvent::Error { message, .. } if message.contains("no output")),
+        "{got:?}"
+    );
+    assert_eq!(
+        got[n - 2],
+        DriverEvent::TurnCompleted {
+            turn_id,
+            stop: StopReason::Failed,
+            inputs: vec![InputId::from("i1")]
+        }
+    );
+    assert!(is_exited(&got[n - 1]));
+    // The text of the turn arrived before the limit.
+    assert!(
+        got.iter()
+            .any(|e| matches!(e, DriverEvent::TextDelta { .. })),
+        "{got:?}"
+    );
+    assert_gone(child).await;
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_route_change_in_a_turn_fails_the_turn_and_stops_the_process() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "route_change").await;
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_exited).await;
+    assert!(
+        got.iter().any(
+            |e| matches!(e, DriverEvent::Error { message, .. } if message.contains("subscription"))
+        ),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .any(|e| matches!(e, DriverEvent::TurnCompleted { .. })),
+        "{got:?}"
+    );
+    driver.shutdown().await.unwrap();
+}
+
+/// A slow consumer: the channel fills, the reader waits, and no event is
+/// lost.
+#[tokio::test]
+async fn a_slow_consumer_loses_no_event() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "many_deltas").await;
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    // Do not read until the channel is full: the reader then waits.
+    let deadline = std::time::Instant::now() + WAIT;
+    while events.len() < EVENT_CHANNEL_CAPACITY {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the channel never filled"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let got = until(&mut events, is_turn_end).await;
+    let deltas = got
+        .iter()
+        .filter(|e| matches!(e, DriverEvent::TextDelta { .. }))
+        .count();
+    assert_eq!(deltas, 600);
+    assert!(matches!(got[0], DriverEvent::TurnStarted { .. }));
+    driver.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Logs and Debug output
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_info_log_of_a_start_and_a_turn_holds_no_secret() {
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::INFO);
+    let (mut driver, mut events, _id) = started(&rig, "tool").await;
+    driver
+        .prompt(input("i1", "PROMPT-TEXT-7f3a: call the echo tool"))
+        .await
+        .unwrap();
+    until(&mut events, is_turn_end).await;
+    let debug = format!("{:?}", cfg(&rig.work()));
+    driver.shutdown().await.unwrap();
+    let text = logs.text();
+    assert!(text.contains("claude: the session is ready"), "{text}");
+    assert!(text.contains("claude: the process started"), "{text}");
+    for secret in [
+        TOKEN,
+        "127.0.0.1:4100",
+        EMAIL,
+        "PROMPT-TEXT-7f3a",
+        "INSTRUCTION-TEXT",
+        "hello-4",
+    ] {
+        assert!(!text.contains(secret), "{secret} is in the log: {text}");
+    }
+    // `LaunchConfig` prints the instructions, but never the bus URL.
+    assert!(!debug.contains(TOKEN), "{debug}");
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown, drop, and the rules of the driver contract
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shutdown_with_a_turn_running_stops_the_process_and_is_safe_two_times() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "hang_turn").await;
+    let child = rig.live_child();
+    assert_eq!(rig.launch_dirs().len(), 1);
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(15), driver.shutdown())
+        .await
+        .expect("shutdown in its limit")
+        .unwrap();
+    assert_eq!(platform::check(&child), IdentityCheck::Gone);
+    assert!(rig.manager.live_children().is_empty());
+    assert!(rig.launch_dirs().is_empty());
+    // No event goes out after `shutdown` returned.
+    let after = events.len();
+    assert_quiet(&mut events).await;
+    assert!(after <= 3, "{after}");
+    driver.shutdown().await.unwrap();
+    assert!(matches!(
+        driver.prompt(input("i2", "x")).await,
+        Err(DriverError::NoSession)
+    ));
+}
+
+#[tokio::test]
+async fn shutdown_kills_a_cli_that_ignores_sigterm_within_the_limit() {
+    let rig = Rig::new().await;
+    let limits = Limits {
+        stop_grace: Duration::from_millis(200),
+        stop_limit: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "ignore_term",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    next(&mut events).await;
+    let child = rig.live_child();
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let begin = std::time::Instant::now();
+    driver.shutdown().await.unwrap();
+    assert!(
+        begin.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        begin.elapsed()
+    );
+    assert_eq!(platform::check(&child), IdentityCheck::Gone);
+}
+
+#[tokio::test]
+async fn a_drop_stops_the_process_removes_the_files_and_sends_nothing_after() {
+    let rig = Rig::new().await;
+    let (mut driver, events, _id) = started(&rig, "hang_turn").await;
+    let child = rig.live_child();
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    drop(driver);
+    let after = events.len();
+    assert!(rig.launch_dirs().is_empty());
+    assert_gone(child).await;
+    assert_eq!(events.len(), after);
+}
+
+/// After a dropped call future only `shutdown` is valid, and `shutdown` stops
+/// the process that the dropped call started.
+#[tokio::test]
+async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("silent_init").await;
+    let config = cfg(&rig.work());
+    let dropped = tokio::time::timeout(Duration::from_millis(300), driver.start(&config)).await;
+    assert!(dropped.is_err(), "the start must still wait");
+    let child = rig.live_child();
+    assert!(matches!(
+        driver.prompt(input("i1", "hello")).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(matches!(
+        driver.list_models().await,
+        Err(DriverError::Protocol(_))
+    ));
+    driver.shutdown().await.unwrap();
+    assert_eq!(platform::check(&child), IdentityCheck::Gone);
+    assert!(rig.manager.live_children().is_empty());
+    assert!(rig.launch_dirs().is_empty());
+    assert_quiet(&mut events).await;
+}
+
+#[tokio::test]
+async fn the_m3_calls_are_unsupported_and_a_second_start_is_refused() {
+    let rig = Rig::new().await;
+    let (mut driver, _events, _id) = started(&rig, "normal").await;
+    assert!(matches!(
+        driver.interrupt().await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert!(matches!(
+        driver.steer(input("i1", "x")).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert!(matches!(
+        driver.compact(None).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert!(matches!(
+        driver.list_sessions(&rig.work()).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert!(matches!(
+        driver.set_model("m", Effort::Low).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert!(matches!(
+        driver.set_permission_preset(PermissionPreset::Ask).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert!(matches!(
+        driver.start(&cfg(&rig.work())).await,
+        Err(DriverError::Protocol(_))
+    ));
+    driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn list_models_with_no_session_runs_a_short_process_and_stops_it() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("normal").await;
+    let models = driver.list_models().await.unwrap();
+    assert!(!models.is_empty());
+    assert!(models.iter().any(|model| model.is_default));
+    assert!(rig.manager.live_children().is_empty());
+    let args = rig
+        .recorded()
+        .into_iter()
+        .find(|l| l.starts_with("ARGS "))
+        .unwrap();
+    assert!(
+        !args.contains("--session-id") && !args.contains("--resume"),
+        "{args}"
+    );
+    assert_quiet(&mut events).await;
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+    // The driver can still start a session.
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    driver.shutdown().await.unwrap();
+}
+
+/// The drop rule of design 2.2 on a multi-thread runtime: no event arrives
+/// after the drop returned, also while the reader sends a long turn on
+/// another worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_arrives_after_the_drop_returned_under_stress() {
+    let rig = Rig::new().await;
+    for round in 0..12_usize {
+        let (mut driver, mut events) = rig.driver("many_deltas").await;
+        driver.start(&cfg(&rig.work())).await.unwrap();
+        driver.prompt(input("i1", "hello")).await.unwrap();
+        for _ in 0..(round * 37 % 300) {
+            next(&mut events).await;
+        }
+        drop(driver);
+        let after = events.len();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            events.len(),
+            after,
+            "round {round}: an event after the drop"
+        );
+        let deadline = std::time::Instant::now() + WAIT;
+        while !rig.manager.live_children().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: a live child"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// The same for `shutdown`: no event after it returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_arrives_after_shutdown_returned_under_stress() {
+    let rig = Rig::new().await;
+    for round in 0..8_usize {
+        let (mut driver, mut events) = rig.driver("many_deltas").await;
+        driver.start(&cfg(&rig.work())).await.unwrap();
+        driver.prompt(input("i1", "hello")).await.unwrap();
+        for _ in 0..(round * 53 % 300) {
+            next(&mut events).await;
+        }
+        driver.shutdown().await.unwrap();
+        let after = events.len();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            events.len(),
+            after,
+            "round {round}: an event after shutdown"
+        );
+        assert!(rig.manager.live_children().is_empty(), "round {round}");
+    }
+}
