@@ -47,7 +47,13 @@
 #                        `failed`, with the bus URL in the error text; ghost:
 #                        the first `thread/start` fails with a removed server;
 #                        pages: the list has two pages, and `mail` is connected
-#                        on the second; endless: each page has a next cursor.
+#                        on the second; endless: each page has a next cursor;
+#                        exitonstart: the fake exits with code 4 at
+#                        `thread/start`, and at `thread/resume` after a usage
+#                        notification of the thread; ghostbus: the first
+#                        `thread/resume` sends the start statuses `starting`
+#                        of the bus and of `mail` and then fails with a
+#                        removed server, the second one works.
 #   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
 #   FAKE_CODEX_RUNAWAY   The text deltas of a `runaway` turn. Default: 2000.
 #   FAKE_CODEX_SILENT    A method that gets no answer.
@@ -58,7 +64,11 @@
 # The first word of the text of a turn selects what the turn does: plain
 # (each other word), tool, fail, login, hang, exit, badline, longline,
 # parseerr, request, flood (600 text deltas), runaway (many text deltas of
-# 1 KiB, then the turn runs until an interrupt), late (`turn/started` comes
+# 1 KiB, then the turn runs until an interrupt), floodexit (the deltas of
+# runaway, then the fake exits with code 3), floodfail (the deltas of runaway,
+# then a fatal error ends the turn), bigtool (an MCP tool call with arguments
+# of about 16 MB in memory), bigdelta (one text delta of 1.5 MB), late
+# (`turn/started` comes
 # when the next line arrives), slow (the `turn/start` result comes after 3 s,
 # then the turn runs until an interrupt), pair (the turn waits) and pair2
 # (completes the two turns, with their events mixed).
@@ -211,11 +221,25 @@ thread_open() {
 			thread="other-$thread"
 		fi
 		send '{"method":"deprecationNotice","params":{"summary":"full history in the thread/resume result is deprecated"},"emittedAtMs":1}'
+		if [ "$mcp" = exitonstart ]; then
+			send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1,\"inputTokens\":1,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1,\"inputTokens\":1,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
+			exit 4
+		fi
+		if [ "$mcp" = ghostbus ] && [ -z "$ghost_done" ]; then
+			ghost_done=1
+			server_status room starting
+			server_status mail starting
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.ghost\"}}"
+			return
+		fi
 		server_statuses
 		thread_status "$thread" idle
 	else
 		count=$((count + 1))
 		thread="thread-$$-$count"
+	fi
+	if [ "$mcp" = exitonstart ] && [ "$1" = start ]; then
+		exit 4
 	fi
 	case "$mcp" in
 	busfail)
@@ -403,7 +427,7 @@ turn_start() {
 		done
 		completed "$thread" "$turn" completed null
 		;;
-	runaway)
+	runaway | floodexit | floodfail)
 		started "$thread" "$turn"
 		chunk=$(printf '%1000s' '' | tr ' ' r)
 		i=0
@@ -411,7 +435,31 @@ turn_start() {
 			delta "$thread" "$turn" "$chunk"
 			i=$((i + 1))
 		done
-		keep_running "$thread" "$turn"
+		case "${text%% *}" in
+		floodexit)
+			exit 3
+			;;
+		floodfail)
+			error_note "$thread" "$turn" false "the flood failed" '"other"'
+			completed "$thread" "$turn" failed '{"message":"the flood failed","codexErrorInfo":"other","additionalDetails":null}'
+			;;
+		*)
+			keep_running "$thread" "$turn"
+			;;
+		esac
+		;;
+	bigtool)
+		started "$thread" "$turn"
+		items=$(printf '{"a":1},%.0s' $(seq 1 20000))
+		items=${items%,}
+		send "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"mcpToolCall\",\"id\":\"big-$turn\",\"server\":\"room\",\"tool\":\"send\",\"status\":\"inProgress\",\"arguments\":{\"items\":[$items]},\"result\":null,\"error\":null},\"threadId\":\"$thread\",\"turnId\":\"$turn\"},\"emittedAtMs\":1}"
+		completed "$thread" "$turn" completed null
+		;;
+	bigdelta)
+		started "$thread" "$turn"
+		big=$(printf '%1500000s' '' | tr ' ' z)
+		delta "$thread" "$turn" "$big"
+		completed "$thread" "$turn" completed null
 		;;
 	pair)
 		started "$thread" "$turn"

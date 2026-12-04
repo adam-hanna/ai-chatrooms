@@ -113,6 +113,26 @@ impl CodexDriver {
         Ok(server)
     }
 
+    /// [`Self::open`] in `start_timeout`, which is shorter than the limit of
+    /// the supervisor for a start (PR #132). At the limit the thread of the
+    /// driver is closed: the driver stays usable.
+    async fn open_in_time(
+        &mut self,
+        server: &AppServer,
+        cfg: &LaunchConfig,
+        resume: Option<&SessionId>,
+    ) -> DriverResult<SessionId> {
+        let limit = self.options.start_timeout;
+        match tokio::time::timeout(limit, self.open(server, cfg, resume)).await {
+            Ok(result) => result,
+            Err(_) => {
+                server.close_thread(self.key);
+                self.thread = None;
+                Err(DriverError::Timeout(limit))
+            }
+        }
+    }
+
     /// `start` (`resume` is `None`) or `resume`.
     async fn open(
         &mut self,
@@ -198,14 +218,14 @@ impl AgentDriver for CodexDriver {
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
         let server = self.begin("start")?;
-        let result = self.open(&server, cfg, None).await;
+        let result = self.open_in_time(&server, cfg, None).await;
         self.in_call = false;
         result
     }
 
     async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
         let server = self.begin("resume")?;
-        let result = self.open(&server, cfg, Some(id)).await.map(|_| ());
+        let result = self.open_in_time(&server, cfg, Some(id)).await.map(|_| ());
         self.in_call = false;
         result
     }
