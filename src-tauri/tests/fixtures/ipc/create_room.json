@@ -22,7 +22,8 @@
       "state": "idle",
       "error": null,
       "route": null,
-      "pendingDeliveries": 0
+      "pendingDeliveries": 0,
+      "removed": false
     },
     {
       "id": "m-new-impl",
@@ -37,7 +38,8 @@
       "state": "starting",
       "error": null,
       "route": null,
-      "pendingDeliveries": 0
+      "pendingDeliveries": 0,
+      "removed": false
     }
   ]
 }

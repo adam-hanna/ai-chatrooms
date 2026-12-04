@@ -80,6 +80,7 @@ pub mod supervisor;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
 pub use process::{ChildRow, ProcessLog};
+pub use read::RoomRows;
 pub use supervisor::{NewTurn, SessionRow, SupervisorStore, TurnEventRow, TurnRow, TurnUsage};
 
 /// The result of a store method.

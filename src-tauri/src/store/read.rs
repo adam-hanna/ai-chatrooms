@@ -4,8 +4,22 @@
 use super::rows::{
     self, delivery_columns, delivery_message_columns, member_columns, message_columns, room_columns,
 };
+use sqlx::SqliteConnection;
+
 use super::{Store, StoreResult};
 use crate::model::{Delivery, DeliveryState, Member, MemberId, Message, Room, RoomId, Seq};
+
+/// A room with its members and the pending count of each member, as one
+/// read transaction saw them (`Store::room_snapshot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomRows {
+    pub room: Room,
+    /// Also the removed members, in the order in which they joined.
+    pub members: Vec<Member>,
+    /// The members with one or more `pending` deliveries, as
+    /// `Store::pending_counts` gives them.
+    pub pending: Vec<(MemberId, u32)>,
+}
 
 impl Store {
     /// Each room, in the order of creation.
@@ -30,15 +44,7 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn room(&self, id: &RoomId) -> StoreResult<Option<Room>> {
-        let row = sqlx::query(concat!(
-            "SELECT ",
-            room_columns!(),
-            " FROM rooms WHERE id = ?"
-        ))
-        .bind(id.as_str())
-        .fetch_optional(&self.reader)
-        .await?;
-        row.as_ref().map(rows::room_from_row).transpose()
+        room_on(&mut *self.reader.acquire().await?, id).await
     }
 
     /// The members of a room, also the removed members, in the order in
@@ -48,15 +54,7 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn members(&self, room: &RoomId) -> StoreResult<Vec<Member>> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            member_columns!(),
-            " FROM members WHERE room_id = ? ORDER BY joined_seq, rowid"
-        ))
-        .bind(room.as_str())
-        .fetch_all(&self.reader)
-        .await?;
-        rows.iter().map(rows::member_from_row).collect()
+        members_on(&mut *self.reader.acquire().await?, room).await
     }
 
     /// One member.
@@ -142,22 +140,29 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>> {
-        let rows = sqlx::query(
-            "SELECT recipient, COUNT(*) AS pending FROM deliveries \
-             WHERE room_id = ? AND state = ? GROUP BY recipient ORDER BY recipient",
-        )
-        .bind(room.as_str())
-        .bind(DeliveryState::Pending.as_str())
-        .fetch_all(&self.reader)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    MemberId(rows::get_text(row, "recipient")?),
-                    rows::get_u32(row, "pending")?,
-                ))
-            })
-            .collect()
+        pending_counts_on(&mut *self.reader.acquire().await?, room).await
+    }
+
+    /// A room with its members and their pending counts, from one read
+    /// transaction: the three parts are one point in time. `None` for an
+    /// unknown room. `get_room` reads its snapshot with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn room_snapshot(&self, id: &RoomId) -> StoreResult<Option<RoomRows>> {
+        let mut tx = self.reader.begin().await?;
+        let Some(room) = room_on(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        let members = members_on(&mut tx, id).await?;
+        let pending = pending_counts_on(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(Some(RoomRows {
+            room,
+            members,
+            pending,
+        }))
     }
 
     /// The deliveries of the member in `in_turn`, with their messages, in
@@ -226,6 +231,52 @@ impl Store {
     }
 }
 
+async fn room_on(connection: &mut SqliteConnection, id: &RoomId) -> StoreResult<Option<Room>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        room_columns!(),
+        " FROM rooms WHERE id = ?"
+    ))
+    .bind(id.as_str())
+    .fetch_optional(connection)
+    .await?;
+    row.as_ref().map(rows::room_from_row).transpose()
+}
+
+async fn members_on(connection: &mut SqliteConnection, room: &RoomId) -> StoreResult<Vec<Member>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        member_columns!(),
+        " FROM members WHERE room_id = ? ORDER BY joined_seq, rowid"
+    ))
+    .bind(room.as_str())
+    .fetch_all(connection)
+    .await?;
+    rows.iter().map(rows::member_from_row).collect()
+}
+
+async fn pending_counts_on(
+    connection: &mut SqliteConnection,
+    room: &RoomId,
+) -> StoreResult<Vec<(MemberId, u32)>> {
+    let rows = sqlx::query(
+        "SELECT recipient, COUNT(*) AS pending FROM deliveries \
+         WHERE room_id = ? AND state = ? GROUP BY recipient ORDER BY recipient",
+    )
+    .bind(room.as_str())
+    .bind(DeliveryState::Pending.as_str())
+    .fetch_all(connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                MemberId(rows::get_text(row, "recipient")?),
+                rows::get_u32(row, "pending")?,
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::hub::testing::{agent, draft, human, open, room, send};
@@ -235,6 +286,28 @@ mod tests {
 
     fn seqs(messages: &[Message]) -> Vec<Seq> {
         messages.iter().map(|message| message.seq).collect()
+    }
+
+    #[tokio::test]
+    async fn room_snapshot_gives_the_room_the_members_and_the_counts_of_one_read() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a) = (human(&room), agent(&room, "impl"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        send(&mut writer, &room, &h, &[&a]).await;
+        send(&mut writer, &room, &h, &[&a]).await;
+
+        let snapshot = store.room_snapshot(&room.id).await.unwrap().unwrap();
+        assert_eq!(Some(snapshot.room), store.room(&room.id).await.unwrap());
+        assert_eq!(snapshot.members, store.members(&room.id).await.unwrap());
+        assert_eq!(snapshot.pending, vec![(a.id.clone(), 2)]);
+        assert_eq!(
+            store.room_snapshot(&RoomId::from("nothing")).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
