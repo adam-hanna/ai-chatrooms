@@ -6,11 +6,25 @@
 //! `unsafe` block has `#[allow(unsafe_code)]`.
 //!
 //! macOS reads the facts with `proc_pidinfo` (spike #18, tested). Linux reads
-//! `/proc`. The Linux code must compile, but nobody ran it.
+//! `/proc`. Linux is not a release target. CI builds the Linux code and runs
+//! the tests of `tests/process_cleanup.rs` on it (issue #68).
 //!
 //! Wave 0 (#56) ports the tested functions of spike #18, because
 //! `signal_group` needs `facts` and `check`, and `cli_env` needs
-//! `new_session` and `signal_group`. Issue #68 owns this file and its tests.
+//! `new_session` and `signal_group`. Issue #68 adds the helpers of the
+//! watchdog, the sweep and the exit hooks: [`signal_unreaped_group`],
+//! [`descendants_in`], [`ensure_close_on_exec`] and [`exit_signal_pipe`].
+//!
+//! Linux: the start time counts from the boot of the machine, so a recorded
+//! identity is not unique across a restart of the machine. Linux is not a
+//! release target.
+//!
+//! Safety rule of this file: no function sends a signal to a pid or a group
+//! that did not pass the identity check directly before. No function sends a
+//! signal to pid 0, pid 1, the core itself or the process group of the core.
+
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +88,8 @@ impl Signal {
 }
 
 /// The facts about `pid`, or `None` when no live process has it. A zombie
-/// counts as gone.
+/// counts as gone: `proc_pidinfo` fails for a zombie (`ESRCH`, tested on
+/// macOS 27).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn facts(pid: u32) -> Option<ProcessFacts> {
@@ -196,15 +211,21 @@ pub fn check(identity: &ProcessIdentity) -> IdentityCheck {
 /// when `root` does not pass `check`. The walk follows the parent pid, so it
 /// finds a process only while each process between it and `root` is alive.
 pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity> {
-    if check(root) != IdentityCheck::Same {
+    descendants_in(&all_processes(), root)
+}
+
+/// [`descendants`] on a list of processes that the caller read one time
+/// ([`all_processes`]), for more than one root. Empty when `root` is not in
+/// the list with its recorded start time.
+pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    if !all.iter().any(|process| process.identity() == *root) {
         return Vec::new();
     }
-    let all = all_processes();
     let mut parents = vec![root.pid];
     let mut found = Vec::new();
     let mut index = 0;
     while let Some(parent) = parents.get(index).copied() {
-        for process in &all {
+        for process in all {
             if process.ppid == parent && !parents.contains(&process.pid) {
                 parents.push(process.pid);
                 found.push(process.identity());
@@ -240,8 +261,9 @@ pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool {
 
 /// Sends the signal to the process group `pgid` only if the leader passes
 /// `check` and leads `pgid`. While the leader lives, no other group can have
-/// its ID. Never to the group of the core. Returns `true` when the signal was
-/// sent.
+/// its ID. A leader that is gone gives no group signal: a group ID alone is
+/// not an identity. Never to the group of the core. Returns `true` when the
+/// signal was sent.
 #[allow(unsafe_code)]
 pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool {
     let (_, own_group) = own_pid_and_group();
@@ -257,6 +279,29 @@ pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool
         return false;
     };
     // SAFETY: `killpg` with a group whose leader passed the identity check.
+    unsafe { libc::killpg(group, signal.number()) == 0 }
+}
+
+/// Sends the signal to the process group of a child that the caller started
+/// as the leader of a new group (`new_process_group`) and did not reap. The
+/// identity is the handle: tokio gives the pid only until the reap, and until
+/// the reap (also as a zombie) the pid stays the pid of the child, so no other
+/// process can lead a group with that ID. This works after the child exited,
+/// when `signal_group` cannot check the leader any more. Never to the group of
+/// the core. Returns `true` when the signal was sent.
+#[allow(unsafe_code)]
+pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool {
+    let Some(pid) = child.id() else {
+        return false;
+    };
+    let (me, own_group) = own_pid_and_group();
+    if pid <= 1 || pid == me || pid == own_group {
+        return false;
+    }
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `killpg` with the group of a child that is not reaped.
     unsafe { libc::killpg(group, signal.number()) == 0 }
 }
 
@@ -384,6 +429,150 @@ pub(crate) fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::
     std::os::unix::fs::symlink(target, link)
 }
 
+// ---------------------------------------------------------------------------
+// Issue #68: the pipe of the watchdog and the exit signals. Keep this block
+// together, so that a merge with other additions to this file stays simple.
+
+/// Sets close-on-exec on the descriptor if it is not set, so that no child
+/// that starts later gets a copy. The standard library sets it on each pipe
+/// that it makes. This is a check that does not depend on that.
+///
+/// # Errors
+///
+/// Returns the error of `fcntl`.
+#[allow(unsafe_code)]
+pub fn ensure_close_on_exec(fd: impl AsFd) -> std::io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    // SAFETY: `fcntl` on a descriptor that `fd` borrows, so it is open.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The signals that make the core stop its children and exit.
+const EXIT_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// The write end of the pipe of [`exit_signal_pipe`], or -1.
+static EXIT_SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// The location of `errno` of the current thread.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__error` has no precondition.
+    unsafe { libc::__error() }
+}
+
+/// The location of `errno` of the current thread.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` has no precondition.
+    unsafe { libc::__errno_location() }
+}
+
+/// The signal handler of [`exit_signal_pipe`]. It only writes the signal
+/// number to the pipe. `write` is async-signal-safe. The handler keeps the
+/// `errno` of the thread that it interrupts.
+#[allow(unsafe_code)]
+extern "C" fn on_exit_signal(signal: libc::c_int) {
+    let fd = EXIT_SIGNAL_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    let byte = u8::try_from(signal).unwrap_or(0);
+    let errno = errno_location();
+    // SAFETY: `errno` points to the `errno` of this thread. The buffer is one
+    // byte that lives on the stack. The write end is non-blocking: when the
+    // pipe is full, the byte is lost, and an earlier byte is still unread.
+    unsafe {
+        let saved = *errno;
+        libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        *errno = saved;
+    }
+}
+
+/// Sets close-on-exec, and `O_NONBLOCK` if `nonblocking`, on `fd`.
+#[allow(unsafe_code)]
+fn set_pipe_flags(fd: &OwnedFd, nonblocking: bool) -> std::io::Result<()> {
+    ensure_close_on_exec(fd)?;
+    if nonblocking {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `fcntl` on an open descriptor that `fd` owns.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        // SAFETY: as above.
+        if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Installs a handler for `SIGTERM`, `SIGINT` and `SIGHUP`, and returns the
+/// read end of a pipe. For each signal, the handler writes one byte with the
+/// signal number to the pipe. The caller reads the pipe on a thread of its
+/// own, so that the stop needs no async runtime and no code runs in the
+/// signal handler itself. After this call these signals no longer end the
+/// process: the reader must end it.
+///
+/// It works one time for each process.
+///
+/// # Errors
+///
+/// Returns an error when the pipe or a handler cannot be made, or
+/// `AlreadyExists` on a second call.
+#[allow(unsafe_code)]
+pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
+    let mut fds: [libc::c_int; 2] = [-1, -1];
+    // SAFETY: `fds` has room for the two descriptors.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe` returned two new descriptors that nothing else owns.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_pipe_flags(&read, false)?;
+    set_pipe_flags(&write, true)?;
+    let raw_write = write.as_raw_fd();
+    if EXIT_SIGNAL_FD
+        .compare_exchange(-1, raw_write, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "the exit signal pipe exists",
+        ));
+    }
+    // The write end lives until the process ends: the handler can run at
+    // any time.
+    let _ = write.into_raw_fd();
+    for signal in EXIT_SIGNALS {
+        // SAFETY: `sigaction` is plain data, so all zero bytes are a valid
+        // value.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_exit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: each pointer is valid for the call. The handler is
+        // async-signal-safe.
+        let installed = unsafe {
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(signal, &raw const action, std::ptr::null_mut())
+        };
+        if installed != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(std::fs::File::from(read))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -416,6 +605,60 @@ mod tests {
             started_at_us: 1,
         };
         assert_eq!(check(&no_process), IdentityCheck::Gone);
+    }
+
+    #[tokio::test]
+    async fn the_group_of_an_unreaped_child_gets_the_signal_after_its_exit() {
+        // The shell leads a group, starts a `sleep` in it and exits. The test
+        // does not reap it at first.
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 30 & echo $!; read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        new_process_group(&mut command);
+        let mut shell = command.spawn().unwrap();
+        let leader = facts(shell.id().unwrap()).unwrap().identity();
+        let mut stdout = shell.stdout.take().unwrap();
+        let mut text = String::new();
+        let mut byte = [0u8; 1];
+        while byte[0] != b'\n' {
+            tokio::io::AsyncReadExt::read_exact(&mut stdout, &mut byte)
+                .await
+                .unwrap();
+            text.push(char::from(byte[0]));
+        }
+        let member = facts(text.trim().parse().unwrap()).unwrap().identity();
+        drop(shell.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check(&leader) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "the shell lives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The leader exited: the identity check refuses the group, the
+        // handle that is not reaped gives it.
+        assert!(!signal_group(&leader, leader.pid, Signal::Kill));
+        assert_eq!(check(&member), IdentityCheck::Same);
+        assert!(signal_unreaped_group(&shell, Signal::Kill));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check(&member) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "the member lives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shell.wait().await.unwrap();
+        // Reaped: no pid, no signal.
+        assert!(!signal_unreaped_group(&shell, Signal::Kill));
+    }
+
+    #[test]
+    fn a_new_pipe_end_gets_close_on_exec() {
+        let (read, _write) = std::io::pipe().unwrap();
+        ensure_close_on_exec(&read).unwrap();
+        // SAFETY: `fcntl` reads the flags of a descriptor that `read` owns.
+        #[allow(unsafe_code)]
+        let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
     }
 
     #[test]
