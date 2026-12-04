@@ -214,7 +214,7 @@ Never. Stdin is closed right after the prompt is written (`src/proc.ts:488-489`)
   It looks like a better source than regex, but vibe gives no evidence of its behaviour at or near the limit.
 - No `--bare`, no `--setting-sources`, and no `CLAUDE_CODE_*` variables set or stripped (grep). Nested-session variables are not handled.
 - Run turns do load user settings and hooks: the fixture shows three `SessionStart:startup` hooks firing, and `init.memory_paths` is populated. Nothing addresses `CLAUDE.md` loading.
-- The `CLAUDE_CONFIG_DIR` isolation in `scripts/verify-mcp-closure.mjs:150-164` copies `.credentials.json`. The fixtures were recorded on Linux (`/home/adamhanna`). Nothing here covers macOS, where credentials may live in the Keychain rather than that file; that matters for a macOS-first app.
+- The `CLAUDE_CONFIG_DIR` isolation in `scripts/verify-mcp-closure.mjs:150-164` copies `.credentials.json`. The fixtures were recorded on Linux (`/home/<user>`). Nothing here covers macOS, where credentials may live in the Keychain rather than that file; that matters for a macOS-first app.
 
 ## 11. Version sensitivity
 

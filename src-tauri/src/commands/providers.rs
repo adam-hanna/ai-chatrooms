@@ -3,9 +3,6 @@
 //! Each command waits for the core and calls a plain function `<name>_with`
 //! that takes the [`Core`]. Tests with no Tauri runtime (issue #75) call that
 //! function.
-//!
-//! Stub of wave 0 (#56): the signatures are final, and the body returns a
-//! `CommandError` of the kind `unavailable`. Issue #69 writes the body.
 
 use tauri::State;
 
@@ -27,17 +24,24 @@ pub async fn list_providers(
     list_providers_with(&*core.ready().await?, refresh).await
 }
 
-/// The body of [`list_providers`].
+/// The body of [`list_providers`]. `refresh: false` returns the statuses of
+/// the last refresh and runs nothing. `refresh: true` runs
+/// `ProviderService::refresh`, which has its own time limits and sends
+/// `providers://changed` (`docs/design.md`, section 6).
 ///
 /// # Errors
 ///
-/// Returns a [`CommandError`].
+/// Returns a [`CommandError`]. The provider service gives no error: a provider
+/// that fails a check has a status that says why.
 pub async fn list_providers_with(
     core: &Core,
     refresh: bool,
 ) -> Result<Vec<ProviderStatus>, CommandError> {
-    let _ = (core, refresh);
-    Err(CommandError::unavailable(
-        "list_providers is not implemented (issue #69)",
-    ))
+    tracing::debug!(command = "list_providers", refresh, "command");
+    let providers = core.providers();
+    Ok(if refresh {
+        providers.refresh().await
+    } else {
+        providers.statuses()
+    })
 }
