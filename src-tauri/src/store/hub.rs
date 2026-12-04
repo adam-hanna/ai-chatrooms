@@ -13,9 +13,9 @@ use sqlx::SqlitePool;
 use super::rows::{self, delivery_message_columns};
 use super::{StoreError, StoreResult};
 use crate::model::{
-    Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS, Member, MemberId, MemberKind,
-    MemberState, MemberStatus, Message, MessageKind, Room, RoomId, RoomState, RoutingState, Seq,
-    TurnId,
+    Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS, MAX_TURN_INPUT_BYTES, Member,
+    MemberId, MemberKind, MemberState, MemberStatus, Message, MessageKind, Room, RoomId, RoomState,
+    RoutingState, Seq, TurnId,
 };
 
 /// The writer of the hub tables. [`super::Store::take_hub_writer`] gives it
@@ -63,12 +63,6 @@ pub struct RecoveryReport {
     /// Deliveries in `in_turn` that went to `failed` at the last attempt.
     pub failed: u32,
 }
-
-/// The most bytes of message bodies that one claim takes (`docs/design.md`,
-/// section 3.3, "Size limit").
-// TODO(#92): use `crate::model::MAX_TURN_INPUT_BYTES` when PR #92 adds it,
-// and delete this constant.
-const MAX_TURN_INPUT_BYTES: usize = 64 * 1024;
 
 /// The columns that the `RETURNING` clause of a delivery update gives. They
 /// are the columns that [`rows::delivery_from_row`] reads.
