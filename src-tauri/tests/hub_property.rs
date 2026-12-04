@@ -84,17 +84,32 @@ fn config(default_cases: u32) -> ProptestConfig {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default_cases);
+    let defaults = ProptestConfig::default();
+    // A bug that makes each case hang costs `CASE_LIMIT` for each shrink
+    // step. This limit makes the run print the smallest case found so far
+    // after a few minutes, well within a CI job. `PROPTEST_MAX_SHRINK_TIME`
+    // (in milliseconds) replaces it.
+    let max_shrink_time = if std::env::var_os("PROPTEST_MAX_SHRINK_TIME").is_some() {
+        defaults.max_shrink_time
+    } else {
+        MAX_SHRINK_TIME_MS
+    };
     ProptestConfig {
         cases,
+        max_shrink_time,
         // A failure is saved in `tests/hub_property.proptest-regressions`, and
         // each later run tries it first. Commit the file only when it holds a
         // real regression.
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
             "proptest-regressions",
         ))),
-        ..ProptestConfig::default()
+        ..defaults
     }
 }
+
+/// The time limit of the shrink of one failure, in milliseconds. A normal
+/// failure shrinks in a few seconds.
+const MAX_SHRINK_TIME_MS: u32 = 120_000;
 
 /// The settings of the concurrent test: a part of the cases of the sequential
 /// test.
