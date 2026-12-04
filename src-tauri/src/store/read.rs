@@ -7,6 +7,28 @@ use super::rows::{
 use super::{Store, StoreResult};
 use crate::model::{Delivery, DeliveryState, Member, MemberId, Message, Room, RoomId, Seq};
 
+/// A room with its members and the pending count of each member, as one
+/// read transaction saw them ([`Store::room_snapshot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomRows {
+    pub room: Room,
+    /// Also the removed members, in the order in which they joined.
+    pub members: Vec<Member>,
+    /// As [`Store::pending_counts`] gives them.
+    pub pending: Vec<(MemberId, u32)>,
+}
+
+/// The query of [`Store::room`]. [`Store::room_snapshot`] runs the same text.
+const ROOM_BY_ID: &str = concat!("SELECT ", room_columns!(), " FROM rooms WHERE id = ?");
+
+/// The query of [`Store::members`]. [`Store::room_snapshot`] runs the same
+/// text.
+const MEMBERS_OF_ROOM: &str = concat!(
+    "SELECT ",
+    member_columns!(),
+    " FROM members WHERE room_id = ? ORDER BY joined_seq, rowid"
+);
+
 /// The query of [`Store::pending_counts`]. The hub runs it for each post, so
 /// it must not read the full history of the room. It starts from the members
 /// of the room (the index of `UNIQUE (room_id, name)`) and reads only the
@@ -40,14 +62,10 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn room(&self, id: &RoomId) -> StoreResult<Option<Room>> {
-        let row = sqlx::query(concat!(
-            "SELECT ",
-            room_columns!(),
-            " FROM rooms WHERE id = ?"
-        ))
-        .bind(id.as_str())
-        .fetch_optional(&self.reader)
-        .await?;
+        let row = sqlx::query(ROOM_BY_ID)
+            .bind(id.as_str())
+            .fetch_optional(&self.reader)
+            .await?;
         row.as_ref().map(rows::room_from_row).transpose()
     }
 
@@ -58,14 +76,10 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn members(&self, room: &RoomId) -> StoreResult<Vec<Member>> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            member_columns!(),
-            " FROM members WHERE room_id = ? ORDER BY joined_seq, rowid"
-        ))
-        .bind(room.as_str())
-        .fetch_all(&self.reader)
-        .await?;
+        let rows = sqlx::query(MEMBERS_OF_ROOM)
+            .bind(room.as_str())
+            .fetch_all(&self.reader)
+            .await?;
         rows.iter().map(rows::member_from_row).collect()
     }
 
@@ -157,14 +171,60 @@ impl Store {
             .bind(DeliveryState::Pending.as_str())
             .fetch_all(&self.reader)
             .await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    MemberId(rows::get_text(row, "recipient")?),
-                    rows::get_u32(row, "pending")?,
-                ))
-            })
-            .collect()
+        rows.iter().map(pending_count_from_row).collect()
+    }
+
+    /// A room with its members and their pending counts, from one read
+    /// transaction: the three parts are one point in time. It runs the
+    /// queries of [`Self::room`], [`Self::members`] and
+    /// [`Self::pending_counts`]. `None` for an unknown room. `get_room`
+    /// reads its snapshot with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn room_snapshot(&self, id: &RoomId) -> StoreResult<Option<RoomRows>> {
+        self.room_snapshot_around(id, std::future::ready(())).await
+    }
+
+    /// [`Self::room_snapshot`], which awaits `between` after the read of the
+    /// room and before the other reads. A test commits a write there.
+    async fn room_snapshot_around(
+        &self,
+        id: &RoomId,
+        between: impl std::future::Future<Output = ()>,
+    ) -> StoreResult<Option<RoomRows>> {
+        let mut tx = self.reader.begin().await?;
+        let Some(room) = sqlx::query(ROOM_BY_ID)
+            .bind(id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let room = rows::room_from_row(&room)?;
+        between.await;
+        let members = sqlx::query(MEMBERS_OF_ROOM)
+            .bind(id.as_str())
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(rows::member_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        let pending = sqlx::query(PENDING_COUNTS)
+            .bind(id.as_str())
+            .bind(DeliveryState::Pending.as_str())
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(pending_count_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(Some(RoomRows {
+            room,
+            members,
+            pending,
+        }))
     }
 
     /// The deliveries of the member in `in_turn`, with their messages, in
@@ -233,6 +293,14 @@ impl Store {
     }
 }
 
+/// One row of [`PENDING_COUNTS`].
+fn pending_count_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<(MemberId, u32)> {
+    Ok((
+        MemberId(rows::get_text(row, "recipient")?),
+        rows::get_u32(row, "pending")?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::hub::testing::{agent, draft, human, open, room, send};
@@ -242,6 +310,49 @@ mod tests {
 
     fn seqs(messages: &[Message]) -> Vec<Seq> {
         messages.iter().map(|message| message.seq).collect()
+    }
+
+    #[tokio::test]
+    async fn room_snapshot_does_not_see_a_commit_between_its_reads() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a) = (human(&room), agent(&room, "impl"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        send(&mut writer, &room, &h, &[&a]).await;
+
+        // A message commits after the read of the room and before the
+        // other reads. The snapshot is the state before it.
+        let snapshot = store
+            .room_snapshot_around(&room.id, async {
+                send(&mut writer, &room, &h, &[&a]).await;
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.room.next_seq, 2);
+        assert_eq!(snapshot.members, vec![h.clone(), a.clone()]);
+        assert_eq!(snapshot.pending, vec![(a.id.clone(), 1)]);
+
+        // A new snapshot sees the commit, with the queries of the single reads.
+        let snapshot = store.room_snapshot(&room.id).await.unwrap().unwrap();
+        assert_eq!(
+            Some(snapshot.room.clone()),
+            store.room(&room.id).await.unwrap()
+        );
+        assert_eq!(snapshot.room.next_seq, 3);
+        assert_eq!(snapshot.members, store.members(&room.id).await.unwrap());
+        assert_eq!(
+            snapshot.pending,
+            store.pending_counts(&room.id).await.unwrap()
+        );
+        assert_eq!(snapshot.pending, vec![(a.id.clone(), 2)]);
+        assert_eq!(
+            store.room_snapshot(&RoomId::from("nothing")).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

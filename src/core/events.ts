@@ -7,6 +7,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ActivityEvent } from "../bindings/ActivityEvent";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { CoreResync } from "../bindings/CoreResync";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
@@ -15,6 +16,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 /** Keep one entry on each line, in alphabetical order. */
 export const EVENTS = {
   coreReady: "core://ready",
+  coreResync: "core://resync",
   memberActivity: "member://activity",
   memberChanged: "member://changed",
   messageAppended: "message://appended",
@@ -25,6 +27,8 @@ export const EVENTS = {
 /** The payload of each event, by its name. */
 export type EventPayloads = {
   [EVENTS.coreReady]: AppInfo;
+  /** State events were lost. Read each snapshot again (design 8.2). */
+  [EVENTS.coreResync]: CoreResync;
   [EVENTS.memberActivity]: ActivityEvent;
   [EVENTS.memberChanged]: MemberView;
   [EVENTS.messageAppended]: MessageView;
