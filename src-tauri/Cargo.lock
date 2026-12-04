@@ -27,6 +27,8 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "http",
+ "hyper",
+ "hyper-util",
  "libc",
  "proptest",
  "regex",
