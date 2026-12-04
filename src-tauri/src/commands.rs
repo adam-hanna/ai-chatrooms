@@ -32,6 +32,12 @@ use tauri::{Runtime, ipc::Invoke};
 // The areas. Two lines for each area, in alphabetical order.
 mod app;
 pub use app::*;
+mod members;
+pub use members::*;
+mod providers;
+pub use providers::*;
+mod rooms;
+pub use rooms::*;
 
 /// Makes [`COMMAND_NAMES`] and [`handler`] from the list in `command_list.rs`.
 macro_rules! command_list {

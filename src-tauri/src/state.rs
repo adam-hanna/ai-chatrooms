@@ -13,6 +13,7 @@
 //! until the startup ends, so a step that never ends blocks the UI. A panic in the
 //! startup task is reported as a startup failure (see [`run_guarded`]).
 
+use std::fmt;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,18 +21,47 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::watch;
 
+use crate::cli_env::ProviderService;
 use crate::commands::AppInfo;
 use crate::data_dir::{self, Build};
 use crate::error::{Error, Result};
-use crate::events;
+use crate::events::{self, EventSink, TauriSink};
+use crate::hub::HubHandle;
 use crate::store::{DATABASE_FILE, Store};
+use crate::supervisor::{SupervisorHandle, supervisor_channel};
 
-/// The running core. It owns the store. The hub and the supervisor will join it.
-#[derive(Debug)]
+/// The running core: the composition root (`docs/design.md`, section 4.4).
+/// Commands reach each part through its accessor.
 pub struct Core {
     name: String,
     version: String,
     store: Store,
+    hub: HubHandle,
+    supervisors: SupervisorHandle,
+    providers: Arc<ProviderService>,
+    events: Arc<dyn EventSink>,
+}
+
+/// The parts of a [`Core`]. Tests of the commands build a core from handles
+/// with [`Core::from_parts`].
+pub struct CoreParts {
+    pub name: String,
+    pub version: String,
+    pub store: Store,
+    pub hub: HubHandle,
+    pub supervisors: SupervisorHandle,
+    pub providers: Arc<ProviderService>,
+    pub events: Arc<dyn EventSink>,
+}
+
+impl fmt::Debug for Core {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Core")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Core {
@@ -39,18 +69,50 @@ impl Core {
     ///
     /// `name` and `version` are the product name and the version of the app.
     ///
+    /// Wave 0 (#56): the core has the store and the provider service with no
+    /// factory. The hub and the supervisor handles are not connected, so each
+    /// call to them returns "stopped". Issue #74 writes the ten startup steps
+    /// of `docs/design.md`, section 4.4, and `Core::start_with`.
+    ///
     /// # Errors
     ///
     /// Returns an error when the store does not open.
-    pub async fn start(name: String, version: String, data_dir: &Path) -> Result<Self> {
+    pub async fn start(
+        name: String,
+        version: String,
+        data_dir: &Path,
+        events: Arc<dyn EventSink>,
+    ) -> Result<Self> {
         let path = data_dir.join(DATABASE_FILE);
         tracing::info!(database = %path.display(), "opening the store");
         let store = Store::open(&path).await?;
-        Ok(Self {
+        let providers =
+            ProviderService::start(Vec::new(), store.clone(), Arc::clone(&events)).await;
+        // Handles with no task behind them: each call returns "stopped".
+        let (hub, _) = HubHandle::channel(1);
+        let (supervisors, _) = supervisor_channel();
+        Ok(Self::from_parts(CoreParts {
             name,
             version,
             store,
-        })
+            hub,
+            supervisors,
+            providers,
+            events,
+        }))
+    }
+
+    /// Builds a core from its parts. Tests of the commands use it.
+    pub fn from_parts(parts: CoreParts) -> Self {
+        Self {
+            name: parts.name,
+            version: parts.version,
+            store: parts.store,
+            hub: parts.hub,
+            supervisors: parts.supervisors,
+            providers: parts.providers,
+            events: parts.events,
+        }
     }
 
     /// Returns the facts about the app that the UI shows.
@@ -69,6 +131,26 @@ impl Core {
     /// Returns the store.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Returns the handle of the hub.
+    pub fn hub(&self) -> &HubHandle {
+        &self.hub
+    }
+
+    /// Returns the handle of the supervisor manager.
+    pub fn supervisors(&self) -> &SupervisorHandle {
+        &self.supervisors
+    }
+
+    /// Returns the provider service.
+    pub fn providers(&self) -> &Arc<ProviderService> {
+        &self.providers
+    }
+
+    /// Returns the event sink.
+    pub fn events(&self) -> &Arc<dyn EventSink> {
+        &self.events
     }
 }
 
@@ -186,7 +268,14 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) {
 /// `core://ready` event.
 pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path) {
     let package = app.package_info();
-    let started = Core::start(package.name.clone(), package.version.to_string(), data_dir).await;
+    let sink: Arc<dyn EventSink> = Arc::new(TauriSink::new(app.clone()));
+    let started = Core::start(
+        package.name.clone(),
+        package.version.to_string(),
+        data_dir,
+        sink,
+    )
+    .await;
     let core = match started {
         Ok(core) => Arc::new(core),
         Err(error) => return fail(app, &error),

@@ -1,9 +1,11 @@
 //! The Rust core of the app (PRD 5).
 //!
 //! The core holds all state. The webview only renders it. The module layout
-//! follows PRD 5, "Suggested crates and layout".
+//! follows PRD 5, "Suggested crates and layout", and `docs/design.md`,
+//! section 1.
 
 pub mod bus_mcp;
+pub mod cli_env;
 pub mod commands;
 pub mod data_dir;
 pub mod drivers;
@@ -11,6 +13,8 @@ pub mod error;
 pub mod events;
 pub mod hub;
 pub mod logging;
+pub mod model;
+pub mod process;
 pub mod state;
 pub mod store;
 pub mod supervisor;

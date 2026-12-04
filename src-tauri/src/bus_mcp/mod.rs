@@ -1,6 +1,72 @@
-//! The bus MCP server: it serves the bus tools to agents (PRD 5, "Components";
-//! PRD 9).
+//! The bus MCP server: it serves the bus tools to agents (PRD 9;
+//! `docs/design.md`, section 5).
 //!
-//! It binds to `127.0.0.1` on a random port, with one URL for each member that
-//! contains the member token. The sender of a message always comes from the
-//! token. No tool accepts a sender name.
+//! The server named `room` binds to `127.0.0.1` on a random port. The URL of a
+//! member is `http://127.0.0.1:<port>/mcp/<token>`. The token decides the room
+//! and the member. No tool accepts a sender name: `from` is always the member
+//! of the token. Tokens live in memory, as SHA-256 hashes only.
+//!
+//! This file is the contract. Issue #65 writes `tokens.rs`, `tools.rs` and
+//! `server.rs`. Provider names stay out of this module.
+
+use crate::drivers::BusUrl;
+use crate::model::{MemberId, RoomId};
+
+pub mod server;
+pub mod tokens;
+pub mod tools;
+
+pub use server::BusServer;
+
+/// The name of the MCP server. Each CLI shows a bus tool as
+/// `mcp__room__<tool>`.
+pub const SERVER_NAME: &str = "room";
+
+/// The member of a token.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MemberRef {
+    pub member: MemberId,
+    pub room: RoomId,
+}
+
+/// The supervisor gets member URLs through this trait.
+pub trait BusEndpoints: Send + Sync {
+    /// Makes a new token for the member and revokes its earlier token.
+    fn issue(&self, member: &MemberRef) -> BusUrl;
+    /// Revokes the token of the member.
+    fn revoke(&self, member: &MemberId);
+}
+
+/// The result of a bus tool: the JSON value of the result, or a tool error.
+pub type ToolOutcome = Result<serde_json::Value, ToolError>;
+
+/// A tool error: a normal MCP result with `isError: true` and one short text
+/// that tells the agent what to do (`docs/design.md`, section 5.3).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ToolError {
+    pub message: String,
+}
+
+impl ToolError {
+    /// A tool error with this text.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// An error of the bus server itself.
+#[derive(Debug, thiserror::Error)]
+pub enum BusError {
+    /// The server cannot bind its port.
+    #[error("cannot bind the bus server: {0}")]
+    Bind(#[from] std::io::Error),
+    /// The server failed after the start.
+    #[error("the bus server failed: {0}")]
+    Serve(String),
+    /// Wave 0 has no server. Issue #65 removes this variant.
+    #[error("not implemented: {0}")]
+    NotImplemented(&'static str),
+}

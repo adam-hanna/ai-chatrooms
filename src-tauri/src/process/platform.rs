@@ -1,0 +1,399 @@
+//! The platform-specific process code: process facts, signals and sessions
+//! (`docs/design.md`, section 4.5).
+//!
+//! This file is the only file of the crate with `unsafe` code or a `cfg` on
+//! the target OS (`tests/architecture.rs` checks it). Each function with an
+//! `unsafe` block has `#[allow(unsafe_code)]`.
+//!
+//! macOS reads the facts with `proc_pidinfo` (spike #18, tested). Linux reads
+//! `/proc`. The Linux code must compile, but nobody ran it.
+//!
+//! Wave 0 (#56) ports the tested functions of spike #18, because
+//! `signal_group` needs `facts` and `check`, and `cli_env` needs
+//! `new_session` and `signal_group`. Issue #68 owns this file and its tests.
+
+use serde::{Deserialize, Serialize};
+
+/// A process, identified by its pid and its start time. A pid alone is not an
+/// identity: the OS gives a free pid to a new process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// The start time from the OS, in microseconds. On Linux it has the
+    /// precision of a clock tick. Only equality is used.
+    pub started_at_us: i64,
+}
+
+/// The facts about one live process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessFacts {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub started_at_us: i64,
+}
+
+impl ProcessFacts {
+    /// The identity of the process.
+    pub fn identity(&self) -> ProcessIdentity {
+        ProcessIdentity {
+            pid: self.pid,
+            started_at_us: self.started_at_us,
+        }
+    }
+}
+
+/// The result of the identity check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityCheck {
+    /// The pid is alive and has the recorded start time.
+    Same,
+    /// No live process has the pid. A zombie counts as gone.
+    Gone,
+    /// The pid is alive with a different start time: another process has it.
+    Reused,
+}
+
+/// A signal that the core sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    Term,
+    Int,
+    Kill,
+}
+
+impl Signal {
+    fn number(self) -> libc::c_int {
+        match self {
+            Self::Term => libc::SIGTERM,
+            Self::Int => libc::SIGINT,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
+/// The facts about `pid`, or `None` when no live process has it. A zombie
+/// counts as gone.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn facts(pid: u32) -> Option<ProcessFacts> {
+    let raw = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: `proc_bsdinfo` is plain data, so all zero bytes are a valid
+    // value. `proc_pidinfo` writes at most `size` bytes into it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: the buffer is a valid `proc_bsdinfo` of `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            raw,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    /// `SZOMB` of `<sys/proc.h>`.
+    const ZOMBIE: u32 = 5;
+    if written != size || info.pbi_status == ZOMBIE {
+        return None;
+    }
+    let seconds = i64::try_from(info.pbi_start_tvsec).ok()?;
+    let micros = i64::try_from(info.pbi_start_tvusec).ok()?;
+    Some(ProcessFacts {
+        pid,
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        started_at_us: seconds.checked_mul(1_000_000)?.checked_add(micros)?,
+    })
+}
+
+/// The facts about `pid`, or `None` when no live process has it. A zombie
+/// counts as gone.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn facts(pid: u32) -> Option<ProcessFacts> {
+    if pid == 0 {
+        return None;
+    }
+    // `/proc/<pid>/stat`: "pid (comm) state ppid pgrp session ... starttime".
+    // The name can hold spaces and parentheses, so read after the last ')'.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
+    if fields.first() == Some(&"Z") || fields.first() == Some(&"X") {
+        return None;
+    }
+    let ticks: i64 = fields.get(19)?.parse().ok()?;
+    // SAFETY: `sysconf` reads a constant of the system.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "c_long is i64 on 64-bit Linux and i32 on 32-bit Linux."
+    )]
+    let per_second = i64::from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
+    if per_second <= 0 {
+        return None;
+    }
+    Some(ProcessFacts {
+        pid,
+        ppid: fields.get(1)?.parse().ok()?,
+        pgid: fields.get(2)?.parse().ok()?,
+        started_at_us: ticks.checked_mul(1_000_000)? / per_second,
+    })
+}
+
+/// The pids of all processes.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn all_pids() -> Vec<u32> {
+    // SAFETY: with a null buffer, `proc_listallpids` returns only the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // Room for processes that start between the two calls.
+    let mut pids: Vec<libc::c_int> = vec![0; count + 256];
+    let Ok(bytes) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
+        return Vec::new();
+    };
+    // SAFETY: the buffer has `bytes` bytes.
+    let written =
+        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), bytes) };
+    pids.truncate(usize::try_from(written).unwrap_or(0));
+    pids.into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .collect()
+}
+
+/// The pids of all processes.
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The facts about each live process that this user can read.
+pub fn all_processes() -> Vec<ProcessFacts> {
+    all_pids().into_iter().filter_map(facts).collect()
+}
+
+/// Compares the live process with the recorded identity. Equality of the start
+/// time, with no tolerance.
+pub fn check(identity: &ProcessIdentity) -> IdentityCheck {
+    match facts(identity.pid) {
+        None => IdentityCheck::Gone,
+        Some(live) if live.started_at_us == identity.started_at_us => IdentityCheck::Same,
+        Some(_) => IdentityCheck::Reused,
+    }
+}
+
+/// Each live process below `root` in the process tree, without `root`. Empty
+/// when `root` does not pass `check`. The walk follows the parent pid, so it
+/// finds a process only while each process between it and `root` is alive.
+pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    if check(root) != IdentityCheck::Same {
+        return Vec::new();
+    }
+    let all = all_processes();
+    let mut parents = vec![root.pid];
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(parent) = parents.get(index).copied() {
+        for process in &all {
+            if process.ppid == parent && !parents.contains(&process.pid) {
+                parents.push(process.pid);
+                found.push(process.identity());
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+/// The pid and the process group of the core itself.
+#[allow(unsafe_code)]
+fn own_pid_and_group() -> (u32, u32) {
+    // SAFETY: `getpgrp` only reads.
+    let group = unsafe { libc::getpgrp() };
+    (std::process::id(), u32::try_from(group).unwrap_or(0))
+}
+
+/// Sends the signal only if `check` gives `Same`. Never to pid 0, pid 1 or the
+/// core itself. Returns `true` when the signal was sent.
+#[allow(unsafe_code)]
+pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool {
+    let (me, _) = own_pid_and_group();
+    if identity.pid <= 1 || identity.pid == me || check(identity) != IdentityCheck::Same {
+        return false;
+    }
+    let Ok(pid) = libc::pid_t::try_from(identity.pid) else {
+        return false;
+    };
+    // SAFETY: `kill` with a pid that passed the identity check.
+    unsafe { libc::kill(pid, signal.number()) == 0 }
+}
+
+/// Sends the signal to the process group `pgid` only if the leader passes
+/// `check` and leads `pgid`. While the leader lives, no other group can have
+/// its ID. Never to the group of the core. Returns `true` when the signal was
+/// sent.
+#[allow(unsafe_code)]
+pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool {
+    let (_, own_group) = own_pid_and_group();
+    if pgid <= 1 || pgid == own_group || leader.pid != pgid {
+        return false;
+    }
+    let leads = facts(leader.pid)
+        .is_some_and(|live| live.started_at_us == leader.started_at_us && live.pgid == pgid);
+    if !leads {
+        return false;
+    }
+    let Ok(group) = libc::pid_t::try_from(pgid) else {
+        return false;
+    };
+    // SAFETY: `killpg` with a group whose leader passed the identity check.
+    unsafe { libc::killpg(group, signal.number()) == 0 }
+}
+
+/// Makes the child call `setsid`, so that it leads a new session and a new
+/// process group. A child in its own session gets no signal of the terminal of
+/// the core.
+#[allow(unsafe_code)]
+pub fn new_session(command: &mut tokio::process::Command) {
+    // SAFETY: the closure runs in the child between `fork` and `exec`. It
+    // calls only `setsid`, which is async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+/// Makes the child the leader of a new process group (with no new session).
+pub fn new_process_group(command: &mut tokio::process::Command) {
+    command.process_group(0);
+}
+
+/// The signal that ended a process, if a signal ended it.
+pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn own_identity() -> ProcessIdentity {
+        facts(std::process::id()).unwrap().identity()
+    }
+
+    #[test]
+    fn facts_of_the_own_process_are_found() {
+        let me = facts(std::process::id()).unwrap();
+        assert_eq!(me.pid, std::process::id());
+        assert!(me.started_at_us > 0);
+        assert!(all_processes().iter().any(|p| p.pid == me.pid));
+    }
+
+    #[test]
+    fn check_compares_the_start_time_exactly() {
+        let me = own_identity();
+        assert_eq!(check(&me), IdentityCheck::Same);
+        let other_start = ProcessIdentity {
+            started_at_us: me.started_at_us + 1,
+            ..me
+        };
+        assert_eq!(check(&other_start), IdentityCheck::Reused);
+        let no_process = ProcessIdentity {
+            pid: 0,
+            started_at_us: 1,
+        };
+        assert_eq!(check(&no_process), IdentityCheck::Gone);
+    }
+
+    #[test]
+    fn the_core_never_signals_itself_or_its_group() {
+        let me = own_identity();
+        assert!(!signal(&me, Signal::Term));
+        let (_, group) = own_pid_and_group();
+        assert!(!signal_group(&me, group, Signal::Term));
+    }
+
+    async fn spawn_sleeper(session: bool) -> (tokio::process::Child, ProcessIdentity) {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("30").kill_on_drop(true);
+        if session {
+            new_session(&mut command);
+        } else {
+            new_process_group(&mut command);
+        }
+        let child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        // The child is visible to `proc_pidinfo` directly after `spawn`.
+        let identity = facts(pid).unwrap().identity();
+        (child, identity)
+    }
+
+    #[tokio::test]
+    async fn signal_group_stops_a_child_that_leads_its_group() {
+        for session in [true, false] {
+            let (mut child, identity) = spawn_sleeper(session).await;
+            assert_eq!(facts(identity.pid).unwrap().pgid, identity.pid);
+
+            // A wrong start time or a wrong group is refused.
+            let wrong = ProcessIdentity {
+                started_at_us: identity.started_at_us - 1,
+                ..identity
+            };
+            assert!(!signal_group(&wrong, identity.pid, Signal::Kill));
+            assert!(!signal_group(&identity, identity.pid + 1, Signal::Kill));
+
+            assert!(signal_group(&identity, identity.pid, Signal::Kill));
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!status.success());
+            assert_eq!(check(&identity), IdentityCheck::Gone);
+            // The process is gone, so a second signal is refused.
+            assert!(!signal_group(&identity, identity.pid, Signal::Kill));
+        }
+    }
+
+    #[tokio::test]
+    async fn descendants_finds_the_child_of_a_shell() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 30 & wait"])
+            .kill_on_drop(true);
+        new_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let root = facts(child.id().unwrap()).unwrap().identity();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let found = loop {
+            let found = descendants(&root);
+            if !found.is_empty() || std::time::Instant::now() > deadline {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(facts(found[0].pid).unwrap().ppid, root.pid);
+
+        assert!(signal_group(&root, root.pid, Signal::Kill));
+        child.wait().await.unwrap();
+    }
+}

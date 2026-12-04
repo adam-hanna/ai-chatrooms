@@ -4,4 +4,4 @@
  * The kind of a [`CommandError`]. The UI can make decisions on the kind. It must
  * not make decisions on the message text.
  */
-export type ErrorKind = "startup" | "database" | "io" | "internal";
+export type ErrorKind = "startup" | "database" | "io" | "internal" | "invalid" | "not_found" | "unavailable";
