@@ -7,20 +7,25 @@
 //!
 //! - The `SupervisorLink` and the `EventSink` of the test read the store when
 //!   the hub calls them. Thus they prove that the hub committed a change before
-//!   it woke a member or emitted an event. The link can also hold the hub task
-//!   in a wake. Then the test puts commands in the queue at an exact point, or
-//!   crashes the hub between a commit and its answer.
+//!   it woke a member or emitted an event. The hooks can also hold the hub task
+//!   in a wake or in a `MemberChanged` event. Then the test puts commands in
+//!   the queue at an exact point, or crashes the hub between a commit and its
+//!   answer.
 //! - The test adds three SQLite triggers to its temporary database. They make a
 //!   write fail for a marked body, input ID or turn ID. Thus the test proves
 //!   that a failed transaction changes nothing.
 //!
 //! The model in this file is an independent statement of the rules: PRD 7.1
 //! (depth), PRD 7.2 (routing), PRD 7.4 and design 4.1 (the delivery lifecycle,
-//! the attempts, the events and the wakes), and design 3.3 (`recover`). It
-//! does not call the code under test.
+//! the attempts, the events and the wakes), and design 3.3 (`recover` and the
+//! size limit of a claim). It does not call the code under test, and it
+//! states the limits itself.
 //!
-//! No test sleeps or reads the clock. Each case is deterministic for its list
-//! of operations. Set `PROPTEST_CASES` for a long run, for example
+//! No assertion depends on time, and no test sleeps. Each case is
+//! deterministic for its list of operations. No wait of the test depends on a
+//! correct hub: a wait for a hold also ends when the held command answers,
+//! and a case that hangs anyway fails after `CASE_LIMIT` with its operations.
+//! Set `PROPTEST_CASES` for a long run, for example
 //! `PROPTEST_CASES=5000 pnpm --dir <worktree> test:rust -- --test hub_property`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -30,13 +35,14 @@ use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
+use std::time::Duration;
 
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{HubError, HubHandle, PostOrigin, SupervisorLink, TurnBatch, spawn_hub};
 use ai_chatrooms::model::{
-    ALL_MEMBERS, Delivery, DeliveryState, HUMAN_MEMBER_NAME, InputId, MAX_DELIVERY_ATTEMPTS,
-    MemberId, MemberKind, Message, MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt,
-    ProviderId, RoomId, RoomState, RoutingState, Seq, TurnId,
+    ALL_MEMBERS, Delivery, DeliveryState, HUMAN_MEMBER_NAME, InputId, MemberId, MemberKind,
+    Message, MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomId,
+    RoomState, RoutingState, Seq, TurnId,
 };
 use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, RecoveryReport, Store, StoreError};
 use proptest::collection::vec;
@@ -54,6 +60,23 @@ const CONCURRENT_DIVISOR: u32 = 4;
 const MAX_AGENTS: usize = 4;
 /// The name of the room of the sequential test.
 const ROOM_NAME: &str = "prop";
+
+// The limits of the rules, stated here from the documents and not imported
+// from the crate, so that a wrong constant in the crate fails the test.
+
+/// PRD 7.4: a delivery is `failed` when it was "returned to `pending` 3
+/// times without a completed turn".
+const ATTEMPTS_TO_FAIL: u32 = 3;
+/// PRD 7.1 and design 5.3: a body has at most 32 KiB.
+const MAX_BODY: usize = 32 * 1024;
+/// Design 3.3, "Size limit": one claim takes the pending deliveries in `seq`
+/// order while the sum of their body bytes stays at or below 64 KiB, and
+/// always the first one.
+const CLAIM_LIMIT: usize = 64 * 1024;
+/// The sizes of a large body. Two bodies of `MAX_BODY`, or four of half of
+/// it, are exactly `CLAIM_LIMIT`, so a claim reaches the limit exactly. Three
+/// of the other sizes are more than the limit.
+const LARGE_BODIES: [usize; 4] = [MAX_BODY, MAX_BODY / 2, 22 * 1024 + 7, 27_000];
 
 /// The proptest settings. `PROPTEST_CASES` replaces the default count.
 fn config(default_cases: u32) -> ProptestConfig {
@@ -120,8 +143,18 @@ enum Seen {
     Wake { member: MemberId, next_seq: Seq },
 }
 
-/// Holds the hub task in its next wake until the test releases it.
+/// Where the hub task stops for the test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldAt {
+    /// The next wake: after the commit of a send.
+    Wake,
+    /// The next `MemberChanged` event: after the commit of a claim.
+    MemberChanged,
+}
+
+/// Holds the hub task at its next `at` until the test releases it.
 struct Arm {
+    at: HoldAt,
     /// After the release the hub task panics: a crash after a commit and before
     /// the answer.
     crash: bool,
@@ -164,18 +197,40 @@ impl Recorder {
         std::mem::take(&mut *lock(&self.problems))
     }
 
-    /// Holds the next wake. Returns the signal that the hub is held and the
-    /// sender that releases it.
-    fn arm(&self, crash: bool) -> (oneshot::Receiver<()>, std_mpsc::Sender<()>) {
+    /// Holds the hub at its next `at`. Returns the signal that the hub is
+    /// held and the sender that releases it.
+    fn arm(&self, crash: bool, at: HoldAt) -> (oneshot::Receiver<()>, std_mpsc::Sender<()>) {
         let (entered, entered_rx) = oneshot::channel();
         let (release_tx, release) = std_mpsc::channel();
         let old = lock(&self.arm).replace(Arm {
+            at,
             crash,
             entered,
             release,
         });
         assert!(old.is_none(), "one arm at a time");
         (entered_rx, release_tx)
+    }
+
+    /// Runs in the hub task. When the test armed a hold at `at`, signals it,
+    /// waits for the release, and then crashes the hub when asked.
+    fn hold(&self, at: HoldAt) {
+        let arm = {
+            let mut armed = lock(&self.arm);
+            if armed.as_ref().is_some_and(|arm| arm.at == at) {
+                armed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(arm) = arm {
+            let _ = arm.entered.send(());
+            let released = tokio::task::block_in_place(|| arm.release.recv());
+            assert!(released.is_ok(), "the test releases the hub");
+            if arm.crash {
+                std::panic::resume_unwind(Box::new(SimulatedCrash));
+            }
+        }
     }
 }
 
@@ -221,16 +276,7 @@ impl SupervisorLink for Recorder {
             member: member.clone(),
             next_seq,
         });
-
-        let arm = lock(&self.arm).take();
-        if let Some(arm) = arm {
-            let _ = arm.entered.send(());
-            let released = tokio::task::block_in_place(|| arm.release.recv());
-            assert!(released.is_ok(), "the test releases the hub");
-            if arm.crash {
-                std::panic::resume_unwind(Box::new(SimulatedCrash));
-            }
-        }
+        self.hold(HoldAt::Wake);
     }
 }
 
@@ -292,10 +338,13 @@ impl EventSink for Recorder {
                     failed_for: view.failed_for.into_iter().collect(),
                 });
             }
-            UiEvent::MemberChanged(view) => lock(&self.seen).push(Seen::Pending {
-                member: view.id,
-                count: view.pending_deliveries,
-            }),
+            UiEvent::MemberChanged(view) => {
+                lock(&self.seen).push(Seen::Pending {
+                    member: view.id,
+                    count: view.pending_deliveries,
+                });
+                self.hold(HoldAt::MemberChanged);
+            }
             _ => {}
         }
     }
@@ -580,14 +629,33 @@ enum QueuedCommand {
 /// A send or a command that the hub must refuse with no change.
 #[derive(Debug, Clone)]
 enum Invalid {
-    UnknownName { human: bool },
-    EmptyBody { human: bool },
+    UnknownName {
+        human: bool,
+    },
+    EmptyBody {
+        human: bool,
+    },
     AgentToAll(usize),
-    UnknownReplyTo { human: bool, ahead: u8 },
+    UnknownReplyTo {
+        human: bool,
+        ahead: u8,
+    },
     UnknownSender,
     HumanEmptyTo,
     ClaimUnknownMember,
     FinishUnknownMember,
+    /// A body of `MAX_BODY + 1` bytes.
+    BodyTooLarge {
+        human: bool,
+    },
+    /// A body with a control character that a body cannot have.
+    ControlCharacter {
+        human: bool,
+    },
+    /// The kind `system`: only the app sends it (PRD 9).
+    System {
+        human: bool,
+    },
 }
 
 /// A write that a trigger makes fail.
@@ -606,10 +674,13 @@ enum Fault {
 /// One operation. An agent index is taken modulo the count of agents.
 #[derive(Debug, Clone)]
 enum Op {
+    /// `large`: a body of one of `LARGE_BODIES`, so that claims reach
+    /// `CLAIM_LIMIT`.
     HumanSend {
         to: Targets,
         fyi: bool,
         reply_to: Option<u8>,
+        large: Option<u8>,
     },
     /// In a turn when the agent has an open input. Else a send with no input.
     AgentSend {
@@ -617,15 +688,21 @@ enum Op {
         to: Vec<Name>,
         kind: Kind,
         reply_to: Option<u8>,
+        large: Option<u8>,
     },
     Claim {
         agent: usize,
     },
-    /// Finishes the oldest open input of the agent. With no open input, it
-    /// finishes an input that carries nothing.
+    /// One finish for several inputs of the agent (a steered turn, a
+    /// shutdown, the manager after a panic): `picks` selects open inputs, in
+    /// any order. `stale` adds an input that carries nothing (a finished one
+    /// or an unknown one). With no open input, the finish names only such an
+    /// input.
     Finish {
         agent: usize,
         outcome: Outcome,
+        picks: Vec<u8>,
+        stale: bool,
     },
     /// The hub crashes while it waits. The open inputs are forgotten. With
     /// `pause` the room is `paused` after the restart, else `running`.
@@ -637,6 +714,14 @@ enum Op {
     /// its queue.
     CrashInWake {
         to: Vec<usize>,
+        queued: Vec<QueuedCommand>,
+    },
+    /// A claim of the agent. The hub crashes at its `MemberChanged` event,
+    /// after the commit and before the answer, with these commands in its
+    /// queue. With nothing to claim, the claim answers `None` and the hub
+    /// crashes while it waits.
+    CrashInClaim {
+        agent: usize,
         queued: Vec<QueuedCommand>,
     },
     /// The caller of a claim drops it before the hub handles it. The hub is
@@ -666,6 +751,11 @@ fn agents() -> impl Strategy<Value = Vec<usize>> {
 
 fn reply_to() -> impl Strategy<Value = Option<u8>> {
     proptest::option::weighted(0.2, any::<u8>())
+}
+
+/// Sometimes a large body: an index into `LARGE_BODIES`.
+fn large() -> impl Strategy<Value = Option<u8>> {
+    proptest::option::weighted(0.12, any::<u8>())
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -703,6 +793,9 @@ fn op() -> impl Strategy<Value = Op> {
         Just(Invalid::HumanEmptyTo),
         Just(Invalid::ClaimUnknownMember),
         Just(Invalid::FinishUnknownMember),
+        any::<bool>().prop_map(|human| Invalid::BodyTooLarge { human }),
+        any::<bool>().prop_map(|human| Invalid::ControlCharacter { human }),
+        any::<bool>().prop_map(|human| Invalid::System { human }),
     ];
     let fault = prop_oneof![
         agents().prop_map(Fault::Message),
@@ -710,15 +803,23 @@ fn op() -> impl Strategy<Value = Op> {
         agent().prop_map(Fault::Claim),
         agent().prop_map(Fault::Finish),
     ];
+    let picks = prop_oneof![
+        3 => vec(any::<u8>(), 1..=1),
+        2 => vec(any::<u8>(), 2..=3),
+    ];
     prop_oneof![
-        4 => (targets, any::<bool>(), reply_to())
-            .prop_map(|(to, fyi, reply_to)| Op::HumanSend { to, fyi, reply_to }),
-        4 => (agent(), vec(name, 0..=3), kind, reply_to())
-            .prop_map(|(from, to, kind, reply_to)| Op::AgentSend { from, to, kind, reply_to }),
+        4 => (targets, any::<bool>(), reply_to(), large())
+            .prop_map(|(to, fyi, reply_to, large)| Op::HumanSend { to, fyi, reply_to, large }),
+        4 => (agent(), vec(name, 0..=3), kind, reply_to(), large()).prop_map(
+            |(from, to, kind, reply_to, large)| Op::AgentSend { from, to, kind, reply_to, large }
+        ),
         5 => agent().prop_map(|agent| Op::Claim { agent }),
-        5 => (agent(), outcome).prop_map(|(agent, outcome)| Op::Finish { agent, outcome }),
+        5 => (agent(), outcome, picks, proptest::bool::weighted(0.15)).prop_map(
+            |(agent, outcome, picks, stale)| Op::Finish { agent, outcome, picks, stale }
+        ),
         1 => prop_oneof![3 => Just(false), 1 => Just(true)].prop_map(|pause| Op::Crash { pause }),
-        1 => (agents(), vec(pending, 0..=4)).prop_map(|(to, queued)| Op::CrashInWake { to, queued }),
+        1 => (agents(), vec(pending.clone(), 0..=4)).prop_map(|(to, queued)| Op::CrashInWake { to, queued }),
+        1 => (agent(), vec(pending, 0..=2)).prop_map(|(agent, queued)| Op::CrashInClaim { agent, queued }),
         1 => (agent(), agents()).prop_map(|(agent, to)| Op::AbandonedClaim { agent, to }),
         1 => invalid.prop_map(Op::Invalid),
         1 => fault.prop_map(Op::Fault),
@@ -741,9 +842,10 @@ enum Who {
 #[derive(Debug, Clone)]
 struct ModelMessage {
     from: Who,
-    /// The `to` of the row: the names of the draft, with `all` expanded and
-    /// with no sender.
-    to: BTreeSet<Who>,
+    /// The `to` of the row, in order (design 4.1): the names of the draft in
+    /// the order of their first occurrence, with no sender, and `all`
+    /// expanded to the agents in roster order.
+    to: Vec<Who>,
     kind: MessageKind,
     body: String,
     reply_to: Option<Seq>,
@@ -761,6 +863,9 @@ enum ModelState {
     /// With the turn ID.
     Done(String),
     Failed,
+    /// Only for a row of the store that no rule makes, for example a
+    /// `pending` delivery that still has an input ID.
+    Unexpected(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -832,13 +937,24 @@ impl Model {
         self.seqs_where(agent, |state| *state == ModelState::Pending)
     }
 
-    /// What a claim of the agent takes now.
+    /// What a claim of the agent takes now: nothing while the room is
+    /// paused (PRD 7.2). Else the pending deliveries in `seq` order while the
+    /// sum of their body bytes stays at or below `CLAIM_LIMIT`, and always
+    /// the first one (design 3.3, "Size limit").
     fn claimable(&self, agent: usize) -> Vec<Seq> {
         if self.paused {
-            Vec::new()
-        } else {
-            self.pending(agent)
+            return Vec::new();
         }
+        let mut total = 0;
+        let mut seqs = Vec::new();
+        for seq in self.pending(agent) {
+            total += self.message(seq).body.len();
+            if !seqs.is_empty() && total > CLAIM_LIMIT {
+                break;
+            }
+            seqs.push(seq);
+        }
+        seqs
     }
 
     fn pending_count(&self, agent: usize) -> u32 {
@@ -876,8 +992,15 @@ impl Model {
         reply_to: Option<Seq>,
         body: String,
     ) -> ModelMessage {
-        // The sender's own name is ignored. A name two times is one name.
-        let to: BTreeSet<Who> = to.iter().copied().filter(|who| *who != from).collect();
+        // The sender's own name is ignored. A name two times is one entry, at
+        // its first place.
+        let mut ordered: Vec<Who> = Vec::new();
+        for who in to {
+            if *who != from && !ordered.contains(who) {
+                ordered.push(*who);
+            }
+        }
+        let to = ordered;
         // The human reads the log and gets no delivery (design 4.1). An `fyi`
         // is stored only (rule 2). Else each named agent gets one (rule 3).
         let recipients: BTreeSet<usize> = if kind == MessageKind::Fyi {
@@ -940,7 +1063,8 @@ impl Model {
         seq
     }
 
-    /// A claim takes each pending delivery of the agent (PRD 7.4).
+    /// A claim takes the pending deliveries of the agent (PRD 7.4) up to the
+    /// size limit.
     fn claim(&mut self, agent: usize, input: &str) -> Vec<Seq> {
         let seqs = self.claimable(agent);
         for seq in &seqs {
@@ -950,12 +1074,23 @@ impl Model {
         seqs
     }
 
-    /// The end of a turn (PRD 7.4; design 4.1 and 10, item 7). Returns the
-    /// `seq` values whose delivery became `failed`.
-    fn finish(&mut self, agent: usize, input: &str, outcome: Outcome, turn: &str) -> Vec<Seq> {
+    /// The end of a turn for one or more inputs (PRD 7.4; design 4.1 and 10,
+    /// items 4 and 7). Returns the `seq` values whose delivery became
+    /// `failed`.
+    fn finish(
+        &mut self,
+        agent: usize,
+        inputs: &[String],
+        outcome: Outcome,
+        turn: &str,
+    ) -> Vec<Seq> {
         let mut failed = Vec::new();
         for ((seq, recipient), delivery) in &mut self.deliveries {
-            if *recipient != agent || delivery.state != ModelState::InTurn(input.to_owned()) {
+            let named = match &delivery.state {
+                ModelState::InTurn(input) => inputs.contains(input),
+                _ => false,
+            };
+            if *recipient != agent || !named {
                 continue;
             }
             match outcome {
@@ -963,7 +1098,7 @@ impl Model {
                 Outcome::UncountedRetry => delivery.state = ModelState::Pending,
                 Outcome::CountedRetry => {
                     delivery.attempts += 1;
-                    if delivery.attempts >= MAX_DELIVERY_ATTEMPTS {
+                    if delivery.attempts >= ATTEMPTS_TO_FAIL {
                         delivery.state = ModelState::Failed;
                         failed.push(*seq);
                     } else {
@@ -972,8 +1107,8 @@ impl Model {
                 }
             }
         }
-        self.open[agent].retain(|open| open.id != input);
-        self.closed[agent] = Some(input.to_owned());
+        self.open[agent].retain(|open| !inputs.contains(&open.id));
+        self.closed[agent] = inputs.last().cloned();
         failed
     }
 
@@ -985,7 +1120,7 @@ impl Model {
         for delivery in self.deliveries.values_mut() {
             if let ModelState::InTurn(_) = delivery.state {
                 delivery.attempts += 1;
-                if delivery.attempts >= MAX_DELIVERY_ATTEMPTS {
+                if delivery.attempts >= ATTEMPTS_TO_FAIL {
                     delivery.state = ModelState::Failed;
                     report.failed += 1;
                 } else {
@@ -1002,6 +1137,18 @@ impl Model {
 }
 
 // ----- The runner: one case -----
+
+/// A command that the test holds in the hub and then crashes.
+enum Held {
+    Send { names: Vec<String>, to: Vec<Who> },
+    Claim(usize),
+}
+
+/// What the held command committed, for the model.
+enum Committed {
+    Send(Box<ModelMessage>),
+    Claim(usize, String),
+}
 
 /// The effects that the hooks saw for one operation.
 #[derive(Debug, Default)]
@@ -1071,9 +1218,21 @@ impl Runner {
         }
     }
 
+    /// A unique body: the prefix and a number.
     fn body(&mut self, prefix: &str) -> String {
+        self.body_of(prefix, None)
+    }
+
+    /// A unique body. With `large`, it has one of the sizes of `LARGE_BODIES`.
+    fn body_of(&mut self, prefix: &str, large: Option<u8>) -> String {
         self.bodies += 1;
-        format!("{prefix}{}", self.bodies)
+        let mut body = format!("{prefix}{}", self.bodies);
+        if let Some(pick) = large {
+            let size = LARGE_BODIES[usize::from(pick) % LARGE_BODIES.len()];
+            body.push('-');
+            body.extend(std::iter::repeat_n('x', size - body.len()));
+        }
+        body
     }
 
     /// A `reply_to` of an existing message, from a generated number.
@@ -1247,15 +1406,19 @@ impl Runner {
                         self.step, row.recipient
                     )
                 });
-            let state = match row.state {
-                DeliveryState::Pending => ModelState::Pending,
-                DeliveryState::InTurn => {
-                    ModelState::InTurn(row.input_id.map(|input| input.0).unwrap_or_default())
+            // A retry and `recover` clear the input ID (design 3.3).
+            let state = match (row.state, row.input_id) {
+                (DeliveryState::Pending, None) => ModelState::Pending,
+                (DeliveryState::Failed, None) => ModelState::Failed,
+                (DeliveryState::InTurn, input) => {
+                    ModelState::InTurn(input.map(|input| input.0).unwrap_or_default())
                 }
-                DeliveryState::Done => {
+                (DeliveryState::Done, _) => {
                     ModelState::Done(row.turn_id.map(|turn| turn.0).unwrap_or_default())
                 }
-                DeliveryState::Failed => ModelState::Failed,
+                (state, Some(input)) => {
+                    ModelState::Unexpected(format!("{state:?} with the input ID {input}"))
+                }
             };
             let old = actual.insert(
                 agent,
@@ -1307,9 +1470,12 @@ impl Runner {
             "{}: from of message {seq}",
             self.step
         );
-        let to: BTreeSet<MemberId> = row.to.iter().cloned().collect();
-        let expected_to: BTreeSet<MemberId> = model.to.iter().map(|who| self.id(*who)).collect();
-        assert_eq!(to, expected_to, "{}: to of message {seq}", self.step);
+        let expected_to: Vec<MemberId> = model.to.iter().map(|who| self.id(*who)).collect();
+        assert_eq!(
+            row.to, expected_to,
+            "{}: to of message {seq}, in order",
+            self.step
+        );
         assert_eq!(row.kind, model.kind, "{}: kind of message {seq}", self.step);
         assert_eq!(
             row.body, model.body,
@@ -1366,17 +1532,24 @@ impl Runner {
     async fn run(&mut self, index: usize, op: &Op) {
         self.step = format!("op {index} ({op:?})");
         match op {
-            Op::HumanSend { to, fyi, reply_to } => {
+            Op::HumanSend {
+                to,
+                fyi,
+                reply_to,
+                large,
+            } => {
                 let (names, to) = self.targets(to);
                 let kind = if *fyi { Kind::Fyi } else { Kind::Default };
                 let reply_to = self.reply_to(*reply_to);
-                self.send(Who::Human, names, &to, kind, reply_to).await;
+                self.send(Who::Human, names, &to, kind, reply_to, *large)
+                    .await;
             }
             Op::AgentSend {
                 from,
                 to,
                 kind,
                 reply_to,
+                large,
             } => {
                 let from = Who::Agent(from % self.n());
                 let (names, to): (Vec<String>, Vec<Who>) = to
@@ -1391,18 +1564,31 @@ impl Runner {
                     })
                     .unzip();
                 let reply_to = self.reply_to(*reply_to);
-                self.send(from, names, &to, *kind, reply_to).await;
+                self.send(from, names, &to, *kind, reply_to, *large).await;
             }
             Op::Claim { agent } => {
                 let agent = agent % self.n();
                 self.claim(agent).await;
             }
-            Op::Finish { agent, outcome } => {
+            Op::Finish {
+                agent,
+                outcome,
+                picks,
+                stale,
+            } => {
                 let agent = agent % self.n();
-                self.finish(agent, *outcome).await;
+                let inputs = self.inputs_to_finish(agent, picks, *stale);
+                self.finish(agent, inputs, *outcome).await;
             }
             Op::Crash { pause } => self.crash(*pause).await,
-            Op::CrashInWake { to, queued } => self.crash_in_wake(to, queued).await,
+            Op::CrashInWake { to, queued } => {
+                let (names, to) = self.agent_names(to);
+                self.crash_held(Held::Send { names, to }, queued).await;
+            }
+            Op::CrashInClaim { agent, queued } => {
+                let agent = agent % self.n();
+                self.crash_held(Held::Claim(agent), queued).await;
+            }
             Op::AbandonedClaim { agent, to } => {
                 let agent = agent % self.n();
                 self.abandoned_claim(agent, to).await;
@@ -1420,8 +1606,9 @@ impl Runner {
         to: &[Who],
         kind: Kind,
         reply_to: Option<Seq>,
+        large: Option<u8>,
     ) {
-        let body = self.body("m");
+        let body = self.body_of("m", large);
         let message_kind = kind.draft_kind().unwrap_or(MessageKind::Message);
         let expected = self
             .model
@@ -1617,26 +1804,64 @@ impl Runner {
         if let Some(open) = self.model.open[agent].front() {
             return (open.id.clone(), open.seqs.iter().copied().collect());
         }
+        self.input_to_finish_stale(agent)
+    }
+
+    /// The inputs of one finish: the open inputs that `picks` selects, in the
+    /// order of `picks`, and with `stale` (or with no open input) one input
+    /// that carries nothing.
+    fn inputs_to_finish(&mut self, agent: usize, picks: &[u8], stale: bool) -> Vec<String> {
+        let open: Vec<String> = self.model.open[agent]
+            .iter()
+            .map(|open| open.id.clone())
+            .collect();
+        let mut inputs: Vec<String> = if open.is_empty() {
+            Vec::new()
+        } else {
+            picks
+                .iter()
+                .map(|pick| open[usize::from(*pick) % open.len()].clone())
+                .collect()
+        };
+        if stale || inputs.is_empty() {
+            let (input, _) = self.input_to_finish_stale(agent);
+            inputs.push(input);
+        }
+        inputs
+    }
+
+    /// An input that carries nothing: the last finished one, or a new one.
+    fn input_to_finish_stale(&mut self, agent: usize) -> (String, Vec<Seq>) {
         let input = self.model.closed[agent]
             .clone()
             .unwrap_or_else(|| self.model.new_input());
         (input, Vec::new())
     }
 
-    async fn finish(&mut self, agent: usize, outcome: Outcome) {
-        let (input, seqs) = self.input_to_finish(agent);
-        let turn = format!("turn-{input}");
+    async fn finish(&mut self, agent: usize, inputs: Vec<String>, outcome: Outcome) {
+        // The open deliveries that this finish names.
+        let seqs: Vec<Seq> = self
+            .model
+            .in_turn(agent)
+            .into_iter()
+            .filter(|(_, input)| inputs.contains(input))
+            .map(|(seq, _)| seq)
+            .collect();
+        let turn = format!("turn-{}", inputs[0]);
         self.h
             .hub
             .finish_inputs(
                 self.agents[agent].clone(),
-                vec![InputId::from(input.as_str())],
+                inputs
+                    .iter()
+                    .map(|input| InputId::from(input.as_str()))
+                    .collect(),
                 Some(TurnId::from(turn.as_str())),
                 outcome.input_outcome(),
             )
             .await
             .unwrap_or_else(|error| panic!("{}: the finish failed: {error:?}", self.step));
-        let failed = self.model.finish(agent, &input, outcome, &turn);
+        let failed = self.model.finish(agent, &inputs, outcome, &turn);
 
         self.check_no_problems();
         let effects = self.take_effects();
@@ -1712,30 +1937,91 @@ impl Runner {
         drop(self.check_log().await);
     }
 
-    async fn crash_in_wake(&mut self, to: &[usize], pending: &[QueuedCommand]) {
-        let (names, to) = self.agent_names(to);
-        let body = self.body("m");
-        let expected =
-            self.model
-                .expect_send(Who::Human, &to, MessageKind::Message, None, body.clone());
-        let open_before = self.open_seqs();
+    /// Waits until the hub reaches the hold of the test. Fails at once when
+    /// the held command answers first: then the hub skipped the wake of a
+    /// send or the `MemberChanged` of a claim, or refused the command.
+    async fn wait_held<T: std::fmt::Debug>(
+        &self,
+        entered: oneshot::Receiver<()>,
+        command: &mut JoinHandle<T>,
+    ) {
+        tokio::select! {
+            biased;
+            held = entered => assert!(held.is_ok(), "{}: the hold of the test was dropped", self.step),
+            answer = command => {
+                drop(lock(&self.h.rec.arm).take());
+                panic!(
+                    "{}: the held command answered {answer:?} before the hub reached the hold \
+                     (the wake of a send, or the MemberChanged of a claim)",
+                    self.step
+                );
+            }
+        }
+    }
 
-        let (entered, release) = self.h.rec.arm(true);
+    /// The hub crashes after the commit of a held command and before its
+    /// answer, with `pending` commands in its queue.
+    async fn crash_held(&mut self, held: Held, pending: &[QueuedCommand]) {
+        if let Held::Claim(agent) = held
+            && self.model.claimable(agent).is_empty()
+        {
+            // The claim answers `None` and emits nothing, so the hub crashes
+            // while it waits.
+            self.claim(agent).await;
+            self.crash(self.model.paused).await;
+            return;
+        }
+        let open_before = self.open_seqs();
         let hub = self.h.hub.clone();
-        let origin = self.origin(Who::Human);
-        let draft = MessageDraft {
-            to: names,
-            body,
-            kind: None,
-            reply_to: None,
+        // Each branch arms the hold before it sends the command.
+        #[allow(clippy::type_complexity)]
+        let (entered, release, commit, mut command): (
+            oneshot::Receiver<()>,
+            std_mpsc::Sender<()>,
+            Committed,
+            JoinHandle<Result<(), HubError>>,
+        ) = match held {
+            Held::Send { names, to } => {
+                let body = self.body("m");
+                let expected = self.model.expect_send(
+                    Who::Human,
+                    &to,
+                    MessageKind::Message,
+                    None,
+                    body.clone(),
+                );
+                let origin = self.origin(Who::Human);
+                let draft = MessageDraft {
+                    to: names,
+                    body,
+                    kind: None,
+                    reply_to: None,
+                };
+                let (entered, release) = self.h.rec.arm(true, HoldAt::Wake);
+                let command = tokio::spawn(async move { hub.post(origin, draft).await.map(drop) });
+                (
+                    entered,
+                    release,
+                    Committed::Send(Box::new(expected)),
+                    command,
+                )
+            }
+            Held::Claim(agent) => {
+                let input = self.model.new_input();
+                let member = self.agents[agent].clone();
+                let id = InputId::from(input.as_str());
+                let (entered, release) = self.h.rec.arm(true, HoldAt::MemberChanged);
+                let command =
+                    tokio::spawn(async move { hub.claim_deliveries(member, id).await.map(drop) });
+                (entered, release, Committed::Claim(agent, input), command)
+            }
         };
-        let send = tokio::spawn(async move { hub.post(origin, draft).await });
-        entered.await.unwrap();
+        self.wait_held(entered, &mut command).await;
 
         // The hub is held after the commit. Queue the other commands.
         let mut queue = Vec::new();
-        for command in pending {
-            let mut future = self.pending_command(command);
+        for queued_command in pending {
+            let mut future = self.pending_command(queued_command);
             assert!(
                 enqueue(&mut future).await,
                 "{}: a queued command answered",
@@ -1745,10 +2031,10 @@ impl Runner {
         }
         release.send(()).unwrap();
 
-        let answer = send.await.unwrap();
+        let answer = command.await.unwrap();
         assert!(
             matches!(answer, Err(HubError::Stopped)),
-            "{}: the crashed send answered {answer:?}",
+            "{}: the crashed command answered {answer:?}",
             self.step
         );
         for future in queue {
@@ -1766,17 +2052,30 @@ impl Runner {
             "{}: the hub crashed: {joined:?}",
             self.step
         );
-        // The wake proves the commit: the message stays although the sender
+        // The hold proves the commit: the change stays although the caller
         // got no answer. The queued commands never ran.
-        let seq = self.model.commit(expected);
+        let mut check = open_before;
+        let sent = match commit {
+            Committed::Send(expected) => {
+                let seq = self.model.commit(*expected);
+                check.push(seq);
+                Some(seq)
+            }
+            Committed::Claim(agent, input) => {
+                check.extend(self.model.claim(agent, &input));
+                None
+            }
+        };
         self.check_no_problems();
         self.h.rec.take_seen();
 
         let report = self.h.restart(None).await;
-        let mut check = open_before;
-        check.push(seq);
+        check.sort_unstable();
+        check.dedup();
         self.after_crash(report, &check).await;
-        self.check_message(seq).await;
+        if let Some(seq) = sent {
+            self.check_message(seq).await;
+        }
     }
 
     /// A command that never runs. It does not change the model.
@@ -1818,7 +2117,7 @@ impl Runner {
             self.model
                 .expect_send(Who::Human, &to, MessageKind::Message, None, body.clone());
 
-        let (entered, release) = self.h.rec.arm(false);
+        let (entered, release) = self.h.rec.arm(false, HoldAt::Wake);
         let hub = self.h.hub.clone();
         let origin = self.origin(Who::Human);
         let draft = MessageDraft {
@@ -1827,8 +2126,8 @@ impl Runner {
             kind: None,
             reply_to: None,
         };
-        let send = tokio::spawn(async move { hub.post(origin, draft).await });
-        entered.await.unwrap();
+        let mut send = tokio::spawn(async move { hub.post(origin, draft).await });
+        self.wait_held(entered, &mut send).await;
 
         // The claim is in the queue, and its caller is gone before the hub
         // handles it.
@@ -1873,8 +2172,9 @@ impl Runner {
             self.step
         );
 
-        // The claim changed nothing: its deliveries are pending again with no
-        // attempt. The hub can wake the member again for them (issue #104).
+        // The claim changed nothing: its deliveries are `pending` again with
+        // no attempt, and the hub wakes the member for them (design 4.1, "Who
+        // returns a claimed input").
         self.check_no_problems();
         let effects = self.take_effects();
         assert_eq!(
@@ -1891,16 +2191,14 @@ impl Runner {
             .map(|recipient| self.agents[*recipient].clone())
             .collect();
         wakes.sort();
-        let mut with_return = wakes.clone();
-        with_return.push(self.agents[agent].clone());
-        with_return.sort();
-        let returned = self.model.pending_count(agent) > 0;
-        assert!(
-            effects.wakes == wakes || (returned && effects.wakes == with_return),
-            "{}: the wakes {:?}, expected {wakes:?} (or one more wake of {} for the returned deliveries)",
-            self.step,
-            effects.wakes,
-            self.names[agent]
+        if !self.model.claimable(agent).is_empty() {
+            wakes.push(self.agents[agent].clone());
+            wakes.sort();
+        }
+        assert_eq!(
+            effects.wakes, wakes,
+            "{}: the wakes of the send, and one wake of {} when the claim returned deliveries",
+            self.step, self.names[agent]
         );
         self.check_woken_after_commit(&effects, seq);
         self.check_pending_events(&effects);
@@ -2004,6 +2302,36 @@ impl Runner {
                 .await,
                 "MemberNotFound",
             ),
+            Invalid::BodyTooLarge { human } => (
+                hub.post(
+                    self.origin(sender(*human)),
+                    draft(valid_to(*human), &"y".repeat(MAX_BODY + 1), None),
+                )
+                .await
+                .map(drop),
+                "BodyTooLarge",
+            ),
+            Invalid::ControlCharacter { human } => (
+                hub.post(
+                    self.origin(sender(*human)),
+                    draft(valid_to(*human), "a\u{1}b", None),
+                )
+                .await
+                .map(drop),
+                "InvalidArguments",
+            ),
+            Invalid::System { human } => (
+                hub.post(
+                    self.origin(sender(*human)),
+                    MessageDraft {
+                        kind: Some(MessageKind::System),
+                        ..draft(valid_to(*human), "x", None)
+                    },
+                )
+                .await
+                .map(drop),
+                "KindNotAllowed",
+            ),
         };
         let error = answer
             .err()
@@ -2015,6 +2343,9 @@ impl Runner {
             HubError::UnknownReplyTo(_) => "UnknownReplyTo",
             HubError::MemberNotFound(_) => "MemberNotFound",
             HubError::NoRecipient => "NoRecipient",
+            HubError::BodyTooLarge { .. } => "BodyTooLarge",
+            HubError::InvalidArguments(_) => "InvalidArguments",
+            HubError::KindNotAllowed(_) => "KindNotAllowed",
             _ => "another error",
         };
         assert_eq!(name, expected, "{}: the error {error:?}", self.step);
@@ -2106,8 +2437,14 @@ impl Runner {
         }
         for agent in 0..self.n() {
             self.step = format!("drain of {}", self.names[agent]);
-            while !self.model.open[agent].is_empty() {
-                self.finish(agent, Outcome::Done).await;
+            // One finish for each open input, as a supervisor at the end of a
+            // turn with steered inputs.
+            let open: Vec<String> = self.model.open[agent]
+                .iter()
+                .map(|open| open.id.clone())
+                .collect();
+            if !open.is_empty() {
+                self.finish(agent, open, Outcome::Done).await;
             }
             loop {
                 let had_pending = !self.model.claimable(agent).is_empty();
@@ -2115,7 +2452,8 @@ impl Runner {
                 if !had_pending {
                     break;
                 }
-                self.finish(agent, Outcome::Done).await;
+                let (input, _) = self.input_to_finish(agent);
+                self.finish(agent, vec![input], Outcome::Done).await;
             }
         }
     }
@@ -2136,13 +2474,13 @@ impl Runner {
                 // Check 3.
                 if delivery.state == DeliveryState::Failed {
                     assert_eq!(
-                        delivery.attempts, MAX_DELIVERY_ATTEMPTS,
-                        "a failed delivery of {at} has MAX_DELIVERY_ATTEMPTS attempts (check 3)"
+                        delivery.attempts, ATTEMPTS_TO_FAIL,
+                        "a failed delivery of {at} has {ATTEMPTS_TO_FAIL} attempts (check 3)"
                     );
                 } else {
                     assert!(
-                        delivery.attempts < MAX_DELIVERY_ATTEMPTS,
-                        "a done delivery of {at} has fewer than MAX_DELIVERY_ATTEMPTS attempts (check 3)"
+                        delivery.attempts < ATTEMPTS_TO_FAIL,
+                        "a done delivery of {at} has fewer than {ATTEMPTS_TO_FAIL} attempts (check 3)"
                     );
                 }
                 // Check 4.
@@ -2156,6 +2494,29 @@ impl Runner {
                 );
             }
         }
+    }
+}
+
+/// The last line of defence against a hang: a case that runs longer than
+/// this fails with its operations. A normal case takes well under 1 s. No
+/// assertion depends on this time.
+const CASE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs one case with `CASE_LIMIT`. On a hang, writes the case to the
+/// standard error (past the capture of libtest, which shows the output of a
+/// test only when the whole binary ends) and fails.
+fn run_with_limit<F: Future<Output = ()>>(case: &dyn std::fmt::Debug, test: F) {
+    let runtime = runtime();
+    let done = runtime.block_on(async { tokio::time::timeout(CASE_LIMIT, test).await });
+    if done.is_err() {
+        // A held hub task can block a worker thread: do not wait for it.
+        runtime.shutdown_background();
+        let text = format!(
+            "hub_property: a case did not end in {CASE_LIMIT:?}; the hub or the test hangs.\n\
+             The case: {case:#?}\n"
+        );
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+        panic!("{text}");
     }
 }
 
@@ -2178,7 +2539,89 @@ proptest! {
     /// `seq` has no gaps, and each delivery ends `done` or `failed`.
     #[test]
     fn interleaved_sends_turns_and_crashes_keep_seq_and_the_deliveries_correct(case in case()) {
-        runtime().block_on(run_case(case));
+        run_with_limit(&case.clone(), run_case(case));
+    }
+}
+
+/// Each held operation alone, as a fixed case. A hub that skips the wake of
+/// the held send, or refuses it, must fail these cases at once, and not
+/// hang (review of PR #118, round 1, P1-1).
+#[test]
+fn each_held_operation_alone_ends_with_an_answer_or_a_failure() {
+    let cases = [
+        vec![Op::CrashInWake {
+            to: vec![0],
+            queued: vec![QueuedCommand::Claim(0)],
+        }],
+        // With 2 agents, agent 2 is agent 0: the send names a0 two times.
+        vec![Op::CrashInWake {
+            to: vec![0, 2],
+            queued: Vec::new(),
+        }],
+        vec![Op::AbandonedClaim {
+            agent: 0,
+            to: vec![1],
+        }],
+        vec![Op::AbandonedClaim {
+            agent: 0,
+            to: vec![0],
+        }],
+        vec![
+            Op::HumanSend {
+                to: Targets::All,
+                fyi: false,
+                reply_to: None,
+                large: None,
+            },
+            Op::CrashInClaim {
+                agent: 1,
+                queued: vec![QueuedCommand::Send(0)],
+            },
+        ],
+    ];
+    for ops in cases {
+        let case = Case { agents: 2, ops };
+        run_with_limit(&case.clone(), run_case(case));
+    }
+}
+
+/// A human send of one large body (an index into `LARGE_BODIES`) to the
+/// first agent.
+fn large_send(index: u8) -> Op {
+    Op::HumanSend {
+        to: Targets::Named(vec![(0, false)]),
+        fyi: false,
+        reply_to: None,
+        large: Some(index),
+    }
+}
+
+/// The edges of the size limit of a claim (design 3.3), as fixed cases: the
+/// random cases seldom make a sum of exactly `CLAIM_LIMIT`.
+#[test]
+fn a_claim_takes_bodies_up_to_exactly_the_limit_and_the_rest_later() {
+    assert_eq!(2 * LARGE_BODIES[0], CLAIM_LIMIT);
+    assert_eq!(4 * LARGE_BODIES[1], CLAIM_LIMIT);
+    let claim = Op::Claim { agent: 0 };
+    let cases = [
+        // Two bodies of 32 KiB: exactly the limit, one claim.
+        vec![large_send(0), large_send(0), claim.clone()],
+        // Four bodies of 16 KiB, then a fifth for the next claim.
+        vec![
+            large_send(1),
+            large_send(1),
+            large_send(1),
+            large_send(1),
+            large_send(1),
+            claim.clone(),
+            claim.clone(),
+        ],
+        // Three bodies over the limit: two claims, in `seq` order.
+        vec![large_send(2), large_send(2), large_send(2), claim.clone()],
+    ];
+    for ops in cases {
+        let case = Case { agents: 2, ops };
+        run_with_limit(&case.clone(), run_case(case));
     }
 }
 
@@ -2373,6 +2816,6 @@ proptest! {
     fn sends_from_four_tasks_keep_the_seq_order_of_each_room(
         plans in vec(vec(concurrent_send(), 1..=25), 4),
     ) {
-        runtime().block_on(run_concurrent(plans));
+        run_with_limit(&plans.clone(), run_concurrent(plans));
     }
 }
