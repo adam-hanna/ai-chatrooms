@@ -19,6 +19,10 @@
 //!   of PRD 6.1.
 //! - `prompt` returns when the CLI has the input, and returns `TurnRunning` if
 //!   a turn runs.
+//! - `TurnStarted` comes before the CLI can have the input of a prompt, and at
+//!   the latest before the `Exited` that follows it. `prompt` returns
+//!   `DriverError::Exited` only when no CLI got the input. The supervisor
+//!   counts an attempt at an exit only when the turn began (issue #150).
 //! - `shutdown` is graceful, has a limit, and is safe to call two times.
 //! - The supervisor can drop the future of a call (a time limit, a shutdown).
 //!   After that, the only valid call is `shutdown`, and `shutdown` must then
