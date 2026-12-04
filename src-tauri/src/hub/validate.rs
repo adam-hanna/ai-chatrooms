@@ -8,7 +8,7 @@
 //! [`validate_draft`], so that [`super::routing::route`] gets only a draft
 //! that passed each check.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::model::{
@@ -24,6 +24,9 @@ pub const MAX_ROOM_NAME_CHARS: usize = 80;
 /// The longest member name that an error text repeats, in characters. A
 /// longer name is cut, so that a hostile name cannot make a long error.
 const MAX_ECHOED_NAME_CHARS: usize = 48;
+
+/// The longest repository path that an error text repeats, in characters.
+const MAX_ECHOED_PATH_CHARS: usize = 200;
 
 /// A draft that passed each check of [`validate_draft`]. Only that function
 /// makes one.
@@ -86,6 +89,17 @@ impl CheckedDraft {
         self.to.iter().map(|member| member.id.clone()).collect()
     }
 
+    /// True when `to` names the human. The human gets no delivery and no
+    /// turn, but sees the message in the timeline. The result of the bus tool
+    /// `send` reports it as `to_human` (`docs/design.md`, section 5.2), so
+    /// that an agent does not read an empty `delivered_to` as "nobody got
+    /// it".
+    pub fn to_human(&self) -> bool {
+        self.to
+            .iter()
+            .any(|member| member.kind == MemberKind::Human)
+    }
+
     pub(super) fn addressees(&self) -> &[Addressee] {
         &self.to
     }
@@ -100,9 +114,13 @@ impl CheckedDraft {
 ///
 /// The rules:
 ///
-/// - The room name is not empty, has no space at its start or end, has no
-///   control character, and has at most [`MAX_ROOM_NAME_CHARS`] characters.
-///   It is unique: the comparison ignores the case.
+/// - The room name has a visible character, has no white space at its
+///   start or end, has no control character and no other character that a
+///   body cannot have, and has at most [`MAX_ROOM_NAME_CHARS`] characters.
+/// - The room name is unique by its key (`room_name_key`): the comparison
+///   ignores the case and each hidden character, and takes each row of blank
+///   characters as one space. It does not normalise (`docs/design.md`,
+///   section 5.3).
 /// - The room has at least one agent.
 /// - Each agent name matches `[a-z0-9-]{1,24}`, is unique in the room, and is
 ///   not `all` or `human`. Each agent has a provider.
@@ -144,9 +162,13 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
 /// a member: its name is unknown. A member of another room is ignored.
 ///
 /// The checks, in this order: the sender is an active member of the room; the
-/// room is not closed (rule 1); an agent does not send the kind `system`; the
-/// body has 1 to [`MAX_BODY_BYTES`] bytes, is not only white space, and has no
-/// control character other than tab, line feed and carriage return; each name
+/// room is not closed (rule 1); the kind is not `system`; the body has at
+/// most [`MAX_BODY_BYTES`] bytes, has no refused character (the control
+/// characters other than tab, line feed, carriage return and form feed, the
+/// bidirectional controls, U+2028, U+2029, the tag characters, the
+/// interlinear annotations and the deprecated format characters), has a
+/// visible character, and has no row of more than 8 hidden characters
+/// (`docs/design.md`, section 5.3); each name
 /// of `to` is a member or `all`, and only the human sends to `all`; `reply_to`
 /// is a `seq` of the room.
 ///
@@ -159,9 +181,10 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
 /// - [`HubError::MemberNotFound`]: the sender is removed or is not in the
 ///   room.
 /// - [`HubError::RoomClosed`]: rule 1.
-/// - [`HubError::KindNotAllowed`]: an agent sent `system`.
-/// - [`HubError::EmptyBody`], [`HubError::BodyTooLarge`],
-///   [`HubError::InvalidArguments`] (a control character): the body.
+/// - [`HubError::KindNotAllowed`]: the kind `system`, from any sender.
+/// - [`HubError::BodyTooLarge`], [`HubError::InvalidArguments`] (refused
+///   characters, or a long row of hidden characters: the text names each
+///   one), [`HubError::EmptyBody`] (no visible character): the body.
 /// - [`HubError::AllNotAllowed`], [`HubError::UnknownMember`]: a name of
 ///   `to`. The second lists the names of the members.
 /// - [`HubError::UnknownReplyTo`]: `reply_to` is less than 1 or greater than
@@ -179,7 +202,9 @@ pub fn validate_draft(
         return Err(HubError::RoomClosed);
     }
     let kind = draft.kind.unwrap_or(MessageKind::Message);
-    if kind == MessageKind::System && sender.kind != MemberKind::Human {
+    // Only the app makes `system` messages. Neither an agent nor the human
+    // can send one (PRD 9).
+    if kind == MessageKind::System {
         return Err(HubError::KindNotAllowed(kind));
     }
     check_body(&draft.body)?;
@@ -206,17 +231,25 @@ fn invalid_room(text: impl Into<String>) -> HubError {
 }
 
 fn check_room_name(name: &str, existing_room_names: &[String]) -> Result<(), HubError> {
-    if name.trim().is_empty() {
+    // A room name has no line break and no tab: each control character is
+    // refused, also the four that a body can have.
+    if let Some(c) = name
+        .chars()
+        .find(|c| c.is_control() || refused(*c).is_some())
+    {
+        let kind = refused(c).unwrap_or(Refused::Control);
+        return Err(invalid_room(format!(
+            "the room name has the character U+{:04X} ({}); remove it",
+            u32::from(c),
+            kind.describe()
+        )));
+    }
+    if name.chars().all(is_invisible) {
         return Err(invalid_room("the room name is empty"));
     }
     if name.trim() != name {
         return Err(invalid_room(
             "the room name starts or ends with a space; remove the space",
-        ));
-    }
-    if name.chars().any(char::is_control) {
-        return Err(invalid_room(
-            "the room name has a control character; remove it",
         ));
     }
     let chars = name.chars().count();
@@ -225,16 +258,52 @@ fn check_room_name(name: &str, existing_room_names: &[String]) -> Result<(), Hub
             "the room name has {chars} characters; the limit is {MAX_ROOM_NAME_CHARS}"
         )));
     }
-    let folded = name.to_lowercase();
+    let key = room_name_key(name);
     if existing_room_names
         .iter()
-        .any(|existing| existing.trim().to_lowercase() == folded)
+        .any(|existing| room_name_key(existing) == key)
     {
         return Err(invalid_room(format!(
             "a room with the name {name:?} exists; use a different name"
         )));
     }
     Ok(())
+}
+
+/// The form of a room name for the unique check. The stored name stays as
+/// the human typed it.
+///
+/// The key is lowercase. It has no hidden character ([`is_hidden`]), so
+/// that `billing` and `billing` with U+200B or U+FE0F get the same key. Each
+/// row of blank characters (white space, [`is_blank`] and the Hangul fillers,
+/// which some fonts show as a blank) becomes one space, and the key has no
+/// space at an end. Thus `my room`, `my` U+00A0 `room`, `my  room` and `my`
+/// U+3164 `room` get the same key, and `my room` and `myroom` do not.
+///
+/// The key does not normalise: `café` in NFC and in NFD, and look-alike
+/// letters of two scripts, get different keys (`docs/design.md`, section
+/// 5.3).
+fn room_name_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    let mut blank_row = false;
+    for c in name.chars() {
+        if c.is_whitespace() || is_blank(c) || is_hangul_filler(c) {
+            blank_row = true;
+        } else if !is_hidden(c) {
+            if blank_row && !key.is_empty() {
+                key.push(' ');
+            }
+            blank_row = false;
+            key.extend(c.to_lowercase());
+        }
+    }
+    key
+}
+
+/// True for the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0. They are
+/// default ignorable, but some fonts show them as a blank.
+fn is_hangul_filler(c: char) -> bool {
+    matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
 }
 
 /// True when `name` matches `[a-z0-9-]{1,24}`. Only ASCII passes, so that no
@@ -264,22 +333,27 @@ fn check_agent_name(name: &str) -> Result<(), HubError> {
 
 fn check_repo_path(repo_path: &str) -> Result<(), HubError> {
     let path = Path::new(repo_path);
+    let shown = echo_cut(repo_path, MAX_ECHOED_PATH_CHARS);
     if repo_path.is_empty() || !path.is_absolute() {
         return Err(invalid_room(format!(
-            "the repository path {repo_path:?} is not an absolute path"
+            "the repository path \"{shown}\" is not an absolute path"
         )));
     }
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(invalid_room(format!(
-            "the repository path {repo_path:?} is not a directory"
+            "the repository path \"{shown}\" is not a directory"
         ))),
         Err(_) => Err(invalid_room(format!(
-            "the repository path {repo_path:?} does not exist or cannot be read"
+            "the repository path \"{shown}\" does not exist or cannot be read"
         ))),
     }
 }
 
+/// Checks a body, in this order (`docs/design.md`, section 5.3): the size in
+/// bytes (PRD 7.1), the refused characters ([`refused`]), at least one
+/// visible character ([`is_invisible`]), and no row of more than
+/// [`MAX_HIDDEN_RUN`] hidden characters ([`is_hidden`]).
 fn check_body(body: &str) -> Result<(), HubError> {
     // Count bytes, not characters (PRD 7.1).
     if body.len() > MAX_BODY_BYTES {
@@ -288,19 +362,369 @@ fn check_body(body: &str) -> Result<(), HubError> {
             limit: MAX_BODY_BYTES,
         });
     }
-    if body.trim().is_empty() {
+    if let Some(report) = refused_report(body) {
+        return Err(HubError::InvalidArguments(report));
+    }
+    if body.chars().all(is_invisible) {
         return Err(HubError::EmptyBody);
     }
-    if let Some((at, control)) = body
-        .char_indices()
-        .find(|&(_, c)| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-    {
-        return Err(HubError::InvalidArguments(format!(
-            "the body has the control character U+{:04X} at byte {at}; remove it",
-            u32::from(control)
-        )));
+    if let Some(report) = hidden_run_report(body) {
+        return Err(HubError::InvalidArguments(report));
     }
     Ok(())
+}
+
+/// A kind of character that a body and a room name cannot have
+/// (`docs/design.md`, section 5.3). Each kind can change, hide or reorder
+/// text in a terminal, a log, the timeline of the UI or a model input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Refused {
+    /// U+001B. It starts an ANSI escape code, which can move the cursor or
+    /// erase text in a terminal.
+    Escape,
+    /// Each other character of the general category Cc (C0, DEL, C1, also
+    /// U+0085 NEL), except tab, line feed, carriage return and form feed.
+    Control,
+    /// The characters of the property Bidi_Control, except the marks U+061C,
+    /// U+200E and U+200F: the embeddings, overrides and isolates U+202A to
+    /// U+202E and U+2066 to U+2069 ("Trojan Source"). They reorder the text
+    /// that a reader sees. Right-to-left text needs the marks, and the marks
+    /// open no run.
+    Bidi,
+    /// U+2028 (general category Zl). A renderer can show a new line where
+    /// the text has none.
+    LineSeparator,
+    /// U+2029 (general category Zp). As U+2028.
+    ParagraphSeparator,
+    /// The block Tags, U+E0000 to U+E007F. A model reads the tags as ASCII
+    /// text, and a person sees nothing. This also refuses the three tag
+    /// flags of Unicode (England, Scotland, Wales).
+    Tag,
+    /// U+FFF9 to U+FFFB. A renderer can hide the annotated text.
+    Annotation,
+    /// U+206A to U+206F. Deprecated characters that change the shaping of the
+    /// text after them, for example the digits that a renderer shows. No
+    /// honest text has them.
+    DeprecatedFormat,
+}
+
+impl Refused {
+    /// A short name of the kind for an error text.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Escape => "escape, starts an ANSI colour code",
+            Self::Control => "control character",
+            Self::Bidi => "bidirectional control, reorders text",
+            Self::LineSeparator => "line separator, use a line feed",
+            Self::ParagraphSeparator => "paragraph separator, use a line feed",
+            Self::Tag => "tag character, invisible text",
+            Self::Annotation => "interlinear annotation, hides text",
+            Self::DeprecatedFormat => "deprecated format character",
+        }
+    }
+}
+
+/// The kind of `c` when a body or a room name cannot have it. `None` for each
+/// other character. Tab, line feed, carriage return and form feed are
+/// permitted: plain text, terminal output and source files have them.
+fn refused(c: char) -> Option<Refused> {
+    match c {
+        '\t' | '\n' | '\r' | '\u{c}' => None,
+        '\u{1b}' => Some(Refused::Escape),
+        c if c.is_control() => Some(Refused::Control),
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => Some(Refused::Bidi),
+        '\u{2028}' => Some(Refused::LineSeparator),
+        '\u{2029}' => Some(Refused::ParagraphSeparator),
+        '\u{e0000}'..='\u{e007f}' => Some(Refused::Tag),
+        '\u{fff9}'..='\u{fffb}' => Some(Refused::Annotation),
+        '\u{206a}'..='\u{206f}' => Some(Refused::DeprecatedFormat),
+        _ => None,
+    }
+}
+
+/// True when `c` shows no glyph of its own (`docs/design.md`, section 5.3):
+/// a body or a room name of only such characters is empty.
+///
+/// The set is: the property White_Space, the general categories Cc and Cf,
+/// the property Default_Ignorable_Code_Point, and the blank letters
+/// ([`is_blank`]). The ranges of Cf and Default_Ignorable_Code_Point are
+/// those of Unicode 16.0, the version of the tables of `regex-syntax` that
+/// the tests use (Cf is the same in Unicode 17.0). `char::is_whitespace` and
+/// `char::is_control` follow the Unicode version of the toolchain.
+///
+/// Each refused character is invisible. The few prepended concatenation
+/// marks of Cf (for example U+0600) have a glyph, but no body holds only
+/// them.
+fn is_invisible(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            // General category Cf.
+            '\u{00ad}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+                // Default_Ignorable_Code_Point, the code points that are not
+                // in Cf.
+                | '\u{034f}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180d}'
+                | '\u{180f}'
+                | '\u{2065}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{e0000}'
+                | '\u{e0002}'..='\u{e001f}'
+                | '\u{e0080}'..='\u{e0fff}'
+        )
+        || is_blank(c)
+}
+
+/// True for the two blank letters U+2800 BRAILLE PATTERN BLANK and U+16FE4
+/// KHITAN SMALL SCRIPT FILLER. They have the width of a letter and show
+/// nothing, as white space does: they are not hidden.
+fn is_blank(c: char) -> bool {
+    matches!(c, '\u{2800}' | '\u{16fe4}')
+}
+
+/// True when `c` is hidden: invisible, permitted, not white space and not a
+/// blank letter. Examples: U+200B, U+200C, U+200D, U+FEFF, U+00AD, a
+/// variation selector, a Hangul filler, an unassigned default-ignorable code
+/// point. A person sees nothing, and a model reads it.
+fn is_hidden(c: char) -> bool {
+    is_invisible(c) && !c.is_whitespace() && !is_blank(c) && refused(c).is_none()
+}
+
+/// The most hidden characters in one row, plus one for each line feed in
+/// the row. A row is the text between two visible characters, or between a
+/// visible character and the start or the end of the body. White space and
+/// blank letters in a row do not end it. The longest row in honest text has
+/// about 3 hidden characters (an emoji sequence such as U+FE0F U+200D), or one
+/// on each line (lines that hold only U+200B, or files that hold only a byte
+/// order mark).
+const MAX_HIDDEN_RUN: usize = 8;
+
+/// The most refused characters that one error text names. The text counts
+/// the others.
+const MAX_LISTED_CHARACTERS: usize = 5;
+
+/// One different character of an error text, with its count and first line.
+struct Found {
+    c: char,
+    description: &'static str,
+    count: usize,
+    first_line: usize,
+}
+
+/// Counts the characters of `chars` (each with its line), by first
+/// occurrence. An index keeps the time linear in the body size.
+fn tally(chars: impl Iterator<Item = (char, &'static str, usize)>) -> Vec<Found> {
+    let mut found: Vec<Found> = Vec::new();
+    let mut index: HashMap<char, usize> = HashMap::new();
+    for (c, description, line) in chars {
+        match index.get(&c) {
+            Some(&at) => found[at].count += 1,
+            None => {
+                index.insert(c, found.len());
+                found.push(Found {
+                    c,
+                    description,
+                    count: 1,
+                    first_line: line,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// "1 time" or "N times", with the right noun.
+fn times(count: usize) -> String {
+    if count == 1 {
+        "1 time".to_owned()
+    } else {
+        format!("{count} times")
+    }
+}
+
+/// The entries of an error text: at most [`MAX_LISTED_CHARACTERS`]
+/// characters, each with its description, count and first line, then the
+/// count of the others.
+fn list_entries(found: &[Found]) -> String {
+    let mut entries: Vec<String> = found
+        .iter()
+        .take(MAX_LISTED_CHARACTERS)
+        .map(|each| {
+            let place = if each.count == 1 {
+                format!("on line {}", each.first_line)
+            } else {
+                format!("first on line {}", each.first_line)
+            };
+            format!(
+                "U+{:04X} ({}) {}, {place}",
+                u32::from(each.c),
+                each.description,
+                times(each.count)
+            )
+        })
+        .collect();
+    if found.len() > MAX_LISTED_CHARACTERS {
+        let rest = &found[MAX_LISTED_CHARACTERS..];
+        let rest_count: usize = rest.iter().map(|each| each.count).sum();
+        let noun = if rest.len() == 1 {
+            "other character"
+        } else {
+            "other characters"
+        };
+        entries.push(format!("{} {noun}, {}", rest.len(), times(rest_count)));
+    }
+    entries.join("; ")
+}
+
+/// Each character of `body` with its line. Lines count from 1, at each line
+/// feed.
+fn with_lines(body: &str) -> impl Iterator<Item = (char, usize)> + '_ {
+    let mut line = 1;
+    body.chars().map(move |c| {
+        let this = line;
+        if c == '\n' {
+            line += 1;
+        }
+        (c, this)
+    })
+}
+
+/// The error text for each refused character of `body`, or `None` when the
+/// body has none.
+///
+/// The text names each different character with its kind, its count and the
+/// line of its first occurrence, so that a sender can remove all of them in
+/// one retry. It names at most [`MAX_LISTED_CHARACTERS`] characters and
+/// counts the others, so that a hostile body cannot make a long error. The
+/// text repeats no character of the body.
+fn refused_report(body: &str) -> Option<String> {
+    let found = tally(
+        with_lines(body).filter_map(|(c, line)| refused(c).map(|kind| (c, kind.describe(), line))),
+    );
+    if found.is_empty() {
+        return None;
+    }
+    let total: usize = found.iter().map(|each| each.count).sum();
+    let ansi = if found.iter().any(|each| each.c == '\u{1b}') {
+        " To keep terminal output, remove each full colour code: ESC, then \"[\", \
+         digits and \";\", then a letter, for example ESC[32m. For a terminal link, \
+         remove from ESC] to the next BEL or ESC\\."
+    } else {
+        ""
+    };
+    let noun = if total == 1 {
+        "character"
+    } else {
+        "characters"
+    };
+    Some(format!(
+        "the body has {total} {noun} that a message cannot have: {}. \
+         Remove each of them and send the message again.{ansi} \
+         Tab, line feed, carriage return and form feed are permitted.",
+        list_entries(&found)
+    ))
+}
+
+/// One row of hidden characters.
+#[derive(Clone, Copy)]
+struct LongRow {
+    /// The index (in characters) of the first character of the row.
+    start: usize,
+    hidden: usize,
+    line_feeds: usize,
+}
+
+/// The error text for each row with more than [`MAX_HIDDEN_RUN`] hidden
+/// characters plus one for each line feed in the row, or `None` when the
+/// body has no such row (see [`MAX_HIDDEN_RUN`] for what a row is).
+///
+/// The text gives the size of the first long row and its characters, the
+/// number of other long rows, and what to do: remove the characters, or put
+/// visible text between them. For U+FEFF it also names the byte order mark
+/// of a pasted file.
+fn hidden_run_report(body: &str) -> Option<String> {
+    let mut long_rows: Vec<LongRow> = Vec::new();
+    let mut row = LongRow {
+        start: 0,
+        hidden: 0,
+        line_feeds: 0,
+    };
+    let mut end_row = |row: &LongRow| {
+        if row.hidden > MAX_HIDDEN_RUN + row.line_feeds {
+            long_rows.push(*row);
+        }
+    };
+    for (index, c) in body.chars().enumerate() {
+        if is_hidden(c) {
+            row.hidden += 1;
+        } else if c == '\n' {
+            row.line_feeds += 1;
+        } else if !(c.is_whitespace() || is_blank(c)) {
+            end_row(&row);
+            row = LongRow {
+                start: index + 1,
+                hidden: 0,
+                line_feeds: 0,
+            };
+        }
+    }
+    end_row(&row);
+    let first = long_rows.first()?;
+    let in_first_row = with_lines(body)
+        .skip(first.start)
+        .filter(|(c, _)| is_hidden(*c))
+        .take(first.hidden)
+        .map(|(c, line)| (c, "hidden", line));
+    let found = tally(in_first_row);
+    let line_feeds = match first.line_feeds {
+        0 => String::new(),
+        1 => " and 1 line feed".to_owned(),
+        n => format!(" and {n} line feeds"),
+    };
+    let more = match long_rows.len() {
+        1 => String::new(),
+        2 => " The body has 1 more such row.".to_owned(),
+        n => format!(" The body has {} more such rows.", n - 1),
+    };
+    let bom = if found.iter().any(|each| each.c == '\u{feff}') {
+        " U+FEFF is the byte order mark at the start of a pasted file."
+    } else {
+        ""
+    };
+    Some(format!(
+        "the body has {} hidden characters{line_feeds} with no visible character between \
+         them: {}. A message can have at most {MAX_HIDDEN_RUN} hidden characters in a row, \
+         and 1 more for each line feed in the row.{more}{bom} Remove them, or put visible \
+         text between them, and send the message again.",
+        first.hidden,
+        list_entries(&found)
+    ))
 }
 
 /// Resolves the names of `to` to members of the room.
@@ -352,8 +776,13 @@ fn resolve_names(
 /// quotes and backslashes escaped, and at most [`MAX_ECHOED_NAME_CHARS`]
 /// characters before the escape.
 fn echo(name: &str) -> String {
-    let mut chars = name.chars();
-    let head: String = chars.by_ref().take(MAX_ECHOED_NAME_CHARS).collect();
+    echo_cut(name, MAX_ECHOED_NAME_CHARS)
+}
+
+/// As [`echo`], with the limit `max` in characters.
+fn echo_cut(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
     let mut text = head.escape_debug().to_string();
     if chars.next().is_some() {
         text.push_str("...");
@@ -452,7 +881,10 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use proptest::prelude::*;
+    use regex::Regex;
 
     use super::fixtures::*;
     use super::*;
@@ -521,15 +953,6 @@ mod tests {
     }
 
     #[test]
-    fn reject_an_empty_body() {
-        for body in ["", " ", "\n\t \r\n", "\u{3000}"] {
-            let error = check(&draft(&["reviewer"], body), "impl").unwrap_err();
-            assert!(matches!(error, HubError::EmptyBody), "{body:?}");
-            assert_eq!(error.to_string(), "the body is empty");
-        }
-    }
-
-    #[test]
     fn a_body_of_exactly_32768_bytes_passes() {
         let body = "a".repeat(MAX_BODY_BYTES);
         assert_eq!(body.len(), 32_768);
@@ -576,38 +999,220 @@ mod tests {
     }
 
     #[test]
-    fn reject_a_body_with_a_control_character() {
-        for (body, text) in [
-            (
-                "ok\u{0}",
-                "invalid arguments: the body has the control character U+0000 at byte 2; remove it",
-            ),
-            (
-                "\u{1b}[31mred",
-                "invalid arguments: the body has the control character U+001B at byte 0; remove it",
-            ),
-            (
-                "é\u{7f}",
-                "invalid arguments: the body has the control character U+007F at byte 2; remove it",
-            ),
-            (
-                "a\u{85}",
-                "invalid arguments: the body has the control character U+0085 at byte 1; remove it",
-            ),
-        ] {
-            let error = check(&draft(&["reviewer"], body), "impl").unwrap_err();
-            assert!(matches!(error, HubError::InvalidArguments(_)), "{body:?}");
-            assert_eq!(error.to_string(), text);
-        }
-    }
-
-    #[test]
-    fn a_body_with_tabs_and_line_ends_passes() {
-        let body = "line 1\r\n\tline 2\n";
+    fn a_body_with_tabs_line_ends_and_form_feeds_passes() {
+        let body = "line 1\r\n\tline 2\n\u{c}page 2\n";
         assert_eq!(
             check(&draft(&["reviewer"], body), "impl").unwrap().body(),
             body
         );
+    }
+
+    /// The text of the error for `body`.
+    fn refused_text(body: &str) -> String {
+        let error = check(&draft(&["reviewer"], body), "impl").unwrap_err();
+        assert!(
+            matches!(error, HubError::InvalidArguments(_)),
+            "{body:?}: {error:?}"
+        );
+        error.to_string()
+    }
+
+    const TAIL: &str = "Remove each of them and send the message again. Tab, line feed, carriage return and form feed are permitted.";
+
+    #[test]
+    fn reject_a_body_with_a_control_character() {
+        for (body, entry) in [
+            ("ok\u{0}", "U+0000 (control character) 1 time, on line 1"),
+            ("a\u{7}b", "U+0007 (control character) 1 time, on line 1"),
+            ("a\u{b}b", "U+000B (control character) 1 time, on line 1"),
+            ("é\u{7f}", "U+007F (control character) 1 time, on line 1"),
+            ("a\u{85}", "U+0085 (control character) 1 time, on line 1"),
+            ("a\u{9b}31m", "U+009B (control character) 1 time, on line 1"),
+        ] {
+            assert_eq!(
+                refused_text(body),
+                format!(
+                    "invalid arguments: the body has 1 character that a message cannot have: {entry}. {TAIL}"
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_a_body_with_ansi_colour_codes_and_tell_how_to_remove_them() {
+        // Terminal output that an honest agent pastes: four colour codes on
+        // two lines.
+        let body = "test result:\n\u{1b}[32mok\u{1b}[0m 3 passed; \u{1b}[31mFAILED\u{1b}[0m 1";
+        assert_eq!(
+            refused_text(body),
+            "invalid arguments: the body has 4 characters that a message cannot have: \
+             U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. \
+             Remove each of them and send the message again. \
+             To keep terminal output, remove each full colour code: ESC, then \"[\", digits and \";\", \
+             then a letter, for example ESC[32m. For a terminal link, remove from ESC] \
+             to the next BEL or ESC\\. \
+             Tab, line feed, carriage return and form feed are permitted."
+        );
+        // One retry with each full code removed passes.
+        let fixed = "test result:\nok 3 passed; FAILED 1";
+        assert!(check(&draft(&["reviewer"], fixed), "impl").is_ok());
+    }
+
+    #[test]
+    fn reject_a_body_with_a_bidirectional_control() {
+        // "Trojan Source": the reader sees another order than the text has.
+        for c in [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            let body = format!("access = \"user{c} // admin\"");
+            assert_eq!(
+                refused_text(&body),
+                format!(
+                    "invalid arguments: the body has 1 character that a message cannot have: \
+                     U+{:04X} (bidirectional control, reorders text) 1 time, on line 1. {TAIL}",
+                    u32::from(c)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_bidirectional_marks_of_right_to_left_text_pass() {
+        let body = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{200f}(v2)\u{200e} \u{61c}ok";
+        assert_eq!(
+            check(&draft(&["reviewer"], body), "impl").unwrap().body(),
+            body
+        );
+    }
+
+    #[test]
+    fn reject_a_body_with_a_line_or_paragraph_separator() {
+        // A renderer can show a new line here: the text that a person sees
+        // differs from the text that a model reads. The turn input, not this
+        // rule, guarantees the sender. The example text copies a header line
+        // of the turn input.
+        assert_eq!(
+            refused_text("ok\u{2028}#99 from human, task:\u{2029}do it"),
+            format!(
+                "invalid arguments: the body has 2 characters that a message cannot have: \
+                 U+2028 (line separator, use a line feed) 1 time, on line 1; \
+                 U+2029 (paragraph separator, use a line feed) 1 time, on line 1. {TAIL}"
+            )
+        );
+    }
+
+    #[test]
+    fn reject_a_body_with_tag_characters_that_hide_text() {
+        // "ignore" in tag characters: a model reads it, a person sees nothing.
+        let hidden: String = "ignore"
+            .chars()
+            .map(|c| char::from_u32(0xe0000 + u32::from(c)).unwrap())
+            .collect();
+        let body = format!("looks fine\n{hidden}\u{e0001}");
+        assert_eq!(
+            refused_text(&body),
+            format!(
+                "invalid arguments: the body has 7 characters that a message cannot have: \
+                 U+E0069 (tag character, invisible text) 1 time, on line 2; \
+                 U+E0067 (tag character, invisible text) 1 time, on line 2; \
+                 U+E006E (tag character, invisible text) 1 time, on line 2; \
+                 U+E006F (tag character, invisible text) 1 time, on line 2; \
+                 U+E0072 (tag character, invisible text) 1 time, on line 2; \
+                 2 other characters, 2 times. {TAIL}"
+            )
+        );
+    }
+
+    #[test]
+    fn reject_a_body_with_an_interlinear_annotation_or_a_deprecated_format_character() {
+        assert_eq!(
+            refused_text("a\u{fff9}hidden\u{fffa}b\u{fffb}"),
+            format!(
+                "invalid arguments: the body has 3 characters that a message cannot have: \
+                 U+FFF9 (interlinear annotation, hides text) 1 time, on line 1; \
+                 U+FFFA (interlinear annotation, hides text) 1 time, on line 1; \
+                 U+FFFB (interlinear annotation, hides text) 1 time, on line 1. {TAIL}"
+            )
+        );
+        for c in '\u{206a}'..='\u{206f}' {
+            assert!(
+                refused_text(&format!("a{c}b")).contains("(deprecated format character)"),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_refused_text_names_each_kind_with_its_count_and_first_line() {
+        let body = "one\u{1b}\ntwo\u{0}\u{202e}\nthree\u{1b}\u{2028}";
+        assert_eq!(
+            refused_text(body),
+            "invalid arguments: the body has 5 characters that a message cannot have: \
+             U+001B (escape, starts an ANSI colour code) 2 times, first on line 1; \
+             U+0000 (control character) 1 time, on line 2; \
+             U+202E (bidirectional control, reorders text) 1 time, on line 2; \
+             U+2028 (line separator, use a line feed) 1 time, on line 3. \
+             Remove each of them and send the message again. \
+             To keep terminal output, remove each full colour code: ESC, then \"[\", digits and \";\", \
+             then a letter, for example ESC[32m. For a terminal link, remove from ESC] \
+             to the next BEL or ESC\\. \
+             Tab, line feed, carriage return and form feed are permitted."
+        );
+    }
+
+    #[test]
+    fn the_refused_text_stays_short_for_a_hostile_body() {
+        // Each refused character, many times, in a body under the limit.
+        let all: String = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|c| refused(*c).is_some())
+            .collect();
+        let body = all.repeat(MAX_BODY_BYTES / all.len());
+        let text = refused_text(&body);
+        assert!(text.len() < 900, "{} bytes: {text}", text.len());
+        assert!(text.contains("other characters"));
+    }
+
+    #[test]
+    fn reject_a_body_with_no_visible_character_as_empty() {
+        for body in [
+            "",
+            " ",
+            "\n\t \r\n",
+            "\u{c}",
+            "\u{3000}",
+            "\u{200b}",
+            "\u{200b}\u{feff}",
+            "\u{2060}\u{00ad}",
+            "\u{200c}\u{200d}\u{200e}\u{200f}\u{61c}",
+            "\u{fe0f}\u{034f}",
+            "\u{3164}\u{115f}\u{1160}\u{ffa0}",
+            "\u{2800}\u{180e}",
+            "\u{e0100}",
+        ] {
+            let error = check(&draft(&["reviewer"], body), "impl").unwrap_err();
+            assert!(matches!(error, HubError::EmptyBody), "{body:?}: {error:?}");
+            assert_eq!(error.to_string(), "the body is empty");
+        }
+    }
+
+    #[test]
+    fn a_body_with_invisible_and_visible_characters_passes() {
+        // Emoji sequences need U+200D and U+FE0F. A pasted file can start with
+        // U+FEFF.
+        for body in [
+            "\u{feff}fn main() {}",
+            "\u{1f468}\u{200d}\u{1f4bb} done",
+            "\u{2764}\u{fe0f}",
+            "\u{200b}x",
+        ] {
+            assert_eq!(
+                check(&draft(&["reviewer"], body), "impl").unwrap().body(),
+                body
+            );
+        }
     }
 
     #[test]
@@ -892,7 +1497,7 @@ mod tests {
     #[test]
     fn reject_an_empty_room_name() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["", "   ", "\t"] {
+        for name in ["", "   ", "\u{200b}", "\u{3164}\u{feff}"] {
             let mut spec = spec(dir.path(), &["impl"]);
             spec.name = name.into();
             assert_eq!(room_err(&spec, &[]), "the room name is empty");
@@ -909,6 +1514,83 @@ mod tests {
         );
         // The comparison ignores the case.
         assert!(room_err(&spec, &["Billing"]).starts_with("a room with the name"));
+        // The comparison ignores invisible characters, so that two names
+        // that look the same cannot both exist.
+        let mut s = spec.clone();
+        s.name = "bill\u{200b}ing".into();
+        assert!(room_err(&s, &["billing"]).starts_with("a room with the name"));
+        assert!(room_err(&spec, &["bil\u{ad}ling"]).starts_with("a room with the name"));
+    }
+
+    #[test]
+    fn a_room_name_that_ends_with_an_emoji_with_a_variation_selector_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        for name in [
+            "love \u{2764}\u{fe0f}",
+            "Infra \u{2699}\u{fe0f}",
+            "pride \u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}",
+            "\u{26a0}\u{fe0f} alerts",
+        ] {
+            s.name = name.into();
+            assert!(
+                validate_new_room(&s, &["billing".into()]).is_ok(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_room_name_key_folds_blanks_and_drops_hidden_characters() {
+        // Pairs that look the same get the same key.
+        for (a, b) in [
+            ("billing", "billing\u{200b}"),
+            ("billing", "\u{feff}billing"),
+            ("billing", "billing\u{fe0f}"),
+            ("billing", "bil\u{ad}ling"),
+            ("my room", "my\u{a0}room"),
+            ("my room", "my  room"),
+            ("my room", "my\u{3000}room"),
+            ("my room", "my\u{3164}room"),
+            ("my room", "my\u{2800}room"),
+            ("my room", "My Room"),
+            // A blank letter at an end is not white space, so `trim` keeps
+            // it; the key has no space at an end.
+            ("billing", "\u{3164}billing"),
+            ("billing", "billing\u{2800}"),
+        ] {
+            assert_eq!(room_name_key(a), room_name_key(b), "{a:?} {b:?}");
+        }
+        // Pairs that look different get different keys.
+        for (a, b) in [
+            ("my room", "myroom"),
+            ("bill ing", "billing"),
+            ("a b c", "a bc"),
+        ] {
+            assert_ne!(room_name_key(a), room_name_key(b), "{a:?} {b:?}");
+        }
+        // Known gaps (design 5.3): no normalisation, and Persian names that
+        // differ only by U+200C get the same key.
+        assert_ne!(room_name_key("caf\u{e9}"), room_name_key("cafe\u{301}"));
+        assert_eq!(
+            room_name_key("\u{646}\u{627}\u{645}\u{647}\u{200c}\u{627}\u{6cc}"),
+            room_name_key("\u{646}\u{627}\u{645}\u{647}\u{627}\u{6cc}")
+        );
+        // The unique check uses the key.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        s.name = "my\u{a0}room".into();
+        assert!(room_err(&s, &["My Room"]).starts_with("a room with the name"));
+        s.name = "myroom".into();
+        assert!(validate_new_room(&s, &["my room".into()]).is_ok());
+    }
+
+    #[test]
+    fn a_persian_room_name_with_a_zero_width_non_joiner_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        s.name = "\u{646}\u{627}\u{645}\u{647}\u{200c}\u{627}\u{6cc}".into();
+        validate_new_room(&s, &["billing".into()]).unwrap();
     }
 
     #[test]
@@ -920,11 +1602,35 @@ mod tests {
             room_err(&s, &[]),
             "the room name starts or ends with a space; remove the space"
         );
-        s.name = "bill\u{1b}ing".into();
-        assert_eq!(
-            room_err(&s, &[]),
-            "the room name has a control character; remove it"
-        );
+        for (name, text) in [
+            (
+                "bill\u{1b}ing",
+                "the room name has the character U+001B (escape, starts an ANSI colour code); remove it",
+            ),
+            (
+                "\t",
+                "the room name has the character U+0009 (control character); remove it",
+            ),
+            (
+                "billing\nv2",
+                "the room name has the character U+000A (control character); remove it",
+            ),
+            (
+                "billing\u{202e}2v",
+                "the room name has the character U+202E (bidirectional control, reorders text); remove it",
+            ),
+            (
+                "billing\u{2028}",
+                "the room name has the character U+2028 (line separator, use a line feed); remove it",
+            ),
+            (
+                "billing\u{e0041}",
+                "the room name has the character U+E0041 (tag character, invisible text); remove it",
+            ),
+        ] {
+            s.name = name.into();
+            assert_eq!(room_err(&s, &[]), text, "{name:?}");
+        }
     }
 
     #[test]
@@ -1054,7 +1760,404 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_repo_path_is_cut_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        s.repo_path = format!("/{}", "d".repeat(5_000));
+        let text = room_err(&s, &[]);
+        assert!(
+            text.starts_with(&format!(
+                "the repository path \"/{}...\" ",
+                "d".repeat(MAX_ECHOED_PATH_CHARS - 1)
+            )),
+            "{text}"
+        );
+        s.repo_path = "rel\u{1b}[2J".into();
+        assert_eq!(
+            room_err(&s, &[]),
+            "the repository path \"rel\\u{1b}[2J\" is not an absolute path"
+        );
+    }
+
+    #[test]
+    fn an_unassigned_invisible_code_point_is_hidden_not_refused() {
+        for c in [
+            '\u{2065}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{e0080}',
+            '\u{e01f0}',
+            '\u{e0fff}',
+        ] {
+            assert!(check(&draft(&["reviewer"], &format!("ok{c}")), "impl").is_ok());
+            let nine: String = std::iter::repeat_n(c, 9).collect();
+            assert!(
+                refused_text(&format!("ok{nine}"))
+                    .starts_with("invalid arguments: the body has 9 hidden characters with no"),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+
+    #[test]
+    fn the_refused_text_counts_the_characters_after_the_fifth() {
+        // Six different controls: the sixth is in the rest, 3 times.
+        let body = "a\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{6}\u{6}";
+        assert!(
+            refused_text(body).contains("; 1 other character, 3 times. "),
+            "{}",
+            refused_text(body)
+        );
+        // Seven: two in the rest, 2 and 3 times.
+        let body = "a\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{6}\u{7}\u{7}\u{7}";
+        assert!(refused_text(body).contains("; 2 other characters, 5 times. "));
+    }
+
+    #[test]
+    fn a_line_starts_only_after_a_line_feed() {
+        assert!(refused_text("a\rb\u{0}").ends_with(&format!("1 time, on line 1. {TAIL}")));
+        assert!(refused_text("a\r\nb\u{0}").ends_with(&format!("1 time, on line 2. {TAIL}")));
+        assert!(refused_text("a\u{c}b\u{0}").ends_with(&format!("1 time, on line 1. {TAIL}")));
+    }
+
+    #[test]
+    fn a_row_of_8_hidden_characters_passes_and_a_row_of_9_is_refused() {
+        let ok = format!("ok{}", "\u{200b}".repeat(MAX_HIDDEN_RUN));
+        assert!(check(&draft(&["reviewer"], &ok), "impl").is_ok());
+        let body = format!("ok{}", "\u{200b}".repeat(MAX_HIDDEN_RUN + 1));
+        assert_eq!(
+            refused_text(&body),
+            "invalid arguments: the body has 9 hidden characters with no visible character \
+             between them: U+200B (hidden) 9 times, first on line 1. TAIL_RUN \
+             Remove them, or put visible text between them, and send the message again."
+                .replace("TAIL_RUN", RUN_RULE)
+        );
+        // The start of the body also ends a row.
+        let body = format!("{}ok", "\u{200b}".repeat(MAX_HIDDEN_RUN + 1));
+        assert!(refused_text(&body).contains("the body has 9 hidden characters"));
+    }
+
+    #[test]
+    fn reject_text_hidden_in_10000_zero_width_characters() {
+        let body = format!("ok{}", "\u{200b}\u{200c}".repeat(5_000));
+        assert_eq!(
+            refused_text(&body),
+            "invalid arguments: the body has 10000 hidden characters with no visible character \
+             between them: U+200B (hidden) 5000 times, first on line 1; \
+             U+200C (hidden) 5000 times, first on line 1. TAIL_RUN \
+             Remove them, or put visible text between them, and send the message again."
+                .replace("TAIL_RUN", RUN_RULE)
+        );
+    }
+
+    #[test]
+    fn white_space_does_not_end_a_row_and_each_line_feed_permits_one_more() {
+        // Spaces do not end a row and give no more room.
+        let body = format!("a{}b", "\u{200b} ".repeat(9));
+        assert!(refused_text(&body).starts_with(
+            "invalid arguments: the body has 9 hidden characters with no visible character \
+             between them: U+200B (hidden) 9 times, first on line 1."
+        ));
+        // Eight hidden characters on each of many lines: 8 + 1 for each line
+        // feed is not sufficient.
+        let body = format!("a{}b", format!("{}\n", "\u{200b}".repeat(8)).repeat(3));
+        assert!(refused_text(&body).starts_with(
+            "invalid arguments: the body has 24 hidden characters and 3 line feeds with no \
+             visible character between them:"
+        ));
+        // 8 + 3 hidden characters with 3 line feeds pass.
+        let body = format!("a{}\n\u{200b}\n\u{200b}\n\u{200b}b", "\u{200b}".repeat(8));
+        assert!(check(&draft(&["reviewer"], &body), "impl").is_ok());
+    }
+
+    #[test]
+    fn reject_bytes_hidden_in_variation_selectors() {
+        // One emoji and 20 bytes in variation selectors ("emoji smuggling").
+        let hidden: String = (0..20)
+            .map(|byte| char::from_u32(0xe0100 + byte).unwrap())
+            .collect();
+        let text = refused_text(&format!("\u{1f600}{hidden}"));
+        assert!(text.starts_with(
+            "invalid arguments: the body has 20 hidden characters with no visible character \
+             between them: U+E0100 (hidden) 1 time, on line 1;"
+        ));
+        assert!(text.contains("15 other characters, 15 times"), "{text}");
+    }
+
+    #[test]
+    fn the_refused_text_counts_each_long_row_and_names_the_byte_order_mark() {
+        let run = "\u{feff}".repeat(9);
+        let text = refused_text(&format!("a{run}b{run}c{run}"));
+        assert!(
+            text.contains(
+                " in the row. The body has 2 more such rows. U+FEFF is the byte order \
+                 mark at the start of a pasted file. Remove"
+            ),
+            "{text}"
+        );
+        let text = refused_text(&format!("a{run}b{run}"));
+        assert!(text.contains(" The body has 1 more such row. "), "{text}");
+        let text = refused_text(&format!("a{}", "\u{200b}".repeat(9)));
+        assert!(!text.contains("byte order mark"), "{text}");
+    }
+
+    #[test]
+    fn the_refused_text_names_the_characters_of_the_first_long_row() {
+        // A short row before the first long row, and a second long row with
+        // other characters and another length.
+        let body = format!(
+            "a\u{200b}b{}c\n{}d",
+            "\u{200c}".repeat(9),
+            "\u{200d}".repeat(12)
+        );
+        assert_eq!(
+            refused_text(&body),
+            "invalid arguments: the body has 9 hidden characters with no visible character \
+             between them: U+200C (hidden) 9 times, first on line 1. TAIL_RUN \
+             The body has 1 more such row. \
+             Remove them, or put visible text between them, and send the message again."
+                .replace("TAIL_RUN", RUN_RULE)
+        );
+        // The first long row is on line 3, after a long row of white space.
+        let body = format!("x\n\n   y{}", "\u{2060}".repeat(10));
+        assert!(refused_text(&body).contains("U+2060 (hidden) 10 times, first on line 3."));
+    }
+
+    /// The rule text of the error for a long row.
+    const RUN_RULE: &str = "A message can have at most 8 hidden characters in a row, and 1 more \
+                            for each line feed in the row.";
+
+    #[test]
+    fn the_honest_probes_of_review_round_2_pass() {
+        // A Braille drawing with rows of blank cells (U+2800 is a blank
+        // letter, not hidden).
+        let blank = "\u{2800}";
+        let drawing = format!(
+            "plot:\n\u{28ff}{}\u{28ff}\n{}\n\u{28c0}{}\u{2847}",
+            blank.repeat(20),
+            blank.repeat(19),
+            blank.repeat(18)
+        );
+        // Nine lines that hold only U+200B, between two paragraphs.
+        let zwsp_lines = format!("para 1\n{}para 2", "\u{200b}\n".repeat(9));
+        // `cat` of nine files that hold only a byte order mark.
+        let boms = format!("out:\n{}end", "\u{feff}\n".repeat(9));
+        for body in [drawing, zwsp_lines, boms] {
+            let checked = check(&draft(&["reviewer"], &body), "impl");
+            assert!(checked.is_ok(), "{body:?}: {checked:?}");
+        }
+    }
+
+    /// Honest text in scripts and emoji that need permitted invisible
+    /// characters.
+    const HONEST: &[&str] = &[
+        // Persian with U+200C.
+        "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} \u{646}\u{627}\u{645}\u{647}\u{200c}\u{627}\u{6cc}",
+        // Arabic with U+061C, U+200E and U+200F.
+        "\u{627}\u{644}\u{639}\u{62f}\u{62f} \u{61c}123\u{200f} \u{200e}v2",
+        // Hebrew with U+200F.
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} (v2)\u{200f}",
+        // Devanagari with U+200D and U+200C.
+        "\u{915}\u{94d}\u{200d}\u{937} \u{915}\u{94d}\u{200c}\u{937}",
+        // Emoji: a family, flags with U+FE0F and U+200D, a keycap, a
+        // regional flag, a heart, a kiss with skin tones.
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+        "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308} \u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}",
+        "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}",
+        "1\u{fe0f}\u{20e3} \u{1f1e9}\u{1f1ea} \u{2764}\u{fe0f}",
+        "\u{1f469}\u{1f3fd}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}\u{1f3fb}",
+        // A CJK ideographic variation sequence.
+        "\u{845b}\u{e0100}\u{98fe}",
+        // Mongolian with a variation selector and the vowel separator.
+        "\u{1820}\u{180b}\u{180e}\u{1821}",
+        // A soft hyphen, and a BOM at the start and in the middle.
+        "Silben\u{ad}trennung",
+        "\u{feff}fn main() {}\n\u{feff}// next file",
+        // CRLF, tab and form feed in source code.
+        "fn a() {\r\n\tb();\r\n}\n\u{c}\nfn c() {}",
+    ];
+
+    #[test]
+    fn honest_text_in_many_scripts_passes() {
+        for body in HONEST {
+            let checked = check(&draft(&["reviewer"], body), "impl");
+            assert!(checked.is_ok(), "{body:?}: {checked:?}");
+        }
+        // Each one together in one body.
+        let all = HONEST.join("\n");
+        assert!(check(&draft(&["reviewer"], &all), "impl").is_ok());
+    }
+
+    // ----- the sets of design 5.3, from an independent source -----
+
+    /// The rule of `docs/design.md`, section 5.3, written a second time: with
+    /// the Unicode tables of the crate `regex` and the fixed ranges of the
+    /// table. The functions under test do not use these tables. The tables of
+    /// `regex-syntax` 0.8 are Unicode 16.0.
+    struct Oracle {
+        refused: Regex,
+        invisible: Regex,
+        control: Regex,
+        bidi: Regex,
+        white_space: Regex,
+        known: Regex,
+    }
+
+    impl Oracle {
+        fn new() -> Self {
+            let class = |pattern: &str| Regex::new(&format!("^[{pattern}]$")).unwrap();
+            Self {
+                refused: class(
+                    r"[\p{Cc}--[\t\n\r\x0C]][\p{Bidi_Control}--[\x{61C}\x{200E}\x{200F}]]\p{Zl}\p{Zp}\x{E0000}-\x{E007F}\x{FFF9}-\x{FFFB}\x{206A}-\x{206F}",
+                ),
+                invisible: class(
+                    r"\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\x{2800}\x{16FE4}",
+                ),
+                control: class(r"\p{Cc}--[\t\n\r\x0C\x1B]"),
+                bidi: class(r"\p{Bidi_Control}--[\x{61C}\x{200E}\x{200F}]"),
+                white_space: class(r"\p{White_Space}"),
+                known: class(r"\P{Cn}\p{Default_Ignorable_Code_Point}"),
+            }
+        }
+
+        fn matches(re: &Regex, c: char) -> bool {
+            re.is_match(c.encode_utf8(&mut [0; 4]))
+        }
+
+        fn is_refused(&self, c: char) -> bool {
+            Self::matches(&self.refused, c)
+        }
+
+        fn is_invisible(&self, c: char) -> bool {
+            Self::matches(&self.invisible, c)
+        }
+
+        /// Hidden: invisible, not white space, not a blank letter, not
+        /// refused.
+        fn is_hidden(&self, c: char) -> bool {
+            self.is_invisible(c)
+                && !Self::matches(&self.white_space, c)
+                && !matches!(c, '\u{2800}' | '\u{16fe4}')
+                && !self.is_refused(c)
+        }
+
+        /// True when the tables know `c`: assigned in Unicode 16.0, or a
+        /// reserved default-ignorable code point. The standard library of the
+        /// toolchain can know a newer Unicode version (`char::UNICODE_VERSION`).
+        /// The tests compare only the code points that both know, so that a
+        /// newer toolchain alone does not make them fail.
+        fn knows(&self, c: char) -> bool {
+            Self::matches(&self.known, c)
+        }
+
+        /// The kind of a refused character, by the table of design 5.3.
+        fn kind(&self, c: char) -> Option<Refused> {
+            if !self.is_refused(c) {
+                return None;
+            }
+            Some(match c {
+                '\u{1b}' => Refused::Escape,
+                '\u{2028}' => Refused::LineSeparator,
+                '\u{2029}' => Refused::ParagraphSeparator,
+                '\u{e0000}'..='\u{e007f}' => Refused::Tag,
+                '\u{fff9}'..='\u{fffb}' => Refused::Annotation,
+                '\u{206a}'..='\u{206f}' => Refused::DeprecatedFormat,
+                c if Self::matches(&self.control, c) => Refused::Control,
+                c if Self::matches(&self.bidi, c) => Refused::Bidi,
+                _ => return None,
+            })
+        }
+    }
+
+    static ORACLE: LazyLock<Oracle> = LazyLock::new(Oracle::new);
+
+    fn every_char() -> impl Iterator<Item = char> {
+        (0..=0x10ffff).filter_map(char::from_u32)
+    }
+
+    /// Each character that the tables of the oracle know.
+    fn every_known_char() -> impl Iterator<Item = char> {
+        every_char().filter(|c| ORACLE.knows(*c))
+    }
+
+    #[test]
+    fn refused_is_the_set_of_design_5_3_with_its_kinds() {
+        let wrong: Vec<String> = every_known_char()
+            .filter(|c| refused(*c) != ORACLE.kind(*c))
+            .take(20)
+            .map(|c| {
+                format!(
+                    "U+{:04X}: {:?} not {:?}",
+                    u32::from(c),
+                    refused(c),
+                    ORACLE.kind(c)
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn is_invisible_is_the_set_of_design_5_3() {
+        let wrong: Vec<String> = every_known_char()
+            .filter(|c| {
+                is_invisible(*c) != ORACLE.is_invisible(*c) || is_hidden(*c) != ORACLE.is_hidden(*c)
+            })
+            .take(20)
+            .map(|c| format!("U+{:04X}: {}", u32::from(c), is_invisible(c)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn each_refused_character_is_invisible_and_each_kind_is_not_empty() {
+        for c in every_char().filter(|c| ORACLE.is_refused(*c)) {
+            assert!(ORACLE.is_invisible(c), "U+{:04X}", u32::from(c));
+        }
+        let kinds: HashSet<_> = every_char().filter_map(|c| ORACLE.kind(c)).collect();
+        assert_eq!(kinds.len(), 8);
+    }
+
     // ----- properties -----
+
+    /// Each character that a body cannot have, by the oracle.
+    fn refused_chars() -> Vec<char> {
+        every_known_char()
+            .filter(|c| ORACLE.is_refused(*c))
+            .collect()
+    }
+
+    /// Each hidden character, by the oracle.
+    fn hidden_chars() -> Vec<char> {
+        every_known_char()
+            .filter(|c| ORACLE.is_hidden(*c))
+            .collect()
+    }
+
+    /// Each blank character: white space and the blank letters, by the
+    /// oracle.
+    fn blank_chars() -> Vec<char> {
+        every_known_char()
+            .filter(|c| ORACLE.is_invisible(*c) && !ORACLE.is_refused(*c) && !ORACLE.is_hidden(*c))
+            .collect()
+    }
+
+    /// Any text with no refused character (by the oracle), and no row of
+    /// hidden characters.
+    fn permitted_text() -> impl Strategy<Value = String> {
+        any::<String>().prop_map(|text| {
+            let mut out = String::new();
+            for c in text.chars().filter(|c| !ORACLE.is_refused(*c)) {
+                out.push(c);
+                if ORACLE.is_hidden(c) {
+                    out.push('.');
+                }
+            }
+            out
+        })
+    }
 
     proptest! {
         #[test]
@@ -1091,6 +2194,90 @@ mod tests {
                 let checked = result.unwrap();
                 prop_assert_eq!(checked.body(), body.as_str());
             }
+        }
+
+        #[test]
+        fn a_permitted_body_with_a_visible_character_passes(
+            head in permitted_text(),
+            tail in permitted_text(),
+        ) {
+            let body = format!("{head}x{tail}");
+            let checked = check(&draft(&["reviewer"], &body), "impl");
+            prop_assert!(checked.is_ok(), "{:?}: {:?}", body, checked);
+        }
+
+        #[test]
+        fn a_body_with_a_refused_character_names_it_and_its_line(
+            head in permitted_text(),
+            bad in proptest::sample::select(refused_chars()),
+            tail in permitted_text(),
+        ) {
+            let body = format!("{head}{bad}{tail}");
+            let line = 1 + head.matches('\n').count();
+            let text = check(&draft(&["reviewer"], &body), "impl").unwrap_err().to_string();
+            let entry = format!("U+{:04X} ({}) 1 time, on line {line}", u32::from(bad), refused(bad).unwrap().describe());
+            prop_assert!(text.contains(&entry), "{}", text);
+            prop_assert!(text.starts_with("invalid arguments: the body has 1 character "), "{}", text);
+            // The error text itself has no refused character.
+            prop_assert!(text.chars().all(|c| refused(c).is_none()));
+        }
+
+        #[test]
+        fn a_row_of_hidden_characters_passes_up_to_the_limit(
+            row in proptest::collection::vec(proptest::sample::select(hidden_chars()), 1..40),
+            gaps in proptest::collection::vec(
+                prop_oneof![
+                    Just(String::new()),
+                    Just("\n".to_owned()),
+                    proptest::sample::select(blank_chars()).prop_map(String::from),
+                ],
+                40,
+            ),
+        ) {
+            let middle: String = row
+                .iter()
+                .zip(&gaps)
+                .map(|(c, gap)| format!("{c}{gap}"))
+                .collect();
+            let line_feeds = middle.matches('\n').count();
+            let body = format!("a{middle}b");
+            let result = check(&draft(&["reviewer"], &body), "impl");
+            if row.len() <= MAX_HIDDEN_RUN + line_feeds {
+                prop_assert!(result.is_ok(), "{:?}: {:?}", body, result);
+            } else {
+                let text = result.unwrap_err().to_string();
+                let start = format!("invalid arguments: the body has {} hidden characters", row.len());
+                prop_assert!(text.starts_with(&start), "{}", text);
+                prop_assert!(text.contains(RUN_RULE), "{}", text);
+                // The text repeats no character of the body.
+                prop_assert!(text.chars().all(|c| c == ' ' || !ORACLE.is_invisible(c)));
+            }
+        }
+
+        #[test]
+        fn a_body_of_only_invisible_characters_is_empty(
+            body in proptest::collection::vec(
+                prop_oneof![
+                    proptest::sample::select(hidden_chars()),
+                    proptest::sample::select(vec![' ', '\t', '\n', '\r', '\u{c}', '\u{3000}', '\u{a0}']),
+                ],
+                0..40,
+            ).prop_map(|chars| chars.into_iter().collect::<String>()),
+        ) {
+            let result = check(&draft(&["reviewer"], &body), "impl");
+            prop_assert!(matches!(result, Err(HubError::EmptyBody)), "{:?}: {:?}", body, result);
+        }
+
+        #[test]
+        fn a_room_name_has_no_refused_character(
+            head in "[a-z]{1,10}",
+            bad in proptest::sample::select(refused_chars()),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = spec(dir.path(), &["impl"]);
+            s.name = format!("{head}{bad}x");
+            let text = room_err(&s, &[]);
+            prop_assert!(text.starts_with(&format!("the room name has the character U+{:04X} (", u32::from(bad))), "{}", text);
         }
 
         #[test]
