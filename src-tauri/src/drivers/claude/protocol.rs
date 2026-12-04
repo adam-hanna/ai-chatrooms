@@ -58,11 +58,14 @@ pub const MAX_ERROR_BYTES: usize = 1024;
 /// recorded line keeps at most a few dozen values.
 ///
 /// The memory of one line is measured by `tests/claude_line_memory.rs` (a
-/// counting allocator, 27 hostile shapes, each with its own bound near its
+/// counting allocator, 29 hostile shapes, each with its own bound near its
 /// measured value). The doc of
 /// [`StreamParser::on_line`](super::parser::StreamParser::on_line) gives the
-/// numbers: at most about 2.6 MiB of peak heap for each shape with no long
-/// text, and for a long text at most the copies that it needs.
+/// numbers. In short: each string that the parse reads can take up to 3 times
+/// its length while the parse runs, when it has an escape, so one line can
+/// take up to 3 times the line (96 MiB above a line of 32 MiB). A shape with
+/// no long string takes at most about 2.6 MiB. A control payload keeps up to
+/// 8 KiB of `error` for each `mcpServers` entry.
 pub const MAX_LINE_VALUES: usize = 8192;
 
 /// The longest part of a text that the parse keeps when the parser only cuts
@@ -562,6 +565,9 @@ enum Text {
     Full,
     /// The first bytes, cut at a character boundary.
     Prefix(usize),
+    /// The first bytes, with each bus URL path replaced by `/mcp/<token>`: a
+    /// text that can hold the member token.
+    Redacted(usize),
     /// An empty text: the type stays visible.
     Empty,
 }
@@ -618,8 +624,10 @@ const SERVER: Keep = Keep::Object(&[("name", S), ("status", S)]);
 /// the keys of the replies that M3 reads (`interrupt`, `set_model`,
 /// `set_permission_mode`, `get_settings`, `get_context_usage`). Each other
 /// key, for example `commands` and `agents` of `initialize`, the e-mail
-/// address of `account` and the bus URL in `mcpServers[].config`, is
-/// skipped. `subscriptionType` keeps only its presence.
+/// address and the organization of `account` and the bus URL in
+/// `mcpServers[].config`, is skipped. `subscriptionType` keeps only its
+/// presence. `mcpServers[].error` keeps its first 8 KiB, with each bus URL
+/// path redacted at the parse, so the payload holds no member token.
 const PAYLOAD: Keep = Keep::Object(&[
     (
         "account",
@@ -644,7 +652,7 @@ const PAYLOAD: Keep = Keep::Object(&[
         Keep::List(&Keep::Object(&[
             ("name", S),
             ("status", S),
-            ("error", KEPT_TEXT),
+            ("error", Keep::Scalar(Text::Redacted(MAX_KEPT_TEXT_BYTES))),
         ])),
     ),
     ("still_queued", Keep::List(&S)),
@@ -901,6 +909,7 @@ impl Pruned<'_> {
             Text::Id if text.len() > MAX_KEPT_NAME_BYTES => Value::Array(Vec::new()),
             Text::Id | Text::Full => Value::String(text.into_owned()),
             Text::Prefix(max) => Value::String(prefix(text, max)),
+            Text::Redacted(max) => Value::String(redact_bus_urls(&prefix(text, max))),
             Text::Empty => Value::String(String::new()),
         })
     }
@@ -1699,12 +1708,15 @@ fn parse_control_response(
 /// is `/mcp/<member token>` (`docs/design.md`, section 5.1).
 pub(crate) fn redact_bus_urls(text: &str) -> String {
     const PATH: &str = "/mcp/";
+    const TOKEN_MARK: &str = "<token>";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(position) = rest.find(PATH) {
         out.push_str(&rest[..position + PATH.len()]);
-        out.push_str("<token>");
+        out.push_str(TOKEN_MARK);
         rest = &rest[position + PATH.len()..];
+        // A text that is redacted already keeps its mark one time.
+        rest = rest.strip_prefix(TOKEN_MARK).unwrap_or(rest);
         let end = rest
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ',')
@@ -2510,6 +2522,121 @@ mod tests {
             assert_eq!(payload["account"]["email"], Value::Null);
             assert_eq!(payload["account"]["subscriptionType"], true);
         }
+    }
+
+    /// Review round 3, P2-1: each row of `docs/drivers.md`, "Claude Code: the
+    /// signals", in the recorded `initialize` reply. The route keys go
+    /// through the payload schema, so a schema that drops one of them fails
+    /// here.
+    #[test]
+    fn each_route_row_reads_the_same_through_the_payload_schema() {
+        use super::super::parser::{RouteProblem, route_from_account};
+        use crate::model::Route;
+        let path = fixture_dir().join("turn-control/initialize/stdout.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().next().unwrap();
+        let start = line.find("\"account\":{").unwrap() + "\"account\":".len();
+        let end = start + line[start..].find('}').unwrap() + 1;
+        let rows = [
+            (
+                json!({"apiProvider": "firstParty", "email": "a@b.c", "organization": "Org",
+                    "subscriptionType": "<plan>"}),
+                Ok(Route::Subscription),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "claude.ai"}),
+                Err(RouteProblem::ApiKey("ANTHROPIC_API_KEY".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "ANTHROPIC_AUTH_TOKEN"}),
+                Err(RouteProblem::Token("ANTHROPIC_AUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"}),
+                Err(RouteProblem::Token("CLAUDE_CODE_OAUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper",
+                    "tokenSource": "apiKeyHelper"}),
+                Err(RouteProblem::ApiKey("apiKeyHelper".into())),
+            ),
+            (
+                json!({"apiProvider": "bedrock"}),
+                Err(RouteProblem::OtherProvider("bedrock".into())),
+            ),
+            (
+                json!({"apiProvider": "vertex"}),
+                Err(RouteProblem::OtherProvider("vertex".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "none"}),
+                Err(RouteProblem::NoCredential),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "none"}),
+                Err(RouteProblem::ApiKey("ANTHROPIC_API_KEY".into())),
+            ),
+        ];
+        for (account, expected) in rows {
+            let reply = format!("{}{account}{}", &line[..start], &line[end..]);
+            let (inbound, problems) = read_line(&reply).unwrap();
+            assert!(problems.is_empty(), "{account}: {problems:?}");
+            let Inbound::ControlResponse(reply) = inbound else {
+                panic!("{inbound:?}");
+            };
+            let payload = reply.outcome.unwrap();
+            assert_eq!(
+                route_from_account(&payload["account"]),
+                expected,
+                "{account}"
+            );
+            // The account keeps no identity: no e-mail address, no
+            // organization, no plan text.
+            let kept = &payload["account"];
+            assert_eq!(kept["email"], Value::Null, "{account}");
+            assert_eq!(kept["organization"], Value::Null, "{account}");
+            assert!(!kept.to_string().contains("<plan>"), "{account}");
+        }
+    }
+
+    /// Review round 3, P2-1 and P3-2: an `mcp_status` entry keeps only
+    /// `name`, `status` and `error`. The error keeps at most
+    /// `MAX_KEPT_TEXT_BYTES`, with each bus URL path redacted at the parse:
+    /// the member token is not kept.
+    #[test]
+    fn an_mcp_status_entry_keeps_no_token() {
+        let long = "e".repeat(3 * MAX_KEPT_TEXT_BYTES);
+        let line = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": "mcp-0", "response": {"mcpServers": [
+                {"name": "room", "status": "failed",
+                    "error": "SSE error at http://127.0.0.1:4100/mcp/SECRETTOKEN (ECONNREFUSED)",
+                    "config": {"type": "http", "url": "http://127.0.0.1:4100/mcp/SECRETTOKEN"},
+                    "serverInfo": {"name": "room-test"}, "tools": [{"name": "send"}]},
+                {"name": "other", "status": "failed", "error": long}]}}});
+        let (inbound, problems) = read_line(&line.to_string()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let Inbound::ControlResponse(reply) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let payload = reply.outcome.unwrap();
+        assert!(!payload.to_string().contains("SECRETTOKEN"), "{payload}");
+        let first = payload["mcpServers"][0].as_object().unwrap();
+        let keys: Vec<&String> = first.keys().collect();
+        assert_eq!(keys, ["error", "name", "status"]);
+        assert_eq!(
+            first["error"],
+            "SSE error at http://127.0.0.1:4100/mcp/<token> (ECONNREFUSED)"
+        );
+        let error = payload["mcpServers"][1]["error"].as_str().unwrap();
+        assert!(error.len() <= MAX_KEPT_TEXT_BYTES, "{}", error.len());
+        // `bus_status` redacts again with no second mark.
+        let status = super::super::parser::bus_status(&payload, "room").unwrap();
+        assert_eq!(
+            format!("{:?}", status.state),
+            "Failed { error: Some(\"SSE error at http://127.0.0.1:4100/mcp/<token> (ECONNREFUSED)\") }"
+        );
     }
 
     /// Review P2-2: an ID that is longer than the limit is refused, not cut. A

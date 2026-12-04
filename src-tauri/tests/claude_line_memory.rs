@@ -449,6 +449,36 @@ fn shapes() -> Vec<Shape> {
             0.2,
             0.1,
         ),
+        // Each string that the parse reads is decoded when it has an escape,
+        // also a name that the parse then refuses (review round 3, P2-2).
+        shape(
+            "tool name of 32 MiB, one escape",
+            padded(
+                r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","input":{},"name":""#,
+                "n",
+                "\\n",
+                r#""}]}}"#,
+            ),
+            97.0,
+            0.1,
+        ),
+        // A payload keeps up to 8 KiB of `error` for each server.
+        shape(
+            "mcp_status, 2 000 errors of 16 KB",
+            format!(
+                r#"{CONTROL_HEAD}"mcpServers":[{}]}}}}}}"#,
+                vec![
+                    format!(
+                        r#"{{"name":"s","status":"failed","error":"{}"}}"#,
+                        "e".repeat(16_000)
+                    );
+                    2000
+                ]
+                .join(",")
+            ),
+            18.0,
+            18.0,
+        ),
     ]
 }
 

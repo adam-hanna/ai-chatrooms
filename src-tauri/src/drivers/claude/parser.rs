@@ -312,22 +312,34 @@ impl StreamParser {
     ///   holds only inputs that the driver gave.
     ///
     /// Memory, measured by `tests/claude_line_memory.rs` (a counting
-    /// allocator; 27 hostile shapes, many of `MAX_LINE_BYTES` = 32 MiB). Each
+    /// allocator; 29 hostile shapes, many of `MAX_LINE_BYTES` = 32 MiB). Each
     /// shape has its own bound near its measured value, so that one more copy
     /// of a value breaks a test. Heap above the line:
     ///
-    /// - A text delta, which is kept whole: peak 32.0 MiB and kept 32.0 MiB
-    ///   for 32 MiB of text; peak 96.0 MiB with one escape (serde_json
-    ///   decodes it into a scratch buffer that grows by doubling, and the
-    ///   parse copies the text out of it).
+    /// - The general rule: serde_json decodes each string that has an escape
+    ///   into a scratch buffer that grows by doubling, and the parse copies the
+    ///   text out of it. This is true for each string that the parse reads: a
+    ///   kept text, an ID, a name, and each object key, also a key or a name
+    ///   that the parse then skips or refuses. Only a value under a skipped key
+    ///   is not decoded. So each string can take up to 3 times its length
+    ///   while the parse runs, and one line can take up to 3 times the line:
+    ///   96 MiB above a line of 32 MiB. This is the measured maximum, for
+    ///   example for a text or a tool name of 32 MiB with one escape.
+    /// - A text delta is kept whole: kept 32.0 MiB for 32 MiB of text.
+    /// - A control payload keeps up to `MAX_KEPT_TEXT_BYTES` (8 KiB) of
+    ///   `error` for each `mcpServers` entry: an `mcp_status` reply of 2 000
+    ///   servers keeps 16.9 MiB. Its other texts are IDs and names of at most
+    ///   256 bytes.
     /// - Tool results with long texts: peak 17.5 MiB and kept 8.2 MiB for
     ///   2 044 texts of 16 KiB; peak 22.4 MiB for one result of 2 700 parts
     ///   of 8 KB. A `result` text of 32 MiB of escapes: peak 24.0 MiB.
-    /// - Each other shape (tool inputs of nested objects, of nested lists, of
-    ///   many scalars, strings or keys, a key of 8 MiB, many tool calls,
-    ///   2 040 calls with IDs of 255 bytes, a tool name of 32 MiB, unused keys
-    ///   of 32 MiB, bad blocks, control payloads, the `initialize` reply with
-    ///   1 000 commands): peak at most 2.6 MiB, kept at most 1.4 MiB.
+    /// - Each shape with no long string (tool inputs of nested objects, of
+    ///   nested lists, of many scalars, strings or keys, many tool calls,
+    ///   2 040 calls with IDs of 255 bytes, unused keys, bad blocks, a control
+    ///   payload of many IDs, the `initialize` reply with 1 000 commands): peak
+    ///   at most 2.6 MiB, kept at most 1.4 MiB. A long string with no escape
+    ///   that the parse skips or refuses (an unused key of 32 MiB, a key of
+    ///   8 MiB in a tool input, a tool name of 32 MiB) costs about nothing.
     /// - Before #109, a tool input of nested objects took 141.6 MiB of peak
     ///   above a line of 32 MiB, and kept 70.8 MiB.
     pub fn on_line(&mut self, line: &str) -> Vec<Parsed> {
