@@ -159,6 +159,7 @@ export function createCoreController(
   }
 
   function onEvent(event: CoreEvent): void {
+    // Issue #102 adds `core://resync` here: `if (event.name === EVENTS.coreResync) { void resync(); return; }`.
     const domain = domainOf(event);
     if (domain === null || gates[domain].pass(event)) {
       dispatch({ type: "event", event });
@@ -280,6 +281,19 @@ export function createCoreController(
     }
   }
 
+  async function resync(): Promise<void> {
+    const reads: Promise<void>[] = [loadProviders(), loadRooms()];
+    const roomId = state.activeRoomId;
+    if (roomId !== null) {
+      if (loadingRoom !== null) {
+        roomAgain = true;
+      } else {
+        reads.push(loadRoom(roomId));
+      }
+    }
+    await Promise.all(reads);
+  }
+
   function start(): () => void {
     const token = {};
     let stopped = false;
@@ -339,19 +353,7 @@ export function createCoreController(
       };
     },
     start,
-
-    async resync() {
-      const reads: Promise<void>[] = [loadProviders(), loadRooms()];
-      const roomId = state.activeRoomId;
-      if (roomId !== null) {
-        if (loadingRoom !== null) {
-          roomAgain = true;
-        } else {
-          reads.push(loadRoom(roomId));
-        }
-      }
-      await Promise.all(reads);
-    },
+    resync,
 
     createRoom: (spec) =>
       call(() =>
