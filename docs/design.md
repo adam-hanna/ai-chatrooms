@@ -16,7 +16,7 @@ Rules for a reader who builds from this document:
 
 ```
 src-tauri/
-  migrations/           SQL migrations. Never edit a committed file.
+  migrations/           SQL migrations. Never edit one after it is merged into develop.
   templates/            protocol_card.txt, first_turn.txt
   src/
     model/              IDs, rows, enums, UI payload types. No logic. Imports nothing from the crate.
@@ -28,9 +28,13 @@ src-tauri/
     cli_env/            Login-shell probe, agent environment, CLI discovery, flag check, provider status.
     process/            Start and stop of child processes. All platform-specific process code.
     commands.rs         Tauri commands. Thin: one call to a handle or to a store read.
+                        One file for each area in commands/, for example commands/app.rs.
     events.rs           UiEvent, EventSink, and the Tauri implementation of the sink.
     state.rs            Core: the composition root. Startup, recovery, shutdown.
     error.rs            Error and CommandError (from the scaffold).
+    data_dir.rs         The data directory rule: override, .dev-data/ of the tree, app data (scaffold).
+    logging.rs          The tracing subscriber (scaffold).
+    command_list.rs     The one list of Tauri commands. build.rs and commands.rs read it (scaffold).
   tests/                Integration tests, the property test, live tests, fixtures.
 src/
   bindings/             Generated TypeScript types. Never edit by hand.
@@ -280,7 +284,7 @@ What M1 implements:
 
 ### 3.1 The first real migration
 
-`migrations/0002_m1_core.sql` creates these tables. Each table has all the columns of PRD 10, so that M2 and M3 need few `ALTER TABLE` steps. Columns that M1 does not write keep their default or `NULL`.
+`migrations/0002_m1_core.sql` creates these tables. Its short version is reserved. Each later migration has a UTC timestamp version and comes from `pnpm migration:new` (`AGENTS.md`, "Parallel work"). Each table has all the columns of PRD 10, so that M2 and M3 need few `ALTER TABLE` steps. Columns that M1 does not write keep their default or `NULL`.
 
 | Table | Writer | Columns added to PRD 10 | M1 notes |
 | --- | --- | --- | --- |
@@ -947,7 +951,7 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 ## 8. UI boundary
 
-**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. The test `typescript_bindings_are_up_to_date` in `lib.rs` fails when a file is old. Run `UPDATE_BINDINGS=1 cargo test bindings` to write the files. Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
+**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. Each type has `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]` and a name that is unique in the crate. `pnpm --dir <worktree> bindings` writes the files. CI fails when the committed files differ from the Rust types (`AGENTS.md`, "Generated files"). Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
 
 ### 8.1 Payload types (`model/view.rs`)
 
@@ -1118,7 +1122,7 @@ pub trait FakeBus: Send + Sync {
 
 **Live tests.** They run the two real drivers on the subscription login with the cheapest model of `list_models` and low effort: start, one turn with a `send` to the bus, a kill of the process and a resume. One test runs the "done when" scenario of M1 with one agent of each provider.
 
-**CI** runs on each PR, on macOS: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (all sets but the live tests), the TypeScript type check, the linter and Vitest. CI has no CLI and no login.
+**CI** runs `pnpm check:ci` on each PR and each push to `develop`, on macOS and on Linux: the bindings check, the TypeScript type check, the linter, Vitest, the Rust format check, clippy and `cargo test` (all sets but the live tests). Locally, `pnpm --dir <worktree> check` runs the same sequence. `AGENTS.md`, "Commands", gives the details. CI has no CLI and no login.
 
 ## 10. PRD problems found
 

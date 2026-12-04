@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Cancel an old run of a PR. Never cancel a run of a push to develop: each
+  # merge commit must get its own result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Each action is pinned to a commit SHA, with its tag in a comment. To update an
+# action, resolve the new tag to its commit and change both.
+#
+# The Rust toolchain comes from rust-toolchain.toml. `rustup toolchain install`
+# with no argument installs the toolchain and the components in that file.
+#
+# Both jobs run `pnpm check:ci`: the same sequence as `pnpm check` on a
+# developer machine (scripts/check.mjs). It writes the bindings and compares
+# them with the commit, then runs each verification on that tree, then fails
+# when a step changed the tree. pnpm runs a script in the root of the tree.
+#
+# CI does not run the M0 spikes. Some spike tests test the host: the Finder
+# spike (#33) fails on Linux, and the process cleanup spike (#18) fails on the
+# GitHub macOS runner. Run them locally (spikes/README.md).
+
+jobs:
+  macos:
+    name: macOS (all checks and app bundle)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      - name: Build the app bundle
+        run: pnpm bundle
+
+  linux:
+    name: Linux (all checks and builds)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the system packages that Tauri needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      - name: Frontend build
+        run: pnpm build
+      - name: Rust build
+        run: pnpm build:rust

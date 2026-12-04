@@ -1,0 +1,105 @@
+// Checks of the TypeScript bindings that need no Rust build. They read the Rust
+// sources as text. CI also writes the bindings again and compares them
+// (`pnpm check:ci`).
+//
+// The tests find a type with a binding in this form:
+//
+//   #[cfg_attr(test, derive(ts_rs::TS), ts(export))]   <- one attribute
+//   #[serde(...)]                                      <- other attributes, comments
+//   pub struct Name { ... }                            <- `pub` or `pub(crate)`, struct or enum
+//
+// The file name is `ts(rename = "...")`, else the type-level
+// `serde(rename = "...")`, else the Rust name. A test fails when a source has
+// `ts_rs::TS` in another form, so that the other tests cannot miss a type.
+
+import { expect, test } from "vitest";
+
+const rawRustSources = import.meta.glob<string>("../../src-tauri/src/**/*.rs", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+// Remove each line comment, so that an example in a doc comment is not read as code.
+const rustSources = Object.fromEntries(
+  Object.entries(rawRustSources).map(([file, source]) => [
+    file,
+    source.replace(/^\s*\/\/.*$/gm, ""),
+  ]),
+);
+const bindingFiles = Object.keys(import.meta.glob("../bindings/**/*.ts")).map((path) =>
+  path.replace("../bindings/", ""),
+);
+
+const TS_ITEM =
+  /#\[cfg_attr\(test,([^\]]*ts_rs::TS[^\]]*)\]((?:\s*#\[[^\]]*\])*)\s*pub(?:\([^)]*\))?\s+(?:struct|enum)\s+(\w+)/g;
+
+type TsItem = { file: string; name: string; exported: boolean; attributes: string };
+
+function nameFrom(attributes: string, rustName: string): string {
+  const tsRename = /ts\([^)]*\brename\s*=\s*"([^"]+)"/.exec(attributes)?.[1];
+  // `\brename\s*=` does not match `rename_all`, which renames only the fields.
+  const serdeRename = /serde\([^)]*\brename\s*=\s*"([^"]+)"/.exec(attributes)?.[1];
+  return tsRename ?? serdeRename ?? rustName;
+}
+
+function tsItems(): TsItem[] {
+  const items: TsItem[] = [];
+  for (const [file, source] of Object.entries(rustSources)) {
+    for (const match of source.matchAll(TS_ITEM)) {
+      const [, cfgBody = "", otherAttributes = "", rustName = ""] = match;
+      const attributes = `${cfgBody} ${otherAttributes}`;
+      items.push({
+        file,
+        name: nameFrom(attributes, rustName),
+        exported: /ts\(\s*export\b/.test(cfgBody),
+        attributes,
+      });
+    }
+  }
+  return items;
+}
+
+function tsDeriveCount(): number {
+  let count = 0;
+  for (const source of Object.values(rustSources)) {
+    count += [...source.matchAll(/derive\([^)]*ts_rs::TS/g)].length;
+  }
+  return count;
+}
+
+test("the Rust sources have types with TypeScript bindings", () => {
+  expect(tsItems().length).toBeGreaterThan(0);
+});
+
+test("each ts_rs::TS derive is in the form that these tests read", () => {
+  expect(
+    tsItems().length,
+    "a type derives ts_rs::TS in another form: see the header of src/core/bindings.test.ts",
+  ).toBe(tsDeriveCount());
+});
+
+test("each TypeScript type has ts(export) and no export_to", () => {
+  for (const item of tsItems()) {
+    expect(item.exported, `${item.name} in ${item.file} needs ts(export)`).toBe(true);
+    expect(item.attributes, `${item.name} in ${item.file}: do not use export_to`).not.toMatch(
+      /export_to/,
+    );
+  }
+});
+
+test("each exported type name is unique in the crate", () => {
+  // Two types with one name write one file, and the last writer wins.
+  const names = tsItems().map((item) => item.name);
+  const duplicates = names.filter((name, index) => names.indexOf(name) !== index);
+  expect(duplicates, "rename one of them, or use ts(rename)").toEqual([]);
+});
+
+test("src/bindings/ holds exactly one file for each exported type", () => {
+  const expected = tsItems()
+    .map((item) => `${item.name}.ts`)
+    .sort();
+  expect(
+    [...bindingFiles].sort(),
+    "run `pnpm --dir <worktree> bindings` and commit src/bindings/",
+  ).toEqual(expected);
+});

@@ -1,0 +1,49 @@
+[package]
+name = "ai-chatrooms"
+version = "0.1.0"
+description = "The Rust core of the desktop app: hub, supervisor, drivers, bus MCP server and store."
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+# Integration tests use the library. `main.rs` only calls `ai_chatrooms::run`.
+name = "ai_chatrooms"
+
+[build-dependencies]
+# Keep the Tauri crates and `@tauri-apps/api` in package.json on the same minor
+# version. `~` stops Cargo from moving to the next minor without a review.
+tauri-build = { version = "~2.8.0", features = [] }
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite-bundled",
+  "migrate",
+  "macros",
+] }
+tauri = { version = "~2.13.0", features = [] }
+thiserror = "2.0.17"
+tokio = { version = "1.54.1", features = ["fs", "macros", "rt-multi-thread", "sync"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tauri = { version = "~2.13.0", features = ["test"] }
+tempfile = "3.27.0"
+ts-rs = "12.0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Return errors. `clippy.toml` permits `unwrap` and `expect` in tests. Startup
+# code that must crash on failure says so with an `allow` and a reason.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+
