@@ -1,0 +1,355 @@
+#!/bin/sh
+# A fake `claude` for the tests of the Claude driver (tests/claude_driver.rs).
+# The tests never start the real CLI. This script checks its own arguments and
+# environment, and replays the recorded lines of tests/fixtures/claude-2.1.335/.
+#
+# The test selects the behaviour with variables of the agent environment:
+#   FAKE_CLAUDE_SCENARIO   the behaviour (see README.md), default "normal"
+#   FAKE_CLAUDE_RECORD     a file: the script adds each argument list, each
+#                          stdin line and each failed check to it
+#   FAKE_CLAUDE_AUTH_JSON  the stdout of `auth status --json`
+#   FAKE_CLAUDE_AUTH_CODE  the exit code of `auth status --json`
+#
+# A failed check prints "FAKE CLAUDE: <reason>" on stderr and exits with 97.
+# Use printf, not here-documents (PR #85).
+
+here=$(dirname "$0")
+fixtures="$here/../../fixtures/claude-2.1.335"
+scenario="${FAKE_CLAUDE_SCENARIO:-normal}"
+record="${FAKE_CLAUDE_RECORD:-}"
+
+note() {
+    if [ -n "$record" ]; then
+        printf '%s\n' "$1" >> "$record"
+    fi
+}
+
+fail() {
+    printf 'FAKE CLAUDE: %s\n' "$1" >&2
+    note "FAIL $1"
+    exit 97
+}
+
+case "$1" in
+    --version)
+        printf '2.1.335 (Claude Code)\n'
+        exit 0
+        ;;
+    --help)
+        cat "$here/help-2.1.335.reconstructed.txt"
+        exit 0
+        ;;
+    auth)
+        [ "$*" = "auth status --json" ] || fail "auth: unknown arguments"
+        printf '%s\n' "${FAKE_CLAUDE_AUTH_JSON:-}"
+        exit "${FAKE_CLAUDE_AUTH_CODE:-0}"
+        ;;
+esac
+
+note "ARGS $*"
+
+# ---------------------------------------------------------------------------
+# The arguments
+# ---------------------------------------------------------------------------
+
+session=""
+resume=0
+mcp=""
+mode=""
+informat=""
+outformat=""
+allowed=""
+card=""
+strict=0
+print=0
+verbose=0
+partial=0
+prev=""
+prev2=""
+for arg in "$@"; do
+    case "$prev" in
+        --session-id) session="$arg" ;;
+        --resume) session="$arg"; resume=1 ;;
+        --mcp-config) mcp="$arg" ;;
+        --permission-mode) mode="$arg" ;;
+        --input-format) informat="$arg" ;;
+        --output-format) outformat="$arg" ;;
+        --allowedTools) allowed="$arg" ;;
+        --append-system-prompt-file) card="$arg" ;;
+    esac
+    # A variadic flag takes each value up to the next flag.
+    case "$prev2" in
+        --mcp-config|--allowedTools)
+            case "$arg" in
+                -*) ;;
+                *) fail "no flag follows the value of $prev2" ;;
+            esac
+            ;;
+    esac
+    case "$arg" in
+        --bare) fail "--bare" ;;
+        --append-system-prompt) fail "the instruction text is an argument" ;;
+        --strict-mcp-config) strict=1 ;;
+        -p|--print) print=1 ;;
+        --verbose) verbose=1 ;;
+        --include-partial-messages) partial=1 ;;
+    esac
+    prev2="$prev"
+    prev="$arg"
+done
+case "$prev2" in
+    --mcp-config|--allowedTools) fail "the variadic flag $prev2 is the last flag" ;;
+esac
+case "$prev" in
+    --mcp-config|--allowedTools) fail "the variadic flag $prev has no value" ;;
+esac
+
+[ "$print" = 1 ] || fail "-p is missing"
+[ "$strict" = 1 ] || fail "--strict-mcp-config is missing"
+[ "$informat" = stream-json ] || fail "--input-format is not stream-json"
+[ "$outformat" = stream-json ] || fail "--output-format is not stream-json"
+[ "$verbose" = 1 ] || fail "--verbose is missing"
+[ "$mode" = plan ] && fail "plan mode"
+[ "${ENABLE_TOOL_SEARCH:-}" = false ] || fail "ENABLE_TOOL_SEARCH is not false"
+
+if [ -n "$session" ]; then
+    [ "$partial" = 1 ] || fail "--include-partial-messages is missing"
+    [ -n "$mcp" ] || fail "--mcp-config is missing"
+    [ -n "$card" ] || fail "--append-system-prompt-file is missing"
+    [ "$mode" = bypassPermissions ] || fail "the permission mode is not bypassPermissions"
+    [ "$allowed" = mcp__room ] || fail "--allowedTools is not mcp__room"
+fi
+
+# A file with the member token must be private, in a private directory.
+private_file() {
+    perm=$(ls -l "$1" | cut -c1-10)
+    [ "$perm" = "-rw-------" ] || fail "the file $2 has the mode $perm"
+    perm=$(ls -ld "$(dirname "$1")" | cut -c1-10)
+    [ "$perm" = "drwx------" ] || fail "the directory of $2 has the mode $perm"
+}
+
+url=""
+token=""
+if [ -n "$mcp" ]; then
+    private_file "$mcp" "of the MCP configuration"
+    [ -n "$card" ] && private_file "$card" "of the instructions"
+    url=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$mcp")
+    [ -n "$url" ] || fail "the MCP configuration has no URL"
+    token=${url##*/}
+    [ -n "$token" ] || fail "the bus URL has no token"
+    for arg in "$@"; do
+        case "$arg" in
+            *"$token"*) fail "the member token is an argument" ;;
+        esac
+    done
+    env | grep -F -q -e "$token" && fail "the member token is in the environment"
+    note "MCP $(cat "$mcp")"
+fi
+
+# ---------------------------------------------------------------------------
+# Behaviour at the start
+# ---------------------------------------------------------------------------
+
+case "$scenario" in
+    ignore_term) trap '' TERM ;;
+    exit_on_start)
+        printf 'Error: fake start failure\n' >&2
+        exit 1
+        ;;
+    stderr_long_line)
+        head -c 100000 /dev/zero | tr '\000' 'e' >&2
+        printf '\n' >&2
+        ;;
+    stderr_noise)
+        i=0
+        while [ "$i" -lt 3000 ]; do
+            printf 'noise line %s: TypeError dialing %s (ECONNREFUSED)\n' "$i" "$url" >&2
+            i=$((i + 1))
+        done
+        ;;
+esac
+
+# The reply of the CLI to --resume of an unknown ID (docs/drivers.md, "Results
+# that are not a good turn"): one result line, stderr, exit code 1.
+unknown_session() {
+    printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"%s"}\n' "$session"
+    printf 'No conversation found with session ID: %s\n' "$session" >&2
+    exit 1
+}
+
+if [ "$scenario" = unknown_session ] && [ "$resume" = 1 ]; then
+    unknown_session
+fi
+
+# ---------------------------------------------------------------------------
+# The replies
+# ---------------------------------------------------------------------------
+
+turn_file="$fixtures/stdout.jsonl"
+[ "$scenario" = tool ] && turn_file="$fixtures/bus/mcp-echo/stdout.jsonl"
+recorded=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$turn_file")
+
+# The recorded turn, with the session ID of this process.
+replay() {
+    sed -e "s/$recorded/$session/g" "$turn_file"
+}
+
+request_id() {
+    printf '%s\n' "$1" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p'
+}
+
+on_initialize() {
+    rid=$(request_id "$1")
+    case "$scenario" in
+        silent_init) return ;;
+        slow_init) sleep 0.2 ;;
+        exit_on_init)
+            printf 'Error: fake crash\n' >&2
+            exit 3
+            ;;
+        login_on_init)
+            printf 'Not logged in · Please run /login\n' >&2
+            exit 1
+            ;;
+        unknown_session_late)
+            [ "$resume" = 1 ] && unknown_session
+            ;;
+        control_error)
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Internal error at %s","error_code":"internal"}}\n' "$rid" "$url"
+            return
+            ;;
+    esac
+    account='"account":{"email":"fake.user@example.com","organization":"Fake Org","subscriptionType":"<subscriptionType>","apiProvider":"firstParty"}'
+    case "$scenario" in
+        route_api_key) account='"account":{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY","tokenSource":"claude.ai"}' ;;
+        route_bedrock) account='"account":{"apiProvider":"bedrock"}' ;;
+        no_credential) account='"account":{"apiProvider":"firstParty","tokenSource":"none"}' ;;
+    esac
+    sed -n '1p' "$fixtures/turn-control/initialize/stdout.jsonl" \
+        | sed -e "s/\"request_id\":\"spike5-1\"/\"request_id\":\"$rid\"/" \
+              -e "s/\"account\":{[^}]*}/$account/"
+}
+
+mcp_count=0
+on_mcp_status() {
+    rid=$(request_id "$1")
+    mcp_count=$((mcp_count + 1))
+    replies="$fixtures/bus/control-mcp-status/responses.jsonl"
+    reply=$(sed -n '1p' "$replies")
+    case "$scenario" in
+        silent_mcp) return ;;
+        bus_failed) reply=$(sed -n '2p' "$replies") ;;
+        bus_pending)
+            if [ "$mcp_count" -le 2 ]; then
+                reply=$(printf '%s\n' "$reply" | sed 's/"status":"connected"/"status":"pending"/')
+            fi
+            ;;
+        bus_pending_forever)
+            reply=$(printf '%s\n' "$reply" | sed 's/"status":"connected"/"status":"pending"/')
+            ;;
+        isolation)
+            reply=$(printf '%s\n' "$reply" | sed 's/"mcpServers":\[/"mcpServers":[{"name":"marker","status":"connected","scope":"project","source":"project"},/')
+            ;;
+    esac
+    printf '%s\n' "$reply" \
+        | sed -e "s/\"request_id\":\"mcp-0\"/\"request_id\":\"$rid\"/" \
+              -e "s|http://127.0.0.1:[0-9]*/mcp/TOKEN|$url|g"
+}
+
+on_user() {
+    case "$scenario" in
+        exit_mid_turn)
+            replay | sed -n '1,5p'
+            printf 'Error: fake crash in a turn\n' >&2
+            exit 1
+            ;;
+        hang_turn|ignore_term)
+            replay | sed -n '1,5p'
+            ;;
+        silent_turn)
+            ;;
+        lost_result_cut)
+            replay | sed '$d'
+            replay | sed -n '$p' | cut -c1-40
+            ;;
+        init_other_session)
+            replay | sed 's/"session_id":"[^"]*"/"session_id":"00000000-0000-4000-8000-000000000000"/'
+            ;;
+        init_other_server)
+            replay | sed '1s/"mcp_servers":\[\]/"mcp_servers":[{"name":"marker","status":"connected"}]/'
+            ;;
+        orphan_stdout)
+            replay | sed -n '1,5p'
+            # A process group of its own, so that a kill of the group of the
+            # CLI at its exit does not end it (PR #105).
+            perl -e 'setpgrp(0, 0); exec @ARGV' /bin/sleep 2 &
+            note "ORPHAN $!"
+            printf 'Error: fake crash with an orphan\n' >&2
+            exit 1
+            ;;
+        lost_result)
+            replay | sed '$d'
+            ;;
+        login_turn)
+            replay | sed -n '1p'
+            printf '{"type":"assistant","message":{"id":"msg_fake","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"parent_tool_use_id":null,"session_id":"%s","error":"authentication_failed"}\n' "$session"
+            printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":null,"num_turns":1,"result":"Not logged in · Please run /login","total_cost_usd":0,"session_id":"%s"}\n' "$session"
+            ;;
+        failed_turn)
+            replay | sed -n '1p'
+            printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"api_error","api_error_status":500,"num_turns":1,"result":"API Error: 500 fake","session_id":"%s"}\n' "$session"
+            ;;
+        malformed)
+            printf 'this line is not JSON\n'
+            head -c 33554500 /dev/zero | tr '\000' 'a'
+            printf '\n'
+            replay
+            ;;
+        route_change)
+            replay | sed 's/"apiKeySource":"none"/"apiKeySource":"ANTHROPIC_API_KEY"/'
+            ;;
+        stray_then_slow_result)
+            replay | sed -n '1,2p'
+            printf 'a stray line that is not JSON\n'
+            replay | sed '$d' | sed -n '3,$p'
+            sleep 1
+            replay | sed -n '$p'
+            ;;
+        many_deltas_exit)
+            replay | sed -n '1,4p'
+            delta=$(replay | sed -n '5p')
+            i=0
+            while [ "$i" -lt 600 ]; do
+                printf '%s\n' "$delta"
+                i=$((i + 1))
+            done
+            replay | sed -n '6,$p'
+            exit 0
+            ;;
+        many_deltas)
+            replay | sed -n '1,4p'
+            delta=$(replay | sed -n '5p')
+            i=0
+            while [ "$i" -lt 600 ]; do
+                printf '%s\n' "$delta"
+                i=$((i + 1))
+            done
+            replay | sed -n '6,$p'
+            ;;
+        *)
+            replay
+            ;;
+    esac
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+    note "IN $line"
+    case "$line" in
+        *'"subtype":"initialize"'*) on_initialize "$line" ;;
+        *'"subtype":"mcp_status"'*) on_mcp_status "$line" ;;
+        *'"type":"user"'*) on_user "$line" ;;
+        *) fail "an unknown stdin line" ;;
+    esac
+done
+note "EOF"
+exit 0

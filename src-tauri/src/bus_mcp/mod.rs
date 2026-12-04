@@ -32,7 +32,12 @@ pub struct MemberRef {
 /// The supervisor gets member URLs through this trait.
 pub trait BusEndpoints: Send + Sync {
     /// Makes a new token for the member and revokes its earlier token.
-    fn issue(&self, member: &MemberRef) -> BusUrl;
+    ///
+    /// # Errors
+    ///
+    /// [`BusError::NoRandom`] when the OS gives no random bytes. Then the
+    /// earlier token is revoked also, and the member has no token.
+    fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError>;
     /// Revokes the token of the member.
     fn revoke(&self, member: &MemberId);
 }
@@ -63,6 +68,9 @@ pub enum BusError {
     /// The server cannot bind its port.
     #[error("cannot bind the bus server: {0}")]
     Bind(#[from] std::io::Error),
+    /// The OS gave no random bytes for a member token.
+    #[error("the OS gave no random bytes for a bus token: {0}")]
+    NoRandom(String),
     /// The server failed after the start.
     #[error("the bus server failed: {0}")]
     Serve(String),

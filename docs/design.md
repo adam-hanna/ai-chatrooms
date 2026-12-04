@@ -842,7 +842,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 1. Open the store and run the migrations.
 2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
 3. `HubWriter::recover` and `SupervisorStore::close_open_turns`. No actor runs at this time.
-4. `ProviderService::start`: probe the login shell and build the agent environment.
+4. `ProviderService::start_with` with the `ProviderOptions` that the caller gives: probe the login shell (the app gives `ProviderOptions::login_shell()`, a test gives `Probe::Given`) and build the agent environment.
 5. Its first `refresh`: discovery, flag check and credential state for each factory.
 6. `supervisor_channel`, then `spawn_hub` with the link of the supervisor.
 7. `BusServer::start` with the `HubHandle`, on a free loopback port. Then `spawn_supervisor` with the bus.
@@ -1036,16 +1036,52 @@ The driver gives the graceful step its best chance: the Codex driver closes stdi
 
 - `axum` with the Streamable HTTP server of `rmcp`, on `127.0.0.1` and a random port. The server name is `room`.
 - The URL of a member is `http://127.0.0.1:<port>/mcp/<token>`. The token is 32 random bytes as 64 hex characters.
-- An axum layer reads the token from the path, resolves it, and puts the `MemberRef` in the request extensions. An unknown token gets `404` with an empty body. No CORS header. No tool has a sender parameter: `from` is always the member of the token.
-- The server answers each call with one JSON response. `send`, `members` and `read_log` do not wait (PRD 9).
+- **The boundary is loopback and the member token.** Each local process can connect to the port. Only a process with a token can call a tool. The rules for connections follow one principle: a connection that has not proved a valid token costs the server almost nothing, and takes the place of a connection that did only when no connection with no valid request is open (each other connection is proven or busy).
+- The layer in front of `rmcp` checks each request in this order. Each refusal has an empty body and `connection: close`, so the connection closes after it.
+  1. The path is `/mcp/<token>` with a valid token. Else `404`, also for each other path. A caller with no token thus learns nothing from the other checks.
+  2. Exactly one `Host` header, `127.0.0.1:<port>` or `localhost:<port>`, a request target with no authority (`POST http://...` is refused), and no `Origin` header. Else `403`. This refuses a browser: a browser sends `Origin` with each `POST`, also from a form or a "no-cors" request, and a page that uses DNS rebinding sends its own host name. The CLIs send no `Origin` (not tested). The `rmcp` configuration repeats the checks (`allowed_hosts` with the port, `enforce_origin_validation`).
+  3. The method is `POST`. Else `405` with `Allow: POST`. A browser can send a `GET` or a `HEAD` with no `Origin` (an image, a link), so this check does not depend on `rmcp`.
+  4. The member has fewer than `MAX_MEMBER_REQUESTS` requests in progress. Else `429`.
+- The layer gives `rmcp` a new request (`mcp_request`): the path `/mcp` with no token and no query, the method, the version, the headers, the body, and the `MemberRef` as the only extension. `rmcp` and the tools thus never see the token. The tool handler reads the `MemberRef` from the extensions of the HTTP request (`http::request::Parts`; issue #65 confirmed this with `rmcp` 3.12.1, section 10), and refuses a request whose path is not `/mcp`.
+- `rmcp` runs stateless (`legacy_session_mode: false`, `json_response: true`, `NeverSessionManager`): no MCP session, and one JSON response for each call. Thus no session expires while an agent is idle, and no session stays after its token is revoked.
+- Other answers. Before the layer, `hyper` answers a URI that is too long with `414`, more than 100 headers or a head over `READ_BUFFER_BYTES` with `431`, and a request that it cannot parse with `400`, each with an empty body. After the layer, `rmcp` answers a caller with a valid token with a short text body: `400` (a JSON-RPC batch, bad JSON), `413` (a body over `MAX_REQUEST_BYTES`, 256 KiB), `500` (a body that it cannot read). No answer holds a token.
+
+**Connections and limits.** The server accepts each connection itself and serves it with `hyper` (HTTP/1.1 only). A test sets each value (`Limits`). The production values:
+
+| Limit | Value | Rule |
+| --- | --- | --- |
+| `MAX_CONNECTIONS` | 64 | At the cap, a new connection replaces a connection with no request in progress, in this order: a connection that made no valid request, the oldest accept first, whatever it sent (nothing or a part of a head); else a connection that made a valid request, the one idle for the longest time first. Only when each connection has a request in progress is the new one closed. |
+| `FIRST_HEAD_LIMIT` | 3 s | From the accept to the first full request head. Then the connection closes. A slow head does not extend it: the time counts from the accept, not from the last byte. |
+| `IDLE_LIMIT` | 30 s | For a connection that made a request with a valid token: from the end of a handler to the next full request head. The time includes the write of the answer, so a client that does not read its answers is closed. |
+| `REQUEST_LIMIT` | 30 s | A full request: the body and the tool. Then `408`. It is more than two times `ANSWER_LIMIT` and less than the 60 s of the CLIs (a `const` assertion). |
+| `MAX_MEMBER_REQUESTS` | 4 | Requests in progress of one member, over all its connections. One more gets `429`. Thus one agent cannot hold the connections of the others with slow bodies. |
+| `READ_BUFFER_BYTES` | 16 KiB | `hyper` reads at most this much ahead of the request in progress: a bound on pipelined requests. A longer head gets `431`. |
+| `STOP_GRACE` | 2 s | After a stop, the time for a `503` to go out. Then each connection that is left is aborted. |
+
+At the cap the server writes one warning at the start of an episode, at most one each `PRESSURE_LOG_INTERVAL` (10 s) while it lasts, and one with the counts of replaced and refused connections at its end. An episode ends only when the count of connections stayed below the cap for `PRESSURE_LOG_INTERVAL`, so a count that goes over the cap and back gives no new line. `const` assertions keep each production limit in a safe range (for example `MAX_CONNECTIONS` from 16 to 128, below the 256 file descriptors of a GUI app on macOS).
+
+The timer of a connection: while a request is in a handler, no time limit runs (the `REQUEST_LIMIT` of the handler applies). When the handler returns, the idle time starts: `FIRST_HEAD_LIMIT` for a connection that made no valid request, else `IDLE_LIMIT`. A request that starts late in the idle time is not cut. A connection counts as busy from the start of `handle`, also before the token check; this is safe only because no step before the `404` waits. When the HTTP request ends first (`408`, or the client closes the connection), the tool of the request ends too, so a member never has more tools at work than `MAX_MEMBER_REQUESTS`. A `send` that reached the hub is still committed: the hub keeps the post when the reply is dropped. The agent must call `read_log` before it sends again.
+
+**What a local process with no token can still do.** Loopback and the token are the boundary. Each local process can connect to the port, also a process of another user of the machine. A process with no token:
+
+- Cannot call a tool, read a room, or learn if a token is valid: each request with no valid token gets `404`, and its connection closes. The `403`, `405` and `429` checks come after the token check.
+- Cannot take the place of a connection that made a valid request while a connection with no valid request and no request in progress is open, also while the next head of the proven connection is half sent. When each other connection is proven or busy, a new connection with no token replaces the proven connection that is idle for the longest time; that needs about `MAX_CONNECTIONS` open member connections. It cannot make a member get `429`.
+- Can replace a new connection of a member before the connection task reads its first request head. A new connection of a member goes only after each older connection with no valid request, whatever that connection sent. Thus a flood must make, in that short time, as many accepts as there are older connections with no valid request and no request in progress: at most the cap, fewer when proven or busy connections fill the cap. Bytes give an attacker no better place: a part of a head is not a class of its own. The review of `883f439` measured this order: with a cap of 4, 15 of 34 requests on new connections got a reset (about 18 000 connections a second); with the cap of 64, 0 of 73 and 0 of 22 (about 25 000 connections a second). A reset of a new connection before any answer means that no request ran: the client can send again.
+- Can make the server do work: each connection costs one accept and one task. A flood uses CPU of the core, fills the listen queue of the port, and uses the ephemeral ports of the machine (each closed connection holds a port in `TIME_WAIT`).
+
+Availability against a hostile local process is not a goal (PRD 12). The tests open a few hundred connections in one run, with small caps.
+
+**Stop.** `stop` and a drop of the server revoke each token. `stop` closes each connection with no request in progress at once (idle, or a part of a head or a body before the handler), gives a request in progress `503`, waits for it at most `STOP_GRACE`, and stops the tool of the request. A second `stop` waits until the first one ends. A drop closes each connection at once, with no answer or with a `503`: `Drop` sends the stop signal before it aborts the serve task, and on a multi-thread runtime a request in progress can answer `503` first. A `send` in progress at a stop gets `503` while the hub can still commit the post: the agent must call `read_log` before it sends again. The same is true for a `408` of a `send` whose body arrived just before `REQUEST_LIMIT`. An answer in its write at a stop can be cut (only a large `read_log` result is long enough).
+- `send`, `members` and `read_log` do not wait (PRD 9). A tool waits at most `ANSWER_LIMIT` (10 s) for the hub or the store, then gives a tool error ("Answers in time" below). The CLIs end a silent call after 60 s.
 
 ```rust
 pub struct MemberRef { pub member: MemberId, pub room: RoomId }
 
 /// The supervisor gets member URLs through this trait.
 pub trait BusEndpoints: Send + Sync {
-    /// Makes a new token for the member and revokes its earlier token.
-    fn issue(&self, member: &MemberRef) -> BusUrl;
+    /// Makes a new token for the member and revokes its earlier token. `NoRandom` when
+    /// the OS gives no random bytes: then the member has no token. Never a URL with no token.
+    fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError>;
     fn revoke(&self, member: &MemberId);
 }
 
@@ -1058,15 +1094,36 @@ impl BusServer {
     pub async fn stop(&self);
     /// The tool logic with no HTTP. Tests and FakeDriver use it.
     pub async fn call(&self, member: &MemberRef, tool: &str, args: serde_json::Value) -> ToolOutcome;
+    /// The member of a URL that this server issued and did not revoke. A fake bus finds
+    /// the caller of `call` with it (#75).
+    pub fn resolve(&self, url: &BusUrl) -> Option<MemberRef>;
+    pub fn local_addr(&self) -> SocketAddr;   // always 127.0.0.1
+    pub fn is_running(&self) -> bool;         // false after `stop`
 }
 impl BusEndpoints for BusServer {}
 pub type ToolOutcome = Result<serde_json::Value, ToolError>;
 pub struct ToolError { pub message: String }      // ToolError::new(text)
-pub enum BusError { Bind(io::Error), Serve(String), NotImplemented(&'static str) }   // permanent
+pub enum BusError { Bind(io::Error), NoRandom(String), Serve(String),
+                   NotImplemented(&'static str) }   // NotImplemented: permanent, never returned
 pub const SERVER_NAME: &str = "room";
 ```
 
-**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, in a map from hash to `MemberRef`. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, with its `MemberRef`, one entry for each member. A lookup compares the hash of the request token with each entry in constant time. `Debug` shows only the count. `stop` and a drop of the server revoke each token. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+
+**Answers in time.** These tool errors add to the texts of section 5.3:
+
+| Case | Text for the agent |
+| --- | --- |
+| The hub does not answer `send` in `ANSWER_LIMIT`. The hub can still commit the message. | `the room did not answer in time; call read_log to see if the message is stored before you send it again` |
+| The store does not answer a read in `ANSWER_LIMIT` | `the room did not answer in time; try one more time` |
+| The store refuses a read | `the room cannot read the log now; try one more time` |
+| A caller that is removed, or not in the room of its token, calls `members` or `read_log` | `you are not a member of this room now; do not use the room tools again` (a `send` of such a caller goes to the hub, which refuses it) |
+| A tool name that the server does not have | `unknown tool "route"; the tools are: send, members, read_log` |
+| An argument of a JSON type other than the schema type, also `null` (a number with a zero fraction, such as `20.0`, is an integer) | `invalid arguments: limit must be an integer` |
+
+An `invalid arguments` reason repeats a part of the input (for example an unknown field name) with each character that is not printable ASCII escaped (`\u{1b}`), and cut to 200 characters.
+
+**Size of `read_log`.** One result holds at most 100 messages of at most 32 KB each: about 3.3 MB of JSON, more with escapes, two times (the text block and `structuredContent`). The drivers (#66, #67) must check the tool output limit of each CLI before M2. If a CLI cuts the result, lower `MAX_LOG_LIMIT`.
 
 ### 5.2 Tools in M1
 
@@ -1212,6 +1269,20 @@ This is from `docs/drivers.md`, "One tested answer for each row of PRD 6.2". The
 | Check before `SessionReady` | The `mcp_status` control reply: `room` is connected and is the only server | The started servers: only `room` |
 | Other | `ENABLE_TOOL_SEARCH=false` in `extra_env`. A different flag follows each variadic flag. | Remove the token from each error text about the bus server. |
 
+The Claude driver (issue #66) adds these rules to section 2.2:
+
+- **Launch files.** For each process the driver makes a new directory `claude-<uuid>` with mode 0700 in `scratch_dir` (`process::platform::create_private_dir`). It writes the MCP configuration file and the instruction text in it, each with mode 0600 from the moment it exists (`process::platform::write_private_file`, `O_CREAT | O_EXCL`). The instruction text goes in `--append-system-prompt-file`, so that no argument holds it. The directory is removed when the process exits, at `shutdown` and at the drop of the driver. Before its first process, a driver removes each `claude-*` directory in its `scratch_dir`: an earlier core that crashed left it. `--append-system-prompt-file` is in `undeclared_flags`: `--help` of 2.1.335 names it only in the text of `--bare`.
+- **IDs for the CLI are UUIDv4**, as in each spike: the session ID and the `uuid` of each user message. The driver maps the `uuid` of a message back to the `InputId` of the supervisor in `TurnCompleted.inputs`. UUIDv7 is not tested (#76).
+- **Start checks, in this order.** `initialize`: the route (`account`), then the model list, then the model and the effort of `LaunchConfig` against the list (`InvalidConfig`; with no model, the effort must be a level of the default row). `mcp_status`: no other server (`McpIsolation`), then the bus `connected` (`BusConnection`). While the bus is `pending`, the driver asks again for at most `Limits::bus_connect`. Then `SessionReady`.
+- **One deadline for `start` and `resume`** (`Limits::open`, 40 s). Each step waits at most its own limit and at most to the deadline. A wait that ends while the bus is `pending` is `StartCheck::BusConnection`, not `Timeout`. Each wait of the start, also the wait for the cause of a broken pipe, ends at the deadline. A failed start then stops the process in at most `Limits::stop_limit` (8 s), and the tasks get 1 s together. The whole call thus ends in at most about 49 s, before the limit of the supervisor (60 s), and the specific error reaches the supervisor.
+- **A failed `start` or `resume`** sends no event (also no `Exited`), stops the process, removes the launch files and closes the driver: each later call but `shutdown` returns `NoSession`. A resume that exits with `No conversation found with session ID` on stderr is `UnknownSession`. A non-UUID ID for `resume` is `UnknownSession` with no process. A failed check of a `system/init` before `SessionReady` is `Protocol` with the reason.
+- **The end of a process** is its exit status from the process task, not the end of stdout: a process that the CLI started can keep a copy of stdout or stderr. At the exit, the reader reads the lines that stay in stdout for at most `Limits::exit_drain` (1 s), and then gives each of them to the parser and to the supervisor. The limit counts only the reading, never the wait for room in the event channel, so a slow supervisor loses no line. stderr gets the same drain from the exit. A running turn then gives `Error`, `TurnCompleted { Failed }` with the input of the turn, and `Exited`. An exit with no turn and a stderr line gives `Error`, then `Exited`.
+- **A silent turn (PRD 8.6).** A running turn with no event for `Limits::silence_warning` (30 min) gets one warning: `Error { kind: Other, recoverable: true }` (section 7: "No change, shown as activity"). The driver does not stop the turn. The warning comes again only after a new event and a new silence. A turn with a permission request that waits (`can_use_tool`, M3) gets no warning. Each other request of the CLI keeps the warning: M1 answers none, and the user must see the wait.
+- **A lost line (PR #91).** The only timer that stops a turn arms when the driver cannot read a stdout line of a running turn: cut at `MAX_LINE_BYTES`, not UTF-8, or a line whose first and last characters are not `{` and `}` (no second parse of the line). Such a line can be the lost `result`. A later line of the turn that gives an event or a request shows that it was not, and disarms the timer. A `command_lifecycle` or `control_response` line can come after a lost `result`, so it does not disarm it. When the CLI gives no stdout line for `Limits::lost_line` (5 min) while the timer is armed, the driver sends `Error { recoverable: false }` and stops the process, which gives `TurnCompleted { Failed }` and `Exited`.
+- **Checks of each `system/init`.** Another session ID, a route signal that is not the subscription login, or an MCP server other than the bus gives `Error` and a stop of the process. The restart runs the start checks again.
+- **`list_models` with no session** starts a short process with no session flag, sends only `initialize`, and stops it. After a start it returns the list of the `initialize` reply.
+- **No turn input starts with `/`** (`DriverError::Protocol`): the CLI runs such an input as a slash command.
+
 ## 6. Environment and CLI discovery (`cli_env/`)
 
 One module gives each agent process its environment and its executable. It holds the results of #32 and #33 (`docs/drivers.md`, "What the product must do").
@@ -1228,9 +1299,11 @@ impl AgentEnv {
 }
 
 pub struct ProbeReport { pub shell: PathBuf, pub count: usize, pub elapsed: Duration }
-pub enum ProbeError { Timeout, Spawn(String), NoMarkers, NoShell }
+pub enum ProbeError { Timeout, Spawn(String), NoMarkers, NoShell, Disabled }
+/// `1`: the probe refuses a probe that lacks a `HOME` or a `ZDOTDIR` of its own (`Disabled`), as in a test build.
+pub const NO_LOGIN_SHELL_VAR: &str = "AICHATROOMS_NO_LOGIN_SHELL";               // probe.rs
 
-/// Runs `<shell> -l -i -c "printf <m>; /usr/bin/env -0; printf <m>"` in a new session.
+/// Runs `<shell> -l -i -c "/bin/sh -c 'printf %s <m>; /usr/bin/env -0 && printf %s <m>'"` in a new session.
 pub async fn probe_login_shell(limit: Duration)
     -> Result<(BTreeMap<OsString, OsString>, ProbeReport), ProbeError>;       // probe.rs
 /// The same with given inputs, so that a test changes no variable of its own process.
@@ -1259,9 +1332,8 @@ pub fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) ->
 
 pub struct ProviderService { /* factories, AgentEnv, statuses */ }                   // service.rs
 impl ProviderService {
-    /// Runs the probe, builds the environment, and does the first `refresh`.
-    pub async fn start(factories: Vec<Arc<dyn DriverFactory>>, store: Store,
-                       events: Arc<dyn EventSink>) -> Arc<Self>;   // start_with(.., default())
+    /// Runs the probe of `options`, builds the environment, and does the first
+    /// `refresh`. There is no `start` with default options (review of PR #85).
     pub async fn start_with(factories: Vec<Arc<dyn DriverFactory>>, store: Store,
                             events: Arc<dyn EventSink>, options: ProviderOptions) -> Arc<Self>;
     pub async fn refresh(&self) -> Vec<ProviderStatus>;
@@ -1289,8 +1361,10 @@ pub struct ProviderOptions {
     /// check). The credential state still comes from the factory.
     pub check_cli: bool,
 }
-impl Default for ProviderOptions { /* LoginShell(from_app_env(PROBE_LIMIT)), no paths, checks */ }
+// No `Default`: each caller says where the environment comes from.
 impl ProviderOptions {
+    /// The app: LoginShell(from_app_env(PROBE_LIMIT)), no paths, checks. Only lib.rs calls it.
+    pub fn login_shell() -> Self;
     /// Tests: a given environment, and FakeProvider paths that are not run.
     pub fn for_fake_providers(env: BTreeMap<OsString, OsString>, providers: &[ProviderId]) -> Self;
 }
@@ -1298,13 +1372,17 @@ impl ProviderOptions {
 
 Rules:
 
-- **Probe.** One time at startup, with a limit of 10 s. Read only the bytes between the markers. The closing marker counts only directly after a NUL. Stop at the closing marker, not at end of file. On a timeout, kill the process group of the shell. On success, do not. When `SHELL` is not set, use the shell of the account (`getpwuid`), not `/bin/sh`. If the probe fails, use the environment of the app and set `ProviderStatus.probe_failed`.
+- **Probe.** One time at startup, with a limit of 10 s. The login shell runs one command, `/bin/sh -c 'printf %s <m>; /usr/bin/env -0 && printf %s <m>'`: a shell hook that prints before each command (a `DEBUG` trap) then prints only before the opening marker, and the closing marker comes only when `env` succeeded (an environment too large for `exec` gives `E2BIG`). Read only the bytes between the markers. The closing marker counts only directly after a NUL. An empty environment is a failure (`NoMarkers`). Stop at the closing marker, not at end of file. The limit holds also for a shell that prints with no end: the probe checks the deadline before each read, searches each byte one time, and keeps no text before the opening marker. An environment larger than 8 MiB is `NoMarkers`. The shell starts through the watched launcher (below). When the shell exits and another process keeps the output open, the probe waits 500 ms, not the full limit (`NoMarkers`). On a failure, stop the shell, its process group and its descendants with the stop procedure of section 4.5 (`stop_tree`, no graceful step), after the identity check of the shell, then close the watch pipe: when the shell already exited (a zombie, which `stop_tree` cannot find), the watcher kills the rest of the group. On success, do not stop the group: give the shell 2 s to exit, then kill only the shell, and read and drop the rest of the output, so that a daemon of an rc file that writes to its stdout later gets no `SIGPIPE`. When `SHELL` is not set, use the shell of the account (`getpwuid`), not `/bin/sh`. If the probe fails, use the environment of the app and set `ProviderStatus.probe_failed`. The warn log line of a failure holds the pid of the shell, how long the debounced checks found it gone before the stop (`gone_for_ms`), one check directly before the stop (`gone_sample_at_stop`), the exit status that the `wait` after the stop gave (for example `signal 9`), and the count of bytes read. A shell path that is not an executable file is `Spawn`, with no process started.
 - **Build.** In this order: take the probe result. Remove `_`, `SHLVL`, `PWD` and `OLDPWD`. Remove each route variable of each `ProviderDescriptor`. Set `SHELL` if it is absent. The removal comes after the probe, because an rc file can put a key back. Do not remove `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
 - **One environment for all agents.** In M1 the route variables of all providers are removed from it.
-- **Discovery order.** (1) The environment variable `AICHATROOMS_CLI_<EXECUTABLE NAME IN UPPER CASE>`. (2) The setting `cli.path.<provider id>` in `app_meta`. M1 has no UI for it. (3) The `PATH` of the probe. (4) `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A path from (1) or (2) that does not exist is `ConfiguredPathMissing`. It is not a fall-through. A directory and a file that is not executable are not hits. The core starts each CLI by its full path.
-- **Flag check.** Run the CLI with `help_args`. Each flag of `required_flags` must be in the output, except those in `undeclared_flags`. A missing flag makes the provider not usable. A descriptor with no `required_flags` skips the check.
-- **Credential state.** `DriverFactory::credential_state`, with the agent environment. `ready` returns the provider only for `Subscription` (interim rule, section 2.2). `ready` runs the credential check again at each call, so that Retry after a login works with no refresh.
+- **Discovery order.** (1) The environment variable `AICHATROOMS_CLI_<EXECUTABLE NAME IN UPPER CASE>`, in which each character that is not an ASCII letter or digit becomes `_` (`aichatrooms-fake-cli` gives `AICHATROOMS_CLI_AICHATROOMS_FAKE_CLI`). The core reads it from the agent environment: the probe shell inherits the environment of the app, so a variable of the app or of an rc file counts. A path of `ProviderOptions.cli_paths` takes the place of this variable. (2) The setting `cli.path.<provider id>` in `app_meta`. M1 has no UI for it. The core reads it only when (1) is not set. A store error counts as no setting and is logged. (3) The `PATH` of the probe. (4) `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A path from (1) or (2) that starts with `~/` is relative to `HOME`. A path from (1) or (2) that does not exist, or that is not absolute, is `ConfiguredPathMissing`. It is not a fall-through. A directory and a file that this user cannot execute (`access` with `X_OK`) are not hits. A relative entry of `PATH` is skipped. The core starts each CLI by its full path.
+- **CLI runs.** The core runs `version_args` and `help_args` with the agent environment, in `/`, with no stdin, in a new process group through the watched launcher, with a limit of 10 s each. It keeps at most 1 MiB of stdout and of stderr. When the CLI prints more, does not exit in time, or exits while a process that it started keeps its output open (500 ms after the exit), the stop procedure of section 4.5 stops its group and its descendants. These short runs are not recorded in `child_processes`: the watched launcher ends them when the core dies. The version is the first line of the output that is not empty. When the version run fails, or the descriptor has no `version_args`, the version is empty and the provider can still be usable.
+- **Watched launcher.** The probe shell and each CLI run start through `Launcher::new(program, Isolation::Session | Isolation::Group)` (`cli_env/probe.rs`). The isolation is a required argument, and the launcher has no method that changes the group, the session or stdin, so no caller can start it in the group of the core. It runs `/bin/sh -c '<script>' sh <program> <args>` with stdin a pipe from the core. The script: (1) `unset -f read kill` (bash, which is `/bin/sh` on macOS, imports exported functions, and `unset` is a special builtin); (2) it waits for the line `go <its pid>`; (3) a watcher in the background keeps the pipe; (4) it runs the program with `exec` and stdin from `/dev/null`. The core reads the identity of the parked launcher (it tries `platform::facts` again for up to 2 s, because a process inside `execve` has no facts for a moment) and sends `go` only when the launcher leads its own group and that group is not the group of the core. With no valid `go` line the launcher exits with code 125 and starts nothing. The identity is thus always the identity of the program after its `exec`. A check that the program is gone counts only when it stays gone for 500 ms (a program that runs `exec` again has no facts for a moment). When the core writes a second line, the watcher exits. When the core dies, the pipe gives end of file, and the watcher kills its own process group (`docs/drivers.md`, "Process cleanup details (#18)": the pipe needs no pid). The core writes the line after a probe that succeeded and after a CLI run that ended normally. A job of an interactive shell that has a group of its own is not in the group. The launcher is process code outside `process/`: it moves to `process/` in a follow-up issue after PR #105 (#68) and this code are both merged.
+- **What "a daemon of an rc file stays" means for the user.** A process that an rc file starts (for example `ssh-agent`, `gpg-agent` or a tmux server) continues after the probe and after the app quits, in a session with no terminal. When the rc file does not reuse a running one, each start of the app adds one, as each new terminal does. The core keeps them because the environment of the agents can refer to such a process (for example `SSH_AUTH_SOCK`).
+- **Flag check.** Run the CLI with `help_args`. Each flag of `required_flags` must be in the output (stdout and stderr), except those in `undeclared_flags`. A flag counts only as a whole word: `--foo-bar` does not declare `--foo`. A missing flag makes the provider not usable. A descriptor with no flag to check skips the run. When the help run fails, or the descriptor has flags to check and no `help_args`, each flag to check is missing (the check fails closed).
+- **Credential state.** `DriverFactory::credential_state`, with the agent environment and the full path, with a limit of 10 s. A check that does not answer in time is `Unknown`. A provider that is not found gets `Unknown` with no check. `ready` returns the provider only for `Subscription` (interim rule, section 2.2). `ready` runs the credential check again at each call, so that Retry after a login works with no refresh. When the state changed, `ready` updates the status and sends `UiEvent::ProvidersChanged`.
 - **Test seams.** A test never changes the environment of its own process (`std::env::set_var` is `unsafe`). It gives `ProbeOptions` to the probe and `ProviderOptions` to the service. With `check_cli: false` a test runs no child process, so it can use `tokio::time::pause`. Code outside `cli_env/` and outside tests never uses the names `for_fake_providers` or `check_cli` (`tests/architecture.rs`).
+- **No login shell by default (review of PR #85).** `ProviderOptions` has no `Default`, and `ProviderService` has no `start` with default options. Only the entry point of the app (`lib.rs`) calls `ProviderOptions::login_shell()`; `Core::start`, `state::start` and `state::start_in` take the options. In a test build of the library, and with `AICHATROOMS_NO_LOGIN_SHELL=1`, the probe refuses a probe whose `shell_env` lacks a `HOME` or a `ZDOTDIR` of its own (`ProbeError::Disabled`; zsh reads an inherited `ZDOTDIR` also with another `HOME`). An integration test, which builds the library with no `cfg(test)`, gets the guard from the variable: the `test:rust` script of `package.json`, `scripts/check.mjs` (for each step) and the CI workflow set it. Rule 5 of `tests/architecture.rs` checks the sources: outside `cli_env/` no code names `LoginShell`, `ProbeOptions` or `probe_login_shell_with`, and only `lib.rs` calls `ProviderOptions::login_shell()`.
 - **Never log** a value of the environment. Log the shell, the count and the time.
 - **Working directory.** The app runs in `/` when Finder starts it. Each path in the core is absolute, and each child gets an explicit `cwd`.
 
@@ -1430,7 +1508,7 @@ The UI keeps these rules, and `tests/ipc.rs` checks them with the real hub:
 - Hold each event of a part of the state that arrives while a read of that part runs, and apply the held events in order after the snapshot of the read. An event is a full value (a room, a member, a message by `seq`), and the hub sends it after its commit. An event that is older than the snapshot is thus always followed by its newer event, and the state ends on the newest value. An event applied before a read that is older than the event can go back to an old value with no event after it.
 - On `core://resync`, read each snapshot again (`list_providers` with `refresh: false`, `list_rooms`, and `get_room` with `read_messages` of the room on the screen), with the same hold of events. Live activity stays as it is.
 - A read that was in flight when the resync arrived does not count: its snapshot can be older than a lost event. Start a new read of each part after the resync. A read in flight can end first, but the new read decides.
-- On a resync, replace the message cache of the room with the page of `read_messages` (the last 200 messages). Do not merge the page into the cache: a lost `message://appended` can have changed `failedFor` of a message older than the page. Read an older page again when the UI shows it.
+- On a resync, replace the message cache of the room with the page of `read_messages` (the last 200 messages). Do not merge the page into the cache: a lost `message://appended` can have changed `failedFor` of a message older than the page. The UI keeps only the older pages that the user loaded, a bounded number of them, and reads them again (design 8.3).
 - When the window comes back to the front (`visibilitychange` to `visible`, or focus), read each snapshot again, as on a resync. A resync that the core could not send waits for the next event of the core (see below), and when the room is quiet no event comes.
 
 `TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event. The hub and the member actors must never wait for the webview, so `emit` only puts the event in a queue, and one thread of the sink sends the events in the order of `emit`. The queue has two lanes:
@@ -1498,13 +1576,20 @@ Rules of the reducer:
 - `readPart` keeps one read of each part (providers, rooms, room) at a time (see below). Other reads can overlap it: a re-read of missing messages, an older page, a read again of kept older messages, `create_room`, and a refresh of the providers. Each gate numbers its events, and a read takes the mark (the next number) just before it is sent. When a full snapshot is applied (`list_providers`, `list_rooms`, `get_room` with its page), the controller drops the held events of that part that arrived before its mark: the snapshot already holds their change, and applied after it they could go back to an old value. Live activity is never dropped.
 - `readPart` keeps one read of each part in flight. A read that is asked for while one runs (a resync, `reload`) sets "again": one more read starts when the read in flight ends, because that read can be older than the reason of the new one (design 8.2). Thus a storm of resyncs gives at most two reads of each part, and `resync()` resolves when the last read of each part ends. `create_room` gives a snapshot, so it is a read of the room too: a resync that arrives while it waits reads the room after its snapshot.
 - Each snapshot read (a room read, `create_room`) takes a ticket in the order of its call. A snapshot with an older ticket than the last applied snapshot of its room is dropped. A room read whose room is no longer the active room is dropped.
-- A value of a room summary has a time on the `rooms` gate: the number of its event or the mark of its read. A `list_rooms` result or a snapshot that is older than the summary in the cache does not replace it. A `list_providers` result that arrives after a newer one (a plain read and a refresh) is dropped.
+- A value of a room summary has a time on the `rooms` gate: the number of its event or the mark of its read. A `list_rooms` result or a snapshot that is older than the summary in the cache does not replace it. A room that an older `list_rooms` result does not hold stays when its summary is newer than the list (a room of `create_room` whose commit came after the list was read). A `list_providers` result that arrives after a newer one (a plain read and a refresh) is dropped.
 - A read of messages (a re-read or an older page) that was sent before a snapshot of the room arrived gives a page and an error that are older than the snapshot. The controller drops both.
 - A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The controller then calls `read_messages` with `afterSeq` and merges each page (`messages`). A full page (200 messages) has `complete: false`, so `stale` stays set until the last page. Thus a lost event costs one read. A lost event of the newest message shows at the next event.
 - A read of the missing messages that fails sets `readErrors.messages` and keeps `stale`. The controller does not read again by itself. "Read again" (`reload`) reads from the last cached `seq`. Each page must move the end of the cache or close the gap. A page that does neither (a page with nothing new while the gap stays, or a full page that does not join the cache) is an error of the same kind ("The messages after #n are missing."). Thus each run of reads has at most one read more than the count of missing messages, and a core that does not agree with itself cannot cause a loop of reads.
 - `member://changed` replaces the member. The UI computes no state of its own.
 - The UI takes the last `seq` from its cached messages, never from `RoomSummary.lastSeq`, which is the value at the time of the read.
-- A snapshot of the active room replaces the message cache with its page (design 8.2), with one exception for the older pages that the user loaded (`loadOlder`): the cached messages before the page stay when they join the page with no gap, and the room read then reads them again in pages (`refresh`), so that no kept message keeps a lost change (`failedFor`). The page wins for a `seq` that both have. When the older part does not join the page (many new messages), the snapshot drops it, and `hasOlder` is again `true`: the timeline can load the older pages again. The live activity of the members stays.
+- A snapshot of the active room replaces the message cache with its page (design 8.2), with one exception for the older pages that the user loaded (`loadOlder`). Messages that came live are never in the range of older pages. They stay only as the bridge between the range and the page.
+  - The controller keeps the range of `seq` (`from` to `to`) of the older messages that `loadOlder` put in the cache. Messages that came live are never in this range.
+  - At each room snapshot with the first page `seq` P, the window starts at `max(from, P − keepOlderPages × readLimit)` (2 × 200 messages). The snapshot keeps the cached messages from the window start up to its page, only while the window still holds a message of the range (window start ≤ `to`) and only when they join the page with no gap. The live messages between the range and the page then stay as the bridge. The page wins for a `seq` that both have.
+  - After such a snapshot the range is `window start` to `min(to, P − 1)`. So the loaded pages stay across any number of later snapshots, for example the two room reads of a focus (`focus` and `visibilitychange`), while they join the page.
+  - The room read then reads the kept messages again in pages (`refresh`), from the state after the snapshot, so that no kept message keeps a lost change (`failedFor`). One room read thus makes at most `keepOlderPages` more reads.
+  - When live messages move the window past the range, or the older part does not join the page, the snapshot keeps nothing and ends the range. No message is read again after that. `hasOlder` is then `true` again: the timeline can load the older pages again.
+  - `create_room` ends the range.
+  - The live activity of the members stays.
 - `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room, with the rules above. The controller calls it on `core://resync`, and the hook when the window comes back to the front (`visibilitychange` to `visible`, or `focus`). Before the listeners exist it reads nothing. The switches on the event name have no `default` branch: a new event of the core fails the build until the UI handles it.
 - `loadOlder()` reads the page before the first cached message (`read_messages` with `afterSeq` = first − 1 − limit) and puts the messages that join before it (`older`). It holds the room events during the read. Two calls share one read. A page that does not join, or a failed read, rejects with a `CoreError`: it is an action of the user.
 - M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
@@ -1526,7 +1611,7 @@ function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[
 
 - `messages` is in `seq` order with no gap. `members` holds each member, also the human, by ID (`Timeline`) or in snapshot order (`Composer`, `MembersPanel`). `Timeline` and `MembersPanel` also get a removed member (`MemberView.removed`, PR #110), so that the timeline can show the name of each sender. `MembersPanel` must not show a removed member as active. `Composer` gets only the members that are not removed. `isRemoved` (`src/state/members.ts`) is the check.
 - `disabled` is `true` when the room state is not `running`. `onSend` and `onRetry` reject with a `CoreError`. The part shows the message near its control.
-- `onLoadOlder` and `hasOlder` (optional, added by issue #115): `hasOlder` is `true` when the core has messages before the first one in `messages` (its `seq` is above 1). `onLoadOlder` reads the page before it (at most 200 messages); the new messages then arrive in `messages`. It rejects with a `CoreError`. A resync (also each focus of the window) keeps the loaded older pages when they still join the new last page (design 8.3); else it drops them, and `hasOlder` is `true` again. `RoomView` passes both props with a spread, so a `Timeline` that does not declare them still builds.
+- `onLoadOlder` and `hasOlder` (optional, added by issue #115): `hasOlder` is `true` when the core has messages before the first one in `messages` (its `seq` is above 1). `onLoadOlder` reads the page before it (at most 200 messages); the new messages then arrive in `messages`. It rejects with a `CoreError`. A resync (also each focus of the window) keeps the loaded older pages while they join the new last page and lie in the 400 messages before it, and reads them again (design 8.3). It drops the rest, and `hasOlder` is `true` again: the timeline asks for them again with `onLoadOlder`. Messages that came live are never in the range of older pages. They stay only as the bridge between the loaded pages and the last page. `RoomView` passes both props with a spread, so a `Timeline` that does not declare them still builds.
 - **Timeline slot**: a flex column box with a fixed height that does not scroll. The root element of `Timeline` fills it (`flex: 1 1 auto; min-height: 0`) and scrolls (`overflow-y: auto`). `Timeline` owns its scroll element, for example with a ref to its root, to keep the view at the end or to go to the message of `replyTo`.
 - **Composer slot**: below the timeline, with the height of its content. It does not scroll. `Composer` limits the height of its text box.
 - **Header**: the room name, the state, the safety badges and the brief. The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
@@ -1695,4 +1780,4 @@ The same PR corrects the PRD for each item.
 Not changed, and still open:
 
 - M1 runs all agents of a room in one working directory, because worktrees are M2. Two agents can edit one file at the same time. The M1 scenario is a review and fix loop with addressed messages, so one agent works at a time in practice.
-- The bus design relies on `rmcp` giving the tool handler access to the HTTP request extensions. The bus issue confirms this with the pinned version first. The fallback is one `rmcp` service for each member, mounted by the axum handler.
+- Closed by #65: `rmcp` 3.12.1 gives the tool handler the extensions of the HTTP request (`http::request::Parts`), so one `rmcp` service serves each member. The HTTP tests of `bus_mcp/server.rs` prove it.
