@@ -59,7 +59,7 @@
 # (each other word), tool, fail, login, hang, exit, badline, longline,
 # parseerr, request, flood (600 text deltas), runaway (many text deltas of
 # 1 KiB, then the turn runs until an interrupt), late (`turn/started` comes
-# when the next line arrives), slow (the `turn/start` result comes after 1 s,
+# when the next line arrives), slow (the `turn/start` result comes after 3 s,
 # then the turn runs until an interrupt), pair (the turn waits) and pair2
 # (completes the two turns, with their events mixed).
 
@@ -332,7 +332,7 @@ turn_start() {
 	count=$((count + 1))
 	turn="turn-$$-$count"
 	if [ "${text%% *}" = slow ]; then
-		/bin/sleep 1
+		/bin/sleep 3
 	fi
 	send "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"inProgress\",\"error\":null}}}"
 	case "${text%% *}" in

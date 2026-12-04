@@ -963,8 +963,8 @@ async fn a_server_request_gets_an_error_answer() {
 #[tokio::test]
 async fn a_silent_server_gives_a_timeout_for_each_request() {
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(300),
-        thread_timeout: Duration::from_millis(300),
+        request_timeout: Duration::from_secs(1),
+        thread_timeout: Duration::from_secs(1),
         ..options()
     };
     // No answer to `initialize`: `create` fails, and the process stops.
@@ -1017,12 +1017,20 @@ async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() 
     let harness = Harness::new(&[("FAKE_CODEX_SILENT", "thread/start")]).await;
     let (mut driver, _events) = harness.driver().await;
     let cfg = harness.config();
-    // The supervisor drops the future of `start` (its own time limit).
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), driver.start(&cfg))
-            .await
-            .is_err()
-    );
+    // The supervisor drops the future of `start` (its own time limit), here
+    // while `thread/start` waits for its answer.
+    {
+        let start = driver.start(&cfg);
+        tokio::pin!(start);
+        let deadline = Instant::now() + LIMIT;
+        while harness.requests("thread/start").is_empty() {
+            assert!(Instant::now() < deadline, "no thread/start");
+            tokio::select! {
+                result = &mut start => panic!("start returned: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
     assert_eq!(harness.requests("thread/start").len(), 1);
     assert!(matches!(
         driver.prompt(input("hello")).await,
@@ -1092,7 +1100,7 @@ async fn no_event_goes_out_after_the_drop_of_a_driver_returns() {
 #[tokio::test]
 async fn a_resume_sees_the_start_statuses_that_come_before_its_result() {
     let short = CodexOptions {
-        request_timeout: Duration::from_secs(3),
+        request_timeout: Duration::from_secs(5),
         ..options()
     };
     let harness = Harness::with_options(&[], short.clone()).await;
@@ -1104,8 +1112,9 @@ async fn a_resume_sees_the_start_statuses_that_come_before_its_result() {
     let (mut driver, mut events) = harness.driver().await;
     let begin = Instant::now();
     driver.resume(&harness.config(), &session).await.unwrap();
+    // With a lost `ready`, the resume waits the full limit of 5 s.
     assert!(
-        begin.elapsed() < Duration::from_secs(2),
+        begin.elapsed() < Duration::from_secs(4),
         "{:?}",
         begin.elapsed()
     );
@@ -1231,8 +1240,9 @@ async fn a_drop_interrupts_the_turn_of_the_driver_started_or_not() {
 /// and it gets `turn/interrupt` at its `turn/started`.
 #[tokio::test]
 async fn a_turn_whose_result_comes_after_the_limit_is_interrupted_after_a_drop() {
+    // The fake answers `slow` after 3 s.
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(300),
+        request_timeout: Duration::from_millis(1500),
         ..options()
     };
     let harness = Harness::with_options(&[], short).await;

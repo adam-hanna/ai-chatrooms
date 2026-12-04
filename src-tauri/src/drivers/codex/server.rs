@@ -1116,7 +1116,7 @@ impl Shared {
     /// Sends a request and does not wait for its answer. The open request
     /// closes at the answer, at the request limit, or when the process ends.
     fn send_detached(self: &Arc<Self>, method: &'static str, params: Value) {
-        let (reply, _answer) = oneshot::channel();
+        let (reply, answer) = oneshot::channel();
         let id = {
             let mut state = self.lock();
             if state.exit.is_some() {
@@ -1135,8 +1135,11 @@ impl Shared {
         let weak: Weak<Self> = Arc::downgrade(self);
         let mut exited = self.exited.subscribe();
         let limit = self.options.request_timeout;
+        // The task ends at the answer (the reader closed the request), at
+        // the limit, or when the process ends.
         self.tasks.spawn(async move {
             tokio::select! {
+                _ = answer => return,
                 () = tokio::time::sleep(limit) => {}
                 _ = exited.wait_for(Option::is_some) => {}
             }
