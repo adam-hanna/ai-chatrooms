@@ -360,6 +360,8 @@ impl Store {
                           from: Option<&MemberId>) -> StoreResult<Vec<Message>>;
     pub async fn deliveries(&self, room: &RoomId, seq: Seq) -> StoreResult<Vec<Delivery>>;
     pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>>;
+    /// `room`, `members` and `pending_counts` in one read transaction (`get_room`).
+    pub async fn room_snapshot(&self, id: &RoomId) -> StoreResult<Option<RoomRows>>;
     pub async fn setting(&self, key: &str) -> StoreResult<Option<String>>;
     /// The `in_turn` deliveries of the member with their messages, in seq order.
     /// The hub reads the depths of the open inputs from them after a restart.
@@ -402,6 +404,7 @@ pub struct NewMessage {
     pub routing_state: RoutingState, pub sent_in_turn: Option<TurnId>,
 }
 pub struct RecoveryReport { pub reset_to_pending: u32, pub failed: u32 }
+pub struct RoomRows { pub room: Room, pub members: Vec<Member>, pub pending: Vec<(MemberId, u32)> }
 pub enum StoreError {
     Database(sqlx::Error), NotFound(String), Conflict(String), HubWriterTaken, Corrupt(String),
     NotImplemented,   // the stubs of wave 0 return it; permanent, so that #57 edits only its files
@@ -462,6 +465,7 @@ Rules of the store methods that the signatures do not show:
 
 - **Errors.** A unique constraint gives `Conflict`, and a foreign key gives `NotFound`. Each text names the true cause. `create_room` refuses a member whose `room_id` is not the ID of the room with `Conflict`, and writes nothing. `append_message` refuses a sender or a recipient that is not a member of the room with `NotFound`.
 - **Only the rows that the call changes.** `claim_deliveries` returns only the deliveries that it set to `in_turn`. A second claim with the same input ID does not return the deliveries of the first claim again. `finish_inputs` changes only deliveries of the member in `in_turn`, so a second call for the same inputs, also a second `Done` with another turn ID, changes nothing and returns nothing.
+- **Size limit.** One `claim_deliveries` takes the pending deliveries of the member in `seq` order while the sum of their body bytes (UTF-8) stays at or below `MAX_TURN_INPUT_BYTES` (64 KiB, section 4.2). It always takes the first one, also when that body alone is larger. The rest stays `pending`, and the supervisor claims it with its next claim after the turn. The hub computes the pending count and the depth from the claimed deliveries only, so it needs no change. Until PR #92 adds the constant to `model`, the store has a private copy with a `TODO(#92)`.
 - **The first end stays.** `end_turn`, `end_session` and `ProcessLog::record_ended` change nothing on a row that already ended, and return `Ok`. A turn thus keeps the state and the usage of its first end, and `close_open_turns` does not touch it.
 - **Transactions.** Each write transaction starts with `BEGIN IMMEDIATE`, so a transaction that reads first cannot fail with `SQLITE_BUSY_SNAPSHOT` at its first write, also when a second process opens the file.
 - **Query plans.** `pending_counts` runs for each post, so it starts from the members of the room and reads only their `pending` deliveries through `deliveries_by_recipient`. A test checks its plan. `claim_deliveries`, `finish_inputs` and `in_turn_deliveries` use `deliveries_by_recipient`. `messages`, `deliveries` and `failed_deliveries` use the primary keys. `turns_of` and `turn_events` are reads for tests: `turns_of` scans `turns`. Add an index on `turns(member_id)` with a migration when the UI reads turns.
@@ -677,6 +681,7 @@ impl Machine {
     pub fn new(open_session: Option<SessionId>, next_input_id: InputIdSource) -> Self;  // `starting`
     pub fn state(&self) -> MemberState;
     pub fn open_session(&self) -> Option<&SessionId>;
+    pub fn status(&self) -> MemberStatus;     // the current status; a new route goes out with the next `SetStatus`
 }
 
 /// An input holds no channel. For `MemberCommand::Shutdown { reply }` the actor
@@ -691,6 +696,7 @@ pub enum Input {
     Resumed(DriverResult<()>),                // result of resume
     Prompted(InputId, DriverResult<TurnId>),  // result of prompt
     Claimed(InputId, Option<TurnBatch>),      // answer of the hub
+    EffectFailed(Effect),                     // a hub or store effect failed ("Effect results" below)
 }
 pub enum Effect {
     Start, Resume(SessionId), PromptFirstTurn(InputId), Claim(InputId),
@@ -708,31 +714,82 @@ pub struct TranscriptItem { pub turn: TurnId, pub event: DriverEvent }
 pub enum SupervisorError { Stopped, UnknownMember(MemberId) }
 ```
 
-The M1 transitions:
+The M1 transitions. Each change of the state or the error gives `SetStatus` with the new status, except the start (`starting` is already stored) and `Shutdown` (the app quits, and the next startup sets `starting`). A new route from `SessionReady` goes out with the next `SetStatus`.
 
 | State | Input | Next state | Effects |
 | --- | --- | --- | --- |
-| (new), no open session row | actor starts | `starting` | `Start` |
-| (new), open session row | actor starts | `starting` | `Resume` |
-| `starting` | `SessionReady` after `start` | `starting` | `PromptFirstTurn` |
+| (new), no open session row | `Begin` | `starting` | `Start` |
+| (new), open session row | `Begin` | `starting` | `Resume` |
+| `starting` | `SessionReady` and `Started(Ok)`, in either order | `starting` | `PromptFirstTurn` |
 | `starting` | first `TurnStarted` | `starting` | `OpenSession`, `BeginTurn` |
-| `starting` | `TurnCompleted` of the first turn | `idle` | `EndTurn`, `Claim` |
-| `starting` | `SessionReady` after `resume` | `idle` | `Claim` |
+| `starting` | `TurnCompleted` of the first turn (any stop reason) | `idle` | `EndTurn`, `SetStatus`, `Claim` |
+| `starting` | `SessionReady` and `Resumed(Ok)`, in either order | `idle` | `SetStatus`, `Claim` |
 | `idle` | `Wake` | `idle` | `Claim` |
-| `idle` | `Claimed(Some(batch))` | `running` | `Prompt`, then `BeginTurn` on `TurnStarted` |
+| `idle` | `Claimed(Some(batch))` | `running` | `SetStatus`, `Prompt`, then `BeginTurn` on `TurnStarted` |
 | `idle` | `Claimed(None)` | `idle` | none |
-| `running` | `TurnCompleted { Completed or Interrupted }` | `idle` | `EndTurn`, `FinishInputs(Done)`, `Claim` |
-| `running` | `TurnCompleted { Failed }` | `idle`, or `error` after a login error | `EndTurn`, `FinishInputs(Retry, count)` |
+| `idle` | `EffectFailed(Claim)` | `idle` | `Claim` |
+| `running` | `TurnCompleted { Completed or Interrupted }` | `idle` | `EndTurn`, `FinishInputs(Done)`, `SetStatus`, `Claim` |
+| `running` | `TurnCompleted { Failed }` | `idle` | `EndTurn`, `FinishInputs(Retry, count)`, `SetStatus`, `Claim` |
 | `running` | `Wake` | `running` | none. The deliveries wait. |
-| any | `Exited`, first time | `starting` | `FinishInputs(Retry, count)`, `DropDriver`, `Resume` (or `Start` with no session row) |
-| any | `Exited` or a failed `Resume` directly after an automatic resume | `error` | `SetStatus(Error)` |
-| any | `Error { LoginNeeded }` or `DriverError::LoginNeeded` | `error` (`LoginNeeded`) | `FinishInputs(Retry, no count)` |
-| `error` | `Retry` | `starting` | `Resume` or `Start` |
-| any | `Shutdown` | `stopped` | `FinishInputs(Retry, no count)`, driver `shutdown`, reply |
+| any | `Exited`, with a restart left | `starting` | `EndTurn(Failed)`, `FinishInputs(Retry, count)`, `SetStatus`, `DropDriver`, `Resume` (or `Start` with no session row) |
+| any | `Exited` or a failed `Resume` or `Start` while an automatic restart runs, or `Exited` after `MAX_RESTARTS_WITHOUT_TURN` restarts with no completed turn | `error` (`ProcessExited`) | `EndTurn(Failed)` and `FinishInputs(Retry, count)` for an open turn, `SetStatus`, `DropDriver` |
+| any | `Error { LoginNeeded }` or `DriverError::LoginNeeded` | `error` (`LoginNeeded`) | `EndTurn(Failed)`, `FinishInputs(Retry, no count)`, `SetStatus`, `DropDriver` |
+| `error` | `Retry` | `starting` | `SetStatus`, `Resume` or `Start` |
+| any | `Shutdown` | `stopped` | `EndTurn(Interrupted)`, `FinishInputs(Retry, no count)`, `ShutdownDriver` |
+| `stopped` | `Shutdown` | `stopped` | `ShutdownDriver` |
 
-One turn at a time: `Claim` and `Prompt` occur only in `idle`, and the member leaves `idle` before `prompt` is called. `needs_approval`, `compacting` and `held` are not reached in M1. A `ToolResult` after `TurnCompleted` is accepted and stored with the turn of its tool call (PRD 6.1).
+`EndTurn` and `FinishInputs` occur only when a turn is open: `EndTurn` when `TurnStarted` arrived for it, `FinishInputs` when its input carries deliveries (not the first turn). Section 7 gives the other failures; each one that leaves a driver gives `DropDriver`.
 
-The actor builds the turn input from a `TurnBatch` with `supervisor/turn_input.rs`, in the exact shape of PRD 7.4. It builds the instruction text from `templates/protocol_card.txt` with `supervisor/card.rs`. The first turn text is `templates/first_turn.txt`.
+**Effect results.** For each effect, the actor gives back one input on success and one on failure. The machine handles each failure, so that no member waits for ever and no delivery stays `in_turn`:
+
+| Effect | Success | Failure | What the machine does on the failure |
+| --- | --- | --- | --- |
+| `Start`, `Resume` | `Started(Ok)`, `Resumed(Ok)` | `ProviderFailed` (no driver was made), or `Started(Err)` / `Resumed(Err)`: a failed `create`, a time limit (`Timeout`), a driver error | Section 7 |
+| `PromptFirstTurn`, `Prompt` | `Prompted(id, Ok)` | `Prompted(id, Err)`: a time limit, a driver error, or a turn input that cannot be built (no random source for the marker) | Section 7 |
+| `Claim` | `Claimed(id, answer)` | `EffectFailed(Claim(id))` | A failed claim changed nothing. Claim again in `idle`. |
+| `FinishInputs` | nothing | `EffectFailed(FinishInputs { .. })` | Send the same `FinishInputs` again. A finish is idempotent. |
+| `SetStatus` | nothing | `EffectFailed(SetStatus(..))` | Send the current status again. |
+| `OpenSession` | nothing | `EffectFailed(OpenSession { .. })` | Send it again while it is the open session of the machine. |
+| `EndSession` | nothing. With no open row it also succeeds. | `EffectFailed(EndSession)` | Send it again. At most one `EndSession` is open at a time, and the row of a new session cannot open before it succeeds (`one_open_session`), so it cannot end a newer row. |
+| `BeginTurn`, `EndTurn`, `Transcript` | nothing | `EffectFailed(..)` | `Log` only. No state and no delivery depends on these records. The startup closes a turn row that stays `running`. |
+| `DropDriver`, `ShutdownDriver`, `Log` | nothing | none: the actor drops the driver in each case | |
+
+The actor gives `EffectFailed` only after a backoff delay: 1 s, doubled after each failure in a row of that effect, at most 30 s, and reset after a success. It handles other inputs while it waits. A failed write changed nothing (one transaction). The machine sends the effect again at once, so the delay of the actor is the only delay. After `Shutdown` the machine ignores each input: the next startup recovers what a stopped actor left (`recover` resets each `in_turn` delivery).
+
+Rules of `step` (issue #60):
+
+- **One driver call at a time.** A call is pending from its effect (`Start`, `Resume`, `PromptFirstTurn`, `Prompt`) until its result input (`Started`, `Resumed`, `Prompted`, `ProviderFailed`). No driver effect occurs while a call is pending, except `ShutdownDriver`: the actor drops the pending call first (section 2.2).
+- **A new driver for each start.** `Start` and `Resume` make a new driver. When a driver exists, `DropDriver` comes first. `SetStatus` comes before `DropDriver`, because the shutdown of a driver can take its full limit. `DropDriver` with no driver (a failed `create`) does nothing. `ProviderFailed` means that the actor made no driver.
+- **Events and results in any order.** The actor drains events while a call is pending, so `SessionReady` can arrive before or after `Started` or `Resumed`, and `TurnStarted`, `TurnCompleted` or `Exited` can arrive before `Prompted`. The machine waits for both parts. An `Exited` that arrives while a call is pending takes effect at the result of that call. A `TurnCompleted` before `Prompted` makes the member `idle`, and the `Claim` waits for `Prompted`. A `TurnCompleted` that arrives before `Prompted` and before `TurnStarted` waits for `Prompted`: with the same turn ID it ends the turn, with another ID it is a stray.
+- **Automatic restarts (PRD 8.6).** Each unexpected exit gets one automatic restart. The restart runs from its `Start` or `Resume` until the member is `idle`. When its call fails, or the process exits again before `idle`, the member goes to `error` (`ProcessExited`). After `MAX_RESTARTS_WITHOUT_TURN` (3) restarts in a row with no completed turn, the next exit also gives `error`, so a restart loop always ends, also with no deliveries and also through `UnknownSession`. A completed turn (any stop reason), `Begin` and `Retry` reset the count. Two exits of an idle member on one day (one shared Codex process) thus give two restarts, not `error`. Each exit in a turn also counts one attempt of its deliveries, so the hub sets them `failed` at the third.
+- **A definite error wins.** `LoginNeeded`, `StartCheck`, `Unsupported` and `InvalidConfig` from `start` or `resume` give their own kind (section 7), also when an `Exited` arrived during the call or the start was an automatic restart. An `UnknownSession` from `resume` ends the session row, then `Start` follows (an automatic restart stays automatic).
+- **The first turn.** A first turn that ends `Failed` still makes the session durable, so the member goes to `idle` (not `error`, as PRD 8.1 says for a failed start): the deliveries can flow, and a later exit resumes. A first turn that completes with no `TurnStarted` opens the session at its `TurnCompleted`, so that the next turn has a session row.
+- **Each claimed input is finished one time.** A `Claimed(Some)` that cannot run (the member left `idle` while the claim was open, or the input is not the open claim) gives `FinishInputs(Retry, no count)` at once. A `Wake` while a claim is open gives a new `Claim` after an empty answer. An open claim stays open over a restart. `Shutdown` adds the open claim to its `FinishInputs`: the hub handles the claim first, because one channel keeps the order. A login error ends the open turn, so a later `TurnCompleted { Failed }` of that turn counts no attempt.
+- **A stray input is ignored with `Log`:** a result with no matching call, a `TurnStarted` with no prompt that waits, a `TurnCompleted` of a turn ID that the machine does not know, any event in `error`, any input in `stopped` but `Shutdown`, an `EffectFailed` of a driver effect.
+- **Transcript.** `TextDelta`, `ToolCall`, `ToolResult`, `Usage` and `Error` of the open turn give `Transcript`. A `ToolResult` goes to the turn of its `ToolCall`, also after `TurnCompleted` or in the next turn (PRD 6.1). The machine keeps the open tool calls of the open turn and of the last turn, at most `MAX_OPEN_TOOL_CALLS` (256). A late `Usage` goes to the turn that ended last. `Compacted`, `PermissionRequest` and `PermissionClosed` give only `Log` in M1.
+- **`Log` texts hold no message body and no tool input.** They name events and IDs.
+
+One turn at a time: `Claim` and `Prompt` occur only in `idle`, and the member leaves `idle` before `prompt` is called. `needs_approval`, `compacting` and `held` are not reached in M1. A unit test covers each row. Property tests cover the rules above with random inputs, out-of-order events and effect failures, and check liveness: from each reached state, a driver and a hub that work bring the member back to `idle`.
+
+**The turn input** (PRD 7.4). The actor builds it with `render_turn_input(batch, &TurnMarker::random()?)` for each `Prompt`. A failure of the random source is `Prompted(id, Err(..))`.
+
+```rust
+pub struct TurnMarker(String);   // 16 random bytes as hex; Debug prints no value
+impl TurnMarker {
+    pub fn random() -> Result<Self, getrandom::Error>;
+    pub fn from_bytes(bytes: [u8; MARKER_BYTES]) -> Self;   // tests
+    pub fn as_str(&self) -> &str;
+}
+pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String;
+```
+
+- A message is between `<<<MARKER #seq from "name" ...>>>` and `<<<MARKER end #seq>>>`. The body is copied with no change. When a text of the batch holds the marker, the renderer makes the marker longer until no text holds it, so each occurrence of the marker is a frame line. The sender of a body cannot know the marker of a later turn input, so it cannot make a header that the agent takes as real. The safety does not depend on a list of hostile forms: invisible and look-alike characters change nothing.
+- The room name, the recipient name, each sender name, each roster name and each role are quoted strings: `"`, `\`, control characters, line breaks and invisible format characters are escaped as `\"`, `\\` and `\u{hex}`.
+- The kind is in the header only when it is not `message`. The human has the label `(the human)`, an external member `(external member)`. The roster line is `[members] "impl" ("implementer"), "human" (the human).`
+- A strict parser in the tests reads the format back. A property test checks that for any texts (any Unicode, any line breaks, a copy of a whole earlier turn input with its marker, the marker of this input), the parse gives back exactly the batch.
+- **Size limit (contract change for #64 and #57).** One claim takes the pending deliveries of the member in `seq` order until their bodies hold `MAX_TURN_INPUT_BYTES` (64 KiB, a new constant in `model`), and always at least one. The rest stays `pending`. The hub enforces it in `claim_deliveries`: the store query (#57) stops at the limit, and the hub (#64) owns the constant. The machine needs no change: it claims again after each turn.
+
+The first turn text is `templates/first_turn.txt`. The instruction text is the card, then `Room brief:` and the brief, then `Your instructions:` and the prompt of the agent. An empty brief or prompt is left out. The card (PRD 8.3) tells the agent how to read the turn input. `{roster with roles}` lists the other agents as `"name" (role)`, or `none`. The human, the member itself and removed members are not in it. An empty role is `member`. Each value is one line: control characters, line breaks and invisible format characters show as `\u{hex}`. `{cwd}` is the working directory of the member, else the repository of the room. One pass fills the placeholders, so a value cannot add a placeholder.
 
 ### 4.3 Driver events to the store and the UI
 
@@ -742,7 +799,7 @@ For each `DriverEvent`, in the order of arrival, the member actor:
 2. Writes the transcript. It joins text deltas into one `text` event and writes it when a different event arrives or the turn ends. `ToolCall`, `ToolResult` and `Error` are one `turn_events` row each. `Usage` goes to the `turns` row at `EndTurn`.
 3. Emits `UiEvent::Activity`. It joins text deltas for at most 50 ms before an emit.
 
-The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview drops nothing in the core, because the UI reads state again with a command when it sees a gap (section 8).
+The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview changes nothing in the core. The UI reads state again with a command when it sees a gap in `seq` or gets `core://resync` (section 8.2).
 
 Order: the hub emits `MessageAppended` in `seq` order, after the commit, from one task. The actor of one member emits the activity of that member in order. No order exists between two members, and none is necessary.
 
@@ -1221,9 +1278,9 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 Rules of the commands (`commands/support.rs`):
 
-- A command that arrives while the core starts waits for the startup. After a failed startup it rejects with `startup` and the reason.
+- A command that arrives while the core starts waits for the startup. After a failed startup it rejects with `startup` and the reason, and the log gets a warning. Each command, also `app_info`, uses the same map (`ready`, `core_error`).
 - A database error of a store read (`StoreError::Database`, `StoreError::Corrupt`) rejects with `database` and a fixed text. The SQLite text can name a file, a table or a column, so only the log gets it. `HubError::Store` keeps its general text (section 5.3).
-- After `Store::close` (the exit of the app) a store read rejects with `unavailable`. A stopped hub or supervisor also gives `unavailable`.
+- After `Store::close` (the exit of the app) a store read, `app_info` and a hub command that reaches the closed store reject with `unavailable` and the text "the core is stopping". A stopped hub or supervisor also gives `unavailable`, with the text of its error.
 - The text of a `HubError` and of a `SupervisorError` goes to the UI as it is. A command logs an `invalid` or `not_found` rejection at debug level, and each other rejection as a warning. No log line holds a message body.
 
 ## 8. UI boundary
@@ -1239,7 +1296,8 @@ type MemberView  = { id: string; roomId: string; name: string; kind: MemberKind;
                      provider: string | null; model: string | null; effort: Effort | null;
                      permissionPreset: PermissionPreset | null;
                      state: MemberState; error: MemberError | null; route: Route | null;
-                     pendingDeliveries: number };
+                     pendingDeliveries: number;
+                     removed: boolean };                         // the member left the room; M1 removes none
 type MemberError = { kind: MemberErrorKind; message: string };
 type MessageView = { roomId: string; seq: number; from: string; to: string[];  // member ids
                      kind: MessageKind; body: string; replyTo: number | null; depth: number;
@@ -1286,36 +1344,56 @@ type ProviderStatus = { id: string; displayName: string;
 Each command waits for the core and calls a plain function `<name>_with(core: &Core, ..)` with the same result, for example `create_room_with(&core, spec)`. A test with no Tauri runtime calls that function. Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages: `limit: null` and a limit above 200 give 200.
 
 - `get_room` and `read_messages` reject an unknown room with `not_found` (the text of `HubError::RoomNotFound`). `read_messages` does not return an empty list for it.
-- `get_room` returns each member of the room in the order in which they joined, also a removed member, so that the UI can show the name of each sender.
+- `get_room` returns each member of the room in the order in which they joined, also a removed member (`removed: true`), so that the UI can show the name of each sender. It reads the room, the members and the pending counts in one read transaction (`Store::room_snapshot`), so the snapshot is one point in time.
 - `post_message` sends `PostOrigin::Human { room }`. No argument names the sender.
 - `list_providers` with `refresh: false` returns `ProviderService::statuses` and runs nothing.
 
 | Event | Payload | Sent when |
 | --- | --- | --- |
 | `core://ready` | `AppInfo` | The startup is complete |
+| `core://resync` | `CoreResync` (`{ lost: number }`) | The sink lost one or more state events (see below). It comes after each older event that the sink kept. |
 | `room://changed` | `RoomSummary` | A room is made or its state changes |
 | `member://changed` | `MemberView` | The status or the pending count of a member changes. The payload is the full view. |
 | `message://appended` | `MessageView` | A message is committed, and again when one of its deliveries fails |
 | `member://activity` | `ActivityEvent` | A driver event of a turn |
 | `providers://changed` | `ProviderStatus[]` | A refresh ends |
 
-Each event has a command that returns the same state, except `member://activity`: `room://changed` has `list_rooms` and `get_room`, `member://changed` has `get_room`, `message://appended` has `read_messages`, and `providers://changed` has `list_providers`. `member://activity` is a live view. A lost activity event loses only live text, and `get_room` gives the state of each member. `tests/ipc.rs` checks that a snapshot and the later events give the state that the commands then read.
+Each event has a command that returns the same state, except `member://activity`: `room://changed` has `list_rooms` and `get_room`, `member://changed` has `get_room`, `message://appended` has `read_messages`, and `providers://changed` has `list_providers`. `member://activity` is a live view. A lost activity event loses only live text, and `get_room` gives the state of each member. `RoomSummary.lastSeq` is the value at the time of the read: no event keeps it current, so the UI takes the last `seq` from its messages.
 
-`TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event, so `emit` only puts the event in a bounded queue (1024 events). One thread of the sink sends the events in the order of `emit`, so the events of each room keep their order. A full queue drops the event. A failed or panicked send is logged, and the thread sends the next event. The log holds the event name and never the payload, and repeated failures give a warning only at the counts 1, 2, 4, 8 and so on. The UI recovers a lost event as section 8.3 says.
+The UI keeps these rules, and `tests/ipc.rs` checks them with the real hub:
+
+- Listen first, then read.
+- Hold each event of a part of the state that arrives while a read of that part runs, and apply the held events in order after the snapshot of the read. An event is a full value (a room, a member, a message by `seq`), and the hub sends it after its commit. An event that is older than the snapshot is thus always followed by its newer event, and the state ends on the newest value. An event applied before a read that is older than the event can go back to an old value with no event after it.
+- On `core://resync`, read each snapshot again (`list_providers` with `refresh: false`, `list_rooms`, and `get_room` with `read_messages` of the room on the screen), with the same hold of events. Live activity stays as it is.
+- A read that was in flight when the resync arrived does not count: its snapshot can be older than a lost event. Start a new read of each part after the resync. A read in flight can end first, but the new read decides.
+- On a resync, replace the message cache of the room with the page of `read_messages` (the last 200 messages). Do not merge the page into the cache: a lost `message://appended` can have changed `failedFor` of a message older than the page. Read an older page again when the UI shows it.
+- When the window comes back to the front (`visibilitychange` to `visible`, or focus), read each snapshot again, as on a resync. A resync that the core could not send waits for the next event of the core (see below), and when the room is quiet no event comes.
+
+`TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event. The hub and the member actors must never wait for the webview, so `emit` only puts the event in a queue, and one thread of the sink sends the events in the order of `emit`. The queue has two lanes:
+
+- State events (each event except `member://activity`) wait in a lane of 1024. When the lane is full, the event is lost, and a `core://resync` takes the place of the last lost event in the order. Thus the UI gets each older event first, then the resync, then the newer events. One stall gives one resync with the count of lost events. While losses continue, the marker moves to each new loss, so the UI gets part of the events and the resync only when the lane has sent each event before the last loss. The state then converges.
+- A state event or a resync that Tauri cannot send is a debt. The next pushed event, of any kind, carries one resync for the debt, just before itself. Thus a failed resync gives one new try for each new event and never a loop. When no event comes, the debt waits: the UI reads again when the window comes back to the front (above).
+- `member://activity` waits in a lane of 256. When the lane is full, the oldest activity event is dropped, so the newest live text stays. Activity never pushes out a state event, and gives no resync.
+- The events of each room, and of all rooms, keep the order of `emit`. A lost event is never silent: the UI gets a gap in `seq` or a resync.
+- The log gets one warning when a stall starts and one line with the count when it ends: a full state lane (the UI is slow) ends with the resync, a full activity lane ends when the lane is empty, and failed sends (Tauri cannot send) end at the first send that works. It holds the event name and never the payload.
 
 ```rust
 pub enum UiEvent {
     RoomChanged(RoomSummary), MemberChanged(MemberView), MessageAppended(MessageView),
     Activity(ActivityEvent), ProvidersChanged(Vec<ProviderStatus>),
 }
-impl UiEvent { pub fn name(&self) -> &'static str; }                  // the event name above
+impl UiEvent {
+    pub fn name(&self) -> &'static str;                              // the event name above
+    pub fn is_state(&self) -> bool;                                  // false only for Activity
+}
+pub struct CoreResync { pub lost: u32 }                              // payload of core://resync; only the sink sends it
 pub trait EventSink: Send + Sync { fn emit(&self, event: UiEvent); }   // never waits
 pub struct TauriSink<R: Runtime> { /* AppHandle<R> */ }               // TauriSink::new(app)
 pub struct RecordingSink { /* tests */ }
 impl RecordingSink { pub fn new() -> Self; pub fn events(&self) -> Vec<UiEvent>; pub fn take(&self) -> Vec<UiEvent>; }
 ```
 
-`src/core/events.ts` has one wrapper for each event, and `onCoreEvent(handler)`, which listens to all six and gives `CoreEvent = { name: <event name>; payload: <its payload> }`. The reducer of section 8.3 takes that `CoreEvent`.
+`src/core/events.ts` has one wrapper for each event except `core://resync`, and `onCoreEvent(handler)`, which listens to each event of `EVENTS` (also `core://resync`) and gives `CoreEvent = { name: <event name>; payload: <its payload> }`. The reducer of section 8.3 takes that `CoreEvent`.
 
 ### 8.3 State on the React side
 

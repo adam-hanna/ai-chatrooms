@@ -1,0 +1,9 @@
+{"message":{"content":"Write a story of 700 words about a lighthouse. Do not call a tool.","role":"user"},"type":"user"}
+{"request":{"subtype":"interrupt"},"request_id":"spike5-1","type":"control_request"}
+{"message":{"content":"Run exactly this Bash command in the foreground and then reply with the word done: python3 -c \"import time; time.sleep(51)\"","role":"user"},"type":"user"}
+{"request":{"subtype":"interrupt"},"request_id":"spike5-2","type":"control_request"}
+{"message":{"content":"Write a story of 700 words about a lighthouse. Do not call a tool.","role":"user"},"type":"user"}
+{"request":{"subtype":"interrupt"},"request_id":"spike5-3","type":"control_request"}
+{"message":{"content":"Run exactly this Bash command in the foreground and then reply with the word done: python3 -c \"import time; time.sleep(51)\"","role":"user"},"type":"user"}
+{"request":{"subtype":"interrupt"},"request_id":"spike5-4","type":"control_request"}
+{"message":{"content":"Do not call a tool. Reply with the word ok.","role":"user"},"type":"user"}
