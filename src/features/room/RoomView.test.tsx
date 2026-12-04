@@ -171,6 +171,18 @@ describe("the room header", () => {
     expect(badge.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   });
 
+  test.each([
+    ["no preset", null],
+    ["an unknown preset", JSON.parse('"turbo"')],
+  ])("shows the Full auto badge for an agent with %s (it fails closed)", (_, preset) => {
+    renderRoom({
+      room: cache({
+        members: { human: HUMAN, impl: member("impl", { permissionPreset: preset }) },
+      }),
+    });
+    expect(within(roomHeader()).getByRole("img", { name: FULL_AUTO_NAME })).toBeTruthy();
+  });
+
   test("shows no Full auto badge when no agent is on Full auto", () => {
     renderRoom({
       room: cache({

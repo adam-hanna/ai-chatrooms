@@ -217,6 +217,25 @@ describe("a room", () => {
     expect(seen.members?.members.find((item) => item.id === "impl")?.state).toBe("running");
   });
 
+  test("a failed list_rooms of a resync shows Read again in the room, which reads the rooms again", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    await settle(() => core.emit({ name: EVENTS.coreResync, payload: { lost: 1 } }));
+    await settle(() => {
+      core.resolve("listProviders", [provider("a"), provider("b")]);
+      core.reject("listRooms", { kind: "database", message: "locked" });
+      core.resolve("getRoom", snapshot([HUMAN, member("impl"), member("rev")]));
+      core.resolve("readMessages", messages(1, 2));
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The room could not be read again");
+    expect(alert.textContent).toContain("locked");
+    await settle(() => fireEvent.click(within(alert).getByRole("button", { name: "Read again" })));
+    expect(core.calls("listRooms")).toEqual([[]]);
+    await settle(() => core.resolve("listRooms", [summary()]));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   test("shows the room with the timeline, the composer and the members", async () => {
     const core = await startApp();
     await showRoom(core);

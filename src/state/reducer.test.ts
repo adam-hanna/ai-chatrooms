@@ -165,15 +165,37 @@ describe("snapshot", () => {
     expect(state.room?.stale).toBe(false);
   });
 
-  test("a second snapshot of the same room replaces the message cache (design 8.2)", () => {
-    // Message 2 had a change whose event was lost. A merge would keep the old 2.
+  test("a second snapshot keeps the older cached messages that join its page, and its page wins", () => {
     const state = reduce(loaded(messages(1, 5)), {
       type: "snapshot",
       snapshot: snapshot(),
       messages: [message(4, { failedFor: ["impl"] }), message(5), message(6)],
     });
-    expect(seqs(state)).toEqual([4, 5, 6]);
-    expect(state.room?.messages[0]?.failedFor).toEqual(["impl"]);
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.room?.messages[3]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("a second snapshot whose page does not join the cache drops the older messages", () => {
+    const state = reduce(loaded(messages(1, 3)), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(6, 8),
+    });
+    expect(seqs(state)).toEqual([6, 7, 8]);
+  });
+
+  test("a refresh replaces cached messages with the same seq and adds none", () => {
+    const state = reduce(loaded(messages(1, 3)), {
+      type: "refresh",
+      roomId: ROOM_ID,
+      messages: [message(2, { failedFor: ["impl"] }), message(9)],
+    });
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.messages[1]?.failedFor).toEqual(["impl"]);
+    const same = loaded(messages(1, 2));
+    expect(reduce(same, { type: "refresh", roomId: "room-2", messages: messages(1, 2) })).toBe(
+      same,
+    );
   });
 
   test("a second snapshot after a gap keeps only the new run", () => {

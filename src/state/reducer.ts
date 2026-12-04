@@ -69,6 +69,11 @@ export type Action =
    * the first cached message with no gap go before it. `stale` does not change.
    */
   | { type: "older"; roomId: string; messages: MessageView[] }
+  /**
+   * A page that reads cached messages again (after a snapshot kept them). It
+   * replaces each cached message with the same `seq` and adds none.
+   */
+  | { type: "refresh"; roomId: string; messages: MessageView[] }
   /** A read starts. It clears the last error of that read. */
   | { type: "reading"; read: ReadName }
   | { type: "readFailed"; read: ReadName; error: CoreError };
@@ -100,6 +105,8 @@ export function reduce(state: UiState, action: Action): UiState {
       return reduceMessages(state, action.roomId, action.messages, action.complete);
     case "older":
       return reduceOlder(state, action.roomId, action.messages);
+    case "refresh":
+      return reduceRefresh(state, action.roomId, action.messages);
     case "reading":
       return withReadError(state, action.read, null);
     case "readFailed":
@@ -148,13 +155,22 @@ function reduceSnapshot(state: UiState, snapshot: RoomSnapshot, list: MessageVie
       }
     }
   }
-  // The snapshot replaces the message cache (design 8.2). A merge would keep
-  // an older cached message whose change (for example `failedFor`) the core
-  // lost.
-  const { messages, gap } = contiguous(
+  // The snapshot replaces the message cache with its page (design 8.2). It
+  // keeps the older cached messages (older pages that the user loaded) only
+  // when they join the page with no gap; the controller then reads them
+  // again, because an older message can have a lost change (`failedFor`).
+  const page = contiguous(
     list.filter((message) => message.roomId === roomId),
     null,
   );
+  const pageFirst = page.messages[0]?.seq;
+  const older =
+    previous === null || pageFirst === undefined
+      ? []
+      : previous.messages.filter((message) => message.seq < pageFirst);
+  const joins = older.length > 0 && older.at(-1)?.seq === (pageFirst ?? 0) - 1;
+  const messages = joins ? [...older, ...page.messages] : page.messages;
+  const gap = page.gap;
   let next = withReadError(state, "room", null);
   next = withReadError(next, "messages", null);
   return {
@@ -184,6 +200,29 @@ function reduceMessages(
     ...withReadError(state, "messages", null),
     room: { ...room, messages, stale: gap || !complete },
   };
+}
+
+function reduceRefresh(state: UiState, roomId: string, list: MessageView[]): UiState {
+  const room = state.room;
+  if (room === null || state.activeRoomId !== roomId) {
+    return state;
+  }
+  const bySeq = new Map<number, MessageView>();
+  for (const message of list) {
+    if (message.roomId === roomId) {
+      bySeq.set(message.seq, message);
+    }
+  }
+  let changed = false;
+  const messages = room.messages.map((message) => {
+    const fresh = bySeq.get(message.seq);
+    if (fresh === undefined || fresh === message) {
+      return message;
+    }
+    changed = true;
+    return fresh;
+  });
+  return changed ? { ...state, room: { ...room, messages } } : state;
 }
 
 function reduceOlder(state: UiState, roomId: string, list: MessageView[]): UiState {

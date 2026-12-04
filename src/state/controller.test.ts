@@ -26,6 +26,7 @@ import {
   message,
   messages,
   provider,
+  providersChanged,
   ROOM_ID,
   roomChanged,
   snapshot,
@@ -370,15 +371,25 @@ class Harness {
 
   /** Answers the oldest `read_messages` call from the true log, as the store does. */
   answerRead(): void {
-    const [, afterSeq, limit] = this.core.calls("readMessages")[0] ?? [];
+    this.answerReadAt(0);
+  }
+
+  /**
+   * Answers the waiting `read_messages` call at `index` (0 is the oldest)
+   * from the true log, as the store does. The real `invoke` can answer calls
+   * out of order.
+   */
+  answerReadAt(index: number): void {
+    const [, afterSeq, limit] = this.core.calls("readMessages")[index] ?? [];
     if (afterSeq === undefined || limit === undefined) {
       throw new Error("no read waits");
     }
-    const log = this.take("readMessages").messages;
+    const [at] = this.captured.readMessages.splice(index, 1);
+    const log = (this.callTime && at !== undefined ? at : this.model()).messages;
     const max = limit ?? 200;
     const list =
       afterSeq === null ? log.slice(-max) : log.filter((item) => item.seq > afterSeq).slice(0, max);
-    this.core.resolve("readMessages", list);
+    this.core.resolveAt("readMessages", index, list);
   }
 
   failRead(): void {
@@ -393,7 +404,12 @@ class Harness {
   answerRoom(): void {
     const at = this.take("getRoom");
     this.core.resolve("getRoom", { room: at.room, members: at.members });
-    if (this.pendingReads > 0) {
+    // Its own page (the call with `afterSeq: null`), also when an older
+    // re-read waits: a room snapshot can complete before an older re-read.
+    const own = this.core.calls("readMessages").findIndex((call) => call[1] === null);
+    if (own >= 0) {
+      this.answerReadAt(own);
+    } else if (this.pendingReads > 0) {
       this.answerRead();
     }
   }
@@ -421,7 +437,8 @@ class Harness {
       case undefined:
         return false;
       case "readMessages":
-        this.answerRead();
+        // A random waiting read, not only the oldest.
+        this.answerReadAt(Math.floor(pick * 7919) % this.pendingReads);
         return true;
       case "getRoom":
         this.answerRoom();
@@ -854,6 +871,155 @@ describe("the resync rules of design 8.2", () => {
   });
 });
 
+describe("each drop rule", () => {
+  /**
+   * The room is `running`. Change 1 (`paused`) arrives while a resync waits
+   * and is held. Change 2 (`closed`) is lost, and its resync asks for one
+   * more read of each part. `failRooms` or `failRoom` makes that second read
+   * of one part fail, so that only the other part can drop the old change 1.
+   */
+  async function roomChangeWithLoss(fail: "rooms" | "room") {
+    const { core, controller } = await started();
+    const first = controller.resync();
+    core.resolve("listProviders", []);
+    await flush();
+    core.emit(roomChanged(summary({ state: "paused" })));
+    const second = controller.resync();
+    // The first reads answer with the state from before change 1.
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await flush();
+    core.resolve("listProviders", []);
+    const closed = summary({ state: "closed" });
+    if (fail === "rooms") {
+      core.reject("listRooms", { kind: "unavailable", message: "busy" });
+      core.resolve("getRoom", { room: closed, members: [HUMAN, member("impl")] });
+    } else {
+      core.resolve("listRooms", [closed]);
+      core.reject("getRoom", { kind: "unavailable", message: "busy" });
+    }
+    core.resolve("readMessages", []);
+    await Promise.all([first, second]);
+    return controller.getState().rooms[ROOM_ID]?.state;
+  }
+
+  test("a room snapshot drops a held room://changed that it covers", async () => {
+    expect(await roomChangeWithLoss("rooms")).toBe("closed");
+  });
+
+  test("a list_rooms result drops a held room://changed that it covers", async () => {
+    expect(await roomChangeWithLoss("room")).toBe("closed");
+  });
+
+  test("a list_providers result drops a held providers://changed that it covers", async () => {
+    const { core, controller } = await started();
+    const refresh = controller.refreshProviders();
+    // Change 1 arrives while the refresh waits. Change 2 is lost.
+    core.emit(providersChanged([provider("one")]));
+    const resync = controller.resync();
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    // The refresh answers with the state from before change 1, the plain read after change 2.
+    core.resolve("listProviders", [provider("zero")]);
+    await refresh;
+    core.resolve("listProviders", [provider("two")]);
+    await resync;
+    expect(controller.getState().providers).toEqual([provider("two")]);
+  });
+
+  test("a resync while create_room waits reads the room after its snapshot", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", []);
+    await flush();
+    const created = controller.createRoom({ name: "Room", brief: "", repoPath: "/x", agents: [] });
+    // The change of impl to idle is lost, and the resync arrives.
+    core.emit({ name: EVENTS.coreResync, payload: { lost: 1 } });
+    core.resolve("createRoom", snapshot([HUMAN, member("impl", { state: "starting" })]));
+    await created;
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    await flush();
+    expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
+    core.resolve("getRoom", snapshot([HUMAN, member("impl", { state: "idle" })]));
+    core.resolve("readMessages", []);
+    await flush();
+    expect(controller.getState().room?.members.impl?.state).toBe("idle");
+  });
+
+  test("a snapshot older than the last applied one of its room is dropped", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", []);
+    await flush();
+    const created = controller.createRoom({ name: "Room", brief: "", repoPath: "/x", agents: [] });
+    // A focus starts a resync. The list makes the room active, and its room
+    // read answers before create_room does.
+    void controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    await flush();
+    core.resolve("getRoom", snapshot([HUMAN, member("impl", { state: "idle" })]));
+    core.resolve("readMessages", []);
+    await flush();
+    core.resolve("createRoom", snapshot([HUMAN, member("impl", { state: "starting" })]));
+    await created;
+    await flush();
+    expect(controller.getState().room?.members.impl?.state).toBe("idle");
+  });
+
+  test("a room read of a room that is no longer active changes nothing", async () => {
+    const { core, controller } = await started();
+    void controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    // A new room becomes active while the read of room-1 waits.
+    const created = controller.createRoom({ name: "Two", brief: "", repoPath: "/x", agents: [] });
+    core.resolve("createRoom", { room: summary({ id: "room-2", name: "Two" }), members: [] });
+    await created;
+    expect(controller.getState().activeRoomId).toBe("room-2");
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await flush();
+    expect(controller.getState().activeRoomId).toBe("room-2");
+  });
+
+  test("a snapshot drops a held message event that it covers (review round 1, P2-3)", async () => {
+    const { core, controller } = await started(messages(1, 3), 3);
+    // Message 5 starts a re-read.
+    core.emit(appended(message(5)));
+    await flush();
+    // v1 of message 2 arrives and is held. v2 is lost, and the resync arrives.
+    core.emit(appended(message(2, { body: "message 2 v1" })));
+    core.emit({ name: EVENTS.coreResync, payload: { lost: 1 } });
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    // The room page answers first, with v2. Then the re-read page (older) arrives.
+    core.resolveAt("readMessages", 1, [
+      message(1),
+      message(2, { body: "message 2 v2" }),
+      message(3),
+      message(4),
+      message(5),
+    ]);
+    await flush();
+    core.resolve("readMessages", [message(4), message(5)]);
+    await flush();
+    expect(controller.getState().room?.messages[1]?.body).toBe("message 2 v2");
+  });
+});
+
 describe("older pages (loadOlder)", () => {
   test("reads the page before the oldest cached message and puts it first", async () => {
     const { core, controller } = await started([message(5), message(6), message(7)], 3);
@@ -870,6 +1036,42 @@ describe("older pages (loadOlder)", () => {
     await last;
     // The first message is 1: no older page, no read.
     await controller.loadOlder();
+    expect(core.calls("readMessages")).toEqual([]);
+  });
+
+  test("a resync keeps the older pages that join its page and reads them again (review P2-2)", async () => {
+    const { core, controller } = await started(messages(5, 7), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(2, 4));
+    await older;
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", messages(5, 7));
+    await flush();
+    // The page is 5 to 7. The older part 2 to 4 joins it: kept, and read again.
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 1, 3]]);
+    core.resolve("readMessages", [message(2), message(3, { failedFor: ["impl"] }), message(4)]);
+    await resync;
+    const cache = controller.getState().room?.messages ?? [];
+    expect(cache.map((item) => item.seq)).toEqual([2, 3, 4, 5, 6, 7]);
+    expect(cache[1]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("a resync whose page does not join the older pages drops them; hasOlder then stays true", async () => {
+    const { core, controller } = await started(messages(5, 7), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(2, 4));
+    await older;
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    // Many new messages: the page is 300 to 302, far after the cache.
+    core.resolve("readMessages", messages(300, 302));
+    await resync;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual([300, 301, 302]);
     expect(core.calls("readMessages")).toEqual([]);
   });
 
@@ -1042,19 +1244,22 @@ describe("resync (core://resync, issue #102)", () => {
     expect(controller.getState().room?.members.impl?.state).toBe("running");
   });
 
-  test("a resync replaces the message cache with the page (design 8.2)", async () => {
+  test("a resync keeps the older cached messages that join the page, and reads them again", async () => {
     const h = new Harness(200);
     await h.startWithRoom(3);
     const resync = h.controller.resync();
     h.core.resolve("listProviders", []);
     h.core.resolve("listRooms", [summary()]);
     h.core.resolve("getRoom", snapshot());
-    // The page holds only the newest message. Message 1 had a lost change:
-    // a merge would keep its old value, so the cache takes only the page.
+    // The page holds only the newest message. Messages 1 and 2 join it, so
+    // they stay, and the room read reads them again: message 1 had a lost change.
     h.core.resolve("readMessages", [message(3, { failedFor: ["impl"] })]);
+    await flush();
+    expect(h.core.calls("readMessages")).toEqual([[ROOM_ID, 0, 2]]);
+    h.core.resolve("readMessages", [message(1, { failedFor: ["impl"] }), message(2)]);
     await resync;
-    expect(h.seqs()).toEqual([3]);
-    expect(h.state.room?.messages[0]?.failedFor).toEqual(["impl"]);
+    expect(h.seqs()).toEqual([1, 2, 3]);
+    expect(h.state.room?.messages.map((item) => item.failedFor)).toEqual([["impl"], [], ["impl"]]);
   });
 
   test("with no active room, it reads the providers and the rooms", async () => {
@@ -1359,6 +1564,12 @@ async function lostChange(h: Harness, next: () => number): Promise<void> {
   h.deliverAll();
   await flush();
   h.changeMember(true);
+  // A held event of a message, then a lost change of that message.
+  const target = h.truth.length - 1;
+  h.failDelivery(target);
+  h.deliverAll();
+  await flush();
+  h.failDelivery(target, true);
   h.deliverAll();
   await flush();
   for (let round = 0; round < 50; round += 1) {
@@ -1370,6 +1581,10 @@ async function lostChange(h: Harness, next: () => number): Promise<void> {
     await flush();
   }
   expect(h.state.room?.members.impl).toEqual(h.members.impl);
+  const shown = h.state.room?.messages.find((item) => item.seq === target);
+  if (shown !== undefined) {
+    expect(shown).toEqual(h.truth[target - 1]);
+  }
 }
 
 /** One random run. Returns a trace of the steps for the failure text. */

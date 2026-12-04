@@ -169,6 +169,18 @@ export function createCoreController(
    * has does not replace it.
    */
   const roomTimes = new Map<string, number>();
+  /**
+   * Each snapshot read (a room read, `create_room`) takes a ticket in the
+   * order of its call. A snapshot with an older ticket than the last applied
+   * snapshot of its room is dropped: the newer one already holds its values
+   * (for example `create_room` that answers after a room read).
+   */
+  let snapshotTicket = 0;
+  const appliedSnapshot = new Map<string, number>();
+  /** The count of `create_room` calls that wait. */
+  let creating = 0;
+  /** A resync came while `create_room` waited: read the room after its snapshot. */
+  let roomAfterCreate = false;
 
   function roomIsNewer(roomId: string, time: number): boolean {
     return (roomTimes.get(roomId) ?? -1) > time;
@@ -282,12 +294,20 @@ export function createCoreController(
    * each room, member and message event of that room that arrived before the
    * read was sent. Live activity is not in a snapshot, so it stays held.
    */
+  /**
+   * Applies a snapshot of a room, unless a newer snapshot of that room was
+   * applied before. Returns `false` when it drops the snapshot.
+   */
   function applySnapshot(
     snapshot: RoomSnapshot,
     messages: MessageView[],
-    marks: { rooms: number; room: number },
-  ): void {
+    marks: { rooms: number; room: number; ticket: number },
+  ): boolean {
     const roomId = snapshot.room.id;
+    if ((appliedSnapshot.get(roomId) ?? -1) > marks.ticket) {
+      return false;
+    }
+    appliedSnapshot.set(roomId, marks.ticket);
     // A newer summary of this room (from `list_rooms` or an event) stays.
     const current = state.rooms[roomId];
     const fresh =
@@ -308,10 +328,13 @@ export function createCoreController(
         (event.name === "member://changed" || event.name === "message://appended") &&
         event.payload.roomId === roomId,
     );
+    return true;
   }
 
-  function roomMarks(): { rooms: number; room: number } {
-    return { rooms: gates.rooms.mark(), room: gates.room.mark() };
+  /** The marks and the ticket of a snapshot read. Take them just before the call. */
+  function roomMarks(): { rooms: number; room: number; ticket: number } {
+    snapshotTicket += 1;
+    return { rooms: gates.rooms.mark(), room: gates.room.mark(), ticket: snapshotTicket };
   }
 
   /** One read of a part. */
@@ -351,10 +374,56 @@ export function createCoreController(
               api.getRoom(roomId),
               api.readMessages(roomId, null, null),
             ]);
-            applySnapshot(snapshot, messages, marks);
+            if (state.activeRoomId !== roomId) {
+              // The UI shows another room now. This snapshot is not for it.
+              return;
+            }
+            if (applySnapshot(snapshot, messages, marks)) {
+              await refreshKept(roomId, messages[0]?.seq);
+            }
           }),
         );
       }
+    }
+  }
+
+  /**
+   * After a snapshot that kept older cached messages (they join its page),
+   * reads them again in pages, so that none keeps a lost change. The count of
+   * reads is bounded by the size of the cache. It runs inside the gated room
+   * read, so the held events still come after it.
+   */
+  async function refreshKept(roomId: string, pageFirst: number | undefined): Promise<void> {
+    const first = state.room?.messages[0]?.seq;
+    if (pageFirst === undefined || first === undefined || first >= pageFirst) {
+      return;
+    }
+    const epoch = roomEpoch;
+    let afterSeq = first - 1;
+    while (afterSeq < pageFirst - 1) {
+      const limit = Math.min(readLimit, pageFirst - 1 - afterSeq);
+      const mark = gates.room.mark();
+      const list = await api.readMessages(roomId, afterSeq, limit);
+      if (roomEpoch !== epoch || state.activeRoomId !== roomId) {
+        return;
+      }
+      dispatch({ type: "refresh", roomId, messages: list });
+      // The held events of these messages that arrived before the read are older.
+      const top = afterSeq + limit;
+      const from = afterSeq;
+      gates.room.drop(
+        mark,
+        (event) =>
+          event.name === "message://appended" &&
+          event.payload.roomId === roomId &&
+          event.payload.seq > from &&
+          event.payload.seq <= top,
+      );
+      const last = list.at(-1)?.seq ?? afterSeq;
+      if (last <= afterSeq) {
+        throw new CoreError("internal", `The messages after #${afterSeq} are missing.`);
+      }
+      afterSeq = last;
     }
   }
 
@@ -449,6 +518,11 @@ export function createCoreController(
     const all: Promise<void>[] = [readPart("providers"), readPart("rooms")];
     if (state.activeRoomId !== null) {
       all.push(readPart("room"));
+    }
+    if (creating > 0) {
+      // `create_room` gives a snapshot, so it is a read of the room that was
+      // in flight when the resync came. It does not count (design 8.2).
+      roomAfterCreate = true;
     }
     await Promise.all(all);
   }
@@ -545,17 +619,29 @@ export function createCoreController(
     resync,
     loadOlder,
 
-    createRoom: (spec) =>
-      call(() =>
-        gated(["rooms", "room"], async () => {
-          const marks = roomMarks();
-          const snapshot = await api.createRoom(spec);
-          // The events of the new room that arrived during the call are held.
-          // The gate gives them to the reducer after this snapshot.
-          applySnapshot(snapshot, [], marks);
-          return snapshot;
-        }),
-      ),
+    createRoom: async (spec) => {
+      creating += 1;
+      try {
+        return await call(() =>
+          gated(["rooms", "room"], async () => {
+            const marks = roomMarks();
+            const snapshot = await api.createRoom(spec);
+            // The events of the new room that arrived during the call are held.
+            // The gate gives them to the reducer after this snapshot.
+            applySnapshot(snapshot, [], marks);
+            return snapshot;
+          }),
+        );
+      } finally {
+        creating -= 1;
+        if (creating === 0 && roomAfterCreate) {
+          roomAfterCreate = false;
+          if (live !== null && state.activeRoomId !== null) {
+            void readPart("room");
+          }
+        }
+      }
+    },
 
     postMessage: (draft) =>
       call(() => {

@@ -4,7 +4,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomState } from "../../bindings/RoomState";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { CoreError } from "../../core/errors";
-import { isRemoved } from "../../state/members";
+import { isRemoved, presetWarning } from "../../state/members";
 import type { RoomCache } from "../../state/reducer";
 import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
@@ -80,7 +80,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // get a message.
   const members = useMemo(() => Object.values(room.members), [room.members]);
   const activeMembers = useMemo(() => members.filter((member) => !isRemoved(member)), [members]);
-  const hasFullAuto = activeMembers.some((member) => member.permissionPreset === "full_auto");
+  // The badge fails closed: an agent with no preset or an unknown preset
+  // shows it too (`presetWarning`).
+  const hasFullAuto = activeMembers.some(
+    (member) => presetWarning(member.permissionPreset, member.kind) !== null,
+  );
   // The first `seq` is 1 and the log has no gap, so a first cached `seq`
   // above 1 means that older messages exist.
   const paging: TimelinePaging = {
