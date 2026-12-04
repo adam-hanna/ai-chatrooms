@@ -12,9 +12,12 @@
 //! Wave 0 (#56) ports the tested functions of spike #18, because
 //! `signal_group` needs `facts` and `check`, and `cli_env` needs
 //! `new_session` and `signal_group`. Issue #68 adds the helpers of the
-//! watchdog, the sweep and the exit hooks: [`started_at_unix_us`],
-//! [`is_own_process_group`], [`ensure_close_on_exec`] and
-//! [`exit_signal_pipe`].
+//! watchdog, the sweep and the exit hooks: [`signal_unreaped_group`],
+//! [`descendants_in`], [`ensure_close_on_exec`] and [`exit_signal_pipe`].
+//!
+//! Linux: the start time counts from the boot of the machine, so a recorded
+//! identity is not unique across a restart of the machine. Linux is not a
+//! release target.
 //!
 //! Safety rule of this file: no function sends a signal to a pid or a group
 //! that did not pass the identity check directly before. No function sends a
@@ -85,7 +88,8 @@ impl Signal {
 }
 
 /// The facts about `pid`, or `None` when no live process has it. A zombie
-/// counts as gone.
+/// counts as gone: `proc_pidinfo` fails for a zombie (`ESRCH`, tested on
+/// macOS 27).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn facts(pid: u32) -> Option<ProcessFacts> {
@@ -207,15 +211,21 @@ pub fn check(identity: &ProcessIdentity) -> IdentityCheck {
 /// when `root` does not pass `check`. The walk follows the parent pid, so it
 /// finds a process only while each process between it and `root` is alive.
 pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity> {
-    if check(root) != IdentityCheck::Same {
+    descendants_in(&all_processes(), root)
+}
+
+/// [`descendants`] on a list of processes that the caller read one time
+/// ([`all_processes`]), for more than one root. Empty when `root` is not in
+/// the list with its recorded start time.
+pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    if !all.iter().any(|process| process.identity() == *root) {
         return Vec::new();
     }
-    let all = all_processes();
     let mut parents = vec![root.pid];
     let mut found = Vec::new();
     let mut index = 0;
     while let Some(parent) = parents.get(index).copied() {
-        for process in &all {
+        for process in all {
             if process.ppid == parent && !parents.contains(&process.pid) {
                 parents.push(process.pid);
                 found.push(process.identity());
@@ -251,8 +261,9 @@ pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool {
 
 /// Sends the signal to the process group `pgid` only if the leader passes
 /// `check` and leads `pgid`. While the leader lives, no other group can have
-/// its ID. Never to the group of the core. Returns `true` when the signal was
-/// sent.
+/// its ID. A leader that is gone gives no group signal: a group ID alone is
+/// not an identity. Never to the group of the core. Returns `true` when the
+/// signal was sent.
 #[allow(unsafe_code)]
 pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool {
     let (_, own_group) = own_pid_and_group();
@@ -268,6 +279,29 @@ pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool
         return false;
     };
     // SAFETY: `killpg` with a group whose leader passed the identity check.
+    unsafe { libc::killpg(group, signal.number()) == 0 }
+}
+
+/// Sends the signal to the process group of a child that the caller started
+/// as the leader of a new group (`new_process_group`) and did not reap. The
+/// identity is the handle: tokio gives the pid only until the reap, and until
+/// the reap (also as a zombie) the pid stays the pid of the child, so no other
+/// process can lead a group with that ID. This works after the child exited,
+/// when `signal_group` cannot check the leader any more. Never to the group of
+/// the core. Returns `true` when the signal was sent.
+#[allow(unsafe_code)]
+pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool {
+    let Some(pid) = child.id() else {
+        return false;
+    };
+    let (me, own_group) = own_pid_and_group();
+    if pid <= 1 || pid == me || pid == own_group {
+        return false;
+    }
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `killpg` with the group of a child that is not reaped.
     unsafe { libc::killpg(group, signal.number()) == 0 }
 }
 
@@ -344,48 +378,9 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
-/// The start time of [`ProcessFacts::started_at_us`] as microseconds since
-/// the Unix epoch, for a comparison with a wall-clock time such as the
-/// heartbeat. macOS gives the start time on this clock already.
-#[cfg(target_os = "macos")]
-pub fn started_at_unix_us(started_at_us: i64) -> Option<i64> {
-    Some(started_at_us)
-}
-
-/// The start time of [`ProcessFacts::started_at_us`] as microseconds since
-/// the Unix epoch, for a comparison with a wall-clock time such as the
-/// heartbeat. Linux gives the start time from the boot of the machine: add
-/// the boot time, which is the time now less the uptime of `/proc/uptime`
-/// (precision 10 ms; `btime` of `/proc/stat` has only seconds). `None` when
-/// `/proc/uptime` cannot be read.
-#[cfg(target_os = "linux")]
-pub fn started_at_unix_us(started_at_us: i64) -> Option<i64> {
-    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
-    let (seconds, fraction) = uptime.split_whitespace().next()?.split_once('.')?;
-    let seconds: i64 = seconds.parse().ok()?;
-    // The fraction as microseconds: "67" is 670000.
-    let digits: String = fraction
-        .chars()
-        .chain(std::iter::repeat('0'))
-        .take(6)
-        .collect();
-    let fraction: i64 = digits.parse().ok()?;
-    let uptime_us = seconds.checked_mul(1_000_000)?.checked_add(fraction)?;
-    let now_us = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_micros(),
-    )
-    .ok()?;
-    now_us.checked_sub(uptime_us)?.checked_add(started_at_us)
-}
-
-/// Tells if `pgid` is the process group of the core itself. The sweep never
-/// signals a member of that group.
-pub fn is_own_process_group(pgid: u32) -> bool {
-    own_pid_and_group().1 == pgid
-}
+// ---------------------------------------------------------------------------
+// Issue #68: the pipe of the watchdog and the exit signals. Keep this block
+// together, so that a merge with other additions to this file stays simple.
 
 /// Sets close-on-exec on the descriptor if it is not set, so that no child
 /// that starts later gets a copy. The standard library sets it on each pipe
@@ -561,26 +556,48 @@ mod tests {
         assert_eq!(check(&no_process), IdentityCheck::Gone);
     }
 
-    #[test]
-    fn the_start_time_on_the_wall_clock_is_in_the_past_hour() {
-        let me = facts(std::process::id()).unwrap();
-        let start = started_at_unix_us(me.started_at_us).unwrap();
-        let now = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_micros(),
-        )
-        .unwrap();
-        // Linux: the precision of `/proc/uptime` and of a clock tick.
-        assert!(start <= now + 50_000, "{start} {now}");
-        assert!(start > now - 3_600_000_000, "{start} {now}");
-    }
-
-    #[test]
-    fn the_group_of_the_core_is_its_own() {
-        assert!(is_own_process_group(own_pid_and_group().1));
-        assert!(!is_own_process_group(0));
+    #[tokio::test]
+    async fn the_group_of_an_unreaped_child_gets_the_signal_after_its_exit() {
+        // The shell leads a group, starts a `sleep` in it and exits. The test
+        // does not reap it at first.
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 30 & echo $!; read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        new_process_group(&mut command);
+        let mut shell = command.spawn().unwrap();
+        let leader = facts(shell.id().unwrap()).unwrap().identity();
+        let mut stdout = shell.stdout.take().unwrap();
+        let mut text = String::new();
+        let mut byte = [0u8; 1];
+        while byte[0] != b'\n' {
+            tokio::io::AsyncReadExt::read_exact(&mut stdout, &mut byte)
+                .await
+                .unwrap();
+            text.push(char::from(byte[0]));
+        }
+        let member = facts(text.trim().parse().unwrap()).unwrap().identity();
+        drop(shell.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check(&leader) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "the shell lives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The leader exited: the identity check refuses the group, the
+        // handle that is not reaped gives it.
+        assert!(!signal_group(&leader, leader.pid, Signal::Kill));
+        assert_eq!(check(&member), IdentityCheck::Same);
+        assert!(signal_unreaped_group(&shell, Signal::Kill));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check(&member) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "the member lives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shell.wait().await.unwrap();
+        // Reaped: no pid, no signal.
+        assert!(!signal_unreaped_group(&shell, Signal::Kill));
     }
 
     #[test]

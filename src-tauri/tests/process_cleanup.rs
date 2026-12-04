@@ -44,6 +44,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ai_chatrooms::cli_env::AgentEnv;
 use ai_chatrooms::process::platform::{self, IdentityCheck, ProcessIdentity, Signal};
 use ai_chatrooms::process::stop::stop_tree;
+use ai_chatrooms::process::sweep;
 use ai_chatrooms::process::watchdog::{WatchdogEntry, WatchdogLink};
 use ai_chatrooms::process::{
     CHILD_MARKER_VAR, ChildSpec, Graceful, GracefulSignal, ProcessError, ProcessManager,
@@ -156,8 +157,32 @@ const TESTS: &[Test] = &[
         sweep_kills_the_recorded_descendants_of_an_agent_that_is_gone,
     ),
     (
-        "the_heartbeat_is_written_and_the_sweep_uses_the_last_one",
-        the_heartbeat_is_written_and_the_sweep_uses_the_last_one,
+        "the_heartbeat_is_written_and_the_sweep_kills_only_identified_group_members",
+        the_heartbeat_is_written_and_the_sweep_kills_only_identified_group_members,
+    ),
+    (
+        "an_agent_that_exits_by_itself_leaves_no_recorded_descendant",
+        an_agent_that_exits_by_itself_leaves_no_recorded_descendant,
+    ),
+    (
+        "a_sweep_never_touches_the_children_of_a_live_core",
+        a_sweep_never_touches_the_children_of_a_live_core,
+    ),
+    (
+        "the_end_is_recorded_when_wait_is_cancelled_or_dropped_without_a_runtime",
+        the_end_is_recorded_when_wait_is_cancelled_or_dropped_without_a_runtime,
+    ),
+    (
+        "stop_tree_kills_a_group_member_that_left_the_tree",
+        stop_tree_kills_a_group_member_that_left_the_tree,
+    ),
+    (
+        "stop_tree_kills_a_group_member_that_starts_while_the_leader_ends",
+        stop_tree_kills_a_group_member_that_starts_while_the_leader_ends,
+    ),
+    (
+        "a_watchdog_that_does_not_read_does_not_block_the_core",
+        a_watchdog_that_does_not_read_does_not_block_the_core,
     ),
     (
         "no_owned_file_returns_not_implemented",
@@ -707,6 +732,9 @@ fn standin(args: &[String]) -> ExitCode {
                         children.push(child);
                         println!("{}", json!({ "late": id }));
                     }
+                    // An agent that ends by itself (a CLI that crashes in
+                    // a tool call). Its children stay alive.
+                    Some(line) if line == "exit" => std::process::exit(7),
                     Some(_) => {}
                     None if exit_on_eof => std::process::exit(0),
                     None => stdin_open = false,
@@ -1186,20 +1214,24 @@ fn exit_path(exit: &Exit, extra: &[&str], limit: Duration) -> ExitStatus {
 }
 
 fn exit_path_normal_return_with_stop_all() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join(DATABASE_FILE);
-    let (mut parent, ready) = Parent::start(&db, &["--no-watchdog"]);
-    let agents = ready.agent_processes();
-    parent.send("stop");
-    parent.expect_line("DONE", Duration::from_secs(10));
-    // `stop_all` returned: the agents are gone, and the parent did not exit
-    // yet or has no other cleanup.
-    assert_gone(&agents, Duration::from_secs(2));
-    assert!(parent.wait_exit(Duration::from_secs(10)).success());
-    let rows = block_on(rows(&db));
-    assert_eq!(rows.len(), 2);
-    for row in rows {
-        assert_eq!(row.end_reason.as_deref(), Some("stopped"), "{row:?}");
+    // With no watchdog, only `stop_all` can stop the agents. With the
+    // watchdog, the watchdog also ends after the normal quit.
+    for extra in [&["--no-watchdog"][..], &[]] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DATABASE_FILE);
+        let (mut parent, ready) = Parent::start(&db, extra);
+        let agents = ready.agent_processes();
+        parent.send("stop");
+        parent.expect_line("DONE", Duration::from_secs(10));
+        // `stop_all` returned.
+        assert_gone(&agents, Duration::from_secs(2));
+        assert!(parent.wait_exit(Duration::from_secs(10)).success());
+        assert_gone(&Vec::from_iter(ready.watchdog), Duration::from_secs(2));
+        let rows = block_on(rows(&db));
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.end_reason.as_deref(), Some("stopped"), "{row:?}");
+        }
     }
 }
 
@@ -1325,7 +1357,11 @@ fn a_new_watchdog_starts_when_the_watchdog_dies_before_the_core() {
         std::thread::sleep(Duration::from_millis(20));
     };
     parent.tracked.add([second]);
-    // Let the link send the open entries to the new watchdog.
+    // Let the writer send the open entries to the new watchdog. The parent
+    // process shows no sign of this write, so the test waits a fixed time
+    // (accepted, review P3-9). The writer writes within milliseconds of the
+    // start of the new watchdog; 34 of 34 review runs passed at a load of 25
+    // to 35.
     std::thread::sleep(Duration::from_millis(500));
 
     parent.signal(Signal::Kill);
@@ -1357,7 +1393,8 @@ fn sweep_after_sigkill_with_no_watchdog_kills_each_survivor() {
             SweepReport {
                 killed: 8,
                 gone: 0,
-                reused_pid: 0
+                reused_pid: 0,
+                alive_core: 0,
             }
         );
         assert_gone(&agents, Duration::from_secs(2));
@@ -1378,7 +1415,10 @@ fn sweep_sends_no_signal_to_a_reused_pid() {
         // another start time.
         let (mut unrelated, id) = start_group_sleep();
         tracked.add([id]);
-        let row = log.record_spawning("member-x", "marker-x").await.unwrap();
+        let row = log
+            .record_spawning("member-x", &dead_core_marker().await)
+            .await
+            .unwrap();
         log.record_started(&row, id.pid, id.pid, id.started_at_us + 1, "/bin/sleep")
             .await
             .unwrap();
@@ -1390,7 +1430,8 @@ fn sweep_sends_no_signal_to_a_reused_pid() {
             SweepReport {
                 killed: 0,
                 gone: 0,
-                reused_pid: 1
+                reused_pid: 1,
+                alive_core: 0,
             }
         );
         std::thread::sleep(Duration::from_millis(100));
@@ -1428,14 +1469,58 @@ fn sweep_kills_the_recorded_descendants_of_an_agent_that_is_gone() {
             SweepReport {
                 killed: 6,
                 gone: 2,
-                reused_pid: 0
+                reused_pid: 0,
+                alive_core: 0,
             }
         );
     });
     assert_gone(&children, Duration::from_secs(2));
 }
 
-fn the_heartbeat_is_written_and_the_sweep_uses_the_last_one() {
+/// The marker of a core that is dead: a `sleep` that the test started and
+/// reaped stands in for the core.
+async fn dead_core_marker() -> String {
+    let (mut core, id) = start_group_sleep();
+    core.kill().await.unwrap();
+    assert_eq!(platform::check(&id), IdentityCheck::Gone);
+    sweep::marker_for(&id, "00ff")
+}
+
+/// A shell that leads a group, starts two `sleep` processes in it, prints
+/// their pids and exits when it reads a line. The test reaps it or not.
+async fn start_orphan_group(
+    tracked: &mut Tracked,
+) -> (tokio::process::Child, ProcessIdentity, [ProcessIdentity; 2]) {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "/bin/sleep 300 & echo $!; /bin/sleep 300 & echo $!; read line",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    platform::new_process_group(&mut command);
+    let mut shell = command.spawn().unwrap();
+    let shell_id = identity_of(shell.id().unwrap());
+    tracked.add([shell_id]);
+    let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+    let mut members = Vec::new();
+    for _ in 0..2 {
+        let pid: u32 = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+        let member = platform::facts(pid).unwrap();
+        assert_eq!(member.pgid, shell_id.pid);
+        tracked.add([member.identity()]);
+        members.push(member.identity());
+    }
+    shell.stdin.take().unwrap().write_all(b"\n").await.unwrap();
+    (shell, shell_id, [members[0], members[1]])
+}
+
+/// I2 for the sweep: a member of the group of an agent that is gone gets a
+/// signal only when it is a recorded descendant (its own identity). A group
+/// ID alone is not an identity, whatever the heartbeat says.
+fn the_heartbeat_is_written_and_the_sweep_kills_only_identified_group_members() {
     let mut tracked = Tracked::default();
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1456,75 +1541,49 @@ fn the_heartbeat_is_written_and_the_sweep_uses_the_last_one() {
         }
         drop(manager);
 
-        // An agent that is gone and left a member in its group: a shell that
-        // leads a group, starts a `sleep` in it, and exits.
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .args(["-c", "/bin/sleep 300 & echo $!; read line"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true);
-        platform::new_process_group(&mut command);
-        let mut shell = command.spawn().unwrap();
-        let shell_id = identity_of(shell.id().unwrap());
-        tracked.add([shell_id]);
-        let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
-        let pid: u32 = lines.next_line().await.unwrap().unwrap().parse().unwrap();
-        let member = platform::facts(pid).unwrap();
-        tracked.add([member.identity()]);
-        assert_eq!(member.pgid, shell_id.pid);
-        shell.stdin.take().unwrap().write_all(b"\n").await.unwrap();
-        shell.wait().await.unwrap();
-        assert_eq!(platform::check(&shell_id), IdentityCheck::Gone);
-        let member_start_ms = platform::started_at_unix_us(member.started_at_us).unwrap() / 1_000;
-
         let other = dir.path().join("other.db");
         let store = Store::open(&other).await.unwrap();
         let log = store.process_log();
-        let add_row = || async {
-            let row = log.record_spawning("member-x", "marker-x").await.unwrap();
-            log.record_started(
-                &row,
-                shell_id.pid,
-                shell_id.pid,
-                shell_id.started_at_us,
-                "/bin/sh",
-            )
-            .await
-            .unwrap();
-        };
-
-        // The last heartbeat is before the start of the member: the member
-        // can be a process that got the group ID later. No signal.
-        log.heartbeat(member_start_ms - 60_000).await.unwrap();
-        add_row().await;
-        let manager = ProcessManager::without_watchdog(store.process_log());
-        assert_eq!(
-            manager.sweep().await,
-            SweepReport {
-                killed: 0,
-                gone: 1,
-                reused_pid: 0
+        let marker = dead_core_marker().await;
+        let add_row = |leader: ProcessIdentity, recorded: Vec<ProcessIdentity>| {
+            let log = log.clone();
+            let marker = marker.clone();
+            async move {
+                let row = log.record_spawning("member-x", &marker).await.unwrap();
+                log.record_started(
+                    &row,
+                    leader.pid,
+                    leader.pid,
+                    leader.started_at_us,
+                    "/bin/sh",
+                )
+                .await
+                .unwrap();
+                log.record_descendants(&row, &recorded).await.unwrap();
             }
-        );
-        drop(manager);
-        assert_alive(&[member.identity()]);
+        };
+        // A heartbeat after the start of each member: it makes no change.
+        log.heartbeat(now_millis() + 60_000).await.unwrap();
 
-        // The last heartbeat is after the start of the member: the core was
-        // alive then, so the member is of the group of the agent.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        log.heartbeat(member_start_ms + 5_000).await.unwrap();
-        add_row().await;
+        // The leader is gone (reaped). One member is recorded, one is not.
+        let (mut shell, shell_id, [recorded, unknown]) = start_orphan_group(&mut tracked).await;
+        shell.wait().await.unwrap();
+        assert_eq!(platform::check(&shell_id), IdentityCheck::Gone);
+        add_row(shell_id, vec![recorded]).await;
         let manager = ProcessManager::without_watchdog(store.process_log());
         assert_eq!(
             manager.sweep().await,
             SweepReport {
                 killed: 1,
                 gone: 1,
-                reused_pid: 0
+                reused_pid: 0,
+                alive_core: 0,
             }
         );
-        assert_gone(&[member.identity()], Duration::from_secs(2));
+        assert_gone(&[recorded], Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_alive(&[unknown]);
+        assert!(platform::signal(&unknown, Signal::Kill));
     });
 }
 
@@ -1546,4 +1605,321 @@ fn no_owned_file_returns_not_implemented() {
             "{file} names NotImplemented"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The invariants of the record (review round 1 of #105).
+
+/// Waits until the recorder wrote each identity of `expected` for the row of
+/// `leader`.
+async fn wait_recorded(db: &Path, leader: u32, expected: &[ProcessIdentity]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = row_of(db, leader).await;
+        if expected.iter().all(|id| row.descendants.contains(id)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not recorded: {expected:?}, row: {:?}",
+            row.descendants
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// I1: a recorded descendant is stopped before its record goes, also when
+/// the agent ends by itself.
+fn an_agent_that_exits_by_itself_leaves_no_recorded_descendant() {
+    let mut tracked = Tracked::default();
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DATABASE_FILE);
+        let store = Store::open(&db).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let child = manager.spawn(standin_spec("member-a", &[])).await.unwrap();
+        let (report, _lines) = first_report(child.stdout).await;
+        tracked.add(report.all());
+        wait_recorded(&db, report.pid.pid, &report.children).await;
+        let (mut stdin, mut control) = (child.stdin, child.control);
+        stdin.write_all(b"exit\n").await.unwrap();
+        let info = control.wait().await;
+        assert_eq!(info.code, Some(7));
+        // The tool processes of the agent are gone when `wait` returns.
+        assert_gone(&report.children, Duration::from_millis(500));
+        let row = row_of(&db, report.pid.pid).await;
+        assert_eq!(row.end_reason.as_deref(), Some("exited"));
+        assert!(manager.live_children().is_empty());
+    });
+}
+
+/// I3: a sweep acts only on rows of a core that is dead.
+fn a_sweep_never_touches_the_children_of_a_live_core() {
+    let mut tracked = Tracked::default();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DATABASE_FILE);
+    // Another core (a second instance on the same data directory) is alive.
+    let (_parent, ready) = Parent::start(&db, &["--no-watchdog"]);
+    let agents = ready.agent_processes();
+    block_on(async {
+        let store = Store::open(&db).await.unwrap();
+        // Also a child of this core.
+        let first = ProcessManager::without_watchdog(store.process_log());
+        let own = first.spawn(standin_spec("member-c", &[])).await.unwrap();
+        let (own_report, _lines) = first_report(own.stdout).await;
+        tracked.add(own_report.all());
+
+        let second = ProcessManager::without_watchdog(store.process_log());
+        // A row of a core that the sweep cannot identify (an old marker).
+        let unknown = store
+            .process_log()
+            .record_spawning("member-u", "marker-with-no-core")
+            .await
+            .unwrap();
+        let report = second.sweep().await;
+        assert_eq!(
+            report,
+            SweepReport {
+                killed: 0,
+                gone: 0,
+                reused_pid: 0,
+                alive_core: 4,
+            }
+        );
+        assert!(
+            rows(&db).await.iter().all(|row| row.ended_at.is_none()),
+            "the sweep closed a row of a live core"
+        );
+        let _ = unknown;
+        std::thread::sleep(Duration::from_millis(300));
+        assert_alive(&agents);
+        assert_alive(&own_report.all());
+        assert_eq!(first.live_children().len(), 1);
+        let mut control = own.control;
+        control.stop(Duration::from_secs(1)).await;
+    });
+}
+
+/// I2: the end record does not depend on the future of the caller.
+fn the_end_is_recorded_when_wait_is_cancelled_or_dropped_without_a_runtime() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DATABASE_FILE);
+        let store = Store::open(&db).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let exits = || {
+            spec(
+                "member-x",
+                PathBuf::from("/bin/sh"),
+                vec!["-c".into(), "exit 0".into()],
+            )
+        };
+        for _ in 0..40 {
+            let child = manager.spawn(exits()).await.unwrap();
+            let mut control = child.control;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Other writes on the store at the same time.
+            let log = store.process_log();
+            let writer = tokio::spawn(async move { log.heartbeat(now_millis()).await });
+            tokio::select! {
+                _ = control.wait() => {}
+                () = std::future::ready(()) => {}
+            }
+            writer.await.unwrap().unwrap();
+            drop(control);
+        }
+        // A drop on a thread with no runtime.
+        let child = manager.spawn(exits()).await.unwrap();
+        let control = child.control;
+        std::thread::spawn(move || drop(control)).join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let open = rows(&db)
+                .await
+                .into_iter()
+                .filter(|row| row.ended_at.is_none())
+                .count();
+            if open == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{open} rows stay open");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(manager.live_children().is_empty());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Review round 1 of #105: the group signal and the watchdog pipe.
+
+/// Starts `/bin/sh -c <script> <arg>` as the leader of a new group, and reads
+/// the first line of its stdout.
+async fn start_shell_group(
+    script: &str,
+    arg: &str,
+) -> (tokio::process::Child, ProcessIdentity, String) {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", script, arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    platform::new_process_group(&mut command);
+    let mut shell = command.spawn().unwrap();
+    let id = identity_of(shell.id().unwrap());
+    let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    (shell, id, line)
+}
+
+/// Each live process of the group `pgid`.
+fn group_members(pgid: u32) -> Vec<ProcessIdentity> {
+    platform::all_processes()
+        .into_iter()
+        .filter(|process| process.pgid == pgid)
+        .map(|process| process.identity())
+        .collect()
+}
+
+/// P2-5: only the group signal of step 3 reaches a member that left the
+/// tree (its parent exited). Step 4 does not have it.
+fn stop_tree_kills_a_group_member_that_left_the_tree() {
+    let mut tracked = Tracked::default();
+    block_on(async {
+        // The subshell starts the `sleep` and exits: the parent of the
+        // `sleep` is then pid 1 (or a subreaper), and its group is the group
+        // of the shell.
+        let (mut shell, leader, line) =
+            start_shell_group("(/bin/sleep 300 & echo $!); read line", "").await;
+        tracked.add([leader]);
+        let member = identity_of(line.parse().unwrap());
+        tracked.add([member]);
+        let facts = platform::facts(member.pid).unwrap();
+        assert_eq!(facts.pgid, leader.pid);
+        assert_ne!(facts.ppid, leader.pid);
+        assert!(!platform::descendants(&leader).contains(&member));
+
+        let target = StopTarget {
+            leader,
+            pgid: leader.pid,
+            recorded_descendants: Vec::new(),
+        };
+        let stopped = tokio::task::spawn_blocking(move || stop_tree(&target, Graceful::No))
+            .await
+            .unwrap();
+        assert_eq!(stopped.killed, 2, "{stopped:?}");
+        assert_gone(&[leader, member], Duration::from_secs(2));
+        shell.wait().await.unwrap();
+    });
+}
+
+/// P2-4: the leader ends in the graceful step and starts a member of its
+/// group that is not in the tree. `ChildControl::stop` did not reap the
+/// leader yet, so the group still has its ID: the handle stops the member.
+fn stop_tree_kills_a_group_member_that_starts_while_the_leader_ends() {
+    let mut tracked = Tracked::default();
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DATABASE_FILE);
+        let store = Store::open(&db).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let file = dir.path().join("member");
+        let script = "trap '(/bin/sleep 300 & echo $! > \"$0\"); exit 0' TERM; \
+                      echo ready; while :; do /bin/sleep 0.1; done";
+        let child = manager
+            .spawn(spec(
+                "member-a",
+                PathBuf::from("/bin/sh"),
+                vec!["-c".into(), script.into(), file.display().to_string()],
+            ))
+            .await
+            .unwrap();
+        let mut control = child.control;
+        let leader = identity_of(control.pid());
+        tracked.add([leader]);
+        let mut lines = BufReader::new(child.stdout).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        let info = control.stop(Duration::from_secs(5)).await;
+        // If the member is alive, the cleanup of the test kills it.
+        if let Some(pid) = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            && let Some(facts) = platform::facts(pid)
+        {
+            tracked.add([facts.identity()]);
+        }
+        // The shell ended by itself in the graceful step.
+        assert_eq!(info.code, Some(0), "{info:?}");
+        assert!(std::fs::read_to_string(&file).is_ok(), "the trap ran");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !group_members(leader.pid).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "alive in the group: {:?}",
+                group_members(leader.pid)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+/// P2-6: a watchdog that does not read blocks only the writer thread of the
+/// link. `send` returns at once, and the watchdog gets each entry when it
+/// reads again.
+fn a_watchdog_that_does_not_read_does_not_block_the_core() {
+    let mut tracked = Tracked::default();
+    block_on(async {
+        // The identity of a process that is gone: no entry can signal it.
+        let (mut gone, gone_id) = start_group_sleep();
+        gone.kill().await.unwrap();
+        let link = WatchdogLink::start(Path::new(APP)).unwrap();
+        let watchdog = identity_of(link.pid().unwrap());
+        tracked.add([watchdog]);
+        let unix_signal = |name: &str| {
+            assert_eq!(platform::check(&watchdog), IdentityCheck::Same);
+            let sent = std::process::Command::new("/bin/kill")
+                .args([name, &watchdog.pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+        };
+        unix_signal("-STOP");
+        // About 4 MB of entries: much more than the pipe holds (64 KiB).
+        let descendants: Vec<ProcessIdentity> = (1..=2_000)
+            .map(|step| ProcessIdentity {
+                pid: gone_id.pid,
+                started_at_us: gone_id.started_at_us + step,
+            })
+            .collect();
+        let started = Instant::now();
+        for index in 0..50 {
+            link.send(&WatchdogEntry::Started {
+                id: format!("entry-{index}"),
+                target: StopTarget {
+                    leader: gone_id,
+                    pgid: gone_id.pid,
+                    recorded_descendants: descendants.clone(),
+                },
+            });
+        }
+        for index in 0..50 {
+            link.send(&WatchdogEntry::Ended {
+                id: format!("entry-{index}"),
+            });
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "send blocked: {elapsed:?}"
+        );
+        unix_signal("-CONT");
+        drop(link);
+        // The writer writes the rest and closes the pipe: the watchdog ends.
+        assert_gone(&[watchdog], Duration::from_secs(20));
+    });
 }

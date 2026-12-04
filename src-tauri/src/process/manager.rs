@@ -2,20 +2,32 @@
 //! with the stop procedure (`docs/design.md`, section 4.5; PRD 5, "Process
 //! cleanup").
 //!
+//! The record of a child has three copies: the live entry of the manager, the
+//! entry of the watchdog, and the `child_processes` row. The code keeps these
+//! invariants on each path (design 4.5, "The invariants of the record"):
+//!
+//! - I1. A recorded descendant is stopped before its record goes, also when
+//!   the agent ended by itself. Before the core reaps the leader, its group
+//!   gets the signal too (through the handle that is not reaped).
+//! - I2. No signal goes to a process unless its identity (pid and start time,
+//!   or a child that is not reaped) was checked directly before. A group ID
+//!   alone is never an identity. The end of a row does not depend on the
+//!   future of the caller: it goes to a queue that a task writes, and the
+//!   heartbeat waits while the queue has an end that is not written.
+//! - I3. A sweep never acts on the rows of a core that is alive. The marker of
+//!   each row holds the identity of its core (`sweep::marker_for`).
+//!
 //! The record of a child:
 //!
-//! 1. Before the start: a `child_processes` row with a random marker. The
-//!    marker is also in `AICHATROOMS_CHILD_MARKER` of the child.
+//! 1. Before the start: a `child_processes` row with the marker. The marker
+//!    is also in `AICHATROOMS_CHILD_MARKER` of the child.
 //! 2. Directly after the start: the `Started` entry to the watchdog, then the
 //!    pid, the process group and the start time in the row.
 //! 3. Each 2 s while the child lives: its descendants, to the row and to the
 //!    watchdog. A descendant stays in the list while it lives, also when it
 //!    leaves the tree (its parent died).
-//! 4. When the child ends under the control of the core: `ended_at` with the
-//!    reason, and the `Ended` entry to the watchdog.
-//!
-//! A task writes the heartbeat time each 5 s. The sweep uses the heartbeat of
-//! the earlier core: the manager reads it one time, before its first write.
+//! 4. When the child ends: the stop of its recorded descendants (I1), then the
+//!    `Ended` entry to the watchdog and the end in the queue of the rows.
 //!
 //! The exit hooks (`install_exit_hooks`) are global to the process. The panic
 //! hook stops the children only for a panic that ends the process: a panic
@@ -23,7 +35,7 @@
 //! panic in a tokio task or on another thread does not end the process, so
 //! the hook does not stop the agents for it (`docs/design.md`, section 4.5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
@@ -33,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
-use super::platform::{self, IdentityCheck, ProcessIdentity};
+use super::platform::{self, IdentityCheck, ProcessIdentity, Signal};
 use super::stop::{Graceful, StopTarget, stop_tree};
 use super::sweep::{self, SweepReport};
 use super::watchdog::{self, WatchdogEntry, WatchdogLink};
@@ -42,12 +54,15 @@ use super::{
     ProcessSpawner, QUIT_GRACE,
 };
 use crate::model::{EndReason, UnixMillis};
-use crate::store::ProcessLog;
+use crate::store::{ProcessLog, StoreError};
 
 /// The interval of the descendant recorder.
 const DESCENDANT_INTERVAL: Duration = Duration::from_secs(2);
 /// The interval of the heartbeat.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// The interval at which `wait` looks for the exit of the leader before it
+/// reaps it.
+const EXIT_POLL: Duration = Duration::from_millis(50);
 /// The longest wait of an exit hook for the lock of the live children.
 const EXIT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
@@ -89,18 +104,24 @@ struct Inner {
     live: Mutex<HashMap<u64, Entry>>,
     next_key: AtomicU64,
     watchdog: Option<WatchdogLink>,
-    /// The last heartbeat of the earlier core, read before the first write.
-    previous_heartbeat: tokio::sync::OnceCell<Option<UnixMillis>>,
-    /// The rows of this manager. The sweep never touches them.
-    own_rows: Mutex<HashSet<String>>,
-    /// A spawn holds it from the marker row until the row is in `own_rows`.
-    /// The sweep holds it for its full run.
-    record_lock: tokio::sync::Mutex<()>,
+    /// The identity of this core, for the marker of each row (I3).
+    core: Option<ProcessIdentity>,
+    /// The runtime of the manager, for the writes of a drop on a thread with
+    /// no runtime.
+    runtime: Option<tokio::runtime::Handle>,
+    /// The ends that are not written to the rows yet, in order (I2).
+    ends: Mutex<Vec<(String, EndReason)>>,
+    /// One writer of `ends` at a time.
+    flush_lock: tokio::sync::Mutex<()>,
 }
 
 impl Inner {
     fn live(&self) -> MutexGuard<'_, HashMap<u64, Entry>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ends(&self) -> MutexGuard<'_, Vec<(String, EndReason)>> {
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The lock for an exit hook: it never waits for ever, also when the
@@ -125,27 +146,55 @@ impl Inner {
         }
     }
 
-    /// Removes the child from the live children and sends `Ended`.
-    fn forget(&self, key: u64, row: &str) {
-        self.live().remove(&key);
+    /// The end of a child, with no await: it removes the live entry (when
+    /// `key` is given), sends `Ended`, and puts the end in the queue of the
+    /// rows. The caller stopped the recorded descendants first (I1).
+    fn end(self: &Arc<Self>, key: Option<u64>, row: &str, reason: EndReason) {
+        if let Some(key) = key {
+            self.live().remove(&key);
+        }
         self.send(&WatchdogEntry::Ended { id: row.to_owned() });
+        self.ends().push((row.to_owned(), reason));
+        if let Some(runtime) = &self.runtime {
+            let inner = Arc::clone(self);
+            // A runtime that shut down drops the task. The heartbeat task
+            // of a later manager does not see this queue: the row then
+            // stays open, and the sweep of the next start closes it with
+            // identity-checked steps only.
+            runtime.spawn(async move {
+                inner.flush_ends().await;
+            });
+        }
     }
 
-    async fn previous_heartbeat(&self) -> Option<UnixMillis> {
-        *self
-            .previous_heartbeat
-            .get_or_init(|| async {
-                self.log.last_heartbeat().await.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot read the last heartbeat");
-                    None
-                })
-            })
-            .await
+    /// Writes the queued ends, in order. Returns `true` when the queue is
+    /// empty. Safe to cancel: an end leaves the queue only after its write.
+    async fn flush_ends(&self) -> bool {
+        let _flush = self.flush_lock.lock().await;
+        loop {
+            let Some(next) = self.ends().first().cloned() else {
+                return true;
+            };
+            match self.log.record_ended(&next.0, next.1).await {
+                Ok(()) => {}
+                Err(StoreError::NotFound(_)) => {
+                    tracing::warn!(row = %next.0, "the row of an end does not exist");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, row = %next.0, "cannot record the end of a child");
+                    return false;
+                }
+            }
+            let mut ends = self.ends();
+            if ends.first() == Some(&next) {
+                ends.remove(0);
+            }
+        }
     }
 
     /// The stop procedure for each live child, at the same time, on threads.
-    /// No async code and no database write.
-    fn stop_all_blocking(&self, grace: Duration) {
+    /// No async code and no database write (the ends go to the queue).
+    fn stop_all_blocking(self: &Arc<Self>, grace: Duration) {
         let Some(mut live) = self.live_for_exit() else {
             return;
         };
@@ -163,13 +212,12 @@ impl Inner {
             }
         });
         for entry in &entries {
-            self.send(&WatchdogEntry::Ended {
-                id: entry.row.clone(),
-            });
+            self.end(None, &entry.row, EndReason::Stopped);
         }
     }
 
-    /// One run of the descendant recorder.
+    /// One run of the descendant recorder. It reads the process list one
+    /// time for each run.
     async fn record_descendants(&self) {
         let snapshot: Vec<(u64, ProcessIdentity, Vec<ProcessIdentity>)> = self
             .live()
@@ -180,15 +228,16 @@ impl Inner {
             return;
         }
         let changed = tokio::task::spawn_blocking(move || {
+            let all = platform::all_processes();
             snapshot
                 .into_iter()
                 .filter_map(|(key, leader, old)| {
-                    let mut list = platform::descendants(&leader);
+                    let mut list = platform::descendants_in(&all, &leader);
                     let still_alive: Vec<ProcessIdentity> = old
                         .iter()
                         .filter(|recorded| {
                             !list.contains(recorded)
-                                && platform::check(recorded) == IdentityCheck::Same
+                                && all.iter().any(|process| process.identity() == **recorded)
                         })
                         .copied()
                         .collect();
@@ -262,23 +311,22 @@ impl ProcessManager {
     }
 
     fn build(log: ProcessLog, watchdog: Option<WatchdogLink>) -> Arc<Self> {
+        let runtime = tokio::runtime::Handle::try_current().ok();
         let inner = Arc::new(Inner {
             log,
             live: Mutex::default(),
             next_key: AtomicU64::new(1),
             watchdog,
-            previous_heartbeat: tokio::sync::OnceCell::new(),
-            own_rows: Mutex::default(),
-            record_lock: tokio::sync::Mutex::new(()),
+            core: platform::facts(std::process::id()).map(|facts| facts.identity()),
+            runtime: runtime.clone(),
+            ends: Mutex::default(),
+            flush_lock: tokio::sync::Mutex::new(()),
         });
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(heartbeat_task(Arc::downgrade(&inner)));
-                runtime.spawn(recorder_task(Arc::downgrade(&inner)));
-            }
-            Err(error) => {
-                tracing::warn!(%error, "no runtime: no heartbeat and no descendant recorder");
-            }
+        if let Some(runtime) = runtime {
+            runtime.spawn(heartbeat_task(Arc::downgrade(&inner)));
+            runtime.spawn(recorder_task(Arc::downgrade(&inner)));
+        } else {
+            tracing::warn!("no runtime: no heartbeat and no descendant recorder");
         }
         Arc::new(Self { inner })
     }
@@ -300,18 +348,10 @@ impl ProcessManager {
     }
 
     /// Startup, before the first agent starts: stops each child that an
-    /// earlier core left (the six steps of `sweep.rs`). It never touches a
-    /// child of this manager.
+    /// earlier core left (the steps of `sweep.rs`). It never touches a row of
+    /// a core that is alive, this core too (I3).
     pub async fn sweep(&self) -> SweepReport {
-        let _record = self.inner.record_lock.lock().await;
-        let heartbeat = self.inner.previous_heartbeat().await;
-        let skip = self
-            .inner
-            .own_rows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        sweep::sweep(&self.inner.log, heartbeat, &skip).await
+        sweep::sweep(&self.inner.log).await
     }
 
     /// Normal quit. The stop procedure for each live child, at the same time.
@@ -334,13 +374,7 @@ impl ProcessManager {
                     if let Err(error) = stopped {
                         tracing::warn!(%error, "a stop task failed");
                     }
-                    inner.send(&WatchdogEntry::Ended {
-                        id: entry.row.clone(),
-                    });
-                    if let Err(error) = inner.log.record_ended(&entry.row, EndReason::Stopped).await
-                    {
-                        tracing::warn!(%error, row = %entry.row, "cannot record the stop");
-                    }
+                    inner.end(None, &entry.row, EndReason::Stopped);
                 })
             })
             .collect();
@@ -349,6 +383,7 @@ impl ProcessManager {
                 tracing::warn!(%error, "a stop task failed");
             }
         }
+        self.inner.flush_ends().await;
     }
 
     /// Installs the panic hook and the handlers for SIGTERM, SIGINT and SIGHUP.
@@ -381,7 +416,7 @@ impl ProcessManager {
 
     /// For the panic hook: no async code, no database write. The stop
     /// procedure for each live child, at the same time, on threads. It sends
-    /// `Ended` for each child.
+    /// `Ended` for each child and puts the ends in the queue of the rows.
     pub fn stop_all_blocking(&self, grace: Duration) {
         self.inner.stop_all_blocking(grace);
     }
@@ -428,13 +463,20 @@ fn install_signal_thread() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("exit-signals".into())
-        .spawn(move || match platform::exit_signal_pipe() {
-            Ok(mut pipe) => {
-                let _ = ready_tx.send(Ok(()));
-                read_exit_signals(&mut pipe);
-            }
-            Err(error) => {
-                let _ = ready_tx.send(Err(error.to_string()));
+        .spawn(move || {
+            // The pipe gets close-on-exec in a second call: no spawn between.
+            let pipe = {
+                let _guard = watchdog::spawn_lock();
+                platform::exit_signal_pipe()
+            };
+            match pipe {
+                Ok(mut pipe) => {
+                    let _ = ready_tx.send(Ok(()));
+                    read_exit_signals(&mut pipe);
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.to_string()));
+                }
             }
         });
     if let Err(error) = spawned {
@@ -468,6 +510,8 @@ fn read_exit_signals(pipe: &mut std::fs::File) {
     }
 }
 
+/// Each 5 s: the queued ends first, then the heartbeat. While an end is not
+/// written, no later heartbeat is written (I2).
 async fn heartbeat_task(inner: Weak<Inner>) {
     let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -476,8 +520,10 @@ async fn heartbeat_task(inner: Weak<Inner>) {
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        // Keep the heartbeat of the earlier core for the sweep.
-        inner.previous_heartbeat().await;
+        if !inner.flush_ends().await {
+            tracing::warn!("an end of a child is not written: no heartbeat");
+            continue;
+        }
         if let Err(error) = inner.log.heartbeat(now_millis()).await {
             tracing::warn!(%error, "cannot write the heartbeat");
         }
@@ -504,29 +550,23 @@ fn now_millis() -> UnixMillis {
         })
 }
 
-/// A random marker for the variable [`CHILD_MARKER_VAR`]: 16 bytes as hex.
-fn new_marker() -> Result<String, ProcessError> {
+/// The marker of a new row: the identity of this core and 16 random bytes as
+/// hex. With no identity of the core, the marker has only the random part:
+/// a sweep then treats the core as alive and never touches the row.
+fn new_marker(core: Option<&ProcessIdentity>) -> Result<String, ProcessError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|error| ProcessError::Io(std::io::Error::other(error.to_string())))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let random: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(core.map_or_else(|| random.clone(), |core| sweep::marker_for(core, &random)))
 }
 
 #[async_trait]
 impl ProcessSpawner for ProcessManager {
     async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
         let inner = &self.inner;
-        let marker = new_marker()?;
-        let row = {
-            let _record = inner.record_lock.lock().await;
-            let row = inner.log.record_spawning(&spec.owner, &marker).await?;
-            inner
-                .own_rows
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(row.clone());
-            row
-        };
+        let marker = new_marker(inner.core.as_ref())?;
+        let row = inner.log.record_spawning(&spec.owner, &marker).await?;
 
         let mut command = tokio::process::Command::new(&spec.program);
         command
@@ -549,9 +589,8 @@ impl ProcessSpawner for ProcessManager {
         let mut child = match spawned {
             Ok(child) => child,
             Err(source) => {
-                if let Err(error) = inner.log.record_ended(&row, EndReason::Exited).await {
-                    tracing::warn!(%error, row = %row, "cannot close the row of a failed start");
-                }
+                inner.end(None, &row, EndReason::Exited);
+                inner.flush_ends().await;
                 return Err(ProcessError::Spawn {
                     program: spec.program.display().to_string(),
                     source,
@@ -640,8 +679,13 @@ impl ProcessSpawner for ProcessManager {
     }
 }
 
-/// The control of one started child. A drop of the control while the child
-/// lives runs the stop procedure with no graceful step.
+/// The control of one started child.
+///
+/// A drop of the control while the child is not reaped runs the stop
+/// procedure with no graceful step, on the thread of the drop (two reads of
+/// the process list: some milliseconds). Tokio then reaps the child. The end
+/// goes to the queue of the rows, which a task of the runtime of the manager
+/// writes, also for a drop on a thread with no runtime.
 pub struct ChildControl {
     child: tokio::process::Child,
     key: u64,
@@ -651,7 +695,9 @@ pub struct ChildControl {
     target: StopTarget,
     graceful: GracefulSignal,
     inner: Arc<Inner>,
-    /// Set when the child was reaped. After that, no signal goes to its pid.
+    /// Set when the end is complete: the child was reaped, its recorded
+    /// descendants got the stop, and the end is in the queue. After that, no
+    /// signal goes to its pid.
     exit: Option<ExitInfo>,
     /// Set when `stop` sent the first signal.
     stopping: bool,
@@ -674,12 +720,28 @@ impl ChildControl {
         self.target.leader.pid
     }
 
-    /// Waits until the child exits. Writes `ended_at` (reason `stopped` after
-    /// `stop`, else `exited`) and sends `Ended`. Safe to call again: it then
-    /// returns the same value.
+    /// Waits until the child exits. Before the reap, it stops the group of
+    /// the child through the handle (I1). Then it reaps the child, stops each
+    /// recorded descendant that is still alive, sends `Ended` and writes
+    /// `ended_at` (reason `stopped` after `stop`, else `exited`). Safe to
+    /// cancel at each await, and safe to call again: it then returns the same
+    /// value.
     pub async fn wait(&mut self) -> ExitInfo {
         if let Some(exit) = self.exit {
+            self.inner.flush_ends().await;
             return exit;
+        }
+        // The exit of the leader, before the reap. `facts` fails for a
+        // zombie, so `check` is `Same` exactly while the leader runs. A
+        // leader with no recorded start time is not polled: the reap is then
+        // the first sign of its exit.
+        let leader = self.target.leader;
+        if leader.started_at_us != 0 {
+            while platform::check(&leader) == IdentityCheck::Same {
+                tokio::time::sleep(EXIT_POLL).await;
+            }
+            // The child is not reaped: its group still has its ID.
+            platform::signal_unreaped_group(&self.child, Signal::Kill);
         }
         let info = match self.child.wait().await {
             Ok(status) => ExitInfo {
@@ -694,39 +756,45 @@ impl ChildControl {
                 }
             }
         };
-        self.exit = Some(info);
-        self.inner.forget(self.key, &self.row);
-        let reason = if self.stopping {
-            EndReason::Stopped
-        } else {
-            EndReason::Exited
-        };
-        if let Err(error) = self.inner.log.record_ended(&self.row, reason).await {
-            tracing::warn!(%error, row = %self.row, "cannot record the end of a child");
-        }
+        self.finish(info);
+        self.inner.flush_ends().await;
         info
     }
 
     /// The stop procedure with the graceful step. `grace` is the wait of step
-    /// 2. Safe to call more than one time. A child that already exited gets
-    /// no signal.
+    /// 2. Safe to call more than one time, and safe to cancel. A child that
+    /// already exited gets no signal: only its recorded descendants and,
+    /// before the reap, its group (I1).
     pub async fn stop(&mut self, grace: Duration) -> ExitInfo {
-        if self.exit.is_some() || matches!(self.child.try_wait(), Ok(Some(_))) {
-            return self.wait().await;
-        }
-        self.stopping = true;
-        let target = self.current_target();
-        let graceful = Graceful::Yes {
-            signal: self.graceful,
-            wait: grace,
-        };
-        if let Err(error) = tokio::task::spawn_blocking(move || stop_tree(&target, graceful)).await
-        {
-            tracing::warn!(%error, "the stop task failed");
-            // The child is not reaped, so its pid is still its own.
+        if self.exit.is_none() && self.target.leader.started_at_us == 0 {
+            // No start time was read at the start: only the handle, which is
+            // not reaped, identifies the child.
+            self.stopping = true;
+            platform::signal_unreaped_group(&self.child, Signal::Kill);
             if let Err(error) = self.child.start_kill() {
                 tracing::debug!(%error, "cannot kill the child");
             }
+        }
+        if self.exit.is_none() && platform::check(&self.target.leader) == IdentityCheck::Same {
+            self.stopping = true;
+            let target = self.current_target();
+            let graceful = Graceful::Yes {
+                signal: self.graceful,
+                wait: grace,
+            };
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || stop_tree(&target, graceful)).await
+            {
+                tracing::warn!(%error, "the stop task failed");
+                // The child is not reaped, so its pid is still its own.
+                if let Err(error) = self.child.start_kill() {
+                    tracing::debug!(%error, "cannot kill the child");
+                }
+            }
+            // A member of the group that started while the leader ended in
+            // the graceful step (the group signal of step 3 needs a live
+            // leader).
+            platform::signal_unreaped_group(&self.child, Signal::Kill);
         }
         self.wait().await
     }
@@ -738,6 +806,22 @@ impl ChildControl {
             .get(&self.key)
             .map_or_else(|| self.target.clone(), Entry::target)
     }
+
+    /// The end after the reap, with no await: the recorded descendants get
+    /// `SIGKILL` (each after its own check; the leader is reaped, so no group
+    /// signal), then the record goes (I1).
+    fn finish(&mut self, info: ExitInfo) {
+        for descendant in &self.current_target().recorded_descendants {
+            platform::signal(descendant, Signal::Kill);
+        }
+        let reason = if self.stopping {
+            EndReason::Stopped
+        } else {
+            EndReason::Exited
+        };
+        self.inner.end(Some(self.key), &self.row, reason);
+        self.exit = Some(info);
+    }
 }
 
 impl Drop for ChildControl {
@@ -745,23 +829,17 @@ impl Drop for ChildControl {
         if self.exit.is_some() {
             return;
         }
-        // A failed `try_wait` is never taken for an exit.
-        let reason = if matches!(self.child.try_wait(), Ok(Some(_))) {
+        // The child is not reaped: its pid, and its group while it is a
+        // zombie, are still its own.
+        let ended_before = platform::check(&self.target.leader) != IdentityCheck::Same;
+        stop_tree(&self.current_target(), Graceful::No);
+        platform::signal_unreaped_group(&self.child, Signal::Kill);
+        let reason = if ended_before && !self.stopping {
             EndReason::Exited
         } else {
-            stop_tree(&self.current_target(), Graceful::No);
             EndReason::Stopped
         };
-        self.inner.forget(self.key, &self.row);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let log = self.inner.log.clone();
-            let row = self.row.clone();
-            runtime.spawn(async move {
-                if let Err(error) = log.record_ended(&row, reason).await {
-                    tracing::warn!(%error, row = %row, "cannot record the end of a child");
-                }
-            });
-        }
+        self.inner.end(Some(self.key), &self.row, reason);
     }
 }
 

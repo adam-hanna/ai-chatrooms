@@ -3,28 +3,34 @@
 //! `ended_at`. It is the last line of the cleanup: it runs when the watchdog
 //! also died.
 //!
-//! For each open row:
+//! First the core check (invariant I3): the marker of each row holds the
+//! identity of the core that wrote it ([`marker_for`]). The sweep acts on a
+//! row only when that core is gone (or its pid has another start time). A
+//! row of a core that is alive (also the sweeping core itself, or a second
+//! instance on the same data directory), or of a core that the sweep cannot
+//! identify, stays as it is.
+//!
+//! Then, for each row of a dead core:
 //!
 //! 1. `check` the recorded pid and start time.
 //! 2. `Reused`: send no signal to the pid and none to the group.
-//! 3. `Same`: `stop_tree` with `Graceful::No`.
-//! 4. `Gone`: kill each live process whose group is the recorded group and
-//!    whose start time is not after the last heartbeat of the earlier core.
+//! 3. `Same`: the stop procedure with `Graceful::No`.
+//! 4. `Gone`: no group signal. A group ID alone is not an identity
+//!    (invariant I2): a member of the group that is not a recorded descendant
+//!    stays alive, and the sweep logs it. A survivor is better than a signal
+//!    to a process of another program.
 //! 5. In each case, kill each recorded descendant that passes its own check.
 //! 6. Write `ended_at` with the reason `swept`.
 //!
-//! The sweep reads only the rows of the app database, and each signal
-//! follows an identity check. Step 4 runs only when the recorded process led
-//! the recorded group, when a heartbeat exists, and never for the group of
-//! the core. A group ID stays with its group while one member lives, so a
-//! live process of that group that started before the heartbeat is a member
-//! of the group of the agent.
+//! Steps 1 to 5 are one call of `stop_tree` with `Graceful::No`: each of its
+//! signals follows an identity check. The sweep reads only the rows of the
+//! app database.
 
-use std::collections::HashSet;
+use std::fmt::Write as _;
 
-use super::platform::{self, IdentityCheck, ProcessIdentity, Signal};
+use super::platform::{self, IdentityCheck, ProcessIdentity};
 use super::stop::{Graceful, StopTarget, stop_tree};
-use crate::model::{EndReason, UnixMillis};
+use crate::model::EndReason;
 use crate::store::{ChildRow, ProcessLog};
 
 /// What the sweep did.
@@ -37,6 +43,9 @@ pub struct SweepReport {
     pub gone: u32,
     /// Recorded pids that another process has now. They got no signal.
     pub reused_pid: u32,
+    /// Rows of a core that is alive, or that the sweep cannot identify. The
+    /// sweep did not touch them (invariant I3).
+    pub alive_core: u32,
 }
 
 impl SweepReport {
@@ -44,16 +53,41 @@ impl SweepReport {
         self.killed += other.killed;
         self.gone += other.gone;
         self.reused_pid += other.reused_pid;
+        self.alive_core += other.alive_core;
     }
 }
 
-/// Runs the sweep on each open row that is not in `skip` (the rows of the
-/// running core). `heartbeat` is the last heartbeat of the earlier core.
-pub(super) async fn sweep(
-    log: &ProcessLog,
-    heartbeat: Option<UnixMillis>,
-    skip: &HashSet<String>,
-) -> SweepReport {
+/// The marker of a child row: `<core pid>.<core start time µs>.<random>`.
+/// The marker is also in the environment of the child. The store has no
+/// column for the core, so the marker carries it.
+pub fn marker_for(core: &ProcessIdentity, random: &str) -> String {
+    let mut marker = String::new();
+    let _ = write!(marker, "{}.{}.{random}", core.pid, core.started_at_us);
+    marker
+}
+
+/// The core of a marker of [`marker_for`]. `None` for any other text.
+pub fn core_of_marker(marker: &str) -> Option<ProcessIdentity> {
+    let mut parts = marker.splitn(3, '.');
+    let pid = parts.next()?.parse().ok()?;
+    let started_at_us = parts.next()?.parse().ok()?;
+    parts.next().filter(|random| !random.is_empty())?;
+    Some(ProcessIdentity { pid, started_at_us })
+}
+
+/// Tells if the core that wrote the row is dead. A core that cannot be
+/// identified counts as alive.
+fn core_is_dead(row: &ChildRow) -> bool {
+    core_of_marker(&row.marker).is_some_and(|core| {
+        matches!(
+            platform::check(&core),
+            IdentityCheck::Gone | IdentityCheck::Reused
+        )
+    })
+}
+
+/// Runs the sweep on each open row of a core that is dead.
+pub(super) async fn sweep(log: &ProcessLog) -> SweepReport {
     let rows = match log.open_children().await {
         Ok(rows) => rows,
         Err(error) => {
@@ -61,30 +95,40 @@ pub(super) async fn sweep(
             return SweepReport::default();
         }
     };
-    let heartbeat_us = heartbeat.and_then(|millis| millis.checked_mul(1_000));
     let mut report = SweepReport::default();
-    for row in rows.into_iter().filter(|row| !skip.contains(&row.id)) {
+    for row in rows {
         let id = row.id.clone();
-        let result = tokio::task::spawn_blocking(move || sweep_row(&row, heartbeat_us)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            if core_is_dead(&row) {
+                Some(sweep_row(&row))
+            } else {
+                None
+            }
+        })
+        .await;
         match result {
-            Ok(row_report) => {
+            Ok(Some(row_report)) => {
                 tracing::info!(row = %id, ?row_report, "startup sweep");
                 report.add(row_report);
+                // A row that cannot be closed gets the same identity-checked
+                // steps at the next sweep. That is safe.
+                if let Err(error) = log.record_ended(&id, EndReason::Swept).await {
+                    tracing::warn!(%error, row = %id, "cannot close a swept row");
+                }
+            }
+            Ok(None) => {
+                tracing::info!(row = %id, "startup sweep: the core of the row is alive or unknown");
+                report.alive_core += 1;
             }
             Err(error) => tracing::warn!(%error, row = %id, "a sweep task failed"),
-        }
-        if let Err(error) = log.record_ended(&id, EndReason::Swept).await {
-            tracing::warn!(%error, row = %id, "cannot close a swept row");
         }
     }
     report
 }
 
-/// Steps 1 to 5 for one row. Blocking. `heartbeat_us` is the last heartbeat
-/// in microseconds since the Unix epoch.
-pub(super) fn sweep_row(row: &ChildRow, heartbeat_us: Option<i64>) -> SweepReport {
+/// Steps 1 to 5 for one row of a dead core. Blocking.
+pub(super) fn sweep_row(row: &ChildRow) -> SweepReport {
     let mut report = SweepReport::default();
-    let mut killed: HashSet<ProcessIdentity> = HashSet::new();
     let (Some(pid), Some(started_at_us)) = (row.pid, row.started_at_us) else {
         // The core died between the marker and the start. Without a pid
         // nothing links a process to the row.
@@ -93,50 +137,37 @@ pub(super) fn sweep_row(row: &ChildRow, heartbeat_us: Option<i64>) -> SweepRepor
     };
     let leader = ProcessIdentity { pid, started_at_us };
     let pgid = row.pgid.unwrap_or(pid);
-    match platform::check(&leader) {
-        // Step 2.
+    let state = platform::check(&leader);
+    match state {
+        IdentityCheck::Same => {}
+        IdentityCheck::Gone => report.gone = 1,
         IdentityCheck::Reused => report.reused_pid = 1,
-        // Step 3. `stop_tree` also does step 5 for this case.
-        IdentityCheck::Same => {
-            let stopped = stop_tree(
-                &StopTarget {
-                    leader,
-                    pgid,
-                    recorded_descendants: row.descendants.clone(),
-                },
-                Graceful::No,
+    }
+    if state == IdentityCheck::Gone && pgid == pid {
+        let unidentified = platform::all_processes()
+            .into_iter()
+            .filter(|process| {
+                process.pgid == pgid && !row.descendants.contains(&process.identity())
+            })
+            .count();
+        if unidentified > 0 {
+            tracing::warn!(
+                row = %row.id,
+                pgid,
+                unidentified,
+                "processes of the group of a dead agent stay alive: they are not identified"
             );
-            report.killed = stopped.killed;
-            return report;
-        }
-        // Step 4.
-        IdentityCheck::Gone => {
-            report.gone = 1;
-            if let Some(bound) = heartbeat_us
-                && pgid == pid
-                && pgid > 1
-                && !platform::is_own_process_group(pgid)
-            {
-                for process in platform::all_processes() {
-                    let before = platform::started_at_unix_us(process.started_at_us)
-                        .is_some_and(|start| start <= bound);
-                    if process.pgid == pgid
-                        && before
-                        && platform::signal(&process.identity(), Signal::Kill)
-                    {
-                        killed.insert(process.identity());
-                    }
-                }
-            }
         }
     }
-    // Step 5.
-    for descendant in &row.descendants {
-        if !killed.contains(descendant) && platform::signal(descendant, Signal::Kill) {
-            killed.insert(*descendant);
-        }
-    }
-    report.killed = u32::try_from(killed.len()).unwrap_or(u32::MAX);
+    let stopped = stop_tree(
+        &StopTarget {
+            leader,
+            pgid,
+            recorded_descendants: row.descendants.clone(),
+        },
+        Graceful::No,
+    );
+    report.killed = stopped.killed;
     report
 }
 
@@ -161,8 +192,39 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_carries_the_core() {
+        let core = ProcessIdentity {
+            pid: 42,
+            started_at_us: 1_700_000_000_123_456,
+        };
+        let marker = marker_for(&core, "00ff");
+        assert_eq!(core_of_marker(&marker), Some(core));
+        for other in ["", "k", "42", "42.7", "42.7.", "x.7.ab", "42.y.ab"] {
+            assert_eq!(core_of_marker(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_row_of_this_core_or_of_an_unknown_core_is_not_for_the_sweep() {
+        let me = platform::facts(std::process::id()).unwrap().identity();
+        let mut own = row(None, None);
+        own.marker = marker_for(&me, "ab");
+        assert!(!core_is_dead(&own));
+        assert!(!core_is_dead(&row(None, None)));
+        let mut dead = row(None, None);
+        dead.marker = marker_for(
+            &ProcessIdentity {
+                started_at_us: me.started_at_us + 1,
+                ..me
+            },
+            "ab",
+        );
+        assert!(core_is_dead(&dead));
+    }
+
+    #[test]
     fn a_row_with_no_pid_counts_as_gone() {
-        let report = sweep_row(&row(None, None), Some(i64::MAX));
+        let report = sweep_row(&row(None, None));
         assert_eq!(
             report,
             SweepReport {
@@ -178,7 +240,7 @@ mod tests {
         let mut row = row(Some(me.pid), Some(me.started_at_us + 1));
         // The group of the test process, as a recorded group.
         row.pgid = Some(me.pgid);
-        let report = sweep_row(&row, Some(i64::MAX));
+        let report = sweep_row(&row);
         assert_eq!(
             report,
             SweepReport {

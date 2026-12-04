@@ -16,9 +16,19 @@
 //! `platform.rs`. A process that is gone, or whose pid another process has
 //! now, gets no signal.
 //!
-//! Limit: a process that the tree starts in the few milliseconds between the
+//! The group signal needs the identity of the leader (`platform::signal_group`).
+//! When the leader is not alive, only the identities of step 1 (the tree and
+//! the recorded descendants) get a signal: a group ID alone is never an
+//! identity. A caller that holds the child and did not reap it
+//! (`ChildControl`) also signals the group through the handle
+//! (`platform::signal_unreaped_group`), for example when the leader ended in
+//! the graceful step.
+//!
+//! Limits: a process that the tree starts in the few milliseconds between the
 //! read of the tree and the kill of its parent is not in the list. Its parent
 //! is then pid 1 (or a subreaper on Linux), so nothing links it to the agent.
+//! A process that left both the tree and the group (a new session) before the
+//! recorder saw it is also not in the list.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};

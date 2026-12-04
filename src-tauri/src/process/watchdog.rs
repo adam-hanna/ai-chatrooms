@@ -10,15 +10,15 @@
 //! [`Graceful::No`] for each open entry and exits.
 //!
 //! When the watchdog dies before the core, the link starts a new one and
-//! sends it each open entry again. The link keeps a copy of the open entries
-//! for this.
+//! sends it each open entry again. The link keeps the open entries for this.
+//! A writer thread writes the entries, so the core never blocks on the pipe.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -126,8 +126,16 @@ pub enum WatchdogEntry {
     },
 }
 
-/// The write end of the pipe to the watchdog. When the link is dropped, the
-/// pipe closes, and the watchdog stops each entry that is still open.
+/// The link from the core to the watchdog. When the link is dropped, the
+/// pipe closes after the last entries, and the watchdog stops each entry that
+/// is still open.
+///
+/// [`WatchdogLink::send`] never blocks on the pipe. It changes the wanted
+/// state (the open entries) and wakes the writer thread. The writer writes the
+/// difference between the entries that the watchdog has and the wanted state.
+/// Thus a watchdog that does not read (stopped by a debugger, `SIGSTOP`)
+/// blocks only the writer thread, the memory stays one entry for each open
+/// child, and a new watchdog after a restart gets the full state.
 pub struct WatchdogLink {
     shared: Arc<Shared>,
 }
@@ -135,46 +143,29 @@ pub struct WatchdogLink {
 struct Shared {
     app_executable: PathBuf,
     state: Mutex<State>,
+    /// The writer waits on it for a change of the state.
+    wake: Condvar,
 }
 
 #[derive(Default)]
 struct State {
-    /// `None` while no watchdog runs.
-    stdin: Option<ChildStdin>,
-    pid: Option<u32>,
-    /// A copy of the open entries, to send to a new watchdog.
+    /// The wanted state: each open entry.
     open: BTreeMap<String, StopTarget>,
-    /// The link was dropped. The monitor does not start a new watchdog.
+    /// The write end of the pipe of the watchdog that runs now. `None` while
+    /// no watchdog runs, and after a failed write.
+    pipe: Option<Arc<ChildStdin>>,
+    /// One more for each new watchdog. The writer then writes the full state
+    /// again.
+    generation: u64,
+    pid: Option<u32>,
+    /// The link was dropped. The writer writes the last changes, closes the
+    /// pipe and ends. The monitor does not start a new watchdog.
     closing: bool,
 }
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl State {
-    /// Writes one entry. A failed write closes the pipe: the monitor then
-    /// sees the exit of the watchdog and starts a new one.
-    fn write(&mut self, entry: &WatchdogEntry) {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return;
-        };
-        let line = match serde_json::to_vec(entry) {
-            Ok(mut line) => {
-                line.push(b'\n');
-                line
-            }
-            Err(error) => {
-                tracing::warn!(%error, "cannot encode a watchdog entry");
-                return;
-            }
-        };
-        if let Err(error) = stdin.write_all(&line) {
-            tracing::warn!(%error, "cannot write to the watchdog");
-            self.stdin = None;
-        }
     }
 }
 
@@ -190,42 +181,49 @@ impl std::fmt::Debug for WatchdogLink {
 
 impl WatchdogLink {
     /// Starts the watchdog process: `app_executable --watchdog`, in a session
-    /// of its own, with a pipe as its stdin. A thread of the link waits for
-    /// the watchdog. If it dies while the link lives, the thread starts a new
-    /// one and sends it each open entry again.
+    /// of its own, with a pipe as its stdin. A monitor thread waits for the
+    /// watchdog and starts a new one if it dies while the link lives. A writer
+    /// thread writes the entries.
     ///
     /// # Errors
     ///
     /// Returns [`ProcessError::Spawn`] when the watchdog does not start, and
-    /// [`ProcessError::Io`] when the thread cannot start.
+    /// [`ProcessError::Io`] when a thread cannot start.
     pub fn start(app_executable: &Path) -> Result<Self, ProcessError> {
         let (child, stdin) = spawn_watchdog(app_executable)?;
         let shared = Arc::new(Shared {
             app_executable: app_executable.to_path_buf(),
             state: Mutex::new(State {
-                stdin: Some(stdin),
+                pipe: Some(Arc::new(stdin)),
+                generation: 1,
                 pid: Some(child.id()),
                 ..State::default()
             }),
+            wake: Condvar::new(),
         });
+        let link = Self {
+            shared: Arc::clone(&shared),
+        };
+        let writer_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("watchdog-writer".into())
+            .spawn(move || write_entries(&writer_shared))
+            .map_err(ProcessError::Io)?;
         let monitor_shared = Arc::clone(&shared);
-        let spawned = std::thread::Builder::new()
+        // On an error here, `link` is dropped: the writer closes the pipe and
+        // the new watchdog, which has no entry, exits.
+        std::thread::Builder::new()
             .name("watchdog-monitor".into())
-            .spawn(move || monitor(&monitor_shared, child));
-        if let Err(error) = spawned {
-            // Closing the pipe ends the new watchdog, which has no entry.
-            shared.state().stdin = None;
-            return Err(ProcessError::Io(error));
-        }
-        Ok(Self { shared })
+            .spawn(move || monitor(&monitor_shared, child))
+            .map_err(ProcessError::Io)?;
+        Ok(link)
     }
 
-    /// Writes one entry. A failed write is logged. It never blocks for long:
-    /// the watchdog reads all the time.
+    /// Changes the wanted state for one entry and wakes the writer. It never
+    /// blocks on the pipe.
     pub fn send(&self, entry: &WatchdogEntry) {
-        let mut state = self.shared.state();
-        apply(&mut state.open, entry.clone());
-        state.write(entry);
+        apply(&mut self.shared.state().open, entry.clone());
+        self.shared.wake.notify_all();
     }
 
     /// The pid of the watchdog process that runs now, if one runs.
@@ -236,10 +234,94 @@ impl WatchdogLink {
 
 impl Drop for WatchdogLink {
     fn drop(&mut self) {
-        let mut state = self.shared.state();
-        state.closing = true;
-        // End of file for the watchdog. The monitor thread reaps it.
-        state.stdin = None;
+        self.shared.state().closing = true;
+        self.shared.wake.notify_all();
+    }
+}
+
+/// The entries that change what the watchdog has (`written`) into the wanted
+/// state (`open`).
+fn difference(
+    written: &BTreeMap<String, StopTarget>,
+    open: &BTreeMap<String, StopTarget>,
+) -> Vec<WatchdogEntry> {
+    let mut entries: Vec<WatchdogEntry> = written
+        .keys()
+        .filter(|id| !open.contains_key(*id))
+        .map(|id| WatchdogEntry::Ended { id: id.clone() })
+        .collect();
+    for (id, target) in open {
+        match written.get(id) {
+            Some(old) if old == target => {}
+            Some(old) if old.leader == target.leader && old.pgid == target.pgid => {
+                entries.push(WatchdogEntry::Descendants {
+                    id: id.clone(),
+                    descendants: target.recorded_descendants.clone(),
+                });
+            }
+            _ => entries.push(WatchdogEntry::Started {
+                id: id.clone(),
+                target: target.clone(),
+            }),
+        }
+    }
+    entries
+}
+
+/// Writes one entry as one JSON line.
+fn write_entry(mut pipe: &ChildStdin, entry: &WatchdogEntry) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    pipe.write_all(&line)
+}
+
+/// The writer thread. It writes outside the lock, so `send` never waits for
+/// the pipe.
+fn write_entries(shared: &Shared) {
+    let mut written: BTreeMap<String, StopTarget> = BTreeMap::new();
+    let mut written_generation = 0;
+    loop {
+        let (pipe, entries, last) = {
+            let mut state = shared.state();
+            loop {
+                if state.generation != written_generation {
+                    written.clear();
+                    written_generation = state.generation;
+                }
+                let entries = difference(&written, &state.open);
+                if state.closing {
+                    // The last changes, then the end of file.
+                    break (state.pipe.take(), entries, true);
+                }
+                if let Some(pipe) = &state.pipe
+                    && !entries.is_empty()
+                {
+                    break (Some(Arc::clone(pipe)), entries, false);
+                }
+                state = shared
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        if let Some(pipe) = &pipe {
+            for entry in entries {
+                if let Err(error) = write_entry(pipe, &entry) {
+                    tracing::warn!(%error, "cannot write to the watchdog");
+                    // The monitor sees the exit and starts a new watchdog.
+                    let mut state = shared.state();
+                    if state.generation == written_generation {
+                        state.pipe = None;
+                    }
+                    break;
+                }
+                apply(&mut written, entry);
+            }
+        }
+        if last {
+            // Dropping `pipe` closes the write end: end of file.
+            return;
+        }
     }
 }
 
@@ -281,8 +363,8 @@ fn spawn_watchdog(
     }
 }
 
-/// The thread of the link: it waits for the watchdog and starts a new one
-/// when it dies while the link lives.
+/// The monitor thread: it waits for the watchdog and starts a new one when it
+/// dies while the link lives. The writer then sends the full state to it.
 fn monitor(shared: &Shared, mut child: std::process::Child) {
     let mut delay = RESTART_DELAY;
     let mut started = Instant::now();
@@ -290,7 +372,7 @@ fn monitor(shared: &Shared, mut child: std::process::Child) {
         let status = child.wait();
         {
             let mut state = shared.state();
-            state.stdin = None;
+            state.pipe = None;
             state.pid = None;
             if state.closing {
                 return;
@@ -313,19 +395,10 @@ fn monitor(shared: &Shared, mut child: std::process::Child) {
                 Ok((new_child, stdin)) => {
                     let mut state = shared.state();
                     if !state.closing {
-                        state.stdin = Some(stdin);
+                        state.pipe = Some(Arc::new(stdin));
                         state.pid = Some(new_child.id());
-                        let entries: Vec<WatchdogEntry> = state
-                            .open
-                            .iter()
-                            .map(|(id, target)| WatchdogEntry::Started {
-                                id: id.clone(),
-                                target: target.clone(),
-                            })
-                            .collect();
-                        for entry in &entries {
-                            state.write(entry);
-                        }
+                        state.generation += 1;
+                        shared.wake.notify_all();
                     }
                     // When the link closed meanwhile, `stdin` is dropped
                     // here, the new watchdog gets end of file with no entry,
@@ -423,6 +496,51 @@ mod tests {
         let b = &open["b"];
         assert_eq!(b.leader.pid, 8);
         assert_eq!(b.recorded_descendants, descendants);
+    }
+
+    #[test]
+    fn the_writer_writes_only_the_difference() {
+        let mut written = BTreeMap::new();
+        let mut open = BTreeMap::new();
+        open.insert("a".to_owned(), target(7));
+        open.insert("b".to_owned(), target(8));
+        let first = difference(&written, &open);
+        assert_eq!(first.len(), 2);
+        for entry in first {
+            apply(&mut written, entry);
+        }
+        assert_eq!(written, open);
+        assert!(difference(&written, &open).is_empty());
+
+        // New descendants of `b`, `a` ended, `c` started.
+        let descendants = vec![ProcessIdentity {
+            pid: 9,
+            started_at_us: 3,
+        }];
+        if let Some(b) = open.get_mut("b") {
+            b.recorded_descendants.clone_from(&descendants);
+        }
+        open.remove("a");
+        open.insert("c".to_owned(), target(10));
+        let second = difference(&written, &open);
+        assert_eq!(
+            second,
+            vec![
+                WatchdogEntry::Ended { id: "a".into() },
+                WatchdogEntry::Descendants {
+                    id: "b".into(),
+                    descendants,
+                },
+                WatchdogEntry::Started {
+                    id: "c".into(),
+                    target: target(10),
+                },
+            ]
+        );
+        for entry in second {
+            apply(&mut written, entry);
+        }
+        assert_eq!(written, open);
     }
 
     #[test]
