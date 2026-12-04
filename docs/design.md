@@ -59,7 +59,8 @@ src/
 Hard rules:
 
 - The strings `claude` and `codex` do not occur in `hub/`, `supervisor/`, `bus_mcp/`, `store/` or `model/`. A provider is a `ProviderId` value that comes from the database or from a `ProviderDescriptor`. The test `tests/architecture.rs` reads the source files and fails on a hit.
-- `unsafe` and `cfg(target_os)` are permitted only in `process/platform.rs`, with `#[allow(unsafe_code)]` on each function. The crate lint changes from `forbid` to `deny`.
+- Platform-specific code is permitted only in `process/platform.rs`: `unsafe` (with `#[allow(unsafe_code)]` on each function), `target_os`, `target_family`, `target_vendor`, a `cfg` with `unix` or `windows`, and the paths `os::unix` and `os::windows`. The crate lint changes from `forbid` to `deny`. `tests/architecture.rs` reads the code with no comment and no string, and fails on a hit.
+- The test seams of `cli_env` (`ProviderOptions::for_fake_providers`, `check_cli: false`) occur in `src/` only in `cli_env/` and in test code. `tests/architecture.rs` checks it, so the app always runs the CLI checks.
 - No `sqlx::query!` macro. Use `sqlx::query` and `sqlx::query_as` with hand-written row mapping. The build needs no database.
 
 ## 2. Shared types
@@ -334,7 +335,7 @@ SQLite has one writer at a time. The store makes this structural:
 - `Store` has two pools. The **write pool** has one connection. The **read pool** has four. A write never gets `SQLITE_BUSY`.
 - Each write to `rooms`, `members`, `messages` and `deliveries` is a method of `HubWriter`. `Store::take_hub_writer` returns the value one time. A second call returns `StoreError::HubWriterTaken`. `HubWriter` is not `Clone`, and each method takes `&mut self`. Only the hub task holds it.
 - `SupervisorStore` and `ProcessLog` are `Clone`. They write only their own tables.
-- `tests/architecture.rs` fails if an `INSERT`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`.
+- `tests/architecture.rs` fails if an `INSERT`, `REPLACE`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`. SQL is text, so it reads each string literal as the compiler decodes it (a `\` at the end of a line joins the lines), with SQL comments removed, and it finds a statement at the start of a string, after `;`, or after the `)` of a `WITH` clause. It also finds a quoted table name, a `main.` prefix and an alias before `SET`. Do not build the SQL of a hub write from pieces outside `store/hub.rs`: the check cannot see that.
 
 ### 3.3 The store API
 
@@ -600,7 +601,7 @@ pub fn spawn_supervisor(rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: Su
     -> JoinHandle<()>;                                                   // supervisor/manager.rs
 ```
 
-The **manager** owns a map from `MemberId` to the inbox of a member actor. It starts an actor on `MemberAdded`, and at startup for each agent member of a running room. The command channel is unbounded because each command is a small signal and the hub must never wait for it. The manager sends a `Wake` to a member inbox with `try_send`: a full inbox already holds a wake.
+The **manager** owns a map from `MemberId` to the inbox of a member actor. It keeps the task of each member actor in a `tokio::task::JoinSet` that is a part of the manager task, so that an abort of the manager task (`Core::abort`) also aborts each actor. No actor task is started with a plain `tokio::spawn` that nobody owns. It starts an actor on `MemberAdded`, and at startup for each agent member of a running room. The command channel is unbounded because each command is a small signal and the hub must never wait for it. The manager sends a `Wake` to a member inbox with `try_send`: a full inbox already holds a wake.
 
 A **member actor** owns one `Box<dyn AgentDriver>`, the receiver of its events, and its state machine. It is the only code that calls that driver. Its loop is a `select!` over the inbox and the driver events.
 
@@ -704,7 +705,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
 
-**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. `Core::start_with(CoreConfig)` takes the data directory, the driver factories and the event sink, so that a test gives fake providers. `Core::from_parts(CoreParts)` builds a core from handles, for tests of the commands: `CoreParts::new(name, version, store, hub, supervisors, providers, events)`, then `with_bus`, `with_processes` and `with_task` (the struct is `non_exhaustive`, so a later part needs a default and breaks no test). `CoreState::set_ready(core)` makes the core of a test the core of the Tauri commands. `Core::abort()` aborts each task of the core with no shutdown step: the test equivalent of a kill. `CoreConfig` carries the `ProviderOptions` of section 6, and a test uses `ProcessManager::without_watchdog`. A step that fails stops the startup, but steps 4 and 5 only set a status.
+**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. `Core::start_with(CoreConfig)` takes the data directory, the driver factories and the event sink, so that a test gives fake providers. `Core::from_parts(CoreParts)` builds a core from handles, for tests of the commands: `CoreParts::new(name, version, store, hub, supervisors, providers, events)`, then `with_bus`, `with_processes` and `with_task` (the struct is `non_exhaustive`, so a later part needs a default and breaks no test). `CoreState::set_ready(core)` makes the core of a test the core of the Tauri commands. `Core::abort().await` is the test equivalent of a kill: it aborts each task of `CoreParts::tasks` (#74 gives the hub task and the supervisor manager task with `with_task`), returns when each one has stopped, and then calls `BusServer::stop`. The member actors stop with the manager (section 4.2). Child processes stay: after a real kill the watchdog and the sweep stop them (section 4.5). Thus after `abort` no task of that core runs, and a URL of its bus gets no answer: no connection, as after a real kill. `CoreConfig` carries the `ProviderOptions` of section 6, and a test uses `ProcessManager::without_watchdog`. A step that fails stops the startup, but steps 4 and 5 only set a status.
 
 1. Open the store and run the migrations.
 2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
@@ -882,6 +883,8 @@ pub struct BusServer { /* TokenTable, HubHandle, Store */ }
 impl BusServer {
     pub async fn start(hub: HubHandle, store: Store) -> Result<Arc<Self>, BusError>;
     pub fn port(&self) -> u16;
+    /// Ends the serve task. After it, a URL of this server gets no connection.
+    /// A drop of the last `Arc` also ends the serve task. Safe to call two times.
     pub async fn stop(&self);
     /// The tool logic with no HTTP. Tests and FakeDriver use it.
     pub async fn call(&self, member: &MemberRef, tool: &str, args: serde_json::Value) -> ToolOutcome;
@@ -1053,7 +1056,7 @@ Rules:
 - **Discovery order.** (1) The environment variable `AICHATROOMS_CLI_<EXECUTABLE NAME IN UPPER CASE>`. (2) The setting `cli.path.<provider id>` in `app_meta`. M1 has no UI for it. (3) The `PATH` of the probe. (4) `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A path from (1) or (2) that does not exist is `ConfiguredPathMissing`. It is not a fall-through. A directory and a file that is not executable are not hits. The core starts each CLI by its full path.
 - **Flag check.** Run the CLI with `help_args`. Each flag of `required_flags` must be in the output, except those in `undeclared_flags`. A missing flag makes the provider not usable. A descriptor with no `required_flags` skips the check.
 - **Credential state.** `DriverFactory::credential_state`, with the agent environment. `ready` returns the provider only for `Subscription` (interim rule, section 2.2). `ready` runs the credential check again at each call, so that Retry after a login works with no refresh.
-- **Test seams.** A test never changes the environment of its own process (`std::env::set_var` is `unsafe`). It gives `ProbeOptions` to the probe and `ProviderOptions` to the service. With `check_cli: false` a test runs no child process, so it can use `tokio::time::pause`.
+- **Test seams.** A test never changes the environment of its own process (`std::env::set_var` is `unsafe`). It gives `ProbeOptions` to the probe and `ProviderOptions` to the service. With `check_cli: false` a test runs no child process, so it can use `tokio::time::pause`. Code outside `cli_env/` and outside tests never uses `for_fake_providers` or `check_cli: false` (`tests/architecture.rs`).
 - **Never log** a value of the environment. Log the shell, the count and the time.
 - **Working directory.** The app runs in `/` when Finder starts it. Each path in the core is absolute, and each child gets an explicit `cwd`.
 
@@ -1230,7 +1233,9 @@ impl FakeControl {
     pub fn exit(&self, member: &MemberId, code: Option<i32>) -> bool;
     pub fn members(&self) -> Vec<MemberId>;        // in the order of their first `create`
     /// Each break of the driver contract: a prompt in a running turn, a call
-    /// after `Exited` or `shutdown`, a call other than `shutdown` after a dropped
+    /// after a call returned `DriverError::Exited` (a call before the supervisor
+    /// can read `Exited` is correct), a call after `shutdown`, a call other than
+    /// `shutdown` after a dropped
     /// call future, a script error. A test checks that the list is empty.
     pub fn violations(&self) -> Vec<String>;
 }
@@ -1275,7 +1280,7 @@ A `Send` or `Tool` step sends `ToolCall` (name `mcp__room__<tool>`) and `ToolRes
 
 `FakeDriver` panics when `prompt` is called while a turn runs, and records the violation, so that a test sees it also when the panic is in a task that it does not join. Each test with it thus checks "one turn at a time". It needs no sleep: a `Wait` step and `FakeControl` make each interleaving exact.
 
-No event follows `Exited`, and no event of a turn follows its `TurnCompleted` (except the `Event` steps after `End`, such as a late `ToolResult`). Each event goes out under one lock that also guards the end of a turn, so this holds on a multi-thread runtime. A stress test checks it.
+No event follows `Exited`, and no event of a turn follows its `TurnCompleted` (except the `Event` steps after `End`, such as a late `ToolResult`). Each event goes out under one lock that also guards the end of a turn, so this holds on a multi-thread runtime. A stress test checks it. No event arrives after `shutdown` returned, also an `Exited` of `FakeControl::exit`. Each `Event` step after `End` arrives: the turn task starts only after `prompt` stored its abort handle. Each event goes out under the one lock, so with a full channel and no reader, `interrupt` and `shutdown` also block: a hang there means that the supervisor does not read its events.
 
 With more than 256 `errors_before_ready` or `deltas_before_return`, a supervisor that does not read events while the call is pending blocks: this proves the rule of section 2.2.
 

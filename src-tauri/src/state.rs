@@ -67,8 +67,11 @@ pub struct CoreParts {
     pub bus: Option<Arc<BusServer>>,
     /// The process manager. `None` in tests of the commands.
     pub processes: Option<Arc<ProcessManager>>,
-    /// The tasks of the actors (the hub, the supervisor manager). `Core::abort`
-    /// aborts them.
+    /// The tasks of the core: the hub task, the supervisor manager task, and
+    /// each other task that the core starts. `Core::abort` aborts them. A task
+    /// that starts tasks of its own keeps them in a `JoinSet` (the manager
+    /// keeps the member actors so), so that its abort also aborts them
+    /// (`docs/design.md`, section 4.4).
     pub tasks: Vec<JoinHandle<()>>,
 }
 
@@ -183,17 +186,36 @@ impl Core {
         }
     }
 
-    /// Aborts the task of each actor, with no shutdown step. It is the test
-    /// equivalent of a kill of the core (issue #75): the store stays as the
-    /// last commit left it.
-    pub fn abort(&self) {
-        for task in self
+    /// Stops the core with no shutdown step: the test equivalent of a kill
+    /// (issue #75). The store stays as the last commit left it.
+    ///
+    /// It aborts each task of [`CoreParts::tasks`] and returns when each one
+    /// has stopped. The tasks that they keep in a `JoinSet` (the member
+    /// actors of the manager) get the abort at the same time. Then it stops
+    /// the bus server, so that no URL of this core gets an answer. It does
+    /// not stop child processes: after a real kill the watchdog and the
+    /// startup sweep do that (`docs/design.md`, section 4.5). It is safe to
+    /// call two times.
+    pub async fn abort(&self) {
+        let tasks: Vec<JoinHandle<()>> = self
             .tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain(..)
-        {
+            .collect();
+        for task in &tasks {
             task.abort();
+        }
+        for task in tasks {
+            // An aborted task gives a cancel error. A task that ended first
+            // gives its own result. Both mean that it has stopped.
+            let _ = task.await;
+        }
+        // Let the tasks that the aborted tasks kept in a `JoinSet` run their
+        // cancellation.
+        tokio::task::yield_now().await;
+        if let Some(bus) = &self.bus {
+            bus.stop().await;
         }
     }
 
@@ -293,7 +315,9 @@ impl CoreState {
     }
 
     /// Sets the core as ready. [`start_in`] calls it after a startup. Tests
-    /// of the commands call it with a core from [`Core::from_parts`].
+    /// of the commands call it with a core from [`Core::from_parts`]. On a
+    /// state that is already ready it replaces the core and stops nothing:
+    /// stop the earlier core first.
     pub fn set_ready(&self, core: Arc<Core>) {
         self.set(Status::Ready(core));
     }
@@ -393,7 +417,7 @@ pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path) {
         tracing::error!("the app does not manage a CoreState");
         return;
     };
-    state.set(Status::Ready(core));
+    state.set_ready(core);
     tracing::info!(schema_version = info.schema_version, "the core is ready");
 
     if let Err(error) = events::emit_core_ready(app, &info) {
@@ -458,19 +482,63 @@ mod tests {
         assert!(error.to_string().contains("no disk"), "{error}");
     }
 
-    #[tokio::test]
-    async fn abort_ends_each_task_one_time() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A task that stays alive until it is aborted. Its receiver closes when
+    /// the task has stopped.
+    fn watched_task() -> (JoinHandle<()>, tokio::sync::oneshot::Receiver<()>) {
         let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _alive = alive;
             std::future::pending::<()>().await;
         });
-        let core = core(dir.path(), task).await;
-        core.abort();
-        core.abort();
-        // The sender is dropped only when the task stops.
-        assert!(stopped.await.is_err());
+        (task, stopped)
+    }
+
+    /// Tells if the task of `stopped` has stopped, with a short deadline.
+    async fn has_stopped(stopped: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .is_ok_and(|result| result.is_err())
+    }
+
+    #[tokio::test]
+    async fn after_abort_no_task_of_the_core_is_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        // A task of `with_task`, as the hub task.
+        let (hub_task, mut hub_stopped) = watched_task();
+        // A task that keeps its own tasks in a `JoinSet`, as the supervisor
+        // manager keeps the member actors.
+        let (child_alive, child_stopped): (Vec<_>, Vec<_>) = (0..3)
+            .map(|_| tokio::sync::oneshot::channel::<()>())
+            .unzip();
+        let manager = tokio::spawn(async move {
+            let mut actors = tokio::task::JoinSet::new();
+            for alive in child_alive {
+                actors.spawn(async move {
+                    let _alive = alive;
+                    std::future::pending::<()>().await;
+                });
+            }
+            std::future::pending::<()>().await;
+            drop(actors);
+        });
+        let core = core(dir.path(), hub_task).await;
+        core.tasks.lock().unwrap().push(manager);
+
+        core.abort().await;
+
+        // The direct tasks stopped before `abort` returned.
+        assert!(matches!(
+            hub_stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        for mut stopped in child_stopped {
+            assert!(
+                has_stopped(&mut stopped).await,
+                "a member actor stays alive"
+            );
+        }
         assert!(core.tasks.lock().unwrap().is_empty());
+        // A second call is safe.
+        core.abort().await;
     }
 }
