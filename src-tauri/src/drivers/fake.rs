@@ -224,6 +224,10 @@ pub enum FakeStep {
 
 /// The bus that a fake agent calls. A test can give a fake bus, the tool
 /// logic of the real bus, or an MCP client over HTTP.
+///
+/// The fake makes the first poll of a call under its start lock (see
+/// `Drop`). A bus must not drop or shut down the driver in that first poll.
+/// `FakeControl::exit` and `FakeControl::release` from a bus are safe.
 #[async_trait]
 pub trait FakeBus: Send + Sync {
     async fn call(&self, url: &BusUrl, tool: &str, args: serde_json::Value) -> ToolOutcome;
@@ -417,6 +421,7 @@ impl DriverFactory for FakeProvider {
         let live = Arc::new(Live {
             events: ctx.events,
             state: Mutex::new(LiveState::default()),
+            start_lock: Mutex::new(()),
         });
         {
             let mut state = self.shared.lock();
@@ -625,6 +630,10 @@ fn next_of<T: Clone>(list: &[T], next: &mut usize, rest: &T) -> T {
 struct Live {
     events: mpsc::Sender<DriverEvent>,
     state: Mutex<LiveState>,
+    /// Held while a turn task checks the state and makes the first poll of a
+    /// bus call, and while `Drop` and `shutdown` close the driver. Thus a bus
+    /// call starts before the close, or never. Take it before `state`.
+    start_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -646,8 +655,14 @@ impl LiveState {
         self.exited.is_none() && !self.closed
     }
 
-    /// Keeps the abort handle of a task of the driver.
+    /// Keeps the abort handle of a task of the driver. When the driver is
+    /// already closed (a drop that raced the start of the task), it aborts the
+    /// task at once.
     fn keep(&mut self, task: AbortHandle) {
+        if self.closed {
+            task.abort();
+            return;
+        }
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(task);
     }
@@ -711,6 +726,19 @@ impl SendGate<'_> {
 impl Live {
     fn lock(&self) -> MutexGuard<'_, LiveState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start_lock(&self) -> MutexGuard<'_, ()> {
+        self.start_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the driver for `Drop` and `shutdown`: after this returns, no
+    /// task of the driver sends an event or starts a bus call.
+    fn close(&self) {
+        let _start = self.start_lock();
+        self.lock().close();
     }
 
     /// The one way to send: wait for room, then under the state lock let
@@ -1202,8 +1230,9 @@ impl AgentDriver for FakeDriver {
 
     async fn shutdown(&mut self) -> DriverResult<()> {
         self.enter(FakeCall::Shutdown);
-        // Each send happens under this lock, so none is in progress after it.
-        self.live.lock().close();
+        // Each send and each start of a bus call happens under these locks,
+        // so none is in progress after the close.
+        self.live.close();
         self.abandoned = false;
         self.leave();
         Ok(())
@@ -1211,15 +1240,16 @@ impl AgentDriver for FakeDriver {
 }
 
 impl Drop for FakeDriver {
-    /// The owner of the driver (the member actor) is gone. The driver closes
-    /// at once: each send happens under the state lock, so no event goes out
-    /// after `drop` returned. It aborts each of its tasks, and each one stops
-    /// at its next await. A bus call whose `ToolCall` event went out before
-    /// the drop can still be in progress: it stops at its next await, and it
-    /// gives no `ToolResult`. `FakeControl::live_tasks` shows when each task
-    /// has stopped.
+    /// The owner of the driver (the member actor) is gone. The invariant of
+    /// `docs/design.md`, section 2.2: when `drop` returns, no task of the
+    /// driver sends an event or starts a bus call after that point, and each
+    /// task ends with no help of the receiver. Each send and each start of a
+    /// bus call is one step under the locks that the close takes, and the
+    /// close aborts each task of the driver. A bus call that started before
+    /// the close stops at its next await and gives no `ToolResult`.
+    /// `FakeControl::live_tasks` shows when each task has stopped.
     fn drop(&mut self) {
-        self.live.lock().close();
+        self.live.close();
     }
 }
 
@@ -1354,15 +1384,32 @@ impl ToolStep<'_> {
         if !self.live.send(gate, call).await {
             return false;
         }
-        // No state check here: it cannot be one step with the call. The
-        // `ToolCall` event went out under the gate. A drop now aborts this
-        // task at the next await of the call, and no `ToolResult` goes out.
         let bus = self.shared.lock().bus.clone();
         let (ok, summary) = match (bus, self.bus_url) {
-            (Some(bus), Some(url)) => match bus.call(url, tool, args).await {
-                Ok(value) => (true, value.to_string()),
-                Err(error) => (false, error.message),
-            },
+            (Some(bus), Some(url)) => {
+                // The check of the gate and the first poll of the call (its
+                // start) are one step under the start lock, which `Drop` and
+                // `shutdown` also take. After the close the call never starts.
+                let mut call = std::pin::pin!(bus.call(url, tool, args));
+                let mut started = false;
+                let outcome = std::future::poll_fn(|cx| {
+                    if !started {
+                        let _start = self.live.start_lock();
+                        if !gate.permits(&self.live.lock()) {
+                            return std::task::Poll::Ready(None);
+                        }
+                        started = true;
+                        return call.as_mut().poll(cx).map(Some);
+                    }
+                    call.as_mut().poll(cx).map(Some)
+                })
+                .await;
+                match outcome {
+                    None => return false,
+                    Some(Ok(value)) => (true, value.to_string()),
+                    Some(Err(error)) => (false, error.message),
+                }
+            }
             _ => (false, "the fake provider has no bus".to_owned()),
         };
         self.live
