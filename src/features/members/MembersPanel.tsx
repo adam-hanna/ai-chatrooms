@@ -1,4 +1,4 @@
-import { type JSX, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type JSX, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
@@ -240,7 +240,10 @@ function useStateAnnouncements(
     [onRetry, announce],
   );
 
-  useEffect(() => {
+  // A layout effect, so that the marks change in the commit that shows the
+  // new value: a Retry reply can run between that commit and the passive
+  // effects (a separate task), and it must see the mark.
+  useLayoutEffect(() => {
     const before = previous.current;
     previous.current = new Map(members.map((member) => [member.id, member]));
     if (before === null) {

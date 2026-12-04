@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { type JSX, useLayoutEffect, useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MemberErrorKind } from "../../bindings/MemberErrorKind";
 import type { MemberState } from "../../bindings/MemberState";
@@ -105,6 +106,44 @@ function rows<K extends string, V>(table: Record<K, V>): [K, V][] {
 /** A value that the type cannot hold: the core is newer than the UI. */
 function fromNewerCore<T>(value: unknown): T {
   return value as T;
+}
+
+/**
+ * A panel whose members change from outside React. When the commit shows
+ * `again`, a layout effect calls `onShown`: a reply resolved there continues
+ * after the layout effects of the commit and before its passive effects, as
+ * an IPC reply can in the app (a separate task).
+ */
+function RetryRaceHarness(props: {
+  first: MemberView;
+  again: MemberView;
+  onRetry: (memberId: string) => Promise<void>;
+  onShown: () => void;
+  expose: { members: (list: MemberView[]) => void };
+}): JSX.Element {
+  const { again, onShown } = props;
+  const [members, setMembers] = useState<MemberView[]>([props.first]);
+  props.expose.members = setMembers;
+  useLayoutEffect(() => {
+    if (members[0] === again) {
+      onShown();
+    }
+  }, [members, again, onShown]);
+  return (
+    <MembersPanel members={members} providers={[PROVIDER]} activity={{}} onRetry={props.onRetry} />
+  );
+}
+
+/** Lets one task of the event loop run (a message to itself), with no clock. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
 }
 
 function errored(kind: MemberErrorKind, message = `failure of kind ${kind}`): MemberView {
@@ -879,6 +918,41 @@ describe("announcements", () => {
     expect(liveElements()[0]).not.toBe(first);
     // The screen reader hears "Error", and Retry is active again at once, not
     // after the time limit (issue #137).
+    const button = within(card("impl")).getByRole("button", { name: "Retry impl" });
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+  });
+
+  test("Retry is active at once when the repeated error is committed before the reply and its effects run (review of PR #146, P2-1)", async () => {
+    const reply = deferred<void>();
+    const onRetry = vi.fn(() => reply.promise);
+    const first = errored("other");
+    const again = errored("other");
+    const set: { members: (list: MemberView[]) => void } = { members: () => undefined };
+    render(
+      <RetryRaceHarness
+        first={first}
+        again={again}
+        onRetry={onRetry}
+        onShown={() => reply.resolve()}
+        expose={set}
+      />,
+    );
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", false);
+    try {
+      set.members([again]);
+      // Let React render, commit and run its passive effects (scheduler
+      // tasks): one task at a time, a bounded count, no clock.
+      for (let hop = 0; hop < 50; hop += 1) {
+        await nextTask();
+      }
+    } finally {
+      Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+    }
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(liveText()).toBe("impl: Error.");
     const button = within(card("impl")).getByRole("button", { name: "Retry impl" });
     expect(button.getAttribute("aria-disabled")).not.toBe("true");
   });

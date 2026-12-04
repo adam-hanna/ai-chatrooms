@@ -1,15 +1,16 @@
 // @vitest-environment node
-/// <reference types="node" />
-// The layout of the safety badge comes from CSS, and jsdom applies no CSS.
-// Vitest also gives an empty text for a CSS import (also with `?raw`), so this
-// test reads the CSS file from the disk, and the component as text
-// (issue #137, from the review of PR #134).
+// The layout of the safety badge comes from CSS, and jsdom applies no CSS. So
+// this test reads the CSS and the component as text (issue #137, from the
+// review of PR #134). Vitest gives an empty text for a CSS import, so
+// `test.css.include` in vite.config.ts names this CSS file.
 
-import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import css from "./PresetWarningBadge.css?raw";
 import component from "./PresetWarningBadge.tsx?raw";
 
-const css = readFileSync(new URL("./PresetWarningBadge.css", import.meta.url), "utf8");
+test("the CSS is read as text (test.css.include in vite.config.ts)", () => {
+  expect(css).toContain(".badge.member-warning");
+});
 
 /** Each rule of the CSS: its selectors and its declarations by property. */
 function rules(text: string): { selectors: string[]; body: Map<string, string> }[] {
@@ -69,8 +70,32 @@ test("the text for a screen reader is hidden on the screen only", () => {
   expect(name.has("visibility")).toBe(false);
 });
 
-test("the classes of the component are the classes of the CSS", () => {
-  for (const name of ["badge", "member-warning", "member-warning-icon", "member-warning-name"]) {
-    expect(component).toContain(name);
+/** The class names of each `className` of the component: a string, or a template with no `${…}` part. */
+function classNames(text: string): string[][] {
+  return [...text.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)].map((match) =>
+    (match[1] ?? match[2] ?? "")
+      .split(/\s+/)
+      .filter((name) => name.length > 0 && !name.includes("${")),
+  );
+}
+
+test("each class of each selector is a whole class name of the component (review of PR #146, P2-3)", () => {
+  const all = classNames(component);
+  // The root element of the badge: the class list with the `${…}` of the warning.
+  const root = all.find((list) => list.includes("member-warning")) ?? [];
+  expect(root).toContain("badge");
+  const every = new Set(all.flat());
+  for (const selector of rules(css).flatMap((item) => item.selectors)) {
+    const [first = "", ...rest] = selector.split(/\s+/);
+    // The first part of each selector is the root element of the badge.
+    for (const name of first.match(/[\w-]+(?=\.|$)/g) ?? []) {
+      expect(root, `${name} of ${selector}`).toContain(name);
+    }
+    // A later part is an element in it.
+    for (const part of rest) {
+      for (const name of part.match(/[\w-]+(?=\.|$)/g) ?? []) {
+        expect(every.has(name), `${name} of ${selector}`).toBe(true);
+      }
+    }
   }
 });

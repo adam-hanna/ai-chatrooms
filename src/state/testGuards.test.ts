@@ -98,8 +98,13 @@ function importsOf(
 function globPatterns(source: string): string[] {
   const patterns: string[] = [];
   for (const call of source.matchAll(
-    /import\.meta\.glob\s*(?:<[^>]*>)?\(\s*(\[[^\]]*\]|["'`][^"'`]*["'`])/g,
+    /import\.meta\.glob\s*(?:<[^>]*>)?\(\s*(\[[^\]]*\]|["'`][^"'`]*["'`])\s*(,\s*\{[^}]*\})?/g,
   )) {
+    // A glob with a `query` (for example `?raw`) reads files as text and runs
+    // no code of them.
+    if (/\bquery\s*:/.test(call[2] ?? "")) {
+      continue;
+    }
     for (const literal of (call[1] ?? "").matchAll(/["'`](\.{1,2}\/[^"'`]+)["'`]/g)) {
       patterns.push(literal[1] ?? "");
     }
@@ -107,7 +112,11 @@ function globPatterns(source: string): string[] {
   return patterns;
 }
 
-/** A glob pattern as a regular expression: `**` is any path, `*` any part of a name. */
+/**
+ * A glob pattern as a regular expression: `**` is any path, `*` any part of a
+ * name, and `{a,b}` one of the parts. Not handled: `?`, `[…]`, negated
+ * patterns, and patterns from the root (`/src/…`).
+ */
 function globToRegExp(pattern: string): RegExp {
   let out = "";
   for (let index = 0; index < pattern.length; index += 1) {
@@ -286,6 +295,30 @@ function clockWaits(text: string): string[] {
   return [...new Set(found.map((item) => item.replace(/\s+/g, "")))];
 }
 
+/** An import of Vitest or React Testing Library: `from`, `import "…"` or `import(…)`, also a subpath. */
+const TEST_LIBRARY =
+  /(?:from|import)\s*\(?\s*["'](vitest|@testing-library\/[\w-]+)(?:\/[\w./-]+)?["']/;
+
+/** The modules of the app (from `main.tsx`, at run time) that import a test library. */
+function testCodeInApp(files: Record<string, string>): string[] {
+  return [...reach(["/src/main.tsx"], files, true)].filter((path) =>
+    TEST_LIBRARY.test(files[path] ?? ""),
+  );
+}
+
+/**
+ * Uses the types or the modules of Node. One `/// <reference types="node" />`
+ * in a file of `tsconfig.app.json` gives the Node globals to each file of the
+ * app, so `process` or `Buffer` would pass the type check and fail in the
+ * WebView (review of PR #146, P2-2).
+ */
+function usesNode(text: string): boolean {
+  return (
+    /\/\/\/\s*<reference\s+types\s*=\s*["']node["']/.test(text) ||
+    /(?:from|import)\s*\(?\s*["']node:[\w/]+["']/.test(text)
+  );
+}
+
 describe("the rules", () => {
   test("a call in a comment does not count, and a string with // or /* hides no code", () => {
     expect(callsFailOnConsoleErrors("/*\nfailOnConsoleErrors();\n*/")).toBe(false);
@@ -377,6 +410,55 @@ describe("the rules", () => {
     ]);
   });
 
+  test("globs: braces, two levels, a * that does not cross a directory, and no ?raw glob (review of PR #146)", () => {
+    const files: Record<string, string> = {
+      "/src/main.tsx": "",
+      "/src/zz/a.ts": "",
+      "/src/zz/b.ts": "",
+      "/src/zz/c.ts": "",
+      "/src/zz/deep/one/two.ts": "",
+      "/src/zz/nested/deep.ts": "",
+      "/src/zz/text.ts": "",
+      "/src/zz/a.test.ts": [
+        'const some = import.meta.glob("./{a,b}.ts");',
+        'const deep = import.meta.glob("./deep/**/*.ts");',
+        'const flat = import.meta.glob("./n*.ts");',
+        'const raw = import.meta.glob<string>("./text.ts", { query: "?raw", import: "default" });',
+      ].join("\n"),
+    };
+    // Not c.ts (no brace), not nested/deep.ts (`*` stays in one directory), not text.ts (?raw).
+    expect([...testHelpers(files, [])].sort()).toEqual([
+      "/src/zz/a.ts",
+      "/src/zz/b.ts",
+      "/src/zz/deep/one/two.ts",
+    ]);
+  });
+
+  test("the app rule finds a test library also through a subpath and import()", () => {
+    const tree = (text: string): Record<string, string> => ({
+      "/src/main.tsx": 'import "./zz/helper";',
+      "/src/zz/helper.ts": text,
+    });
+    for (const text of [
+      'import { vi } from "vitest";',
+      'export { vi } from "vitest";',
+      'import { render } from "@testing-library/react/pure";',
+      'const lib = await import("vitest");',
+      'import "@testing-library/jest-dom";',
+    ]) {
+      expect(testCodeInApp(tree(text)), text).toEqual(["/src/zz/helper.ts"]);
+    }
+    expect(testCodeInApp(tree('import { useState } from "react";'))).toEqual([]);
+  });
+
+  test("the Node rule finds a type reference and an import of a Node module", () => {
+    expect(usesNode('/// <reference types="node" />\nexport {};')).toBe(true);
+    expect(usesNode('import { readFileSync } from "node:fs";')).toBe(true);
+    expect(usesNode('const fs = await import("node:fs/promises");')).toBe(true);
+    expect(usesNode('/// <reference types="vite/client" />')).toBe(false);
+    expect(usesNode('import { x } from "./node";')).toBe(false);
+  });
+
   test("a .js ending, a template import() and a type-only import of the app (review round 2, P3-2)", () => {
     const files: Record<string, string> = {
       "/src/main.tsx": 'import type { Pause } from "./zz/pause";\nimport { App } from "./App";',
@@ -423,12 +505,16 @@ describe("the test files and the test helpers of the UI", () => {
   });
 
   test("no module of the app imports Vitest or React Testing Library (a helper in the app)", () => {
-    const app = reach(["/src/main.tsx"], sources, true);
-    expect(app.size).toBeGreaterThan(5);
-    const leaking = [...app].filter((path) =>
-      /from\s+["'](vitest|@testing-library\/[\w-]+)["']/.test(sources[path] ?? ""),
-    );
-    expect(leaking).toEqual([]);
+    expect(reach(["/src/main.tsx"], sources, true).size).toBeGreaterThan(5);
+    expect(testCodeInApp(sources)).toEqual([]);
+  });
+
+  test("no file uses the types or the modules of Node (the app runs in a WebView)", () => {
+    expect(
+      Object.entries(sources)
+        .filter(([, text]) => usesNode(text))
+        .map(([path]) => path),
+    ).toEqual([]);
   });
 
   test("no test file and no helper waits on the real clock", () => {

@@ -201,9 +201,19 @@ describe("providers", () => {
     expect(shortenHomePaths("/Users/Shared/tool")).toBe("/Users/Shared/tool");
     expect(shortenHomePaths("/Users/Shared")).toBe("/Users/Shared");
     expect(shortenHomePaths("/Users/Sharedname/x")).toBe("~/x");
-    // macOS paths ignore case, and a home on another volume.
-    expect(shortenHomePaths("/users/someone/x")).toBe("~/x");
+    // A name that starts with Shared is a home (review of PR #146).
+    expect(shortenHomePaths("/Users/Shared-zed/x")).toBe("~/x");
+    expect(shortenHomePaths("/Users/Shared.zed/x")).toBe("~/x");
+    expect(shortenHomePaths("Saved in /Users/Shared.")).toBe("Saved in /Users/Shared.");
+    // A web route is not a home: only `/Users` with a capital letter is one.
+    expect(shortenHomePaths("GET /users/42 failed")).toBe("GET /users/42 failed");
+    expect(shortenHomePaths("Request to /users/me failed: 401")).toBe(
+      "Request to /users/me failed: 401",
+    );
+    // A home on another volume, also with a space in the name of the volume.
     expect(shortenHomePaths("/Volumes/Data/Users/someone/x")).toBe("~/x");
+    expect(shortenHomePaths("/Volumes/Macintosh HD/Users/someone/x")).toBe("~/x");
+    expect(shortenHomePaths("/System/Volumes/Data/Users/someone/x")).toBe("~/x");
     // An account name with a dot in it.
     expect(shortenHomePaths("/Users/first.last/x")).toBe("~/x");
     // Not after a letter, a digit, a dot, a tilde or a hyphen.
@@ -220,7 +230,7 @@ describe("providers", () => {
     expect(shortenHome("/usr/local/bin/cli")).toBe("/usr/local/bin/cli");
     expect(shortenHome("/opt/Users/someone/cli")).toBe("/opt/Users/someone/cli");
     expect(shortenHome("/Users/Shared/cli")).toBe("/Users/Shared/cli");
-    expect(shortenHome("/users/someone/cli")).toBe("~/cli");
+    expect(shortenHome("/users/someone/cli")).toBe("/users/someone/cli");
     expect(shortenHome("/Volumes/Data/Users/someone/cli")).toBe("~/cli");
   });
 });
@@ -258,4 +268,24 @@ describe("activity line", () => {
     expect(tool?.text.length).toBe(TOOL_NAME_LIMIT);
     expect(tool?.text.startsWith("START")).toBe(true);
   });
+});
+
+test("shortenHome and shortenHomePaths agree on each path (review of PR #146)", () => {
+  const paths = [
+    "/Users/someone/bin/cli",
+    "/Users/someone",
+    "/Users/Shared/cli",
+    "/Users/Shared-zed/cli",
+    "/Users/Shared.zed/cli",
+    "/home/someone/bin/cli",
+    "C:\\Users\\someone\\bin\\cli.exe",
+    "/Volumes/Macintosh HD/Users/someone/cli",
+    "/System/Volumes/Data/Users/someone/cli",
+    "/users/someone/cli",
+    "/opt/Users/someone/cli",
+    "/usr/local/bin/cli",
+  ];
+  for (const path of paths) {
+    expect(shortenHome(path), path).toBe(shortenHomePaths(path));
+  }
 });
