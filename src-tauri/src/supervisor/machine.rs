@@ -13,6 +13,21 @@
 //! - The actor calls `ProviderService::ready` for `Start` and `Resume`. A
 //!   failure is [`Input::ProviderFailed`].
 //!
+//! What the actor gives back for each effect (design 4.2, "Effect results"):
+//!
+//! | Effect | Success | Failure |
+//! | --- | --- | --- |
+//! | `Start`, `Resume` | `Started(Ok)`, `Resumed(Ok)` | `ProviderFailed`, or `Started(Err)` / `Resumed(Err)` (also a failed `create` and a time limit) |
+//! | `PromptFirstTurn`, `Prompt` | `Prompted(id, Ok)` | `Prompted(id, Err)` (also when the turn input cannot be built) |
+//! | `Claim` | `Claimed(id, answer)` | `EffectFailed(Claim)` |
+//! | `FinishInputs`, `SetStatus`, `OpenSession`, `EndSession`, `BeginTurn`, `EndTurn`, `Transcript` | nothing | `EffectFailed(effect)` |
+//! | `DropDriver`, `ShutdownDriver`, `Log` | nothing | nothing: the actor drops the driver in each case |
+//!
+//! The actor gives `EffectFailed` after a backoff delay (design 4.2), and
+//! handles other inputs while it waits. The machine sends the effect again at
+//! once, or ends it, so that no member waits for ever and no delivery stays
+//! `in_turn`.
+//!
 //! Rules that the machine keeps, and that the actor can trust:
 //!
 //! - **One driver call at a time.** `Start`, `Resume`, `PromptFirstTurn`,
@@ -25,19 +40,22 @@
 //! - **A new driver for each start.** `Start` and `Resume` make a new driver.
 //!   When a driver exists, `DropDriver` comes first. `SetStatus` comes before
 //!   `DropDriver`, because the shutdown of a driver can take its full limit.
-//! - **"Directly after an automatic restart"** means before the first
-//!   `TurnStarted` on the new driver. A second exit in that time gives
-//!   `error` (`ProcessExited`), so an exit loop cannot occur.
+//! - **One automatic restart for each exit** (PRD 8.6). The restart fails when
+//!   its call fails or the process exits again before the member is `idle`:
+//!   then `error` (`ProcessExited`). [`MAX_RESTARTS_WITHOUT_TURN`] restarts in
+//!   a row with no completed turn also give `error`, so a restart loop always
+//!   ends.
 //! - **Events and results in any order.** The actor drains driver events while
 //!   a call is pending, so `SessionReady` can come before or after `Started`,
 //!   and `TurnStarted`, `TurnCompleted` or `Exited` can come before
 //!   `Prompted`. The machine waits for both. An `Exited` that arrives while a
 //!   call is pending takes effect at the result of the call.
 //! - **Each claimed input is finished one time.** Each input that the hub
-//!   answered with a batch gets exactly one `FinishInputs`: `Done` for a turn
-//!   that ended `Completed` or `Interrupted`, a counted retry for a turn that
-//!   failed or whose process exited, and a retry that is not counted for a
-//!   login error, a shutdown, or a batch that the machine cannot run.
+//!   answered with a batch gets one `FinishInputs` that succeeds: `Done` for a
+//!   turn that ended `Completed` or `Interrupted`, a counted retry for a turn
+//!   that failed or whose process exited, and a retry that is not counted for
+//!   a login error, a shutdown, or a batch that the machine cannot run. A
+//!   failed `FinishInputs` is sent again.
 //! - **No message body in a `Log` effect.** The texts name events and IDs
 //!   only.
 
@@ -54,6 +72,14 @@ use crate::store::InputOutcome;
 
 /// The source of each new `InputId`.
 pub type InputIdSource = Box<dyn FnMut() -> InputId + Send>;
+
+/// The number of automatic restarts in a row with no completed turn. One more
+/// exit gives `error` (`ProcessExited`).
+pub const MAX_RESTARTS_WITHOUT_TURN: u32 = 3;
+
+/// The number of tool calls with no result that the machine keeps for a late
+/// `ToolResult`.
+pub const MAX_OPEN_TOOL_CALLS: usize = 256;
 
 /// The driver call that is pending.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +102,15 @@ struct Launch {
     result: Option<Option<SessionId>>,
 }
 
+/// A `TurnCompleted` that arrived before `Prompted` and before `TurnStarted`.
+/// It applies when `Prompted` gives the same turn ID.
+#[derive(Debug, Clone)]
+struct EarlyEnd {
+    turn: TurnId,
+    stop: StopReason,
+    inputs: Vec<InputId>,
+}
+
 /// The turn that the machine started and that did not end.
 #[derive(Debug, Clone)]
 struct Turn {
@@ -87,6 +122,7 @@ struct Turn {
     id: Option<TurnId>,
     /// `BeginTurn` was given.
     begun: bool,
+    early_end: Option<EarlyEnd>,
 }
 
 /// The state of one member actor.
@@ -108,22 +144,25 @@ pub struct Machine {
     /// A new session that is not durable yet: the row is written at its first
     /// `TurnStarted` (PRD 6.1).
     new_session: Option<(SessionId, Route)>,
-    /// The current start or resume is the automatic one after an exit. It is
-    /// cleared at the first `TurnStarted` of the new driver.
-    automatic: bool,
+    /// An automatic restart runs: from its `Start` or `Resume` until the
+    /// member is `idle`.
+    restarting: bool,
+    /// Automatic restarts since the last completed turn, `Begin` or `Retry`.
+    restarts: u32,
     /// `Exited` arrived while a call was pending. It takes effect at the result.
     exit_seen: Option<Option<i32>>,
     /// `Retry` arrived in `error` while a call was pending.
     retry_pending: bool,
     turn: Option<Turn>,
-    /// The last turn that ended, for a late `Usage`.
+    /// The last turn that ended, for a late `Usage` or `ToolResult`.
     last_turn: Option<TurnId>,
     /// The claim that the hub did not answer yet.
     claim: Option<InputId>,
     /// A claim is due: the member became `idle`, or a `Wake` arrived.
     want_claim: bool,
-    /// The turn of each tool call with no result yet. A late `ToolResult` goes
-    /// to the turn of its tool call (PRD 6.1).
+    /// The turn of each tool call with no result yet, of the open turn and the
+    /// last turn. A late `ToolResult` goes to the turn of its tool call
+    /// (PRD 6.1).
     tools: HashMap<String, TurnId>,
 }
 
@@ -136,7 +175,8 @@ impl fmt::Debug for Machine {
             .field("route", &self.route)
             .field("driver", &self.driver)
             .field("call", &self.call)
-            .field("automatic", &self.automatic)
+            .field("restarting", &self.restarting)
+            .field("restarts", &self.restarts)
             .field("exit_seen", &self.exit_seen)
             .field("turn", &self.turn)
             .field("claim", &self.claim)
@@ -162,7 +202,8 @@ impl Machine {
             call: None,
             launch: None,
             new_session: None,
-            automatic: false,
+            restarting: false,
+            restarts: 0,
             exit_seen: None,
             retry_pending: false,
             turn: None,
@@ -183,8 +224,8 @@ impl Machine {
         self.open_session.as_ref()
     }
 
-    /// The status that the last `SetStatus` effect gave, or the status of the
-    /// start (`starting`, no error, no route).
+    /// The current status. Each change of the state or the error gives it in
+    /// a `SetStatus`. A new route goes out with the next `SetStatus`.
     pub fn status(&self) -> MemberStatus {
         MemberStatus {
             state: self.state,
@@ -217,6 +258,11 @@ pub enum Input {
     Prompted(InputId, DriverResult<TurnId>),
     /// The answer of the hub to a claim.
     Claimed(InputId, Option<TurnBatch>),
+    /// A hub or store effect failed (`Claim`, `FinishInputs`, `SetStatus`,
+    /// `OpenSession`, `EndSession`, `BeginTurn`, `EndTurn`, `Transcript`). The
+    /// actor gives the effect back after its backoff delay. A failed write
+    /// changed nothing.
+    EffectFailed(Effect),
 }
 
 /// One row of the transcript of a turn: a driver event and the turn that it
@@ -240,10 +286,10 @@ pub enum Effect {
     /// `prompt` with the first turn text. The result is [`Input::Prompted`].
     PromptFirstTurn(InputId),
     /// `HubHandle::claim_deliveries` with this input. The answer is
-    /// [`Input::Claimed`].
+    /// [`Input::Claimed`], a failure is [`Input::EffectFailed`].
     Claim(InputId),
-    /// `prompt` with the turn input of the batch. The result is
-    /// [`Input::Prompted`].
+    /// `prompt` with the turn input of the batch (`render_turn_input` with a
+    /// new `TurnMarker`). The result is [`Input::Prompted`].
     Prompt(InputId, TurnBatch),
     FinishInputs {
         inputs: Vec<InputId>,
@@ -268,7 +314,7 @@ pub enum Effect {
     /// With no driver (a failed `create`) it does nothing.
     DropDriver,
     /// End the open session row of the member (`resume` returned
-    /// `UnknownSession`, design 7).
+    /// `UnknownSession`, design 7). With no open row it does nothing.
     EndSession,
     /// Drop a pending driver call, call `shutdown` of the driver with its
     /// limit (with no driver, nothing), then answer the `Shutdown` command.
@@ -285,30 +331,21 @@ pub fn step(machine: &mut Machine, input: Input) -> Vec<Effect> {
     out
 }
 
-/// The member error kind of a failed `start` or `resume`, when the failure is
-/// not an exit.
-fn launch_error_kind(error: &DriverError) -> MemberErrorKind {
+/// The member error kind of a failed `start` or `resume` that is not a failure
+/// of the process. `None` for a failure of the process.
+fn definite_launch_error(error: &DriverError) -> Option<MemberErrorKind> {
     match error {
-        DriverError::LoginNeeded(_) => MemberErrorKind::LoginNeeded,
-        DriverError::StartCheck { .. } => MemberErrorKind::StartCheckFailed,
-        _ => MemberErrorKind::Other,
-    }
-}
-
-/// A failure of the process or of the protocol, not of the login, the start
-/// checks or the configuration. After an automatic restart it gives
-/// `ProcessExited`.
-fn is_process_failure(error: &DriverError) -> bool {
-    matches!(
-        error,
+        DriverError::LoginNeeded(_) => Some(MemberErrorKind::LoginNeeded),
+        DriverError::StartCheck { .. } => Some(MemberErrorKind::StartCheckFailed),
+        DriverError::Unsupported(_) | DriverError::InvalidConfig(_) => Some(MemberErrorKind::Other),
         DriverError::NoSession
-            | DriverError::UnknownSession(_)
-            | DriverError::TurnRunning
-            | DriverError::Protocol(_)
-            | DriverError::Timeout(_)
-            | DriverError::Exited { .. }
-            | DriverError::Process(_)
-    )
+        | DriverError::UnknownSession(_)
+        | DriverError::TurnRunning
+        | DriverError::Protocol(_)
+        | DriverError::Timeout(_)
+        | DriverError::Exited { .. }
+        | DriverError::Process(_) => None,
+    }
 }
 
 /// The name of an event for a `Log` text. It holds no body and no tool input.
@@ -326,6 +363,27 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::Compacted { .. } => "Compacted",
         DriverEvent::Error { .. } => "Error",
         DriverEvent::Exited { .. } => "Exited",
+    }
+}
+
+/// The name of an effect for a `Log` text.
+fn effect_name(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::Start => "Start",
+        Effect::Resume(_) => "Resume",
+        Effect::PromptFirstTurn(_) => "PromptFirstTurn",
+        Effect::Claim(_) => "Claim",
+        Effect::Prompt(..) => "Prompt",
+        Effect::FinishInputs { .. } => "FinishInputs",
+        Effect::SetStatus(_) => "SetStatus",
+        Effect::OpenSession { .. } => "OpenSession",
+        Effect::BeginTurn { .. } => "BeginTurn",
+        Effect::EndTurn { .. } => "EndTurn",
+        Effect::Transcript(_) => "Transcript",
+        Effect::DropDriver => "DropDriver",
+        Effect::EndSession => "EndSession",
+        Effect::ShutdownDriver => "ShutdownDriver",
+        Effect::Log(_) => "Log",
     }
 }
 
@@ -350,6 +408,7 @@ impl Machine {
             match input {
                 // Each `Shutdown` command needs its answer.
                 Input::Shutdown => out.push(Effect::ShutdownDriver),
+                // The next startup recovers what a stopped actor left.
                 _ => Self::log(out, "the member is stopped; the input is ignored"),
             }
             return;
@@ -372,6 +431,7 @@ impl Machine {
             Input::Resumed(result) => self.on_resumed(result, out),
             Input::Prompted(input, result) => self.on_prompted(input, result, out),
             Input::Claimed(input, batch) => self.on_claimed(input, batch, out),
+            Input::EffectFailed(effect) => self.on_effect_failed(effect, out),
             Input::Driver(event) => self.on_event(event, out),
         }
     }
@@ -416,13 +476,14 @@ impl Machine {
             return;
         }
         self.begun = true;
+        self.restarts = 0;
         self.launch(false, out);
     }
 
     /// `Start` with no open session, else `Resume`. Drops the old driver first.
-    fn launch(&mut self, automatic: bool, out: &mut Vec<Effect>) {
+    fn launch(&mut self, restarting: bool, out: &mut Vec<Effect>) {
         self.drop_driver(out);
-        self.automatic = automatic;
+        self.restarting = restarting;
         self.exit_seen = None;
         self.new_session = None;
         let resume = self.open_session.is_some();
@@ -458,6 +519,7 @@ impl Machine {
     fn retry(&mut self, out: &mut Vec<Effect>) {
         self.state = MemberState::Starting;
         self.error = None;
+        self.restarts = 0;
         self.set_status(out);
         self.launch(false, out);
     }
@@ -566,6 +628,7 @@ impl Machine {
                     first: true,
                     id: None,
                     begun: false,
+                    early_end: None,
                 });
                 self.call = Some(Call::Prompt(input.clone()));
                 out.push(Effect::PromptFirstTurn(input));
@@ -577,21 +640,24 @@ impl Machine {
         let resume = self.launch.as_ref().is_some_and(|launch| launch.resume);
         self.launch = None;
         let exit = self.exit_seen.take();
+        // A definite error wins over a seen exit: the driver can stop its
+        // process after a failed check.
+        if let Some(kind) = definite_launch_error(&error) {
+            self.enter_error(kind, error.to_string(), false, out);
+            return;
+        }
         match error {
-            DriverError::LoginNeeded(_) => {
-                self.enter_error(MemberErrorKind::LoginNeeded, error.to_string(), false, out);
-            }
             DriverError::UnknownSession(_) if resume => {
                 // Design 7: end the session row and start a new session. An
-                // automatic resume stays automatic.
+                // automatic restart stays automatic.
                 out.push(Effect::EndSession);
                 self.open_session = None;
-                let automatic = self.automatic;
-                self.launch(automatic, out);
+                let restarting = self.restarting;
+                self.launch(restarting, out);
             }
             DriverError::Exited { code } => self.on_exit(code, out),
             _ if exit.is_some() => self.on_exit(exit.flatten(), out),
-            _ if self.automatic && is_process_failure(&error) => {
+            _ if self.restarting => {
                 self.enter_error(
                     MemberErrorKind::ProcessExited,
                     format!("the agent process exited, and the automatic restart failed: {error}"),
@@ -599,7 +665,7 @@ impl Machine {
                     out,
                 );
             }
-            _ => self.enter_error(launch_error_kind(&error), error.to_string(), false, out),
+            _ => self.enter_error(MemberErrorKind::Other, error.to_string(), false, out),
         }
     }
 
@@ -608,6 +674,8 @@ impl Machine {
     fn become_idle(&mut self, out: &mut Vec<Effect>) {
         self.state = MemberState::Idle;
         self.error = None;
+        // The restart is complete.
+        self.restarting = false;
         self.want_claim = true;
         self.set_status(out);
     }
@@ -643,6 +711,7 @@ impl Machine {
                 first: false,
                 id: None,
                 begun: false,
+                early_end: None,
             });
             self.call = Some(Call::Prompt(input.clone()));
             self.set_status(out);
@@ -677,9 +746,10 @@ impl Machine {
         let turn_open = self.turn.as_ref().is_some_and(|turn| turn.input == input);
         match result {
             Ok(turn_id) => {
+                let mut early_end = None;
                 if let Some(turn) = self.turn.as_mut().filter(|_| turn_open) {
                     match &turn.id {
-                        None => turn.id = Some(turn_id),
+                        None => turn.id = Some(turn_id.clone()),
                         Some(known) if *known != turn_id => {
                             let text = format!(
                                 "prompt returned the turn {turn_id}, but the turn {known} started"
@@ -687,6 +757,17 @@ impl Machine {
                             Self::log(out, text);
                         }
                         Some(_) => {}
+                    }
+                    early_end = turn.early_end.take();
+                }
+                if let Some(end) = early_end {
+                    if end.turn == turn_id {
+                        self.on_turn_completed(end.turn, end.stop, &end.inputs, out);
+                    } else {
+                        Self::log(
+                            out,
+                            format!("TurnCompleted for the unknown turn {} is ignored", end.turn),
+                        );
                     }
                 }
                 if let Some(code) = exit {
@@ -720,6 +801,15 @@ impl Machine {
         }
     }
 
+    /// Opens the new session at the first sign that its first turn ran
+    /// (PRD 6.1).
+    fn open_new_session(&mut self, out: &mut Vec<Effect>) {
+        if let Some((vendor, route)) = self.new_session.take() {
+            self.open_session = Some(vendor.clone());
+            out.push(Effect::OpenSession { vendor, route });
+        }
+    }
+
     fn on_turn_started(&mut self, turn_id: TurnId, out: &mut Vec<Effect>) {
         let Some(turn) = self.turn.as_mut().filter(|turn| !turn.begun) else {
             Self::log(
@@ -740,14 +830,11 @@ impl Machine {
         turn.begun = true;
         let input = turn.input.clone();
         if turn.first {
-            // The session is durable now (PRD 6.1).
-            if let Some((vendor, route)) = self.new_session.take() {
-                self.open_session = Some(vendor.clone());
-                out.push(Effect::OpenSession { vendor, route });
-            }
+            self.open_new_session(out);
         }
-        // The new driver works: a later exit gets its automatic resume again.
-        self.automatic = false;
+        // Keep only the tool calls of the last turn for a late result.
+        let last = self.last_turn.clone();
+        self.tools.retain(|_, turn| Some(&*turn) == last.as_ref());
         out.push(Effect::BeginTurn {
             turn: turn_id,
             input,
@@ -761,6 +848,19 @@ impl Machine {
         inputs: &[InputId],
         out: &mut Vec<Effect>,
     ) {
+        // A `TurnCompleted` before `Prompted` and before `TurnStarted`: the
+        // turn has no ID yet. Keep it until `Prompted` gives the ID.
+        if let Some(turn) = self.turn.as_mut()
+            && turn.id.is_none()
+            && self.call == Some(Call::Prompt(turn.input.clone()))
+        {
+            turn.early_end = Some(EarlyEnd {
+                turn: turn_id,
+                stop,
+                inputs: inputs.to_vec(),
+            });
+            return;
+        }
         // Only a turn whose ID the machine knows can end, so that a stray event
         // cannot make the member `idle` while its turn runs.
         let Some(turn) = self.turn.take_if(|turn| turn.id.as_ref() == Some(&turn_id)) else {
@@ -775,16 +875,22 @@ impl Machine {
                 turn: turn_id.clone(),
                 stop,
             });
-            self.last_turn = Some(turn_id.clone());
         } else {
             Self::log(
                 out,
                 format!("TurnCompleted for the turn {turn_id} came with no TurnStarted"),
             );
-            // A first turn with no `TurnStarted` gives no durable session.
-            self.new_session = None;
+            if turn.first {
+                // The turn ran, so the session is durable.
+                self.open_new_session(out);
+            }
         }
+        self.last_turn = Some(turn_id.clone());
+        // The process works: a later exit gets its automatic restarts again.
+        self.restarts = 0;
         if turn.first {
+            // A failed first turn still made the session durable: the member
+            // is `idle` (design 4.2).
             if stop == StopReason::Failed {
                 Self::log(out, "the first turn failed");
             }
@@ -811,6 +917,68 @@ impl Machine {
             });
         }
         self.become_idle(out);
+    }
+
+    // ---- effect failures ----
+
+    /// Design 4.2, "Effect results": what a failed hub or store effect does.
+    fn on_effect_failed(&mut self, effect: Effect, out: &mut Vec<Effect>) {
+        let name = effect_name(&effect);
+        match effect {
+            Effect::Claim(input) => {
+                if self.claim.as_ref() == Some(&input) {
+                    // A failed claim changed nothing. Claim again when `idle`.
+                    self.claim = None;
+                    self.want_claim = true;
+                    Self::log(out, format!("the claim {input} failed; claim again"));
+                } else {
+                    Self::log(
+                        out,
+                        format!("a failure of the old claim {input} is ignored"),
+                    );
+                }
+            }
+            // The deliveries stay `in_turn` until a finish succeeds. A finish
+            // is idempotent: send it again.
+            Effect::FinishInputs { .. } => {
+                Self::log(out, "FinishInputs failed; send it again");
+                out.push(effect);
+            }
+            // The latest status wins.
+            Effect::SetStatus(_) => self.set_status(out),
+            Effect::OpenSession { ref vendor, .. } => {
+                if self.open_session.as_ref() == Some(vendor) {
+                    Self::log(out, "OpenSession failed; send it again");
+                    out.push(effect);
+                } else {
+                    Self::log(out, "a failure of an old OpenSession is ignored");
+                }
+            }
+            Effect::EndSession => {
+                // The old row must end before the row of a new session can
+                // open (`one_open_session`). At most one `EndSession` is open
+                // at a time, so this cannot end a newer row.
+                Self::log(out, "EndSession failed; send it again");
+                out.push(effect);
+            }
+            Effect::BeginTurn { .. } | Effect::EndTurn { .. } | Effect::Transcript(_) => {
+                // A record of the transcript. No member state and no delivery
+                // depends on it. The startup closes a turn row that stays open.
+                Self::log(out, format!("{name} failed; the record is lost"));
+            }
+            Effect::Start
+            | Effect::Resume(_)
+            | Effect::PromptFirstTurn(_)
+            | Effect::Prompt(..)
+            | Effect::DropDriver
+            | Effect::ShutdownDriver
+            | Effect::Log(_) => {
+                Self::log(
+                    out,
+                    format!("EffectFailed is not the result of {name}; it is ignored"),
+                );
+            }
+        }
     }
 
     // ---- events ----
@@ -890,7 +1058,14 @@ impl Machine {
             return;
         };
         if let DriverEvent::ToolCall { id, .. } = &event {
-            self.tools.insert(id.clone(), turn.clone());
+            if self.tools.len() < MAX_OPEN_TOOL_CALLS {
+                self.tools.insert(id.clone(), turn.clone());
+            } else {
+                Self::log(
+                    out,
+                    "too many open tool calls; a late result goes to the open turn",
+                );
+            }
         }
         out.push(Effect::Transcript(TranscriptItem { turn, event }));
     }
@@ -928,15 +1103,32 @@ impl Machine {
         self.abort_turn(StopReason::Failed, true, out);
         // `SetStatus` comes before `DropDriver` on each path: the shutdown of a
         // driver can take its full limit. `advance` and `launch` drop it.
-        if self.automatic {
+        if self.restarting {
             self.enter_error(
                 MemberErrorKind::ProcessExited,
-                format!("{} directly after an automatic restart", exit_text(code)),
+                format!(
+                    "{} before the automatic restart was complete",
+                    exit_text(code)
+                ),
                 false,
                 out,
             );
             return;
         }
+        if self.restarts >= MAX_RESTARTS_WITHOUT_TURN {
+            self.enter_error(
+                MemberErrorKind::ProcessExited,
+                format!(
+                    "{}; {} automatic restarts in a row gave no completed turn",
+                    exit_text(code),
+                    self.restarts
+                ),
+                false,
+                out,
+            );
+            return;
+        }
+        self.restarts += 1;
         Self::log(out, format!("{}; one automatic restart", exit_text(code)));
         if self.state != MemberState::Starting {
             self.state = MemberState::Starting;
@@ -958,7 +1150,7 @@ impl Machine {
         self.launch = None;
         self.new_session = None;
         self.exit_seen = None;
-        self.automatic = false;
+        self.restarting = false;
         self.want_claim = false;
         self.state = MemberState::Error;
         self.error = Some(MemberError { kind, message });
@@ -1496,25 +1688,93 @@ mod tests {
         assert_eq!(effects[1], Effect::DropDriver);
         assert_eq!(m.state(), MemberState::Error);
 
-        // Also when the resume returned and the member is `idle` again, but
-        // no turn started on the new driver.
+        // The same exit before the resumed member is `idle`.
         let mut m = running_resumed();
         run(&mut m, exited());
         run(&mut m, Input::Resumed(Ok(())));
-        let effects = run(&mut m, ready("s0"));
-        assert_eq!(effects.last(), Some(&Effect::Claim(input(2))));
         let effects = run(&mut m, exited());
         assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
         assert_eq!(effects[1], Effect::DropDriver);
-        // The open claim returns with no attempt counted.
-        assert_eq!(
-            run(&mut m, Input::Claimed(input(2), Some(batch()))),
-            vec![Effect::FinishInputs {
-                inputs: vec![input(2)],
-                turn: None,
-                outcome: retry(false)
-            }]
-        );
+    }
+
+    #[test]
+    fn an_idle_member_gets_one_restart_for_each_exit_up_to_the_limit() {
+        // PRD 8.6: one automatic resume for each unexpected exit. A resume
+        // that reached `idle` was a success.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), None));
+        for round in 1..=MAX_RESTARTS_WITHOUT_TURN {
+            let effects = run(&mut m, exited());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "round {round}"
+            );
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            assert_eq!(m.state(), MemberState::Idle);
+            let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            run(&mut m, Input::Claimed(claim, None));
+        }
+        // The next exit with no completed turn ends the loop.
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+        assert_eq!(effects[1..], [Effect::DropDriver]);
+    }
+
+    #[test]
+    fn a_completed_turn_resets_the_restart_count() {
+        let mut m = idle_resumed();
+        for next in 1..=(MAX_RESTARTS_WITHOUT_TURN * 2) {
+            run_turn(&mut m, input(next), &format!("t{next}"));
+            run(
+                &mut m,
+                completed(
+                    &format!("t{next}"),
+                    StopReason::Completed,
+                    vec![input(next)],
+                ),
+            );
+            // The claim after the turn is open: the exit keeps it open.
+            let effects = run(&mut m, exited());
+            assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+            run(&mut m, Input::Resumed(Ok(())));
+            run(&mut m, ready("s0"));
+        }
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
+    #[test]
+    fn exits_in_turns_end_the_deliveries_and_then_the_loop() {
+        // Design 4.2: each exit in a turn counts one attempt, so the hub sets
+        // the delivery `failed` at the third. Then no turn runs, and the
+        // restart limit ends the loop.
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        let mut counted = 0;
+        for round in 0..MAX_RESTARTS_WITHOUT_TURN {
+            run_turn(&mut m, claim.clone(), &format!("t{round}"));
+            let effects = run(&mut m, exited());
+            assert!(effects.contains(&Effect::FinishInputs {
+                inputs: vec![claim.clone()],
+                turn: Some(turn(&format!("t{round}"))),
+                outcome: retry(true)
+            }));
+            counted += 1;
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            claim = next;
+        }
+        assert_eq!(counted, 3);
+        // The hub has no delivery left: an empty answer, then an exit.
+        run(&mut m, Input::Claimed(claim, None));
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
     }
 
     #[test]
@@ -1937,7 +2197,9 @@ mod tests {
     }
 
     #[test]
-    fn a_first_turn_with_no_turn_started_opens_no_session() {
+    fn a_first_turn_with_no_turn_started_opens_the_session_at_its_end() {
+        // P2-2 of review 1: the turn ran, so the session is durable, and the
+        // next turn has a session row.
         let mut m = prompting_first_turn();
         run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
         assert_eq!(
@@ -1946,11 +2208,273 @@ mod tests {
                 completed("t1", StopReason::Completed, vec![input(1)])
             ),
             vec![
+                Effect::OpenSession {
+                    vendor: session("s1"),
+                    route: ROUTE
+                },
                 Effect::SetStatus(status(MemberState::Idle)),
                 Effect::Claim(input(2))
             ]
         );
-        assert_eq!(m.open_session(), None);
+        assert_eq!(m.open_session(), Some(&session("s1")));
+    }
+
+    #[test]
+    fn a_turn_completed_before_prompted_and_turn_started_ends_at_prompted() {
+        // P2-3 of review 1.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        assert_eq!(
+            run(
+                &mut m,
+                completed("t1", StopReason::Completed, vec![input(1)])
+            ),
+            vec![]
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        assert_eq!(
+            run(&mut m, Input::Prompted(input(1), Ok(turn("t1")))),
+            vec![
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: InputOutcome::Done
+                },
+                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::Claim(input(2))
+            ]
+        );
+
+        // A completion of another turn ID is a stray: the turn keeps running.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(
+            &mut m,
+            completed("t9", StopReason::Completed, vec![input(1)]),
+        );
+        assert_eq!(
+            run(&mut m, Input::Prompted(input(1), Ok(turn("t1")))),
+            vec![]
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        let effects = run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
+        assert_eq!(
+            effects[0],
+            Effect::FinishInputs {
+                inputs: vec![input(1)],
+                turn: Some(turn("t1")),
+                outcome: retry(true)
+            }
+        );
+    }
+
+    #[test]
+    fn a_definite_start_error_wins_over_a_seen_exit() {
+        // P2-1 of review 1.
+        for (error, kind) in [
+            (
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    message: "x".to_owned(),
+                },
+                MemberErrorKind::StartCheckFailed,
+            ),
+            (
+                DriverError::InvalidConfig("model".to_owned()),
+                MemberErrorKind::Other,
+            ),
+            (DriverError::Unsupported("preset"), MemberErrorKind::Other),
+            (
+                DriverError::LoginNeeded("x".to_owned()),
+                MemberErrorKind::LoginNeeded,
+            ),
+        ] {
+            let mut m = Machine::new(None, counter());
+            run(&mut m, Input::Begin);
+            assert_eq!(run(&mut m, exited()), vec![]);
+            let effects = run(&mut m, Input::Started(Err(error)));
+            assert_eq!(error_status(&effects, 0), kind);
+            assert_eq!(effects[1..], [Effect::DropDriver]);
+        }
+    }
+
+    #[test]
+    fn a_restart_loop_through_unknown_session_ends() {
+        // P2-4 of review 1: the session of an automatic `Start` exits in its
+        // first turn. The restart is not complete, so the member stops trying.
+        let mut m = Machine::new(Some(session("s0")), counter());
+        run(&mut m, Input::Begin);
+        run(&mut m, Input::Resumed(Ok(())));
+        run(&mut m, ready("s0"));
+        run(&mut m, Input::Claimed(input(1), None));
+        // The exit: an automatic resume, which finds no session.
+        assert_eq!(
+            run(&mut m, exited()).last(),
+            Some(&Effect::Resume(session("s0")))
+        );
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned())))
+            ),
+            vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+        );
+        run(&mut m, Input::Started(Ok(session("s1"))));
+        run(&mut m, ready("s1"));
+        run(&mut m, Input::Prompted(input(2), Ok(turn("t1"))));
+        run(&mut m, started("t1"));
+        let effects = run(&mut m, exited());
+        assert_eq!(
+            effects[0],
+            Effect::EndTurn {
+                turn: turn("t1"),
+                stop: StopReason::Failed
+            }
+        );
+        assert_eq!(error_status(&effects, 1), MemberErrorKind::ProcessExited);
+    }
+
+    // ---- effect failures (P1 of review 1) ----
+
+    #[test]
+    fn a_failed_claim_claims_again() {
+        let mut m = idle_resumed();
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::Claim(input(1)))),
+            vec![Effect::Claim(input(2))]
+        );
+        // A failure of an old claim does nothing.
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::Claim(input(1)))),
+            vec![]
+        );
+        // In `running` the claim waits for the end of the turn.
+        let mut m = running_resumed();
+        run(&mut m, Input::Wake);
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Completed, vec![input(1)]),
+        );
+        assert_eq!(effects.last(), Some(&Effect::Claim(input(2))));
+        run(&mut m, exited());
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::Claim(input(2)))),
+            vec![]
+        );
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        assert_eq!(effects.last(), Some(&Effect::Claim(input(3))));
+    }
+
+    #[test]
+    fn a_failed_finish_is_sent_again() {
+        let mut m = running_resumed();
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Completed, vec![input(1)]),
+        );
+        let finish = effects[1].clone();
+        assert!(matches!(finish, Effect::FinishInputs { .. }));
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(finish.clone())),
+            vec![finish.clone()]
+        );
+        // Also in `error`.
+        run(&mut m, Input::Driver(login_event()));
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(finish.clone())),
+            vec![finish]
+        );
+    }
+
+    #[test]
+    fn a_failed_status_sends_the_current_status() {
+        let mut m = running_resumed();
+        let old = Effect::SetStatus(status(MemberState::Idle));
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(old)),
+            vec![Effect::SetStatus(status(MemberState::Running))]
+        );
+    }
+
+    #[test]
+    fn a_failed_session_write_is_sent_again_while_it_is_current() {
+        let mut m = idle_new();
+        let open = Effect::OpenSession {
+            vendor: session("s1"),
+            route: ROUTE,
+        };
+        assert_eq!(run(&mut m, Input::EffectFailed(open.clone())), vec![open]);
+        let old = Effect::OpenSession {
+            vendor: session("s0"),
+            route: ROUTE,
+        };
+        assert_eq!(run(&mut m, Input::EffectFailed(old)), vec![]);
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::EndSession)),
+            vec![Effect::EndSession]
+        );
+    }
+
+    #[test]
+    fn a_failed_record_or_driver_effect_changes_nothing() {
+        let mut m = running_resumed();
+        let before = format!("{m:?}");
+        for effect in [
+            Effect::BeginTurn {
+                turn: turn("t1"),
+                input: input(1),
+            },
+            Effect::EndTurn {
+                turn: turn("t1"),
+                stop: StopReason::Completed,
+            },
+            Effect::Transcript(TranscriptItem {
+                turn: turn("t1"),
+                event: DriverEvent::TextDelta {
+                    text: "x".to_owned(),
+                },
+            }),
+            Effect::Start,
+            Effect::Resume(session("s0")),
+            Effect::Prompt(input(1), batch()),
+            Effect::PromptFirstTurn(input(1)),
+            Effect::DropDriver,
+            Effect::ShutdownDriver,
+            Effect::Log("x".to_owned()),
+        ] {
+            assert_eq!(run(&mut m, Input::EffectFailed(effect)), vec![]);
+        }
+        assert_eq!(format!("{m:?}"), before);
+    }
+
+    #[test]
+    fn the_tool_calls_of_old_turns_are_dropped() {
+        let mut m = running_resumed();
+        for n in 0..(MAX_OPEN_TOOL_CALLS + 5) {
+            run(
+                &mut m,
+                Input::Driver(DriverEvent::ToolCall {
+                    id: format!("c{n}"),
+                    name: "Bash".to_owned(),
+                    input: serde_json::json!({}),
+                }),
+            );
+        }
+        assert_eq!(m.tools.len(), MAX_OPEN_TOOL_CALLS);
+        run(
+            &mut m,
+            completed("t1", StopReason::Completed, vec![input(1)]),
+        );
+        run_turn(&mut m, input(2), "t2");
+        // The calls of t1 stay for a late result while t2 runs.
+        assert_eq!(m.tools.len(), MAX_OPEN_TOOL_CALLS);
+        run(
+            &mut m,
+            completed("t2", StopReason::Completed, vec![input(2)]),
+        );
+        run_turn(&mut m, input(3), "t3");
+        assert!(m.tools.is_empty());
     }
 
     #[test]
@@ -2310,6 +2834,8 @@ mod tests {
             LoginEvent,
             Claimed,
             Shutdown,
+            /// `EffectFailed`: the machine sends the effect again.
+            Failure,
             Other,
         }
 
@@ -2331,6 +2857,11 @@ mod tests {
             ended: HashSet<TurnId>,
             store_session: Option<SessionId>,
             started_session: Option<SessionId>,
+            /// A `TurnStarted` or `TurnCompleted` was given since the last
+            /// `Start` or `Resume`.
+            turn_event_since_launch: bool,
+            /// Hub and store effects that the world can make fail.
+            failable: Vec<Effect>,
             stopped: bool,
             counter: u32,
         }
@@ -2353,6 +2884,8 @@ mod tests {
                     ended: HashSet::new(),
                     store_session,
                     started_session: None,
+                    turn_event_since_launch: false,
+                    failable: Vec::new(),
                     stopped: false,
                     counter: 0,
                 }
@@ -2379,8 +2912,17 @@ mod tests {
                     | Input::ProviderFailed(_) => Cause::CallResult,
                     Input::Claimed(..) => Cause::Claimed,
                     Input::Shutdown => Cause::Shutdown,
+                    Input::EffectFailed(_) => Cause::Failure,
                     _ => Cause::Other,
                 };
+                if matches!(
+                    input,
+                    Input::Driver(
+                        DriverEvent::TurnStarted { .. } | DriverEvent::TurnCompleted { .. }
+                    )
+                ) {
+                    self.turn_event_since_launch = true;
+                }
                 let is_turn_started =
                     matches!(input, Input::Driver(DriverEvent::TurnStarted { .. }));
                 if let Input::Claimed(id, Some(batch)) = &input
@@ -2471,6 +3013,7 @@ mod tests {
                         self.pending = Some(Pending::Launch {
                             resume: matches!(effect, Effect::Resume(_)),
                         });
+                        self.turn_event_since_launch = false;
                         self.driver_live = true;
                         self.driver_ready = false;
                         self.cli_turn = None;
@@ -2506,6 +3049,10 @@ mod tests {
                             let n = self.finished.entry(id.clone()).or_default();
                             *n += 1;
                             assert_eq!(*n, 1, "{id} is finished two times");
+                            if cause == Cause::Failure {
+                                // The same finish again, after a failure.
+                                continue;
+                            }
                             match outcome {
                                 InputOutcome::Done => {
                                     assert!(self.prompted.contains(id));
@@ -2548,7 +3095,11 @@ mod tests {
                         }
                     }
                     Effect::OpenSession { vendor, .. } => {
-                        assert!(turn_started, "OpenSession before TurnStarted");
+                        // PRD 6.1: only a session whose first turn ran.
+                        assert!(
+                            self.turn_event_since_launch,
+                            "OpenSession before the first turn ran"
+                        );
                         assert!(self.store_session.is_none());
                         assert_eq!(Some(vendor), self.started_session.as_ref());
                         self.store_session = Some(vendor.clone());
@@ -2581,11 +3132,101 @@ mod tests {
                     }
                     Effect::SetStatus(_) | Effect::Log(_) => {}
                 }
+                if matches!(
+                    effect,
+                    Effect::Claim(_)
+                        | Effect::FinishInputs { .. }
+                        | Effect::SetStatus(_)
+                        | Effect::BeginTurn { .. }
+                        | Effect::EndTurn { .. }
+                        | Effect::Transcript(_)
+                ) {
+                    if self.failable.len() >= 16 {
+                        self.failable.remove(0);
+                    }
+                    self.failable.push(effect.clone());
+                }
+            }
+
+            /// The actor reports that one hub or store effect failed.
+            fn fail_effect(&mut self, choice: u8) {
+                if self.stopped || self.failable.is_empty() {
+                    return;
+                }
+                let effect = self
+                    .failable
+                    .remove(usize::from(choice) % self.failable.len());
+                match &effect {
+                    Effect::Claim(id) => {
+                        // Only a claim that the hub did not answer can fail.
+                        let Some(at) = self.claims.iter().position(|claim| claim == id) else {
+                            return;
+                        };
+                        self.claims.remove(at);
+                    }
+                    Effect::FinishInputs { inputs, .. } => {
+                        for id in inputs {
+                            if let Some(n) = self.finished.get_mut(id) {
+                                *n -= 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.give(Input::EffectFailed(effect));
+            }
+
+            /// Liveness: with a driver and a hub that work, a finite sequence
+            /// of inputs brings the member back to `idle`.
+            fn settle(&mut self) {
+                for _ in 0..1000 {
+                    if self.stopped {
+                        return;
+                    }
+                    if self.pending.is_some() {
+                        // An odd choice: the event comes after the result.
+                        self.call_ok(1);
+                        continue;
+                    }
+                    if let Some(event) = self.queue.pop_front() {
+                        self.give(Input::Driver(event));
+                        continue;
+                    }
+                    if let Some((id, turn_id)) = self.cli_turn.take() {
+                        self.queue.push_back(DriverEvent::TurnCompleted {
+                            turn_id,
+                            stop: StopReason::Completed,
+                            inputs: vec![id],
+                        });
+                        continue;
+                    }
+                    if let Some(id) = self.claims.pop() {
+                        self.give(Input::Claimed(id, None));
+                        continue;
+                    }
+                    match self.m.state() {
+                        MemberState::Error => self.give(Input::Retry),
+                        // An open claim that nobody answers is a stuck member.
+                        MemberState::Idle if self.m.claim.is_none() => return,
+                        state => panic!("stuck in {state:?}: {:?}", self.m),
+                    }
+                }
+                panic!("no rest after 1000 inputs: {:?}", self.m);
+            }
+
+            /// The final shutdown, then a batch for each claim that the hub
+            /// answers late: the shutdown already returned it.
+            fn finish(&mut self) {
+                self.give(Input::Shutdown);
+                for id in std::mem::take(&mut self.claims) {
+                    self.claimed.insert(id.clone());
+                    self.give(Input::Claimed(id, Some(batch())));
+                }
             }
 
             fn act(&mut self, action: u8, choice: u8) {
                 let pick = usize::from(choice);
-                match action % 16 {
+                match action % 18 {
                     0 => self.give(Input::Wake),
                     1 => self.give(Input::Retry),
                     2 | 3 => {
@@ -2657,6 +3298,7 @@ mod tests {
                         }
                     }
                     13 => self.chaos(choice),
+                    16 => self.fail_effect(choice),
                     14 => {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {
@@ -2781,7 +3423,7 @@ mod tests {
                 for (action, choice) in actions {
                     world.act(action, choice);
                 }
-                world.give(Input::Shutdown);
+                world.finish();
                 // Each input that the hub answered with a batch is finished
                 // exactly one time.
                 for id in &world.claimed {
@@ -2790,21 +3432,25 @@ mod tests {
                 prop_assert_eq!(world.m.state(), MemberState::Stopped);
             }
 
-            /// Without the chaos inputs, each turn that began also ends, and
-            /// the member reaches `idle` or `error` when the drivers behave.
+            /// Without the inputs that break the driver contract: from each
+            /// reached state, a driver and a hub that work bring the member
+            /// back to `idle` (liveness), and each turn that began also ends.
             #[test]
-            fn a_good_driver_gets_each_turn_ended(
+            fn a_good_driver_brings_the_member_back_to_idle(
                 with_session in any::<bool>(),
                 actions in proptest::collection::vec((any::<u8>(), any::<u8>()), 0..120),
             ) {
                 let mut world = World::new(with_session);
                 world.give(Input::Begin);
                 for (action, choice) in actions {
-                    if action % 16 != 13 && action % 16 != 14 {
+                    if action % 18 != 13 && action % 18 != 14 {
                         world.act(action, choice);
                     }
                 }
-                world.give(Input::Shutdown);
+                world.settle();
+                prop_assert_eq!(world.m.state(), MemberState::Idle);
+                prop_assert!(world.pending.is_none() && world.claims.is_empty());
+                world.finish();
                 for turn in &world.begun {
                     prop_assert!(world.ended.contains(turn), "{} did not end", turn);
                 }
