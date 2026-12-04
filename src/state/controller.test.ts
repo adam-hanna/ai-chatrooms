@@ -16,6 +16,7 @@ import {
   activityEvent,
   appended,
   flushPromises,
+  HUMAN,
   member,
   memberChanged,
   message,
@@ -328,6 +329,57 @@ describe("resync (core://resync, issue #102)", () => {
     expect(h.state.room?.members.impl?.state).toBe("error");
     expect(h.seqs()).toEqual([1, 2, 3, 4, 5]);
     await h.drain();
+  });
+
+  test("after it, the state equals a fresh read, with events during the reads, and activity stays", async () => {
+    const paused = summary({ state: "paused" });
+    // A: the app that lost events.
+    const a = new Harness(200);
+    await a.startWithRoom(3);
+    a.core.emit(activityEvent(activity("impl", "text", { text: "Working" })));
+    a.lose(2); // 4 and 5: lost
+    const resync = a.controller.resync();
+    // During the reads: a member change and message 6. The reads are older.
+    a.core.emit(memberChanged(member("impl", { state: "running" })));
+    a.commit({ deliver: true });
+    a.core.resolve("listProviders", [provider("new")]);
+    a.core.resolve("listRooms", [paused]);
+    a.core.resolve("getRoom", {
+      room: paused,
+      members: [HUMAN, member("impl", { state: "error" })],
+    });
+    a.core.resolve("readMessages", a.truth.slice(0, 5));
+    await resync;
+    await flush();
+
+    // B: a fresh app that reads the final state of the core.
+    const core = new FakeCore();
+    const fresh = createCoreController(core.api);
+    fresh.start();
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    core.resolve("listProviders", [provider("new")]);
+    core.resolve("listRooms", [paused]);
+    await flush();
+    core.resolve("getRoom", {
+      room: paused,
+      members: [HUMAN, member("impl", { state: "running" })],
+    });
+    core.resolve("readMessages", a.truth);
+    await flush();
+
+    const after = a.state;
+    const expected = fresh.getState();
+    expect(after.providers).toEqual(expected.providers);
+    expect(after.rooms).toEqual(expected.rooms);
+    expect(after.activeRoomId).toEqual(expected.activeRoomId);
+    expect(after.readErrors).toEqual(expected.readErrors);
+    expect(after.room?.members).toEqual(expected.room?.members);
+    expect(after.room?.messages).toEqual(expected.room?.messages);
+    expect(after.room?.stale).toBe(false);
+    // The live activity is not a part of a snapshot. It stays.
+    expect(after.room?.activity.impl?.text).toBe("Working");
   });
 
   test("the events during the resync are held and applied after it", async () => {

@@ -4,6 +4,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomState } from "../../bindings/RoomState";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { CoreError } from "../../core/errors";
+import { isRemoved } from "../../state/members";
 import type { RoomCache } from "../../state/reducer";
 import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
@@ -46,14 +47,22 @@ export type RoomViewProps = {
  * - Members slot: a box with a fixed height that scrolls (`overflow-y: auto`).
  *   `MembersPanel` needs no scroll code.
  *
+ * `Composer` gets the members that are not removed. `MembersPanel` gets each
+ * member, also a removed one: it must not show a removed member as active
+ * (`isRemoved` in `src/state/members.ts`).
+ *
  * The props of the three parts are their whole contract. No part reads a
  * class name or an element of this file.
  */
 export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend } = props;
   const heading = useRef<HTMLHeadingElement>(null);
+  // Each member, also a removed one, for the members panel (it shows a
+  // removed member as removed). The composer gets only the members that can
+  // get a message.
   const members = useMemo(() => Object.values(room.members), [room.members]);
-  const hasFullAuto = members.some((member) => member.permissionPreset === "full_auto");
+  const activeMembers = useMemo(() => members.filter((member) => !isRemoved(member)), [members]);
+  const hasFullAuto = activeMembers.some((member) => member.permissionPreset === "full_auto");
   const send = useCallback(
     async (draft: MessageDraft) => {
       await onSend(draft);
@@ -104,7 +113,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           <Timeline messages={room.messages} members={room.members} />
         </div>
         <div className="room-composer">
-          <Composer members={members} disabled={summary.state !== "running"} onSend={send} />
+          <Composer members={activeMembers} disabled={summary.state !== "running"} onSend={send} />
         </div>
       </section>
       <aside className="room-members" aria-label="Members">

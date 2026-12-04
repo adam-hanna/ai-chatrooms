@@ -76,6 +76,21 @@ describe("the props of the parts", () => {
     expect(seen.members?.members.map((item) => item.id)).toEqual(["human", "impl", "rev"]);
   });
 
+  test("a removed member goes to MembersPanel, not to Composer, and gives no Full auto badge", () => {
+    renderRoom({
+      room: cache({
+        members: {
+          human: HUMAN,
+          gone: member("gone", { removed: true }),
+          impl: member("impl", { permissionPreset: "edit_worktree" }),
+        },
+      }),
+    });
+    expect(seen.members?.members.map((item) => item.id)).toEqual(["human", "gone", "impl"]);
+    expect(seen.composer?.members.map((item) => item.id)).toEqual(["human", "impl"]);
+    expect(within(roomHeader()).queryByText("Full auto")).toBeNull();
+  });
+
   test("MembersPanel gets the providers, the activity and onRetry", async () => {
     const props = renderRoom();
     expect(seen.members?.providers).toBe(props.providers);

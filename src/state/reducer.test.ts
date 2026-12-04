@@ -140,6 +140,19 @@ describe("snapshot", () => {
     expect(state.room?.messages).toEqual([]);
   });
 
+  test("the last seq comes from the messages, not from RoomSummary.lastSeq", () => {
+    // `lastSeq` is the value at the time of the read. No event keeps it current.
+    const state = reduce(initialState, {
+      type: "snapshot",
+      snapshot: { room: summary({ lastSeq: 10 }), members: [HUMAN] },
+      messages: messages(1, 3),
+    });
+    expect(state.room?.stale).toBe(false);
+    expect(seqs(reduce(state, { type: "event", event: appended(message(4)) }))).toEqual([
+      1, 2, 3, 4,
+    ]);
+  });
+
   test("a snapshot sorts the messages and removes duplicates", () => {
     const state = loaded([message(3), message(1), message(2), message(2, { body: "new" })]);
     expect(seqs(state)).toEqual([1, 2, 3]);
