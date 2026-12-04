@@ -19,7 +19,7 @@ use ai_chatrooms::drivers::claude::parser::{
     Parsed, StreamParser, models_from_initialize, route_from_account,
 };
 use ai_chatrooms::drivers::claude::protocol::{
-    MAX_KEPT_VALUE_BYTES, MAX_LINE_BYTES, MAX_LINE_VALUES, MAX_PROBLEMS_PER_LINE,
+    MAX_KEPT_VALUE_BYTES, MAX_LINE_BYTES, MAX_LINE_VALUES, MAX_PROBLEMS_PER_LINE, ProtocolError,
 };
 use ai_chatrooms::model::InputId;
 
@@ -557,6 +557,14 @@ fn the_memory_of_one_line_has_its_bound() {
     let payload = reply.outcome.as_ref().unwrap();
     assert!(route_from_account(&payload["account"]).is_ok());
     assert!(!models_from_initialize(payload).unwrap().is_empty());
-    // A line that keeps too many values is refused, and the refusal shows.
-    assert_eq!(invalid(&find("50 000 bad blocks").parsed), 1);
+    // A line that keeps too many values is refused as a whole, and the
+    // refusal shows: the driver sees it as a lost line (#140).
+    assert!(
+        matches!(
+            find("50 000 bad blocks").parsed.as_slice(),
+            [Parsed::Lost(ProtocolError::TooManyValues { .. })]
+        ),
+        "{:?}",
+        find("50 000 bad blocks").parsed
+    );
 }
