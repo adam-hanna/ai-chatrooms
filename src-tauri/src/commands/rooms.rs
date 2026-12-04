@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use tauri::State;
 
-use super::support::{hub_error, room_not_found, store_error};
+use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::CommandError;
 use crate::hub::PostOrigin;
 use crate::model::{
@@ -32,7 +32,7 @@ pub const READ_MESSAGES_LIMIT: u32 = 200;
 /// Returns a [`CommandError`].
 #[tauri::command]
 pub async fn list_rooms(core: State<'_, CoreState>) -> Result<Vec<RoomSummary>, CommandError> {
-    list_rooms_with(&*core.ready().await?).await
+    list_rooms_with(&*ready(&core, "list_rooms").await?).await
 }
 
 /// The body of [`list_rooms`]: each room, in the order of creation.
@@ -63,7 +63,7 @@ pub async fn create_room(
     core: State<'_, CoreState>,
     spec: NewRoom,
 ) -> Result<RoomSnapshot, CommandError> {
-    create_room_with(&*core.ready().await?, spec).await
+    create_room_with(&*ready(&core, "create_room").await?, spec).await
 }
 
 /// The body of [`create_room`]. The hub checks the spec and writes the room.
@@ -90,13 +90,14 @@ pub async fn get_room(
     core: State<'_, CoreState>,
     room_id: RoomId,
 ) -> Result<RoomSnapshot, CommandError> {
-    get_room_with(&*core.ready().await?, room_id).await
+    get_room_with(&*ready(&core, "get_room").await?, room_id).await
 }
 
-/// The body of [`get_room`]. The snapshot has each member of the room in the
-/// order in which they joined, also a removed member, so that the UI can show
-/// the name of each sender. `pendingDeliveries` comes from
-/// `Store::pending_counts`.
+/// The body of [`get_room`]. The room, its members and their pending
+/// counts come from one read transaction (`Store::room_snapshot`), so the
+/// snapshot is one point in time. It has each member in the order in which
+/// they joined, also a removed member (`removed: true`), so that the UI can
+/// show the name of each sender.
 ///
 /// # Errors
 ///
@@ -104,25 +105,17 @@ pub async fn get_room(
 pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot, CommandError> {
     const COMMAND: &str = "get_room";
     tracing::debug!(command = COMMAND, room = %room_id, "command");
-    let store = core.store();
-    let Some(room) = store
-        .room(&room_id)
+    let Some(rows) = core
+        .store()
+        .room_snapshot(&room_id)
         .await
         .map_err(|error| store_error(COMMAND, error))?
     else {
         return Err(room_not_found(COMMAND, room_id));
     };
-    let members = store
-        .members(&room_id)
-        .await
-        .map_err(|error| store_error(COMMAND, error))?;
-    let pending: HashMap<MemberId, u32> = store
-        .pending_counts(&room_id)
-        .await
-        .map_err(|error| store_error(COMMAND, error))?
-        .into_iter()
-        .collect();
-    let members = members
+    let pending: HashMap<MemberId, u32> = rows.pending.into_iter().collect();
+    let members = rows
+        .members
         .iter()
         .map(|member| {
             let count = pending.get(&member.id).copied().unwrap_or(0);
@@ -130,7 +123,7 @@ pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot,
         })
         .collect();
     Ok(RoomSnapshot {
-        room: RoomSummary::from_room(&room),
+        room: RoomSummary::from_room(&rows.room),
         members,
     })
 }
@@ -149,7 +142,13 @@ pub async fn read_messages(
     after_seq: Option<Seq>,
     limit: Option<u32>,
 ) -> Result<Vec<MessageView>, CommandError> {
-    read_messages_with(&*core.ready().await?, room_id, after_seq, limit).await
+    read_messages_with(
+        &*ready(&core, "read_messages").await?,
+        room_id,
+        after_seq,
+        limit,
+    )
+    .await
 }
 
 /// The body of [`read_messages`]. `limit: None` and a limit above
@@ -215,7 +214,7 @@ pub async fn post_message(
     room_id: RoomId,
     draft: MessageDraft,
 ) -> Result<PostReceipt, CommandError> {
-    post_message_with(&*core.ready().await?, room_id, draft).await
+    post_message_with(&*ready(&core, "post_message").await?, room_id, draft).await
 }
 
 /// The body of [`post_message`]. The sender is always the human of the room:

@@ -16,4 +16,9 @@ export type MemberView = { id: MemberId, roomId: RoomId, name: string, kind: Mem
 /**
  * The count of deliveries to this member in `pending`.
  */
-pendingDeliveries: number, };
+pendingDeliveries: number, 
+/**
+ * The member left the room. `get_room` also returns a removed member,
+ * so that the UI can show the name of each sender. M1 removes no member.
+ */
+removed: boolean, };
