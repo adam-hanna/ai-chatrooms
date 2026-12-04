@@ -76,7 +76,15 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           {ROOM_STATE_LABELS[summary.state]}
         </span>
         {hasFullAuto && <FullAutoBadge />}
-        {summary.brief.length > 0 && <p className="room-brief">{summary.brief}</p>}
+        {summary.brief.length > 0 && (
+          // A long brief scrolls in a box of some lines, so that it cannot
+          // take the height of the timeline. The box takes the focus, so that
+          // the keyboard can scroll it (WCAG 2.1.1).
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus.
+          <section className="room-brief" aria-label="Brief" tabIndex={0}>
+            {summary.brief}
+          </section>
+        )}
       </header>
       <section className="room-timeline" aria-label="Timeline">
         {room.stale && props.messagesError === null && (

@@ -133,6 +133,18 @@ export const providersChanged = (payload: ProviderStatus[]): CoreEvent => ({
   payload,
 });
 
+/**
+ * Lets each waiting promise callback run. The fake core and the controller use
+ * only promises, no timers, so this drains each chain of the code under test.
+ * It waits on no clock. The suite passes with 4 turns of the microtask queue
+ * and fails with 2, so 100 turns give a wide margin.
+ */
+export async function flushPromises(): Promise<void> {
+  for (let turn = 0; turn < 100; turn += 1) {
+    await Promise.resolve();
+  }
+}
+
 /** A promise with its `resolve` and `reject`, so that a test decides when a command answers. */
 export type Deferred<T> = {
   promise: Promise<T>;

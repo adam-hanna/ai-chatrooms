@@ -4,7 +4,10 @@ import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
+import { failOnConsoleErrors, settledScreen } from "../../state/testingDom";
 import { SetupForm } from "./SetupForm";
+
+failOnConsoleErrors();
 
 afterEach(() => {
   cleanup();
@@ -294,7 +297,7 @@ describe("submit", () => {
     });
     fillValid();
     submit();
-    const error = await screen.findByText(/the repository does not exist/);
+    const error = (await settledScreen()).getByText(/the repository does not exist/);
     expect(error.textContent).toBe("The core refused the room: the repository does not exist");
     expect(error.getAttribute("role")).toBe("alert");
     expect(document.activeElement).toBe(error);
@@ -308,7 +311,7 @@ describe("submit", () => {
     renderForm({ onCreate: () => Promise.reject(new CoreError("unavailable", "the hub stopped")) });
     fillValid();
     submit();
-    const error = await screen.findByText(/the hub stopped/);
+    const error = (await settledScreen()).getByText(/the hub stopped/);
     expect(error.textContent).toBe("The room was not created: the hub stopped");
   });
 });
@@ -357,7 +360,7 @@ describe("refresh", () => {
   test("a failed refresh shows its error", async () => {
     renderForm({ onRefreshProviders: () => Promise.reject(new CoreError("io", "no shell")) });
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("The refresh failed: no shell")).toBeTruthy();
+    expect((await settledScreen()).getByText("The refresh failed: no shell")).toBeTruthy();
   });
 });
 

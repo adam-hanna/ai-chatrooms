@@ -384,9 +384,12 @@ fieldset {
   overflow-wrap: anywhere;
 }
 
+/* At most 4 lines (line-height 1.5); a longer brief scrolls. */
 .room-brief {
   flex-basis: 100%;
+  max-height: 6em;
   margin: 0;
+  overflow-y: auto;
   color: var(--color-muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;

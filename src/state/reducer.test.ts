@@ -152,6 +152,26 @@ describe("snapshot", () => {
     expect(state.room?.stale).toBe(false);
   });
 
+  test("a second snapshot of the same room keeps the older messages that join its list", () => {
+    const state = reduce(loaded(messages(1, 5)), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: [message(4, { failedFor: ["impl"] }), message(5), message(6)],
+    });
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.room?.messages[3]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("a second snapshot after a gap keeps only the new run", () => {
+    const state = reduce(loaded(messages(1, 3)), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(7, 9),
+    });
+    expect(seqs(state)).toEqual([7, 8, 9]);
+    expect(state.room?.stale).toBe(false);
+  });
+
   test("a second snapshot of the same room keeps the activity of its members", () => {
     let state = reduce(loaded(), {
       type: "event",

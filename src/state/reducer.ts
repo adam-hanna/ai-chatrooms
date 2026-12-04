@@ -141,8 +141,10 @@ function reduceSnapshot(state: UiState, snapshot: RoomSnapshot, list: MessageVie
       }
     }
   }
+  // A new snapshot of the same room keeps the older cached messages that join
+  // the new list. The new list wins for a `seq` that both have.
   const { messages, gap } = contiguous(
-    list.filter((message) => message.roomId === roomId),
+    [...(previous?.messages ?? []), ...list.filter((message) => message.roomId === roomId)],
     null,
   );
   let next = withReadError(state, "room", null);
@@ -230,6 +232,9 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       return reduceMessageAppended(state, event.payload);
     case "member://activity":
       return reduceActivity(state, event.payload);
+    default:
+      // An event that this version does not know changes nothing.
+      return state;
   }
 }
 

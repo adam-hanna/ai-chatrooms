@@ -1,6 +1,6 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
 import { COMMANDS } from "./core/commands";
@@ -9,6 +9,7 @@ import { resetSeen, seen, timelineSeqs } from "./features/room/testDoubles";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   appended,
+  flushPromises,
   HUMAN,
   member,
   message,
@@ -17,6 +18,7 @@ import {
   snapshot,
   summary,
 } from "./state/testing";
+import { failOnConsoleErrors, settle, settled, settledScreen } from "./state/testingDom";
 
 // The shell tests check the props that the parts get, not their output. Issues
 // #70 and #71 replace the parts with no change to this file (design 8.4).
@@ -30,6 +32,8 @@ vi.mock("./features/members/MembersPanel", async () => ({
   MembersPanel: (await import("./features/room/testDoubles")).MembersPanelDouble,
 }));
 
+failOnConsoleErrors();
+
 beforeEach(() => {
   resetSeen();
 });
@@ -38,7 +42,7 @@ afterEach(async () => {
   cleanup();
   // The hook stops its listeners in a promise callback after the unmount. Let
   // it run before the mocks go away.
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await flushPromises();
   clearMocks();
 });
 
@@ -50,16 +54,17 @@ function element(value: HTMLElement | null | undefined): HTMLElement {
 }
 
 async function waitForCall(core: FakeCore, name: CommandName): Promise<void> {
-  await waitFor(() => expect(core.calls(name).length).toBeGreaterThan(0));
+  await settle();
+  expect(core.calls(name).length).toBeGreaterThan(0);
 }
 
 /** Starts the app on a fake core that is ready and has the given rooms. */
 async function startApp(rooms = [summary()]) {
   const core = new FakeCore();
   render(<App api={core.api} />);
-  act(() => core.listen());
+  await settle(() => core.listen());
   await waitForCall(core, "listRooms");
-  act(() => {
+  await settle(() => {
     core.resolve("appInfo", INFO);
     core.resolve("listProviders", [provider("a"), provider("b")]);
     core.resolve("listRooms", rooms);
@@ -69,11 +74,11 @@ async function startApp(rooms = [summary()]) {
 
 async function showRoom(core: FakeCore, list = messages(1, 2)): Promise<void> {
   await waitForCall(core, "getRoom");
-  act(() => {
+  await settle(() => {
     core.resolve("getRoom", snapshot([HUMAN, member("impl"), member("rev")]));
     core.resolve("readMessages", list);
   });
-  await screen.findByRole("heading", { name: "Review loop" });
+  (await settledScreen()).getByRole("heading", { name: "Review loop" });
 }
 
 describe("the shell", () => {
@@ -81,20 +86,20 @@ describe("the shell", () => {
     const core = new FakeCore();
     render(<App api={core.api} />);
     expect(screen.getByRole("status").textContent).toBe("Starting the core…");
-    act(() => core.listen());
+    await settle(() => core.listen());
     await waitForCall(core, "appInfo");
-    act(() => core.resolve("appInfo", INFO));
-    expect(await screen.findByText("Test App")).toBeTruthy();
+    await settle(() => core.resolve("appInfo", INFO));
+    expect((await settledScreen()).getByText("Test App")).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("Reading the rooms…");
   });
 
   test("shows the error when the core did not start", async () => {
     const core = new FakeCore();
     render(<App api={core.api} />);
-    act(() => core.listen());
+    await settle(() => core.listen());
     await waitForCall(core, "appInfo");
-    act(() => core.reject("appInfo", { kind: "startup", message: "disk full" }));
-    const alert = await screen.findByRole("alert");
+    await settle(() => core.reject("appInfo", { kind: "startup", message: "disk full" }));
+    const alert = (await settledScreen()).getByRole("alert");
     expect(alert.textContent).toContain("The core did not start");
     expect(alert.textContent).toContain("disk full");
   });
@@ -102,13 +107,13 @@ describe("the shell", () => {
   test("a failed read of the rooms shows its error and Try again reads again", async () => {
     const core = new FakeCore();
     render(<App api={core.api} />);
-    act(() => core.listen());
+    await settle(() => core.listen());
     await waitForCall(core, "listRooms");
-    act(() => {
+    await settle(() => {
       core.resolve("appInfo", INFO);
       core.reject("listRooms", { kind: "database", message: "locked" });
     });
-    const alert = await screen.findByRole("alert");
+    const alert = (await settledScreen()).getByRole("alert");
     expect(alert.textContent).toContain("The rooms could not be read.");
     expect(alert.textContent).toContain("locked");
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
@@ -119,11 +124,11 @@ describe("the shell", () => {
   test("a failed read of the room shows its error", async () => {
     const core = await startApp();
     await waitForCall(core, "getRoom");
-    act(() => {
+    await settle(() => {
       core.reject("getRoom", { kind: "not_found", message: "no such room" });
       core.resolve("readMessages", []);
     });
-    const alert = await screen.findByRole("alert");
+    const alert = (await settledScreen()).getByRole("alert");
     expect(alert.textContent).toContain("The room could not be read.");
     expect(within(alert).getByRole("button", { name: "Try again" })).toBeTruthy();
   });
@@ -132,13 +137,13 @@ describe("the shell", () => {
 describe("no room", () => {
   test("shows the setup form", async () => {
     await startApp([]);
-    expect(await screen.findByRole("heading", { name: "New room" })).toBeTruthy();
+    expect((await settledScreen()).getByRole("heading", { name: "New room" })).toBeTruthy();
     expect(screen.getByText("Each agent runs on Full auto in this version.")).toBeTruthy();
   });
 
   test("the form creates the room, and the app then shows it", async () => {
     const core = await startApp([]);
-    await screen.findByRole("heading", { name: "New room" });
+    (await settledScreen()).getByRole("heading", { name: "New room" });
     fireEvent.change(screen.getByLabelText("Room name"), { target: { value: "Review loop" } });
     fireEvent.change(screen.getByLabelText("Repository path"), {
       target: { value: "/work/repo" },
@@ -153,15 +158,17 @@ describe("no room", () => {
       "a",
       "b",
     ]);
-    act(() => core.resolve("createRoom", snapshot([HUMAN, member("impl"), member("rev")])));
-    const heading = await screen.findByRole("heading", { name: "Review loop" });
+    await settle(() =>
+      core.resolve("createRoom", snapshot([HUMAN, member("impl"), member("rev")])),
+    );
+    const heading = (await settledScreen()).getByRole("heading", { name: "Review loop" });
     expect(document.activeElement).toBe(heading);
     expect(core.log).not.toContain("getRoom");
   });
 
   test("a refused room shows the message of the core at the form", async () => {
     const core = await startApp([]);
-    await screen.findByRole("heading", { name: "New room" });
+    (await settledScreen()).getByRole("heading", { name: "New room" });
     fireEvent.change(screen.getByLabelText("Room name"), { target: { value: "Room" } });
     fireEvent.change(screen.getByLabelText("Repository path"), {
       target: { value: "/missing" },
@@ -171,9 +178,11 @@ describe("no room", () => {
     fireEvent.change(element(names[1]), { target: { value: "rev" } });
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
     await waitForCall(core, "createRoom");
-    act(() => core.reject("createRoom", { kind: "invalid", message: "/missing does not exist" }));
+    await settle(() =>
+      core.reject("createRoom", { kind: "invalid", message: "/missing does not exist" }),
+    );
     expect(
-      await screen.findByText(/The core refused the room: \/missing does not exist/),
+      (await settledScreen()).getByText(/The core refused the room: \/missing does not exist/),
     ).toBeTruthy();
   });
 });
@@ -197,23 +206,25 @@ describe("a room", () => {
   test("a new message from an event reaches the timeline", async () => {
     const core = await startApp();
     await showRoom(core);
-    act(() => core.emit(appended(message(3))));
+    await settle(() => core.emit(appended(message(3))));
     expect(timelineSeqs()).toEqual([1, 2, 3]);
   });
 
   test("a failed read after a gap shows its error and Read again", async () => {
     const core = await startApp();
     await showRoom(core);
-    act(() => core.emit(appended(message(9))));
-    expect(await screen.findByText("Reading the missing messages…")).toBeTruthy();
+    await settle(() => core.emit(appended(message(9))));
+    expect((await settledScreen()).getByText("Reading the missing messages…")).toBeTruthy();
     await waitForCall(core, "readMessages");
-    act(() => core.reject("readMessages", { kind: "unavailable", message: "the hub stopped" }));
-    const alert = await screen.findByRole("alert");
+    await settle(() =>
+      core.reject("readMessages", { kind: "unavailable", message: "the hub stopped" }),
+    );
+    const alert = (await settledScreen()).getByRole("alert");
     expect(alert.textContent).toContain("Some messages could not be read: the hub stopped");
     fireEvent.click(within(alert).getByRole("button", { name: "Read again" }));
     await waitForCall(core, "readMessages");
-    act(() => core.resolve("readMessages", messages(3, 9)));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await settle(() => core.resolve("readMessages", messages(3, 9)));
+    await settled(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(timelineSeqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
   });
 });
@@ -236,7 +247,7 @@ describe("with the Tauri IPC", () => {
       { shouldMockEvents: true },
     );
     render(<App />);
-    expect(await screen.findByRole("heading", { name: "New room" })).toBeTruthy();
+    expect((await settledScreen()).getByRole("heading", { name: "New room" })).toBeTruthy();
     expect(screen.getByText("Test App")).toBeTruthy();
   });
 
@@ -264,7 +275,7 @@ describe("with the Tauri IPC", () => {
       { shouldMockEvents: true },
     );
     render(<App />);
-    expect(await screen.findByRole("heading", { name: "Review loop" })).toBeTruthy();
+    expect((await settledScreen()).getByRole("heading", { name: "Review loop" })).toBeTruthy();
     expect(timelineSeqs()).toEqual([1]);
   });
 
@@ -280,6 +291,6 @@ describe("with the Tauri IPC", () => {
       { shouldMockEvents: true },
     );
     render(<App />);
-    expect(await screen.findByText("Test App")).toBeTruthy();
+    expect((await settledScreen()).getByText("Test App")).toBeTruthy();
   });
 });

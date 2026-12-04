@@ -73,6 +73,13 @@ export type CoreController = CoreActions & {
   subscribe(listener: () => void): () => void;
   /** Listens to the events, then reads. Returns the function that stops the listeners. */
   start(): () => void;
+  /**
+   * Reads each snapshot again: the providers, the rooms, and the room and the
+   * last messages of the active room. Call it when the core says that it lost
+   * state events (`core://resync`, issue #102). The events that arrive during
+   * the reads are held and applied after them.
+   */
+  resync(): Promise<void>;
 };
 
 export type ControllerOptions = {
@@ -95,6 +102,9 @@ function domainOf(event: CoreEvent): Domain | null {
     case "member://activity":
     case "message://appended":
       return "room";
+    default:
+      // An event that this version does not know is never held.
+      return null;
   }
 }
 
@@ -115,6 +125,8 @@ export function createCoreController(
   /** The token of the `start` call whose listeners exist. `null`: no reads start by themselves. */
   let live: object | null = null;
   let loadingRoom: string | null = null;
+  /** A resync came while a room read ran. That read can be older than the lost events. */
+  let roomAgain = false;
   let readingMessages: string | null = null;
 
   function dispatch(action: Action): void {
@@ -216,7 +228,14 @@ export function createCoreController(
       );
     } finally {
       loadingRoom = null;
-      followUp();
+      const again = roomAgain;
+      roomAgain = false;
+      const activeRoomId = state.activeRoomId;
+      if (again && activeRoomId !== null) {
+        await loadRoom(activeRoomId);
+      } else {
+        followUp();
+      }
     }
   }
 
@@ -236,18 +255,20 @@ export function createCoreController(
             const list = await api.readMessages(roomId, afterSeq, readLimit);
             const last = list.at(-1)?.seq ?? afterSeq;
             // A page with fewer items than the limit is the last page. A page
-            // that does not go past `afterSeq` is also the last: this stops a
-            // loop when the core does not agree with itself.
+            // that does not go past `afterSeq` is also the last.
             const complete = list.length < readLimit || last <= afterSeq;
             dispatch({ type: "messages", roomId, messages: list, complete });
+            // Each read must move the end of the cache, or close the gap. A
+            // page that does neither (for example a full page that does not
+            // join the cache) comes from a core that does not agree with
+            // itself. Stop with an error and let the user read again. Thus
+            // the count of reads is at most the count of missing messages
+            // plus one.
+            const end = state.room?.messages.at(-1)?.seq ?? 0;
+            if (end <= afterSeq && (state.room?.stale === true || !complete)) {
+              throw new CoreError("internal", `The messages after #${afterSeq} are missing.`);
+            }
             if (complete) {
-              const end = state.room?.messages.at(-1)?.seq ?? 0;
-              if (state.room?.stale === true && end <= afterSeq) {
-                // The read gave nothing new and the gap is still there. Do
-                // not read again by itself: show the error and let the user
-                // read again.
-                throw new CoreError("internal", `The messages after #${afterSeq} are missing.`);
-              }
               return;
             }
           }
@@ -318,6 +339,19 @@ export function createCoreController(
       };
     },
     start,
+
+    async resync() {
+      const reads: Promise<void>[] = [loadProviders(), loadRooms()];
+      const roomId = state.activeRoomId;
+      if (roomId !== null) {
+        if (loadingRoom !== null) {
+          roomAgain = true;
+        } else {
+          reads.push(loadRoom(roomId));
+        }
+      }
+      await Promise.all(reads);
+    },
 
     createRoom: (spec) =>
       call(() =>

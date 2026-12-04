@@ -4,6 +4,7 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import { CoreError } from "../../core/errors";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
+import { failOnConsoleErrors } from "../../state/testingDom";
 import { RoomView, type RoomViewProps } from "./RoomView";
 import { resetSeen, seen } from "./testDoubles";
 
@@ -21,6 +22,8 @@ vi.mock("../members/MembersPanel", async () => ({
 beforeEach(() => {
   resetSeen();
 });
+
+failOnConsoleErrors();
 
 afterEach(() => {
   cleanup();
@@ -43,7 +46,7 @@ function renderRoom(change: Partial<RoomViewProps> = {}, room: Partial<RoomSumma
     providers: [provider("a")],
     messagesError: null,
     providersError: null,
-    onSend: vi.fn(() => Promise.resolve({ seq: 4, deliveredTo: ["impl"] })),
+    onSend: vi.fn(() => Promise.resolve({ seq: 4, deliveredTo: ["impl"], toHuman: false })),
     onRetry: vi.fn(() => Promise.resolve()),
     onReload: vi.fn(() => Promise.resolve()),
     ...change,
@@ -111,9 +114,22 @@ describe("the room header", () => {
     renderRoom();
     const heading = screen.getByRole("heading", { name: "Review loop" });
     expect(document.activeElement).toBe(heading);
-    const header = heading.closest("header") as HTMLElement;
-    expect(within(header).getByText("Running")).toBeTruthy();
-    expect(within(header).getByText("Fix the parser.")).toBeTruthy();
+    expect(within(roomHeader()).getByText("Running")).toBeTruthy();
+    expect(within(roomHeader()).getByRole("region", { name: "Brief" }).textContent).toBe(
+      "Fix the parser.",
+    );
+  });
+
+  test("the keyboard can reach the brief box, which scrolls (styles.css)", () => {
+    renderRoom();
+    const brief = within(roomHeader()).getByRole("region", { name: "Brief" });
+    expect(brief.tabIndex).toBe(0);
+    expect(brief.className).toBe("room-brief");
+  });
+
+  test("an empty brief shows no brief box", () => {
+    renderRoom({}, { brief: "" });
+    expect(within(roomHeader()).queryByRole("region", { name: "Brief" })).toBeNull();
   });
 
   test("shows the Full auto badge when an agent is on Full auto", () => {

@@ -6,13 +6,16 @@
 // checks that the cache equals the true log.
 
 import { describe, expect, test } from "vitest";
+import roomsSource from "../../src-tauri/src/commands/rooms.rs?raw";
 import type { MessageView } from "../bindings/MessageView";
-import { type CoreController, createCoreController } from "./controller";
+import type { CoreEvent } from "../core/events";
+import { type CoreController, createCoreController, READ_LIMIT } from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
 import {
   activity,
   activityEvent,
   appended,
+  flushPromises,
   member,
   memberChanged,
   message,
@@ -25,9 +28,9 @@ import {
 
 const LIMIT = 3;
 
-function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
+// The controller and the fake core use only promises, so a drain of the
+// promise callbacks is a full step. No test here waits on a clock.
+const flush = flushPromises;
 
 class Harness {
   readonly core = new FakeCore();
@@ -251,6 +254,155 @@ describe("the reported sequences", () => {
   });
 });
 
+describe("a core that does not agree with itself", () => {
+  test("a full page that does not join the cache stops after one read with an error", async () => {
+    const h = new Harness(3);
+    await h.startWithRoom(2);
+    h.core.emit(appended(message(9)));
+    await flush();
+    // Each read answers a full page that starts after a gap: 4, 5, 6.
+    for (let round = 0; round < 5 && h.pendingReads > 0; round += 1) {
+      h.core.resolve("readMessages", [message(4), message(5), message(6)]);
+      await flush();
+    }
+    expect(h.core.log.filter((step) => step === "readMessages")).toHaveLength(2); // start + 1
+    expect(h.pendingReads).toBe(0);
+    expect(h.seqs()).toEqual([1, 2]);
+    expect(h.state.room?.stale).toBe(true);
+    expect(h.state.readErrors.messages?.message).toBe("The messages after #2 are missing.");
+    // A gap after the error starts no read by itself.
+    h.core.emit(appended(message(10)));
+    await flush();
+    expect(h.pendingReads).toBe(0);
+  });
+
+  test("each read moves the end of the cache or ends with an error", async () => {
+    const h = new Harness(3);
+    await h.startWithRoom(2);
+    h.lose(10);
+    h.commit({ deliver: true }); // 13: a gap of 10
+    await flush();
+    let reads = 0;
+    while (h.pendingReads > 0) {
+      const before = h.seqs().at(-1) ?? 0;
+      h.answerRead();
+      reads += 1;
+      await flush();
+      expect((h.seqs().at(-1) ?? 0) > before || h.state.readErrors.messages !== null).toBe(true);
+    }
+    // 11 missing messages in pages of 3: 4 reads.
+    expect(reads).toBe(4);
+    await h.drain();
+  });
+});
+
+test("READ_LIMIT is the limit of read_messages in the core", () => {
+  const value = /pub const READ_MESSAGES_LIMIT: u32 = (\d+);/.exec(roomsSource)?.[1];
+  expect(value).toBeDefined();
+  expect(READ_LIMIT).toBe(Number(value));
+});
+
+describe("resync (core://resync, issue #102)", () => {
+  test("reads each snapshot again and gets each change whose event was lost", async () => {
+    const h = new Harness(200);
+    await h.startWithRoom(3);
+    // The core lost these events: a member change, a room change, new
+    // providers, and two new messages.
+    h.commit({ lost: true });
+    h.commit({ lost: true });
+    const resync = h.controller.resync();
+    expect(h.core.calls("listProviders")).toEqual([[false]]);
+    expect(h.core.calls("listRooms")).toEqual([[]]);
+    expect(h.core.calls("getRoom")).toEqual([[ROOM_ID]]);
+    expect(h.core.calls("readMessages")).toEqual([[ROOM_ID, null, null]]);
+    h.core.resolve("listProviders", [provider("new")]);
+    h.core.resolve("listRooms", [summary({ state: "paused" })]);
+    h.core.resolve("getRoom", {
+      room: summary({ state: "paused" }),
+      members: [member("impl", { state: "error" })],
+    });
+    h.answerRead();
+    await resync;
+    expect(h.state.providers).toEqual([provider("new")]);
+    expect(h.state.rooms[ROOM_ID]?.state).toBe("paused");
+    expect(h.state.room?.members.impl?.state).toBe("error");
+    expect(h.seqs()).toEqual([1, 2, 3, 4, 5]);
+    await h.drain();
+  });
+
+  test("the events during the resync are held and applied after it", async () => {
+    const h = new Harness(200);
+    await h.startWithRoom(2);
+    const resync = h.controller.resync();
+    h.core.emit(memberChanged(member("impl", { state: "running" })));
+    h.core.emit(roomChanged(summary({ state: "paused" })));
+    h.commit({ deliver: true });
+    expect(h.state.room?.members.impl?.state).toBe("idle");
+    h.core.resolve("listProviders", []);
+    h.core.resolve("listRooms", [summary()]);
+    h.core.resolve("getRoom", snapshot());
+    h.core.resolve("readMessages", h.truth.slice(0, 2));
+    await resync;
+    expect(h.state.room?.members.impl?.state).toBe("running");
+    expect(h.state.rooms[ROOM_ID]?.state).toBe("paused");
+    expect(h.seqs()).toEqual([1, 2, 3]);
+  });
+
+  test("a resync during a room read reads the room again after it", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("listRooms", [summary()]);
+    await flush();
+    expect(core.calls("getRoom")).toHaveLength(1);
+    void controller.resync();
+    // The room read that started before the resync can be older than the lost events.
+    expect(core.calls("getRoom")).toHaveLength(1);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await flush();
+    expect(core.calls("getRoom")).toHaveLength(1);
+    core.resolve("getRoom", snapshot([member("impl", { state: "running" })]));
+    core.resolve("readMessages", []);
+    await flush();
+    expect(controller.getState().room?.members.impl?.state).toBe("running");
+  });
+
+  test("a resync keeps the older cached messages that join the new list", async () => {
+    const h = new Harness(200);
+    await h.startWithRoom(3);
+    const resync = h.controller.resync();
+    h.core.resolve("listProviders", []);
+    h.core.resolve("listRooms", [summary()]);
+    h.core.resolve("getRoom", snapshot());
+    // The core returns only the newest messages.
+    h.core.resolve("readMessages", [message(3, { failedFor: ["impl"] })]);
+    await resync;
+    expect(h.seqs()).toEqual([1, 2, 3]);
+    expect(h.state.room?.messages[2]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("with no active room, it reads the providers and the rooms", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("listRooms", []);
+    core.resolve("listProviders", []);
+    await flush();
+    const resync = controller.resync();
+    core.resolve("listProviders", [provider("a")]);
+    core.resolve("listRooms", [summary()]);
+    await resync;
+    await flush();
+    // The new room is active, and its snapshot is read.
+    expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
+  });
+});
+
 describe("start and stop (StrictMode runs the effect two times)", () => {
   test("start, stop, start: one set of reads, and each event once", async () => {
     const core = new FakeCore();
@@ -277,16 +429,48 @@ describe("start and stop (StrictMode runs the effect two times)", () => {
     expect(controller.getState().room?.activity.impl?.text).toBe("a");
   });
 
-  test("after stop, no read starts by itself", async () => {
+  test("after stop, a read that ends leaves no new read (the live guard)", async () => {
     const h = new Harness(200);
     await h.startWithRoom(2);
+    h.lose(2);
+    h.commit({ deliver: true }); // 5: a gap, a read starts
+    await flush();
+    expect(h.pendingReads).toBe(1);
+    h.lose(2);
+    h.commit({ deliver: true }); // 8: held by the gate, a new gap after the read
     h.stopListening();
     await flush();
     expect(h.core.activeListeners).toBe(0);
-    h.lose(1);
-    h.commit({ deliver: true });
+    h.core.resolve("readMessages", h.truth.slice(2, 5));
     await flush();
+    // The held event 8 sets stale, but no read starts after the stop.
+    expect(h.state.room?.stale).toBe(true);
     expect(h.pendingReads).toBe(0);
+  });
+
+  test("after stop, an event that the listener still gets changes nothing", async () => {
+    const core = new FakeCore();
+    const listener: { handler: ((event: CoreEvent) => void) | null } = { handler: null };
+    // A listener whose stop function does nothing, as when an event is already
+    // on its way to the webview at the stop.
+    const controller = createCoreController({
+      ...core.api,
+      onCoreEvent: (next) => {
+        listener.handler = next;
+        return Promise.resolve(() => undefined);
+      },
+    });
+    const stop = controller.start();
+    await flush();
+    core.resolve("listRooms", [summary()]);
+    await flush();
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await flush();
+    stop();
+    const before = controller.getState();
+    listener.handler?.(appended(message(1)));
+    expect(controller.getState()).toBe(before);
   });
 });
 
@@ -418,41 +602,49 @@ function random(seed: number): () => number {
   };
 }
 
-test("random interleavings of events, lost events, reads, failures and Read again", async () => {
-  for (let seed = 1; seed <= 150; seed += 1) {
-    const next = random(seed);
-    const h = new Harness();
-    await h.startWithRoom(Math.floor(next() * 4));
-    for (let op = 0; op < 40; op += 1) {
-      const pick = next();
-      if (pick < 0.3) {
-        h.commit();
-      } else if (pick < 0.4) {
-        h.commit({ lost: true });
-      } else if (pick < 0.6) {
-        h.deliverNext();
-      } else if (pick < 0.75) {
-        if (h.pendingReads > 0) {
-          h.answerRead();
+/** 150 seeds in 15 groups. Each group takes some milliseconds; the limit has a wide margin. */
+const SEED_GROUPS = Array.from({ length: 15 }, (_, group) => group * 10 + 1);
+const RANDOM_GROUP_TIMEOUT_MS = 10_000;
+
+test.each(SEED_GROUPS)(
+  "random interleavings of events, lost events, reads, failures and Read again, seeds %i to +9",
+  async (firstSeed) => {
+    for (let seed = firstSeed; seed < firstSeed + 10; seed += 1) {
+      const next = random(seed);
+      const h = new Harness();
+      await h.startWithRoom(Math.floor(next() * 4));
+      for (let op = 0; op < 40; op += 1) {
+        const pick = next();
+        if (pick < 0.3) {
+          h.commit();
+        } else if (pick < 0.4) {
+          h.commit({ lost: true });
+        } else if (pick < 0.6) {
+          h.deliverNext();
+        } else if (pick < 0.75) {
+          if (h.pendingReads > 0) {
+            h.answerRead();
+          }
+        } else if (pick < 0.82) {
+          if (h.pendingReads > 0) {
+            h.failRead();
+          }
+        } else if (pick < 0.88) {
+          void h.controller.reload();
+        } else {
+          await flush();
         }
-      } else if (pick < 0.82) {
-        if (h.pendingReads > 0) {
-          h.failRead();
-        }
-      } else if (pick < 0.88) {
-        void h.controller.reload();
-      } else {
-        await flush();
+        expectContiguous(h);
       }
-      expectContiguous(h);
+      // A lost event shows only when a later event arrives (design 8.3). The
+      // core sends one more message, so that each loss shows.
+      h.commit();
+      try {
+        await h.drain();
+      } catch (error) {
+        throw new Error(`seed ${seed}: ${String(error)}`);
+      }
     }
-    // A lost event shows only when a later event arrives (design 8.3). The
-    // core sends one more message, so that each loss shows.
-    h.commit();
-    try {
-      await h.drain();
-    } catch (error) {
-      throw new Error(`seed ${seed}: ${String(error)}`);
-    }
-  }
-});
+  },
+  RANDOM_GROUP_TIMEOUT_MS,
+);
