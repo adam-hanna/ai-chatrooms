@@ -333,6 +333,37 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
+// File and byte helpers of `cli_env` (issue #58). They hold the only
+// platform-specific file code of the crate.
+
+/// An `OsString` from raw bytes, for example a name or a value of the output
+/// of `env -0`. On Unix each byte sequence is a valid `OsString`.
+pub fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes)
+}
+
+/// Tells if `path` is a file with an execute bit. The check follows symbolic
+/// links. A directory is not an executable file.
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Sets the permission bits of a file. Tests make fake CLIs with it.
+#[cfg(test)]
+pub(crate) fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Makes a symbolic link at `link` to `target`. Tests use it.
+#[cfg(test)]
+pub(crate) fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

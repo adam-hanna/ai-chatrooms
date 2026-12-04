@@ -9,10 +9,10 @@
 //! meant that path. The core starts each CLI by its full path.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{DiscoverError, Discovered, FoundBy};
+use crate::process::platform;
 
 /// The directories of the fallback list after `~/.local/bin`.
 const SYSTEM_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
@@ -60,7 +60,7 @@ pub fn discover(
         (setting, FoundBy::Setting),
     ] {
         if let Some(path) = configured {
-            return if path.is_absolute() && is_executable_file(path) {
+            return if path.is_absolute() && platform::is_executable_file(path) {
                 Ok(Discovered {
                     path: path.to_path_buf(),
                     found_by,
@@ -81,7 +81,7 @@ pub fn discover(
     }
     fallback_paths(executable_name, home)
         .into_iter()
-        .find(|candidate| is_executable_file(candidate))
+        .find(|candidate| platform::is_executable_file(candidate))
         .map(|path| Discovered {
             path,
             found_by: FoundBy::Fallback,
@@ -95,7 +95,7 @@ fn on_path(executable_name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_var?)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(executable_name))
-        .find(|candidate| is_executable_file(candidate))
+        .find(|candidate| platform::is_executable_file(candidate))
 }
 
 /// The fallback list for a CLI, in order.
@@ -110,13 +110,6 @@ fn fallback_paths(executable_name: &str, home: &Path) -> Vec<PathBuf> {
             .map(|dir| Path::new(dir).join(executable_name)),
     );
     paths
-}
-
-/// A file (also through a symbolic link: the CLIs install as links) with an
-/// execute bit. A directory is not a hit.
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
@@ -148,7 +141,7 @@ mod tests {
             let path = self.root().join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            platform::set_mode(&path, mode).unwrap();
             path
         }
 
@@ -320,7 +313,7 @@ mod tests {
         let target = tree.exe("versions/1.0.0");
         std::fs::create_dir_all(tree.root().join("bin")).unwrap();
         let link = tree.root().join("bin").join(NAME);
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        platform::symlink(&target, &link).unwrap();
         assert_eq!(
             discover(
                 NAME,

@@ -565,7 +565,6 @@ fn first_line(output: &Output) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
 
     use async_trait::async_trait;
 
@@ -614,7 +613,7 @@ mod tests {
                 "#!/bin/sh\ncase \"$1\" in\n--version) /usr/bin/env > \"$0.env\"; pwd >> \"$0.env\"; echo; echo 'fake-cli 1.2.3' ;;\n--help) printf '%s\\n' '{help}' ;;\n*) exit 2 ;;\nesac\n"
             );
             std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            platform::set_mode(&path, 0o755).unwrap();
             path
         }
 
@@ -888,7 +887,7 @@ mod tests {
         let cli = fixture.path("bin/aichatrooms-fake-cli-broken");
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
         std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        platform::set_mode(&cli, 0o755).unwrap();
         let (provider, _) = fake(descriptor(
             "p",
             "aichatrooms-fake-cli-broken",
@@ -1103,7 +1102,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let quiet = fixture.path("quiet-shell");
         std::fs::write(&quiet, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        platform::set_mode(&quiet, 0o755).unwrap();
         for shell in [fixture.path("no-such-shell"), quiet] {
             let (provider, _) = FakeProvider::new("fake");
             let id = ProviderId::from("fake");

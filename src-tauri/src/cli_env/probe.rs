@@ -26,7 +26,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -255,8 +254,8 @@ fn parse(bytes: &[u8], marker: &[u8]) -> Option<BTreeMap<OsString, OsString>> {
             let (name, value) = (entry.get(..equals)?, entry.get(equals + 1..)?);
             (!name.is_empty()).then(|| {
                 (
-                    OsString::from_vec(name.to_vec()),
-                    OsString::from_vec(value.to_vec()),
+                    platform::os_string_from_bytes(name.to_vec()),
+                    platform::os_string_from_bytes(value.to_vec()),
                 )
             })
         })
@@ -586,8 +585,7 @@ pub(crate) mod tests {
         ] {
             let shell = home.path().join(name);
             std::fs::write(&shell, body).unwrap();
-            std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
+            platform::set_mode(&shell, 0o755).unwrap();
             let result =
                 probe_login_shell_with(&home.options(Some(&shell), Duration::from_secs(10))).await;
             assert_eq!(result.unwrap_err(), ProbeError::NoMarkers, "{name}");
