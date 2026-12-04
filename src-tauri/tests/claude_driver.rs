@@ -1287,8 +1287,11 @@ async fn a_long_stderr_line_is_cut() {
 /// prints no line at all, so only the prompt arms the timer.
 #[tokio::test]
 async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
+    // `lost_line` is short too: a timer that stops a turn with no lost line
+    // fails this test (review round 2 of PR #125, P1-1).
     let limits = Limits {
         silence_warning: Duration::from_millis(300),
+        lost_line: Duration::from_millis(100),
         ..Limits::default()
     };
     for scenario in ["lost_result", "silent_turn"] {
@@ -1326,6 +1329,85 @@ async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
         ));
         driver.shutdown().await.unwrap();
     }
+}
+
+/// Review round 2 of PR #125, P1-1: a stray line early in a turn, then the
+/// rest of the turn, then a silence longer than `lost_line`, then the
+/// `result`. The later lines show that the stray line was not the `result`:
+/// the turn completes.
+#[tokio::test]
+async fn a_stray_line_early_in_a_turn_does_not_stop_a_later_silence() {
+    let rig = Rig::new().await;
+    let limits = Limits {
+        lost_line: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "stray_then_slow_result",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    next(&mut events).await;
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        matches!(
+            got.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    assert!(
+        !got.iter().any(|e| matches!(e, DriverEvent::Error { .. })),
+        "{got:?}"
+    );
+    driver.shutdown().await.unwrap();
+}
+
+/// Review round 2 of PR #125, P2-1: the CLI prints a long turn and exits at
+/// once. A slow supervisor still gets each line that stayed in the pipe:
+/// the drain limit counts only the reading.
+#[tokio::test]
+async fn a_slow_supervisor_gets_each_line_left_at_the_exit() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "many_deltas_exit").await;
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    // A slow supervisor: 600 events at 3 ms each take longer than the drain
+    // limit (1 s). The CLI exits while its last lines still wait in the
+    // pipe, and the reader waits for the supervisor.
+    let mut got = Vec::new();
+    loop {
+        let event = next(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let last = is_exited(&event);
+        got.push(event);
+        if last {
+            break;
+        }
+    }
+    let deltas = got
+        .iter()
+        .filter(|e| matches!(e, DriverEvent::TextDelta { .. }))
+        .count();
+    assert_eq!(deltas, 600);
+    assert!(
+        got.iter().any(|e| matches!(
+            e,
+            DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            }
+        )),
+        "the turn completed"
+    );
+    assert_eq!(got.last(), Some(&DriverEvent::Exited { code: Some(0) }));
+    driver.shutdown().await.unwrap();
 }
 
 /// A `result` line that the driver could not read: after a silence of

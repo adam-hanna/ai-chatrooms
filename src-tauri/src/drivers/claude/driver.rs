@@ -49,7 +49,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -99,6 +99,9 @@ pub const MAX_STDERR_LINE: usize = 8 * 1024;
 /// The number of stderr lines that the driver keeps.
 const STDERR_TAIL_LINES: usize = 8;
 
+/// The subtype of a permission request of the CLI (M3).
+const PERMISSION_REQUEST: &str = "can_use_tool";
+
 /// The prefix of the name of each launch directory in `scratch_dir`.
 pub const LAUNCH_DIR_PREFIX: &str = "claude-";
 
@@ -122,16 +125,18 @@ pub struct Limits {
     pub write: Duration,
     /// A running turn with no event for this time gets one warning, an
     /// `Error { recoverable: true }`. The turn is not stopped (PRD 8.6). A
-    /// turn with an open control request of the CLI (a permission request
-    /// in M3) gets none.
+    /// turn with a permission request that waits (`can_use_tool`, M3) gets
+    /// none.
     pub silence_warning: Duration,
-    /// After the driver could not read a stdout line of a running turn (the
-    /// line can be the lost `result`), a silence of this time ends the turn:
-    /// `Error`, a stop of the process, `TurnCompleted { Failed }` and
-    /// `Exited` (PR #91, notes for #66).
+    /// After the driver could not read a stdout line of a running turn, and
+    /// no later line gave an event or a request (the lost line can be the
+    /// `result`), a silence of this time ends the turn: `Error`, a stop of
+    /// the process, `TurnCompleted { Failed }` and `Exited` (PR #91, notes
+    /// for #66).
     pub lost_line: Duration,
     /// After the exit of the process, the time to read what stays in stdout
-    /// and stderr. A process that the CLI started can keep a copy of them.
+    /// and stderr. Only the reading counts, not the wait for the supervisor.
+    /// A process that the CLI started can keep a copy of the pipes.
     pub exit_drain: Duration,
     /// After the end of stdout, the wait for the exit status.
     pub exit_wait: Duration,
@@ -228,10 +233,12 @@ struct State {
     silence_warned: bool,
     /// The time of the last stdout line.
     last_line: Option<Instant>,
-    /// The driver could not read a stdout line of the running turn.
+    /// The driver could not read a stdout line of the running turn, and no
+    /// later line of the turn gave an event or a request: the lost line can
+    /// be the `result`.
     line_dropped: bool,
-    /// The CLI sent a control request in the running turn that is not
-    /// answered (a permission request in M3).
+    /// A permission request of the CLI (`can_use_tool`, M3) waits in the
+    /// running turn.
     cli_request_open: bool,
     /// A check before `SessionReady` failed: the reason for `start`.
     fatal: Option<&'static str>,
@@ -602,7 +609,8 @@ impl Session {
             // A process that exits at its start breaks the pipe before the
             // reader knows the cause. The reader drops the waiter at the
             // exit, after it read stderr: wait for that, with a limit.
-            let exited = tokio::time::timeout(limits.exit_wait, reply_rx).await;
+            let (end, _) = step_end(limits.exit_wait, deadline);
+            let exited = tokio::time::timeout_at(end, reply_rx).await;
             let mut state = self.shared.lock();
             state.pending.remove(&request_id);
             if state.closed {
@@ -785,7 +793,7 @@ struct Reader {
 }
 
 /// The next timer of a running turn, and what it does.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Timer {
     /// PRD 8.6: a warning after a silence, no stop.
     Silence,
@@ -822,20 +830,20 @@ enum Step {
     Timer(Timer),
     /// The process exited (`true`), or its task is gone (`false`).
     Exit(bool),
-    DrainEnd,
     Again,
 }
 
+/// The most bytes that the reader keeps from the drain after the exit.
+const MAX_DRAIN_BYTES: usize = 2 * MAX_LINE_BYTES;
+
 /// Reads stdout until it ends or the process exits, then ends the session.
-async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reader) {
+/// Generic, so that a test can give a pipe with no process.
+async fn read_stdout<R: AsyncRead + Unpin>(shared: Arc<Shared>, stdout: R, mut reader: Reader) {
     let mut lines = LineReader::new(stdout, MAX_LINE_BYTES);
-    // After the exit: the end of the drain of stdout.
-    let mut drain_end: Option<Instant> = None;
+    // The time at which the reader saw the exit.
+    let mut exited_at: Option<Instant> = None;
     loop {
-        let timer = match drain_end {
-            Some(end) => Some((end, None)),
-            None => next_timer(&shared.lock(), &reader.limits).map(|(at, timer)| (at, Some(timer))),
-        };
+        let timer = next_timer(&shared.lock(), &reader.limits);
         let sleep = async {
             match timer {
                 Some((at, _)) => tokio::time::sleep_until(at).await,
@@ -843,73 +851,60 @@ async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reade
             }
         };
         let exit = &mut reader.exit;
+        // The exit comes first: after it the drain reads each line that
+        // stays, so no line is lost, and the order is the same in each run.
         let step = tokio::select! {
+            biased;
+            exited = async { exit.wait_for(Option::is_some).await.is_ok() } => Step::Exit(exited),
             line = lines.next() => Step::Line(line),
             () = sleep => match timer {
-                Some((_, Some(timer))) => Step::Timer(timer),
-                // The drain after the exit ended.
-                _ => Step::DrainEnd,
+                Some((_, timer)) => Step::Timer(timer),
+                None => Step::Again,
             },
-            exited = async { exit.wait_for(Option::is_some).await.is_ok() },
-                if drain_end.is_none() => Step::Exit(exited),
-            () = shared.turn_started.notified(), if drain_end.is_none() => Step::Again,
+            () = shared.turn_started.notified() => Step::Again,
         };
-        let line = match step {
-            Step::Line(line) => line,
-            Step::Timer(timer) => {
-                on_timer(&shared, &reader.limits, timer);
-                shared.flush().await;
-                continue;
-            }
-            Step::Exit(true) => {
-                drain_end = Some(Instant::now() + reader.limits.exit_drain);
-                continue;
-            }
-            // The process task is gone: no exit status will come.
-            Step::Exit(false) | Step::DrainEnd => break,
-            Step::Again => continue,
-        };
-        match line {
-            Ok(Some(line)) => {
-                if line.cut {
-                    tracing::debug!(
-                        bytes = line.total,
-                        limit = MAX_LINE_BYTES,
-                        "claude: ignored a stdout line that is too long"
-                    );
-                    mark_dropped(&shared);
-                    continue;
-                }
-                match std::str::from_utf8(&line.bytes) {
-                    Ok(text) => on_stdout_line(&shared, text),
-                    Err(_) => {
-                        tracing::debug!(
-                            bytes = line.bytes.len(),
-                            "claude: ignored a stdout line that is not UTF-8"
-                        );
-                        mark_dropped(&shared);
-                    }
-                }
+        match step {
+            Step::Line(Ok(Some(line))) => {
+                on_line_bytes(&shared, &line);
                 shared.flush().await;
             }
-            Ok(None) => break,
-            Err(error) => {
+            Step::Line(Ok(None)) => break,
+            Step::Line(Err(error)) => {
                 tracing::debug!(%error, "claude: cannot read stdout");
                 break;
             }
+            Step::Timer(timer) => {
+                on_timer(&shared, &reader.limits, timer);
+                shared.flush().await;
+            }
+            Step::Exit(true) => {
+                // A process that the CLI started can keep a copy of stdout,
+                // so do not wait for its end. Read what stays in the pipe
+                // with a limit on the reading only, then give each line to
+                // the parser: the wait for the supervisor does not count.
+                let now = Instant::now();
+                exited_at = Some(now);
+                let rest = drain(&mut lines, now + reader.limits.exit_drain).await;
+                for line in &rest {
+                    on_line_bytes(&shared, line);
+                    shared.flush().await;
+                }
+                break;
+            }
+            // The process task is gone: no exit status will come.
+            Step::Exit(false) => break,
+            Step::Again => {}
         }
     }
-    // stdout ended, or the process exited and the drain ended. Wait a short
-    // time for the end of stderr (its facts tell the cause of a failure) and
-    // for the exit status.
+    // The exit status. When stdout ended first, wait for it with a limit.
     let limits = &reader.limits;
-    // After the exit, stderr gets the same drain time as stdout.
-    let stderr_end = drain_end.unwrap_or_else(|| Instant::now() + limits.exit_wait);
-    let _ = tokio::time::timeout_at(stderr_end, &mut reader.stderr_done).await;
-    let mut info = tokio::time::timeout(limits.exit_wait, reader.exit.wait_for(Option::is_some))
-        .await
-        .ok()
-        .and_then(|info| info.ok().and_then(|info| *info));
+    let mut info = *reader.exit.borrow();
+    if info.is_none() {
+        info = tokio::time::timeout(limits.exit_wait, reader.exit.wait_for(Option::is_some))
+            .await
+            .ok()
+            .and_then(|info| info.ok().and_then(|info| *info));
+    }
     if info.is_none() {
         tracing::warn!("claude: stdout closed, but the process did not exit; it is stopped");
         shared.lock().request_stop();
@@ -918,6 +913,10 @@ async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reade
             .ok()
             .and_then(|info| info.ok().and_then(|info| *info));
     }
+    // stderr tells the cause of a failure. It gets the same short drain
+    // from the exit: a process that the CLI started can keep a copy of it.
+    let exited_at = exited_at.unwrap_or_else(Instant::now);
+    let _ = tokio::time::timeout_at(exited_at + limits.exit_drain, &mut reader.stderr_done).await;
     let code = info.and_then(|info| info.code);
     tracing::info!(member = %reader.member, ?code, "claude: the process exited");
     if let Some(dir) = &reader.launch_dir {
@@ -925,6 +924,46 @@ async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reade
     }
     on_exit(&shared, code);
     shared.flush().await;
+}
+
+/// The lines that stay in stdout after the exit: read until the end of
+/// stdout, until `end`, or until [`MAX_DRAIN_BYTES`].
+async fn drain<R: AsyncRead + Unpin>(lines: &mut LineReader<R>, end: Instant) -> Vec<Line> {
+    let mut rest = Vec::new();
+    let mut bytes = 0_usize;
+    while bytes < MAX_DRAIN_BYTES {
+        match tokio::time::timeout_at(end, lines.next()).await {
+            Ok(Ok(Some(line))) => {
+                bytes = bytes.saturating_add(line.bytes.len());
+                rest.push(line);
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    rest
+}
+
+/// One line as it came from the pipe.
+fn on_line_bytes(shared: &Shared, line: &Line) {
+    if line.cut {
+        tracing::debug!(
+            bytes = line.total,
+            limit = MAX_LINE_BYTES,
+            "claude: ignored a stdout line that is too long"
+        );
+        mark_dropped(shared);
+        return;
+    }
+    match std::str::from_utf8(&line.bytes) {
+        Ok(text) => on_stdout_line(shared, text),
+        Err(_) => {
+            tracing::debug!(
+                bytes = line.bytes.len(),
+                "claude: ignored a stdout line that is not UTF-8"
+            );
+            mark_dropped(shared);
+        }
+    }
 }
 
 /// The driver could not read a stdout line. In a running turn the line can
@@ -937,11 +976,14 @@ fn mark_dropped(shared: &Shared) {
     }
 }
 
-/// A line that the parser ignores as a whole: not a JSON object.
+/// A line that cannot be a JSON object: its first and last characters are
+/// not `{` and `}`. A cut line and a line that is not JSON text fail this.
+/// The check reads two characters, so no line is parsed two times. A line
+/// that passes it and is still not valid JSON is not seen as lost: the
+/// silence warning covers it (PRD 8.6).
 fn is_unreadable(line: &str) -> bool {
     let line = line.trim();
-    !line.is_empty()
-        && (!line.starts_with('{') || serde_json::from_str::<serde::de::IgnoredAny>(line).is_err())
+    !line.is_empty() && !(line.starts_with('{') && line.ends_with('}'))
 }
 
 /// One stdout line: parse it, and act on each result under the state lock.
@@ -977,6 +1019,11 @@ fn on_stdout_line(shared: &Shared, line: &str) {
                 });
             }
             Parsed::Event(event) => {
+                // A later event of the turn shows that the lost line was not
+                // the `result` (review round 2 of PR #125). A
+                // `command_lifecycle` or `control_response` line can come
+                // after a lost `result`, and it gives no event.
+                state.line_dropped = false;
                 state.push(event);
             }
             Parsed::Init(info) => check_init(&mut state, &info),
@@ -991,15 +1038,19 @@ fn on_stdout_line(shared: &Shared, line: &str) {
             },
             // M1 passes no permission route, so the CLI sends no
             // `can_use_tool` request (`docs/drivers.md`, "With no route: the
-            // CLI denies"). A request that waits is not a silent turn
-            // (PRD 8.6).
+            // CLI denies"). PRD 8.6: a permission request that waits is not a
+            // silent turn. Each other request keeps the silence warning: the
+            // driver answers none, and the user must see the wait.
             Parsed::Request(request) => {
                 tracing::warn!(
                     subtype = %request.subtype,
                     "claude: the CLI sent a control request that the driver does not answer"
                 );
                 if state.parser.running_turn().is_some() {
-                    state.cli_request_open = true;
+                    state.line_dropped = false;
+                    if request.subtype == PERMISSION_REQUEST {
+                        state.cli_request_open = true;
+                    }
                 }
             }
             Parsed::Invalid(error) => {
@@ -1867,6 +1918,371 @@ mod tests {
             Err(DriverError::Protocol(_))
         ));
         assert!(check_model(&Err("x".into()), &cfg(None, None)).is_ok());
+    }
+
+    // -----------------------------------------------------------------
+    // The timers of a turn, on the state, with a paused clock
+    // -----------------------------------------------------------------
+
+    const SID: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn init_line() -> String {
+        format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{SID}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":[]}}"#
+        )
+    }
+
+    fn delta_line(text: &str) -> String {
+        format!(
+            r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{text}"}}}},"session_id":"{SID}","parent_tool_use_id":null}}"#
+        )
+    }
+
+    fn result_line() -> String {
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"result":"ok","session_id":"{SID}"}}"#
+        )
+    }
+
+    /// A ready session with a running turn, its event receiver and the
+    /// receiver of its stop requests.
+    fn turn_state(
+        capacity: usize,
+    ) -> (
+        Arc<Shared>,
+        mpsc::Receiver<DriverEvent>,
+        mpsc::Receiver<StopRequest>,
+    ) {
+        let (events, receiver) = mpsc::channel(capacity);
+        let (stop, stops) = mpsc::channel(1);
+        let shared = Arc::new(Shared::new(
+            events,
+            State {
+                ready: true,
+                session_id: Some(SessionId::from(SID)),
+                stop: Some(stop),
+                ..State::default()
+            },
+        ));
+        {
+            let mut state = shared.lock();
+            let wire = InputId::from("wire-1");
+            state.parser.on_prompt(&wire).unwrap();
+            state.begin_turn(InputId::from("input-1"), wire);
+        }
+        (shared, receiver, stops)
+    }
+
+    fn timer_kind(shared: &Shared, limits: &Limits) -> Option<Timer> {
+        next_timer(&shared.lock(), limits).map(|(_, timer)| timer)
+    }
+
+    fn short_limits() -> Limits {
+        Limits {
+            silence_warning: Duration::from_secs(1800),
+            lost_line: Duration::from_secs(300),
+            ..Limits::default()
+        }
+    }
+
+    /// Review round 2 of PR #125, P1-1: a stray line early in a turn, then
+    /// events, then a long silence (a build): no stop, only the warning.
+    #[tokio::test(start_paused = true)]
+    async fn a_stray_line_then_events_then_silence_does_not_stop_the_turn() {
+        let limits = short_limits();
+        let (shared, _events, mut stops) = turn_state(64);
+        on_stdout_line(&shared, &init_line());
+        on_stdout_line(&shared, "a stray line that is not JSON");
+        assert!(shared.lock().line_dropped);
+        assert_eq!(timer_kind(&shared, &limits), Some(Timer::LostLine));
+        on_stdout_line(&shared, &delta_line("more text"));
+        assert!(!shared.lock().line_dropped);
+        tokio::time::advance(limits.lost_line * 2).await;
+        assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
+        on_timer(&shared, &limits, Timer::LostLine);
+        assert!(shared.lock().outbox.iter().all(|(_, event)| !matches!(
+            event,
+            DriverEvent::Error {
+                recoverable: false,
+                ..
+            }
+        )));
+        assert!(stops.try_recv().is_err(), "no stop for a healthy turn");
+        // A cut line (`mark_dropped`) is cleared by a later event too.
+        mark_dropped(&shared);
+        assert!(shared.lock().line_dropped);
+        on_stdout_line(&shared, &delta_line("again"));
+        assert!(!shared.lock().line_dropped);
+    }
+
+    /// A lost line at the end of the turn (the `result`): lines with no event
+    /// (`command_lifecycle`, `control_response`) do not clear it, and the
+    /// short limit ends the turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_line_at_the_end_of_the_turn_arms_the_short_limit() {
+        let limits = short_limits();
+        let (shared, _events, mut stops) = turn_state(64);
+        on_stdout_line(&shared, &init_line());
+        on_stdout_line(&shared, &delta_line("text"));
+        on_stdout_line(&shared, r#"{"type":"result","is_error":false"#);
+        on_stdout_line(
+            &shared,
+            r#"{"type":"command_lifecycle","command_uuid":"wire-1","state":"completed"}"#,
+        );
+        on_stdout_line(
+            &shared,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"x-1","response":{}}}"#,
+        );
+        assert!(shared.lock().line_dropped);
+        let last_line = shared.lock().last_line.unwrap();
+        let (at, timer) = next_timer(&shared.lock(), &limits).unwrap();
+        assert_eq!((at, timer), (last_line + limits.lost_line, Timer::LostLine));
+        // Not yet: the timer checks its time again under the lock.
+        on_timer(&shared, &limits, Timer::LostLine);
+        assert!(stops.try_recv().is_err());
+        tokio::time::advance(limits.lost_line).await;
+        on_timer(&shared, &limits, Timer::LostLine);
+        assert!(stops.try_recv().is_ok(), "the process is stopped");
+        let state = shared.lock();
+        assert!(state.turn_error_sent);
+        assert!(matches!(
+            state.outbox.back(),
+            Some((_, DriverEvent::Error { recoverable: false, message, .. }))
+                if message.contains("could not read a line")
+        ));
+    }
+
+    /// A cut line or a line that is not UTF-8 arms the timer (review round 2,
+    /// N07). With no running turn it arms nothing.
+    #[tokio::test(start_paused = true)]
+    async fn mark_dropped_arms_the_timer_only_in_a_turn() {
+        let limits = short_limits();
+        let (shared, _events, _stops) = turn_state(64);
+        mark_dropped(&shared);
+        assert_eq!(timer_kind(&shared, &limits), Some(Timer::LostLine));
+        shared.lock().end_turn();
+        let (events, _receiver) = mpsc::channel(4);
+        let idle = Shared::new(
+            events,
+            State {
+                ready: true,
+                ..State::default()
+            },
+        );
+        mark_dropped(&idle);
+        assert!(!idle.lock().line_dropped);
+        assert_eq!(timer_kind(&idle, &limits), None);
+    }
+
+    /// PRD 8.6: a permission request that waits stops the warning. Another
+    /// request does not (review round 2, N01 and P3-2). A request also shows
+    /// that a lost line was not the `result`.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_permission_request_stops_the_silence_warning() {
+        let limits = short_limits();
+        for (subtype, warns) in [("can_use_tool", false), ("hook_callback", true)] {
+            let (shared, _events, _stops) = turn_state(64);
+            on_stdout_line(&shared, "lost");
+            on_stdout_line(
+                &shared,
+                &format!(
+                    r#"{{"type":"control_request","request_id":"r1","request":{{"subtype":"{subtype}"}}}}"#
+                ),
+            );
+            assert!(!shared.lock().line_dropped, "{subtype}");
+            let kind = timer_kind(&shared, &limits);
+            assert_eq!(kind == Some(Timer::Silence), warns, "{subtype}: {kind:?}");
+        }
+    }
+
+    /// The silence counts from the last event, not from the prompt
+    /// (review round 2, N04), and a second warning needs a new event and a
+    /// new silence (N05).
+    #[tokio::test(start_paused = true)]
+    async fn the_silence_counts_from_the_last_event_and_warns_one_time() {
+        let limits = short_limits();
+        let (shared, _events, mut stops) = turn_state(64);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        on_stdout_line(&shared, &delta_line("work"));
+        let (at, timer) = next_timer(&shared.lock(), &limits).unwrap();
+        assert_eq!(
+            (at, timer),
+            (Instant::now() + limits.silence_warning, Timer::Silence)
+        );
+        tokio::time::advance(limits.silence_warning).await;
+        on_timer(&shared, &limits, Timer::Silence);
+        {
+            let state = shared.lock();
+            assert!(matches!(
+                state.outbox.back(),
+                Some((
+                    _,
+                    DriverEvent::Error {
+                        recoverable: true,
+                        ..
+                    }
+                ))
+            ));
+            assert!(state.silence_warned);
+        }
+        assert_eq!(timer_kind(&shared, &limits), None, "one warning only");
+        assert!(stops.try_recv().is_err(), "a warning stops nothing");
+        on_stdout_line(&shared, &delta_line("more"));
+        assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
+    }
+
+    /// A failed check of a `system/init` before `SessionReady` is the reason
+    /// that `start` returns (review round 1, P3-4; round 2, N19).
+    #[test]
+    fn a_failed_init_check_before_ready_is_kept_as_the_reason() {
+        let (events, _receiver) = mpsc::channel(4);
+        let (stop, mut stops) = mpsc::channel(1);
+        let shared = Shared::new(
+            events,
+            State {
+                session_id: Some(SessionId::from("another")),
+                stop: Some(stop),
+                ..State::default()
+            },
+        );
+        on_stdout_line(&shared, &init_line());
+        let state = shared.lock();
+        assert!(matches!(state.fatal, Some(reason) if reason.contains("session ID")));
+        assert!(state.outbox.is_empty(), "no event before SessionReady");
+        assert!(stops.try_recv().is_ok());
+    }
+
+    // -----------------------------------------------------------------
+    // The end of the reader, with a pipe and no process
+    // -----------------------------------------------------------------
+
+    /// The reader with an in-memory pipe for stdout, and the exit status,
+    /// the end of stderr and the events in the hands of the test.
+    struct ReaderRig {
+        stdout: tokio::io::DuplexStream,
+        exit: watch::Sender<Option<ExitInfo>>,
+        stderr_done: oneshot::Sender<()>,
+        events: mpsc::Receiver<DriverEvent>,
+        task: JoinHandle<()>,
+    }
+
+    fn reader_rig(capacity: usize, limits: Limits) -> ReaderRig {
+        let (shared, events, _stops) = turn_state(capacity);
+        let (stdout, pipe) = tokio::io::duplex(1 << 20);
+        let (exit, exit_rx) = watch::channel(None);
+        let (stderr_done, stderr_rx) = oneshot::channel();
+        let task = tokio::spawn(read_stdout(
+            shared,
+            pipe,
+            Reader {
+                exit: exit_rx,
+                stderr_done: stderr_rx,
+                launch_dir: None,
+                limits,
+                member: MemberId::from("m"),
+            },
+        ));
+        ReaderRig {
+            stdout,
+            exit,
+            stderr_done,
+            events,
+            task,
+        }
+    }
+
+    fn exit_code(code: i32) -> Option<ExitInfo> {
+        Some(ExitInfo {
+            code: Some(code),
+            signal: None,
+        })
+    }
+
+    /// Review round 2, P2-1: the lines that stay in the pipe at the exit go
+    /// to the supervisor, also when it is slow. The drain limit counts only
+    /// the reading. The pipe stays open (a process that the CLI started
+    /// holds it), so the reader must not wait for its end.
+    #[tokio::test(start_paused = true)]
+    async fn the_lines_left_at_the_exit_reach_a_slow_supervisor() {
+        use tokio::io::AsyncWriteExt as _;
+        let limits = Limits::default();
+        let mut rig = reader_rig(1, limits.clone());
+        let mut text = init_line() + "\n";
+        for index in 0..40 {
+            text += &(delta_line(&index.to_string()) + "\n");
+        }
+        text += &(result_line() + "\n");
+        rig.stdout.write_all(text.as_bytes()).await.unwrap();
+        // Let the reader fill the channel and wait in its flush.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        rig.exit.send_replace(exit_code(0));
+        let begin = Instant::now();
+        let mut got = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(3600), rig.events.recv())
+            .await
+            .unwrap()
+        {
+            // A slow supervisor: much slower than the drain limit in total.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let last = matches!(event, DriverEvent::Exited { .. });
+            got.push(event);
+            if last {
+                break;
+            }
+        }
+        let deltas = got
+            .iter()
+            .filter(|event| matches!(event, DriverEvent::TextDelta { .. }))
+            .count();
+        assert_eq!(deltas, 40, "{got:?}");
+        assert!(
+            got.iter().any(|event| matches!(
+                event,
+                DriverEvent::TurnCompleted {
+                    stop: StopReason::Completed,
+                    ..
+                }
+            )),
+            "{got:?}"
+        );
+        assert_eq!(got.last(), Some(&DriverEvent::Exited { code: Some(0) }));
+        assert!(Instant::now() - begin > limits.exit_drain * 2);
+        rig.task.await.unwrap();
+        drop((rig.stdout, rig.stderr_done));
+    }
+
+    /// Review round 2, P3-1: a process that holds only stderr delays the end
+    /// by the one drain of 1 s from the exit, not by `exit_wait` (5 s).
+    #[tokio::test(start_paused = true)]
+    async fn an_orphan_that_holds_stderr_delays_the_end_by_the_drain_only() {
+        let limits = Limits::default();
+        for stdout_open in [false, true] {
+            let mut rig = reader_rig(16, limits.clone());
+            let begin = Instant::now();
+            rig.exit.send_replace(exit_code(1));
+            let stdout = if stdout_open {
+                Some(rig.stdout)
+            } else {
+                drop(rig.stdout);
+                None
+            };
+            let got = loop {
+                let event = rig.events.recv().await.unwrap();
+                if matches!(event, DriverEvent::Exited { .. }) {
+                    break event;
+                }
+            };
+            assert_eq!(got, DriverEvent::Exited { code: Some(1) });
+            let took = Instant::now() - begin;
+            assert!(
+                took <= limits.exit_drain + Duration::from_millis(10),
+                "stdout open: {stdout_open}: {took:?}"
+            );
+            rig.task.await.unwrap();
+            drop((stdout, rig.stderr_done));
+        }
     }
 
     /// The drop rule of design 2.2 for the outbox, with no process: a

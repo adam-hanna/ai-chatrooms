@@ -54,7 +54,9 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `silent_turn` | A turn that prints no line at all. |
 | `lost_result_cut` | A turn whose `result` line is cut to 40 bytes, so it is not JSON. |
 | `init_other_session`, `init_other_server` | The `system/init` of the turn has another session ID, or a second MCP server. |
-| `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background (it keeps a copy of stdout and stderr), writes `ORPHAN <pid>` to the record, and exits with code 1. |
+| `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background in a process group of its own (`perl` `setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. It writes `ORPHAN <pid>` to the record and exits with code 1. |
+| `stray_then_slow_result` | A line that is not JSON early in the turn, the rest of the turn, 1 s of silence, then the `result`. The turn must complete. |
+| `many_deltas_exit` | The turn of `many_deltas` with its `result`, then an exit with code 0 at once. |
 | `stderr_long_line` | One stderr line of 100 000 bytes at the start. |
 | `exit_mid_turn` | The process exits with code 1 in a turn. |
 | `lost_result` | A turn with no `result` line, and no other lost line. |

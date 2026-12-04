@@ -280,7 +280,9 @@ on_user() {
             ;;
         orphan_stdout)
             replay | sed -n '1,5p'
-            /bin/sleep 2 &
+            # A process group of its own, so that a kill of the group of the
+            # CLI at its exit does not end it (PR #105).
+            perl -e 'setpgrp(0, 0); exec @ARGV' /bin/sleep 2 &
             note "ORPHAN $!"
             printf 'Error: fake crash with an orphan\n' >&2
             exit 1
@@ -305,6 +307,24 @@ on_user() {
             ;;
         route_change)
             replay | sed 's/"apiKeySource":"none"/"apiKeySource":"ANTHROPIC_API_KEY"/'
+            ;;
+        stray_then_slow_result)
+            replay | sed -n '1,2p'
+            printf 'a stray line that is not JSON\n'
+            replay | sed '$d' | sed -n '3,$p'
+            sleep 1
+            replay | sed -n '$p'
+            ;;
+        many_deltas_exit)
+            replay | sed -n '1,4p'
+            delta=$(replay | sed -n '5p')
+            i=0
+            while [ "$i" -lt 600 ]; do
+                printf '%s\n' "$delta"
+                i=$((i + 1))
+            done
+            replay | sed -n '6,$p'
+            exit 0
             ;;
         many_deltas)
             replay | sed -n '1,4p'
