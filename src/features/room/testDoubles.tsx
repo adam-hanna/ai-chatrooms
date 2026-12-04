@@ -9,8 +9,10 @@ import type { JSX } from "react";
 import type { Composer } from "../composer/Composer";
 import type { MembersPanel } from "../members/MembersPanel";
 import type { Timeline } from "../timeline/Timeline";
+import type { TimelinePaging } from "./RoomView";
 
-export type TimelineProps = Parameters<typeof Timeline>[0];
+/** The props of `Timeline`, with the optional paging props of design 8.4. */
+export type TimelineProps = Parameters<typeof Timeline>[0] & TimelinePaging;
 export type ComposerProps = Parameters<typeof Composer>[0];
 export type MembersPanelProps = Parameters<typeof MembersPanel>[0];
 
