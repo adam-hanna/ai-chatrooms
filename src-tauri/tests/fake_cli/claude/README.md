@@ -30,7 +30,7 @@ The script replays the recorded lines of `tests/fixtures/claude-2.1.335/`, with 
 
 - `initialize`: line 1 of `turn-control/initialize/stdout.jsonl`. The `account` object has the placeholder e-mail address `fake.user@example.com`, or the `account` of a route scenario. The route values are the recorded values of `docs/drivers.md`, "Claude Code: the signals".
 - `mcp_status`: a line of `bus/control-mcp-status/responses.jsonl`, with the bus URL of the MCP configuration file in `config.url` (the real CLI puts the URL with the token there).
-- A user message: `stdout.jsonl` (one turn with partial messages), or `bus/mcp-echo/stdout.jsonl` for the scenario `tool`.
+- A user message: `stdout.jsonl` (one turn with partial messages), or `bus/mcp-echo/stdout.jsonl` for the scenario `tool`. The recording of `stdout.jsonl` ran with no MCP server, so its `system/init` has `"mcp_servers":[]`. The script puts the bus (`room`, `connected`) in it, as the real CLI with `--mcp-config` does (`bus/mcp-echo`).
 - End of stdin: exit with code 0.
 
 The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `control_error` are not recorded. The script builds them from the shapes that `docs/drivers.md` gives ("Results that are not a good turn", "Claude Code: no credential", "Control requests on stdin").
@@ -54,6 +54,9 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `silent_turn` | A turn that prints no line at all. |
 | `lost_result_cut` | A turn whose `result` line is cut to 40 bytes, so it is not JSON. |
 | `init_other_session`, `init_other_server` | The `system/init` of the turn has another session ID, or a second MCP server. |
+| `init_no_bus` | The `system/init` of the turn lists no MCP server. |
+| `init_unreadable_server` | The `system/init` of the turn lists the bus and a second entry with no `status`. |
+| `init_unreadable` | The `system/init` of the turn has a session ID of 300 bytes, which the parser refuses. |
 | `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background in a process group of its own (`perl` `setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. It writes `ORPHAN <pid>` to the record and exits with code 1. |
 | `stray_then_slow_result` | A line that is not JSON early in the turn, the rest of the turn, 1 s of silence, then the `result`. The turn must complete. |
 | `many_deltas_exit` | The turn of `many_deltas` with its `result`, then an exit with code 0 at once. |

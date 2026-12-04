@@ -41,7 +41,9 @@
 //!   [`StreamParser::on_prompt`]).
 //! - An unknown line is [`Parsed::Ignore`] with a debug log line that holds no
 //!   content. A known line with an unknown shape is [`Parsed::Invalid`], never
-//!   a guessed value.
+//!   a guessed value. A line that the parser refuses as a whole (not JSON, not
+//!   an object, too long, too many values) is [`Parsed::Lost`]: it can be the
+//!   `result` of the turn, so the driver must know of it (#140).
 //!
 //! No log line of this module holds a value of a line.
 
@@ -54,7 +56,7 @@ use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
     Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, ResultBlock, Stream,
     StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User, UserBlock, plain_name,
-    read_line_counted, redact_bus_urls, truncate,
+    read_line_counted, read_mcp_servers, redact_bus_urls, truncate,
 };
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
@@ -101,6 +103,13 @@ pub enum Parsed {
     /// A line of a known type with an unknown shape. The text of the error
     /// holds no content, so the driver can log it.
     Invalid(ProtocolError),
+    /// The parser refused the whole line: it is not JSON, not a JSON object,
+    /// longer than [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES), or
+    /// holds more than [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES)
+    /// values. Its type is not known, so it can be the `result` of the
+    /// running turn: the driver arms its lost-line timer (#140). The text of
+    /// the error holds no content.
+    Lost(ProtocolError),
     /// The line gives nothing.
     Ignore,
 }
@@ -115,8 +124,10 @@ pub struct InitInfo {
     /// `apiKeySource` is `"none"` and `served_by_anthropic` is `true`. It is
     /// necessary for the subscription route, but not sufficient.
     pub route_signal_ok: bool,
-    /// The MCP servers and their state.
-    pub mcp_servers: Vec<McpServer>,
+    /// The MCP servers and their state. `None`: the list is absent or one of
+    /// its entries cannot be read (`protocol::read_mcp_servers`); the check
+    /// of the turn then fails closed (#140).
+    pub mcp_servers: Option<Vec<McpServer>>,
 }
 
 /// The turn that runs.
@@ -282,11 +293,13 @@ impl StreamParser {
     /// [`read_line`](super::protocol::read_line)) gives a [`Parsed::Invalid`]
     /// before the results of the line.
     ///
+    /// A line that the parser refuses as a whole gives `[Parsed::Lost]`.
+    ///
     /// The bounds of the result of one line. A line has at most
     /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes (else it
-    /// gives `Ignore`), and the parse keeps at most
+    /// gives `Lost(TooLong)`), and the parse keeps at most
     /// [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES) values of it
-    /// (else it gives `Invalid(TooManyValues)`). The parse keeps only the keys
+    /// (else it gives `Lost(TooManyValues)`). The parse keeps only the keys
     /// that a reader uses (see [`read_line`](super::protocol::read_line)).
     ///
     /// - [`Parsed::Invalid`]: at most
@@ -406,14 +419,18 @@ impl StreamParser {
                     self.finish_turn(StopReason::Failed, &[], out);
                 }
             }
-            // A line of a known shape that is too large to keep: the driver
-            // sees it, so that the loss is not silent.
-            ProtocolError::TooManyValues { .. } | ProtocolError::Cut { .. } => {
+            ProtocolError::Cut { .. } => {
                 debug!(%error, bytes, "claude: refused a line that is too large");
                 out.push(Parsed::Invalid(error));
             }
-            ProtocolError::TooLong { .. } | ProtocolError::NotJson | ProtocolError::NotObject => {
-                debug!(%error, bytes, "claude: ignored a line that is not an event");
+            // The whole line is refused, and its type is not known: it can
+            // be the `result` of the turn. The driver sees the loss (#140).
+            ProtocolError::TooManyValues { .. }
+            | ProtocolError::TooLong { .. }
+            | ProtocolError::NotJson
+            | ProtocolError::NotObject => {
+                debug!(%error, bytes, "claude: refused a whole line");
+                out.push(Parsed::Lost(error));
             }
         }
     }
@@ -854,32 +871,58 @@ pub enum ServerState {
 pub fn bus_status(reply: &Value, server: &str) -> Result<BusStatus, ProtocolError> {
     const WHAT: &str = "the `mcp_status` reply";
     let reply = Fields::of(reply, WHAT, "response")?;
-    let mut state = None;
-    let mut other_servers = Vec::new();
-    for entry in reply.arr("mcpServers")? {
-        let entry = Fields::of(entry, WHAT, "mcpServers")?;
-        let name = entry.str("name")?;
-        let status = entry.str("status")?;
-        if name != server || state.is_some() {
-            other_servers.push(truncate(&name.replace(char::is_control, "?"), 64));
-            continue;
-        }
-        state = Some(match status {
+    let entries = reply.arr("mcpServers")?;
+    // The one rule of the start check and of the check of each turn (#140).
+    let servers = read_mcp_servers(entries, WHAT, "mcpServers")?;
+    let (bus, others) = split_mcp_servers(&servers, server);
+    let other_servers = others
+        .iter()
+        .map(|other| truncate(&other.name.replace(char::is_control, "?"), 64))
+        .collect();
+    let state = match bus {
+        None => ServerState::Missing,
+        Some((index, bus)) => match bus.status.as_str() {
             "connected" => ServerState::Connected,
             "pending" => ServerState::Pending,
             "needs-auth" => ServerState::NeedsAuth,
-            "failed" => ServerState::Failed {
-                error: entry
-                    .opt_str("error")?
-                    .map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
-            },
+            "failed" => {
+                // `read_mcp_servers` read each entry, so the entry is an object.
+                let error = match entries.get(index) {
+                    Some(entry) => Fields::of(entry, WHAT, "mcpServers")?.opt_str("error")?,
+                    None => None,
+                };
+                ServerState::Failed {
+                    error: error.map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
+                }
+            }
             other => ServerState::Other(plain_name(other)),
-        });
-    }
+        },
+    };
     Ok(BusStatus {
-        state: state.unwrap_or(ServerState::Missing),
+        state,
         other_servers,
     })
+}
+
+/// The bus entry (with its index) and each other entry of a list of MCP
+/// servers. The first entry named `bus` is the bus. Each other entry, also a
+/// second entry named `bus`, is another server. The start check
+/// ([`bus_status`]) and the check of each `system/init` of the driver use
+/// this one split (#140).
+pub fn split_mcp_servers<'a>(
+    servers: &'a [McpServer],
+    bus: &str,
+) -> (Option<(usize, &'a McpServer)>, Vec<&'a McpServer>) {
+    let mut found = None;
+    let mut others = Vec::new();
+    for (index, entry) in servers.iter().enumerate() {
+        if entry.name == bus && found.is_none() {
+            found = Some((index, entry));
+        } else {
+            others.push(entry);
+        }
+    }
+    (found, others)
 }
 
 #[cfg(test)]
@@ -1196,6 +1239,7 @@ mod tests {
                     format!("request {} {}", request.request_id, request.subtype)
                 }
                 Parsed::Invalid(error) => format!("invalid: {error}"),
+                Parsed::Lost(error) => format!("lost: {error}"),
                 Parsed::Event(event) => match event {
                     DriverEvent::TurnStarted { turn_id } => format!("start {}", turn(turn_id)),
                     DriverEvent::ToolCall { id, name, .. } => format!("call {id} {name}"),
@@ -2241,13 +2285,31 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_not_json_or_of_an_unknown_type_gives_nothing() {
+    fn a_line_that_is_not_a_json_object_is_lost() {
+        let (mut parser, turn) = running();
+        for (line, error) in [
+            ("not json".to_owned(), ProtocolError::NotJson),
+            (
+                "{\"type\":\"result\",\"is_error\":fal".to_owned(),
+                ProtocolError::NotJson,
+            ),
+            ("\u{0}\u{1}\u{fffd}".to_owned(), ProtocolError::NotJson),
+            ("[]".to_owned(), ProtocolError::NotObject),
+            // Two objects on one line are not one JSON value.
+            (
+                "{\"type\":\"result\"}{\"type\":\"result\"}".to_owned(),
+                ProtocolError::NotJson,
+            ),
+        ] {
+            assert_eq!(parser.on_line(&line), [Parsed::Lost(error)], "{line:?}");
+        }
+        assert_eq!(parser.running_turn(), Some(&turn));
+    }
+
+    #[test]
+    fn a_line_of_an_unknown_type_gives_nothing() {
         let (mut parser, turn) = running();
         let lines = [
-            "not json".to_owned(),
-            "{\"type\":\"result\",\"is_error\":fal".to_owned(),
-            "\u{0}\u{1}\u{fffd}".to_owned(),
-            "[]".to_owned(),
             "   ".to_owned(),
             String::new(),
             json!({"type": "hook_started", "hook": "x"}).to_string(),
@@ -2267,7 +2329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_very_long_line_is_read_and_a_too_long_line_is_ignored() {
+    fn a_very_long_line_is_read_and_a_too_long_line_is_lost() {
         let (mut parser, _) = running();
         let text = "x".repeat(2 * 1024 * 1024);
         assert_eq!(
@@ -2278,7 +2340,13 @@ mod tests {
             "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}}}",
             "y".repeat(MAX_LINE_BYTES)
         );
-        assert_eq!(parser.on_line(&line), [Parsed::Ignore]);
+        assert_eq!(
+            parser.on_line(&line),
+            [Parsed::Lost(ProtocolError::TooLong {
+                bytes: line.len(),
+                limit: MAX_LINE_BYTES
+            })]
+        );
         assert!(parser.running_turn().is_some());
     }
 
@@ -2740,10 +2808,10 @@ mod tests {
                 session_id: SessionId::from("s-1"),
                 first: true,
                 route_signal_ok: true,
-                mcp_servers: vec![McpServer {
+                mcp_servers: Some(vec![McpServer {
                     name: "room".into(),
                     status: "connected".into()
-                }],
+                }]),
             })]
         );
         assert_eq!(parser.session_id(), Some(&SessionId::from("s-1")));
@@ -3176,7 +3244,8 @@ mod tests {
             feed_both(&text);
         }
 
-        /// A truncated line is not valid JSON, so it gives no event.
+        /// A truncated line is not valid JSON, so it gives no event: it is
+        /// lost as a whole (#140), or empty.
         #[test]
         fn a_truncated_line_gives_no_event(line in fixture_line(), cut in 0.0f64..1.0) {
             let line = line.trim_end();
@@ -3184,8 +3253,13 @@ mod tests {
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
-            for parsed in feed_both(&line[..end]) {
-                prop_assert_eq!(parsed, Parsed::Ignore);
+            let part = &line[..end];
+            for parsed in feed_both(part) {
+                if part.trim().is_empty() {
+                    prop_assert_eq!(parsed, Parsed::Ignore);
+                } else {
+                    prop_assert_eq!(parsed, Parsed::Lost(ProtocolError::NotJson));
+                }
             }
         }
 

@@ -76,12 +76,13 @@ pub fn core_of_marker(marker: &str) -> Option<ProcessIdentity> {
 }
 
 /// Tells if the core that wrote the row is dead. A core that cannot be
-/// identified counts as alive.
+/// identified counts as alive: a marker with no core, or a core pid whose
+/// facts the system does not give (`platform::check_known`).
 fn core_is_dead(row: &ChildRow) -> bool {
     core_of_marker(&row.marker).is_some_and(|core| {
         matches!(
-            platform::check(&core),
-            IdentityCheck::Gone | IdentityCheck::Reused
+            platform::check_known(&core),
+            Some(IdentityCheck::Gone | IdentityCheck::Reused)
         )
     })
 }
