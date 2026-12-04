@@ -403,8 +403,9 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
-// File and byte helpers of `cli_env` (issue #58). They hold the only
-// platform-specific file code of the crate.
+// File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
+// the check that a file is executable, and helpers of its tests. The block
+// of issue #68 below has the descriptor code of the watchdog pipe.
 
 /// An `OsString` from raw bytes, for example a name or a value of the output
 /// of `env -0`. On Unix each byte sequence is a valid `OsString`.
