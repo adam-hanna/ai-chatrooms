@@ -40,8 +40,9 @@ pub fn override_variable(executable_name: &str) -> String {
 /// Finds the CLI with the name `executable_name`.
 ///
 /// `override_path` and `setting` are configured paths. `path_var` is the
-/// `PATH` of the probe. `home` gives `~/.local/bin`. A relative entry of
-/// `PATH` and a relative `home` are skipped: the app runs in `/`.
+/// `PATH` of the probe. `home` gives `~/.local/bin`, and a configured path
+/// that starts with `~/`. A relative entry of `PATH` and a relative `home` are
+/// skipped: the app runs in `/`.
 ///
 /// # Errors
 ///
@@ -60,13 +61,11 @@ pub fn discover(
         (setting, FoundBy::Setting),
     ] {
         if let Some(path) = configured {
-            return if path.is_absolute() && platform::is_executable_file(path) {
-                Ok(Discovered {
-                    path: path.to_path_buf(),
-                    found_by,
-                })
+            let path = expand_home(path, home);
+            return if path.is_absolute() && platform::is_executable_file(&path) {
+                Ok(Discovered { path, found_by })
             } else {
-                Err(DiscoverError::ConfiguredPathMissing(path.to_path_buf()))
+                Err(DiscoverError::ConfiguredPathMissing(path))
             };
         }
     }
@@ -87,6 +86,15 @@ pub fn discover(
             found_by: FoundBy::Fallback,
         })
         .ok_or(DiscoverError::NotFound)
+}
+
+/// A configured path that starts with `~/` is relative to `home`, when `home`
+/// is absolute. A user can type such a path.
+fn expand_home(path: &Path, home: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) if home.is_absolute() => home.join(rest),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// The first executable file with this name in the absolute directories of
@@ -339,6 +347,33 @@ mod tests {
             Err(DiscoverError::NotFound)
         );
         assert_eq!(fallback_paths(NAME, Path::new("")).len(), 2);
+    }
+
+    #[test]
+    fn a_configured_path_with_a_tilde_is_relative_to_home() {
+        let tree = Tree::new();
+        let (home, fallback) = tree.home_with_fallback();
+        let configured = PathBuf::from(format!("~/.local/bin/{NAME}"));
+        assert_eq!(
+            discover(NAME, Some(&configured), None, None, &home),
+            found(&fallback, FoundBy::Override)
+        );
+        // With no absolute home, the path stays relative and is not valid.
+        assert_eq!(
+            discover(NAME, None, Some(&configured), None, Path::new("")),
+            Err(DiscoverError::ConfiguredPathMissing(configured))
+        );
+    }
+
+    #[test]
+    fn a_file_that_this_user_cannot_execute_is_not_a_hit() {
+        let tree = Tree::new();
+        // Mode 0o670: the group can execute the file, the owner (this user)
+        // cannot. The mode has an execute bit, but `access` says no.
+        let owner_only = tree.file(&format!("owner/{NAME}"), 0o700);
+        assert!(platform::is_executable_file(&owner_only));
+        let group_only = tree.file(&format!("group/{NAME}"), 0o670);
+        assert!(!platform::is_executable_file(&group_only));
     }
 
     #[test]

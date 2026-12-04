@@ -343,12 +343,32 @@ pub fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
     std::ffi::OsString::from_vec(bytes)
 }
 
-/// Tells if `path` is a file with an execute bit. The check follows symbolic
-/// links. A directory is not an executable file.
+/// Tells if `path` is a file that this user can execute (`access` with
+/// `X_OK`). The check follows symbolic links. A directory is not an
+/// executable file.
+#[allow(unsafe_code)]
 pub fn is_executable_file(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid string that ends with a NUL. `access` only
+    // reads it.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// The session of a process (`getsid`), or `None` when it is gone. Tests
+/// check with it that a child leads its own session.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn session_id(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: `getsid` only reads.
+    let session = unsafe { libc::getsid(pid) };
+    u32::try_from(session).ok()
 }
 
 /// Sets the permission bits of a file. Tests make fake CLIs with it.
