@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -391,19 +391,16 @@ impl ProcessManager {
 static EXIT_MANAGERS: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 /// Set when the hooks are installed.
 static EXIT_HOOKS: OnceLock<()> = OnceLock::new();
-/// Set when an exit hook started to stop the children. The stop runs one
-/// time.
-static EXITING: AtomicBool = AtomicBool::new(false);
 
 fn exit_managers() -> MutexGuard<'static, Vec<Weak<Inner>>> {
     EXIT_MANAGERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Stops the children of each registered manager, one time for each process.
+/// Stops the children of each registered manager. A second call (for
+/// example a signal during the stop of a panic) stops only the children that
+/// started after the first call: `stop_all_blocking` removes each child that
+/// it stops.
 fn stop_registered(grace: Duration) {
-    if EXITING.swap(true, Ordering::SeqCst) {
-        return;
-    }
     let managers: Vec<Arc<Inner>> = exit_managers().iter().filter_map(Weak::upgrade).collect();
     for manager in managers {
         manager.stop_all_blocking(grace);
