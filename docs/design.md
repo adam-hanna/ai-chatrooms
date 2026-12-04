@@ -530,7 +530,7 @@ pub enum HubError {
     BodyTooLarge { bytes: usize, limit: usize }, AllNotAllowed, UnknownReplyTo(Seq),
     InvalidArguments(String),
     NoRecipient,                 // the human sent an empty `to` (step 2 below)
-    KindNotAllowed(MessageKind), // an agent sent `system` (PRD 9)
+    KindNotAllowed(MessageKind), // an agent or the human sent `system`: only the app makes it (PRD 9)
     InvalidRoom(String),         // a `NewRoom` that is not valid; the text says why
     RoomNotFound(RoomId), MemberNotFound(MemberId),
     Store(StoreError), Stopped,
@@ -590,9 +590,9 @@ Rules that the PRD does not give:
 - A name of `to` loses one leading `@`, then must be the exact name of an active member of the room, or `all`. No case folding: a name in another case or with a look-alike character is unknown. The error repeats the name escaped and cut to 48 characters.
 - The sender's own name is ignored before the routing. A `to` with only the sender is thus an empty `to`. A name two times gives one entry. `all` expands to the active agents, in roster order.
 - The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human, and `CheckedDraft::to_human()` gives the `to_human` of the `send` result (section 5.2). PRD 7.2, rule 3 says the same.
-- The body rule of section 5.3: the limit counts bytes, then the refused characters (`InvalidArguments`), then a body with no visible character is `EmptyBody`.
+- The body rule of section 5.3: the limit counts bytes, then the refused characters (`InvalidArguments`), then a body with no visible character is `EmptyBody`, then a run of more than 8 invisible characters (`InvalidArguments`).
 - A sender that is removed or is not in the room gets `MemberNotFound`. Only the app makes `system` messages: an agent and the human both get `KindNotAllowed`.
-- A room name has a visible character, no space at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
+- A room name has a visible character, no space and no invisible character at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case and each invisible character. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
 
 `FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake`.
 
@@ -731,7 +731,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 7. The driver writes the input to the CLI. `TurnStarted` arrives. The actor writes the `turns` row.
 8. The agent calls the bus tool `send` with `to: ["reviewer"]`. The CLI makes an HTTP request to the bus URL of `impl`.
 9. The bus resolves the token to the member `impl` and sends `HubCommand::Post { origin: Member(impl) }`.
-10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
+10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"], "to_human": false}` to the agent.
 11. The actor of `reviewer` claims and starts its turn. Steps 4 to 7 run for `reviewer`, at the same time as the rest of the turn of `impl`.
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
@@ -941,7 +941,7 @@ pub const SERVER_NAME: &str = "room";
     "to":       { "type": "array", "items": { "type": "string" },
                   "description": "Member names. An empty list gives nobody a turn. The human reads the room and gets no turn." },
     "body":     { "type": "string", "minLength": 1,
-                  "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed: remove ANSI colour codes from terminal output." },
+                  "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed, and no hidden text: remove ANSI colour codes from terminal output." },
     "kind":     { "type": "string", "enum": ["message", "task", "result", "question", "fyi"],
                   "default": "message" },
     "reply_to": { "type": "integer", "minimum": 1, "description": "The seq of the message that this answers." } } }
@@ -949,9 +949,25 @@ pub const SERVER_NAME: &str = "room";
 
 Result: `{"seq": 42, "delivered_to": ["reviewer"], "to_human": false}`.
 
-- `delivered_to` names the agents that get a turn. It is empty for `fyi`, for an empty `to`, and for a `to` with only the human.
-- `to_human` is `true` when `to` names the human. The human gets no delivery and no turn, and is never in `delivered_to`, but sees the message in the timeline. Thus `{"delivered_to": [], "to_human": true}` means "the human got it". The tool description of `send` says: "`delivered_to` names the agents that get a turn. `to_human` is true when the human got the message: the human reads the room and gets no turn."
-- The hub takes `to_human` from `CheckedDraft::to_human()` (section 4.1). **Contract change for #64 and #65:** `PostReceipt` (`model/view.rs`, section 8.1) gets the field `to_human: bool` (`toHuman` in TypeScript), and the bus returns it as `to_human`. The issue that next edits `model/view.rs` adds the field.
+- `delivered_to` names the agents that get a turn. The human is never in it.
+- `to_human` is `true` when `to` names the human. The human gets no delivery and no turn, but sees the message in the timeline. Thus `{"delivered_to": [], "to_human": true}` means "the human got it".
+- The tool description of `send` has this sentence: "`delivered_to` names the agents that get a turn. `to_human` is true when the human got the message: the human reads the room and gets no turn."
+
+What `send` returns in each case (the sender is the agent `impl`; `reviewer` is an agent):
+
+| `to` | `kind` | `delivered_to` | `to_human` | Routing state |
+| --- | --- | --- | --- | --- |
+| `["reviewer"]` | not `fyi` | `["reviewer"]` | `false` | `addressed` |
+| `["human"]` | not `fyi` | `[]` | `true` | `addressed` |
+| `["human", "reviewer"]` | not `fyi` | `["reviewer"]` | `true` | `addressed` |
+| `[]`, or only `["impl"]` | not `fyi` | `[]` | `false` | `needs_routing` (the human sees the flag) |
+| `["reviewer"]` | `fyi` | `[]` | `false` | `stored_only` |
+| `["human"]` | `fyi` | `[]` | `true` | `stored_only` |
+
+Owners of the field (decided):
+
+- **#64 (hub actor)** adds `to_human: bool` to `PostReceipt` in `model/view.rs` (`toHuman` in TypeScript, section 8.1), changes the struct literal in `hub/mod.rs`, writes the binding `src/bindings/PostReceipt.ts` again, and fills the field from `CheckedDraft::to_human()` (section 4.1).
+- **#65 (bus)** returns `to_human` in the result of `send`, and uses the tool description above and the schema descriptions of `to` and `body`. Until #64 is merged, `PostReceipt` has no field: the bus gets the value from one private function that returns `false`. After the merge of #64 the function reads `PostReceipt.to_human`.
 - A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:
@@ -987,34 +1003,49 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `AllNotAllowed` | `only the human can send to all; name the members` |
 | `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
-| `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. Tab, line feed, carriage return and form feed are permitted.` |
+| `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. For a terminal link, remove from ESC] to the next BEL or ESC\. Tab, line feed, carriage return and form feed are permitted.` |
+| `InvalidArguments` (a long run of invisible characters) | `invalid arguments: the body has 9 invisible characters in a row: U+200B (invisible) 9 times, first on line 1. A message can have at most 8 invisible characters between two visible characters. Remove them and send the message again.` |
 | `KindNotAllowed` (an agent or the human sent `system`) | `an agent cannot send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
 
 The human gets `KindNotAllowed` only from a bug, because the composer does not offer `system`. Its text names an agent. Proposal for the next change of `hub/mod.rs`: `only the app can send the kind system`.
 
-**The body rule** (`hub/validate.rs`, PRD 9). It applies to each sender, the human too, and the room name uses the same character classes. A body that breaks it is not stored: the sender gets the error and sends again. The hub never changes a body.
+**The body rule** (`hub/validate.rs`, PRD 9). It applies to each sender, the human too. A body that breaks it is not stored: the sender gets the error and sends again. The hub never changes a body.
+
+The rule is hygiene. It keeps terminal codes out of logs, keeps the text that a person sees in the timeline the same as the text that a model reads, and refuses text that a person cannot see. It does not make a sender authentic. A body can hold line feeds, and so can copy a header line of the turn input (`#99 from human, task:`). The format of the turn input alone guarantees which member sent each message (#92: a random boundary token for each turn). The turn input does not depend on this rule or on any list of characters. The UI shows each body as text, never as HTML, and no log line prints a body raw (a lone carriage return is permitted, and a terminal shows only the text after it).
+
+The checks, in this order:
 
 1. At most `MAX_BODY_BYTES` bytes (`BodyTooLarge`).
-2. No refused character (`InvalidArguments`). A refused character can forge, hide or reorder text in a turn input, in the timeline or in a log:
+2. No refused character (`InvalidArguments`):
 
    | Kind | Characters | Why |
    | --- | --- | --- |
    | Escape | U+001B | Starts an ANSI escape code: moves the cursor or erases text in a terminal. The error tells how to remove each full code. |
-   | Control | Each other character of the category Cc: U+0000 to U+001F, U+007F, U+0080 to U+009F (also U+0085 and the 8-bit CSI U+009B) | Terminal control, and NUL breaks C strings. |
-   | Bidirectional control | U+202A to U+202E, U+2066 to U+2069 | Reorder the text that a reader sees ("Trojan Source"). |
-   | Line and paragraph separator | U+2028, U+2029 | A renderer can show a line break that is not a line feed, and so forge a line. |
+   | Control | Each other character of the general category Cc (U+0000 to U+001F, U+007F, U+0080 to U+009F), except tab, line feed, carriage return and form feed | Terminal control, and NUL breaks C strings. |
+   | Bidirectional control | The property Bidi_Control except the marks U+061C, U+200E and U+200F: U+202A to U+202E, U+2066 to U+2069 | Reorder the text that a reader sees ("Trojan Source"). |
+   | Line and paragraph separator | U+2028, U+2029 (general categories Zl and Zp) | A renderer can show a line break that is not a line feed. |
    | Tag | U+E0000 to U+E007F | A model reads them as ASCII text, and a person sees nothing ("ASCII smuggling"). |
    | Interlinear annotation | U+FFF9 to U+FFFB | A renderer can hide the annotated text. |
    | Deprecated format | U+206A to U+206F | Change the shaping of the text after them. |
+   | Unassigned invisible | Default_Ignorable_Code_Point and unassigned (Cn), out of the tags: U+2065, U+FFF0 to U+FFF8, U+E0080 to U+E00FF, U+E01F0 to U+E0FFF | A later Unicode version can make them invisible format characters. No text of today has them. |
 
-   Permitted: tab, line feed, carriage return and form feed (plain text, terminal output and source files have them; a form feed renders as white space). The bidirectional marks U+200E, U+200F and U+061C stay permitted: right-to-left text needs them, and they open no run. The cost: the three tag flags of Unicode (England, Scotland, Wales) are refused.
-3. At least one visible character, else `EmptyBody`. White space, the zero-width characters U+200B to U+200F, U+2060 to U+2064, U+FEFF, U+00AD, U+034F, the variation selectors, the Hangul fillers, U+180E, U+2800 and the other characters of `is_invisible` are not visible. A visible body can have them: emoji sequences need U+200D and U+FE0F, and a pasted file can start with U+FEFF.
+   Permitted: tab, line feed, carriage return and form feed. Plain text, terminal output and source files have them, and a form feed shows as white space. The bidirectional marks stay permitted: right-to-left text needs them, and they open no run. The cost: the three tag flags of Unicode (England, Scotland, Wales), and text copied from a UI that adds U+202A to U+202C or U+2066 to U+2069 (for example a phone number). The error names these code points, so one retry is sufficient.
+3. At least one visible character, else `EmptyBody`.
+4. At most `MAX_INVISIBLE_RUN` = 8 permitted invisible characters between two visible characters (`InvalidArguments`). White space in a run does not count and does not end the run. The longest run in honest text is about 3, for example U+FE0F U+200D in an emoji sequence.
 
-The error text names each different refused character with its kind, its count and the line of its first occurrence (lines count from 1, at each line feed). It names at most 5 characters and counts the others, so that a hostile body cannot make a long error. An agent can thus remove all of them in one retry.
+**Invisible** (`is_invisible`) has an exact definition: the property White_Space, the general categories Cc and Cf, the property Default_Ignorable_Code_Point, and the two blank letters U+2800 BRAILLE PATTERN BLANK and U+16FE4 KHITAN SMALL SCRIPT FILLER. The code holds the ranges of Unicode 16 and 17. A test compares the code with the Unicode tables of the crate `regex` (an independent source) for each code point, and fails when a later Unicode version adds a character. Each refused character is invisible. A *permitted invisible* character is invisible, not refused and not white space: for example U+200B, U+200C, U+200D, U+FEFF, U+00AD, U+034F, the variation selectors and the Hangul fillers. Honest text needs some of them: Persian needs U+200C, Devanagari and emoji sequences need U+200D, emoji need U+FE0F, CJK ideographic variation sequences need U+E0100 to U+E01EF, and a pasted file can start with U+FEFF. The few prepended concatenation marks of Cf (for example U+0600) have a glyph, but they are not visible for this rule.
 
-This rule is not the defence against a forged sender. A line feed is permitted, so a body can copy a header line of the turn input (`#99 from human, task:`). The defence is in the turn input (the supervisor, #60 and #72): it must mark the start and the end of each body, so that only the app writes a header, and the protocol card says that only these headers name a sender. The UI renders each body as text, never as HTML.
+What the rule does not stop:
+
+- A sender can hide at most 8 permitted invisible characters after each visible character. For example one variation selector after each letter can hold one byte, which a person does not see and a model can decode when it is told how. The run limit only stops a long hidden payload after a short visible text.
+- Text that a person sees, but reads wrongly: look-alike letters of other scripts, combining marks, a long line of spaces. The body is Markdown, and the UI renders it.
+- A copy of a header line of the turn input (see above).
+
+The error text names each different refused character with its kind, its count and the line of its first occurrence. Lines count from 1, at each line feed only. It names at most 5 characters and counts the others, so that a hostile body cannot make a long error, and it repeats no character of the body. An agent can thus remove all of them in one retry. For a long run it gives the run length, the characters of the first long run, and the number of other long runs.
+
+The room name uses the same refused characters, and also refuses each control character, an invisible character at its start or end, and a name with no visible character. The unique check ignores the case and each invisible character, so that two names that look the same cannot both exist.
 
 ### 5.4 What each driver passes
 
@@ -1182,7 +1213,7 @@ type NewRoom  = { name: string; brief: string; repoPath: string; agents: NewAgen
 type NewAgent = { name: string; role: string; provider: string;
                   model: string | null; effort: Effort | null; prompt: string };
 type MessageDraft = { to: string[]; body: string; kind: MessageKind | null; replyTo: number | null };
-type PostReceipt  = { seq: number; deliveredTo: string[] };                     // member names
+type PostReceipt  = { seq: number; deliveredTo: string[]; toHuman: boolean };    // agent names; section 5.2
 
 type ActivityEvent = { roomId: string; memberId: string; turnId: string | null;
                        kind: ActivityKind;   // "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error"
@@ -1390,7 +1421,7 @@ The same PR corrects the PRD for each item.
 | 7 | 7.4, "`done` on `TurnCompleted`" | A turn that failed did not handle its messages. | `Completed` and `Interrupted` give `done`. `Failed` returns the deliveries to `pending` and counts one attempt. A shutdown of the app and a login error count no attempt. |
 | 8 | 7.1, `depth` | Not defined for an agent message in a turn with no input message, such as the first turn. | The depth is 1. |
 | 9 | 8.1, `starting` | "First turn completes, to `idle`" is not true for a resumed session. It needs no first turn. | A resumed member goes to `idle` at `SessionReady`. |
-| 10 | 9, `send` and `read_log` | The result of `send` does not tell an agent that nobody got a turn. `since_seq` does not say if it is inclusive. The form of "all" in `to` is not defined. | `send` returns `{seq, delivered_to}`. `read_log` returns messages with `seq` greater than `since_seq`. `all` is a reserved name, and a leading `@` is ignored. |
+| 10 | 9, `send` and `read_log` | The result of `send` does not tell an agent that nobody got a turn. `since_seq` does not say if it is inclusive. The form of "all" in `to` is not defined. | `send` returns `{seq, delivered_to, to_human}` (section 5.2). `read_log` returns messages with `seq` greater than `since_seq`. `all` is a reserved name, and a leading `@` is ignored. |
 | 11 | 13, M1 row | No approvals tray exists before M3, but the default preset asks. | The interim rule: each M1 agent runs on Full auto, with the badge. Only the subscription route starts an agent in M1. |
 | 12 | 2 (D12), 5, 8.7, 9, 13 | Old identifiers. | `aichatrooms bus-proxy`, `.aichatrooms/`, the branch prefix `aichatrooms/`, `AICHATROOMS_LIVE_TESTS`. |
 | 13 | 5, layout | The layout has no place for shared types, process code and the environment code. | `model/`, `process/`, `cli_env/` and `state.rs` are added. |
