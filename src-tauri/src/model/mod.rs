@@ -18,6 +18,11 @@ pub use view::*;
 /// The largest body of a message, in bytes (PRD 7.1).
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 
+/// The most bytes of message bodies that one claim takes (PRD 7.4, "The size
+/// limit"). A claim always takes at least one delivery; the rest stays
+/// `pending` for the next turn. The store enforces it in `claim_deliveries`.
+pub const MAX_TURN_INPUT_BYTES: usize = 64 * 1024;
+
 /// The number of times that a delivery can go back to `pending` before it is
 /// `failed` (PRD 7.4).
 pub const MAX_DELIVERY_ATTEMPTS: u32 = 3;
