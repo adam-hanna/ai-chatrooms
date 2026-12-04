@@ -103,7 +103,8 @@ pub const DRIVER_SHUTDOWN_LIMIT: Duration = Duration::from_secs(4);
 /// The time limit of the shutdown of all member actors, in the manager.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_millis(4500);
 /// The time limit of the finishes that an actor sends once more at its
-/// shutdown. With `DRIVER_SHUTDOWN_LIMIT` it fits in `SHUTDOWN_LIMIT`.
+/// shutdown. In the normal case it and `DRIVER_SHUTDOWN_LIMIT` fit in
+/// `SHUTDOWN_LIMIT` (design 4.2, `ShutdownDriver`).
 pub const FINISH_FLUSH_LIMIT: Duration = Duration::from_millis(500);
 /// The first backoff delay of a failed hub or store effect.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -557,8 +558,8 @@ struct Actor {
     pending: Option<Pending>,
     /// A call of the driver was dropped: only `shutdown` is valid on it.
     poisoned: bool,
-    /// The machine gets `Exited` for the poisoned driver when the inputs
-    /// that wait are done ([`Actor::poison_exit`]).
+    /// The machine gets `Exited` for the poisoned driver after the step of
+    /// the result of the dropped call ([`Actor::poison_exit`]).
     poison_exit: bool,
     /// A launch issued a bus token that no revoke has ended.
     bus_issued: bool,
@@ -713,10 +714,16 @@ impl Actor {
         self.ready.push_back(Input::Begin);
         loop {
             loop {
-                let Some(input) = self.ready.pop_front().or_else(|| self.poison_exit()) else {
+                let Some(input) = self.ready.pop_front() else {
                     break;
                 };
                 self.step(input).await;
+                // The `Exited` of a poisoned driver comes directly after the
+                // step of the result of its dropped call, before the inputs
+                // that this step queued (for example `Claimed`).
+                if let Some(exit) = self.poison_exit() {
+                    self.ready.push_front(exit);
+                }
                 if self.stopped {
                     tracing::info!(member = %self.id(), "the member actor stopped");
                     return ActorExit::Stopped;
@@ -1070,12 +1077,15 @@ impl Actor {
         }
     }
 
-    /// The `Exited` of a poisoned driver, after the inputs that wait. It goes
-    /// to the machine only while that driver is still the driver of the
-    /// actor: when the process also exited during the dropped call, the
-    /// machine already acted on that exit at the result and dropped the
-    /// driver (`drop_driver` clears `poisoned`), and a second `Exited` would
-    /// stop the launch of the next driver (review round 2 of PR #132, P2-1).
+    /// The `Exited` of a poisoned driver, for the input after the result of
+    /// its dropped call. It goes to the machine only while that driver is
+    /// still the driver of the actor: when the process also exited during
+    /// the dropped call, the machine already acted on that exit at the result
+    /// and dropped the driver (`drop_driver` clears `poisoned`), and a second
+    /// `Exited` would stop the launch of the next driver (review round 2 of
+    /// PR #132, P2-1). It comes before `Claimed` of a claim that the step of
+    /// the result gave: the machine then returns that batch with no counted
+    /// attempt (review round 3, P2-1).
     fn poison_exit(&mut self) -> Option<Input> {
         if !std::mem::take(&mut self.poison_exit) || !self.poisoned {
             return None;
@@ -1090,8 +1100,11 @@ impl Actor {
             return;
         };
         if self.poisoned {
-            // Only `shutdown` is valid on this driver. The `Exited` that
-            // `call_ended` gave makes the machine drop it.
+            // Only `shutdown` is valid on this driver. A defence: the machine
+            // gets the `Exited` of a poisoned driver directly after the
+            // result of the dropped call, and that step gives no `Prompt`.
+            // A prompt here is refused as an exit, and the `Exited` makes
+            // the machine drop the driver.
             self.ready.push_back(Input::Prompted(
                 input,
                 Err(DriverError::Exited { code: None }),
@@ -1738,6 +1751,144 @@ pub fn backoff_delay(failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bus with no server, for the actor of a unit test.
+    struct NoBus;
+
+    impl BusEndpoints for NoBus {
+        fn issue(&self, _member: &MemberRef) -> Result<BusUrl, crate::bus_mcp::BusError> {
+            Ok(BusUrl::new("http://127.0.0.1:1/mcp/none".to_owned()))
+        }
+        fn revoke(&self, _member: &MemberId) {}
+    }
+
+    /// An actor with a fake driver and no task, for the tests of one
+    /// method. Keep the directory and the hub receiver alive.
+    async fn test_actor() -> (
+        tempfile::TempDir,
+        mpsc::Receiver<crate::hub::HubCommand>,
+        Actor,
+        crate::drivers::fake::FakeControl,
+    ) {
+        use crate::drivers::DriverFactory;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db")).await.unwrap();
+        let (hub, hub_rx) = HubHandle::channel(8);
+        let (provider, fake) = crate::drivers::fake::FakeProvider::new("fake");
+        let events: Arc<dyn EventSink> = Arc::new(crate::events::RecordingSink::new());
+        let providers = ProviderService::start_with(
+            vec![provider.clone()],
+            store.clone(),
+            Arc::clone(&events),
+            crate::cli_env::ProviderOptions::for_fake_providers(
+                std::collections::BTreeMap::new(),
+                &[ProviderId::from("fake")],
+            ),
+        )
+        .await;
+        let spawner: Arc<dyn ProcessSpawner> =
+            crate::process::ProcessManager::without_watchdog(store.process_log());
+        let ctx = ActorContext {
+            store: store.clone(),
+            hub,
+            providers: Arc::clone(&providers),
+            bus: Arc::new(NoBus),
+            spawner: Arc::clone(&spawner),
+            events,
+            scratch_root: dir.path().join("scratch"),
+            clock: Arc::new(ManualClock::new()),
+            limits: Limits::default(),
+        };
+        let room = Room {
+            id: crate::model::RoomId::from("room"),
+            name: "room".into(),
+            brief: String::new(),
+            repo_path: Some("/repo".into()),
+            state: crate::model::RoomState::Running,
+            next_seq: 1,
+            created_at: 0,
+        };
+        let member = Member {
+            id: MemberId::from("member"),
+            room_id: room.id.clone(),
+            name: "a".into(),
+            kind: MemberKind::Agent,
+            role: String::new(),
+            is_moderator: false,
+            provider: Some(ProviderId::from("fake")),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            permission_preset: Some(PermissionPreset::FullAuto),
+            launch_env: crate::model::LaunchEnv::Native,
+            cwd: Some("/repo".into()),
+            status: MemberStatus::new(MemberState::Idle),
+            joined_seq: 0,
+            removed_at: None,
+        };
+        let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let driver = provider
+            .create(DriverContext {
+                member: member.id.clone(),
+                executable: "/nonexistent/fake-cli".into(),
+                env: providers.env(),
+                spawner,
+                scratch_dir: dir.path().join("scratch"),
+                events: sender,
+            })
+            .await
+            .unwrap();
+        let (_inbox_sender, inbox) = mpsc::channel(1);
+        let actor = Actor {
+            supervisor_store: store.supervisor(),
+            ctx,
+            roster: vec![member.clone()],
+            member,
+            room,
+            inbox,
+            signals: Arc::new(Signals::default()),
+            machine: Machine::new(None, Box::new(InputId::new_v7)),
+            driver: Some(Arc::new(tokio::sync::Mutex::new(driver))),
+            events: Some(events),
+            pending: None,
+            poisoned: false,
+            poison_exit: false,
+            bus_issued: false,
+            session_row: None,
+            last_prompt: None,
+            turn_logs: VecDeque::new(),
+            text: None,
+            activity: None,
+            tools: VecDeque::new(),
+            failures: HashMap::new(),
+            delayed: Vec::new(),
+            ready: VecDeque::new(),
+            replies: Vec::new(),
+            stopped: false,
+        };
+        (dir, hub_rx, actor, fake)
+    }
+
+    /// The guard of `begin_prompt`: a poisoned driver gets no `prompt`, and
+    /// the machine gets the refusal as an exit (design 2.2, "A dropped
+    /// call"). No sequence of the machine reaches it today (review round 3
+    /// of PR #132), so this test calls the method itself.
+    #[tokio::test]
+    async fn a_poisoned_driver_gets_no_prompt() {
+        let (_dir, _hub, mut actor, fake) = test_actor().await;
+        actor.poisoned = true;
+        let input = InputId::from("input");
+        actor
+            .begin_prompt(input.clone(), "a turn input".into())
+            .await;
+        assert!(fake.calls(&actor.member.id).is_empty());
+        assert!(actor.pending.is_none());
+        assert!(matches!(
+            actor.ready.front(),
+            Some(Input::Prompted(id, Err(DriverError::Exited { code: None }))) if *id == input
+        ));
+        assert!(fake.violations().is_empty());
+    }
 
     #[test]
     fn the_backoff_doubles_from_one_second_to_thirty() {

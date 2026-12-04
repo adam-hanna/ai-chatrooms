@@ -509,6 +509,9 @@ struct HubFaults {
     /// Hold the next claim: the test answers it.
     hold_claim: AtomicBool,
     held: Mutex<Option<HeldClaim>>,
+    /// Hold each finish: the proxy never answers it.
+    hold_finishes: AtomicBool,
+    held_finishes: Mutex<Vec<oneshot::Sender<Result<(), HubError>>>>,
     /// The count of commands of each kind that reached the proxy.
     seen: Mutex<HashMap<&'static str, u32>>,
 }
@@ -567,6 +570,8 @@ fn spawn_hub_proxy(real: HubHandle, faults: Arc<HubFaults>, progress: Progress) 
                 } => {
                     if faults.take_failure("finish") {
                         let _ = reply.send(Err(injected()));
+                    } else if faults.hold_finishes.load(Ordering::SeqCst) {
+                        faults.held_finishes.lock().unwrap().push(reply);
                     } else {
                         let answer = real.finish_inputs(member, inputs, turn, outcome).await;
                         let _ = reply.send(answer);
@@ -3228,7 +3233,8 @@ async fn a_stalled_prompt_and_an_exit_restart_once_and_the_member_works() {
     let second = h.post(&room.id, "a", "two").await;
     h.wait_delivery(&room.id, second, a, DeliveryState::Done)
         .await;
-    assert_eq!(h.status(a).await.state, MemberState::Idle);
+    // The machine sends `FinishInputs`, then `SetStatus(idle)`.
+    h.wait_state(a, MemberState::Idle).await;
     let calls = h.calls(a);
     let shutdowns = calls
         .iter()
@@ -3265,7 +3271,8 @@ async fn a_hung_start_and_an_exit_restart_once_and_the_member_works() {
     );
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
-    assert_eq!(h.status(a).await.state, MemberState::Idle);
+    // The machine sends `FinishInputs`, then `SetStatus(idle)`.
+    h.wait_state(a, MemberState::Idle).await;
     h.finish().await;
 }
 
@@ -3376,5 +3383,79 @@ async fn a_bus_url_that_cannot_be_issued_gives_other_and_no_driver() {
     assert!(h.fake.members().is_empty(), "no driver is made");
     h.supervisor.retry(a.clone()).await.unwrap();
     h.wait_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Review round 3 of PR #132
+// ---------------------------------------------------------------------------
+
+/// P2-1: a message that waits when a `prompt` hits its limit after its turn
+/// ended. The poisoned driver goes first, so the batch of that message goes
+/// back with no counted attempt, and the next driver runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_batch_claimed_after_a_dropped_prompt_keeps_its_attempts() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.factory.knobs.stall_prompts.store(1, Ordering::SeqCst);
+    let first = h.post(&room.id, "a", "one").await;
+    h.wait_delivery(&room.id, first, a, DeliveryState::Done)
+        .await;
+    // The stalled call is pending: the second message waits.
+    let second = h.post(&room.id, "a", "two").await;
+    h.wait_sleep(|left| left == secs(30)).await;
+    assert_eq!(
+        h.delivery(&room.id, second, a).await.state,
+        DeliveryState::Pending
+    );
+    h.clock.advance(secs(30));
+    h.wait_delivery(&room.id, second, a, DeliveryState::Done)
+        .await;
+    assert_eq!(h.delivery(&room.id, second, a).await.attempts, 0);
+    // The agent got the message one time, on the new driver.
+    let prompts = h.prompts(a);
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(&format!("#{second} from")));
+    let calls = h.calls(a);
+    let resume = calls
+        .iter()
+        .position(|call| matches!(call, FakeCall::Resume(_)))
+        .unwrap();
+    assert_eq!(calls[resume - 1], FakeCall::Shutdown, "{calls:?}");
+    assert_eq!(h.factory.violations(), Vec::<String>::new());
+    h.finish().await;
+}
+
+/// P3-1: the finishes that the actor sends again at `Shutdown` have their own
+/// limit: a hub that does not answer holds the shutdown for 0.5 s only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_finishes_at_shutdown_stop_at_their_limit() {
+    let mut h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    h.faults.fail("finish", 1);
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_sleep(|left| left == secs(1)).await;
+    h.faults.hold_finishes.store(true, Ordering::SeqCst);
+    let supervisor = h.supervisor.clone();
+    let shutdown = tokio::spawn(async move { supervisor.shutdown().await });
+    h.wait_sleep(|left| left == Duration::from_millis(500))
+        .await;
+    assert!(!shutdown.is_finished());
+    h.clock.advance(Duration::from_millis(500));
+    tokio::time::timeout(WAIT, shutdown)
+        .await
+        .expect("the shutdown waits for the held finish")
+        .unwrap();
+    h.stop().await;
+    assert_eq!(h.calls(&a).last(), Some(&FakeCall::Shutdown));
+    // The finish did not reach the hub: the next startup recovers it.
+    assert_eq!(
+        h.delivery(&room.id, seq, &a).await.state,
+        DeliveryState::InTurn
+    );
     h.finish().await;
 }

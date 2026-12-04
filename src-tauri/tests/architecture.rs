@@ -498,6 +498,12 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
         if !is_test_condition(&code[open + 1..close - 1]) {
             continue;
         }
+        // Only an attribute of an item makes test code. On an enum variant,
+        // a struct field or a match arm it would make the next block test
+        // code (review round 3 of PR #132, P3-2).
+        if !item_follows(code, close) {
+            continue;
+        }
         // The item ends at its block, or at `;` when it has no block. Search
         // at bracket depth 0, so that `[u8; 4]` in a signature does not end
         // it.
@@ -526,6 +532,57 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
         regions.push(attribute.start()..item_end);
     }
     regions
+}
+
+/// The keywords that start an item (after `pub`, `pub(..)` and other
+/// attributes).
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn",
+    "mod",
+    "use",
+    "impl",
+    "struct",
+    "enum",
+    "union",
+    "const",
+    "static",
+    "type",
+    "trait",
+    "unsafe",
+    "async",
+    "extern",
+    "macro_rules",
+];
+
+/// Tells if an item follows the `cfg(..)` that ends at `at`: the `]` of its
+/// attribute, other attributes, then `pub` or `pub(..)`, then an item
+/// keyword.
+fn item_follows(code: &str, at: usize) -> bool {
+    let Some(mut rest) = code[at..].trim_start().strip_prefix(']') else {
+        return false;
+    };
+    rest = rest.trim_start();
+    while rest.starts_with("#[") {
+        let Some(close) = close_of(rest, 1) else {
+            return false;
+        };
+        rest = rest[close..].trim_start();
+    }
+    if let Some(after) = rest.strip_prefix("pub") {
+        let after = after.trim_start();
+        rest = match after.strip_prefix('(') {
+            Some(_) => match close_of(after, 0) {
+                Some(close) => after[close..].trim_start(),
+                None => return false,
+            },
+            None => after,
+        };
+    }
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    ITEM_KEYWORDS.contains(&word.as_str())
 }
 
 /// Tells if a whole file is test code: a file `tests.rs`, a file in a
@@ -894,6 +951,13 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         format!("#[cfg(any(test, panic = \"unwind\"))]\nfn run() {{ {app} }}"),
         format!("#[cfg(any(not(feature = \"nope\"), test))]\nfn run() {{ {app} }}"),
         format!("#[cfg(all(any(test, unix), feature = \"x\"))]\nfn run() {{ {app} }}"),
+        // Review round 3 of PR #132, P3-2: an attribute of a variant, a field
+        // or a match arm does not make the next block test code.
+        format!("enum E {{ #[cfg(test)] A, B }}\nfn run() {{ {app} }}"),
+        format!("struct S {{ #[cfg(test)] pub a: u8, b: u8 }}\nfn run() {{ {app} }}"),
+        format!(
+            "fn f(x: u8) {{ match x {{ #[cfg(test)] 0 => {{}} _ => {{}} }} }}\nfn run() {{ {app} }}"
+        ),
         // Review round 2 of PR #96, P2-1: an inner `#![cfg(test)]` in a
         // module does not make the rest of the file test code.
         format!("fn run() {{ {app} }}\nmod tests {{ #![cfg(test)] fn t() {{}} }}"),
