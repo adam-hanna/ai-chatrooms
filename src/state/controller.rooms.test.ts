@@ -1,0 +1,649 @@
+// @vitest-environment node
+// A random test of several rooms: `create_room`, resyncs (a focus of the
+// window), lost state events with their resync, lost messages, answers in a
+// random order at the time of the call or of the answer, failed reads and
+// "Read again". It comes from review round 2 of PR #126 (variant B), and runs
+// in four modes: the core commits a new room at the call of `create_room` or
+// later, and the UI keeps the M1 rules (one `create_room` at a time, only
+// with no room) or makes up to three rooms at the same time.
+
+import { expect, test } from "vitest";
+import type { MemberView } from "../bindings/MemberView";
+import type { MessageView } from "../bindings/MessageView";
+import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomSummary } from "../bindings/RoomSummary";
+import type { CoreEvent } from "../core/events";
+import { createCoreController } from "./controller";
+import { FakeCore, INFO } from "./fakeCore";
+import {
+  appended,
+  flushPromises,
+  HUMAN,
+  member,
+  memberChanged,
+  message,
+  provider,
+  providersChanged,
+  roomChanged,
+  summary,
+} from "./testing";
+
+const flush = flushPromises;
+
+/** The mode of a run. */
+type Mode = {
+  /** The core commits the room after the call of `create_room`, at a later step. */
+  lateCommit: boolean;
+  /** The M1 rules: one `create_room` at a time, and only when no room shows. */
+  m1: boolean;
+};
+type Room = { summary: RoomSummary; members: Record<string, MemberView>; messages: MessageView[] };
+type Model = { rooms: Record<string, Room>; order: string[]; providers: ProviderStatus[] };
+type Queued = { event: CoreEvent } | { resync: true; key: string; version: number };
+type Kind = "readMessages" | "getRoom" | "listRooms" | "listProviders" | "createRoom";
+const KINDS: Kind[] = ["readMessages", "getRoom", "listRooms", "listProviders", "createRoom"];
+
+function random(seed: number): () => number {
+  let value = seed >>> 0;
+  return () => {
+    value = (value + 0x6d2b79f5) >>> 0;
+    let t = value;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The value, or an error when it is missing: a fault of this harness. */
+function defined<T>(value: T | undefined, what: string): T {
+  if (value === undefined) {
+    throw new Error(`the harness has no ${what}`);
+  }
+  return value;
+}
+
+function versionOf(text: string): number {
+  return Number(/ v(\d+)$/.exec(text)?.[1] ?? "0");
+}
+
+function eventValue(event: CoreEvent): [string, string] | null {
+  switch (event.name) {
+    case "message://appended":
+      return [`message ${event.payload.roomId} ${event.payload.seq}`, event.payload.body];
+    case "member://changed":
+      return [`member ${event.payload.id}`, event.payload.role];
+    case "room://changed":
+      return [`room ${event.payload.id}`, event.payload.name];
+    case "providers://changed":
+      return ["providers", event.payload[0]?.displayName ?? ""];
+    default:
+      return null;
+  }
+}
+
+class HB {
+  readonly core = new FakeCore();
+  readonly controller;
+  truth: Model = { rooms: {}, order: [], providers: [provider("a", { displayName: "P v0" })] };
+  private inflight: Queued[] = [];
+  private captured: Record<Kind, Model[]> = {
+    readMessages: [],
+    getRoom: [],
+    listRooms: [],
+    listProviders: [],
+    createRoom: [],
+  };
+  private createdIds: string[] = [];
+  private uncommitted: unknown[] = [];
+  /** The core commits the oldest waiting create_room: the room exists, and its events go out. */
+  commitCreate(): boolean {
+    const index = this.createdIds.indexOf("");
+    if (index < 0) return false;
+    this.roomCount += 1;
+    const id = `room-${this.roomCount}`;
+    this.version += 1;
+    const room: Room = {
+      summary: summary({ id, name: `${id} v${this.version}` }),
+      members: {
+        [`${id}-human`]: { ...HUMAN, id: `${id}-human`, roomId: id },
+        [`${id}-impl`]: member(`${id}-impl`, {
+          roomId: id,
+          state: "starting",
+          role: `impl v${++this.version}`,
+        }),
+      },
+      messages: [],
+    };
+    this.truth = {
+      ...this.truth,
+      rooms: { ...this.truth.rooms, [id]: room },
+      order: [...this.truth.order, id],
+    };
+    this.createdIds[index] = id;
+    this.captured.createRoom[index] = this.model();
+    this.send(roomChanged(room.summary), false);
+    for (const item of Object.values(room.members)) this.send(memberChanged(item), false);
+    return true;
+  }
+  private version = 0;
+  private roomCount = 0;
+  private shown = new Map<string, number>();
+  private heldMaybe: CoreEvent[] = [];
+  private repairing = new Map<string, number>();
+
+  constructor(
+    readonly callTime: boolean,
+    readonly mode: Mode,
+    readonly next: () => number,
+  ) {
+    const api = this.core.api;
+    const capture =
+      <A extends unknown[], R>(kind: Kind, call: (...args: A) => Promise<R>) =>
+      (...args: A): Promise<R> => {
+        this.captured[kind].push(this.model());
+        return call(...args);
+      };
+    this.controller = createCoreController(
+      {
+        ...api,
+        readMessages: capture("readMessages", api.readMessages),
+        getRoom: capture("getRoom", api.getRoom),
+        listRooms: capture("listRooms", api.listRooms),
+        listProviders: capture("listProviders", api.listProviders),
+        createRoom: (spec) => {
+          if (this.mode.lateCommit) {
+            this.uncommitted.push(spec);
+            this.createdIds.push("");
+            this.captured.createRoom.push(this.model());
+            return api.createRoom(spec);
+          }
+          this.roomCount += 1;
+          const id = `room-${this.roomCount}`;
+          this.version += 1;
+          const room: Room = {
+            summary: summary({ id, name: `${id} v${this.version}` }),
+            members: {
+              [`${id}-human`]: { ...HUMAN, id: `${id}-human`, roomId: id },
+              [`${id}-impl`]: member(`${id}-impl`, {
+                roomId: id,
+                state: "starting",
+                role: `impl v${++this.version}`,
+              }),
+            },
+            messages: [],
+          };
+          this.truth = {
+            ...this.truth,
+            rooms: { ...this.truth.rooms, [id]: room },
+            order: [...this.truth.order, id],
+          };
+          this.createdIds.push(id);
+          this.captured.createRoom.push(this.model());
+          // The core sends the events of a new room (hub/actor.rs).
+          this.send(roomChanged(room.summary), false);
+          for (const item of Object.values(room.members)) {
+            this.send(memberChanged(item), false);
+          }
+          return api.createRoom(spec);
+        },
+      },
+      { readLimit: 3 },
+    );
+  }
+
+  get state() {
+    return this.controller.getState();
+  }
+
+  model(): Model {
+    return {
+      rooms: { ...this.truth.rooms },
+      order: [...this.truth.order],
+      providers: this.truth.providers,
+    };
+  }
+
+  private send(event: CoreEvent, lost: boolean, marker = true): void {
+    if (!lost) {
+      this.inflight.push({ event });
+    } else if (marker) {
+      const value = eventValue(event);
+      this.inflight.push({
+        resync: true,
+        key: value?.[0] ?? "",
+        version: value === null ? 0 : versionOf(value[1]),
+      });
+    }
+  }
+
+  private setRoom(id: string, room: Room): void {
+    this.truth = { ...this.truth, rooms: { ...this.truth.rooms, [id]: room } };
+  }
+
+  roomIds(): string[] {
+    return this.truth.order;
+  }
+
+  pickRoom(): string | undefined {
+    const ids = this.roomIds();
+    if (ids.length === 0) return undefined;
+    // Mostly the active room.
+    const active = this.state.activeRoomId;
+    if (active !== null && this.next() < 0.7 && this.truth.rooms[active] !== undefined)
+      return active;
+    return ids[Math.floor(this.next() * ids.length)];
+  }
+
+  commit(lost: boolean, marker: boolean): void {
+    const id = this.pickRoom();
+    if (id === undefined) return;
+    const room = defined(this.truth.rooms[id], `room ${id}`);
+    const item = message(room.messages.length + 1, { roomId: id });
+    this.setRoom(id, { ...room, messages: [...room.messages, item] });
+    this.send(appended(item), lost, marker);
+  }
+
+  failDelivery(lost: boolean): void {
+    const id = this.pickRoom();
+    if (id === undefined) return;
+    const room = defined(this.truth.rooms[id], `room ${id}`);
+    if (room.messages.length === 0) return;
+    const index = Math.floor(this.next() * room.messages.length);
+    const current = defined(room.messages[index], "message");
+    this.version += 1;
+    const item = {
+      ...current,
+      body: `message ${current.seq} v${this.version}`,
+      failedFor: current.failedFor.length > 0 ? [] : ["impl"],
+    };
+    const list = room.messages.slice();
+    list[index] = item;
+    this.setRoom(id, { ...room, messages: list });
+    this.send(appended(item), lost);
+  }
+
+  changeMember(lost: boolean): void {
+    const id = this.pickRoom();
+    if (id === undefined) return;
+    const room = defined(this.truth.rooms[id], `room ${id}`);
+    const key = `${id}-impl`;
+    const current = defined(room.members[key], key);
+    this.version += 1;
+    const next = {
+      ...current,
+      state: current.state === "idle" ? ("running" as const) : ("idle" as const),
+      role: `impl v${this.version}`,
+    };
+    this.setRoom(id, { ...room, members: { ...room.members, [key]: next } });
+    this.send(memberChanged(next), lost);
+  }
+
+  changeRoom(lost: boolean): void {
+    const id = this.pickRoom();
+    if (id === undefined) return;
+    const room = defined(this.truth.rooms[id], `room ${id}`);
+    this.version += 1;
+    const next = summary({
+      ...room.summary,
+      state: room.summary.state === "running" ? "paused" : "running",
+      name: `${id} v${this.version}`,
+    });
+    this.setRoom(id, { ...room, summary: next });
+    this.send(roomChanged(next), lost);
+  }
+
+  changeProviders(lost: boolean): void {
+    this.version += 1;
+    this.truth = {
+      ...this.truth,
+      providers: [provider("a", { displayName: `P v${this.version}` })],
+    };
+    this.send(providersChanged(this.truth.providers), lost);
+  }
+
+  private reading(): boolean {
+    return KINDS.some((kind) => this.core.calls(kind).length > 0);
+  }
+
+  deliverNext(): boolean {
+    const item = this.inflight.shift();
+    if (item === undefined) return false;
+    if ("event" in item && this.reading()) this.heldMaybe.push(item.event);
+    if (!("event" in item)) {
+      this.repairing.set(item.key, Math.max(this.repairing.get(item.key) ?? 0, item.version));
+    }
+    this.core.emit("event" in item ? item.event : { name: "core://resync", payload: { lost: 1 } });
+    return true;
+  }
+
+  deliverAll(): void {
+    while (this.deliverNext()) {
+      // in order
+    }
+  }
+
+  private coming(): Map<string, number> {
+    const result = new Map<string, number>();
+    const note = (event: CoreEvent) => {
+      const value = eventValue(event);
+      if (value !== null) {
+        result.set(value[0], Math.max(result.get(value[0]) ?? 0, versionOf(value[1])));
+      }
+    };
+    for (const event of this.heldMaybe) note(event);
+    for (const item of this.inflight) if ("event" in item) note(item.event);
+    return result;
+  }
+
+  expectNoStepBack(): void {
+    const room = this.state.room;
+    const active = this.state.activeRoomId;
+    const values: [string, string][] = (room?.messages ?? []).map((item) => [
+      `message ${active} ${item.seq}`,
+      item.body,
+    ]);
+    for (const item of Object.values(room?.members ?? {}))
+      values.push([`member ${item.id}`, item.role]);
+    for (const item of Object.values(this.state.rooms)) values.push([`room ${item.id}`, item.name]);
+    if (this.state.providers !== null && this.state.providers !== undefined) {
+      const first = this.state.providers[0];
+      if (first !== undefined) values.push(["providers", first.displayName]);
+    }
+    const coming = this.coming();
+    const repair = new Map(this.repairing);
+    for (const item of this.inflight) {
+      if (!("event" in item))
+        repair.set(item.key, Math.max(repair.get(item.key) ?? 0, item.version));
+    }
+    if (!this.reading()) {
+      this.heldMaybe = [];
+      this.repairing.clear();
+    }
+    for (const [key, text] of values) {
+      const version = versionOf(text);
+      const before = this.shown.get(key) ?? 0;
+      if (version < before && (repair.get(key) ?? 0) < before) {
+        expect(
+          coming.get(key) ?? 0,
+          `${key} went back from v${before} to v${version}`,
+        ).toBeGreaterThanOrEqual(before);
+        continue;
+      }
+      this.shown.set(key, version);
+    }
+  }
+
+  private take(kind: Kind, index: number): Model {
+    const [at] = this.captured[kind].splice(index, 1);
+    return this.callTime && at !== undefined ? at : this.model();
+  }
+
+  answerReadAt(index: number): void {
+    const [roomId, afterSeq, limit] = this.core.calls("readMessages")[index] ?? [];
+    if (roomId === undefined || afterSeq === undefined || limit === undefined)
+      throw new Error("no read");
+    const log = this.take("readMessages", index).rooms[roomId]?.messages ?? [];
+    const max = limit ?? 200;
+    const list =
+      afterSeq === null ? log.slice(-max) : log.filter((item) => item.seq > afterSeq).slice(0, max);
+    this.core.resolveAt("readMessages", index, list);
+  }
+
+  answerRoomAt(index: number): void {
+    const [roomId] = this.core.calls("getRoom")[index] ?? [];
+    if (roomId === undefined) throw new Error("no getRoom");
+    const at = this.take("getRoom", index).rooms[roomId];
+    if (at === undefined) throw new Error(`no room ${roomId} in the model`);
+    this.core.resolveAt("getRoom", index, { room: at.summary, members: Object.values(at.members) });
+    const own = this.core
+      .calls("readMessages")
+      .findIndex((call) => call[0] === roomId && call[1] === null);
+    if (own >= 0 && this.next() < 0.7) this.answerReadAt(own);
+  }
+
+  answerCreateAt(index: number): void {
+    if (this.createdIds[index] === "") {
+      this.commitCreate();
+      return;
+    }
+    const id = defined(this.createdIds.splice(index, 1)[0], "created room");
+    const at = defined(this.take("createRoom", index).rooms[id], `room ${id}`);
+    this.core.resolveAt("createRoom", index, {
+      room: at.summary,
+      members: Object.values(at.members),
+    });
+  }
+
+  answerRooms(): void {
+    const at = this.take("listRooms", 0);
+    this.core.resolve(
+      "listRooms",
+      at.order.map((id) => defined(at.rooms[id], `room ${id}`).summary),
+    );
+  }
+
+  answerProviders(): void {
+    this.core.resolve("listProviders", this.take("listProviders", 0).providers);
+  }
+
+  failAny(pick: number): boolean {
+    // A failed create_room makes no room in the core; the model made it at the call, so never fail it here.
+    const kinds = KINDS.filter((kind) => kind !== "createRoom" && this.core.calls(kind).length > 0);
+    const kind = kinds[Math.floor(pick * kinds.length)];
+    if (kind === undefined) return false;
+    const index = Math.floor(this.next() * this.core.calls(kind).length);
+    this.captured[kind].splice(index, 1);
+    if (kind === "createRoom") this.createdIds.splice(index, 1);
+    this.core.rejectAt(kind, index, { kind: "unavailable", message: "busy" });
+    return true;
+  }
+
+  lastAnswered: Kind | undefined;
+  answerAny(pick: number): boolean {
+    const kinds = KINDS.filter((kind) => this.core.calls(kind).length > 0);
+    const kind = kinds[Math.floor(pick * kinds.length)];
+    this.lastAnswered = kind;
+    if (kind === undefined) return false;
+    const index = Math.floor(this.next() * this.core.calls(kind).length);
+    switch (kind) {
+      case "readMessages":
+        this.answerReadAt(index);
+        return true;
+      case "getRoom":
+        this.answerRoomAt(index);
+        return true;
+      case "createRoom":
+        this.answerCreateAt(index);
+        return true;
+      case "listRooms":
+        this.answerRooms();
+        return true;
+      case "listProviders":
+        this.answerProviders();
+        return true;
+    }
+  }
+
+  async settleAll(): Promise<void> {
+    await this.drain(false);
+    const active = this.state.activeRoomId;
+    if (active !== null) {
+      const room = defined(this.truth.rooms[active], `room ${active}`);
+      const item = message(room.messages.length + 1, { roomId: active });
+      this.truth = {
+        ...this.truth,
+        rooms: { ...this.truth.rooms, [active]: { ...room, messages: [...room.messages, item] } },
+      };
+      this.core.emit(appended(item));
+    }
+    await this.drain(true);
+  }
+
+  async drain(check = true): Promise<void> {
+    for (let round = 0; round < 400; round += 1) {
+      await flush();
+      this.deliverAll();
+      await flush();
+      if (this.core.calls("createRoom").length > 0) {
+        this.answerCreateAt(0);
+        await flush();
+        this.deliverAll();
+        continue;
+      }
+      if (this.core.calls("getRoom").length > 0) {
+        this.answerRoomAt(0);
+        continue;
+      }
+      if (this.core.calls("readMessages").length > 0) {
+        this.answerReadAt(0);
+        continue;
+      }
+      if (this.core.calls("listRooms").length > 0) {
+        this.answerRooms();
+        continue;
+      }
+      if (this.core.calls("listProviders").length > 0) {
+        this.answerProviders();
+        continue;
+      }
+      if (Object.values(this.state.readErrors).some((error) => error !== null)) {
+        void this.controller.reload();
+        continue;
+      }
+      break;
+    }
+    if (!check) return;
+    for (const kind of KINDS) expect(this.core.calls(kind), kind).toEqual([]);
+    expect(this.state.readErrors).toEqual({
+      providers: null,
+      rooms: null,
+      room: null,
+      messages: null,
+    });
+    expect(this.state.providers).toEqual(this.truth.providers);
+    const active = this.state.activeRoomId;
+    if (this.truth.order.length > 0) {
+      expect(active).not.toBeNull();
+    }
+    for (const id of this.truth.order) {
+      expect(this.state.rooms[id], `summary of ${id}`).toEqual(
+        defined(this.truth.rooms[id], `room ${id}`).summary,
+      );
+    }
+    if (active !== null) {
+      const room = defined(this.truth.rooms[active], `room ${active}`);
+      expect(this.state.room?.stale).toBe(false);
+      expect(this.state.room?.members, `members of ${active}`).toEqual(room.members);
+      expect(this.state.room?.messages, `messages of ${active}`).toEqual(room.messages);
+    }
+  }
+
+  async start(): Promise<void> {
+    this.controller.start();
+    this.core.listen();
+    await flush();
+    this.core.resolve("appInfo", INFO);
+  }
+}
+
+async function run(seed: number, mode: Mode): Promise<string[]> {
+  const next = random(seed);
+  const h = new HB(seed % 2 === 1, mode, next);
+  const trace: string[] = [];
+  await h.start();
+  const focusRate = seed % 3 === 0 ? 0.01 : 0.07;
+  for (let op = 0; op < 150; op += 1) {
+    const strict = op >= 50;
+    const before = h.state.activeRoomId;
+    h.lastAnswered = undefined;
+    if (op % 30 === 29) {
+      await h.settleAll();
+      trace.push("drain");
+      continue;
+    }
+    const pick = next();
+    const lost = next() < 0.2 && !strict;
+    let name = "";
+    if (pick < 0.08) {
+      if (
+        mode.m1
+          ? h.state.activeRoomId === null && h.core.calls("createRoom").length === 0
+          : h.roomIds().length < 3
+      ) {
+        name = "createRoom";
+        void h.controller
+          .createRoom({ name: "R", brief: "", repoPath: "/x", agents: [] })
+          .catch(() => undefined);
+      }
+    } else if (pick < 0.18) {
+      name = `commit lost=${lost}`;
+      h.commit(lost, next() < 0.5);
+    } else if (pick < 0.26) {
+      name = `failDelivery lost=${lost}`;
+      h.failDelivery(lost);
+    } else if (pick < 0.36) {
+      name = `changeMember lost=${lost}`;
+      h.changeMember(lost);
+    } else if (pick < 0.42) {
+      name = `changeRoom lost=${lost}`;
+      h.changeRoom(lost);
+    } else if (pick < 0.45) {
+      name = `changeProviders lost=${lost}`;
+      h.changeProviders(lost);
+    } else if (pick < 0.6) {
+      name = "deliverNext";
+      h.deliverNext();
+    } else if (pick < 0.8) {
+      name = "answerAny";
+      h.answerAny(next());
+    } else if (pick < 0.84) {
+      name = "failAny";
+      h.failAny(next());
+    } else if (pick < 0.87) {
+      name = "reload";
+      void h.controller.reload();
+    } else if (pick < 0.87 + focusRate) {
+      name = "focus";
+      void h.controller.resync();
+    } else if (pick < 0.97) {
+      name = "refreshProviders";
+      void h.controller.refreshProviders().catch(() => undefined);
+    }
+    trace.push(name);
+    await flush();
+    const after = h.state.activeRoomId;
+    if (before !== null && after !== before && h.lastAnswered !== "createRoom") {
+      throw new Error(
+        `the active room changed from ${before} to ${after} at ${name} (${h.lastAnswered})`,
+      );
+    }
+    h.expectNoStepBack();
+  }
+  await h.settleAll();
+  return trace;
+}
+
+const MODES: [string, Mode][] = [
+  ["M1, commit at the call", { lateCommit: false, m1: true }],
+  ["M1, commit later", { lateCommit: true, m1: true }],
+  ["three rooms, commit at the call", { lateCommit: false, m1: false }],
+  ["three rooms, commit later", { lateCommit: true, m1: false }],
+];
+/** 40 seeds in each mode, in groups of 10. Each group takes some 100 ms. */
+const GROUPS = MODES.flatMap(([name, mode]) =>
+  [1, 11, 21, 31].map((first) => [name, mode, first] as const),
+);
+
+test.each(GROUPS)(
+  "several rooms (%s), seeds %i to +9",
+  async (_, mode, firstSeed) => {
+    for (let seed = firstSeed; seed < firstSeed + 10; seed += 1) {
+      try {
+        await run(seed, mode);
+      } catch (error) {
+        throw new Error(`seed ${seed}: ${String(error)}`);
+      }
+    }
+  },
+  30_000,
+);

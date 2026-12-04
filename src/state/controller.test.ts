@@ -81,6 +81,8 @@ class Harness {
   constructor(
     readLimit = LIMIT,
     readonly callTime = false,
+    /** The most messages of a room page (`read_messages` with no limit). The core gives 200. */
+    readonly pageSize = 200,
   ) {
     const api = this.core.api;
     const capture =
@@ -138,7 +140,7 @@ class Harness {
     await flush();
     this.answerRoom();
     await flush();
-    expect(this.seqs()).toEqual(this.truth.map((item) => item.seq));
+    expectSuffix(this);
   }
 
   stopListening(): void {
@@ -386,7 +388,7 @@ class Harness {
     }
     const [at] = this.captured.readMessages.splice(index, 1);
     const log = (this.callTime && at !== undefined ? at : this.model()).messages;
-    const max = limit ?? 200;
+    const max = limit ?? this.pageSize;
     const list =
       afterSeq === null ? log.slice(-max) : log.filter((item) => item.seq > afterSeq).slice(0, max);
     this.core.resolveAt("readMessages", index, list);
@@ -495,8 +497,7 @@ class Harness {
       room: null,
       messages: null,
     });
-    expect(this.seqs()).toEqual(this.truth.map((item) => item.seq));
-    expect(this.state.room?.messages).toEqual(this.truth);
+    expectSuffix(this);
     if (options.model === true) {
       const members: Record<string, MemberView> = {};
       for (const item of Object.values(this.members)) {
@@ -506,6 +507,20 @@ class Harness {
       expect(this.state.rooms[ROOM_ID]).toEqual(this.room);
       expect(this.state.providers).toEqual(this.providers);
     }
+  }
+}
+
+/**
+ * Checks that the cache equals the end of the true log: the newest messages,
+ * in order, with their newest values. With a room page smaller than the log,
+ * the cache starts later than message 1 (older pages are read on demand).
+ */
+function expectSuffix(h: Harness): void {
+  const cached = h.state.room?.messages ?? [];
+  const first = cached[0]?.seq ?? h.truth.length + 1;
+  expect(cached).toEqual(h.truth.slice(first - 1));
+  if (h.truth.length <= h.pageSize) {
+    expect(cached).toHaveLength(h.truth.length);
   }
 }
 
@@ -953,6 +968,32 @@ describe("each drop rule", () => {
     expect(controller.getState().room?.members.impl?.state).toBe("idle");
   });
 
+  test("an old list_rooms that answers last keeps the newer room of create_room (review round 2, P2-2)", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", []);
+    await flush();
+    const created = controller.createRoom({ name: "Room", brief: "", repoPath: "/x", agents: [] });
+    void controller.resync(); // its list_rooms is served before the commit
+    await flush();
+    core.emit(roomChanged(summary())); // the commit; held
+    core.resolve("createRoom", snapshot([HUMAN, member("impl", { state: "starting" })]));
+    await created;
+    await flush();
+    core.resolve("getRoom", snapshot()); // the room read after create_room drops the held event
+    core.resolve("readMessages", []);
+    await flush();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", []); // the old list answers last
+    await flush();
+    expect(controller.getState().rooms[ROOM_ID]).toEqual(summary());
+    expect(controller.getState().activeRoomId).toBe(ROOM_ID);
+  });
+
   test("a snapshot older than the last applied one of its room is dropped", async () => {
     const core = new FakeCore();
     const controller = createCoreController(core.api);
@@ -1057,6 +1098,39 @@ describe("older pages (loadOlder)", () => {
     const cache = controller.getState().room?.messages ?? [];
     expect(cache.map((item) => item.seq)).toEqual([2, 3, 4, 5, 6, 7]);
     expect(cache[1]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("a resync keeps at most keepOlderPages pages of older messages, and reads only them again", async () => {
+    // readLimit 3, keepOlderPages 2: at most 6 older messages stay.
+    const { core, controller } = await started(messages(13, 15), 3);
+    const pages: [number, number][] = [
+      [10, 12],
+      [7, 9],
+      [4, 6],
+      [1, 3],
+    ];
+    for (const [from, to] of pages) {
+      const older = controller.loadOlder();
+      core.resolve("readMessages", messages(from, to));
+      await older;
+    }
+    expect(controller.getState().room?.messages[0]?.seq).toBe(1);
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", messages(13, 15));
+    await flush();
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 6, 3]]);
+    core.resolve("readMessages", messages(7, 9));
+    await flush();
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 9, 3]]);
+    core.resolve("readMessages", messages(10, 12));
+    await resync;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(
+      messages(7, 15).map((item) => item.seq),
+    );
+    expect(core.calls("readMessages")).toEqual([]);
   });
 
   test("a resync whose page does not join the older pages drops them; hasOlder then stays true", async () => {
@@ -1244,22 +1318,50 @@ describe("resync (core://resync, issue #102)", () => {
     expect(controller.getState().room?.members.impl?.state).toBe("running");
   });
 
-  test("a resync keeps the older cached messages that join the page, and reads them again", async () => {
+  test("a resync replaces the cache with the page when loadOlder added nothing (live messages)", async () => {
     const h = new Harness(200);
     await h.startWithRoom(3);
     const resync = h.controller.resync();
     h.core.resolve("listProviders", []);
     h.core.resolve("listRooms", [summary()]);
     h.core.resolve("getRoom", snapshot());
-    // The page holds only the newest message. Messages 1 and 2 join it, so
-    // they stay, and the room read reads them again: message 1 had a lost change.
+    // The page holds only the newest message. Messages 1 and 2 came live,
+    // not from loadOlder: the snapshot replaces the cache, with no extra read.
     h.core.resolve("readMessages", [message(3, { failedFor: ["impl"] })]);
-    await flush();
-    expect(h.core.calls("readMessages")).toEqual([[ROOM_ID, 0, 2]]);
-    h.core.resolve("readMessages", [message(1, { failedFor: ["impl"] }), message(2)]);
     await resync;
-    expect(h.seqs()).toEqual([1, 2, 3]);
-    expect(h.state.room?.messages.map((item) => item.failedFor)).toEqual([["impl"], [], ["impl"]]);
+    expect(h.seqs()).toEqual([3]);
+    expect(h.core.calls("readMessages")).toEqual([]);
+  });
+
+  test("2000 live messages do not make a resync read more (review round 2, P2-1)", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    await flush();
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", messages(1, 200));
+    await flush();
+    for (let seq = 201; seq <= 2200; seq += 1) {
+      core.emit(appended(message(seq)));
+    }
+    expect(controller.getState().room?.messages).toHaveLength(2200);
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", messages(2001, 2200));
+    await flush();
+    // One page, and no read again of the live messages.
+    expect(core.calls("readMessages")).toEqual([]);
+    await resync;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(
+      messages(2001, 2200).map((item) => item.seq),
+    );
+    expect(core.log.filter((step) => step === "readMessages")).toHaveLength(2);
   });
 
   test("with no active room, it reads the providers and the rooms", async () => {
@@ -1490,6 +1592,12 @@ function random(seed: number): () => number {
  * of the answer.
  */
 const SEED_GROUPS = Array.from({ length: 15 }, (_, group) => group * 10 + 1);
+/**
+ * The room page sizes of the random test. With 200 a page holds each message
+ * of a run; with 4 the snapshots keep older pages and read them again
+ * (`refreshKept`, review round 2 of PR #126, P2-3).
+ */
+const PAGE_SIZES = [200, 4];
 const RANDOM_GROUP_TIMEOUT_MS = 10_000;
 
 /**
@@ -1588,10 +1696,10 @@ async function lostChange(h: Harness, next: () => number): Promise<void> {
 }
 
 /** One random run. Returns a trace of the steps for the failure text. */
-async function randomRun(seed: number): Promise<void> {
+async function randomRun(seed: number, pageSize: number): Promise<void> {
   const next = random(seed);
-  const h = new Harness(LIMIT, seed % 2 === 1);
-  await h.startWithRoom(Math.floor(next() * 4));
+  const h = new Harness(LIMIT, seed % 2 === 1, pageSize);
+  await h.startWithRoom(Math.floor(next() * (pageSize < 200 ? 12 : 4)));
   // Steps 0 to 39 lose any kind of event, with or without a resync. From
   // step 40 no change is lost with a resync: a step back of a value is then
   // never allowed (see `expectNoStepBack`), and the explicit resyncs and the
@@ -1649,6 +1757,9 @@ async function randomRun(seed: number): Promise<void> {
             ? overlap(h, next)
             : lostChange(h, next));
       }
+    } else if (pick < 0.96) {
+      // The user reads older messages. A snapshot then keeps them and reads them again.
+      void h.controller.loadOlder().catch(() => undefined);
     }
     // The real `invoke` answers in its own task, so the callbacks of an
     // answer run before the next event or answer. Drain them before the checks.
@@ -1662,12 +1773,12 @@ async function randomRun(seed: number): Promise<void> {
   await h.drain({ model: true });
 }
 
-test.each(SEED_GROUPS)(
-  "random interleavings of events, lost events, resyncs, reads, failures and Read again, seeds %i to +9",
-  async (firstSeed) => {
+test.each(PAGE_SIZES.flatMap((page) => SEED_GROUPS.map((first) => [page, first] as const)))(
+  "random interleavings of events, lost events, resyncs, reads, failures and Read again, room page %i, seeds %i to +9",
+  async (pageSize, firstSeed) => {
     for (let seed = firstSeed; seed < firstSeed + 10; seed += 1) {
       try {
-        await randomRun(seed);
+        await randomRun(seed, pageSize);
       } catch (error) {
         throw new Error(`seed ${seed}: ${String(error)}`);
       }
