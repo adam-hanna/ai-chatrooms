@@ -129,21 +129,52 @@ pub async fn probe_login_shell_with(
 /// so that an integration test cannot run the rc files of the user.
 pub const NO_LOGIN_SHELL_VAR: &str = "AICHATROOMS_NO_LOGIN_SHELL";
 
+/// Tells if this build of the library is a test build: a unit test
+/// (`cfg(test)`), or any build with the feature `no-login-shell`, which the
+/// self dev-dependency of `Cargo.toml` turns on for integration tests and
+/// doctests (issue #139). The app (`cargo run`, `tauri dev`, the bundle) does
+/// not have the feature. In such a build the probe refuses each probe that
+/// lacks a `HOME` or a `ZDOTDIR` of its own, also with no
+/// [`NO_LOGIN_SHELL_VAR`].
+///
+/// ```
+/// // A doctest is a test build.
+/// assert!(ai_chatrooms::cli_env::probe::refused_by_this_build());
+/// ```
+pub fn refused_by_this_build() -> bool {
+    cfg!(test) || cfg!(feature = "no-login-shell")
+}
+
 /// Tells if the probe must refuse to start: in a test build of the library,
 /// or with [`NO_LOGIN_SHELL_VAR`] set to `1`, a probe that does not give the
 /// shell both a `HOME` and a `ZDOTDIR` of its own (a missing or empty one is
 /// enough to refuse) would run the rc files of the user (zsh reads an
 /// inherited `ZDOTDIR` also with another `HOME`).
-fn refuses(test_build: bool, variable: Option<&std::ffi::OsStr>, options: &ProbeOptions) -> bool {
+///
+/// "Of its own" means given in `shell_env`, not empty, and not the value that
+/// the test process inherited (`inherited`, from the environment of the
+/// process: a test that passes on the real `HOME` or `ZDOTDIR` is refused).
+fn refuses(
+    test_build: bool,
+    variable: Option<&std::ffi::OsStr>,
+    options: &ProbeOptions,
+    inherited: &dyn Fn(&str) -> Option<OsString>,
+) -> bool {
     let off = test_build || variable.is_some_and(|value| value == "1");
     let own = |wanted: &str| {
-        options
-            .shell_env
-            .iter()
-            .any(|(name, value)| name == wanted && !value.is_empty())
+        options.shell_env.iter().any(|(name, value)| {
+            name == wanted
+                && !value.is_empty()
+                && inherited(wanted).as_deref() != Some(value.as_os_str())
+                && inherited("HOME").as_deref() != Some(value.as_os_str())
+        })
     };
     off && !(own("HOME") && own("ZDOTDIR"))
 }
+
+/// The variables that an interactive `sh` or `bash` reads as an rc file. A
+/// test build removes them from the probe shell unless the options give them.
+const RC_FILE_VARIABLES: &[&str] = &["ENV", "BASH_ENV"];
 
 /// Facts about one run for the log line of a failure. They hold no value of
 /// the environment.
@@ -169,9 +200,10 @@ async fn run_probe(
     diag: &mut Diagnostic,
 ) -> Result<(BTreeMap<OsString, OsString>, ProbeReport), ProbeError> {
     if refuses(
-        cfg!(test),
+        refused_by_this_build(),
         std::env::var_os(NO_LOGIN_SHELL_VAR).as_deref(),
         options,
+        &|name| std::env::var_os(name),
     ) {
         return Err(ProbeError::Disabled);
     }
@@ -197,6 +229,11 @@ async fn run_probe(
         .stdout(Stdio::piped())
         // stderr can hold values, for example with `set -x`. Discard it.
         .stderr(Stdio::null());
+    if refused_by_this_build() {
+        for name in RC_FILE_VARIABLES {
+            launcher.env_remove(name);
+        }
+    }
     for (name, value) in &options.shell_env {
         launcher.env(name, value);
     }
@@ -324,6 +361,11 @@ impl Launcher {
         value: impl AsRef<std::ffi::OsStr>,
     ) -> &mut Self {
         self.command.env(name, value);
+        self
+    }
+
+    pub(super) fn env_remove(&mut self, name: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.command.env_remove(name);
         self
     }
 
@@ -516,20 +558,24 @@ async fn read_environment(
     gone: &mut GoneSince,
 ) -> Result<BTreeMap<OsString, OsString>, ProbeError> {
     let mut chunk = vec![0_u8; CHUNK];
+    let mut checked = Instant::now();
     loop {
         let now = Instant::now();
         // A pipe that is always ready never lets a timer fire.
         if now >= deadline {
             return Err(ProbeError::Timeout);
         }
-        let wake = deadline.min(now + LEADER_POLL);
-        let count = match tokio::time::timeout_at(wake, stdout.read(&mut chunk)).await {
-            Err(_) => {
-                if gone.exited(watched.exited(), Instant::now()) {
-                    return Err(ProbeError::NoMarkers);
-                }
-                continue;
+        // Check the shell each `LEADER_POLL`, also when the output arrives
+        // more often: a job of an rc file can write while the shell is gone.
+        if now.duration_since(checked) >= LEADER_POLL {
+            checked = now;
+            if gone.exited(watched.exited(), now) {
+                return Err(ProbeError::NoMarkers);
             }
+        }
+        let wake = deadline.min(checked + LEADER_POLL);
+        let count = match tokio::time::timeout_at(wake, stdout.read(&mut chunk)).await {
+            Err(_) => continue,
             Ok(Ok(0) | Err(_)) => return Err(ProbeError::NoMarkers),
             Ok(Ok(count)) => count,
         };
@@ -1311,18 +1357,33 @@ pub(crate) mod tests {
         ];
         let on = Some(std::ffi::OsStr::new("1"));
         let other = Some(std::ffi::OsStr::new("0"));
+        let none = |_: &str| None;
         // The app: no test build, no variable. Each probe runs.
         for options in &shared {
-            assert!(!refuses(false, None, options));
-            assert!(!refuses(false, other, options));
+            assert!(!refuses(false, None, options, &none));
+            assert!(!refuses(false, other, options, &none));
         }
         // A test build or the variable: only a probe with its own HOME and
         // ZDOTDIR runs.
         for (test_build, variable) in [(true, None), (false, on), (true, on)] {
             for options in &shared {
-                assert!(refuses(test_build, variable, options), "{options:?}");
+                assert!(refuses(test_build, variable, options, &none), "{options:?}");
             }
-            assert!(!refuses(test_build, variable, &isolated));
+            assert!(!refuses(test_build, variable, &isolated, &none));
+        }
+        // A HOME or a ZDOTDIR that is the inherited one (the real one of the
+        // user) is not of its own.
+        let given = home.path().as_os_str().to_owned();
+        for inherited_name in ["HOME", "ZDOTDIR"] {
+            let inherited = |name: &str| (name == inherited_name).then(|| given.clone());
+            assert!(
+                refuses(true, None, &isolated, &inherited),
+                "{inherited_name}"
+            );
+            assert!(
+                !refuses(false, None, &isolated, &inherited),
+                "{inherited_name}"
+            );
         }
     }
 
@@ -1343,7 +1404,7 @@ pub(crate) mod tests {
             assert_eq!(error, ProbeError::Disabled, "{missing}: {log}");
             assert!(!record.exists(), "{missing}: the stand-in shell started");
         }
-        // With a HOME of its own, the same shell starts.
+        // With a HOME and a ZDOTDIR of its own, the same shell starts.
         let (error, log) = probe_err(&home.options(Some(&shell), Duration::from_secs(5))).await;
         assert_eq!(error, ProbeError::NoMarkers, "{log}");
         assert!(record.exists(), "the stand-in shell did not start");
@@ -1352,13 +1413,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_shell_that_exits_while_a_job_keeps_its_output_open_fails_fast() {
         // The rc file starts a job that holds stdout, then the shell exits
-        // with no marker.
-        let home = RcHome::new(concat!(
+        // with no marker. One job is quiet, one writes each 20 ms: the probe
+        // must also check the shell when output keeps coming.
+        let quiet = RcHome::new(concat!(
             "/bin/sleep 45 &\n",
             "echo $! > \"$HOME/job.pid\"\n",
             "exit 0\n",
         ));
-        for shell in shells() {
+        let writing = RcHome::new(concat!(
+            "(while :; do echo tick; /bin/sleep 0.02; done) &\n",
+            "echo $! > \"$HOME/job.pid\"\n",
+            "exit 0\n",
+        ));
+        for (home, shell) in [&quiet, &writing]
+            .into_iter()
+            .flat_map(|home| shells().into_iter().map(move |shell| (home, shell)))
+        {
             let _ = std::fs::remove_file(home.path().join("job.pid"));
             let mut started = Started::default();
             let options = home.options(Some(&shell), Duration::from_secs(10));

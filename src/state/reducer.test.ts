@@ -165,14 +165,34 @@ describe("snapshot", () => {
     expect(state.room?.stale).toBe(false);
   });
 
-  test("a second snapshot keeps the older cached messages that join its page, and its page wins", () => {
+  test("a second snapshot keeps the older cached messages from keepOlderFrom that join its page", () => {
     const state = reduce(loaded(messages(1, 5)), {
       type: "snapshot",
       snapshot: snapshot(),
       messages: [message(4, { failedFor: ["impl"] }), message(5), message(6)],
+      keepOlderFrom: 1,
     });
     expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(state.room?.messages[3]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("with no keepOlderFrom a second snapshot keeps no older message", () => {
+    const state = reduce(loaded(messages(1, 5)), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(4, 6),
+    });
+    expect(seqs(state)).toEqual([4, 5, 6]);
+  });
+
+  test("keepOlderFrom keeps only the messages from it", () => {
+    const state = reduce(loaded(messages(1, 5)), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(4, 6),
+      keepOlderFrom: 2,
+    });
+    expect(seqs(state)).toEqual([2, 3, 4, 5, 6]);
   });
 
   test("a second snapshot whose page does not join the cache drops the older messages", () => {
@@ -180,6 +200,7 @@ describe("snapshot", () => {
       type: "snapshot",
       snapshot: snapshot(),
       messages: messages(6, 8),
+      keepOlderFrom: 1,
     });
     expect(seqs(state)).toEqual([6, 7, 8]);
   });

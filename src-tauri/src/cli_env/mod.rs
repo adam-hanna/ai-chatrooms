@@ -86,8 +86,8 @@ pub enum Probe {
 /// The options of [`ProviderService::start_with`]. The type has no
 /// `Default`: each caller says where the environment comes from. Only the
 /// entry point of the app (`lib.rs`) uses [`ProviderOptions::login_shell`];
-/// a test gives [`Probe::Given`] or a probe with a throwaway `HOME`
-/// (`tests/architecture.rs` checks it).
+/// a test gives [`Probe::Given`] or a probe with a throwaway `HOME` and
+/// `ZDOTDIR` (`tests/architecture.rs` checks it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderOptions {
     pub probe: Probe,

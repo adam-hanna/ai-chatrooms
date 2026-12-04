@@ -149,6 +149,12 @@ fn src_dir() -> PathBuf {
 
 /// Each `.rs` file under `dir`, with its path relative to `src/` (with `/`).
 fn rust_files(dir: &Path) -> Vec<(String, String)> {
+    rust_files_under(dir, &src_dir())
+}
+
+/// Each `.rs` file under `dir` and its subdirectories, with its path relative
+/// to `base` (with `/`).
+fn rust_files_under(dir: &Path, base: &Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -158,7 +164,7 @@ fn rust_files(dir: &Path) -> Vec<(String, String)> {
                 stack.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let relative = path
-                    .strip_prefix(src_dir())
+                    .strip_prefix(base)
                     .unwrap()
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -421,13 +427,37 @@ fn platform_code(source: &str) -> Vec<String> {
 }
 
 /// Tells if the condition of a `cfg` holds only in tests: `test`, or
-/// `all(..)` / `any(..)` with `test` and no `not(test)`.
+/// `all(..)` with `test` as one of its arms and no `not(test)`.
 fn is_test_condition(condition: &str) -> bool {
     let condition: String = condition.split_whitespace().collect();
-    condition == "test"
-        || ((condition.starts_with("all(") || condition.starts_with("any("))
-            && condition.contains("test")
-            && !condition.contains("not(test"))
+    if condition == "test" {
+        return true;
+    }
+    // Only `all(..)` with `test` as one of its arms holds in a test build
+    // only. An `any(..)` with `test` can also hold in the app, for example
+    // `any(test, debug_assertions)` (review round 2 of PR #132, P3-2).
+    let Some(inner) = condition
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut arms = Vec::new();
+    for (index, byte) in inner.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                arms.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    arms.push(&inner[start..]);
+    arms.contains(&"test") && !inner.contains("not(test")
 }
 
 /// The brace depth of `code` at a byte offset.
@@ -474,6 +504,12 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
         if !is_test_condition(&code[open + 1..close - 1]) {
             continue;
         }
+        // Only an attribute of an item makes test code. On an enum variant,
+        // a struct field or a match arm it would make the next block test
+        // code (review round 3 of PR #132, P3-2).
+        if !item_follows(code, close) {
+            continue;
+        }
         // The item ends at its block, or at `;` when it has no block. Search
         // at bracket depth 0, so that `[u8; 4]` in a signature does not end
         // it.
@@ -502,6 +538,57 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
         regions.push(attribute.start()..item_end);
     }
     regions
+}
+
+/// The keywords that start an item (after `pub`, `pub(..)` and other
+/// attributes).
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn",
+    "mod",
+    "use",
+    "impl",
+    "struct",
+    "enum",
+    "union",
+    "const",
+    "static",
+    "type",
+    "trait",
+    "unsafe",
+    "async",
+    "extern",
+    "macro_rules",
+];
+
+/// Tells if an item follows the `cfg(..)` that ends at `at`: the `]` of its
+/// attribute, other attributes, then `pub` or `pub(..)`, then an item
+/// keyword.
+fn item_follows(code: &str, at: usize) -> bool {
+    let Some(mut rest) = code[at..].trim_start().strip_prefix(']') else {
+        return false;
+    };
+    rest = rest.trim_start();
+    while rest.starts_with("#[") {
+        let Some(close) = close_of(rest, 1) else {
+            return false;
+        };
+        rest = rest[close..].trim_start();
+    }
+    if let Some(after) = rest.strip_prefix("pub") {
+        let after = after.trim_start();
+        rest = match after.strip_prefix('(') {
+            Some(_) => match close_of(after, 0) {
+                Some(close) => after[close..].trim_start(),
+                None => return false,
+            },
+            None => after,
+        };
+    }
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    ITEM_KEYWORDS.contains(&word.as_str())
 }
 
 /// Tells if a whole file is test code: a file `tests.rs`, a file in a
@@ -865,6 +952,18 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         "let check_cli = false; ProviderOptions { check_cli, ..d }".to_owned(),
         format!("#[cfg(test)]\nuse x::Y;\nfn run() {{ {app} }}"),
         format!("#[cfg(not(test))]\nmod real {{ {app} }}"),
+        // Review round 2 of PR #132, P3-2: an `any(..)` can hold in the app.
+        format!("#[cfg(any(test, debug_assertions))]\nfn run() {{ {app} }}"),
+        format!("#[cfg(any(test, panic = \"unwind\"))]\nfn run() {{ {app} }}"),
+        format!("#[cfg(any(not(feature = \"nope\"), test))]\nfn run() {{ {app} }}"),
+        format!("#[cfg(all(any(test, unix), feature = \"x\"))]\nfn run() {{ {app} }}"),
+        // Review round 3 of PR #132, P3-2: an attribute of a variant, a field
+        // or a match arm does not make the next block test code.
+        format!("enum E {{ #[cfg(test)] A, B }}\nfn run() {{ {app} }}"),
+        format!("struct S {{ #[cfg(test)] pub a: u8, b: u8 }}\nfn run() {{ {app} }}"),
+        format!(
+            "fn f(x: u8) {{ match x {{ #[cfg(test)] 0 => {{}} _ => {{}} }} }}\nfn run() {{ {app} }}"
+        ),
         // Review round 2 of PR #96, P2-1: an inner `#![cfg(test)]` in a
         // module does not make the rest of the file test code.
         format!("fn run() {{ {app} }}\nmod tests {{ #![cfg(test)] fn t() {{}} }}"),
@@ -1045,12 +1144,21 @@ fn in_use_line(code: &str, at: usize) -> bool {
 /// `file`.
 fn login_shell_word_permitted(file: &str, word: &str, code: &str, at: usize) -> bool {
     match (file, word) {
-        ("lib.rs", "login_shell") => in_body_of(code, "setup", at),
+        // Only one `fn setup`: a second one (for example in a module) could
+        // give the options to a test.
+        ("lib.rs", "login_shell") => {
+            in_body_of(code, "setup", at) && FN_SETUP.find_iter(code).count() == 1
+        }
+        // The test of the guard (issue #139). Each probe there runs with a
+        // recording stand-in `SHELL`.
+        ("tests/no_login_shell.rs", "probe_login_shell") => true,
         ("cli_env/mod.rs", "login_shell") => defined_at(code, at),
         ("cli_env/mod.rs", "from_app_env") => {
             defined_at(code, at) || in_body_of(code, "login_shell", at)
         }
-        ("cli_env/mod.rs", "probe_login_shell") => in_use_line(code, at),
+        ("cli_env/mod.rs", "probe_login_shell") => {
+            in_use_line(code, at) && !RENAMED.is_match(&code[at..])
+        }
         ("cli_env/probe.rs", "probe_login_shell") => defined_at(code, at),
         ("cli_env/probe.rs", "from_app_env") => in_body_of(code, "probe_login_shell", at),
         _ => false,
@@ -1067,7 +1175,9 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for hit in LOGIN_SHELL_ENTRY.find_iter(&code) {
         let word = hit.as_str();
-        if in_test(hit.start()) || !login_shell_word_permitted(file, word, &code, hit.start()) {
+        let permitted = login_shell_word_permitted(file, word, &code, hit.start());
+        let exempt_test = file == GUARD_TEST_FILE;
+        if (in_test(hit.start()) && !exempt_test) || !permitted {
             hits.push(format!("line {}: {word}", line_at(&code, hit.start())));
         }
     }
@@ -1083,7 +1193,59 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
             ));
         }
     }
-    hits.extend(doc_test_uses(source));
+    // Only the library has doctests.
+    if !file.starts_with("tests/") {
+        hits.extend(doc_test_uses(source));
+        if !file.starts_with(SEAM_DIR) {
+            hits.extend(text_uses(source, &code));
+        }
+    }
+    hits
+}
+
+/// A `doc` attribute whose text comes from another file.
+static DOC_INCLUDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bdoc\s*=\s*include_str\s*!").unwrap());
+
+/// Rule 5 in the text of `src/` outside `cli_env/`: each word of the login
+/// shell in a comment, a doc comment of any form or a string literal is a
+/// hit, and so is a `doc` attribute that includes a file. Outside `cli_env/`
+/// no prose needs these words, so this part is complete for each doctest
+/// form there. In `cli_env/` the doctest part of rule 5 is best effort; the
+/// feature `no-login-shell` is the guard of each doctest.
+fn text_uses(source: &str, code: &str) -> Vec<String> {
+    // The lexer keeps each character position: a comment or a literal is
+    // white space in `code`.
+    let text: String = source
+        .chars()
+        .zip(code.chars().chain(std::iter::repeat(' ')))
+        .map(|(original, lexed)| {
+            if lexed == ' ' && !original.is_whitespace() {
+                original
+            } else if original == '\n' {
+                '\n'
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut hits: Vec<String> = LOGIN_SHELL_ENTRY
+        .find_iter(&text)
+        .chain(LOGIN_SHELL_PROBE.find_iter(&text))
+        .map(|hit| {
+            format!(
+                "line {} (text): {}",
+                line_at(&text, hit.start()),
+                hit.as_str()
+            )
+        })
+        .collect();
+    for hit in DOC_INCLUDE.find_iter(code) {
+        hits.push(format!(
+            "line {} (text): doc = include_str!",
+            line_at(code, hit.start())
+        ));
+    }
     hits
 }
 
@@ -1093,9 +1255,10 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
 /// probe function at its definition and in the body of `probe_login_shell`,
 /// each word in a `use`, and `ProbeOptions` as a type (not a literal).
 fn probe_word_permitted(file: &str, word: &str, code: &str, at: usize) -> bool {
-    // A `use` runs nothing: each call is checked where it is.
+    // A `use` runs nothing: each call is checked where it is. A rename
+    // (`as`) would hide the calls, so it is a hit.
     if in_use_line(code, at) {
-        return true;
+        return !RENAMED.is_match(&code[at..]);
     }
     match (file, word) {
         ("cli_env/mod.rs", "LoginShell") => {
@@ -1125,51 +1288,98 @@ fn is_literal(code: &str, at: usize) -> bool {
             .any(|keyword| before.ends_with(keyword))
 }
 
-/// Rule 5 in doc comments: a code block of a doc comment is a doctest, which
-/// builds the library with no `cfg(test)`. Each word of the login shell in
-/// such a block is a hit, in each file.
+/// The one `fn setup` of `lib.rs`.
+static FN_SETUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfn\s+setup\b").unwrap());
+
+/// A word that a `use` renames: `<word> as <name>`.
+static RENAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w+\s+as\b").unwrap());
+
+/// The file of the test of the guard (issue #139).
+const GUARD_TEST_FILE: &str = "tests/no_login_shell.rs";
+
+/// A `#[doc = "..."]` or `#![doc = "..."]` attribute with its text.
+static DOC_ATTRIBUTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"#!?\[\s*doc\s*=\s*"((?:[^"\\]|\\.)*)"\s*\]"#).unwrap());
+
+/// A `/** .. */` or `/*! .. */` doc comment.
+static DOC_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)/\*[*!](?:[^*/].*?)?\*/").unwrap());
+
+/// Rule 5 in documentation: rustdoc runs a code block of a doc comment as a
+/// doctest, which builds the library with no `cfg(test)`. A word of the
+/// login shell is a hit in each code block of a `///` or `//!` comment (a
+/// fence of three backticks or three tildes, or a block indented by four
+/// spaces after an empty line), and in each `/** */` or `/*! */` comment and
+/// each `doc` attribute, where no code block is parsed.
 fn doc_test_uses(source: &str) -> Vec<String> {
     let mut hits = Vec::new();
-    let mut in_block = false;
+    let mut add = |line: usize, text: &str| {
+        for hit in LOGIN_SHELL_ENTRY
+            .find_iter(text)
+            .chain(LOGIN_SHELL_PROBE.find_iter(text))
+        {
+            hits.push(format!("line {line} (doctest): {}", hit.as_str()));
+        }
+    };
+    let mut fence: Option<&str> = None;
+    let mut previous_blank = true;
+    let mut in_indented = false;
     for (index, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();
         let Some(doc) = trimmed
             .strip_prefix("///")
+            .filter(|rest| !rest.starts_with('/'))
             .or_else(|| trimmed.strip_prefix("//!"))
         else {
-            in_block = false;
+            fence = None;
+            previous_blank = true;
+            in_indented = false;
             continue;
         };
-        if doc.trim_start().starts_with("```") {
-            in_block = !in_block;
+        let text = doc.strip_prefix(' ').unwrap_or(doc);
+        let start = text.trim_start();
+        if let Some(open) = fence {
+            if start.starts_with(open) {
+                fence = None;
+            } else {
+                add(index + 1, text);
+            }
+            previous_blank = false;
             continue;
         }
-        if in_block {
-            for hit in LOGIN_SHELL_ENTRY
-                .find_iter(doc)
-                .chain(LOGIN_SHELL_PROBE.find_iter(doc))
-            {
-                hits.push(format!("line {} (doctest): {}", index + 1, hit.as_str()));
-            }
+        if start.starts_with("```") || start.starts_with("~~~") {
+            fence = Some(if start.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            });
+            in_indented = false;
+            continue;
         }
+        let indented = text.starts_with("    ") && !start.is_empty();
+        if indented && (previous_blank || in_indented) {
+            in_indented = true;
+            add(index + 1, text);
+        } else if !start.is_empty() {
+            in_indented = false;
+        }
+        previous_blank = start.is_empty();
+    }
+    for block in DOC_BLOCK.find_iter(source) {
+        add(line_at(source, block.start()), block.as_str());
+    }
+    for attribute in DOC_ATTRIBUTE.captures_iter(source) {
+        let whole = attribute.get(0).map_or(0, |m| m.start());
+        add(line_at(source, whole), &attribute[1]);
     }
     hits
 }
 
-/// Each `.rs` file of `tests/`, as `tests/<name>`.
+/// Each `.rs` file of `tests/` and of its subdirectories (for example a
+/// helper module in `tests/common/`), as `tests/<path>`.
 fn integration_test_files() -> Vec<(String, String)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut files: Vec<(String, String)> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .map(|path| {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            (format!("tests/{name}"), fs::read_to_string(&path).unwrap())
-        })
-        .collect();
-    files.sort();
-    files
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    rust_files_under(&manifest.join("tests"), manifest)
 }
 
 #[test]
@@ -1250,10 +1460,12 @@ fn the_login_shell_check_permits_the_entry_point_and_the_definitions_only() {
         login_shell_uses("tests/ipc.rs", probe),
         ["line 1: LoginShell", "line 1: ProbeOptions"]
     );
-    // Comments, strings and longer names are not hits.
+    // In `cli_env/`, comments, strings and longer names are not hits in
+    // code (outside `cli_env/` the text of `src/` is checked too).
     let quiet =
         "// ProviderOptions::login_shell()\nlet s = \"from_app_env\";\nlet a_login_shell_x = 1;\n";
-    assert!(login_shell_uses("state.rs", quiet).is_empty());
+    assert!(login_shell_uses("cli_env/service.rs", quiet).is_empty());
+    assert!(login_shell_uses("tests/x.rs", quiet).is_empty());
 }
 
 #[test]
@@ -1319,7 +1531,7 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
         ["line 1: probe_login_shell_with"]
     );
     // In a test of `cli_env/`, a probe with options of its own is permitted:
-    // the guard of a test build refuses one with no HOME and ZDOTDIR.
+    // the guard of a test build refuses one that lacks a HOME or a ZDOTDIR.
     let test = format!(
         "#[cfg(test)]\nmod tests {{\n    fn t() {{ {} }}\n}}\n",
         literal.replace('\n', " ")
@@ -1333,11 +1545,153 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
     // (c) A doctest.
     let doc = "/// Example:\n///\n/// ```\n/// let o = ProviderOptions::login_shell();\n/// ```\n///\n/// The text `login_shell` out of a block is prose.\npub fn f() {}\n";
     assert_eq!(
-        login_shell_uses("hub/mod.rs", doc),
-        ["line 4 (doctest): login_shell"]
-    );
-    assert_eq!(
         login_shell_uses("cli_env/mod.rs", doc),
         ["line 4 (doctest): login_shell"]
+    );
+}
+
+#[test]
+fn the_login_shell_check_closes_the_gaps_of_review_round_5() {
+    // (a) A helper module in a subdirectory of `tests/` is scanned.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("tests/common")).unwrap();
+    std::fs::write(root.path().join("tests/top.rs"), "").unwrap();
+    std::fs::write(root.path().join("tests/common/mod.rs"), "x").unwrap();
+    let found = rust_files_under(&root.path().join("tests"), root.path());
+    let names: Vec<&str> = found.iter().map(|(file, _)| file.as_str()).collect();
+    assert_eq!(names, ["tests/common/mod.rs", "tests/top.rs"]);
+    assert!(
+        integration_test_files()
+            .iter()
+            .any(|(file, _)| file == GUARD_TEST_FILE),
+        "the scan reads tests/"
+    );
+    let helper = "pub fn app() -> ProviderOptions { ProviderOptions::login_shell() }\n";
+    assert_eq!(
+        login_shell_uses("tests/common/mod.rs", helper),
+        ["line 1: login_shell"]
+    );
+    // (b) A rename in a `use` of `cli_env/` is a hit.
+    let renamed = "use super::Probe::LoginShell as AppShell;\nuse super::ProbeOptions as AppProbe;\nuse super::probe_login_shell_with as probe_with;\nuse super::{ProbeOptions, probe_login_shell_with};\n";
+    assert_eq!(
+        login_shell_uses("cli_env/service.rs", renamed),
+        [
+            "line 1: LoginShell",
+            "line 2: ProbeOptions",
+            "line 3: probe_login_shell_with"
+        ]
+    );
+    // (c) A second `fn setup` in `lib.rs`.
+    let second = "fn setup(app: &App) {\n    start(ProviderOptions::login_shell());\n}\npub mod entry {\n    pub fn setup() -> ProviderOptions { ProviderOptions::login_shell() }\n}\n";
+    assert_eq!(
+        login_shell_uses("lib.rs", second),
+        ["line 2: login_shell", "line 5: login_shell"]
+    );
+    // (d) Each form of a doctest.
+    let forms = [
+        (
+            "tilde fence",
+            "/// ~~~\n/// let o = ProviderOptions::login_shell();\n/// ~~~\npub fn f() {}\n",
+            2,
+        ),
+        (
+            "indented",
+            "/// Example:\n///\n///     let o = ProviderOptions::login_shell();\npub fn f() {}\n",
+            3,
+        ),
+        (
+            "block comment",
+            "/**\n * ```\n * let o = ProviderOptions::login_shell();\n * ```\n */\npub fn f() {}\n",
+            1,
+        ),
+        (
+            "inner block comment",
+            "/*!\n```\nlet o = ProviderOptions::login_shell();\n```\n*/\n",
+            1,
+        ),
+        (
+            "doc attribute",
+            "#[doc = \"```\\nlet o = ProviderOptions::login_shell();\\n```\"]\npub fn f() {}\n",
+            1,
+        ),
+    ];
+    // In `cli_env/`, the best-effort scan of code blocks finds each form.
+    for (form, source, line) in forms {
+        assert_eq!(
+            login_shell_uses("cli_env/build.rs", source),
+            [format!("line {line} (doctest): login_shell")],
+            "{form}"
+        );
+    }
+    // Prose and an indented line in a list are not code of a doctest.
+    let prose = "/// The app gives `ProviderOptions::login_shell()`.\n/// - a list item\n///   that goes on\npub fn f() {}\n";
+    assert!(doc_test_uses(prose).is_empty());
+    // An integration test is not scanned for doctests.
+    let in_test = "/// ~~~\n/// login_shell\n/// ~~~\n";
+    assert!(doc_test_uses(in_test).len() == 1);
+    assert_eq!(
+        login_shell_uses("tests/x.rs", in_test),
+        Vec::<String>::new()
+    );
+    // The test of the guard may call `probe_login_shell`, also in a test.
+    let guard = "#[tokio::test]\nasync fn t() { let r = ai_chatrooms::cli_env::probe_login_shell(LIMIT).await; }\n";
+    assert!(login_shell_uses(GUARD_TEST_FILE, guard).is_empty());
+    assert_eq!(
+        login_shell_uses("tests/other.rs", guard),
+        ["line 2: probe_login_shell"]
+    );
+}
+
+#[test]
+fn the_login_shell_check_closes_the_gaps_of_review_round_1_of_pr_142() {
+    // The exception of the guard test is only `probe_login_shell`.
+    let wide = "fn t() {\n    let o = ProviderOptions::login_shell();\n    let p = ProbeOptions::from_app_env(LIMIT);\n}\n";
+    assert_eq!(
+        login_shell_uses(GUARD_TEST_FILE, wide),
+        [
+            "line 2: login_shell",
+            "line 3: from_app_env",
+            "line 3: ProbeOptions"
+        ]
+    );
+    // A rename of an entry word in the re-export of `cli_env/mod.rs`.
+    let renamed = "pub use probe::{probe_login_shell as quiet_probe, probe_login_shell_with};\n";
+    assert_eq!(
+        login_shell_uses("cli_env/mod.rs", renamed),
+        ["line 1: probe_login_shell"]
+    );
+    // Outside `cli_env/`, each word in any comment or string of `src/` is a
+    // hit, whatever the doctest form (the forms of review round 1).
+    let forms = [
+        "#[doc = r\"```\nlet o = ProviderOptions::login_shell();\n```\"]\npub fn f() {}\n",
+        "#[cfg_attr(all(), doc = \"```\\nProviderOptions::login_shell();\\n```\")]\npub fn f() {}\n",
+        "# [doc = \"login_shell\"]\npub fn f() {}\n",
+        "/** a /* nested */ login_shell */\npub fn f() {}\n",
+        "/// # Examples\n///     let o = ProviderOptions::login_shell();\npub fn f() {}\n",
+        "// login_shell in a plain comment\n",
+    ];
+    for form in forms {
+        let hits = login_shell_uses("hub/mod.rs", form);
+        assert!(
+            hits.iter().any(|hit| hit.contains("(text): login_shell")),
+            "{form}: {hits:?}"
+        );
+    }
+    let include = "#[doc = include_str!(\"x.md\")]\npub fn f() {}\n";
+    assert_eq!(
+        login_shell_uses("hub/mod.rs", include),
+        ["line 1 (text): doc = include_str!"]
+    );
+    // Code outside `cli_env/` that names no word, and prose in `cli_env/`,
+    // are not hits.
+    assert!(
+        login_shell_uses("hub/mod.rs", "/// The probe of the shell.\npub fn f() {}\n").is_empty()
+    );
+    assert!(
+        login_shell_uses(
+            "cli_env/service.rs",
+            "/// See `ProbeOptions`.\npub fn f() {}\n"
+        )
+        .is_empty()
     );
 }
