@@ -199,11 +199,15 @@ describe("the room header", () => {
 
 describe("notices", () => {
   test("a failed read of the room while it shows (a resync) shows its error and Read again", async () => {
-    const props = renderRoom({ roomError: new CoreError("unavailable", "the hub stopped") });
+    const props = renderRoom({
+      roomError: new CoreError("unavailable", "the hub stopped at /Users/someone/x"),
+    });
     const timeline = screen.getByRole("region", { name: "Timeline" });
     const alert = within(timeline).getByRole("alert");
     expect(alert.textContent).toContain("The room could not be read again");
-    expect(alert.textContent).toContain("the hub stopped");
+    // A home directory shows as ~ (issue #147).
+    expect(alert.textContent).toContain("the hub stopped at ~/x");
+    expect(alert.textContent).not.toContain("someone");
     await act(async () => {
       fireEvent.click(within(alert).getByRole("button", { name: "Read again" }));
     });
@@ -218,10 +222,11 @@ describe("notices", () => {
   test("a failed read of the messages shows its error and Read again", async () => {
     const props = renderRoom({
       room: cache({ stale: true }),
-      messagesError: new CoreError("unavailable", "the hub stopped"),
+      messagesError: new CoreError("unavailable", "cannot read /home/someone/db"),
     });
     const alert = screen.getByRole("alert");
-    expect(alert.textContent).toContain("Some messages could not be read: the hub stopped");
+    expect(alert.textContent).toContain("Some messages could not be read: cannot read ~/db");
+    expect(alert.textContent).not.toContain("someone");
     expect(screen.queryByRole("status")).toBeNull();
     await act(async () => {
       fireEvent.click(within(alert).getByRole("button", { name: "Read again" }));
@@ -230,10 +235,15 @@ describe("notices", () => {
   });
 
   test("a failed read of the providers shows its error and Try again", async () => {
-    const props = renderRoom({ providersError: new CoreError("io", "probe timed out") });
+    const props = renderRoom({
+      providersError: new CoreError("io", "probe of /Users/someone/bin/cli timed out"),
+    });
     const members = screen.getByRole("complementary", { name: "Members" });
     const alert = within(members).getByRole("alert");
-    expect(alert.textContent).toContain("The providers could not be read: probe timed out");
+    expect(alert.textContent).toContain(
+      "The providers could not be read: probe of ~/bin/cli timed out",
+    );
+    expect(alert.textContent).not.toContain("someone");
     await act(async () => {
       fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     });

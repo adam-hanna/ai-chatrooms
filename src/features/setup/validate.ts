@@ -52,7 +52,8 @@ export type Field =
   | { kind: "agentName"; key: number }
   | { kind: "agentProvider"; key: number };
 
-export type FieldError = { field: Field; message: string };
+/** An error of the form. Its text comes from this file, not from the core. */
+export type FieldError = { field: Field; text: string };
 
 /**
  * Tells if a path is absolute. It accepts a POSIX path and a Windows path, so
@@ -89,18 +90,18 @@ export function validate(
   const repoPath = draft.repoPath.trim();
 
   if (name.length === 0) {
-    errors.push({ field: { kind: "roomName" }, message: "Enter a room name." });
+    errors.push({ field: { kind: "roomName" }, text: "Enter a room name." });
   }
   if (repoPath.length === 0) {
-    errors.push({ field: { kind: "repoPath" }, message: "Enter the path of the repository." });
+    errors.push({ field: { kind: "repoPath" }, text: "Enter the path of the repository." });
   } else if (!isAbsolutePath(repoPath)) {
     errors.push({
       field: { kind: "repoPath" },
-      message: "Enter an absolute path, for example /path/to/repository.",
+      text: "Enter an absolute path, for example /path/to/repository.",
     });
   }
   if (draft.agents.length === 0) {
-    errors.push({ field: { kind: "agents" }, message: "Add one agent or more." });
+    errors.push({ field: { kind: "agents" }, text: "Add one agent or more." });
   }
 
   const seen = new Set<string>();
@@ -108,11 +109,11 @@ export function validate(
     const agentName = agent.name.trim();
     const nameError = agentNameError(agentName);
     if (nameError !== null) {
-      errors.push({ field: { kind: "agentName", key: agent.key }, message: nameError });
+      errors.push({ field: { kind: "agentName", key: agent.key }, text: nameError });
     } else if (seen.has(agentName)) {
       errors.push({
         field: { kind: "agentName", key: agent.key },
-        message: `Another agent has the name "${agentName}".`,
+        text: `Another agent has the name "${agentName}".`,
       });
     }
     seen.add(agentName);
@@ -121,12 +122,12 @@ export function validate(
     if (provider === undefined) {
       errors.push({
         field: { kind: "agentProvider", key: agent.key },
-        message: "Choose a provider.",
+        text: "Choose a provider.",
       });
     } else if (!provider.usable) {
       errors.push({
         field: { kind: "agentProvider", key: agent.key },
-        message: `${provider.displayName} is not usable.`,
+        text: `${provider.displayName} is not usable.`,
       });
     }
   }

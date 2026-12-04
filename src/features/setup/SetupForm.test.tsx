@@ -176,6 +176,22 @@ describe("providers that are not usable", () => {
     renderForm({ providers: [], providersError: new CoreError("io", "probe timed out") });
     expect(screen.getByText(/The providers could not be read: probe timed out/)).toBeTruthy();
   });
+
+  test("a configured path and a core error show each home directory as ~ (issue #147)", () => {
+    const missing = provider("cfg", {
+      displayName: "Configured CLI",
+      install: { state: "configured_path_missing", path: "/Users/someone/bin/cli" },
+      usable: false,
+    });
+    renderForm({
+      providers: [READY_A, missing],
+      providersError: new CoreError("io", "cannot run /home/someone/bin/probe"),
+    });
+    const list = screen.getByRole("region", { name: "Providers" });
+    expect(list.textContent).toContain("The CLI was not found at the configured path ~/bin/cli.");
+    expect(list.textContent).toContain("The providers could not be read: cannot run ~/bin/probe");
+    expect(list.textContent).not.toContain("someone");
+  });
 });
 
 describe("validation", () => {
@@ -293,12 +309,14 @@ describe("submit", () => {
 
   test("a CommandError of the kind invalid shows its message at the form", async () => {
     const { onCreate } = renderForm({
-      onCreate: () => Promise.reject({ kind: "invalid", message: "the repository does not exist" }),
+      onCreate: () =>
+        Promise.reject({ kind: "invalid", message: "/Users/someone/repo does not exist" }),
     });
     fillValid();
     submit();
-    const error = (await settledScreen()).getByText(/the repository does not exist/);
-    expect(error.textContent).toBe("The core refused the room: the repository does not exist");
+    const error = (await settledScreen()).getByText(/does not exist/);
+    // A home directory shows as ~ (issue #147).
+    expect(error.textContent).toBe("The core refused the room: ~/repo does not exist");
     expect(error.getAttribute("role")).toBe("alert");
     expect(document.activeElement).toBe(error);
     expect(onCreate).toHaveBeenCalledTimes(1);
@@ -308,11 +326,14 @@ describe("submit", () => {
   });
 
   test("another kind of error also shows its message", async () => {
-    renderForm({ onCreate: () => Promise.reject(new CoreError("unavailable", "the hub stopped")) });
+    renderForm({
+      onCreate: () =>
+        Promise.reject(new CoreError("unavailable", "the hub stopped at /home/someone")),
+    });
     fillValid();
     submit();
     const error = (await settledScreen()).getByText(/the hub stopped/);
-    expect(error.textContent).toBe("The room was not created: the hub stopped");
+    expect(error.textContent).toBe("The room was not created: the hub stopped at ~");
   });
 });
 
@@ -358,9 +379,11 @@ describe("refresh", () => {
   });
 
   test("a failed refresh shows its error", async () => {
-    renderForm({ onRefreshProviders: () => Promise.reject(new CoreError("io", "no shell")) });
+    renderForm({
+      onRefreshProviders: () => Promise.reject(new CoreError("io", "no shell at /Users/someone")),
+    });
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect((await settledScreen()).getByText("The refresh failed: no shell")).toBeTruthy();
+    expect((await settledScreen()).getByText("The refresh failed: no shell at ~")).toBeTruthy();
   });
 });
 
