@@ -567,7 +567,7 @@ pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                  events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
 ```
 
-The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it answers, emits and wakes with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
+The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it emits, wakes and then answers, with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
 
 1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
 2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
@@ -606,9 +606,24 @@ Rules that the PRD does not give:
 - A sender that is removed or is not in the room gets `MemberNotFound`. The human can send the kind `system`. Only an agent gets `KindNotAllowed`.
 - A room name has no space at its start or end, no control character, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty.
 
-`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor`.
+`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor` (each recipient whose delivery of that message is `failed`). When one call fails the deliveries of several messages, the hub emits `MessageAppended` for each of them in `seq` order, then one `MemberChanged` with the new pending count.
 
-`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. When the caller of a claim dropped its reply, nobody knows the input, so the hub returns the claimed deliveries to `pending` with no attempt counted. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
+`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. No `await` separates the commit of a claim from its answer, so an error answer always means that the hub claimed nothing. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
+
+**Who returns a claimed input.** A claim sets deliveries to `in_turn` under an `InputId` that the member actor made (`Effect::Claim(id)`). The rule: while the app runs, no delivery stays `in_turn` with no owner. The member actor owns each input from the moment it sends `ClaimDeliveries` until a `FinishInputs` names that input. The hub cannot know what happens to an answer after it sent it, so the duty is the actor's in each case:
+
+| Case | Who returns the deliveries |
+| --- | --- |
+| The turn of the input completes or fails | The actor: `FinishInputs` with the outcome of the turn (section 4.2). |
+| The claim gives an error | Nobody: the hub claimed nothing. Exception: `Stopped`, when the hub task ended. Then the core stops, and the next startup runs `recover`. |
+| The actor drops its claim future before the answer (the hub sees the dropped reply) | The hub at once: `pending` with no attempt counted, `MemberChanged`, then `wake`. The actor also sends `FinishInputs(Retry { count_attempt: false })` for the input, as in the next row, because it cannot know if the hub saw the drop. |
+| The actor drops its claim future after the answer, or it has a `TurnBatch` that it does not prompt (it left `idle`, the input is not its open claim, `Shutdown` before `BeginTurn`) | The actor: `FinishInputs(Retry { count_attempt: false })` for that input ID. The hub cannot see this case. |
+| The actor stops (`Shutdown`) with a claim or a turn open | The actor: its `FinishInputs(Retry { count_attempt: false })` names the open input and the input of the open claim. One channel keeps the order, so the hub handles the claim before the finish. |
+| The actor task ends with no `Shutdown` (a panic) | The manager: it reads `Store::in_turn_deliveries(member)` and sends `FinishInputs(Retry { count_attempt: true })` for each input ID that it finds, before it starts a new actor for the member. The attempt stops a loop of panics at the third time. |
+| `Core::abort`, or a crash or a kill of the core | The next startup: `HubWriter::recover`. |
+| A member is removed (M2) | The command that removes it returns its `in_turn` deliveries. M1 removes no member. |
+
+`FinishInputs` for an input with no `in_turn` delivery changes nothing and sends nothing. Thus an actor that is not sure if it owns an input sends the finish. A failed finish changed nothing (one transaction): the actor sends it again (section 4.2, "Effect results"). After a `Retry` the hub wakes the member when it has a `pending` delivery, so the returned deliveries get a new turn.
 
 ### 4.2 Supervisor (`supervisor/mod.rs`)
 
@@ -746,7 +761,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 7. The driver writes the input to the CLI. `TurnStarted` arrives. The actor writes the `turns` row.
 8. The agent calls the bus tool `send` with `to: ["reviewer"]`. The CLI makes an HTTP request to the bus URL of `impl`.
 9. The bus resolves the token to the member `impl` and sends `HubCommand::Post { origin: Member(impl) }`.
-10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
+10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, emits, wakes `reviewer`, and answers. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
 11. The actor of `reviewer` claims and starts its turn. Steps 4 to 7 run for `reviewer`, at the same time as the rest of the turn of `impl`.
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
@@ -768,7 +783,7 @@ The process of a killed core is gone, so each agent gets a new process, a new me
 
 **Shutdown.** Tauri calls `Core::shutdown` on exit. It has a limit of 5 s.
 
-1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted, calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
+1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted (the open input and the input of an open claim, section 4.1, "Who returns a claimed input"), calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
 2. `ProcessManager::stop_all` runs the stop procedure for each child that is still alive.
 3. The bus server stops. The hub handles its queue, then stops. The store closes.
 
@@ -1265,10 +1280,12 @@ impl RecordingSink { pub fn new() -> Self; pub fn events(&self) -> Vec<UiEvent>;
 The UI holds no source of truth. It keeps a cache that a pure reducer builds from snapshots and events (`src/state/reducer.ts`, tested with Vitest and no DOM). Nothing goes into `localStorage`.
 
 ```ts
+type ReadName = "providers" | "rooms" | "room" | "messages";
 type UiState = {
   core: { state: "starting" } | { state: "ready"; info: AppInfo } | { state: "failed"; error: CoreError };
   providers: ProviderStatus[];
   rooms: Record<string, RoomSummary>;
+  roomsLoaded: boolean;                      // the first list_rooms result arrived
   activeRoomId: string | null;
   room: null | {
     members: Record<string, MemberView>;
@@ -1276,20 +1293,53 @@ type UiState = {
     activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
     stale: boolean;                          // a gap was seen: read again
   };
+  readErrors: Record<ReadName, CoreError | null>;  // the last error of each read
 };
 type Action =
   | { type: "snapshot"; snapshot: RoomSnapshot; messages: MessageView[] }
   | { type: "event"; event: CoreEvent }      // one of the six events
   | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
-  | { type: "core"; core: UiState["core"] };
+  | { type: "core"; core: UiState["core"] }
+  | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }  // one page of the read after a gap
+  | { type: "reading"; read: ReadName } | { type: "readFailed"; read: ReadName; error: CoreError };
 ```
 
 Rules of the reducer:
 
 - Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
-- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale`. The store hook then calls `read_messages` with `afterSeq` and merges. Thus a lost event costs one read.
+- The controller (`src/state/controller.ts`) keeps the state, runs the reducer and starts the reads. The hook `useCore` (`src/state/useCore.ts`) gives its state to React (`useSyncExternalStore`). The controller checks after each change of the state, and after each read ends, if the state needs a read: no snapshot of the active room and no error (read the room), or `stale` and no error (read the missing messages). It does not use a React render to see a change, so a change that React would merge into one render is not lost. The table at the top of `controller.ts` lists the states and the next step of each.
+- While a read runs, the controller holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
+- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The controller then calls `read_messages` with `afterSeq` and merges each page (`messages`). A full page (200 messages) has `complete: false`, so `stale` stays set until the last page. Thus a lost event costs one read. A lost event of the newest message shows at the next event.
+- A read of the missing messages that fails sets `readErrors.messages` and keeps `stale`. The controller does not read again by itself. "Read again" (`reload`) reads from the last cached `seq`. Each page must move the end of the cache or close the gap. A page that does neither (a page with nothing new while the gap stays, or a full page that does not join the cache) is an error of the same kind ("The messages after #n are missing."). Thus each run of reads has at most one read more than the count of missing messages, and a core that does not agree with itself cannot cause a loop of reads.
 - `member://changed` replaces the member. The UI computes no state of its own.
-- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form.
+- The UI takes the last `seq` from its cached messages, never from `RoomSummary.lastSeq`, which is the value at the time of the read.
+- A snapshot of the active room keeps the older cached messages that join its list with no gap. The list of the snapshot wins for a `seq` that both have.
+- `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room. It holds the events of each part during its read. When a room read already runs, the controller reads the room again after it, because that read can be older than the lost events. The UI calls `resync()` when the core says that it lost state events (`core://resync`, issue #102). An event name that the UI does not know changes nothing and is never held, so a new event of the core does not break the UI build.
+- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
+- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
+
+### 8.4 The room view and its parts
+
+`RoomView` (`src/features/room/RoomView.tsx`) owns the layout of a room (PRD 11). The timeline (#70), the composer (#70) and the members panel (#71) each own one directory and fill one slot. Their props are their whole contract:
+
+```ts
+function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView> }): JSX.Element;
+function Composer(props: { members: MemberView[]; disabled: boolean;
+  onSend: (draft: MessageDraft) => Promise<void> }): JSX.Element;
+function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[];
+  activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
+  onRetry: (memberId: string) => Promise<void> }): JSX.Element;
+```
+
+- `messages` is in `seq` order with no gap. `members` holds each member, also the human, by ID (`Timeline`) or in snapshot order (`Composer`, `MembersPanel`). `Timeline` and `MembersPanel` also get a removed member (`MemberView.removed`, PR #110), so that the timeline can show the name of each sender. `MembersPanel` must not show a removed member as active. `Composer` gets only the members that are not removed. `isRemoved` (`src/state/members.ts`) is the check.
+- `disabled` is `true` when the room state is not `running`. `onSend` and `onRetry` reject with a `CoreError`. The part shows the message near its control.
+- **Timeline slot**: a flex column box with a fixed height that does not scroll. The root element of `Timeline` fills it (`flex: 1 1 auto; min-height: 0`) and scrolls (`overflow-y: auto`). `Timeline` owns its scroll element, for example with a ref to its root, to keep the view at the end or to go to the message of `replyTo`.
+- **Composer slot**: below the timeline, with the height of its content. It does not scroll. `Composer` limits the height of its text box.
+- **Header**: the room name, the state, a Full auto badge and the brief. The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
+- **Members slot**: a box with a fixed height that scrolls. `MembersPanel` needs no scroll code. A failed read of the providers shows above it.
+- The slots keep a fixed height also in a small window (below 720 px wide the members go below the timeline).
+- No part reads a class name or an element of `RoomView`. Each part keeps its styles in a CSS file in its own directory. It can use the tokens on `:root` and the classes `badge`, `badge-warning`, `muted`, `hint` and `field-error` of `src/styles.css`.
+- The tests of `RoomView` and of the shell replace the three parts with test doubles (`src/features/room/testDoubles.tsx`). A change of a part needs no change to those tests.
 
 ## 9. Testing plan
 
