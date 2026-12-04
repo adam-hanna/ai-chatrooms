@@ -910,16 +910,25 @@ async fn a_slow_answer_inside_the_limit_works_and_stderr_noise_does_not_block() 
     assert!(!text.contains(TOKEN), "the token is in the log");
 }
 
-/// A CLI that never answers: the wait has a limit. The clock is paused, so
-/// the test needs no real wait.
+/// A CLI that never answers: the wait has a limit. The limit is short and
+/// real: the process layer writes its record to SQLite at a spawn, and a
+/// paused clock would end the waits of the database pool.
 #[tokio::test]
 async fn a_silent_cli_gives_timeout_and_is_stopped() {
+    let limits = Limits {
+        control: Duration::from_millis(500),
+        ..Limits::default()
+    };
     for scenario in ["silent_init", "silent_mcp"] {
         let rig = Rig::new().await;
-        let (mut driver, mut events) = rig.driver(scenario).await;
-        tokio::time::pause();
+        let (mut driver, mut events) = rig
+            .driver_with(
+                new_factory_with_limits(limits.clone()),
+                scenario,
+                EVENT_CHANNEL_CAPACITY,
+            )
+            .await;
         let error = driver.start(&cfg(&rig.work())).await.unwrap_err();
-        tokio::time::resume();
         assert!(
             matches!(error, DriverError::Timeout(_)),
             "{scenario}: {error:?}"
