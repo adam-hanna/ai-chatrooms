@@ -42,9 +42,10 @@
 //!   `DropDriver`, because the shutdown of a driver can take its full limit.
 //! - **One automatic restart for each exit** (PRD 8.6). The restart fails when
 //!   its call fails or the process exits again before the member is `idle`:
-//!   then `error` (`ProcessExited`). [`MAX_RESTARTS_WITHOUT_TURN`] restarts in
-//!   a row with no completed turn also give `error`, so a restart loop always
-//!   ends.
+//!   then `error` (`ProcessExited`). [`MAX_RESTARTS_WITHOUT_PROGRESS`]
+//!   restarts with no progress also give `error`, so a restart loop always
+//!   ends. Progress is a delivery turn (from `Prompt`) that ends `Completed`
+//!   or `Interrupted`; a first turn and a failed turn are not progress.
 //! - **Events and results in any order.** The actor drains driver events while
 //!   a call is pending, so `SessionReady` can come before or after `Started`,
 //!   and `TurnStarted`, `TurnCompleted` or `Exited` can come before
@@ -56,8 +57,11 @@
 //!   that failed or whose process exited, and a retry that is not counted for
 //!   a login error, a shutdown, or a batch that the machine cannot run. A
 //!   failed `FinishInputs` is sent again.
-//! - **No message body in a `Log` effect.** The texts name events and IDs
-//!   only.
+//! - **No secret in a `Log` text or a `Debug` output** (design 4.2, issue
+//!   #127). They hold no message body, no agent text, no tool input and no
+//!   error text of a driver or a provider. IDs go through [`SafeId`], errors
+//!   through [`RedactedDriverError`] and [`RedactedProviderError`], a status
+//!   through [`RedactedStatus`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -73,9 +77,14 @@ use crate::store::InputOutcome;
 /// The source of each new `InputId`.
 pub type InputIdSource = Box<dyn FnMut() -> InputId + Send>;
 
-/// The number of automatic restarts in a row with no completed turn. One more
-/// exit gives `error` (`ProcessExited`).
-pub const MAX_RESTARTS_WITHOUT_TURN: u32 = 3;
+/// The number of automatic restarts with no progress. One more exit gives
+/// `error` (`ProcessExited`). Progress is a delivery turn (from `Prompt`) that
+/// ends `Completed` or `Interrupted`; `Begin` and `Retry` also reset the count.
+pub const MAX_RESTARTS_WITHOUT_PROGRESS: u32 = 3;
+
+/// The old name of [`MAX_RESTARTS_WITHOUT_PROGRESS`]. "Turn" means a delivery
+/// turn that ends `Completed` or `Interrupted`, not any completed turn.
+pub const MAX_RESTARTS_WITHOUT_TURN: u32 = MAX_RESTARTS_WITHOUT_PROGRESS;
 
 /// The number of tool calls with no result that the machine keeps for a late
 /// `ToolResult`.
@@ -144,10 +153,13 @@ pub struct Machine {
     /// A new session that is not durable yet: the row is written at its first
     /// `TurnStarted` (PRD 6.1).
     new_session: Option<(SessionId, Route)>,
+    /// The route of the open session when this machine gave its
+    /// `OpenSession`, for a write that must be sent again.
+    open_route: Option<Route>,
     /// An automatic restart runs: from its `Start` or `Resume` until the
     /// member is `idle`.
     restarting: bool,
-    /// Automatic restarts since the last completed turn, `Begin` or `Retry`.
+    /// Automatic restarts since the last progress, `Begin` or `Retry`.
     restarts: u32,
     /// `Exited` arrived while a call was pending. It takes effect at the result.
     exit_seen: Option<Option<i32>>,
@@ -168,18 +180,35 @@ pub struct Machine {
 
 impl fmt::Debug for Machine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // No error text and only safe IDs (see `SafeId`).
+        let turn = self.turn.as_ref().map(|turn| {
+            (
+                SafeId(turn.input.as_str()),
+                turn.first,
+                turn.id.as_ref().map(|id| SafeId(id.as_str())),
+                turn.begun,
+                turn.early_end.is_some(),
+            )
+        });
+        let call = self.call.as_ref().map(|call| match call {
+            Call::Launch { resume } => format!("Launch {{ resume: {resume} }}"),
+            Call::Prompt(input) => format!("Prompt({})", SafeId(input.as_str())),
+        });
         f.debug_struct("Machine")
             .field("state", &self.state)
-            .field("open_session", &self.open_session)
-            .field("error", &self.error)
+            .field(
+                "open_session",
+                &self.open_session.as_ref().map(|id| SafeId(id.as_str())),
+            )
+            .field("error", &self.error.as_ref().map(|error| error.kind))
             .field("route", &self.route)
             .field("driver", &self.driver)
-            .field("call", &self.call)
+            .field("call", &call)
             .field("restarting", &self.restarting)
             .field("restarts", &self.restarts)
             .field("exit_seen", &self.exit_seen)
-            .field("turn", &self.turn)
-            .field("claim", &self.claim)
+            .field("turn", &turn)
+            .field("claim", &self.claim.as_ref().map(|id| SafeId(id.as_str())))
             .field("want_claim", &self.want_claim)
             .finish_non_exhaustive()
     }
@@ -202,6 +231,7 @@ impl Machine {
             call: None,
             launch: None,
             new_session: None,
+            open_route: None,
             restarting: false,
             restarts: 0,
             exit_seen: None,
@@ -323,8 +353,147 @@ pub enum Effect {
     Log(String),
 }
 
+/// An ID or a name from a driver or the hub, for `Debug` and `Log` texts. It
+/// shows the text only when the text has at most 128 bytes and each character
+/// is an ASCII letter, a digit, `_`, `.` or `-` (the form of each ID and tool
+/// name). Else it shows `<hidden N bytes>`, so that a URL with a member token
+/// (PRD 12) or any other free text cannot get into a log through an ID.
+pub struct SafeId<'a>(pub &'a str);
+
+impl SafeId<'_> {
+    fn is_safe(&self) -> bool {
+        self.0.len() <= 128
+            && self
+                .0
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    }
+}
+
+impl fmt::Display for SafeId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_safe() {
+            f.write_str(self.0)
+        } else {
+            write!(f, "<hidden {} bytes>", self.0.len())
+        }
+    }
+}
+
+impl fmt::Debug for SafeId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_safe() {
+            write!(f, "\"{}\"", self.0)
+        } else {
+            write!(f, "<hidden {} bytes>", self.0.len())
+        }
+    }
+}
+
+/// A list of input IDs for `Debug`.
+struct SafeIds<'a>(&'a [InputId]);
+
+impl fmt::Debug for SafeIds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|id| SafeId(id.as_str())))
+            .finish()
+    }
+}
+
+/// The name of a `DriverError` variant, with no text of the error.
+pub fn driver_error_name(error: &DriverError) -> &'static str {
+    match error {
+        DriverError::Unsupported(_) => "Unsupported",
+        DriverError::LoginNeeded(_) => "LoginNeeded",
+        DriverError::StartCheck { .. } => "StartCheck",
+        DriverError::InvalidConfig(_) => "InvalidConfig",
+        DriverError::NoSession => "NoSession",
+        DriverError::UnknownSession(_) => "UnknownSession",
+        DriverError::TurnRunning => "TurnRunning",
+        DriverError::Protocol(_) => "Protocol",
+        DriverError::Timeout(_) => "Timeout",
+        DriverError::Exited { .. } => "Exited",
+        DriverError::Process(_) => "Process",
+    }
+}
+
+/// A `DriverError` for `Debug` and `Log` texts: the variant and the values
+/// that are not text (the check, the time limit, the exit code). It prints no
+/// text of the error: a CLI error can hold the bus URL with the member token
+/// (`docs/drivers.md`, "Never log").
+pub struct RedactedDriverError<'a>(pub &'a DriverError);
+
+impl fmt::Debug for RedactedDriverError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = driver_error_name(self.0);
+        match self.0 {
+            DriverError::StartCheck { check, .. } => f
+                .debug_struct(name)
+                .field("check", check)
+                .finish_non_exhaustive(),
+            DriverError::Timeout(limit) => f.debug_tuple(name).field(limit).finish(),
+            DriverError::Exited { code } => f.debug_struct(name).field("code", code).finish(),
+            DriverError::NoSession | DriverError::TurnRunning => f.write_str(name),
+            DriverError::Unsupported(_)
+            | DriverError::LoginNeeded(_)
+            | DriverError::InvalidConfig(_)
+            | DriverError::UnknownSession(_)
+            | DriverError::Protocol(_)
+            | DriverError::Process(_) => write!(f, "{name}(..)"),
+        }
+    }
+}
+
+impl fmt::Display for RedactedDriverError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// A `ProviderError` for `Debug`: the variant and the credential state, with
+/// no path, flag, provider ID or login command.
+pub struct RedactedProviderError<'a>(pub &'a ProviderError);
+
+impl fmt::Debug for RedactedProviderError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ProviderError::UnknownProvider(_) => f.write_str("UnknownProvider(..)"),
+            ProviderError::NotFound { .. } => f.write_str("NotFound { .. }"),
+            ProviderError::ConfiguredPathMissing { .. } => {
+                f.write_str("ConfiguredPathMissing { .. }")
+            }
+            ProviderError::MissingFlags { flags, .. } => f
+                .debug_struct("MissingFlags")
+                .field("count", &flags.len())
+                .finish_non_exhaustive(),
+            ProviderError::LoginNeeded { .. } => f.write_str("LoginNeeded { .. }"),
+            ProviderError::NoSubscription { credential, .. } => f
+                .debug_struct("NoSubscription")
+                .field("credential", credential)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// A `MemberStatus` for `Debug`: the state, the kind of the error and the
+/// route. `MemberError.message` holds the text of a driver error for the user
+/// (the driver removes each token first, PRD 12), and a log never shows it.
+pub struct RedactedStatus<'a>(pub &'a MemberStatus);
+
+impl fmt::Debug for RedactedStatus<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemberStatus")
+            .field("state", &self.0.state)
+            .field("error", &self.0.error.as_ref().map(|error| error.kind))
+            .field("route", &self.0.route)
+            .finish()
+    }
+}
+
 /// A driver event for `Debug`: its kind and IDs, with no text of the agent,
-/// no tool input, no tool summary and no error text.
+/// no tool input, no tool summary and no error text. Each ID and tool name is
+/// a [`SafeId`].
 pub struct RedactedEvent<'a>(pub &'a DriverEvent);
 
 impl fmt::Debug for RedactedEvent<'_> {
@@ -332,12 +501,12 @@ impl fmt::Debug for RedactedEvent<'_> {
         match self.0 {
             DriverEvent::SessionReady { session_id, route } => f
                 .debug_struct("SessionReady")
-                .field("session_id", session_id)
+                .field("session_id", &SafeId(session_id.as_str()))
                 .field("route", route)
                 .finish(),
             DriverEvent::TurnStarted { turn_id } => f
                 .debug_struct("TurnStarted")
-                .field("turn_id", turn_id)
+                .field("turn_id", &SafeId(turn_id.as_str()))
                 .finish(),
             DriverEvent::TextDelta { text } => f
                 .debug_struct("TextDelta")
@@ -345,22 +514,23 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .finish(),
             DriverEvent::ToolCall { id, name, .. } => f
                 .debug_struct("ToolCall")
-                .field("id", id)
-                .field("name", name)
+                .field("id", &SafeId(id))
+                .field("name", &SafeId(name))
                 .finish_non_exhaustive(),
             DriverEvent::ToolResult { id, ok, .. } => f
                 .debug_struct("ToolResult")
-                .field("id", id)
+                .field("id", &SafeId(id))
                 .field("ok", ok)
                 .finish_non_exhaustive(),
             DriverEvent::PermissionRequest { id, tool, .. } => f
                 .debug_struct("PermissionRequest")
-                .field("id", id)
-                .field("tool", tool)
+                .field("id", &SafeId(id.as_str()))
+                .field("tool", &SafeId(tool))
                 .finish_non_exhaustive(),
-            DriverEvent::PermissionClosed { id } => {
-                f.debug_struct("PermissionClosed").field("id", id).finish()
-            }
+            DriverEvent::PermissionClosed { id } => f
+                .debug_struct("PermissionClosed")
+                .field("id", &SafeId(id.as_str()))
+                .finish(),
             DriverEvent::Usage {
                 context_tokens,
                 context_window,
@@ -379,9 +549,9 @@ impl fmt::Debug for RedactedEvent<'_> {
                 inputs,
             } => f
                 .debug_struct("TurnCompleted")
-                .field("turn_id", turn_id)
+                .field("turn_id", &SafeId(turn_id.as_str()))
                 .field("stop", stop)
-                .field("inputs", inputs)
+                .field("inputs", &SafeIds(inputs))
                 .finish(),
             DriverEvent::Compacted {
                 cause,
@@ -415,10 +585,27 @@ impl fmt::Debug for RedactedBatch<'_> {
     }
 }
 
+/// A result of a driver call for `Debug`: the ID (or `()`), or the redacted
+/// error.
+struct RedactedResult<'a>(Result<Option<&'a str>, &'a DriverError>);
+
+impl fmt::Debug for RedactedResult<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Ok(Some(value)) => f.debug_tuple("Ok").field(&SafeId(value)).finish(),
+            Ok(None) => f.write_str("Ok(())"),
+            Err(error) => f
+                .debug_tuple("Err")
+                .field(&RedactedDriverError(error))
+                .finish(),
+        }
+    }
+}
+
 impl fmt::Debug for TranscriptItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TranscriptItem")
-            .field("turn", &self.turn)
+            .field("turn", &SafeId(self.turn.as_str()))
             .field("event", &RedactedEvent(&self.event))
             .finish()
     }
@@ -428,14 +615,21 @@ impl fmt::Debug for Effect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Effect::Start => f.write_str("Start"),
-            Effect::Resume(session) => f.debug_tuple("Resume").field(session).finish(),
-            Effect::PromptFirstTurn(input) => {
-                f.debug_tuple("PromptFirstTurn").field(input).finish()
-            }
-            Effect::Claim(input) => f.debug_tuple("Claim").field(input).finish(),
+            Effect::Resume(session) => f
+                .debug_tuple("Resume")
+                .field(&SafeId(session.as_str()))
+                .finish(),
+            Effect::PromptFirstTurn(input) => f
+                .debug_tuple("PromptFirstTurn")
+                .field(&SafeId(input.as_str()))
+                .finish(),
+            Effect::Claim(input) => f
+                .debug_tuple("Claim")
+                .field(&SafeId(input.as_str()))
+                .finish(),
             Effect::Prompt(input, batch) => f
                 .debug_tuple("Prompt")
-                .field(input)
+                .field(&SafeId(input.as_str()))
                 .field(&RedactedBatch(batch))
                 .finish(),
             Effect::FinishInputs {
@@ -444,31 +638,35 @@ impl fmt::Debug for Effect {
                 outcome,
             } => f
                 .debug_struct("FinishInputs")
-                .field("inputs", inputs)
-                .field("turn", turn)
+                .field("inputs", &SafeIds(inputs))
+                .field("turn", &turn.as_ref().map(|turn| SafeId(turn.as_str())))
                 .field("outcome", outcome)
                 .finish(),
-            Effect::SetStatus(status) => f.debug_tuple("SetStatus").field(status).finish(),
+            Effect::SetStatus(status) => f
+                .debug_tuple("SetStatus")
+                .field(&RedactedStatus(status))
+                .finish(),
             Effect::OpenSession { vendor, route } => f
                 .debug_struct("OpenSession")
-                .field("vendor", vendor)
+                .field("vendor", &SafeId(vendor.as_str()))
                 .field("route", route)
                 .finish(),
             Effect::BeginTurn { turn, input } => f
                 .debug_struct("BeginTurn")
-                .field("turn", turn)
-                .field("input", input)
+                .field("turn", &SafeId(turn.as_str()))
+                .field("input", &SafeId(input.as_str()))
                 .finish(),
             Effect::EndTurn { turn, stop } => f
                 .debug_struct("EndTurn")
-                .field("turn", turn)
+                .field("turn", &SafeId(turn.as_str()))
                 .field("stop", stop)
                 .finish(),
             Effect::Transcript(item) => f.debug_tuple("Transcript").field(item).finish(),
             Effect::DropDriver => f.write_str("DropDriver"),
             Effect::EndSession => f.write_str("EndSession"),
             Effect::ShutdownDriver => f.write_str("ShutdownDriver"),
-            // A `Log` text holds no body (the rule of this module).
+            // A `Log` text holds no driver text and no body (the rule of
+            // this module, and a test).
             Effect::Log(text) => f.debug_tuple("Log").field(text).finish(),
         }
     }
@@ -481,21 +679,34 @@ impl fmt::Debug for Input {
             Input::Wake => f.write_str("Wake"),
             Input::Retry => f.write_str("Retry"),
             Input::Shutdown => f.write_str("Shutdown"),
-            Input::ProviderFailed(error) => f.debug_tuple("ProviderFailed").field(error).finish(),
+            Input::ProviderFailed(error) => f
+                .debug_tuple("ProviderFailed")
+                .field(&RedactedProviderError(error))
+                .finish(),
             Input::Driver(event) => f
                 .debug_tuple("Driver")
                 .field(&RedactedEvent(event))
                 .finish(),
-            Input::Started(result) => f.debug_tuple("Started").field(result).finish(),
-            Input::Resumed(result) => f.debug_tuple("Resumed").field(result).finish(),
+            Input::Started(result) => f
+                .debug_tuple("Started")
+                .field(&RedactedResult(
+                    result.as_ref().map(|session| Some(session.as_str())),
+                ))
+                .finish(),
+            Input::Resumed(result) => f
+                .debug_tuple("Resumed")
+                .field(&RedactedResult(result.as_ref().map(|()| None)))
+                .finish(),
             Input::Prompted(input, result) => f
                 .debug_tuple("Prompted")
-                .field(input)
-                .field(result)
+                .field(&SafeId(input.as_str()))
+                .field(&RedactedResult(
+                    result.as_ref().map(|turn| Some(turn.as_str())),
+                ))
                 .finish(),
             Input::Claimed(input, batch) => f
                 .debug_tuple("Claimed")
-                .field(input)
+                .field(&SafeId(input.as_str()))
                 .field(&batch.as_ref().map(RedactedBatch))
                 .finish(),
             Input::EffectFailed(effect) => f.debug_tuple("EffectFailed").field(effect).finish(),
@@ -782,7 +993,10 @@ impl Machine {
         if launch.resume && self.open_session.as_ref() != Some(session) {
             Self::log(
                 out,
-                format!("SessionReady names the session {session}, not the resumed session"),
+                format!(
+                    "SessionReady names the session {}, not the resumed session",
+                    SafeId(session.as_str())
+                ),
             );
         }
         self.try_ready(out);
@@ -833,6 +1047,7 @@ impl Machine {
                 // automatic restart stays automatic.
                 out.push(Effect::EndSession);
                 self.open_session = None;
+                self.open_route = None;
                 let restarting = self.restarting;
                 self.launch(restarting, out);
             }
@@ -841,7 +1056,10 @@ impl Machine {
             _ if self.restarting => {
                 self.enter_error(
                     MemberErrorKind::ProcessExited,
-                    format!("the agent process exited, and the automatic restart failed: {error}"),
+                    format!(
+                        "the agent process exited, and the automatic restart failed: {}",
+                        RedactedDriverError(&error)
+                    ),
                     false,
                     out,
                 );
@@ -868,7 +1086,10 @@ impl Machine {
                 // Not ours to run: return its deliveries.
                 Self::log(
                     out,
-                    format!("a batch for the unknown input {input} is returned"),
+                    format!(
+                        "a batch for the unknown input {} is returned",
+                        SafeId(input.as_str())
+                    ),
                 );
                 out.push(Effect::FinishInputs {
                     inputs: vec![input],
@@ -914,7 +1135,10 @@ impl Machine {
         if self.call.as_ref() != Some(&Call::Prompt(input.clone())) {
             Self::log(
                 out,
-                format!("Prompted for {input} with no such pending call is ignored"),
+                format!(
+                    "Prompted for {} with no such pending call is ignored",
+                    SafeId(input.as_str())
+                ),
             );
             return;
         }
@@ -933,7 +1157,9 @@ impl Machine {
                         None => turn.id = Some(turn_id.clone()),
                         Some(known) if *known != turn_id => {
                             let text = format!(
-                                "prompt returned the turn {turn_id}, but the turn {known} started"
+                                "prompt returned the turn {}, but the turn {} started",
+                                SafeId(turn_id.as_str()),
+                                SafeId(known.as_str())
                             );
                             Self::log(out, text);
                         }
@@ -956,7 +1182,13 @@ impl Machine {
                     if let Some(code) = exit {
                         self.on_exit(code, out);
                     } else {
-                        Self::log(out, format!("prompt failed after its turn ended: {error}"));
+                        Self::log(
+                            out,
+                            format!(
+                                "prompt failed after its turn ended: {}",
+                                RedactedDriverError(&error)
+                            ),
+                        );
                     }
                     return;
                 }
@@ -982,6 +1214,7 @@ impl Machine {
     fn open_new_session(&mut self, out: &mut Vec<Effect>) {
         if let Some((vendor, route)) = self.new_session.take() {
             self.open_session = Some(vendor.clone());
+            self.open_route = Some(route);
             out.push(Effect::OpenSession { vendor, route });
         }
     }
@@ -990,7 +1223,10 @@ impl Machine {
         let Some(turn) = self.turn.as_mut().filter(|turn| !turn.begun) else {
             Self::log(
                 out,
-                format!("TurnStarted {turn_id} with no prompt that waits is ignored"),
+                format!(
+                    "TurnStarted {} with no prompt that waits is ignored",
+                    SafeId(turn_id.as_str())
+                ),
             );
             return;
         };
@@ -999,7 +1235,11 @@ impl Machine {
         {
             Self::log(
                 out,
-                format!("TurnStarted {turn_id}, but prompt returned the turn {known}"),
+                format!(
+                    "TurnStarted {}, but prompt returned the turn {}",
+                    SafeId(turn_id.as_str()),
+                    SafeId(known.as_str())
+                ),
             );
         }
         turn.id = Some(turn_id.clone());
@@ -1042,7 +1282,10 @@ impl Machine {
         let Some(turn) = self.turn.take_if(|turn| turn.id.as_ref() == Some(&turn_id)) else {
             Self::log(
                 out,
-                format!("TurnCompleted for the unknown turn {turn_id} is ignored"),
+                format!(
+                    "TurnCompleted for the unknown turn {} is ignored",
+                    SafeId(turn_id.as_str())
+                ),
             );
             return;
         };
@@ -1054,7 +1297,10 @@ impl Machine {
         } else {
             Self::log(
                 out,
-                format!("TurnCompleted for the turn {turn_id} came with no TurnStarted"),
+                format!(
+                    "TurnCompleted for the turn {} came with no TurnStarted",
+                    SafeId(turn_id.as_str())
+                ),
             );
             if turn.first {
                 // The turn ran, so the session is durable.
@@ -1079,8 +1325,9 @@ impl Machine {
                 Self::log(
                     out,
                     format!(
-                        "TurnCompleted for the turn {turn_id} does not list its input {}",
-                        turn.input
+                        "TurnCompleted for the turn {} does not list its input {}",
+                        SafeId(turn_id.as_str()),
+                        SafeId(turn.input.as_str())
                     ),
                 );
             }
@@ -1110,11 +1357,17 @@ impl Machine {
                     // A failed claim changed nothing. Claim again when `idle`.
                     self.claim = None;
                     self.want_claim = true;
-                    Self::log(out, format!("the claim {input} failed; claim again"));
+                    Self::log(
+                        out,
+                        format!("the claim {} failed; claim again", SafeId(input.as_str())),
+                    );
                 } else {
                     Self::log(
                         out,
-                        format!("a failure of the old claim {input} is ignored"),
+                        format!(
+                            "a failure of the old claim {} is ignored",
+                            SafeId(input.as_str())
+                        ),
                     );
                 }
             }
@@ -1135,11 +1388,19 @@ impl Machine {
                 }
             }
             Effect::EndSession => {
-                // The old row must end before the row of a new session can
-                // open (`one_open_session`). At most one `EndSession` is open
-                // at a time, so this cannot end a newer row.
+                // The old row must end. When the machine opened a newer
+                // session since, its row can be the open row now, so the late
+                // `EndSession` can end it: open the current session again
+                // after it. The actor treats `OpenSession` of the session of
+                // the open row as a success (design 4.2).
                 Self::log(out, "EndSession failed; send it again");
                 out.push(effect);
+                if let (Some(vendor), Some(route)) = (&self.open_session, self.open_route) {
+                    out.push(Effect::OpenSession {
+                        vendor: vendor.clone(),
+                        route,
+                    });
+                }
             }
             Effect::BeginTurn { .. } | Effect::EndTurn { .. } | Effect::Transcript(_) => {
                 // A record of the transcript. No member state and no delivery
@@ -1295,11 +1556,11 @@ impl Machine {
             );
             return;
         }
-        if self.restarts >= MAX_RESTARTS_WITHOUT_TURN {
+        if self.restarts >= MAX_RESTARTS_WITHOUT_PROGRESS {
             self.enter_error(
                 MemberErrorKind::ProcessExited,
                 format!(
-                    "{}; {} automatic restarts in a row gave no completed turn",
+                    "{}; after {} automatic restarts the agent finished no message",
                     exit_text(code),
                     self.restarts
                 ),
@@ -2668,6 +2929,427 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_late_end_session_cannot_end_the_row_of_a_newer_session() {
+        // Found by the stricter liveness property (issue #127): `EndSession`
+        // fails, a new session opens, then the `EndSession` comes back.
+        let mut m = Machine::new(Some(session("s0")), counter());
+        run(&mut m, Input::Begin);
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned())))
+            ),
+            vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+        );
+        run(&mut m, Input::Started(Ok(session("s1"))));
+        run(&mut m, ready("s1"));
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        let effects = run(&mut m, started("t1"));
+        assert_eq!(
+            effects[0],
+            Effect::OpenSession {
+                vendor: session("s1"),
+                route: ROUTE
+            }
+        );
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::EndSession)),
+            vec![
+                Effect::EndSession,
+                Effect::OpenSession {
+                    vendor: session("s1"),
+                    route: ROUTE
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupted_delivery_turn_is_progress() {
+        // P3-1 of the review of #123: an exit after each delivery turn that
+        // ends `Interrupted` never gives `error`.
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        for round in 0..(MAX_RESTARTS_WITHOUT_PROGRESS * 4) {
+            let turn_id = format!("t{round}");
+            run_turn(&mut m, claim.clone(), &turn_id);
+            let effects = run(
+                &mut m,
+                completed(&turn_id, StopReason::Interrupted, vec![claim]),
+            );
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            let effects = run(&mut m, exited());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "round {round}"
+            );
+            run(&mut m, Input::Resumed(Ok(())));
+            run(&mut m, ready("s0"));
+            claim = next;
+        }
+        assert_eq!(m.state(), MemberState::Idle);
+        assert_eq!(MAX_RESTARTS_WITHOUT_TURN, MAX_RESTARTS_WITHOUT_PROGRESS);
+    }
+
+    /// Issue #127: no text from a driver, a provider, the hub or a user gets
+    /// into a `Debug` output or a `Log` text, at any level.
+    mod secrets {
+        use super::*;
+        use crate::hub::{RosterEntry, TurnItem};
+        use crate::model::{CredentialState, PermissionId, Route};
+        use crate::process::ProcessError;
+
+        /// A bus URL with a member token (PRD 9, PRD 12).
+        const TOKEN: &str = "http://127.0.0.1:1/mcp/SECRET";
+        const SECRET: &str = "SECRET";
+
+        fn driver_errors() -> Vec<DriverError> {
+            vec![
+                DriverError::Unsupported(TOKEN),
+                DriverError::LoginNeeded(TOKEN.to_owned()),
+                DriverError::StartCheck {
+                    check: StartCheck::BusConnection,
+                    message: TOKEN.to_owned(),
+                },
+                DriverError::InvalidConfig(TOKEN.to_owned()),
+                DriverError::NoSession,
+                DriverError::UnknownSession(TOKEN.to_owned()),
+                DriverError::TurnRunning,
+                DriverError::Protocol(TOKEN.to_owned()),
+                DriverError::Timeout(std::time::Duration::from_secs(60)),
+                DriverError::Exited { code: Some(1) },
+                DriverError::Process(ProcessError::Spawn {
+                    program: TOKEN.to_owned(),
+                    source: std::io::Error::other(TOKEN),
+                }),
+                DriverError::Process(ProcessError::Io(std::io::Error::other(TOKEN))),
+                DriverError::Process(ProcessError::NotImplemented(TOKEN)),
+            ]
+        }
+
+        fn provider_errors() -> Vec<ProviderError> {
+            let provider = ProviderId::from(TOKEN);
+            vec![
+                ProviderError::UnknownProvider(provider.clone()),
+                ProviderError::NotFound {
+                    provider: provider.clone(),
+                },
+                ProviderError::ConfiguredPathMissing {
+                    provider: provider.clone(),
+                    path: TOKEN.into(),
+                },
+                ProviderError::MissingFlags {
+                    provider: provider.clone(),
+                    flags: vec![TOKEN.to_owned()],
+                },
+                ProviderError::LoginNeeded {
+                    provider: provider.clone(),
+                    login_command: TOKEN.to_owned(),
+                },
+                ProviderError::NoSubscription {
+                    provider,
+                    credential: CredentialState::ApiKey,
+                },
+            ]
+        }
+
+        fn events() -> Vec<DriverEvent> {
+            let json = serde_json::json!({ "url": TOKEN });
+            vec![
+                DriverEvent::SessionReady {
+                    session_id: SessionId::from(TOKEN),
+                    route: Route::Subscription,
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: TurnId::from(TOKEN),
+                },
+                DriverEvent::TextDelta {
+                    text: TOKEN.to_owned(),
+                },
+                DriverEvent::ToolCall {
+                    id: TOKEN.to_owned(),
+                    name: TOKEN.to_owned(),
+                    input: json.clone(),
+                },
+                DriverEvent::ToolResult {
+                    id: TOKEN.to_owned(),
+                    ok: false,
+                    summary: TOKEN.to_owned(),
+                },
+                DriverEvent::PermissionRequest {
+                    id: PermissionId::from(TOKEN),
+                    tool: TOKEN.to_owned(),
+                    input: json,
+                },
+                DriverEvent::PermissionClosed {
+                    id: PermissionId::from(TOKEN),
+                },
+                DriverEvent::TurnCompleted {
+                    turn_id: TurnId::from(TOKEN),
+                    stop: StopReason::Failed,
+                    inputs: vec![InputId::from(TOKEN)],
+                },
+                DriverEvent::Error {
+                    message: TOKEN.to_owned(),
+                    kind: ErrorKind::LoginNeeded,
+                    recoverable: false,
+                },
+                DriverEvent::Error {
+                    message: TOKEN.to_owned(),
+                    kind: ErrorKind::Other,
+                    recoverable: true,
+                },
+            ]
+        }
+
+        fn secret_batch() -> TurnBatch {
+            TurnBatch {
+                room_name: TOKEN.to_owned(),
+                recipient_name: TOKEN.to_owned(),
+                items: vec![TurnItem {
+                    seq: 1,
+                    from_name: TOKEN.to_owned(),
+                    from_kind: MemberKind::Agent,
+                    kind: MessageKind::Task,
+                    reply_to: None,
+                    body: TOKEN.to_owned(),
+                }],
+                roster: Some(vec![RosterEntry {
+                    name: TOKEN.to_owned(),
+                    role: TOKEN.to_owned(),
+                    kind: MemberKind::Agent,
+                }]),
+            }
+        }
+
+        fn effects() -> Vec<Effect> {
+            let id = InputId::from(TOKEN);
+            let turn_id = TurnId::from(TOKEN);
+            let mut list = vec![
+                Effect::Resume(SessionId::from(TOKEN)),
+                Effect::PromptFirstTurn(id.clone()),
+                Effect::Claim(id.clone()),
+                Effect::Prompt(id.clone(), secret_batch()),
+                Effect::FinishInputs {
+                    inputs: vec![id.clone()],
+                    turn: Some(turn_id.clone()),
+                    outcome: InputOutcome::Done,
+                },
+                Effect::SetStatus(MemberStatus {
+                    state: MemberState::Error,
+                    error: Some(MemberError {
+                        kind: MemberErrorKind::LoginNeeded,
+                        message: TOKEN.to_owned(),
+                    }),
+                    route: Some(Route::Subscription),
+                }),
+                Effect::OpenSession {
+                    vendor: SessionId::from(TOKEN),
+                    route: Route::Subscription,
+                },
+                Effect::BeginTurn {
+                    turn: turn_id.clone(),
+                    input: id,
+                },
+                Effect::EndTurn {
+                    turn: turn_id.clone(),
+                    stop: StopReason::Failed,
+                },
+            ];
+            for event in events() {
+                list.push(Effect::Transcript(TranscriptItem {
+                    turn: turn_id.clone(),
+                    event,
+                }));
+            }
+            list
+        }
+
+        fn inputs() -> Vec<Input> {
+            let id = InputId::from(TOKEN);
+            let mut list = vec![
+                Input::Started(Ok(SessionId::from(TOKEN))),
+                Input::Prompted(id.clone(), Ok(TurnId::from(TOKEN))),
+                Input::Claimed(id, Some(secret_batch())),
+            ];
+            for error in provider_errors() {
+                list.push(Input::ProviderFailed(error));
+            }
+            for error in driver_errors() {
+                list.push(Input::Started(Err(error)));
+            }
+            for error in driver_errors() {
+                list.push(Input::Resumed(Err(error)));
+            }
+            for error in driver_errors() {
+                list.push(Input::Prompted(InputId::from(TOKEN), Err(error)));
+            }
+            for event in events() {
+                list.push(Input::Driver(event));
+            }
+            for effect in effects() {
+                list.push(Input::EffectFailed(effect));
+            }
+            list
+        }
+
+        /// Runs the inputs with the secret texts through machines in each
+        /// state where they make a `Log` text, and returns each effect.
+        fn effects_of_runs() -> Vec<Effect> {
+            let mut all = Vec::new();
+            // Each error of `start`, as the first start and after an exit.
+            for error in driver_errors() {
+                let mut m = Machine::new(None, counter());
+                all.extend(step(&mut m, Input::Begin));
+                all.extend(step(&mut m, Input::Started(Err(error))));
+            }
+            for (n, error) in driver_errors().into_iter().enumerate() {
+                let mut m = running_resumed();
+                all.extend(step(&mut m, exited()));
+                all.extend(step(&mut m, Input::Resumed(Err(error))));
+                // A prompt that fails after its turn ended.
+                let mut m = idle_resumed();
+                all.extend(step(&mut m, Input::Claimed(input(1), Some(batch()))));
+                let turn_id = format!("t{n}");
+                all.extend(step(&mut m, started(&turn_id)));
+                all.extend(step(
+                    &mut m,
+                    completed(&turn_id, StopReason::Completed, vec![input(1)]),
+                ));
+                all.extend(step(&mut m, Input::Prompted(input(1), Err(error_copy(n)))));
+                // A prompt that fails in its turn.
+                let mut m = idle_resumed();
+                all.extend(step(&mut m, Input::Claimed(input(1), Some(batch()))));
+                all.extend(step(&mut m, Input::Prompted(input(1), Err(error_copy(n)))));
+            }
+            for error in provider_errors() {
+                let mut m = Machine::new(None, counter());
+                all.extend(step(&mut m, Input::Begin));
+                all.extend(step(&mut m, Input::ProviderFailed(error)));
+            }
+            // Each event in a turn, and each event as a stray.
+            for event in events() {
+                let mut m = running_resumed();
+                all.extend(step(&mut m, Input::Driver(event.clone())));
+                let mut m = idle_resumed();
+                all.extend(step(&mut m, Input::Driver(event)));
+            }
+            // A resume whose `SessionReady` names another session.
+            let mut m = Machine::new(Some(session("s0")), counter());
+            all.extend(step(&mut m, Input::Begin));
+            all.extend(step(&mut m, Input::Resumed(Ok(()))));
+            all.extend(step(
+                &mut m,
+                Input::Driver(DriverEvent::SessionReady {
+                    session_id: SessionId::from(TOKEN),
+                    route: Route::Subscription,
+                }),
+            ));
+            // Stray results, claims and failures with secret IDs.
+            let mut m = running_resumed();
+            for input in inputs() {
+                all.extend(step(&mut m, input));
+            }
+            let mut m = idle_resumed();
+            all.extend(step(
+                &mut m,
+                Input::Claimed(InputId::from(TOKEN), Some(secret_batch())),
+            ));
+            all.extend(step(
+                &mut m,
+                Input::EffectFailed(Effect::Claim(InputId::from(TOKEN))),
+            ));
+            all
+        }
+
+        /// The error number `n` of `driver_errors`, again (`DriverError` has no
+        /// `Clone`).
+        fn error_copy(n: usize) -> DriverError {
+            driver_errors().remove(n)
+        }
+
+        #[test]
+        fn debug_of_each_input_and_effect_holds_no_secret() {
+            let mut texts: Vec<String> = inputs().iter().map(|i| format!("{i:?}")).collect();
+            texts.extend(effects().iter().map(|e| format!("{e:?}")));
+            texts.extend(inputs().iter().filter_map(|input| match input {
+                Input::Driver(event) => Some(format!("{:?}", RedactedEvent(event))),
+                _ => None,
+            }));
+            texts.extend(
+                driver_errors()
+                    .iter()
+                    .map(|e| format!("{:?} {}", RedactedDriverError(e), RedactedDriverError(e))),
+            );
+            texts.extend(
+                provider_errors()
+                    .iter()
+                    .map(|e| format!("{:?}", RedactedProviderError(e))),
+            );
+            for text in &texts {
+                assert!(!text.contains(SECRET), "{text}");
+            }
+            // The redacted forms keep what a log needs.
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    Input::Started(Err(DriverError::StartCheck {
+                        check: StartCheck::BusConnection,
+                        message: TOKEN.to_owned(),
+                    }))
+                ),
+                "Started(Err(StartCheck { check: BusConnection, .. }))"
+            );
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    Input::Resumed(Err(DriverError::Protocol(TOKEN.to_owned())))
+                ),
+                "Resumed(Err(Protocol(..)))"
+            );
+            assert!(format!("{:?}", effects()[5]).contains("error: Some(LoginNeeded)"));
+            assert_eq!(format!("{:?}", SafeId("t-1.a_b")), "\"t-1.a_b\"");
+            assert_eq!(format!("{}", SafeId(TOKEN)), "<hidden 29 bytes>");
+        }
+
+        #[test]
+        fn no_log_text_and_no_machine_debug_holds_a_secret() {
+            let effects = effects_of_runs();
+            let logs = crate::logging::capture(tracing::Level::TRACE);
+            let mut log_texts = 0;
+            for effect in &effects {
+                if let Effect::Log(text) = effect {
+                    log_texts += 1;
+                    assert!(!text.contains(SECRET), "{text}");
+                    tracing::error!("{text}");
+                }
+                tracing::debug!("{effect:?}");
+            }
+            for input in inputs() {
+                tracing::debug!("{input:?}");
+            }
+            let text = logs.text();
+            assert!(log_texts > 30, "{log_texts} log texts");
+            assert!(text.contains("is ignored"), "the capture sees the logs");
+            assert!(!text.contains(SECRET), "{text}");
+            // The machine itself, in a state with a secret error and IDs.
+            let mut m = Machine::new(Some(SessionId::from(TOKEN)), counter());
+            step(&mut m, Input::Begin);
+            step(
+                &mut m,
+                Input::Resumed(Err(DriverError::LoginNeeded(TOKEN.to_owned()))),
+            );
+            assert_eq!(m.state(), MemberState::Error);
+            assert!(!format!("{m:?}").contains(SECRET), "{m:?}");
+            // The user still gets the text of the error, in the status.
+            assert!(m.status().error.is_some_and(|e| e.message.contains(SECRET)));
+        }
+    }
+
     // ---- effect failures (P1 of review 1) ----
 
     #[test]
@@ -2744,6 +3426,20 @@ mod tests {
             route: ROUTE,
         };
         assert_eq!(run(&mut m, Input::EffectFailed(old)), vec![]);
+        // The machine opened `s1`: after the late `EndSession` it opens the
+        // current session again.
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::EndSession)),
+            vec![
+                Effect::EndSession,
+                Effect::OpenSession {
+                    vendor: session("s1"),
+                    route: ROUTE
+                }
+            ]
+        );
+        // With no session that this machine opened, only `EndSession`.
+        let mut m = idle_resumed();
         assert_eq!(
             run(&mut m, Input::EffectFailed(Effect::EndSession)),
             vec![Effect::EndSession]
@@ -3820,6 +4516,8 @@ mod tests {
                             assert_eq!(Some(vendor), self.started_session.as_ref());
                             self.store_session = Some(vendor.clone());
                         }
+                        // The actor: an open of the session of the open row
+                        // is a success (design 4.2).
                         let other_row = self.store_row.as_ref().is_some_and(|row| row != vendor);
                         if self.session_fail || other_row {
                             self.must_fail.push(effect.clone());
@@ -3846,6 +4544,7 @@ mod tests {
                         if cause != Cause::Failure {
                             assert!(self.store_session.take().is_some());
                         }
+
                         if self.session_fail {
                             self.must_fail.push(effect.clone());
                         } else {
@@ -3926,7 +4625,9 @@ mod tests {
                     if let Some(choice) = failures.get(round)
                         && choice % 4 == 0
                     {
-                        self.fail_effect(*choice);
+                        // `choice / 4` is odd or even, so session writes fail
+                        // here too.
+                        self.fail_effect(choice / 4);
                         continue;
                     }
                     if self.pending.is_some() {
@@ -4213,12 +4914,10 @@ mod tests {
                 world.settle(&failures);
                 prop_assert_eq!(world.m.state(), MemberState::Idle);
                 prop_assert!(world.pending.is_none() && world.claims.is_empty());
-                // The session row is the open session of the machine, or no
-                // row (the recorded limit of design 4.2, "Effect results").
-                prop_assert!(
-                    world.store_row.is_none() || world.store_row.as_ref() == world.m.open_session(),
-                    "store {:?}, machine {:?}", world.store_row, world.m.open_session()
-                );
+                // The session row of the store is the open session of the
+                // machine: no `OpenSession` is lost, and no late `EndSession`
+                // ends a newer row.
+                prop_assert_eq!(world.store_row.as_ref(), world.m.open_session());
                 world.finish();
                 for turn in &world.begun {
                     prop_assert!(world.ended.contains(turn), "{} did not end", turn);

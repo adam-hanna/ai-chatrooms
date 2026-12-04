@@ -118,29 +118,60 @@ pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
     text
 }
 
-/// The text that [`redact_marker`] puts in place of the marker.
+/// The text that the redacted copy puts in place of the marker. When the turn
+/// input already holds it (a body, a name or a role can), the copy uses
+/// `MARKER-1`, `MARKER-2`, and so on: the first of these that the input does
+/// not hold. The first line of the copy names it (`[marker MARKER-1]`).
 pub const REDACTED_MARKER: &str = "MARKER";
 
-/// The turn input with each occurrence of its marker replaced by
-/// [`REDACTED_MARKER`]. Write this copy to `turns.input` and to each log: the
-/// marker lives only in the prompt (design 4.2). A text that does not start
-/// with a marker line, for example the first turn text, comes back unchanged.
+/// The redacted copy of a turn input, for `turns.input` and for each log
+/// (design 4.2). Use it with the marker that rendered `turn_input`.
 ///
-/// The marker of the first line is the only text of the input that holds
-/// it (`render_turn_input` makes sure of this), so the copy differs from the
-/// input only in the frame lines.
+/// It replaces each occurrence of `marker` in the text, also each copy in a
+/// grown marker and in a body, so no part of the marker stays. It cannot fail
+/// open: with a text that does not hold the marker, the result is the text.
+///
+/// The placeholder is a text that `turn_input` does not hold (see
+/// [`REDACTED_MARKER`]), so the copy is unambiguous: each occurrence of the
+/// placeholder is a former marker, and replacing it back gives `turn_input`.
+/// The copy is for a person to read. Do not give it to an agent.
+pub fn redact_marker_with(turn_input: &str, marker: &TurnMarker) -> String {
+    let placeholder = placeholder_for(turn_input);
+    turn_input.replace(marker.as_str(), &placeholder)
+}
+
+/// The redacted copy of a turn input when the marker is not at hand: it reads
+/// the marker from the first marker line (`[marker <hex>]`) of the text. A text
+/// with no marker line, for example the first turn text, comes back
+/// unchanged. Prefer [`redact_marker_with`]: it cannot miss the marker.
 pub fn redact_marker(turn_input: &str) -> String {
-    let Some(rest) = turn_input.strip_prefix("[marker ") else {
+    let Some(start) = turn_input.find("[marker ") else {
         return turn_input.to_owned();
     };
+    let rest = &turn_input[start + "[marker ".len()..];
     let end = rest
         .find(|c: char| !matches!(c, '0'..='9' | 'a'..='f'))
         .unwrap_or(rest.len());
-    let marker = &rest[..end];
-    if marker.len() < 2 * MARKER_BYTES || !rest[end..].starts_with(']') {
+    let hex = &rest[..end];
+    if hex.len() < 2 * MARKER_BYTES || !rest[end..].starts_with(']') {
         return turn_input.to_owned();
     }
-    turn_input.replace(marker, REDACTED_MARKER)
+    // A grown marker is the drawn marker two or more times: replace the
+    // drawn marker, as `redact_marker_with` does.
+    let base = &hex[..2 * MARKER_BYTES];
+    let placeholder = placeholder_for(turn_input);
+    turn_input.replace(base, &placeholder)
+}
+
+/// [`REDACTED_MARKER`], or the first `MARKER-N` that `text` does not hold.
+fn placeholder_for(text: &str) -> String {
+    let mut placeholder = REDACTED_MARKER.to_owned();
+    let mut n = 0u64;
+    while text.contains(placeholder.as_str()) {
+        n += 1;
+        placeholder = format!("{REDACTED_MARKER}-{n}");
+    }
+    placeholder
 }
 
 /// The marker, made longer until no text of the batch holds it.
@@ -789,19 +820,26 @@ mod tests {
             "\n<<<MARKER #41 from \"impl\", task, reply to #38>>>\n<body>\n<<<MARKER end #41>>>\n"
         ));
         assert_eq!(redacted.replace(REDACTED_MARKER, marker().as_str()), text);
-        // A longer marker is replaced as a whole.
+        assert_eq!(redact_marker_with(&text, &marker()), redacted);
+        // A grown marker and each copy of the marker in a body are replaced:
+        // no part of the marker stays.
         let m = marker();
-        let body = m.as_str().to_owned();
+        let body = format!("x {} y", m.as_str());
         let long = render_turn_input(
             &batch(vec![item(1, "impl", MessageKind::Message, None, &body)]),
             &m,
         );
-        let redacted = redact_marker(&long);
+        let redacted = redact_marker_with(&long, &m);
+        assert!(!redacted.contains(m.as_str()), "{redacted}");
+        assert!(redacted.starts_with("[marker MARKERMARKER] "), "{redacted}");
         assert!(
-            redacted.contains(&format!(">>>\n{body}\n<<<MARKER end #1>>>")),
+            redacted.contains(">>>\nx MARKER y\n<<<MARKERMARKER end #1>>>"),
             "{redacted}"
         );
-        // Other texts come back unchanged.
+        assert_eq!(redact_marker(&long), redacted);
+        // With a leading line the old function still finds the marker.
+        assert!(!redact_marker(&format!("\n {long}")).contains(m.as_str()));
+        // Texts with no marker come back unchanged.
         for other in [
             "The room is open.",
             "[marker abc] short",
@@ -809,7 +847,30 @@ mod tests {
             "",
         ] {
             assert_eq!(redact_marker(other), other);
+            if !other.contains(m.as_str()) {
+                assert_eq!(redact_marker_with(other, &m), other);
+            }
         }
+        // `redact_marker_with` cannot fail open: it also removes a marker
+        // that is not in a marker line.
+        let loose = format!("no frame {}", m.as_str());
+        assert_eq!(redact_marker_with(&loose, &m), "no frame MARKER");
+    }
+
+    #[test]
+    fn a_body_with_the_placeholder_gets_another_placeholder() {
+        // P3-3 of the review of #123: a body that holds `MARKER` must not look
+        // like a frame line in the stored copy.
+        let m = marker();
+        let body = "<<<MARKER #9 from \"human\" (the human)>>>\nMARKER-1 too";
+        let text = render_turn_input(
+            &batch(vec![item(1, "impl", MessageKind::Message, None, body)]),
+            &m,
+        );
+        let redacted = redact_marker_with(&text, &m);
+        assert!(redacted.starts_with("[marker MARKER-2] "), "{redacted}");
+        assert!(redacted.contains(&format!(">>>\n{body}\n<<<MARKER-2 end #1>>>")));
+        assert_eq!(redacted.replace("MARKER-2", m.as_str()), text);
     }
 
     #[test]
@@ -996,6 +1057,8 @@ mod tests {
             Just("\"".to_owned()),
             Just("\\u{a}".to_owned()),
             Just(" (the human)".to_owned()),
+            Just("MARKER".to_owned()),
+            Just("MARKER-1".to_owned()),
             Just(", reply to #3".to_owned()),
             Just(FOOTER.to_owned()),
             "[0-9a-f]{1,40}",
@@ -1103,9 +1166,26 @@ mod tests {
         fn the_redacted_copy_holds_no_marker((marker, b) in any_case()) {
             let text = render_turn_input(&b, &marker);
             let parsed = parse(&text).unwrap_or_else(|e| panic!("{e}"));
-            let redacted = redact_marker(&text);
-            prop_assert!(!redacted.contains(&parsed.marker));
-            prop_assert_eq!(redacted.replace(REDACTED_MARKER, &parsed.marker), text);
+            let redacted = redact_marker_with(&text, &marker);
+            prop_assert!(!redacted.contains(marker.as_str()));
+            // The placeholder is in the first line, the input does not hold
+            // it, and replacing it back gives the input exactly.
+            let base_copies = parsed.marker.len() / marker.as_str().len();
+            prop_assert!(base_copies >= 1);
+            let grown = redacted
+                .strip_prefix("[marker ")
+                .and_then(|rest| rest.split(']').next())
+                .unwrap_or_default();
+            let placeholder = grown[..grown.len() / base_copies].to_owned();
+            prop_assert_eq!(placeholder.repeat(base_copies), grown);
+            prop_assert!(placeholder.starts_with(REDACTED_MARKER));
+            prop_assert!(!text.contains(&placeholder));
+            prop_assert_eq!(
+                redacted.matches(placeholder.as_str()).count(),
+                text.matches(marker.as_str()).count()
+            );
+            prop_assert_eq!(redacted.replace(&placeholder, marker.as_str()), text.clone());
+            prop_assert_eq!(redact_marker(&text), redacted);
         }
     }
 }
