@@ -2705,17 +2705,18 @@ mod tests {
         }
     }
 
-    /// A driver with a ready session and no process: `writer_open` tells if
-    /// stdin takes lines. The test holds the exit watch.
-    fn driver_with_session(
-        writer_open: bool,
-        limits: Limits,
-    ) -> (
+    /// A driver with a ready session and no process, its events, the stdin
+    /// requests (when `writer_open`) and the exit watch that the test holds.
+    type SessionRig = (
         ClaudeDriver,
         mpsc::Receiver<DriverEvent>,
         Option<mpsc::Receiver<WriteRequest>>,
         watch::Sender<Option<ExitInfo>>,
-    ) {
+    );
+
+    /// A driver with a ready session and no process: `writer_open` tells if
+    /// stdin takes lines. The test holds the exit watch.
+    fn driver_with_session(writer_open: bool, limits: Limits) -> SessionRig {
         let (events, receiver) = mpsc::channel(64);
         let mut driver = ClaudeDriver::new(
             DriverContext {
