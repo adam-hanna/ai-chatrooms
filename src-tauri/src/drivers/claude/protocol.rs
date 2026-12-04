@@ -40,6 +40,18 @@ pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// The longest error text that the driver keeps from the CLI, in bytes.
 pub const MAX_ERROR_BYTES: usize = 1024;
 
+/// The most JSON values (and object keys) that [`parse_line`] reads in one
+/// line. The parse holds each value in memory: with no limit, a line of
+/// [`MAX_LINE_BYTES`] with only small values needs more than 500 MiB. A line
+/// with more values is [`ProtocolError::TooManyValues`], before the parse.
+/// With the limit, the parse of a line needs at most about 25 MiB more than
+/// the text of its strings. The largest recorded line has 801 values.
+pub const MAX_LINE_VALUES: usize = 1 << 16;
+
+/// The most problems that [`read_line`] keeps for one line. It counts the
+/// others ([`read_line_counted`]).
+pub const MAX_PROBLEMS_PER_LINE: usize = 8;
+
 /// The `model` of a message that the CLI made itself, for example the reply
 /// to a slash command, a login error or a replayed message after a
 /// compaction. It is not a model name.
@@ -58,6 +70,10 @@ pub enum ProtocolError {
     NotJson,
     #[error("the line is not a JSON object")]
     NotObject,
+    /// The line holds more than [`MAX_LINE_VALUES`] JSON values. Added by
+    /// #109: do not match `ProtocolError` with no `_` arm.
+    #[error("the line holds more than {limit} JSON values")]
+    TooManyValues { limit: usize },
     #[error("{what}: the field `{field}` is missing or has a wrong type or value")]
     Shape {
         what: &'static str,
@@ -441,11 +457,62 @@ pub fn parse_line(line: &str) -> Result<Inbound, ProtocolError> {
 /// [`parse_line`], and a [`ProtocolError::Shape`] for each field that the
 /// reader read as absent because it has a wrong type. The line still gives
 /// its other fields: for example an `assistant` line with an unreadable
-/// `usage` keeps its tool calls.
+/// `usage` keeps its tool calls. The list holds at most
+/// [`MAX_PROBLEMS_PER_LINE`] problems: [`read_line_counted`] also counts the
+/// others.
 pub fn read_line(line: &str) -> Result<(Inbound, Vec<ProtocolError>), ProtocolError> {
-    let mut problems = Vec::new();
+    read_line_counted(line).map(|read| (read.inbound, read.problems))
+}
+
+/// The result of [`read_line_counted`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineRead {
+    pub inbound: Inbound,
+    /// At most [`MAX_PROBLEMS_PER_LINE`] problems, in the order of the line.
+    pub problems: Vec<ProtocolError>,
+    /// The count of the problems after the first [`MAX_PROBLEMS_PER_LINE`].
+    pub dropped_problems: usize,
+}
+
+/// [`read_line`], with the count of the problems that it did not keep.
+pub fn read_line_counted(line: &str) -> Result<LineRead, ProtocolError> {
+    let mut problems = Problems::default();
     let inbound = read_inbound(line, &mut problems)?;
-    Ok((inbound, problems))
+    Ok(LineRead {
+        inbound,
+        problems: problems.kept,
+        dropped_problems: problems.dropped,
+    })
+}
+
+/// An upper bound of the count of JSON values and object keys in `line`: one,
+/// and one for each `{`, `[` and `,` outside a string. It stops at `limit + 1`.
+fn count_values(line: &str, limit: usize) -> usize {
+    let mut count = 1;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in line.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' | b',' => {
+                count += 1;
+                if count > limit {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, ProtocolError> {
@@ -453,6 +520,11 @@ fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, Protocol
         return Err(ProtocolError::TooLong {
             bytes: line.len(),
             limit: MAX_LINE_BYTES,
+        });
+    }
+    if count_values(line, MAX_LINE_VALUES) > MAX_LINE_VALUES {
+        return Err(ProtocolError::TooManyValues {
+            limit: MAX_LINE_VALUES,
         });
     }
     // serde_json has a recursion limit, so a deep line is an error, not a
@@ -625,8 +697,31 @@ const CONTROL_RESPONSE: &str = "a `control_response` line";
 const CONTROL_REQUEST: &str = "a `control_request` line";
 const COMMAND_LIFECYCLE: &str = "a `command_lifecycle` line";
 
-/// The fields that a reader read as absent because they had a wrong type.
-type Problems = Vec<ProtocolError>;
+/// The fields that a reader read as absent because they had a wrong type: the
+/// first [`MAX_PROBLEMS_PER_LINE`], and a count of the others.
+#[derive(Default)]
+struct Problems {
+    kept: Vec<ProtocolError>,
+    dropped: usize,
+}
+
+impl Problems {
+    fn push(&mut self, problem: ProtocolError) {
+        if self.kept.len() < MAX_PROBLEMS_PER_LINE {
+            self.kept.push(problem);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
+
+/// A string field that must not be empty, for example an ID.
+fn non_empty<'a>(fields: &Fields<'a>, field: &'static str) -> Result<&'a str, ProtocolError> {
+    match fields.str(field)? {
+        "" => Err(fields.error(field)),
+        text => Ok(text),
+    }
+}
 
 /// The value of a field that the driver can do without. A wrong type gives
 /// `None` and a problem.
@@ -783,7 +878,7 @@ fn read_assistant_block(
         "text" => AssistantBlock::Text,
         "thinking" | "redacted_thinking" => AssistantBlock::Thinking,
         "tool_use" => AssistantBlock::ToolUse {
-            id: block.str("id")?.to_owned(),
+            id: non_empty(&block, "id")?.to_owned(),
             name: block.str("name")?.to_owned(),
             input: match block.map.get("input") {
                 Some(input) => input.clone(),
@@ -859,7 +954,7 @@ fn read_user_block(item: &Value, problems: &mut Problems) -> Result<UserBlock, P
                 }
             };
             Ok(UserBlock::ToolResult {
-                tool_use_id: block.str("tool_use_id")?.to_owned(),
+                tool_use_id: non_empty(&block, "tool_use_id")?.to_owned(),
                 is_error,
                 content,
             })
@@ -892,7 +987,8 @@ fn parse_result(
         is_error: line.bool("is_error")?,
         terminal_reason: line.opt_str("terminal_reason")?.map(str::to_owned),
         subtype: soft(line.opt_str("subtype"), problems).map(str::to_owned),
-        num_turns: soft(line.opt_u64("num_turns"), problems),
+        // `num_turns` is strict: it tells a slash command reply from a turn.
+        num_turns: line.opt_u64("num_turns")?,
         local_command: line.has("local_command"),
         result: soft(line.opt_str("result"), problems).map(str::to_owned),
         usage,
@@ -1144,6 +1240,22 @@ mod tests {
                 json!({"type": "result", "is_error": false, "terminal_reason": 3}),
                 "terminal_reason",
             ),
+            // #109: `num_turns` tells a slash command reply from a turn.
+            (
+                json!({"type": "result", "is_error": false, "num_turns": "0"}),
+                "num_turns",
+            ),
+            (
+                json!({"type": "result", "is_error": false, "num_turns": -1}),
+                "num_turns",
+            ),
+            // #109: the `parent_tool_use_id` of a `stream_event` is strict. A
+            // soft read would make subagent text main-agent text.
+            (
+                json!({"type": "stream_event", "event": {"type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "x"}}, "parent_tool_use_id": 7}),
+                "parent_tool_use_id",
+            ),
             (
                 json!({"type": "system", "subtype": "status", "status": 3}),
                 "status",
@@ -1253,7 +1365,7 @@ mod tests {
 
         // A result keeps its judgement fields and loses only the bad ones.
         let (inbound, problems) = read(json!({"type": "result", "is_error": false,
-            "terminal_reason": "completed", "usage": {"input_tokens": "x"}, "num_turns": "x",
+            "terminal_reason": "completed", "usage": {"input_tokens": "x"},
             "result": 4, "user_message_uuids": [1], "subtype": [], "session_id": {}}));
         let Inbound::Result(result) = inbound else {
             panic!("{inbound:?}");
@@ -1261,15 +1373,10 @@ mod tests {
         assert!(!result.is_error);
         assert_eq!(result.terminal_reason.as_deref(), Some("completed"));
         assert_eq!(
-            (
-                result.usage,
-                result.num_turns,
-                result.result,
-                result.user_message_uuids
-            ),
-            (None, None, None, None)
+            (result.usage, result.result, result.user_message_uuids),
+            (None, None, None)
         );
-        assert_eq!(problems.len(), 6, "{problems:?}");
+        assert_eq!(problems.len(), 5, "{problems:?}");
 
         // `system/init` with unreadable route fields and servers: absent, which
         // makes the route signal and the bus check fail.
@@ -1433,5 +1540,108 @@ mod tests {
         assert_eq!(plain_name("a b"), "<other>");
         assert_eq!(plain_name(&"a".repeat(65)), "<other>");
         assert_eq!(plain_name("x@y.z"), "<other>");
+    }
+
+    #[test]
+    fn count_values_counts_outside_strings_only() {
+        assert_eq!(count_values(r#"{"a":1}"#, 100), 2);
+        // One, two objects, one list, two commas.
+        assert_eq!(count_values(r#"{"a":[1,2,{"b":3}]}"#, 100), 6);
+        // Brackets and commas in a string, also after an escaped quote, do
+        // not count.
+        assert_eq!(count_values(r#"{"a":"[,{\"[,]\\","b":2}"#, 100), 3);
+        // The count stops after the limit.
+        assert_eq!(count_values(&"[".repeat(1000), 10), 11);
+        assert_eq!(count_values("", 10), 1);
+    }
+
+    /// #109: a line with more values than `MAX_LINE_VALUES` is refused
+    /// before the parse, and a line at the limit is read.
+    #[test]
+    fn a_line_with_too_many_values_is_refused_before_the_parse() {
+        let line = |blocks: usize| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"m","content":[{}]}}}}"#,
+                vec!["0"; blocks].join(",")
+            )
+        };
+        // One, the two objects, the list and the two commas between the keys
+        // count 6. Each block counts one, the first one less.
+        let at_limit = line(MAX_LINE_VALUES - 5);
+        assert_eq!(count_values(&at_limit, MAX_LINE_VALUES), MAX_LINE_VALUES);
+        let read = read_line_counted(&at_limit).unwrap();
+        assert_eq!(read.problems.len(), MAX_PROBLEMS_PER_LINE);
+        assert_eq!(
+            read.dropped_problems,
+            MAX_LINE_VALUES - 5 - MAX_PROBLEMS_PER_LINE
+        );
+        assert_eq!(
+            read_line(&line(MAX_LINE_VALUES - 4)).unwrap_err(),
+            ProtocolError::TooManyValues {
+                limit: MAX_LINE_VALUES
+            }
+        );
+        // The hostile line of the review: 5 000 000 bad blocks in 10 MB.
+        assert!(matches!(
+            read_line(&line(5_000_000)),
+            Err(ProtocolError::TooManyValues { .. })
+        ));
+    }
+
+    /// #109: an empty ID is not an ID: the block is unreadable, so no event
+    /// gets an empty ID.
+    #[test]
+    fn a_block_with_an_empty_id_is_unreadable() {
+        let (inbound, problems) = read_line(
+            &json!({"type": "assistant", "message": {"id": "m", "content": [
+                {"type": "tool_use", "id": "", "name": "Bash", "input": {}},
+                {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert_eq!(assistant.content.len(), 1);
+        assert_eq!(
+            problems,
+            [ProtocolError::Shape {
+                what: ASSISTANT,
+                field: "id"
+            }]
+        );
+        let (inbound, problems) = read_line(
+            &json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "", "content": "x"}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let Inbound::User(user) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert!(user.content.is_empty());
+        assert_eq!(
+            problems,
+            [ProtocolError::Shape {
+                what: USER,
+                field: "tool_use_id"
+            }]
+        );
+    }
+
+    /// #109: the error text of a control reply is cut to `MAX_ERROR_BYTES`,
+    /// at a character boundary.
+    #[test]
+    fn a_control_error_text_is_cut() {
+        let long = "é".repeat(MAX_ERROR_BYTES);
+        let Inbound::ControlResponse(reply) = parse(json!({"type": "control_response",
+            "response": {"subtype": "error", "request_id": "r", "error": long}}))
+        .unwrap() else {
+            panic!("not a control response");
+        };
+        let message = reply.outcome.unwrap_err().message;
+        assert!(message.len() <= MAX_ERROR_BYTES, "{}", message.len());
+        assert!(message.ends_with('…'));
+        assert!(long.starts_with(message.trim_end_matches('…')));
     }
 }
