@@ -161,9 +161,11 @@ impl SupervisorStore {
         .execute(&self.writer)
         .await
         .map_err(|error| {
-            rows::write_error(error, || {
-                format!("member {member}: it has an open session, or it does not exist")
-            })
+            rows::write_error(
+                error,
+                || format!("member {member} has an open session"),
+                || format!("member {member} does not exist"),
+            )
         })?;
         Ok(id)
     }
@@ -225,18 +227,20 @@ impl SupervisorStore {
         .execute(&self.writer)
         .await
         .map_err(|error| {
-            rows::write_error(error, || {
-                format!(
-                    "turn {}: the ID exists, or the member or the session does not exist",
-                    turn.id
-                )
-            })
+            rows::write_error(
+                error,
+                || format!("turn {} exists", turn.id),
+                || format!("turn {}: the member or the session does not exist", turn.id),
+            )
         })?;
         Ok(())
     }
 
     /// Writes the end state, the usage and `ended_at` of a turn. With no
-    /// usage, the usage columns stay empty.
+    /// usage, the usage columns stay empty. A turn that already ended keeps
+    /// its first end: its state, usage and `ended_at` do not change, and the
+    /// call returns `Ok`. `end_session` and `ProcessLog::record_ended` follow
+    /// the same rule.
     ///
     /// # Errors
     ///
@@ -247,10 +251,11 @@ impl SupervisorStore {
         stop: StopReason,
         usage: Option<&TurnUsage>,
     ) -> StoreResult<()> {
+        let mut tx = rows::begin_write(&self.writer).await?;
         let result = sqlx::query(
             "UPDATE turns SET state = ?, context_tokens = ?, context_window = ?, \
                input_tokens = ?, output_tokens = ?, ended_at = ? \
-             WHERE id = ?",
+             WHERE id = ? AND ended_at IS NULL",
         )
         .bind(TurnState::from(stop).as_str())
         .bind(usage.map(|usage| rows::tokens_to_sql(usage.context_tokens)))
@@ -259,11 +264,18 @@ impl SupervisorStore {
         .bind(usage.map(|usage| rows::tokens_to_sql(usage.output_tokens)))
         .bind(rows::now_millis())
         .bind(turn.as_str())
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!("turn {turn}")));
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM turns WHERE id = ?")
+                .bind(turn.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound(format!("turn {turn}")));
+            }
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -290,9 +302,11 @@ impl SupervisorStore {
         .execute(&self.writer)
         .await
         .map_err(|error| {
-            rows::write_error(error, || {
-                format!("turn {turn}, event {idx}: the event exists, or the turn does not exist")
-            })
+            rows::write_error(
+                error,
+                || format!("turn {turn}, event {idx} exists"),
+                || format!("turn {turn} does not exist"),
+            )
         })?;
         Ok(())
     }
@@ -621,5 +635,156 @@ mod tests {
         );
         assert!(a_turns.iter().chain(&b_turns).all(|t| t.ended_at.is_some()));
         assert_eq!(supervisor.close_open_turns().await.unwrap(), 0);
+    }
+
+    /// The `ended_at` of a session row.
+    async fn session_ended_at(supervisor: &SupervisorStore, id: &SessionRowId) -> Option<i64> {
+        sqlx::query_scalar("SELECT ended_at FROM sessions WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_one(&supervisor.reader)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn end_session_keeps_the_first_ended_at() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let id = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        supervisor.end_session(&id).await.unwrap();
+        let first = session_ended_at(&supervisor, &id).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        supervisor.end_session(&id).await.unwrap();
+        assert_eq!(session_ended_at(&supervisor, &id).await, Some(first));
+    }
+
+    #[tokio::test]
+    async fn end_turn_keeps_the_first_end() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let turn = NewTurn {
+            id: TurnId::from("turn-1"),
+            member: a.id.clone(),
+            session,
+            trigger: TurnTrigger::Delivery,
+            input: String::new(),
+        };
+        supervisor.begin_turn(&turn).await.unwrap();
+        let usage = TurnUsage {
+            context_tokens: 10,
+            context_window: Some(100),
+            input_tokens: 3,
+            output_tokens: 4,
+        };
+        supervisor
+            .end_turn(&turn.id, StopReason::Completed, Some(&usage))
+            .await
+            .unwrap();
+        let first = supervisor.turns_of(&a.id).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        supervisor
+            .end_turn(&turn.id, StopReason::Failed, None)
+            .await
+            .unwrap();
+        assert_eq!(supervisor.turns_of(&a.id).await.unwrap(), first);
+        // `close_open_turns` does not touch it either.
+        assert_eq!(supervisor.close_open_turns().await.unwrap(), 0);
+        assert_eq!(supervisor.turns_of(&a.id).await.unwrap(), first);
+        assert_eq!(first[0].state, TurnState::Completed);
+        assert_eq!(first[0].usage, Some(usage));
+    }
+
+    #[tokio::test]
+    async fn the_reads_return_only_the_rows_of_the_member_or_the_turn() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        for member in [&a, &b] {
+            let session = supervisor
+                .open_session(
+                    &member.id,
+                    &SessionId::from(format!("v-{}", member.name)),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+            let turn = NewTurn {
+                id: TurnId::from(format!("turn-{}", member.name)),
+                member: member.id.clone(),
+                session,
+                trigger: TurnTrigger::Delivery,
+                input: member.name.clone(),
+            };
+            supervisor.begin_turn(&turn).await.unwrap();
+            supervisor
+                .append_turn_event(
+                    &turn.id,
+                    0,
+                    TurnEventKind::Text,
+                    &json!({"text": member.name}),
+                )
+                .await
+                .unwrap();
+        }
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!(open.member, a.id);
+        assert_eq!(open.vendor, SessionId::from("v-impl"));
+        let turns = supervisor.turns_of(&a.id).await.unwrap();
+        let inputs: Vec<&str> = turns.iter().map(|turn| turn.input.as_str()).collect();
+        assert_eq!(inputs, vec!["impl"]);
+        let events = supervisor
+            .turn_events(&TurnId::from("turn-review"))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload, json!({"text": "review"}));
+
+        // A session that ended is not the open session.
+        supervisor.end_session(&open.id).await.unwrap();
+        assert_eq!(supervisor.open_session_of(&a.id).await.unwrap(), None);
+        assert!(supervisor.open_session_of(&b.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_usage_of_zero_is_a_usage() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let turn = NewTurn {
+            id: TurnId::from("turn-1"),
+            member: a.id.clone(),
+            session,
+            trigger: TurnTrigger::Start,
+            input: String::new(),
+        };
+        supervisor.begin_turn(&turn).await.unwrap();
+        supervisor
+            .end_turn(&turn.id, StopReason::Completed, Some(&TurnUsage::default()))
+            .await
+            .unwrap();
+        let turns = supervisor.turns_of(&a.id).await.unwrap();
+        assert_eq!(turns[0].usage, Some(TurnUsage::default()));
     }
 }
