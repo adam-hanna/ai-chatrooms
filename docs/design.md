@@ -325,7 +325,7 @@ CREATE TABLE child_processes (
 
 Beyond PRD 10, the migration gives each text primary key `NOT NULL`, gives `members.launch_env` the default `native` with `NOT NULL`, adds the foreign keys `deliveries (room_id, seq) REFERENCES messages` and `messages (room_id, reply_to) REFERENCES messages`, adds the unique index `one_open_session` (one session with no `ended_at` for each member), and adds the indexes `sessions_by_member`, `deliveries_by_input`, `turns_by_state` and `child_processes_open` for the queries of section 3.3. It has no `CHECK` on the text columns of the enums: a new value of an enum then needs no rebuild of a table.
 
-Tables that wait: `routing_decisions`, `room_events`, `templates` (M2), `approvals` (M3). The key-value table `app_meta` of the scaffold holds settings such as `cli.path.<provider id>` and the heartbeat time.
+Tables that wait: `routing_decisions`, `room_events`, `templates` (M2), `approvals` (M3). The key-value table `app_meta` of the scaffold holds settings such as `cli.path.<provider id>`, and the heartbeat time under the key `process.heartbeat` (milliseconds, as decimal text).
 
 ### 3.2 One writer
 
@@ -369,8 +369,9 @@ impl Store {
 
 impl HubWriter {
     /// Startup. Each delivery in `in_turn` goes to `pending` with `attempts + 1`,
-    /// or to `failed` at `MAX_DELIVERY_ATTEMPTS`. Each agent member of a room that
-    /// is not closed gets the state `starting`.
+    /// or to `failed` at `MAX_DELIVERY_ATTEMPTS`, and its input ID is cleared. Each
+    /// agent member that is not removed, of a room that is not closed, gets the
+    /// status `starting` with no error and no route.
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport>;
     pub async fn create_room(&mut self, room: &Room, members: &[Member]) -> StoreResult<()>;
     /// Reads and increments `rooms.next_seq`, inserts the message and one `pending`
