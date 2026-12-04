@@ -1,41 +1,126 @@
-//! The factory of the Codex driver: `new_factory` and the `ProviderDescriptor`.
+//! The factory of the Codex driver: `new_factory`, the `ProviderDescriptor`,
+//! the credential check and the shared `codex app-server` process (PRD 2,
+//! D11; `docs/design.md`, section 2.2).
 //!
-//! Stub of wave 0 (#56). Issue #67 writes it: the full descriptor, the
-//! credential check and `create`. Until then the factory fails closed: the
-//! credential state is `Unknown`, and `create` returns
-//! `DriverError::Unsupported`.
+//! The factory owns the process. It starts it at the first `create`, and
+//! again at the next `create` after the process ended. Each driver holds a
+//! handle of the process, and the process stops when the last driver is gone
+//! (`shutdown`, or a drop). When the core stops, `ProcessManager::stop_all`
+//! also stops it.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use tokio::sync::Mutex;
 
+use super::driver::CodexDriver;
+pub use super::server::CodexOptions;
+use super::server::{AppServer, TaskCounter};
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
-    AgentDriver, CredentialState, DriverContext, DriverError, DriverFactory, DriverResult,
-    ProviderDescriptor,
+    AgentDriver, CredentialState, DriverContext, DriverFactory, DriverResult, ProviderDescriptor,
 };
 use crate::model::ProviderId;
+use crate::process::{ChildSpec, GracefulSignal};
+
+/// The command that a user runs to log in (`docs/drivers.md`, "Codex: how a
+/// user logs in").
+pub(crate) const LOGIN_COMMAND: &str = "codex login";
+
+/// `docs/drivers.md`, "Variables to remove", the rows for Codex.
+const ROUTE_VARIABLES: &[&str] = &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"];
 
 /// Makes the factory of the Codex driver. `state.rs` calls it.
 pub fn new_factory() -> Arc<dyn DriverFactory> {
+    new_factory_with(CodexOptions::default())
+}
+
+/// The factory with other limits. Tests use it.
+pub fn new_factory_with(options: CodexOptions) -> Arc<CodexFactory> {
     Arc::new(CodexFactory {
         descriptor: ProviderDescriptor {
             id: ProviderId::from("codex"),
             display_name: "Codex",
             executable_name: "codex",
             version_args: &["--version"],
+            // No flag check: the check for Codex is the `initialize` reply
+            // (PRD 13). The driver passes no flag but `app-server`.
             help_args: &[],
             required_flags: &[],
             undeclared_flags: &[],
-            route_variables: &[],
-            login_command: "",
+            route_variables: ROUTE_VARIABLES,
+            login_command: LOGIN_COMMAND,
         },
+        options,
+        server: Mutex::new(Weak::new()),
+        tasks: TaskCounter::default(),
     })
 }
 
-struct CodexFactory {
+/// The factory of the Codex driver. It owns the shared `codex app-server`
+/// process.
+pub struct CodexFactory {
     descriptor: ProviderDescriptor,
+    options: CodexOptions,
+    /// The process of the drivers. A weak handle: the drivers keep it alive.
+    server: Mutex<Weak<AppServer>>,
+    tasks: TaskCounter,
+}
+
+impl CodexFactory {
+    /// The tasks of the factory, its processes and its drivers that did not
+    /// end. Tests read it to prove that no task leaks.
+    pub fn live_tasks(&self) -> usize {
+        self.tasks.live()
+    }
+
+    /// The pid of the process that the next `create` uses, if one runs.
+    pub async fn server_pid(&self) -> Option<u32> {
+        self.server
+            .lock()
+            .await
+            .upgrade()
+            .filter(|server| server.is_usable())
+            .map(|server| server.pid())
+    }
+
+    /// The running process, or a new one. The lock is held only while the
+    /// process starts: the handshake runs after it, with its own limit.
+    async fn server(&self, ctx: &DriverContext) -> DriverResult<Arc<AppServer>> {
+        let server = {
+            let mut slot = self.server.lock().await;
+            match slot.upgrade().filter(|server| server.is_usable()) {
+                Some(server) => server,
+                None => {
+                    let spec = ChildSpec {
+                        owner: format!("provider:{}", self.descriptor.id),
+                        program: ctx.executable.clone(),
+                        // The bus URL never goes in the arguments: it goes on
+                        // stdin, in the `config` of each thread (PRD 12).
+                        args: vec!["app-server".into()],
+                        env: Arc::clone(&ctx.env),
+                        extra_env: Vec::new(),
+                        cwd: ctx.scratch_dir.clone(),
+                        // SIGINT is not graceful for `codex app-server` (#18).
+                        graceful: GracefulSignal::Term,
+                    };
+                    let server = AppServer::start(
+                        ctx.spawner.as_ref(),
+                        spec,
+                        self.options.clone(),
+                        self.tasks.clone(),
+                    )
+                    .await?;
+                    *slot = Arc::downgrade(&server);
+                    server
+                }
+            }
+        };
+        server.wait_ready().await?;
+        Ok(server)
+    }
 }
 
 #[async_trait]
@@ -44,13 +129,106 @@ impl DriverFactory for CodexFactory {
         &self.descriptor
     }
 
-    async fn credential_state(&self, _executable: &Path, _env: &AgentEnv) -> CredentialState {
-        CredentialState::Unknown
+    /// `codex login status`, with a limit (`docs/drivers.md`, "Codex: login
+    /// state with no turn"). The output can hold a part of an API key: it is
+    /// never logged.
+    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .args(["login", "status"])
+            .env_clear()
+            .envs(env.iter())
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output =
+            match tokio::time::timeout(self.options.credential_timeout, command.output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "cannot run the Codex login status");
+                    return CredentialState::Unknown;
+                }
+                Err(_) => {
+                    tracing::warn!("the Codex login status did not end in time");
+                    return CredentialState::Unknown;
+                }
+            };
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let state = login_state(output.status.code(), &text);
+        tracing::debug!(state = state.as_str(), "the Codex credential state");
+        state
     }
 
-    async fn create(&self, _ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
-        Err(DriverError::Unsupported(
-            "create: the Codex driver is not implemented (issue #67)",
-        ))
+    async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+        let server = self.server(&ctx).await?;
+        let handle = server.add_member(ctx.events.clone())?;
+        tracing::debug!(member = %ctx.member, pid = server.pid(), "a Codex driver joins the process");
+        Ok(Box::new(CodexDriver::new(
+            ctx.member,
+            server,
+            handle,
+            self.options.clone(),
+        )))
+    }
+}
+
+/// The state of an output of `codex login status`. The CLI prints one line
+/// on stderr. Each output that `docs/drivers.md` does not list is `Unknown`.
+fn login_state(code: Option<i32>, text: &str) -> CredentialState {
+    match code {
+        Some(0) if text.contains("Logged in using ChatGPT") => CredentialState::Subscription,
+        Some(0) if text.contains("Logged in using an API key") => CredentialState::ApiKey,
+        Some(1) if text.contains("Not logged in") => CredentialState::LoginNeeded,
+        _ => CredentialState::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_state_reads_each_tested_output() {
+        let cases = [
+            (
+                Some(0),
+                "Logged in using ChatGPT\n",
+                CredentialState::Subscription,
+            ),
+            (
+                Some(0),
+                "Logged in using an API key - sk-INVAL***ke-32\n",
+                CredentialState::ApiKey,
+            ),
+            (Some(1), "Not logged in\n", CredentialState::LoginNeeded),
+            (
+                Some(1),
+                "Logged in using ChatGPT\n",
+                CredentialState::Unknown,
+            ),
+            (Some(0), "Not logged in\n", CredentialState::Unknown),
+            (None, "Logged in using ChatGPT\n", CredentialState::Unknown),
+            (Some(2), "", CredentialState::Unknown),
+        ];
+        for (code, text, state) in cases {
+            assert_eq!(login_state(code, text), state, "{code:?} {text}");
+        }
+    }
+
+    #[test]
+    fn the_descriptor_has_the_route_variables_and_no_flag_check() {
+        let factory = new_factory();
+        let descriptor = factory.descriptor();
+        assert_eq!(descriptor.id.as_str(), "codex");
+        assert_eq!(descriptor.executable_name, "codex");
+        assert!(descriptor.required_flags.is_empty());
+        assert_eq!(
+            descriptor.route_variables,
+            ["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
+        );
+        assert_eq!(descriptor.login_command, "codex login");
     }
 }

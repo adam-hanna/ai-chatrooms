@@ -279,6 +279,14 @@ Rules of the contract. PRD 6.1 has the rules for each provider. These rules are 
 
 One `codex app-server` process serves all Codex members (PRD D11). The factory owns that process. Each driver is one thread on it. When the process exits, the factory sends `Exited` to each driver. The next `create` starts a new process.
 
+The Codex driver keeps the rules above in this way (issue #67):
+
+- **Events.** The reader of the shared process does not await the event channel of one supervisor: then a slow supervisor would stop each member of the process. The reader puts the events of each member in an unbounded queue of that member, and one forwarder task for each member awaits each `send` on the bounded channel. No event is dropped. Backpressure thus stops at the queue: the queue of a supervisor that does not read grows.
+- **`shutdown` and a dropped call.** The Codex driver starts no process of its own. `shutdown` ends the use of the thread, and the driver sends no event after it. When other drivers still use the process, a started turn of the thread gets `turn/interrupt`. The last driver of the process stops the process in `shutdown` (close stdin, then `ChildControl::stop`) and waits until it ended. A dropped driver does the same, with no wait. After a dropped call, each call but `shutdown` returns `DriverError::Protocol`.
+- **The start checks.** After `thread/start` or `thread/resume`, the driver waits until the bus sends the start status `ready` or `failed` (at most the request limit), reads each page of `mcpServerStatus/list {threadId}`, and runs `protocol::mcp_start_check` with the names of the `mcpServer/startupStatus/updated` notifications of the thread (`docs/drivers.md`, #9). Each server but `room` must be `disabled` and must send no start status, and `room` must be `connected`. The events of the thread wait until `SessionReady`, so `SessionReady` is the first event of a thread. `SessionReady` reaches the supervisor before `start` or `resume` returns.
+- **A parser error.** The driver keeps the recovery rule of `ThreadParser`: when `is_blocked()`, it sends `Error { kind: Other, recoverable: false }` and the events of `fail_active_turn()`. On a process exit, each thread gets the events of `fail_active_turn()`, then `Exited`. The `TurnRunning` guard is `has_turn()`, together with a flag of the driver from the send of `turn/start` to its result.
+- **Limits.** `codex::factory::new_factory_with(CodexOptions)` sets the time limits and the longest line. `new_factory` uses the defaults.
+
 What M1 implements:
 
 | Item | M1 | Later |

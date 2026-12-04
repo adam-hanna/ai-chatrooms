@@ -1,0 +1,1115 @@
+//! Tests of the Codex driver and its shared `codex app-server` process
+//! (issue #67). No test starts the real CLI: each one runs the fake CLI
+//! `tests/fake_cli/codex/codex`, which speaks the recorded protocol. The
+//! header of that script lists its scenarios.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ai_chatrooms::cli_env::AgentEnv;
+use ai_chatrooms::drivers::codex::factory::{CodexFactory, CodexOptions, new_factory_with};
+use ai_chatrooms::drivers::{
+    AgentDriver, BusUrl, CredentialState, DriverContext, DriverError, DriverEvent, DriverFactory,
+    ErrorKind, LaunchConfig, StartCheck, StopReason, TurnInput,
+};
+use ai_chatrooms::logging::{self, LogCapture};
+use ai_chatrooms::model::{
+    Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId, TurnId,
+};
+use ai_chatrooms::process::{ProcessManager, ProcessSpawner, platform};
+use ai_chatrooms::store::{DATABASE_FILE, Store};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+const TOKEN: &str = "f00dfeed0123456789abcdef0123456789abcdef0123456789abcdef00c0ffee";
+const EMAIL: &str = "fake.person@example.com";
+const PROMPT_SECRET: &str = "PROMPT-SECRET-TEXT";
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn fake_cli() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_cli")
+        .join("codex")
+        .join("codex")
+}
+
+fn bus_url() -> String {
+    format!("http://127.0.0.1:1/mcp/{TOKEN}")
+}
+
+fn options() -> CodexOptions {
+    CodexOptions {
+        request_timeout: LIMIT,
+        thread_timeout: LIMIT,
+        stop_grace: Duration::from_millis(500),
+        credential_timeout: LIMIT,
+        ..CodexOptions::default()
+    }
+}
+
+/// One fake CLI set-up: a directory, a process manager, and a factory.
+struct Harness {
+    dir: TempDir,
+    _store: Store,
+    manager: Arc<ProcessManager>,
+    factory: Arc<CodexFactory>,
+    env: Arc<AgentEnv>,
+}
+
+impl Harness {
+    async fn new(vars: &[(&str, &str)]) -> Self {
+        Self::with_options(vars, options()).await
+    }
+
+    async fn with_options(vars: &[(&str, &str)], options: CodexOptions) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("PATH"), OsString::from("/usr/bin:/bin"));
+        env.insert(
+            OsString::from("FAKE_CODEX_DIR"),
+            dir.path().as_os_str().to_owned(),
+        );
+        for (name, value) in vars {
+            env.insert(OsString::from(name), OsString::from(value));
+        }
+        Self {
+            dir,
+            _store: store,
+            manager,
+            factory: new_factory_with(options),
+            env: Arc::new(AgentEnv::from_vars(env)),
+        }
+    }
+
+    fn context(&self) -> (DriverContext, mpsc::Receiver<DriverEvent>) {
+        let (events, receiver) = mpsc::channel(256);
+        let spawner: Arc<dyn ProcessSpawner> = self.manager.clone();
+        let ctx = DriverContext {
+            member: MemberId::new_v7(),
+            executable: fake_cli(),
+            env: Arc::clone(&self.env),
+            spawner,
+            scratch_dir: self.dir.path().to_path_buf(),
+            events,
+        };
+        (ctx, receiver)
+    }
+
+    async fn driver(&self) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+        let (ctx, receiver) = self.context();
+        (self.factory.create(ctx).await.unwrap(), receiver)
+    }
+
+    fn config(&self) -> LaunchConfig {
+        LaunchConfig {
+            launch_env: LaunchEnv::Native,
+            cwd: self.dir.path().join("work"),
+            model: None,
+            effort: None,
+            instructions: "the protocol card of the room".into(),
+            bus_url: BusUrl::new(bus_url()),
+            permission_preset: PermissionPreset::FullAuto,
+        }
+    }
+
+    /// Each line that the fake read, in order.
+    fn stdin(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("stdin.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.stdin()
+            .iter()
+            .filter_map(|line| line["method"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn requests(&self, method: &str) -> Vec<Value> {
+        self.stdin()
+            .into_iter()
+            .filter(|line| line["method"] == method)
+            .collect()
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        std::fs::read_to_string(self.dir.path().join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect()
+    }
+
+    /// No process of the fake lives, the manager has no child, and no task
+    /// of the factory runs.
+    async fn assert_clean(&self) {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let alive: Vec<u32> = self
+                .pids()
+                .into_iter()
+                .filter(|pid| platform::facts(*pid).is_some())
+                .collect();
+            let children = self.manager.live_children();
+            let tasks = self.factory.live_tasks();
+            if alive.is_empty() && children.is_empty() && tasks == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "alive: {alive:?}, children: {children:?}, tasks: {tasks}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn input(text: &str) -> TurnInput {
+    TurnInput {
+        id: InputId::new_v7(),
+        text: text.to_owned(),
+    }
+}
+
+async fn next(events: &mut mpsc::Receiver<DriverEvent>) -> DriverEvent {
+    tokio::time::timeout(LIMIT, events.recv())
+        .await
+        .expect("no event in time")
+        .expect("the event channel closed")
+}
+
+/// The events up to and with the first one that `last` accepts.
+async fn until(
+    events: &mut mpsc::Receiver<DriverEvent>,
+    last: impl Fn(&DriverEvent) -> bool,
+) -> Vec<DriverEvent> {
+    let mut out = Vec::new();
+    loop {
+        let event = next(events).await;
+        let done = last(&event);
+        out.push(event);
+        if done {
+            return out;
+        }
+    }
+}
+
+fn is_completed(event: &DriverEvent) -> bool {
+    matches!(event, DriverEvent::TurnCompleted { .. })
+}
+
+fn text_of(events: &[DriverEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn completed_of(events: &[DriverEvent]) -> (TurnId, StopReason, Vec<InputId>) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::TurnCompleted {
+                turn_id,
+                stop,
+                inputs,
+            } => Some((turn_id.clone(), *stop, inputs.clone())),
+            _ => None,
+        })
+        .expect("no TurnCompleted")
+}
+
+/// Starts a driver and reads its `SessionReady`.
+async fn started(
+    harness: &Harness,
+) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>, SessionId) {
+    let (mut driver, mut events) = harness.driver().await;
+    let session = driver.start(&harness.config()).await.unwrap();
+    assert_eq!(
+        events.try_recv().unwrap(),
+        DriverEvent::SessionReady {
+            session_id: session.clone(),
+            route: Route::Subscription,
+        }
+    );
+    (driver, events, session)
+}
+
+/// A plain prompt and its events up to `TurnCompleted`.
+async fn turn(
+    driver: &mut Box<dyn AgentDriver>,
+    events: &mut mpsc::Receiver<DriverEvent>,
+    text: &str,
+) -> (InputId, TurnId, Vec<DriverEvent>) {
+    let input = input(text);
+    let id = input.id.clone();
+    let turn = driver.prompt(input).await.unwrap();
+    (id, turn, until(events, is_completed).await)
+}
+
+/// `logging::capture(TRACE)` with a second registered dispatcher, so that a
+/// call site that another test thread hit first is not lost (the method of
+/// `cli_env::probe::tests::capture_trace`, PR #85).
+struct TraceCapture {
+    logs: LogCapture,
+    _second: tracing::Dispatch,
+}
+
+fn capture_trace() -> TraceCapture {
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let logs = logging::capture(tracing::Level::TRACE);
+    tracing::callsite::rebuild_interest_cache();
+    TraceCapture {
+        logs,
+        _second: second,
+    }
+}
+
+#[tokio::test]
+async fn two_drivers_share_one_process_and_one_handshake_and_start_sends_the_requests_in_order() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, _a_events, a_session) = started(&harness).await;
+    let (mut b, _b_events, b_session) = started(&harness).await;
+    assert_ne!(a_session, b_session);
+    assert_eq!(harness.pids().len(), 1);
+    assert_eq!(
+        harness.factory.server_pid().await,
+        harness.pids().first().copied()
+    );
+
+    let methods = harness.methods();
+    let one_start = [
+        "account/read",
+        "model/list",
+        "model/list",
+        "config/read",
+        "thread/start",
+        "mcpServerStatus/list",
+    ];
+    let mut expected = vec!["initialize", "initialized"];
+    expected.extend(one_start);
+    expected.extend(one_start);
+    assert_eq!(methods, expected);
+    // The second page of the model list, and the thread of the check.
+    assert_eq!(harness.requests("model/list")[1]["params"]["cursor"], "1");
+    let checks = harness.requests("mcpServerStatus/list");
+    assert_eq!(checks[0]["params"]["threadId"], a_session.as_str());
+    assert_eq!(checks[1]["params"]["threadId"], b_session.as_str());
+    let initialize = &harness.requests("initialize")[0];
+    assert_eq!(initialize["params"]["clientInfo"]["name"], "aichatrooms");
+
+    a.shutdown().await.unwrap();
+    // `b` still uses the process.
+    assert!(platform::facts(harness.pids()[0]).is_some());
+    b.shutdown().await.unwrap();
+    // A second shutdown is safe.
+    b.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings() {
+    let harness = Harness::new(&[("FAKE_CODEX_SERVERS", "mail github")]).await;
+    let mut cfg = harness.config();
+    cfg.model = Some("fake-model-b".into());
+    cfg.effort = Some(Effort::Low);
+    let (mut driver, mut events) = harness.driver().await;
+    let session = driver.start(&cfg).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+
+    // A new process: resume the thread.
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&cfg, &session).await.unwrap();
+    assert_eq!(harness.pids().len(), 2);
+
+    let start = &harness.requests("thread/start")[0]["params"];
+    let resume = &harness.requests("thread/resume")[0]["params"];
+    assert_eq!(resume["threadId"], session.as_str());
+    for params in [start, resume] {
+        let config = &params["config"];
+        assert_eq!(config["features.apps"], false, "{params}");
+        assert_eq!(
+            config["mcp_servers"],
+            json!({
+                "room": {
+                    "url": bus_url(),
+                    "required": true,
+                    "default_tools_approval_mode": "approve",
+                },
+                "mail": { "enabled": false },
+                "github": { "enabled": false },
+            })
+        );
+        assert_eq!(params["developerInstructions"], cfg.instructions);
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "danger-full-access");
+        assert_eq!(params["model"], "fake-model-b");
+        assert_eq!(config["model_reasoning_effort"], "low");
+        assert_eq!(params["cwd"], cfg.cwd.to_str().unwrap());
+    }
+    // The bus URL is on stdin only, never in the arguments of the process.
+    let pid = harness.pids()[1];
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let args = String::from_utf8_lossy(&output.stdout);
+    assert!(args.contains("app-server"), "{args}");
+    assert!(!args.contains(TOKEN), "{args}");
+
+    // `SessionReady` comes first. The usage of the resumed thread waited.
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            session_id: session.clone(),
+            route: Route::Subscription,
+        }
+    );
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::Usage {
+            context_tokens: 1200,
+            ..
+        }
+    ));
+    let (input, turn_id, got) = turn(&mut driver, &mut events, "hello").await;
+    assert!(
+        matches!(&got[0], DriverEvent::TurnStarted { turn_id: started } if *started == turn_id)
+    );
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Completed, vec![input])
+    );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// The scenario variables of the fake, and the test of the error.
+type FailCase = (Vec<(&'static str, &'static str)>, fn(&DriverError) -> bool);
+
+#[tokio::test]
+async fn start_fails_closed_for_each_failed_check() {
+    let cases: Vec<FailCase> = vec![
+        (
+            vec![("FAKE_CODEX_ACCOUNT", "none")],
+            |error| matches!(error, DriverError::LoginNeeded(text) if text.contains("codex login")),
+        ),
+        (vec![("FAKE_CODEX_ACCOUNT", "apikey")], |error| {
+            matches!(
+                error,
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    ..
+                }
+            )
+        }),
+        (vec![("FAKE_CODEX_ACCOUNT", "other")], |error| {
+            matches!(
+                error,
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    ..
+                }
+            )
+        }),
+        (vec![("FAKE_CODEX_PROVIDER", "custom")], |error| {
+            matches!(
+                error,
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    ..
+                }
+            )
+        }),
+        (
+            vec![("FAKE_CODEX_MCP", "extra")],
+            |error| matches!(error, DriverError::StartCheck { check: StartCheck::McpIsolation, message } if message.contains("mail")),
+        ),
+        (
+            vec![("FAKE_CODEX_MCP", "extrastart")],
+            |error| matches!(error, DriverError::StartCheck { check: StartCheck::McpIsolation, message } if message.contains("mail")),
+        ),
+        (vec![("FAKE_CODEX_MCP", "nobus")], |error| {
+            matches!(
+                error,
+                DriverError::StartCheck {
+                    check: StartCheck::BusConnection,
+                    ..
+                }
+            )
+        }),
+        (vec![("FAKE_CODEX_MCP", "busstatus")], |error| {
+            matches!(error, DriverError::StartCheck { check: StartCheck::BusConnection, message }
+                if message.contains("/mcp/<redacted>") && !message.contains(TOKEN))
+        }),
+        // A user server with the name of the bus: the start fails closed, and
+        // no thread starts (#95).
+        (
+            vec![("FAKE_CODEX_SERVERS", "mail room")],
+            |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("room")),
+        ),
+    ];
+    for (vars, expected) in cases {
+        let harness = Harness::new(&vars).await;
+        let (mut driver, mut events) = harness.driver().await;
+        let error = driver.start(&harness.config()).await.unwrap_err();
+        assert!(expected(&error), "{vars:?}: {error:?}");
+        // No `SessionReady`, and no session for a prompt.
+        assert!(events.try_recv().is_err(), "{vars:?}");
+        assert!(matches!(
+            driver.prompt(input("hello")).await,
+            Err(DriverError::NoSession)
+        ));
+        driver.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
+}
+
+#[tokio::test]
+async fn a_model_or_an_effort_that_is_not_in_the_list_and_another_preset_are_refused() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events) = harness.driver().await;
+    let mut cfg = harness.config();
+    cfg.model = Some("fake-model-z".into());
+    assert!(matches!(
+        driver.start(&cfg).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    cfg.model = Some("fake-model-b".into());
+    cfg.effort = Some(Effort::High);
+    assert!(matches!(
+        driver.start(&cfg).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    // A hidden model is not in the list.
+    cfg.model = Some("fake-hidden".into());
+    cfg.effort = None;
+    assert!(matches!(
+        driver.start(&cfg).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    assert!(harness.requests("thread/start").is_empty());
+    // Another preset sends no request at all (M1 maps Full auto only).
+    let reads = harness.requests("account/read").len();
+    let mut cfg = harness.config();
+    cfg.permission_preset = PermissionPreset::EditWorktree;
+    assert!(matches!(
+        driver.start(&cfg).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    assert_eq!(harness.requests("account/read").len(), reads);
+    assert!(events.try_recv().is_err());
+    // The model list of the driver: two pages, no hidden model.
+    let models = driver.list_models().await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["fake-model-a", "fake-model-b"]);
+    assert_eq!(models[1].effort_levels, [Effort::Low]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_server_error_with_the_bus_url_gives_no_token_in_the_error_or_the_log() {
+    let capture = capture_trace();
+    let harness = Harness::new(&[("FAKE_CODEX_MCP", "busfail")]).await;
+    let (mut driver, _events) = harness.driver().await;
+    let error = driver.start(&harness.config()).await.unwrap_err();
+    let DriverError::StartCheck {
+        check: StartCheck::BusConnection,
+        message,
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert!(message.contains("/mcp/<redacted>"), "{message}");
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    // The fake got the token, so the test is not empty.
+    assert!(
+        harness.requests("thread/start")[0]
+            .to_string()
+            .contains(TOKEN)
+    );
+    let logs = capture.logs.text();
+    assert!(logs.contains("Codex request sent"), "{logs}");
+    assert!(!logs.contains(TOKEN), "{logs}");
+}
+
+#[tokio::test]
+async fn the_log_of_a_start_and_turns_holds_no_secret_at_any_level() {
+    let capture = capture_trace();
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (_, _, got) = turn(&mut driver, &mut events, &format!("plain {PROMPT_SECRET}")).await;
+    assert!(text_of(&got).contains("SECRET-REPLY"));
+    let (_, _, got) = turn(&mut driver, &mut events, "tool").await;
+    assert!(
+        got.iter()
+            .any(|event| matches!(event, DriverEvent::ToolCall { .. }))
+    );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    let logs = capture.logs.text();
+    // The capture works: the driver logs at info and at debug.
+    assert!(logs.contains("the Codex thread is ready"), "{logs}");
+    assert!(logs.contains("Codex request sent"), "{logs}");
+    for secret in [
+        TOKEN,
+        EMAIL,
+        "PLAN",
+        "CONFIG-SECRET",
+        "project-of-the-user",
+        PROMPT_SECRET,
+        "SECRET-REPLY",
+        "TOOL-BODY",
+        "the protocol card",
+    ] {
+        assert!(!logs.contains(secret), "{secret} in the log:\n{logs}");
+    }
+}
+
+#[tokio::test]
+async fn two_drivers_run_turns_at_the_same_time_and_each_gets_only_its_events() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, mut a_events, _) = started(&harness).await;
+    let (mut b, mut b_events, _) = started(&harness).await;
+    let a_input = input("pair one");
+    let a_id = a_input.id.clone();
+    let a_turn = a.prompt(a_input).await.unwrap();
+    assert_eq!(
+        next(&mut a_events).await,
+        DriverEvent::TurnStarted {
+            turn_id: a_turn.clone()
+        }
+    );
+    // A runs. B starts its turn, and the fake mixes the events of the two.
+    let (b_id, b_turn, b_got) = turn(&mut b, &mut b_events, "pair2 two").await;
+    let a_got = until(&mut a_events, is_completed).await;
+    assert_eq!(text_of(&a_got), "alpha-1 alpha-2");
+    assert_eq!(text_of(&b_got), "beta-1 beta-2");
+    assert_eq!(
+        completed_of(&a_got),
+        (a_turn, StopReason::Completed, vec![a_id])
+    );
+    assert_eq!(
+        completed_of(&b_got),
+        (b_turn, StopReason::Completed, vec![b_id])
+    );
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_slow_supervisor_does_not_stop_the_other_member_and_loses_no_event() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, mut a_events, _) = started(&harness).await;
+    let (mut b, mut b_events, _) = started(&harness).await;
+    // A gets 600 deltas, more than its channel holds, and nobody reads them.
+    let a_turn = a.prompt(input("flood")).await.unwrap();
+    // B on the same process runs a full turn in that time.
+    let (_, _, got) = turn(&mut b, &mut b_events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    // Then A reads each event, in order.
+    let a_got = until(&mut a_events, is_completed).await;
+    let expected: String = (0..600).map(|i| format!("d{i} ")).collect();
+    assert_eq!(text_of(&a_got), expected);
+    assert_eq!(completed_of(&a_got).0, a_turn);
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn prompt_in_a_running_turn_returns_turn_running_and_shutdown_ends_it() {
+    let harness = Harness::new(&[]).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    driver.prompt(input("hang")).await.unwrap();
+    // Before `TurnStarted` is read, and after.
+    assert!(matches!(
+        driver.prompt(input("second")).await,
+        Err(DriverError::TurnRunning)
+    ));
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        driver.prompt(input("third")).await,
+        Err(DriverError::TurnRunning)
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(harness.requests("turn/start").len(), 1);
+
+    // Shutdown with a turn running: the other driver keeps the process, so
+    // the turn gets `turn/interrupt`.
+    tokio::time::timeout(LIMIT, driver.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    // No event after shutdown: the channel ends.
+    loop {
+        match tokio::time::timeout(LIMIT, events.recv()).await.unwrap() {
+            Some(DriverEvent::TextDelta { .. }) => {}
+            Some(other) => panic!("an event after shutdown: {other:?}"),
+            None => break,
+        }
+    }
+    let deadline = Instant::now() + LIMIT;
+    while harness.requests("turn/interrupt").is_empty() {
+        assert!(Instant::now() < deadline, "no turn/interrupt");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(
+        driver.prompt(input("after")).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(platform::facts(harness.pids()[0]).is_some());
+    keeper.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn the_process_exits_in_a_turn_and_each_driver_gets_its_last_events_then_resume_works() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, mut a_events, a_session) = started(&harness).await;
+    let (mut b, mut b_events, _) = started(&harness).await;
+    let (mut c, mut c_events) = harness.driver().await;
+    let a_input = input("hang");
+    let a_id = a_input.id.clone();
+    let a_turn = a.prompt(a_input).await.unwrap();
+    assert!(matches!(
+        next(&mut a_events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    // The turn of B makes the fake exit with code 3.
+    let b_input = input("exit");
+    let b_id = b_input.id.clone();
+    let b_turn = b.prompt(b_input).await.unwrap();
+
+    let a_got = until(&mut a_events, |event| {
+        matches!(event, DriverEvent::Exited { .. })
+    })
+    .await;
+    assert_eq!(
+        &a_got[a_got.len() - 2..],
+        [
+            DriverEvent::TurnCompleted {
+                turn_id: a_turn,
+                stop: StopReason::Failed,
+                inputs: vec![a_id],
+            },
+            DriverEvent::Exited { code: Some(3) },
+        ]
+    );
+    let b_got = until(&mut b_events, |event| {
+        matches!(event, DriverEvent::Exited { .. })
+    })
+    .await;
+    assert_eq!(
+        &b_got[b_got.len() - 2..],
+        [
+            DriverEvent::TurnCompleted {
+                turn_id: b_turn,
+                stop: StopReason::Failed,
+                inputs: vec![b_id],
+            },
+            DriverEvent::Exited { code: Some(3) },
+        ]
+    );
+    // A driver with no thread gets `Exited` too.
+    assert_eq!(
+        next(&mut c_events).await,
+        DriverEvent::Exited { code: Some(3) }
+    );
+    // `Exited` is the last event, and each call fails.
+    for events in [&mut a_events, &mut b_events, &mut c_events] {
+        assert!(
+            tokio::time::timeout(LIMIT, events.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        a.prompt(input("again")).await,
+        Err(DriverError::Exited { code: Some(3) })
+    ));
+    assert!(matches!(
+        c.start(&harness.config()).await,
+        Err(DriverError::Exited { code: Some(3) })
+    ));
+
+    // A new driver starts a new process and resumes the thread.
+    let (mut d, mut d_events) = harness.driver().await;
+    assert_eq!(harness.pids().len(), 2);
+    d.resume(&harness.config(), &a_session).await.unwrap();
+    assert!(matches!(
+        next(&mut d_events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert!(matches!(
+        next(&mut d_events).await,
+        DriverEvent::Usage { .. }
+    ));
+    let (_, _, got) = turn(&mut d, &mut d_events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    for driver in [&mut a, &mut b, &mut c, &mut d] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn resume_of_an_unknown_thread_returns_unknown_session() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events) = harness.driver().await;
+    let error = driver
+        .resume(&harness.config(), &SessionId::from("unknown-thread-1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriverError::UnknownSession(id) if id == "unknown-thread-1"),
+        "{error:?}"
+    );
+    assert!(events.try_recv().is_err());
+    // The driver can start a new thread after it.
+    driver.start(&harness.config()).await.unwrap();
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_server_removed_before_the_start_makes_the_driver_read_the_names_again() {
+    let harness = Harness::new(&[("FAKE_CODEX_MCP", "ghost")]).await;
+    let (mut driver, _events, _) = started(&harness).await;
+    assert_eq!(harness.requests("config/read").len(), 2);
+    assert_eq!(harness.requests("thread/start").len(), 2);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_turn_with_a_bus_tool_call_a_failed_turn_and_a_login_error() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+
+    let (_, _, got) = turn(&mut driver, &mut events, "tool").await;
+    let call = got
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::ToolCall { id, name, input } => {
+                Some((id.clone(), name.clone(), input.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(call.1, "mcp__room__send");
+    assert_eq!(call.2, json!({ "to": ["reviewer"], "body": "TOOL-BODY" }));
+    assert!(got.contains(&DriverEvent::ToolResult {
+        id: call.0,
+        ok: true,
+        summary: "seq 2".into(),
+    }));
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+
+    let (_, _, got) = turn(&mut driver, &mut events, "fail").await;
+    assert!(got.iter().any(|event| matches!(
+        event,
+        DriverEvent::Error {
+            kind: ErrorKind::Other,
+            recoverable: false,
+            ..
+        }
+    )));
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+
+    let (_, _, got) = turn(&mut driver, &mut events, "login").await;
+    assert!(got.iter().any(|event| matches!(
+        event,
+        DriverEvent::Error {
+            kind: ErrorKind::LoginNeeded,
+            recoverable: false,
+            ..
+        }
+    )));
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_malformed_line_and_a_line_over_the_limit_are_skipped() {
+    let options = CodexOptions {
+        max_line_bytes: 4096,
+        ..options()
+    };
+    let harness = Harness::with_options(&[], options).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (_, _, got) = turn(&mut driver, &mut events, "badline").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    let (_, _, got) = turn(&mut driver, &mut events, "longline").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    let text = text_of(&got);
+    assert!(text.starts_with("SECRET-REPLY"), "{text}");
+    assert!(!text.contains("xxxx"), "{text}");
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_parser_error_on_the_turn_end_fails_the_turn_and_the_next_turn_works() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (input, turn_id, got) = turn(&mut driver, &mut events, "parseerr").await;
+    assert!(got.iter().any(|event| matches!(
+        event,
+        DriverEvent::Error {
+            kind: ErrorKind::Other,
+            recoverable: false,
+            ..
+        }
+    )));
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Failed, vec![input])
+    );
+    let (_, _, got) = turn(&mut driver, &mut events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_server_request_gets_an_error_answer() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    // The fake ends the turn when it gets the answer.
+    let (_, _, got) = turn(&mut driver, &mut events, "request").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    let answer = harness
+        .stdin()
+        .into_iter()
+        .find(|line| line["id"] == "srv-1")
+        .unwrap();
+    assert_eq!(answer["error"]["code"], -32601);
+    assert!(answer.get("result").is_none());
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_silent_server_gives_a_timeout_for_each_request() {
+    let short = CodexOptions {
+        request_timeout: Duration::from_millis(300),
+        thread_timeout: Duration::from_millis(300),
+        ..options()
+    };
+    // No answer to `initialize`: `create` fails, and the process stops.
+    let harness =
+        Harness::with_options(&[("FAKE_CODEX_SILENT", "initialize")], short.clone()).await;
+    let (ctx, _events) = harness.context();
+    assert!(matches!(
+        harness.factory.create(ctx).await,
+        Err(DriverError::Timeout(_))
+    ));
+    harness.assert_clean().await;
+
+    for silent in [
+        "account/read",
+        "model/list",
+        "config/read",
+        "thread/start",
+        "mcpServerStatus/list",
+    ] {
+        let harness = Harness::with_options(&[("FAKE_CODEX_SILENT", silent)], short.clone()).await;
+        let (mut driver, mut events) = harness.driver().await;
+        let error = driver.start(&harness.config()).await.unwrap_err();
+        assert!(
+            matches!(error, DriverError::Timeout(_)),
+            "{silent}: {error:?}"
+        );
+        assert!(events.try_recv().is_err(), "{silent}");
+        if silent == "model/list" {
+            assert!(matches!(
+                driver.list_models().await,
+                Err(DriverError::Timeout(_))
+            ));
+        }
+        driver.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
+
+    let harness = Harness::with_options(&[("FAKE_CODEX_SILENT", "turn/start")], short).await;
+    let (mut driver, _events, _) = started(&harness).await;
+    assert!(matches!(
+        driver.prompt(input("hello")).await,
+        Err(DriverError::Timeout(_))
+    ));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() {
+    let harness = Harness::new(&[("FAKE_CODEX_SILENT", "thread/start")]).await;
+    let (mut driver, _events) = harness.driver().await;
+    let cfg = harness.config();
+    // The supervisor drops the future of `start` (its own time limit).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), driver.start(&cfg))
+            .await
+            .is_err()
+    );
+    assert_eq!(harness.requests("thread/start").len(), 1);
+    assert!(matches!(
+        driver.prompt(input("hello")).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(matches!(
+        driver.list_models().await,
+        Err(DriverError::Protocol(_))
+    ));
+    let pid = harness.pids()[0];
+    assert!(platform::facts(pid).is_some());
+    tokio::time::timeout(LIMIT, driver.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(platform::facts(pid).is_none());
+    harness.assert_clean().await;
+}
+
+#[tokio::test]
+async fn dropping_the_last_driver_stops_the_process() {
+    let harness = Harness::new(&[]).await;
+    let (a, mut a_events, _) = started(&harness).await;
+    let (b, _b_events, _) = started(&harness).await;
+    drop(a);
+    // A dropped driver sends no event.
+    assert!(
+        tokio::time::timeout(LIMIT, a_events.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(platform::facts(harness.pids()[0]).is_some());
+    drop(b);
+    harness.assert_clean().await;
+}
+
+/// Design 2.2 (PR #96): no event goes out after the drop of a driver returns,
+/// also on a runtime with more than one worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_goes_out_after_the_drop_of_a_driver_returns() {
+    for _ in 0..5 {
+        let harness = Harness::new(&[]).await;
+        let (mut keeper, _keeper_events, _) = started(&harness).await;
+        let (mut driver, mut events, _) = started(&harness).await;
+        driver.prompt(input("flood")).await.unwrap();
+        // Read some events while the forwarder sends, then drop the driver.
+        for _ in 0..50 {
+            next(&mut events).await;
+        }
+        drop(driver);
+        let queued = events.len();
+        let mut after = 0;
+        while let Some(_event) = tokio::time::timeout(LIMIT, events.recv()).await.unwrap() {
+            after += 1;
+        }
+        assert_eq!(after, queued, "an event went out after the drop returned");
+        keeper.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
+}
+
+#[tokio::test]
+async fn credential_state_reads_each_output_of_login_status() {
+    for (login, expected) in [
+        ("chatgpt", CredentialState::Subscription),
+        ("apikey", CredentialState::ApiKey),
+        ("none", CredentialState::LoginNeeded),
+        ("other", CredentialState::Unknown),
+    ] {
+        let harness = Harness::new(&[("FAKE_CODEX_LOGIN", login)]).await;
+        let state = harness
+            .factory
+            .credential_state(&fake_cli(), &harness.env)
+            .await;
+        assert_eq!(state, expected, "{login}");
+    }
+    // A CLI that does not answer in time, and a CLI that is missing.
+    let options = CodexOptions {
+        credential_timeout: Duration::from_millis(200),
+        ..options()
+    };
+    let harness = Harness::with_options(&[("FAKE_CODEX_LOGIN", "hang")], options).await;
+    let begin = Instant::now();
+    let state = harness
+        .factory
+        .credential_state(&fake_cli(), &harness.env)
+        .await;
+    assert_eq!(state, CredentialState::Unknown);
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    let state = harness
+        .factory
+        .credential_state(&harness.dir.path().join("no-such-cli"), &harness.env)
+        .await;
+    assert_eq!(state, CredentialState::Unknown);
+}
+
+/// The driver never writes the configuration of the user (PRD 12;
+/// `docs/drivers.md`, #9).
+#[test]
+fn no_source_line_writes_the_codex_configuration() {
+    let forbidden = [
+        ["config/value", "/write"].concat(),
+        ["config/batch", "Write"].concat(),
+    ];
+    let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut files = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (number, line) in text.lines().enumerate() {
+                    for needle in &forbidden {
+                        assert!(
+                            !line.contains(needle.as_str()),
+                            "{}:{}: {needle}",
+                            path.display(),
+                            number + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(files > 10);
+}

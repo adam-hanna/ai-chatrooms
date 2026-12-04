@@ -1,0 +1,357 @@
+#!/bin/sh
+# A fake `codex` CLI for the tests of the Codex driver (issue #67).
+#
+# It never connects to a vendor. `app-server` speaks the JSON-RPC lines of
+# `codex app-server` that the recordings in `tests/fixtures/codex-0.158.0/`
+# show: one JSON object on each line, in both directions, with no `jsonrpc`
+# member. `login status` prints the lines of `docs/drivers.md`, "Codex: login
+# state with no turn". Use printf, not a here-document.
+#
+# The test sets the scenario in the environment of the child:
+#
+#   FAKE_CODEX_DIR       A directory. The fake appends its pid to `pids` and
+#                        each line that it reads to `stdin.log`. Necessary.
+#   FAKE_CODEX_LOGIN     `login status`: chatgpt (default), apikey, none, hang,
+#                        other.
+#   FAKE_CODEX_ACCOUNT   `account/read`: chatgpt (default), apikey, none, other.
+#   FAKE_CODEX_SERVERS   The MCP server names of `config/read`, with spaces
+#                        between them. Default: "mail github".
+#   FAKE_CODEX_PROVIDER  `modelProvider` of an opened thread. Default: openai.
+#   FAKE_CODEX_MCP       ok (default); extra: `mail` is connected in
+#                        `mcpServerStatus/list`; extrastart: `mail` sends a
+#                        start status; nobus: the bus is not connected;
+#                        busfail: `thread/start` fails with the bus URL in the
+#                        error text; busstatus: the bus sends the start status
+#                        `failed`, with the bus URL in the error text; ghost:
+#                        the first `thread/start` fails with a removed server.
+#   FAKE_CODEX_SILENT    A method that gets no answer.
+#
+# The first word of the text of a turn selects what the turn does: plain
+# (each other word), tool, fail, login, hang, exit, badline, longline,
+# parseerr, request, flood (600 text deltas), pair (the turn waits) and pair2
+# (completes the two turns, with their events mixed).
+
+set -u
+dir=${FAKE_CODEX_DIR:?FAKE_CODEX_DIR is not set}
+
+case "${1:-}" in
+--version)
+	printf 'codex-cli 0.158.0\n'
+	exit 0
+	;;
+login)
+	case "${FAKE_CODEX_LOGIN:-chatgpt}" in
+	chatgpt)
+		printf 'Logged in using ChatGPT\n' >&2
+		exit 0
+		;;
+	apikey)
+		printf 'Logged in using an API key - sk-FAKE***00\n' >&2
+		exit 0
+		;;
+	none)
+		printf 'Not logged in\n' >&2
+		exit 1
+		;;
+	hang)
+		exec /bin/sleep 30
+		;;
+	*)
+		printf 'an output that the driver does not know\n' >&2
+		exit 0
+		;;
+	esac
+	;;
+app-server) ;;
+*)
+	printf 'error: unknown command\n' >&2
+	exit 2
+	;;
+esac
+
+printf '%s\n' "$$" >>"$dir/pids"
+
+account=${FAKE_CODEX_ACCOUNT:-chatgpt}
+servers=${FAKE_CODEX_SERVERS-mail github}
+provider=${FAKE_CODEX_PROVIDER:-openai}
+mcp=${FAKE_CODEX_MCP:-ok}
+silent=${FAKE_CODEX_SILENT:-}
+count=0
+ghost_done=
+pair_thread=
+pair_turn=
+wait_thread=
+wait_turn=
+
+send() {
+	printf '%s\n' "$1"
+}
+
+# The last string value of the key $2 in the line $1.
+field() {
+	printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"
+}
+
+account_read() {
+	case "$account" in
+	chatgpt)
+		acct='{"type":"chatgpt","email":"fake.person@example.com","planType":"PLAN"}'
+		auth=true
+		;;
+	apikey)
+		acct='{"type":"apiKey"}'
+		auth=true
+		;;
+	none)
+		acct=null
+		auth=true
+		;;
+	*)
+		acct=null
+		auth=false
+		;;
+	esac
+	send "{\"id\":$id,\"result\":{\"account\":$acct,\"requiresOpenaiAuth\":$auth,\"workspaceRouting\":null}}"
+	if [ "$account" = chatgpt ]; then
+		send '{"method":"account/updated","params":{"authMode":"chatgpt","planType":"PLAN"},"emittedAtMs":1}'
+	fi
+}
+
+model_list() {
+	cursor=$(field "$line" cursor)
+	efforts='[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"},{"reasoningEffort":"max"}]'
+	if [ -z "$cursor" ]; then
+		send "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"fake-model-a\",\"model\":\"fake-model-a\",\"displayName\":\"Fake A\",\"hidden\":false,\"isDefault\":true,\"supportedReasoningEfforts\":$efforts}],\"nextCursor\":\"1\"}}"
+	else
+		send "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"fake-model-b\",\"model\":\"fake-model-b\",\"displayName\":\"Fake B\",\"hidden\":false,\"isDefault\":false,\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"}]},{\"id\":\"fake-hidden\",\"model\":\"fake-hidden\",\"displayName\":\"Hidden\",\"hidden\":true,\"isDefault\":false,\"supportedReasoningEfforts\":$efforts}],\"nextCursor\":null}}"
+	fi
+}
+
+config_read() {
+	entries=
+	for name in $servers; do
+		if [ -n "$entries" ]; then
+			entries="$entries,"
+		fi
+		entries="$entries\"$name\":{\"command\":\"$name-mcp\",\"args\":[\"--token\",\"CONFIG-SECRET-$name\"]}"
+	done
+	send "{\"id\":$id,\"result\":{\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries},\"projects\":{\"/private/project-of-the-user\":{\"trust_level\":\"trusted\"}}},\"origins\":{},\"layers\":null}}"
+}
+
+server_status() {
+	send "{\"method\":\"mcpServer/startupStatus/updated\",\"params\":{\"threadId\":\"$thread\",\"name\":\"$1\",\"status\":\"$2\",\"error\":${3:-null},\"failureReason\":null},\"emittedAtMs\":1}"
+}
+
+thread_open() {
+	if [ "$1" = resume ]; then
+		thread=$(field "$line" threadId)
+		case "$thread" in
+		unknown*)
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no rollout found for thread id $thread\"}}"
+			return
+			;;
+		esac
+	else
+		count=$((count + 1))
+		thread="thread-$$-$count"
+	fi
+	case "$mcp" in
+	busfail)
+		url=$(field "$line" url)
+		send "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: room: handshake with $url failed\"}}"
+		return
+		;;
+	ghost)
+		if [ -z "$ghost_done" ]; then
+			ghost_done=1
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.ghost\"}}"
+			return
+		fi
+		;;
+	esac
+	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+	send "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"$thread\"}},\"emittedAtMs\":1}"
+	server_status room starting
+	if [ "$mcp" = busstatus ]; then
+		url=$(field "$line" url)
+		server_status room failed "\"handshake with $url failed\""
+	else
+		server_status room ready
+	fi
+	if [ "$mcp" = extrastart ]; then
+		server_status mail starting
+	fi
+	if [ "$1" = resume ]; then
+		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
+	fi
+}
+
+mcp_list() {
+	thread=$(field "$line" threadId)
+	bus=connected
+	if [ "$mcp" = nobus ]; then
+		bus=failed
+	fi
+	data="{\"name\":\"room\",\"runtimeStatus\":\"$bus\",\"httpOrigin\":\"http://127.0.0.1:1\",\"tools\":{}}"
+	for name in $servers; do
+		if [ "$name" = room ]; then
+			continue
+		fi
+		status=disabled
+		if [ "$mcp" = extra ] && [ "$name" = mail ]; then
+			status=connected
+		fi
+		data="$data,{\"name\":\"$name\",\"runtimeStatus\":\"$status\",\"tools\":{}}"
+	done
+	send "{\"id\":$id,\"result\":{\"data\":[$data],\"nextCursor\":null}}"
+}
+
+started() {
+	send "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"inProgress\",\"error\":null}},\"emittedAtMs\":1}"
+}
+
+delta() {
+	send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$2\",\"itemId\":\"msg-$2\",\"delta\":\"$3\"},\"emittedAtMs\":1}"
+}
+
+usage() {
+	send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$2\",\"tokenUsage\":{\"total\":{\"totalTokens\":2000,\"inputTokens\":1800,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1500,\"inputTokens\":1400,\"cachedInputTokens\":0,\"outputTokens\":100,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
+}
+
+error_note() {
+	send "{\"method\":\"error\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$2\",\"willRetry\":$3,\"error\":{\"message\":\"$4\",\"codexErrorInfo\":$5,\"additionalDetails\":null}},\"emittedAtMs\":1}"
+}
+
+completed() {
+	send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"$3\",\"error\":$4}},\"emittedAtMs\":1}"
+}
+
+plain_turn() {
+	started "$thread" "$turn"
+	delta "$thread" "$turn" "SECRET-REPLY "
+	delta "$thread" "$turn" "of $thread"
+	usage "$thread" "$turn"
+	completed "$thread" "$turn" completed null
+}
+
+turn_start() {
+	thread=$(field "$line" threadId)
+	text=$(field "$line" text)
+	count=$((count + 1))
+	turn="turn-$$-$count"
+	send "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"inProgress\",\"error\":null}}}"
+	case "${text%% *}" in
+	tool)
+		started "$thread" "$turn"
+		send "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"mcpToolCall\",\"id\":\"call-$turn\",\"server\":\"room\",\"tool\":\"send\",\"status\":\"inProgress\",\"arguments\":{\"to\":[\"reviewer\"],\"body\":\"TOOL-BODY\"},\"result\":null,\"error\":null},\"threadId\":\"$thread\",\"turnId\":\"$turn\"},\"emittedAtMs\":1}"
+		send "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"mcpToolCall\",\"id\":\"call-$turn\",\"server\":\"room\",\"tool\":\"send\",\"status\":\"completed\",\"arguments\":{\"to\":[\"reviewer\"],\"body\":\"TOOL-BODY\"},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"seq 2\"}]},\"error\":null},\"threadId\":\"$thread\",\"turnId\":\"$turn\"},\"emittedAtMs\":1}"
+		delta "$thread" "$turn" "sent"
+		completed "$thread" "$turn" completed null
+		;;
+	fail)
+		started "$thread" "$turn"
+		error_note "$thread" "$turn" false "the model failed" '"other"'
+		completed "$thread" "$turn" failed '{"message":"the model failed","codexErrorInfo":"other","additionalDetails":null}'
+		;;
+	login)
+		started "$thread" "$turn"
+		error_note "$thread" "$turn" true "Reconnecting... 1/5" '{"responseStreamDisconnected":{"httpStatusCode":401}}'
+		error_note "$thread" "$turn" false "unexpected status 401 Unauthorized" '{"httpConnectionFailed":{"httpStatusCode":401}}'
+		completed "$thread" "$turn" failed '{"message":"unexpected status 401 Unauthorized","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}},"additionalDetails":null}'
+		;;
+	hang)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "working"
+		;;
+	exit)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "partial"
+		exit 3
+		;;
+	badline)
+		send 'this line is not JSON {'
+		send '{"id":"not-a-client-id","result":{}}'
+		send '[1,2,3]'
+		plain_turn
+		;;
+	longline)
+		pad=$(printf '%6000s' '' | tr ' ' x)
+		delta "$thread" "$turn" "$pad"
+		plain_turn
+		;;
+	parseerr)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "before"
+		completed "$thread" "$turn" weird null
+		;;
+	request)
+		started "$thread" "$turn"
+		wait_thread=$thread
+		wait_turn=$turn
+		send "{\"id\":\"srv-1\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"questions\":[]}}"
+		;;
+	flood)
+		started "$thread" "$turn"
+		i=0
+		while [ "$i" -lt 600 ]; do
+			delta "$thread" "$turn" "d$i "
+			i=$((i + 1))
+		done
+		completed "$thread" "$turn" completed null
+		;;
+	pair)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "alpha-1 "
+		pair_thread=$thread
+		pair_turn=$turn
+		;;
+	pair2)
+		started "$thread" "$turn"
+		delta "$pair_thread" "$pair_turn" "alpha-2"
+		delta "$thread" "$turn" "beta-1 "
+		completed "$pair_thread" "$pair_turn" completed null
+		delta "$thread" "$turn" "beta-2"
+		completed "$thread" "$turn" completed null
+		;;
+	*)
+		plain_turn
+		;;
+	esac
+}
+
+while IFS= read -r line; do
+	printf '%s\n' "$line" >>"$dir/stdin.log"
+	case "$line" in
+	*'"srv-1"'*)
+		completed "$wait_thread" "$wait_turn" completed null
+		continue
+		;;
+	esac
+	id=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),"method".*/\1/p')
+	method=$(printf '%s\n' "$line" | sed -n 's/^{\("id":[0-9][0-9]*,\)\{0,1\}"method":"\([^"]*\)".*/\2/p')
+	if [ -n "$silent" ] && [ "$method" = "$silent" ]; then
+		continue
+	fi
+	case "$method" in
+	initialize)
+		send "{\"id\":$id,\"result\":{\"userAgent\":\"fake/0.158.0\",\"codexHome\":\"/fake/.codex\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}"
+		send '{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1}'
+		;;
+	initialized) ;;
+	account/read) account_read ;;
+	model/list) model_list ;;
+	config/read) config_read ;;
+	thread/start) thread_open start ;;
+	thread/resume) thread_open resume ;;
+	mcpServerStatus/list) mcp_list ;;
+	turn/start) turn_start ;;
+	turn/interrupt)
+		send "{\"id\":$id,\"result\":{}}"
+		;;
+	"") ;;
+	*)
+		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"unknown method\"}}"
+		;;
+	esac
+done
+exit 0
