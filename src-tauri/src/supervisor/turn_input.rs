@@ -120,16 +120,21 @@ pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
 
 /// The text that the redacted copy puts in place of the marker. When the turn
 /// input already holds it (a body, a name or a role can), the copy uses
-/// `MARKER-1`, `MARKER-2`, and so on: the first of these that the input does
-/// not hold. The first line of the copy names it (`[marker MARKER-1]`).
+/// `MARKER-1X`, `MARKER-2X`, and so on: the first of these that the input does
+/// not hold. The first line of the copy names it (`[marker MARKER-1X]`). Each
+/// placeholder starts and ends with a character that is not a hex digit.
 pub const REDACTED_MARKER: &str = "MARKER";
 
 /// The redacted copy of a turn input, for `turns.input` and for each log
 /// (design 4.2). Use it with the marker that rendered `turn_input`.
 ///
 /// It replaces each occurrence of `marker` in the text, also each copy in a
-/// grown marker and in a body, so no part of the marker stays. It cannot fail
-/// open: with a text that does not hold the marker, the result is the text.
+/// grown marker and in a body. The copy holds no occurrence of `marker`:
+/// `str::replace` leaves none in the text between two replacements, and a new
+/// occurrence would need a run of 32 lowercase hex digits that goes through a
+/// placeholder. In a placeholder only the digits of `N` are lowercase hex, and
+/// they stand between `-` and `X`. With a text that does not hold the marker,
+/// the result is the text.
 ///
 /// The placeholder is a text that `turn_input` does not hold (see
 /// [`REDACTED_MARKER`]), so the copy is unambiguous: each occurrence of the
@@ -163,13 +168,13 @@ pub fn redact_marker(turn_input: &str) -> String {
     turn_input.replace(base, &placeholder)
 }
 
-/// [`REDACTED_MARKER`], or the first `MARKER-N` that `text` does not hold.
+/// [`REDACTED_MARKER`], or the first `MARKER-NX` that `text` does not hold.
 fn placeholder_for(text: &str) -> String {
     let mut placeholder = REDACTED_MARKER.to_owned();
     let mut n = 0u64;
     while text.contains(placeholder.as_str()) {
         n += 1;
-        placeholder = format!("{REDACTED_MARKER}-{n}");
+        placeholder = format!("{REDACTED_MARKER}-{n}X");
     }
     placeholder
 }
@@ -868,9 +873,31 @@ mod tests {
             &m,
         );
         let redacted = redact_marker_with(&text, &m);
-        assert!(redacted.starts_with("[marker MARKER-2] "), "{redacted}");
-        assert!(redacted.contains(&format!(">>>\n{body}\n<<<MARKER-2 end #1>>>")));
-        assert_eq!(redacted.replace("MARKER-2", m.as_str()), text);
+        assert!(redacted.starts_with("[marker MARKER-1X] "), "{redacted}");
+        assert!(redacted.contains(&format!(">>>\n{body}\n<<<MARKER-1X end #1>>>")));
+        assert_eq!(redacted.replace("MARKER-1X", m.as_str()), text);
+    }
+
+    #[test]
+    fn a_placeholder_cannot_join_a_tail_of_the_marker() {
+        // P3-1 of the review of #130: with a placeholder that ends in a digit,
+        // the digit and a tail of the marker made the marker again.
+        let m = TurnMarker::from_bytes([
+            0x1c, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+            0xab, 0xab,
+        ]);
+        let hex = m.as_str();
+        for text in [
+            format!("MARKER {hex}{}", &hex[1..]),
+            format!("MARKER MARKER-1X {hex}{}", &hex[1..]),
+            format!("MARKER {}{hex}", "1".repeat(40)),
+        ] {
+            let redacted = redact_marker_with(&text, &m);
+            assert!(!redacted.contains(hex), "{redacted}");
+        }
+        let ones = TurnMarker::from_bytes([0x11; MARKER_BYTES]);
+        let text = format!("MARKER {}", "1".repeat(100));
+        assert!(!redact_marker_with(&text, &ones).contains(ones.as_str()));
     }
 
     #[test]
@@ -1059,6 +1086,7 @@ mod tests {
             Just(" (the human)".to_owned()),
             Just("MARKER".to_owned()),
             Just("MARKER-1".to_owned()),
+            Just("MARKER-1X".to_owned()),
             Just(", reply to #3".to_owned()),
             Just(FOOTER.to_owned()),
             "[0-9a-f]{1,40}",
