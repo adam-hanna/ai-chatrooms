@@ -3,6 +3,7 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomState } from "../../bindings/RoomState";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
 import type { RoomCache } from "../../state/reducer";
@@ -130,7 +131,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           <div className="notice notice-error" role="alert">
             <span>
               The room could not be read again, so some changes can be missing:{" "}
-              {props.roomError.message}
+              {errorText(props.roomError)}
             </span>{" "}
             <button type="button" onClick={() => void props.onReload()}>
               Read again
@@ -144,7 +145,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         )}
         {props.messagesError !== null && (
           <div className="notice notice-error" role="alert">
-            <span>Some messages could not be read: {props.messagesError.message}</span>{" "}
+            <span>Some messages could not be read: {errorText(props.messagesError)}</span>{" "}
             <button type="button" onClick={() => void props.onReload()}>
               Read again
             </button>
@@ -160,7 +161,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
       <aside className="room-members" aria-label="Members">
         {props.providersError !== null && (
           <div className="notice notice-error" role="alert">
-            <span>The providers could not be read: {props.providersError.message}</span>{" "}
+            <span>The providers could not be read: {errorText(props.providersError)}</span>{" "}
             <button type="button" onClick={() => void props.onReload()}>
               Try again
             </button>

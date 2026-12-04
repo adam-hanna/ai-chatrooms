@@ -10,6 +10,7 @@ import {
 } from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
 import {
@@ -21,7 +22,6 @@ import {
   modelLabel,
   ROLE_LIMIT,
   routeLabel,
-  shortenHomePaths,
   stateLabel,
   stateTone,
 } from "./memberText";
@@ -145,7 +145,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
       {member.state === "error" && (
         <MemberErrorPart
           // A new error starts a new part: no old "Retry failed" text stays.
-          key={`${error?.kind ?? ""}\u0000${error?.message ?? ""}`}
+          key={`${error?.kind ?? ""}\u0000${error === null ? "" : errorText(error)}`}
           member={member}
           provider={provider}
           onRetry={props.onRetry}
@@ -197,10 +197,11 @@ function MemberErrorPart(props: {
   const waiting = waitingOn !== null && waitingOn === member;
   const busy = pending || waiting;
   const error = member.error;
+  const text = error === null ? "" : errorText(error);
   const message =
-    error === null || error.message.trim().length === 0
+    text.trim().length === 0
       ? "The agent stopped with an error."
-      : firstChars(shortenHomePaths(error.message), ERROR_TEXT_LIMIT);
+      : firstChars(text, ERROR_TEXT_LIMIT);
   const kind = error?.kind ?? "other";
   const loginCommand = kind === "login_needed" ? (provider?.loginCommand.trim() ?? "") : "";
 
@@ -240,7 +241,7 @@ function MemberErrorPart(props: {
       // reply), the result is on the screen: do not wait for another value.
       setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
-      setFailure(firstChars(shortenHomePaths(toCoreError(reason).message), ERROR_TEXT_LIMIT));
+      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;
       setPending(false);
