@@ -812,6 +812,8 @@ impl ProcessManager {
     pub fn install_exit_hooks(self: &Arc<Self>);
     /// For the panic hook: no async code, no database write.
     pub fn stop_all_blocking(&self, grace: Duration);
+    /// The pid of the watchdog that runs now (#68: tests and live tests).
+    pub fn watchdog_pid(&self) -> Option<u32>;
 }
 
 // process/platform.rs
@@ -831,6 +833,11 @@ pub fn new_session(command: &mut tokio::process::Command);  // setsid in the chi
 pub fn account_shell() -> Option<PathBuf>;                  // getpwuid_r, for cli_env (section 6)
 pub fn new_process_group(command: &mut tokio::process::Command); // a new group, no new session
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32>;
+// Added by #68:
+pub fn started_at_unix_us(started_at_us: i64) -> Option<i64>; // the start time on the wall clock
+pub fn is_own_process_group(pgid: u32) -> bool;
+pub fn ensure_close_on_exec(fd: impl AsFd) -> io::Result<()>;
+pub fn exit_signal_pipe() -> io::Result<File>;  // handlers for SIGTERM, SIGINT, SIGHUP
 
 // process/stop.rs: the one stop procedure. Blocking, with no allocation of a runtime.
 pub struct StopTarget {
@@ -854,7 +861,9 @@ pub enum WatchdogEntry {            // one JSON line each, on the stdin of the w
 impl WatchdogLink {
     pub fn start(app_executable: &Path) -> Result<Self, ProcessError>;
     pub fn send(&self, entry: &WatchdogEntry);
+    pub fn pid(&self) -> Option<u32>;   // added by #68
 }
+pub fn read_entries(reader: impl BufRead) -> BTreeMap<String, StopTarget>; // the loop of the watchdog
 
 // process/sweep.rs
 pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
@@ -887,6 +896,19 @@ pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
 4. `Gone`: kill each live process whose group is the recorded group and whose start time is not after the last heartbeat.
 5. In each case, kill each recorded descendant that passes its own check.
 6. Write `ended_at` with the reason `swept`.
+
+**Decisions of #68.** These rules complete the contract above:
+
+- **The panic hook and a panic that the core survives.** A panic in a tokio task ends only that task: tokio catches it, and the core continues. A panic on a thread that is not the main thread ends only that thread. Thus the panic hook stops the agents only for a panic that ends the process: a panic on the main thread (the thread with the name `main`, which runs the Tauri event loop), or any panic when the build has `panic = "abort"`. For another panic the hook only calls the earlier hook, which prints the message. The test `a_panic_in_a_tokio_task_does_not_stop_the_agents` shows it. A task that owns a `ChildControl` and panics drops it, and the drop stops that one child (below).
+- **The signal handlers.** `install_exit_hooks` installs a handler for `SIGTERM`, `SIGINT` and `SIGHUP` that writes the signal number to a pipe (`platform::exit_signal_pipe`). A thread of its own reads the pipe, runs `stop_all_blocking(QUIT_GRACE)` for each registered manager and exits with the code `128 + signal`. It needs no async runtime, so it works also when each worker thread is blocked. It writes no row: the next sweep closes the rows (reason `swept`). The hooks are global to the process and are installed one time. Call `install_exit_hooks` after any other code that sets a panic hook. #74 decides if the Tauri core wants a different end after the stop (for example `AppHandle::exit`).
+- **A dropped `ChildControl`.** When the control is dropped while its child lives, the drop runs `stop_tree` with `Graceful::No` and writes `ended_at` (reason `stopped`) in a task. A child that already exited gets no signal: the control keeps the exit status after the first `wait`, and `stop` then returns it with no signal.
+- **The record of descendants.** A recorded descendant stays in the list while it passes its check, also when it leaves the tree (its parent died). The list goes to the row and to the watchdog only when it changed.
+- **The start.** A failed start closes its marker row (reason `exited`). When the `started` row cannot be written, `spawn` stops the child and returns `ProcessError::Store`: no agent runs without a record. The watchdog gets `Started` before the `started` row is written.
+- **The pipe of the watchdog.** macOS has no `pipe2`. The standard library makes a pipe and sets close-on-exec in a second call, so a spawn on another thread between the two calls gets a copy of the write end. Each spawn of the manager and of the watchdog holds one lock (`watchdog::spawn_lock`). After the start, `ensure_close_on_exec` checks the write end. The short commands of `cli_env` do not hold the lock: a copy in one of them delays the end of file only until its time limit.
+- **A watchdog that dies before the core.** The link waits for the watchdog on a thread. When it exits while the link lives, the thread starts a new one (after 100 ms, doubled after each failure, at most 10 s) and sends it a `Started` entry for each open entry. The link keeps a copy of the open entries for this. A drop of the link closes the pipe: the watchdog then stops each open entry and exits.
+- **The sweep.** The sweep never touches a row of its own manager, and a spawn waits while the sweep runs. The manager reads the last heartbeat one time, before its own first heartbeat, and the sweep uses that value. Step 4 runs only when the recorded process led the recorded group, a heartbeat exists, and the group is not the group of the core. It compares the start time on the wall clock (`platform::started_at_unix_us`; on Linux the boot time comes from `/proc/uptime`, with a precision of 10 ms) with the heartbeat. A process of the group that started after the last heartbeat and that the recorder did not record (it started less than 2 s before the crash) is not found.
+- **`StopReport::killed`** counts each live process that got `SIGKILL` in step 3 (each member of the group, counted before `killpg`) or in step 4, one time each.
+- **The tests.** `tests/process_cleanup.rs` has `harness = false`: the binary is also the stand-in agent and the parent core, and it runs the real app binary as the watchdog (`CARGO_BIN_EXE_ai-chatrooms`).
 
 The driver gives the graceful step its best chance: the Codex driver closes stdin before `stop`, and each driver sets `ChildSpec.graceful`. Wave 0 ships `ProcessManager` with a plain body (a new process group, `kill_on_drop`, the stop procedure in `stop` and `stop_all`, no record, no watchdog, no exit hooks, an empty sweep). Because `signal_group` needs `facts` and `check`, wave 0 also ports each function of `platform.rs` and a plain `stop_tree` from spike #18. The issue "Process cleanup" replaces the body. The spike did not test these points, so they are acceptance tests of that issue: the panic hook and the signal handlers on a tokio runtime, a Tauri core, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. The Linux code of `platform.rs` must compile. It was never built or run on Linux.
 

@@ -6,11 +6,22 @@
 //! `unsafe` block has `#[allow(unsafe_code)]`.
 //!
 //! macOS reads the facts with `proc_pidinfo` (spike #18, tested). Linux reads
-//! `/proc`. The Linux code must compile, but nobody ran it.
+//! `/proc`. Linux is not a release target. CI builds the Linux code and runs
+//! the tests of `tests/process_cleanup.rs` on it (issue #68).
 //!
 //! Wave 0 (#56) ports the tested functions of spike #18, because
 //! `signal_group` needs `facts` and `check`, and `cli_env` needs
-//! `new_session` and `signal_group`. Issue #68 owns this file and its tests.
+//! `new_session` and `signal_group`. Issue #68 adds the helpers of the
+//! watchdog, the sweep and the exit hooks: [`started_at_unix_us`],
+//! [`is_own_process_group`], [`ensure_close_on_exec`] and
+//! [`exit_signal_pipe`].
+//!
+//! Safety rule of this file: no function sends a signal to a pid or a group
+//! that did not pass the identity check directly before. No function sends a
+//! signal to pid 0, pid 1, the core itself or the process group of the core.
+
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -333,6 +344,189 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
+/// The start time of [`ProcessFacts::started_at_us`] as microseconds since
+/// the Unix epoch, for a comparison with a wall-clock time such as the
+/// heartbeat. macOS gives the start time on this clock already.
+#[cfg(target_os = "macos")]
+pub fn started_at_unix_us(started_at_us: i64) -> Option<i64> {
+    Some(started_at_us)
+}
+
+/// The start time of [`ProcessFacts::started_at_us`] as microseconds since
+/// the Unix epoch, for a comparison with a wall-clock time such as the
+/// heartbeat. Linux gives the start time from the boot of the machine: add
+/// the boot time, which is the time now less the uptime of `/proc/uptime`
+/// (precision 10 ms; `btime` of `/proc/stat` has only seconds). `None` when
+/// `/proc/uptime` cannot be read.
+#[cfg(target_os = "linux")]
+pub fn started_at_unix_us(started_at_us: i64) -> Option<i64> {
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let (seconds, fraction) = uptime.split_whitespace().next()?.split_once('.')?;
+    let seconds: i64 = seconds.parse().ok()?;
+    // The fraction as microseconds: "67" is 670000.
+    let digits: String = fraction
+        .chars()
+        .chain(std::iter::repeat('0'))
+        .take(6)
+        .collect();
+    let fraction: i64 = digits.parse().ok()?;
+    let uptime_us = seconds.checked_mul(1_000_000)?.checked_add(fraction)?;
+    let now_us = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_micros(),
+    )
+    .ok()?;
+    now_us.checked_sub(uptime_us)?.checked_add(started_at_us)
+}
+
+/// Tells if `pgid` is the process group of the core itself. The sweep never
+/// signals a member of that group.
+pub fn is_own_process_group(pgid: u32) -> bool {
+    own_pid_and_group().1 == pgid
+}
+
+/// Sets close-on-exec on the descriptor if it is not set, so that no child
+/// that starts later gets a copy. The standard library sets it on each pipe
+/// that it makes. This is a check that does not depend on that.
+///
+/// # Errors
+///
+/// Returns the error of `fcntl`.
+#[allow(unsafe_code)]
+pub fn ensure_close_on_exec(fd: impl AsFd) -> std::io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    // SAFETY: `fcntl` on a descriptor that `fd` borrows, so it is open.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The signals that make the core stop its children and exit.
+const EXIT_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// The write end of the pipe of [`exit_signal_pipe`], or -1.
+static EXIT_SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// The location of `errno` of the current thread.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__error` has no precondition.
+    unsafe { libc::__error() }
+}
+
+/// The location of `errno` of the current thread.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` has no precondition.
+    unsafe { libc::__errno_location() }
+}
+
+/// The signal handler of [`exit_signal_pipe`]. It only writes the signal
+/// number to the pipe. `write` is async-signal-safe. The handler keeps the
+/// `errno` of the thread that it interrupts.
+#[allow(unsafe_code)]
+extern "C" fn on_exit_signal(signal: libc::c_int) {
+    let fd = EXIT_SIGNAL_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    let byte = u8::try_from(signal).unwrap_or(0);
+    let errno = errno_location();
+    // SAFETY: `errno` points to the `errno` of this thread. The buffer is one
+    // byte that lives on the stack. The write end is non-blocking: when the
+    // pipe is full, the byte is lost, and an earlier byte is still unread.
+    unsafe {
+        let saved = *errno;
+        libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        *errno = saved;
+    }
+}
+
+/// Sets close-on-exec, and `O_NONBLOCK` if `nonblocking`, on `fd`.
+#[allow(unsafe_code)]
+fn set_pipe_flags(fd: &OwnedFd, nonblocking: bool) -> std::io::Result<()> {
+    ensure_close_on_exec(fd)?;
+    if nonblocking {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `fcntl` on an open descriptor that `fd` owns.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        // SAFETY: as above.
+        if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Installs a handler for `SIGTERM`, `SIGINT` and `SIGHUP`, and returns the
+/// read end of a pipe. For each signal, the handler writes one byte with the
+/// signal number to the pipe. The caller reads the pipe on a thread of its
+/// own, so that the stop needs no async runtime and no code runs in the
+/// signal handler itself. After this call these signals no longer end the
+/// process: the reader must end it.
+///
+/// It works one time for each process.
+///
+/// # Errors
+///
+/// Returns an error when the pipe or a handler cannot be made, or
+/// `AlreadyExists` on a second call.
+#[allow(unsafe_code)]
+pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
+    let mut fds: [libc::c_int; 2] = [-1, -1];
+    // SAFETY: `fds` has room for the two descriptors.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe` returned two new descriptors that nothing else owns.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_pipe_flags(&read, false)?;
+    set_pipe_flags(&write, true)?;
+    let raw_write = write.as_raw_fd();
+    if EXIT_SIGNAL_FD
+        .compare_exchange(-1, raw_write, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "the exit signal pipe exists",
+        ));
+    }
+    // The write end lives until the process ends: the handler can run at
+    // any time.
+    let _ = write.into_raw_fd();
+    for signal in EXIT_SIGNALS {
+        // SAFETY: `sigaction` is plain data, so all zero bytes are a valid
+        // value.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_exit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: each pointer is valid for the call. The handler is
+        // async-signal-safe.
+        let installed = unsafe {
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(signal, &raw const action, std::ptr::null_mut())
+        };
+        if installed != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(std::fs::File::from(read))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -365,6 +559,38 @@ mod tests {
             started_at_us: 1,
         };
         assert_eq!(check(&no_process), IdentityCheck::Gone);
+    }
+
+    #[test]
+    fn the_start_time_on_the_wall_clock_is_in_the_past_hour() {
+        let me = facts(std::process::id()).unwrap();
+        let start = started_at_unix_us(me.started_at_us).unwrap();
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap();
+        // Linux: the precision of `/proc/uptime` and of a clock tick.
+        assert!(start <= now + 50_000, "{start} {now}");
+        assert!(start > now - 3_600_000_000, "{start} {now}");
+    }
+
+    #[test]
+    fn the_group_of_the_core_is_its_own() {
+        assert!(is_own_process_group(own_pid_and_group().1));
+        assert!(!is_own_process_group(0));
+    }
+
+    #[test]
+    fn a_new_pipe_end_gets_close_on_exec() {
+        let (read, _write) = std::io::pipe().unwrap();
+        ensure_close_on_exec(&read).unwrap();
+        // SAFETY: `fcntl` reads the flags of a descriptor that `read` owns.
+        #[allow(unsafe_code)]
+        let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
     }
 
     #[test]
