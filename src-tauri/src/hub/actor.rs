@@ -398,11 +398,7 @@ impl Hub {
             .collect::<Result<Vec<&Member>, HubError>>()?;
         // The human gets no delivery. `to_human` tells the sender that the
         // human got the message (`docs/design.md`, section 5.2).
-        // TODO(#93): use `CheckedDraft::to_human()` when it is on `develop`.
-        let to_human = checked
-            .addressees()
-            .iter()
-            .any(|addressee| addressee.kind == MemberKind::Human);
+        let to_human = checked.to_human();
         let mut pending = if recipients.is_empty() {
             HashMap::new()
         } else {
