@@ -1,4 +1,1695 @@
 //! The member actor: it owns the driver of one member, runs the state machine
-//! and does its effects (`docs/design.md`, sections 4.2 and 4.3).
+//! and does its effects (`docs/design.md`, sections 4.2 and 4.3; PRD 8.1, 8.2,
+//! 8.6).
 //!
-//! Stub of wave 0 (#56). Issue #72 writes it.
+//! One actor runs for each agent member. It is the only code that calls the
+//! driver of its member, and its member runs one turn at a time.
+//!
+//! # The loop
+//!
+//! The loop is a `select!` over the inbox, the driver events, the pending
+//! driver call and the timers. Each input goes to [`step`]. The actor does the
+//! effects of one step in order, and gives the next input only after the last
+//! effect of the step:
+//!
+//! - A **driver call** (`Start`, `Resume`, `PromptFirstTurn`, `Prompt`)
+//!   becomes the pending call. Its result is a later input. While it is
+//!   pending, the actor reads the driver events and handles `Shutdown`
+//!   (design 2.2). Each call has a time limit ([`Limits`]). A call that does
+//!   not return in its limit is dropped and gives `DriverError::Timeout`.
+//! - A **hub or store effect** is awaited in the step. A claim is never
+//!   dropped while it runs: it has no time limit, because the hub always
+//!   answers or stops (design 4.2, "Who returns a claimed input"). A failure
+//!   comes back as `Input::EffectFailed` after a backoff delay (1 s, doubled
+//!   after each failure in a row of that effect, at most 30 s, reset after a
+//!   success). The actor handles other inputs while it waits.
+//! - `DropDriver` and `ShutdownDriver` drop a pending call first, then call
+//!   `shutdown` with a limit while they drain the events, then revoke the bus
+//!   token, then drop the driver.
+//!
+//! # Signals
+//!
+//! `Wake` and `Retry` are level-triggered: the manager sets a flag in
+//! [`Signals`] and then puts the command in the inbox with `try_send`. The
+//! actor reads both flags at each `Wake` or `Retry` that it takes from the
+//! inbox. A `try_send` fails with "full" only when the inbox holds commands
+//! that the actor has not taken yet. The flag was set before that failure, so
+//! the actor reads it at the next of those commands. Thus a full inbox loses
+//! no signal, and a burst of wakes gives one claim.
+//!
+//! # The transcript and the UI (design 4.3)
+//!
+//! The actor joins text deltas into one `text` row of `turn_events`, and
+//! writes it when a different event arrives or the turn ends. `ToolCall`,
+//! `ToolResult` and `Error` are one row each. The payloads are JSON objects:
+//! `{"text"}`, `{"id", "name", "input"}`, `{"id", "ok", "summary"}` and
+//! `{"message", "kind", "recoverable"}`. The last `Usage` of a turn goes to
+//! its `turns` row at `EndTurn`. A `Usage` after `EndTurn` is not stored:
+//! the store keeps the first end of a turn. A late `ToolResult` gets a row in
+//! the turn of its `ToolCall`. `UiEvent::Activity` joins text deltas for at
+//! most 50 ms, and the activity of one member goes out in order.
+//!
+//! # Logs
+//!
+//! No message body, tool input, turn input or marker is logged above debug
+//! level. `Effect` and `Input` values are never logged with `{:?}`: they hold
+//! bodies.
+//!
+//! Provider names stay out of this file. The actor never reads a provider ID
+//! to make a decision.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::MemberCommand;
+use super::card::{first_turn_text, render_instructions};
+use super::machine::{Effect, Input, Machine, TranscriptItem, step};
+use super::turn_input::{TurnMarker, render_turn_input};
+use crate::bus_mcp::{BusEndpoints, MemberRef};
+use crate::cli_env::{AgentEnv, ProviderError, ProviderService, ReadyProvider};
+use crate::drivers::{
+    AgentDriver, BusUrl, DriverContext, DriverError, DriverEvent, EVENT_CHANNEL_CAPACITY,
+    ErrorKind, LaunchConfig, TurnInput,
+};
+use crate::events::{EventSink, UiEvent};
+use crate::hub::HubHandle;
+use crate::model::{
+    ActivityEvent, ActivityKind, InputId, Member, MemberError, MemberErrorKind, MemberId,
+    MemberKind, MemberState, MemberStatus, PermissionPreset, ProviderId, Room, SessionId,
+    SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger,
+};
+use crate::process::{ProcessError, ProcessSpawner};
+use crate::state::CoreToken;
+use crate::store::{NewTurn, SessionRow, Store, StoreError, SupervisorStore, TurnUsage};
+
+/// The time limit of `start` and `resume`, with the readiness check and the
+/// creation of the driver before them.
+pub const START_LIMIT: Duration = Duration::from_secs(60);
+/// The time limit of `prompt`.
+pub const PROMPT_LIMIT: Duration = Duration::from_secs(30);
+/// The time limit of `shutdown` of a driver.
+pub const DRIVER_SHUTDOWN_LIMIT: Duration = Duration::from_secs(4);
+/// The time limit of the shutdown of all member actors, in the manager.
+pub const SHUTDOWN_LIMIT: Duration = Duration::from_millis(4500);
+/// The first backoff delay of a failed hub or store effect.
+pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+/// The longest backoff delay.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// The longest time that `UiEvent::Activity` joins text deltas.
+pub const ACTIVITY_JOIN: Duration = Duration::from_millis(50);
+
+/// The text that the `turns` row holds in place of the marker of a turn
+/// input. A Full auto agent can read the database file, so the marker of a
+/// turn input must not be readable from it.
+pub const STORED_MARKER: &str = "<marker>";
+
+/// The number of turns whose transcript state the actor keeps, for late
+/// events.
+const TURN_LOGS: usize = 8;
+/// The number of tool names that the actor keeps for the activity of a late
+/// `ToolResult`.
+const TOOL_NAMES: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Clock
+// ---------------------------------------------------------------------------
+
+/// A future of a clock.
+pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The time source of the supervisor. Each time limit, backoff delay and
+/// activity delay uses it, so that a test controls the time with no sleep
+/// ([`ManualClock`]). The app uses [`TokioClock`].
+pub trait Clock: Send + Sync {
+    /// The time since the start of the clock.
+    fn now(&self) -> Duration;
+    /// Ends when [`Clock::now`] reaches `deadline`.
+    fn sleep_until(&self, deadline: Duration) -> Sleep;
+}
+
+/// The clock of the app: tokio time.
+#[derive(Debug, Clone, Copy)]
+pub struct TokioClock {
+    start: tokio::time::Instant,
+}
+
+impl TokioClock {
+    /// A clock that starts now.
+    pub fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for TokioClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for TokioClock {
+    fn now(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn sleep_until(&self, deadline: Duration) -> Sleep {
+        Box::pin(tokio::time::sleep_until(self.start + deadline))
+    }
+}
+
+/// A clock that moves only when a test calls [`ManualClock::advance`]. It
+/// works on a multi-thread runtime, where `tokio::time::pause` does not.
+#[derive(Clone)]
+pub struct ManualClock {
+    shared: Arc<ManualShared>,
+}
+
+struct ManualShared {
+    state: Mutex<ManualState>,
+    /// Changes at each advance and at each new sleep.
+    changed: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct ManualState {
+    now: Duration,
+    /// The deadline of each sleep that waits.
+    sleeps: HashMap<u64, Duration>,
+    next_id: u64,
+}
+
+impl fmt::Debug for ManualClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManualClock")
+            .field("now", &self.now())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManualClock {
+    /// A clock at 0.
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(ManualShared {
+                state: Mutex::new(ManualState::default()),
+                changed: watch::Sender::new(0),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ManualState> {
+        self.shared.lock()
+    }
+
+    /// Moves the clock. Each sleep whose deadline is reached ends.
+    pub fn advance(&self, by: Duration) {
+        self.lock().now += by;
+        self.shared.bump();
+    }
+
+    /// The time left of each sleep that waits now, in no order.
+    pub fn sleeps(&self) -> Vec<Duration> {
+        let state = self.lock();
+        state
+            .sleeps
+            .values()
+            .map(|deadline| deadline.saturating_sub(state.now))
+            .collect()
+    }
+
+    /// Waits until a sleep waits whose time left makes `matches` true.
+    pub async fn wait_for_sleep(&self, matches: impl Fn(Duration) -> bool) {
+        let mut changed = self.shared.changed.subscribe();
+        loop {
+            if self.sleeps().into_iter().any(&matches) {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl ManualShared {
+    fn lock(&self) -> MutexGuard<'_, ManualState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bump(&self) {
+        self.changed
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
+/// Removes a sleep of the manual clock when its future is dropped.
+struct ManualSleep {
+    shared: Arc<ManualShared>,
+    id: u64,
+}
+
+impl Drop for ManualSleep {
+    fn drop(&mut self) {
+        self.shared.lock().sleeps.remove(&self.id);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Duration {
+        self.lock().now
+    }
+
+    fn sleep_until(&self, deadline: Duration) -> Sleep {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            let mut changed = shared.changed.subscribe();
+            let id = {
+                let mut state = shared.lock();
+                if state.now >= deadline {
+                    return;
+                }
+                let id = state.next_id;
+                state.next_id += 1;
+                state.sleeps.insert(id, deadline);
+                id
+            };
+            let _sleep = ManualSleep {
+                shared: Arc::clone(&shared),
+                id,
+            };
+            shared.bump();
+            loop {
+                if shared.lock().now >= deadline {
+                    return;
+                }
+                if changed.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+/// The time limits of the supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// `start` and `resume` (with the readiness check and `create`).
+    pub start: Duration,
+    /// `prompt`.
+    pub prompt: Duration,
+    /// `shutdown` of one driver.
+    pub driver_shutdown: Duration,
+    /// The shutdown of all member actors, in the manager.
+    pub shutdown: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            start: START_LIMIT,
+            prompt: PROMPT_LIMIT,
+            driver_shutdown: DRIVER_SHUTDOWN_LIMIT,
+            shutdown: SHUTDOWN_LIMIT,
+        }
+    }
+}
+
+/// What the actor needs from the provider service (`docs/design.md`,
+/// section 6). [`ProviderService`] implements it. A test can give its own
+/// implementation over `FakeProvider` values.
+#[async_trait]
+pub trait Providers: Send + Sync {
+    /// Fails unless the provider can start an agent now.
+    async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError>;
+    /// The environment of agent processes.
+    fn env(&self) -> Arc<AgentEnv>;
+}
+
+#[async_trait]
+impl Providers for ProviderService {
+    async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError> {
+        ProviderService::ready(self, provider).await
+    }
+
+    fn env(&self) -> Arc<AgentEnv> {
+        ProviderService::env(self)
+    }
+}
+
+/// What each member actor shares with the manager.
+#[derive(Clone)]
+pub(crate) struct ActorContext {
+    pub(crate) store: Store,
+    pub(crate) hub: HubHandle,
+    pub(crate) providers: Arc<dyn Providers>,
+    pub(crate) bus: Arc<dyn BusEndpoints>,
+    pub(crate) spawner: Arc<dyn ProcessSpawner>,
+    pub(crate) events: Arc<dyn EventSink>,
+    pub(crate) scratch_root: PathBuf,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) limits: Limits,
+}
+
+/// The one place that issues a bus URL. On `Err` the agent does not start,
+/// and the member goes to `error`.
+fn issue_bus_url(bus: &dyn BusEndpoints, member: &MemberRef) -> Result<BusUrl, DriverError> {
+    // TODO(#98): `issue` returns `Result<BusUrl, BusError>`. Then write:
+    // `bus.issue(member).map_err(|error| DriverError::InvalidConfig(format!("cannot issue a bus URL: {error}")))`.
+    Ok(bus.issue(member))
+}
+
+/// The turn input as the `turns` row stores it: each occurrence of the marker
+/// is replaced by [`STORED_MARKER`]. A text that does not start with the
+/// marker line is not stored.
+// TODO(#111): use the function of `machine.rs` that returns the turn input
+// for storage when it lands.
+fn stored_turn_input(text: &str) -> String {
+    let marker = text
+        .strip_prefix("[marker ")
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(marker, _)| marker)
+        .filter(|marker| !marker.is_empty());
+    match marker {
+        Some(marker) => text.replace(marker, STORED_MARKER),
+        None => "(the turn input is not stored)".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signals of the manager
+// ---------------------------------------------------------------------------
+
+/// The level-triggered signals of one actor. See the module documentation.
+#[derive(Debug, Default)]
+pub(crate) struct Signals {
+    wake: AtomicBool,
+    retry: AtomicBool,
+}
+
+/// The side of the manager: the inbox and the signals of one actor.
+#[derive(Debug, Clone)]
+pub(crate) struct MemberLink {
+    inbox: mpsc::Sender<MemberCommand>,
+    signals: Arc<Signals>,
+}
+
+impl MemberLink {
+    /// A link, the inbox receiver and the signals for a new actor.
+    pub(crate) fn new(capacity: usize) -> (Self, mpsc::Receiver<MemberCommand>, Arc<Signals>) {
+        let (inbox, receiver) = mpsc::channel(capacity);
+        let signals = Arc::new(Signals::default());
+        (
+            Self {
+                inbox,
+                signals: Arc::clone(&signals),
+            },
+            receiver,
+            signals,
+        )
+    }
+
+    /// Signals that the member can have pending deliveries. Never waits.
+    /// `false` when the actor stopped.
+    pub(crate) fn wake(&self) -> bool {
+        self.signal(&self.signals.wake, MemberCommand::Wake)
+    }
+
+    /// Signals a Retry of the user. Never waits. `false` when the actor
+    /// stopped.
+    pub(crate) fn retry(&self) -> bool {
+        self.signal(&self.signals.retry, MemberCommand::Retry)
+    }
+
+    fn signal(&self, flag: &AtomicBool, command: MemberCommand) -> bool {
+        // The flag first: a full inbox then still gives the signal.
+        flag.store(true, Ordering::SeqCst);
+        match self.inbox.try_send(command) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Sends `Shutdown`. Waits for room in the inbox. The receiver gives the
+    /// answer of the actor; it is dropped when the actor stopped.
+    pub(crate) async fn shutdown(&self) -> oneshot::Receiver<()> {
+        let (reply, answer) = oneshot::channel();
+        if let Err(error) = self.inbox.send(MemberCommand::Shutdown { reply }).await {
+            // The actor stopped: its answer is the dropped reply.
+            drop(error);
+        }
+        answer
+    }
+}
+
+impl Signals {
+    /// The inputs of the signals that are set. Clears them.
+    fn take(&self) -> Vec<Input> {
+        let mut inputs = Vec::new();
+        if self.retry.swap(false, Ordering::SeqCst) {
+            inputs.push(Input::Retry);
+        }
+        if self.wake.swap(false, Ordering::SeqCst) {
+            inputs.push(Input::Wake);
+        }
+        inputs
+    }
+}
+
+/// Why an actor task ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActorExit {
+    /// After `Shutdown`, or when the manager is gone.
+    Stopped,
+    /// The member is not an active agent.
+    NotRunnable,
+}
+
+// ---------------------------------------------------------------------------
+// The actor
+// ---------------------------------------------------------------------------
+
+/// The driver of the member. The pending call holds the lock, so that a drop
+/// of the call releases the driver for `shutdown` (design 2.2).
+type DriverSlot = Arc<tokio::sync::Mutex<Box<dyn AgentDriver>>>;
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The driver call that is pending.
+enum Pending {
+    /// The readiness check, the bus URL and `create`, before `start` or
+    /// `resume`.
+    Launch(BoxFuture<LaunchStep>),
+    /// A call of the driver. It gives the result input.
+    Call(BoxFuture<Input>),
+}
+
+#[derive(Clone)]
+enum LaunchCall {
+    Start,
+    Resume(SessionId),
+}
+
+/// A new driver, ready for `start` or `resume`.
+struct Prepared {
+    driver: Box<dyn AgentDriver>,
+    events: mpsc::Receiver<DriverEvent>,
+    cfg: LaunchConfig,
+    call: LaunchCall,
+    deadline: Duration,
+}
+
+enum LaunchStep {
+    Ready(Box<Prepared>),
+    Failed(Input),
+}
+
+/// What the loop takes next.
+enum Next {
+    Command(Option<MemberCommand>),
+    Event(Option<DriverEvent>),
+    Launch(LaunchStep),
+    Call(Input),
+    Timer,
+}
+
+/// The input of the last prompt, for `BeginTurn`.
+struct LastPrompt {
+    input: InputId,
+    trigger: TurnTrigger,
+    /// The turn input with the marker replaced.
+    stored: String,
+}
+
+/// The transcript state of one turn.
+struct TurnLog {
+    turn: TurnId,
+    next_idx: u32,
+    usage: Option<TurnUsage>,
+    ended: bool,
+}
+
+/// The rows of the member that the actor reads at its start.
+struct Loaded {
+    member: Member,
+    room: Room,
+    roster: Vec<Member>,
+    session: Option<SessionRow>,
+}
+
+struct Actor {
+    ctx: ActorContext,
+    supervisor_store: SupervisorStore,
+    member: Member,
+    room: Room,
+    roster: Vec<Member>,
+    inbox: mpsc::Receiver<MemberCommand>,
+    signals: Arc<Signals>,
+    machine: Machine,
+    driver: Option<DriverSlot>,
+    events: Option<mpsc::Receiver<DriverEvent>>,
+    pending: Option<Pending>,
+    /// A launch issued a bus token that no revoke has ended.
+    bus_issued: bool,
+    /// The open session row, when the actor knows it.
+    session_row: Option<SessionRowId>,
+    last_prompt: Option<LastPrompt>,
+    turn_logs: VecDeque<TurnLog>,
+    /// The joined text deltas of the transcript.
+    text: Option<(TurnId, String)>,
+    /// The joined text deltas of the activity, with the time to emit them.
+    activity: Option<(TurnId, String, Duration)>,
+    /// The tool name of each recent tool call, for the activity of its result.
+    tools: VecDeque<(String, String)>,
+    /// Failures in a row of each kind of effect.
+    failures: HashMap<&'static str, u32>,
+    /// Failed effects that go back to the machine at their time.
+    delayed: Vec<(Duration, Effect)>,
+    /// Inputs that wait for the next step.
+    ready: VecDeque<Input>,
+    /// The replies of the `Shutdown` commands.
+    replies: Vec<oneshot::Sender<()>>,
+    stopped: bool,
+}
+
+/// Runs the actor of one member until `Shutdown`. The task holds `token` for
+/// its whole life, so that `Core::abort` waits for it.
+pub(crate) async fn run_actor(
+    member: MemberId,
+    ctx: ActorContext,
+    mut inbox: mpsc::Receiver<MemberCommand>,
+    signals: Arc<Signals>,
+    token: CoreToken,
+) -> ActorExit {
+    let _token = token;
+    tracing::info!(member = %member, "the member actor starts");
+    let loaded = loop {
+        match load(&ctx.store, &member).await {
+            Ok(Some(loaded)) => break loaded,
+            Ok(None) => {
+                tracing::info!(member = %member, "the member is not an active agent; its actor ends");
+                return ActorExit::NotRunnable;
+            }
+            Err(error) => {
+                tracing::warn!(member = %member, %error, "cannot read the member; the actor waits for Retry");
+                let status = MemberStatus {
+                    state: MemberState::Error,
+                    error: Some(MemberError {
+                        kind: MemberErrorKind::Other,
+                        message: "the database cannot be read now; click Retry".to_owned(),
+                    }),
+                    route: None,
+                };
+                if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
+                    tracing::warn!(member = %member, %error, "cannot set the member status");
+                }
+                loop {
+                    match inbox.recv().await {
+                        None => return ActorExit::Stopped,
+                        Some(MemberCommand::Shutdown { reply }) => {
+                            let _ = reply.send(());
+                            return ActorExit::Stopped;
+                        }
+                        Some(MemberCommand::Wake | MemberCommand::Retry) => {
+                            if signals
+                                .take()
+                                .iter()
+                                .any(|input| matches!(input, Input::Retry))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if loaded.member.status.state != MemberState::Starting {
+        // After a stop by a panic the stored state is `error`. The machine
+        // starts in `starting` and does not send it (design 4.2).
+        let status = MemberStatus::new(MemberState::Starting);
+        if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
+            tracing::warn!(member = %member, %error, "cannot set the status starting");
+        }
+    }
+    let session_row = loaded.session.as_ref().map(|row| row.id.clone());
+    let machine = Machine::new(
+        loaded.session.map(|row| row.vendor),
+        Box::new(InputId::new_v7),
+    );
+    let actor = Actor {
+        supervisor_store: ctx.store.supervisor(),
+        ctx,
+        member: loaded.member,
+        room: loaded.room,
+        roster: loaded.roster,
+        inbox,
+        signals,
+        machine,
+        driver: None,
+        events: None,
+        pending: None,
+        bus_issued: false,
+        session_row,
+        last_prompt: None,
+        turn_logs: VecDeque::new(),
+        text: None,
+        activity: None,
+        tools: VecDeque::new(),
+        failures: HashMap::new(),
+        delayed: Vec::new(),
+        ready: VecDeque::new(),
+        replies: Vec::new(),
+        stopped: false,
+    };
+    actor.run().await
+}
+
+/// Reads the member, its room, the roster and the open session row. `None`
+/// when the member is not an active agent.
+async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreError> {
+    let Some(row) = store.member(member).await? else {
+        return Ok(None);
+    };
+    if row.kind != MemberKind::Agent || row.removed_at.is_some() {
+        return Ok(None);
+    }
+    let Some(room) = store.room(&row.room_id).await? else {
+        return Ok(None);
+    };
+    let roster = store.members(&room.id).await?;
+    let session = store.supervisor().open_session_of(member).await?;
+    Ok(Some(Loaded {
+        member: row,
+        room,
+        roster,
+        session,
+    }))
+}
+
+impl Actor {
+    fn id(&self) -> &MemberId {
+        &self.member.id
+    }
+
+    async fn run(mut self) -> ActorExit {
+        self.ready.push_back(Input::Begin);
+        loop {
+            while let Some(input) = self.ready.pop_front() {
+                self.step(input).await;
+                if self.stopped {
+                    tracing::info!(member = %self.id(), "the member actor stopped");
+                    return ActorExit::Stopped;
+                }
+            }
+            match self.next().await {
+                Next::Command(None) => {
+                    // The manager is gone: stop, with no answer.
+                    self.ready.push_back(Input::Shutdown);
+                }
+                Next::Command(Some(MemberCommand::Shutdown { reply })) => {
+                    self.replies.push(reply);
+                    self.ready.push_back(Input::Shutdown);
+                }
+                Next::Command(Some(MemberCommand::Wake | MemberCommand::Retry)) => {
+                    self.ready.extend(self.signals.take());
+                }
+                Next::Event(Some(event)) => self.ready.push_back(Input::Driver(event)),
+                Next::Event(None) => {
+                    // Each sender is gone, but no `Exited` came: the driver
+                    // ended. Act as for an exit.
+                    tracing::warn!(member = %self.id(), "the event channel closed with no Exited");
+                    self.events = None;
+                    self.ready
+                        .push_back(Input::Driver(DriverEvent::Exited { code: None }));
+                }
+                Next::Launch(launch) => {
+                    self.pending = None;
+                    self.on_launch(launch).await;
+                }
+                Next::Call(input) => {
+                    self.pending = None;
+                    self.ready.push_back(input);
+                }
+                Next::Timer => self.on_timer(),
+            }
+        }
+    }
+
+    /// Waits for the next thing to do.
+    async fn next(&mut self) -> Next {
+        let timer = match self.next_deadline() {
+            Some(deadline) => self.ctx.clock.sleep_until(deadline),
+            None => Box::pin(std::future::pending()),
+        };
+        let inbox = &mut self.inbox;
+        let events = &mut self.events;
+        let pending = &mut self.pending;
+        tokio::select! {
+            command = inbox.recv() => Next::Command(command),
+            event = recv_event(events) => Next::Event(event),
+            next = poll_pending(pending) => next,
+            () = timer => Next::Timer,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Duration> {
+        let delayed = self.delayed.iter().map(|(deadline, _)| *deadline).min();
+        let activity = self.activity.as_ref().map(|(_, _, deadline)| *deadline);
+        match (delayed, activity) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn on_timer(&mut self) {
+        let now = self.ctx.clock.now();
+        if self
+            .activity
+            .as_ref()
+            .is_some_and(|(_, _, deadline)| *deadline <= now)
+        {
+            self.flush_activity();
+        }
+        let mut due: Vec<(Duration, Effect)> = Vec::new();
+        let mut index = 0;
+        while index < self.delayed.len() {
+            if self.delayed[index].0 <= now {
+                due.push(self.delayed.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        due.sort_by_key(|(deadline, _)| *deadline);
+        for (_, effect) in due {
+            self.ready.push_back(Input::EffectFailed(effect));
+        }
+    }
+
+    async fn step(&mut self, input: Input) {
+        let effects = step(&mut self.machine, input);
+        for effect in effects {
+            self.perform(effect).await;
+        }
+    }
+
+    async fn perform(&mut self, effect: Effect) {
+        match effect {
+            Effect::Start => self.begin_launch(LaunchCall::Start),
+            Effect::Resume(session) => self.begin_launch(LaunchCall::Resume(session)),
+            Effect::PromptFirstTurn(input) => {
+                let text = first_turn_text().to_owned();
+                self.last_prompt = Some(LastPrompt {
+                    input: input.clone(),
+                    trigger: TurnTrigger::Start,
+                    stored: text.clone(),
+                });
+                self.begin_prompt(input, text).await;
+            }
+            Effect::Prompt(input, batch) => match TurnMarker::random() {
+                Ok(marker) => {
+                    let text = render_turn_input(&batch, &marker);
+                    self.last_prompt = Some(LastPrompt {
+                        input: input.clone(),
+                        trigger: TurnTrigger::Delivery,
+                        stored: stored_turn_input(&text),
+                    });
+                    tracing::debug!(member = %self.id(), input = %input, text = %text, "the turn input");
+                    self.begin_prompt(input, text).await;
+                }
+                Err(error) => {
+                    tracing::error!(member = %self.id(), %error, "the OS random source failed");
+                    let error = DriverError::Protocol(format!(
+                        "the turn input cannot be built: no random marker: {error}"
+                    ));
+                    self.ready.push_back(Input::Prompted(input, Err(error)));
+                }
+            },
+            Effect::Claim(input) => {
+                // No time limit and no drop: the hub answers or stops.
+                let answer = self
+                    .ctx
+                    .hub
+                    .claim_deliveries(self.id().clone(), input.clone())
+                    .await;
+                match answer {
+                    Ok(batch) => {
+                        self.effect_ok("Claim");
+                        self.ready.push_back(Input::Claimed(input, batch));
+                    }
+                    Err(error) => self.effect_failed(Effect::Claim(input), &error),
+                }
+            }
+            Effect::FinishInputs {
+                inputs,
+                turn,
+                outcome,
+            } => {
+                let result = self
+                    .ctx
+                    .hub
+                    .finish_inputs(self.id().clone(), inputs.clone(), turn.clone(), outcome)
+                    .await;
+                match result {
+                    Ok(()) => self.effect_ok("FinishInputs"),
+                    Err(error) => {
+                        let effect = Effect::FinishInputs {
+                            inputs,
+                            turn,
+                            outcome,
+                        };
+                        self.effect_failed(effect, &error);
+                    }
+                }
+            }
+            Effect::SetStatus(status) => {
+                tracing::info!(
+                    member = %self.id(),
+                    state = status.state.as_str(),
+                    error = status.error.as_ref().map(|error| error.kind.as_str()),
+                    "the member status changes"
+                );
+                let result = self
+                    .ctx
+                    .hub
+                    .set_member_status(self.id().clone(), status.clone())
+                    .await;
+                match result {
+                    Ok(()) => self.effect_ok("SetStatus"),
+                    Err(error) => self.effect_failed(Effect::SetStatus(status), &error),
+                }
+            }
+            Effect::OpenSession { vendor, route } => {
+                let result = self
+                    .supervisor_store
+                    .open_session(self.id(), &vendor, SessionOrigin::Started, route)
+                    .await;
+                match result {
+                    Ok(row) => {
+                        tracing::info!(member = %self.id(), session = %vendor, "the session is durable");
+                        self.session_row = Some(row);
+                        self.effect_ok("OpenSession");
+                    }
+                    Err(error) => {
+                        self.effect_failed(Effect::OpenSession { vendor, route }, &error);
+                    }
+                }
+            }
+            Effect::EndSession => match self.end_session().await {
+                Ok(()) => self.effect_ok("EndSession"),
+                Err(error) => self.effect_failed(Effect::EndSession, &error),
+            },
+            Effect::BeginTurn { turn, input } => self.begin_turn(turn, input).await,
+            Effect::EndTurn { turn, stop } => self.end_turn(turn, stop).await,
+            Effect::Transcript(item) => self.transcript(item).await,
+            Effect::DropDriver => self.drop_driver().await,
+            Effect::ShutdownDriver => {
+                self.drop_driver().await;
+                self.flush_activity();
+                for reply in self.replies.drain(..) {
+                    let _ = reply.send(());
+                }
+                self.stopped = true;
+            }
+            Effect::Log(text) => tracing::debug!(member = %self.id(), "{text}"),
+        }
+    }
+
+    // ---- effect results ----
+
+    fn effect_ok(&mut self, kind: &'static str) {
+        self.failures.remove(kind);
+    }
+
+    /// Gives `EffectFailed(effect)` to the machine after the backoff delay.
+    fn effect_failed(&mut self, effect: Effect, error: &dyn fmt::Display) {
+        let kind = effect_kind(&effect);
+        let failures = self.failures.entry(kind).or_insert(0);
+        *failures = failures.saturating_add(1);
+        let delay = backoff_delay(*failures);
+        tracing::warn!(
+            member = %self.id(),
+            effect = kind,
+            %error,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "an effect failed"
+        );
+        // The machine only logs a failed record of the transcript. One
+        // delayed failure of such a kind is enough, so the list stays small.
+        let record = matches!(kind, "BeginTurn" | "EndTurn" | "Transcript");
+        if record
+            && self
+                .delayed
+                .iter()
+                .any(|(_, delayed)| effect_kind(delayed) == kind)
+        {
+            return;
+        }
+        let deadline = self.ctx.clock.now() + delay;
+        self.delayed.push((deadline, effect));
+    }
+
+    // ---- driver calls ----
+
+    fn begin_launch(&mut self, call: LaunchCall) {
+        if self.driver.is_some() || self.pending.is_some() {
+            // The machine drops the old driver first (design 4.2).
+            tracing::error!(member = %self.id(), "a launch while a driver exists; the old driver is dropped");
+            self.pending = None;
+            self.driver = None;
+            self.events = None;
+        }
+        let deadline = self.ctx.clock.now() + self.ctx.limits.start;
+        let limit = self.ctx.limits.start;
+        let sleep = self.ctx.clock.sleep_until(deadline);
+        let resume = matches!(call, LaunchCall::Resume(_));
+        tracing::info!(member = %self.id(), resume, "the member starts its agent");
+        self.bus_issued = true;
+        let job = LaunchJob {
+            ctx: self.ctx.clone(),
+            member: self.member.clone(),
+            room: self.room.clone(),
+            roster: self.roster.clone(),
+            call,
+            deadline,
+        };
+        self.pending = Some(Pending::Launch(Box::pin(async move {
+            tokio::select! {
+                step = job.prepare() => step,
+                () = sleep => LaunchStep::Failed(launch_failed(resume, DriverError::Timeout(limit))),
+            }
+        })));
+    }
+
+    async fn on_launch(&mut self, launch: LaunchStep) {
+        let prepared = match launch {
+            LaunchStep::Failed(input) => {
+                self.ready.push_back(input);
+                return;
+            }
+            LaunchStep::Ready(prepared) => *prepared,
+        };
+        let Prepared {
+            driver,
+            events,
+            cfg,
+            call,
+            deadline,
+        } = prepared;
+        let slot: DriverSlot = Arc::new(tokio::sync::Mutex::new(driver));
+        self.driver = Some(Arc::clone(&slot));
+        self.events = Some(events);
+        let limit = self.ctx.limits.start;
+        let sleep = self.ctx.clock.sleep_until(deadline);
+        self.issue_call(Box::pin(async move {
+            let mut driver = slot.lock_owned().await;
+            match call {
+                LaunchCall::Start => tokio::select! {
+                    result = driver.start(&cfg) => Input::Started(result),
+                    () = sleep => Input::Started(Err(DriverError::Timeout(limit))),
+                },
+                LaunchCall::Resume(session) => tokio::select! {
+                    result = driver.resume(&cfg, &session) => Input::Resumed(result),
+                    () = sleep => Input::Resumed(Err(DriverError::Timeout(limit))),
+                },
+            }
+        }))
+        .await;
+    }
+
+    /// Issues a driver call now: the first poll makes the call. The call is
+    /// the effect, so it must not wait for the next `select!`: an event that
+    /// the actor reads after the effect (for example `Exited`) must not come
+    /// before the call (design 2.2, "Calls after `Exited`"). A call that does
+    /// not end at once becomes the pending call.
+    async fn issue_call(&mut self, mut call: BoxFuture<Input>) {
+        match futures::poll!(call.as_mut()) {
+            Poll::Ready(input) => self.ready.push_back(input),
+            Poll::Pending => self.pending = Some(Pending::Call(call)),
+        }
+    }
+
+    async fn begin_prompt(&mut self, input: InputId, text: String) {
+        let Some(slot) = self.driver.clone() else {
+            self.ready
+                .push_back(Input::Prompted(input, Err(DriverError::NoSession)));
+            return;
+        };
+        if self.pending.is_some() {
+            // The machine never gives two calls at a time (design 4.2).
+            tracing::error!(member = %self.id(), "a prompt while a call is pending is refused");
+            self.ready
+                .push_back(Input::Prompted(input, Err(DriverError::TurnRunning)));
+            return;
+        }
+        let limit = self.ctx.limits.prompt;
+        let sleep = self.ctx.clock.sleep_until(self.ctx.clock.now() + limit);
+        self.issue_call(Box::pin(async move {
+            let mut driver = slot.lock_owned().await;
+            let turn_input = TurnInput {
+                id: input.clone(),
+                text,
+            };
+            tokio::select! {
+                result = driver.prompt(turn_input) => Input::Prompted(input, result),
+                () = sleep => Input::Prompted(input, Err(DriverError::Timeout(limit))),
+            }
+        }))
+        .await;
+    }
+
+    /// Drops a pending call, calls `shutdown` with its limit, revokes the bus
+    /// token, and drops the driver (design 2.2, 4.2).
+    async fn drop_driver(&mut self) {
+        // A dropped call future: after it, only `shutdown` is valid.
+        self.pending = None;
+        let events = self.events.take();
+        if let Some(slot) = self.driver.take() {
+            shutdown_driver(
+                &slot,
+                events,
+                &*self.ctx.clock,
+                self.ctx.limits.driver_shutdown,
+                &self.member.id,
+            )
+            .await;
+            self.revoke();
+            drop(slot);
+            tracing::info!(member = %self.id(), "the driver is dropped");
+        } else {
+            self.revoke();
+        }
+    }
+
+    fn revoke(&mut self) {
+        if self.bus_issued {
+            self.ctx.bus.revoke(&self.member.id);
+            self.bus_issued = false;
+        }
+    }
+
+    // ---- sessions ----
+
+    async fn end_session(&mut self) -> Result<(), StoreError> {
+        let row = match self.session_row.clone() {
+            Some(row) => Some(row),
+            None => self
+                .supervisor_store
+                .open_session_of(&self.member.id)
+                .await?
+                .map(|row| row.id),
+        };
+        if let Some(row) = row {
+            match self.supervisor_store.end_session(&row).await {
+                // A row that is gone has no end to write.
+                Ok(()) | Err(StoreError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.session_row = None;
+        Ok(())
+    }
+
+    async fn session_row(&mut self) -> Option<SessionRowId> {
+        if self.session_row.is_none() {
+            match self.supervisor_store.open_session_of(&self.member.id).await {
+                Ok(row) => self.session_row = row.map(|row| row.id),
+                Err(error) => {
+                    tracing::warn!(member = %self.id(), %error, "cannot read the open session");
+                }
+            }
+        }
+        self.session_row.clone()
+    }
+
+    // ---- the transcript and the activity ----
+
+    fn turn_log(&mut self, turn: &TurnId) -> &mut TurnLog {
+        let index = match self.turn_logs.iter().position(|log| log.turn == *turn) {
+            Some(index) => index,
+            None => {
+                if self.turn_logs.len() >= TURN_LOGS {
+                    self.turn_logs.pop_front();
+                }
+                self.turn_logs.push_back(TurnLog {
+                    turn: turn.clone(),
+                    next_idx: 0,
+                    usage: None,
+                    ended: false,
+                });
+                self.turn_logs.len() - 1
+            }
+        };
+        &mut self.turn_logs[index]
+    }
+
+    async fn begin_turn(&mut self, turn: TurnId, input: InputId) {
+        self.flush_text().await;
+        let (trigger, stored) = match self.last_prompt.take() {
+            Some(prompt) if prompt.input == input => (prompt.trigger, prompt.stored),
+            other => {
+                self.last_prompt = other;
+                (TurnTrigger::Delivery, String::new())
+            }
+        };
+        self.turn_log(&turn);
+        let result = match self.session_row().await {
+            Some(session) => {
+                let new_turn = NewTurn {
+                    id: turn.clone(),
+                    member: self.member.id.clone(),
+                    session,
+                    trigger,
+                    input: stored,
+                };
+                self.supervisor_store
+                    .begin_turn(&new_turn)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            None => Err("the member has no open session row".to_owned()),
+        };
+        match result {
+            Ok(()) => self.effect_ok("BeginTurn"),
+            Err(error) => {
+                let effect = Effect::BeginTurn {
+                    turn: turn.clone(),
+                    input,
+                };
+                self.effect_failed(effect, &error);
+            }
+        }
+        self.emit(turn, ActivityKind::TurnStarted, Activity::default());
+    }
+
+    async fn end_turn(&mut self, turn: TurnId, stop: StopReason) {
+        self.flush_text().await;
+        let usage = self.turn_log(&turn).usage;
+        match self
+            .supervisor_store
+            .end_turn(&turn, stop, usage.as_ref())
+            .await
+        {
+            Ok(()) => self.effect_ok("EndTurn"),
+            Err(error) => {
+                let effect = Effect::EndTurn {
+                    turn: turn.clone(),
+                    stop,
+                };
+                self.effect_failed(effect, &error);
+            }
+        }
+        self.turn_log(&turn).ended = true;
+        let activity = Activity {
+            stop: Some(stop),
+            ..Activity::default()
+        };
+        self.emit(turn, ActivityKind::TurnCompleted, activity);
+    }
+
+    async fn transcript(&mut self, item: TranscriptItem) {
+        let TranscriptItem { turn, event } = item;
+        match event {
+            DriverEvent::TextDelta { text } => {
+                if self.text.as_ref().is_some_and(|(open, _)| *open != turn) {
+                    self.flush_text().await;
+                }
+                match &mut self.text {
+                    Some((_, joined)) => joined.push_str(&text),
+                    None => self.text = Some((turn.clone(), text.clone())),
+                }
+                if self
+                    .activity
+                    .as_ref()
+                    .is_some_and(|(open, _, _)| *open != turn)
+                {
+                    self.flush_activity();
+                }
+                match &mut self.activity {
+                    Some((_, joined, _)) => joined.push_str(&text),
+                    None => {
+                        let deadline = self.ctx.clock.now() + ACTIVITY_JOIN;
+                        self.activity = Some((turn, text, deadline));
+                    }
+                }
+            }
+            DriverEvent::ToolCall { id, name, input } => {
+                self.flush_text().await;
+                let payload = json!({ "id": id, "name": name, "input": input });
+                let event = DriverEvent::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input,
+                };
+                self.row(&turn, TurnEventKind::ToolCall, payload, event)
+                    .await;
+                if self.tools.len() >= TOOL_NAMES {
+                    self.tools.pop_front();
+                }
+                self.tools.push_back((id, name.clone()));
+                let activity = Activity {
+                    tool: Some(name),
+                    ..Activity::default()
+                };
+                self.emit(turn, ActivityKind::ToolCall, activity);
+            }
+            DriverEvent::ToolResult { id, ok, summary } => {
+                self.flush_text().await;
+                let payload = json!({ "id": id, "ok": ok, "summary": summary });
+                let event = DriverEvent::ToolResult {
+                    id: id.clone(),
+                    ok,
+                    summary,
+                };
+                self.row(&turn, TurnEventKind::ToolResult, payload, event)
+                    .await;
+                let tool = self
+                    .tools
+                    .iter()
+                    .position(|(call, _)| *call == id)
+                    .and_then(|index| self.tools.remove(index))
+                    .map(|(_, name)| name);
+                let activity = Activity {
+                    tool,
+                    ok: Some(ok),
+                    ..Activity::default()
+                };
+                self.emit(turn, ActivityKind::ToolResult, activity);
+            }
+            DriverEvent::Error {
+                message,
+                kind,
+                recoverable,
+            } => {
+                self.flush_text().await;
+                let kind_text = match kind {
+                    ErrorKind::LoginNeeded => "login_needed",
+                    ErrorKind::Other => "other",
+                };
+                let payload = json!({
+                    "message": message,
+                    "kind": kind_text,
+                    "recoverable": recoverable,
+                });
+                let event = DriverEvent::Error {
+                    message: message.clone(),
+                    kind,
+                    recoverable,
+                };
+                self.row(&turn, TurnEventKind::Error, payload, event).await;
+                let activity = Activity {
+                    text: Some(message),
+                    ..Activity::default()
+                };
+                self.emit(turn, ActivityKind::Error, activity);
+            }
+            DriverEvent::Usage {
+                context_tokens,
+                context_window,
+                input,
+                output,
+            } => {
+                let log = self.turn_log(&turn);
+                if log.ended {
+                    // The store keeps the first end of a turn.
+                    tracing::debug!(turn = %turn, "a Usage after the end of its turn is not stored");
+                } else {
+                    log.usage = Some(TurnUsage {
+                        context_tokens,
+                        context_window,
+                        input_tokens: input,
+                        output_tokens: output,
+                    });
+                }
+            }
+            DriverEvent::SessionReady { .. }
+            | DriverEvent::TurnStarted { .. }
+            | DriverEvent::PermissionRequest { .. }
+            | DriverEvent::PermissionClosed { .. }
+            | DriverEvent::TurnCompleted { .. }
+            | DriverEvent::Compacted { .. }
+            | DriverEvent::Exited { .. } => {
+                tracing::debug!(member = %self.id(), "an event that has no transcript row");
+            }
+        }
+    }
+
+    /// Writes one `turn_events` row. A failure goes back to the machine as a
+    /// failed `Transcript` of `event`.
+    async fn row(
+        &mut self,
+        turn: &TurnId,
+        kind: TurnEventKind,
+        payload: serde_json::Value,
+        event: DriverEvent,
+    ) {
+        let idx = self.turn_log(turn).next_idx;
+        match self
+            .supervisor_store
+            .append_turn_event(turn, idx, kind, &payload)
+            .await
+        {
+            Ok(()) => {
+                self.turn_log(turn).next_idx = idx.saturating_add(1);
+                self.effect_ok("Transcript");
+            }
+            Err(error) => {
+                let item = TranscriptItem {
+                    turn: turn.clone(),
+                    event,
+                };
+                self.effect_failed(Effect::Transcript(item), &error);
+            }
+        }
+    }
+
+    /// Writes the joined text of the transcript.
+    async fn flush_text(&mut self) {
+        if let Some((turn, text)) = self.text.take() {
+            let payload = json!({ "text": text });
+            let event = DriverEvent::TextDelta { text };
+            self.row(&turn, TurnEventKind::Text, payload, event).await;
+        }
+    }
+
+    /// Emits the joined text of the activity.
+    fn flush_activity(&mut self) {
+        if let Some((turn, text, _)) = self.activity.take() {
+            self.send_activity(
+                turn,
+                ActivityKind::Text,
+                Activity {
+                    text: Some(text),
+                    ..Activity::default()
+                },
+            );
+        }
+    }
+
+    /// Emits one activity, after the joined text that waits.
+    fn emit(&mut self, turn: TurnId, kind: ActivityKind, activity: Activity) {
+        self.flush_activity();
+        self.send_activity(turn, kind, activity);
+    }
+
+    fn send_activity(&self, turn: TurnId, kind: ActivityKind, activity: Activity) {
+        self.ctx.events.emit(UiEvent::Activity(ActivityEvent {
+            room_id: self.room.id.clone(),
+            member_id: self.member.id.clone(),
+            turn_id: Some(turn),
+            kind,
+            text: activity.text,
+            tool: activity.tool,
+            ok: activity.ok,
+            stop: activity.stop,
+        }));
+    }
+}
+
+/// The optional fields of one activity.
+#[derive(Default)]
+struct Activity {
+    text: Option<String>,
+    tool: Option<String>,
+    ok: Option<bool>,
+    stop: Option<StopReason>,
+}
+
+/// The work of a launch before `start` or `resume`.
+struct LaunchJob {
+    ctx: ActorContext,
+    member: Member,
+    room: Room,
+    roster: Vec<Member>,
+    call: LaunchCall,
+    deadline: Duration,
+}
+
+impl LaunchJob {
+    /// The readiness check, a new bus URL, the `LaunchConfig`, the event
+    /// channel and `create` (issue #72, "Contract").
+    async fn prepare(self) -> LaunchStep {
+        let resume = matches!(self.call, LaunchCall::Resume(_));
+        let fail = |error| LaunchStep::Failed(launch_failed(resume, error));
+        let Some(provider) = self.member.provider.clone() else {
+            let error = ProviderError::UnknownProvider(ProviderId::from(""));
+            return LaunchStep::Failed(Input::ProviderFailed(error));
+        };
+        let ready = match self.ctx.providers.ready(&provider).await {
+            Ok(ready) => ready,
+            Err(error) => return LaunchStep::Failed(Input::ProviderFailed(error)),
+        };
+        let Some(cwd) = self
+            .member
+            .cwd
+            .clone()
+            .or_else(|| self.room.repo_path.clone())
+        else {
+            return fail(DriverError::InvalidConfig(
+                "the member has no working directory".to_owned(),
+            ));
+        };
+        let member_ref = MemberRef {
+            member: self.member.id.clone(),
+            room: self.room.id.clone(),
+        };
+        let bus_url = match issue_bus_url(&*self.ctx.bus, &member_ref) {
+            Ok(url) => url,
+            Err(error) => return fail(error),
+        };
+        let scratch_dir = self.ctx.scratch_root.join(self.member.id.as_str());
+        if let Err(error) = tokio::fs::create_dir_all(&scratch_dir).await {
+            return fail(DriverError::Process(ProcessError::Io(error)));
+        }
+        let cfg = LaunchConfig {
+            launch_env: self.member.launch_env,
+            cwd: PathBuf::from(cwd),
+            model: self.member.model.clone(),
+            effort: self.member.effort,
+            instructions: render_instructions(&self.room, &self.member, &self.roster),
+            bus_url,
+            // M1 runs each agent on Full auto (design 2.2, interim rule).
+            permission_preset: self
+                .member
+                .permission_preset
+                .unwrap_or(PermissionPreset::FullAuto),
+        };
+        let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let context = DriverContext {
+            member: self.member.id.clone(),
+            executable: ready.executable,
+            env: self.ctx.providers.env(),
+            spawner: Arc::clone(&self.ctx.spawner),
+            scratch_dir,
+            events: sender,
+        };
+        match ready.factory.create(context).await {
+            Ok(driver) => LaunchStep::Ready(Box::new(Prepared {
+                driver,
+                events,
+                cfg,
+                call: self.call,
+                deadline: self.deadline,
+            })),
+            Err(error) => fail(error),
+        }
+    }
+}
+
+fn launch_failed(resume: bool, error: DriverError) -> Input {
+    if resume {
+        Input::Resumed(Err(error))
+    } else {
+        Input::Started(Err(error))
+    }
+}
+
+/// `shutdown` of the driver with its limit. It drains the events meanwhile,
+/// so that a driver that waits for room in the channel can stop. The events
+/// are of a driver that the machine dropped: they are discarded.
+async fn shutdown_driver(
+    slot: &DriverSlot,
+    mut events: Option<mpsc::Receiver<DriverEvent>>,
+    clock: &dyn Clock,
+    limit: Duration,
+    member: &MemberId,
+) {
+    let sleep = clock.sleep_until(clock.now() + limit);
+    let shutdown = async {
+        let mut driver = slot.lock().await;
+        driver.shutdown().await
+    };
+    tokio::pin!(shutdown);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            result = &mut shutdown => {
+                if let Err(error) = result {
+                    tracing::warn!(member = %member, %error, "the shutdown of the driver failed");
+                }
+                return;
+            }
+            () = &mut sleep => {
+                tracing::warn!(member = %member, "the shutdown of the driver did not end in its limit");
+                return;
+            }
+            event = recv_event(&mut events) => {
+                if event.is_none() {
+                    events = None;
+                }
+            }
+        }
+    }
+}
+
+async fn recv_event(events: &mut Option<mpsc::Receiver<DriverEvent>>) -> Option<DriverEvent> {
+    match events {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn poll_pending(pending: &mut Option<Pending>) -> Next {
+    match pending {
+        Some(Pending::Launch(future)) => Next::Launch(future.as_mut().await),
+        Some(Pending::Call(future)) => Next::Call(future.as_mut().await),
+        None => std::future::pending().await,
+    }
+}
+
+/// The name of the kind of an effect, for the backoff and the logs.
+fn effect_kind(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::Start => "Start",
+        Effect::Resume(_) => "Resume",
+        Effect::PromptFirstTurn(_) => "PromptFirstTurn",
+        Effect::Claim(_) => "Claim",
+        Effect::Prompt(..) => "Prompt",
+        Effect::FinishInputs { .. } => "FinishInputs",
+        Effect::SetStatus(_) => "SetStatus",
+        Effect::OpenSession { .. } => "OpenSession",
+        Effect::BeginTurn { .. } => "BeginTurn",
+        Effect::EndTurn { .. } => "EndTurn",
+        Effect::Transcript(_) => "Transcript",
+        Effect::DropDriver => "DropDriver",
+        Effect::EndSession => "EndSession",
+        Effect::ShutdownDriver => "ShutdownDriver",
+        Effect::Log(_) => "Log",
+    }
+}
+
+/// The delay after `failures` failures in a row: 1 s, doubled each time, at
+/// most 30 s.
+pub fn backoff_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(5);
+    BACKOFF_FIRST
+        .saturating_mul(1 << doublings)
+        .min(BACKOFF_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_backoff_doubles_from_one_second_to_thirty() {
+        let delays: Vec<u64> = (1..=8).map(|n| backoff_delay(n).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn the_stored_turn_input_holds_no_marker() {
+        let marker = TurnMarker::from_bytes([7; 16]);
+        let batch = crate::hub::TurnBatch {
+            room_name: "r".into(),
+            recipient_name: "impl".into(),
+            items: vec![crate::hub::TurnItem {
+                seq: 1,
+                from_name: "human".into(),
+                from_kind: MemberKind::Human,
+                kind: crate::model::MessageKind::Message,
+                reply_to: None,
+                body: "hello".into(),
+            }],
+            roster: None,
+        };
+        let text = render_turn_input(&batch, &marker);
+        assert!(text.contains(marker.as_str()));
+        let stored = stored_turn_input(&text);
+        assert!(!stored.contains(marker.as_str()), "{stored}");
+        assert!(stored.starts_with("[marker <marker>]"), "{stored}");
+        assert!(stored.contains("<<<<marker> #1 from \"human\""), "{stored}");
+        assert!(stored.contains("hello"));
+        // A text that is not a turn input is not stored.
+        assert_eq!(stored_turn_input("hello"), "(the turn input is not stored)");
+    }
+
+    #[test]
+    fn a_wake_is_not_lost_when_the_inbox_is_full() {
+        let (link, mut inbox, signals) = MemberLink::new(1);
+        // The inbox is full of a Retry.
+        assert!(link.retry());
+        assert!(
+            signals
+                .take()
+                .iter()
+                .any(|input| matches!(input, Input::Retry))
+        );
+        // The command stays in the inbox. A wake now finds it full.
+        assert!(link.wake());
+        assert!(matches!(inbox.try_recv(), Ok(MemberCommand::Retry)));
+        // The actor reads the flags at the command that it takes.
+        let inputs = signals.take();
+        assert_eq!(inputs.len(), 1);
+        assert!(matches!(inputs[0], Input::Wake));
+        // A burst of wakes gives one input.
+        for _ in 0..10 {
+            assert!(link.wake());
+        }
+        assert!(matches!(inbox.try_recv(), Ok(MemberCommand::Wake)));
+        assert_eq!(signals.take().len(), 1);
+        assert!(signals.take().is_empty());
+        // A stopped actor: the signal reports it.
+        drop(inbox);
+        assert!(!link.wake());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_manual_clock_ends_a_sleep_only_when_it_moves() {
+        let clock = ManualClock::new();
+        let sleep = clock.sleep_until(Duration::from_secs(2));
+        let task = tokio::spawn(sleep);
+        clock
+            .wait_for_sleep(|left| left == Duration::from_secs(2))
+            .await;
+        clock.advance(Duration::from_secs(1));
+        assert!(!task.is_finished());
+        clock.advance(Duration::from_secs(1));
+        task.await.unwrap();
+        assert!(clock.sleeps().is_empty());
+        // A deadline that passed ends at once.
+        clock.sleep_until(Duration::from_secs(1)).await;
+    }
+}

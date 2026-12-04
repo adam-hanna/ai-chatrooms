@@ -615,11 +615,11 @@ Rules that the PRD does not give:
 | --- | --- |
 | The turn of the input completes or fails | The actor: `FinishInputs` with the outcome of the turn (section 4.2). |
 | The claim gives an error | Nobody: the hub claimed nothing. Exception: `Stopped`, when the hub task ended. Then the core stops, and the next startup runs `recover`. |
-| The actor drops its claim future before the answer (the hub sees the dropped reply) | The hub at once: `pending` with no attempt counted, `MemberChanged`, then `wake`. The actor also sends `FinishInputs(Retry { count_attempt: false })` for the input, as in the next row, because it cannot know if the hub saw the drop. |
-| The actor drops its claim future after the answer, or it has a `TurnBatch` that it does not prompt (it left `idle`, the input is not its open claim, `Shutdown` before `BeginTurn`) | The actor: `FinishInputs(Retry { count_attempt: false })` for that input ID. The hub cannot see this case. |
-| The actor stops (`Shutdown`) with a claim or a turn open | The actor: its `FinishInputs(Retry { count_attempt: false })` names the open input and the input of the open claim. One channel keeps the order, so the hub handles the claim before the finish. |
-| The actor task ends with no `Shutdown` (a panic) | The manager: it reads `Store::in_turn_deliveries(member)` and sends `FinishInputs(Retry { count_attempt: true })` for each input ID that it finds, before it starts a new actor for the member. The attempt stops a loop of panics at the third time. |
-| `Core::abort`, or a crash or a kill of the core | The next startup: `HubWriter::recover`. |
+| A claim future that is dropped | It does not occur while the actor runs: the actor never drops a claim future (section 4.2, "The member actor"). It awaits the answer in the step of the `Claim` effect, with no time limit, because the hub always answers or stops. Only the end of the actor task drops one (the next two rows). If the hub sees the dropped reply, it returns the deliveries at once: `pending` with no attempt counted, `MemberChanged`, then `wake`. |
+| A `TurnBatch` that the actor does not prompt | It does not occur while the actor runs: `Claimed` is the next input after the step of the `Claim` effect, so the member is still `idle` and the input is the open claim. The machine keeps its guard: such a batch gets `FinishInputs(Retry { count_attempt: false })` at once. |
+| The actor stops (`Shutdown`) with a turn open | The actor: its `FinishInputs(Retry { count_attempt: false })` names the open input. The actor handles `Shutdown` only between steps, so no claim future is open then. An open claim of the machine at that time is a claim that failed and waits for its backoff: the hub claimed nothing, and the finish of its input changes nothing. |
+| The actor task ends with no `Shutdown` (a panic) | The manager: a cleanup task reads `Store::in_turn_deliveries(member)`, sends `FinishInputs(Retry { count_attempt: true })` for each input ID that it finds, and then sets the member to `error` (`Other`). It tries again after the backoff delay until both succeed. No new actor starts by itself: a Retry of the user starts one, after the cleanup. Each panic in a turn counts one attempt, so a delivery that makes the actor panic is `failed` at the third time. |
+| `Core::abort`, a crash or a kill of the core, or an actor that the manager aborts at the end of its shutdown limit | The next startup: `HubWriter::recover`. |
 | A member is removed (M2) | The command that removes it returns its `in_turn` deliveries. M1 removes no member. |
 
 `FinishInputs` for an input with no `in_turn` delivery changes nothing and sends nothing. Thus an actor that is not sure if it owns an input sends the finish. A failed finish changed nothing (one transaction): the actor sends it again (section 4.2, "Effect results"). After a `Retry` the hub wakes the member when it has a `pending` delivery, so the returned deliveries get a new turn.
@@ -652,18 +652,43 @@ pub struct SupervisorDeps {
     pub bus: Arc<dyn BusEndpoints>,           // section 5.1
     pub spawner: Arc<dyn ProcessSpawner>,
     pub events: Arc<dyn EventSink>,
-    pub scratch_root: PathBuf,
-    pub core_token: CoreToken,                // NOT YET IN supervisor/mod.rs: see 4.4
+    pub scratch_root: PathBuf,                // the core creates it with mode 0700
+    pub core_token: CoreToken,                // see 4.4
 }
 /// Makes the channel first, so that the hub can get the link before the manager runs.
 pub fn supervisor_channel() -> (SupervisorHandle, mpsc::UnboundedReceiver<SupervisorCommand>);
 pub fn spawn_supervisor(rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: SupervisorDeps)
     -> JoinHandle<()>;                                                   // supervisor/manager.rs
+/// The same with options. `spawn_supervisor` gives `SupervisorOptions::default()`.
+pub fn spawn_supervisor_with(rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: SupervisorDeps,
+                             options: SupervisorOptions) -> JoinHandle<()>;   // supervisor/manager.rs
+pub struct SupervisorOptions {
+    pub clock: Arc<dyn Clock>,                // TokioClock; tests give a ManualClock
+    pub limits: Limits,                       // start 60 s, prompt 30 s, driver shutdown 4 s, shutdown 4.5 s
+    pub providers: Option<Arc<dyn Providers>>,// None: `deps.providers`
+}
+// supervisor/actor.rs
+pub trait Clock: Send + Sync { fn now(&self) -> Duration; fn sleep_until(&self, deadline: Duration) -> Sleep; }
+/// What the actor needs of `ProviderService`, which implements it.
+#[async_trait]
+pub trait Providers: Send + Sync {
+    async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError>;
+    fn env(&self) -> Arc<AgentEnv>;
+}
 ```
 
-The **manager** owns a map from `MemberId` to the inbox of a member actor. It keeps the task of each member actor in a `tokio::task::JoinSet` that is a part of the manager task, so that an abort of the manager task (`Core::abort`) also aborts each actor. No actor task is started with a plain `tokio::spawn` that nobody owns. Each actor holds a `CoreToken` of the core (section 4.4) for its whole life, so that `Core::abort` returns only when each actor has stopped: an aborted task stops only at its next poll, and the abort of a `JoinSet` does not wait for that. The manager gets the token from `SupervisorDeps` (a field that the owner adds: see the note of section 4.4). It starts an actor on `MemberAdded`, and at startup for each agent member of a running room. The command channel is unbounded because each command is a small signal and the hub must never wait for it. The manager sends a `Wake` to a member inbox with `try_send`: a full inbox already holds a wake.
+The **manager** owns a map from `MemberId` to the inbox of a member actor. It keeps the task of each member actor in a `tokio::task::JoinSet` that is a part of the manager task, so that an abort of the manager task (`Core::abort`) also aborts each actor. No actor task is started with a plain `tokio::spawn` that nobody owns. Each actor holds a `CoreToken` of the core (section 4.4) for its whole life, so that `Core::abort` returns only when each actor has stopped: an aborted task stops only at its next poll, and the abort of a `JoinSet` does not wait for that. The manager gets the token from `SupervisorDeps` (a field that the owner adds: see the note of section 4.4). It starts an actor on `MemberAdded`, and at startup for each agent member of a running room (a failed read of the rooms is tried again after the backoff delay). The command channel is unbounded because each command is a small signal and the hub must never wait for it. `Wake` and `Retry` are level-triggered: the manager sets a flag of the actor and then puts the command in its inbox with `try_send`, and the actor reads both flags at each `Wake` or `Retry` that it takes. A `try_send` fails with "full" only while the inbox holds commands that the actor did not take yet, so the actor reads the flag at one of them: a full inbox loses no signal. `Retry` answers `Ok` when an actor runs or a stopped actor can start again (see "An actor task that ends with no `Shutdown`" below), else `UnknownMember`. `Shutdown` sends `Shutdown` to each actor at the same time, waits for the answers with `Limits::shutdown`, aborts the actors that did not end, waits until each task of the `JoinSet` has ended, answers, and ends.
 
-A **member actor** owns one `Box<dyn AgentDriver>`, the receiver of its events, and its state machine. It is the only code that calls that driver. Its loop is a `select!` over the inbox and the driver events.
+**An actor task that ends with no `Shutdown`** (a panic) leaves its claimed inputs with no owner. The manager starts a cleanup task (in the `JoinSet`, with a token): it reads `Store::in_turn_deliveries(member)`, sends `FinishInputs(Retry { count_attempt: true })` for their input IDs, and sets the member to `error` (`Other`, a fixed text). It tries again after the backoff delay until both succeed. No new actor starts by itself, so a panic cannot loop. `Retry` of the user starts a new actor after the cleanup ended (a `Retry` during the cleanup is kept). A new actor whose stored state is not `starting` sends `starting` first.
+
+A **member actor** owns one `Box<dyn AgentDriver>`, the receiver of its events, and its state machine. It is the only code that calls that driver. Its loop is a `select!` over the inbox, the driver events, the pending driver call and its timers. The rules of the actor (`supervisor/actor.rs`):
+
+- **Effects in order.** The actor does the effects of one step in order, and gives the next input only after the last effect of the step.
+- **A driver call** (`Start`, `Resume`, `PromptFirstTurn`, `Prompt`) is issued in its effect: the actor polls the call one time there, so that no event that it reads later can come before the call (section 2.2, "Calls after `Exited`"). A call that does not end at once is the pending call, and its result is a later input. While a call is pending, the actor reads the driver events and handles each command. `Start` and `Resume` are one pending call: `ProviderService::ready`, `BusEndpoints::issue`, the `LaunchConfig`, the event channel, `create`, then `start` or `resume`, all in `Limits::start`. `prompt` has `Limits::prompt`. A call that does not end in its limit is dropped and gives `DriverError::Timeout`.
+- **A hub or store effect** is awaited in its step. **The actor never drops a claim future while it runs**: a claim has no time limit, because the hub always answers or stops (`HubError::Stopped`). Thus `Claimed` comes directly after its step, and section 4.1 has no abandoned claim while the actor runs. A failure gives `EffectFailed(effect)` after the backoff delay. A failed record of the transcript (`BeginTurn`, `EndTurn`, `Transcript`) waits at most one time for each kind, because the machine only logs it.
+- **`DropDriver` and `ShutdownDriver`** drop a pending call first, then call `shutdown` with `Limits::driver_shutdown` while they drain (and discard) the events of that driver, then call `BusEndpoints::revoke`, then drop the driver. Each launch issues a new token, so an old bus URL does not work after a restart. `ShutdownDriver` then answers the `Shutdown` command, and the actor ends.
+- **Time.** Each limit, backoff delay and activity delay uses the `Clock` of `SupervisorOptions`, so that a test moves the time with no sleep on a multi-thread runtime.
+- **Logs.** No message body, tool input, turn input or marker above debug level. The `turns` row stores the turn input with each occurrence of its marker replaced by `<marker>`: a Full auto agent can read the database file.
 
 The state machine is a pure function in `supervisor/machine.rs`. The actor (`supervisor/actor.rs`) does the effects:
 
@@ -793,7 +818,7 @@ The first turn text is `templates/first_turn.txt`. The instruction text is the c
 For each `DriverEvent`, in the order of arrival, the member actor:
 
 1. Runs `step` and does the effects.
-2. Writes the transcript. It joins text deltas into one `text` event and writes it when a different event arrives or the turn ends. `ToolCall`, `ToolResult` and `Error` are one `turn_events` row each. `Usage` goes to the `turns` row at `EndTurn`.
+2. Writes the transcript. It joins text deltas into one `text` event and writes it when a different event arrives or the turn ends. `ToolCall`, `ToolResult` and `Error` are one `turn_events` row each. `Usage` goes to the `turns` row at `EndTurn`. The payloads are JSON objects: `{"text"}`, `{"id", "name", "input"}`, `{"id", "ok", "summary"}` and `{"message", "kind", "recoverable"}`. A late `ToolResult` gets the next row of the turn of its `ToolCall`. A `Usage` after `EndTurn` is not stored: the store keeps the first end of a turn, and it has no other write of the usage.
 3. Emits `UiEvent::Activity`. It joins text deltas for at most 50 ms before an emit.
 
 The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview drops nothing in the core, because the UI reads state again with a command when it sees a gap (section 8).

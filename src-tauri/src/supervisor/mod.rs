@@ -22,6 +22,7 @@ use crate::events::EventSink;
 use crate::hub::{HubHandle, SupervisorLink};
 use crate::model::MemberId;
 use crate::process::ProcessSpawner;
+use crate::state::CoreToken;
 use crate::store::Store;
 
 pub mod actor;
@@ -138,8 +139,13 @@ pub struct SupervisorDeps {
     pub bus: Arc<dyn BusEndpoints>,
     pub spawner: Arc<dyn ProcessSpawner>,
     pub events: Arc<dyn EventSink>,
-    /// The parent of the scratch directory of each member (mode 0700).
+    /// The parent of the scratch directory of each member. The core creates
+    /// it with mode 0700. The supervisor creates `<scratch_root>/<member id>`
+    /// in it.
     pub scratch_root: PathBuf,
+    /// A token of the core (`docs/design.md`, section 4.4). Each member actor
+    /// holds a clone for its whole life, so that `Core::abort` waits for it.
+    pub core_token: CoreToken,
 }
 
 impl fmt::Debug for SupervisorDeps {
