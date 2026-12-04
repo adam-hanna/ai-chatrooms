@@ -1,4 +1,1911 @@
-//! The line codec of `codex app-server` (JSON-RPC with no `jsonrpc` member)
-//! and the builders of its requests.
+//! The line codec of `codex app-server` and the builders of its requests
+//! (PRD 6.2, column Codex; `docs/drivers.md`, "Session lifecycle (#8)" and
+//! "Bus attach, MCP isolation and protocol card (#9)").
 //!
-//! Stub of wave 0 (#56). Issue #62 writes it.
+//! The wire format is JSON-RPC with no `jsonrpc` member: one JSON object on
+//! each line, in both directions. This module is pure. It has no process and
+//! no I/O. `server.rs` (issue #67) writes the lines and reads them.
+//!
+//! Rules:
+//!
+//! - A message with `method` and `id` is a request from the server. Its IDs are
+//!   in a different number space from the IDs of the client. [`Incoming`] keeps
+//!   the two apart, and [`PendingRequests`] holds only the IDs of the client.
+//! - A parse error never holds text of the line. A line can hold a member
+//!   token, a message body or the configuration of the user.
+//! - The bus URL holds the member token. It goes only in
+//!   `config.mcp_servers.room.url` of `thread/start` and `thread/resume`, on
+//!   stdin. [`redact_bus_url`] removes the token from each error text of the
+//!   CLI, and [`parse_line`] applies it to each JSON-RPC error message.
+//! - The results of `config/read` and `account/read` hold data of the user
+//!   ("Never log" in `docs/drivers.md`). The readers below take only the
+//!   members that they need, and they log nothing.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::bus_mcp::SERVER_NAME;
+use crate::drivers::{DriverError, DriverResult, LaunchConfig, ModelInfo, TurnInput};
+use crate::model::{Effort, LaunchEnv, PermissionPreset, Route, SessionId};
+
+/// The longest line that [`parse_line`] accepts. The reader of `server.rs`
+/// must not keep more than this in its buffer. The longest recorded line (a
+/// `thread/resume` result with the full history) is far below it.
+pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The method names that the driver sends.
+pub mod method {
+    pub const INITIALIZE: &str = "initialize";
+    pub const INITIALIZED: &str = "initialized";
+    pub const ACCOUNT_READ: &str = "account/read";
+    pub const CONFIG_READ: &str = "config/read";
+    pub const MODEL_LIST: &str = "model/list";
+    pub const THREAD_START: &str = "thread/start";
+    pub const THREAD_RESUME: &str = "thread/resume";
+    pub const TURN_START: &str = "turn/start";
+    pub const MCP_SERVER_STATUS_LIST: &str = "mcpServerStatus/list";
+}
+
+/// The notification that tells the state of each MCP server that a thread
+/// starts (#9). Read it with [`mcp_startup`].
+pub const MCP_STARTUP_STATUS_UPDATED: &str = "mcpServer/startupStatus/updated";
+
+/// One message from the server.
+///
+/// The derived `Debug` prints the full `params` and `result`. They hold
+/// message bodies, tool inputs, and the results of `config/read` and
+/// `account/read` ("Never log" in `docs/drivers.md`). Log a value of this
+/// type only at debug level, and never for those two results.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    /// The answer to a request of the client.
+    Response {
+        id: u64,
+        result: Result<Value, RpcError>,
+    },
+    /// A message with `method` and no `id`.
+    Notification { method: String, params: Value },
+    /// A message with `method` and `id`: the server waits for an answer. Answer
+    /// it with [`response`] or [`error_response`] and the same `id`.
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
+/// The `error` member of a response. `message` has no bus token: [`parse_line`]
+/// applies [`redact_bus_url`] to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "error {}: {}", self.code, self.message)
+    }
+}
+
+/// A line or a message that the codec or the parser cannot use. The text
+/// holds no part of the line.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("the line is empty")]
+    Empty,
+    #[error("the line has {bytes} bytes; the limit is {MAX_LINE_BYTES}")]
+    TooLong { bytes: usize },
+    #[error("the line is not JSON (column {column})")]
+    NotJson { column: usize },
+    #[error("the line is not a JSON object")]
+    NotObject,
+    #[error("the message is not valid JSON-RPC: {0}")]
+    Envelope(&'static str),
+    #[error("unexpected shape of {what}: {reason}")]
+    Shape {
+        what: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl ProtocolError {
+    pub(super) fn shape(what: &'static str, reason: &'static str) -> Self {
+        Self::Shape { what, reason }
+    }
+}
+
+impl From<ProtocolError> for DriverError {
+    fn from(error: ProtocolError) -> Self {
+        DriverError::Protocol(error.to_string())
+    }
+}
+
+/// Reads one line from the stdout of `codex app-server`.
+///
+/// It accepts and ignores a `jsonrpc` member and each unknown member (for
+/// example `emittedAtMs`). A trailing `\r` or `\n` is removed. An error never
+/// stops the stream: the caller skips the line.
+pub fn parse_line(line: &str) -> Result<Incoming, ProtocolError> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(ProtocolError::TooLong { bytes: line.len() });
+    }
+    let line = line.trim_end_matches(['\n', '\r']);
+    if line.trim().is_empty() {
+        return Err(ProtocolError::Empty);
+    }
+    let value: Value = serde_json::from_str(line).map_err(|error| ProtocolError::NotJson {
+        column: error.column(),
+    })?;
+    let Value::Object(mut message) = value else {
+        return Err(ProtocolError::NotObject);
+    };
+    let id = message.remove("id");
+    let method = match message.remove("method") {
+        None => None,
+        Some(Value::String(method)) => Some(method),
+        Some(_) => return Err(ProtocolError::Envelope("`method` is not a string")),
+    };
+    let params = message.remove("params").unwrap_or(Value::Null);
+    match (method, id) {
+        (Some(method), None) => Ok(Incoming::Notification { method, params }),
+        (Some(method), Some(id)) => {
+            if !(id.is_u64() || id.is_i64() || id.is_string()) {
+                return Err(ProtocolError::Envelope(
+                    "the `id` of a request is not a number or a string",
+                ));
+            }
+            Ok(Incoming::ServerRequest { id, method, params })
+        }
+        (None, Some(id)) => {
+            let id = id.as_u64().ok_or(ProtocolError::Envelope(
+                "the `id` of a response is not a request ID of the client",
+            ))?;
+            let result = match (message.remove("result"), message.remove("error")) {
+                (Some(result), None) => Ok(result),
+                (None, Some(error)) => Err(rpc_error(&error)?),
+                (Some(_), Some(_)) => {
+                    return Err(ProtocolError::Envelope(
+                        "a response has `result` and `error`",
+                    ));
+                }
+                (None, None) => {
+                    return Err(ProtocolError::Envelope(
+                        "a response has no `result` and no `error`",
+                    ));
+                }
+            };
+            Ok(Incoming::Response { id, result })
+        }
+        (None, None) => Err(ProtocolError::Envelope("no `method` and no `id`")),
+    }
+}
+
+fn rpc_error(error: &Value) -> Result<RpcError, ProtocolError> {
+    let code = error
+        .get("code")
+        .and_then(Value::as_i64)
+        .ok_or(ProtocolError::Envelope("the error has no integer `code`"))?;
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .ok_or(ProtocolError::Envelope("the error has no `message`"))?;
+    Ok(RpcError {
+        code,
+        message: redact_bus_url(message),
+    })
+}
+
+/// One request line, with the line end.
+pub fn request(id: u64, method: &str, params: Value) -> String {
+    line(json!({ "id": id, "method": method, "params": params }))
+}
+
+/// One notification line, with the line end.
+pub fn notification(method: &str, params: Value) -> String {
+    line(json!({ "method": method, "params": params }))
+}
+
+/// The answer to a [`Incoming::ServerRequest`], with the line end.
+pub fn response(id: &Value, result: Value) -> String {
+    line(json!({ "id": id, "result": result }))
+}
+
+/// An error answer to a [`Incoming::ServerRequest`], with the line end.
+pub fn error_response(id: &Value, code: i64, message: &str) -> String {
+    line(json!({ "id": id, "error": { "code": code, "message": message } }))
+}
+
+/// `serde_json` escapes each control character in a string, so the text of a
+/// value has no line end of its own.
+fn line(message: Value) -> String {
+    let mut text = message.to_string();
+    text.push('\n');
+    text
+}
+
+/// The parameters of `initialize`. `clientInfo` is necessary (#8).
+pub fn initialize_params(client_name: &str, client_version: &str) -> Value {
+    json!({
+        "clientInfo": { "name": client_name, "title": client_name, "version": client_version }
+    })
+}
+
+/// The parameters of `account/read`. No token refresh (#32).
+pub fn account_read_params() -> Value {
+    json!({ "refreshToken": false })
+}
+
+/// The parameters of `config/read` for the working directory of a member. With
+/// no `cwd`, the servers of the project are not in the result (#9).
+pub fn config_read_params(cwd: &Path) -> DriverResult<Value> {
+    Ok(json!({ "cwd": cwd_text(cwd)? }))
+}
+
+/// The parameters of the first `model/list` page. The result holds no hidden
+/// model (#10).
+pub fn model_list_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        None => json!({}),
+        Some(cursor) => json!({ "cursor": cursor }),
+    }
+}
+
+/// The parameters of `thread/start` (design 5.4; `docs/drivers.md`, "Send
+/// again on each start and resume").
+///
+/// `disabled_servers` holds the names from [`server_names_from_config_read`].
+/// Each one gets `{"enabled": false}`. When it holds the bus name (`room`),
+/// the result is `DriverError::InvalidConfig`: a thread `config` merges with
+/// the configuration of the user and does not replace it (#9), and the merge
+/// of the bus entry with a user entry of the same name is not tested. M1 maps
+/// only `FullAuto`: a different preset is `DriverError::Unsupported`.
+pub fn thread_start_params(cfg: &LaunchConfig, disabled_servers: &[String]) -> DriverResult<Value> {
+    Ok(Value::Object(thread_params(cfg, disabled_servers)?))
+}
+
+/// The parameters of `thread/resume`: each value of [`thread_start_params`]
+/// again, and `threadId`. A thread does not keep its MCP configuration, its
+/// card or its preset (#9, #12).
+pub fn thread_resume_params(
+    cfg: &LaunchConfig,
+    thread: &SessionId,
+    disabled_servers: &[String],
+) -> DriverResult<Value> {
+    let mut params = thread_params(cfg, disabled_servers)?;
+    params.insert("threadId".into(), json!(thread.as_str()));
+    Ok(Value::Object(params))
+}
+
+fn thread_params(
+    cfg: &LaunchConfig,
+    disabled_servers: &[String],
+) -> DriverResult<Map<String, Value>> {
+    match cfg.launch_env {
+        LaunchEnv::Native => {}
+    }
+    let (approval_policy, sandbox) = preset_settings(cfg.permission_preset)?;
+    let mut servers = Map::new();
+    for name in disabled_servers {
+        if name == SERVER_NAME {
+            return Err(DriverError::InvalidConfig(format!(
+                "the Codex configuration has an MCP server with the name \"{SERVER_NAME}\", \
+                 which the room bus uses; rename that server in the Codex configuration"
+            )));
+        }
+        servers.insert(name.clone(), json!({ "enabled": false }));
+    }
+    servers.insert(
+        SERVER_NAME.to_owned(),
+        json!({
+            "url": cfg.bus_url.expose(),
+            "required": true,
+            "default_tools_approval_mode": "approve",
+        }),
+    );
+    let mut config = Map::new();
+    config.insert("features.apps".into(), json!(false));
+    config.insert("mcp_servers".into(), Value::Object(servers));
+    if let Some(effort) = cfg.effort {
+        config.insert("model_reasoning_effort".into(), json!(effort_value(effort)));
+    }
+    let mut params = Map::new();
+    params.insert("cwd".into(), json!(cwd_text(&cfg.cwd)?));
+    params.insert("approvalPolicy".into(), json!(approval_policy));
+    params.insert("sandbox".into(), json!(sandbox));
+    params.insert("developerInstructions".into(), json!(cfg.instructions));
+    if let Some(model) = &cfg.model {
+        if model.is_empty() {
+            return Err(DriverError::InvalidConfig("the model name is empty".into()));
+        }
+        params.insert("model".into(), json!(model));
+    }
+    params.insert("config".into(), Value::Object(config));
+    Ok(params)
+}
+
+/// `approvalPolicy` and `sandbox` of a preset (PRD 6.4; #12). M1 maps only
+/// Full auto (design 2.2).
+fn preset_settings(preset: PermissionPreset) -> DriverResult<(&'static str, &'static str)> {
+    match preset {
+        PermissionPreset::FullAuto => Ok(("never", "danger-full-access")),
+        PermissionPreset::Ask | PermissionPreset::EditWorktree => Err(DriverError::Unsupported(
+            "a permission preset other than Full auto (M3)",
+        )),
+    }
+}
+
+/// The Codex value of a normalized effort level: the value of the same name
+/// (PRD 6.3; #10).
+fn effort_value(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::Max => "max",
+    }
+}
+
+/// The normalized level of a Codex effort value. `xhigh`, `ultra` and each
+/// unknown value have none (PRD 6.3).
+fn effort_from_value(value: &str) -> Option<Effort> {
+    match value {
+        "low" => Some(Effort::Low),
+        "medium" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "max" => Some(Effort::Max),
+        _ => None,
+    }
+}
+
+fn cwd_text(cwd: &Path) -> DriverResult<&str> {
+    if !cwd.is_absolute() {
+        return Err(DriverError::InvalidConfig(
+            "the working directory is not an absolute path".into(),
+        ));
+    }
+    cwd.to_str().ok_or_else(|| {
+        DriverError::InvalidConfig("the working directory is not valid UTF-8".into())
+    })
+}
+
+/// The parameters of `turn/start`: one text input. The thread keeps the model
+/// and the effort of `thread/start` or `thread/resume` (#10).
+pub fn turn_start_params(thread: &SessionId, input: &TurnInput) -> Value {
+    json!({
+        "threadId": thread.as_str(),
+        "input": [{ "type": "text", "text": input.text, "text_elements": [] }],
+    })
+}
+
+/// The names of the configured MCP servers: only the keys of
+/// `config.mcp_servers` of a `config/read` result, sorted. The result holds
+/// the full configuration of the user (#9): this function reads no value, and
+/// its errors hold none.
+pub fn server_names_from_config_read(result: &Value) -> Result<Vec<String>, ProtocolError> {
+    const WHAT: &str = "the config/read result";
+    let config = result
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or(ProtocolError::shape(WHAT, "no `config` object"))?;
+    let mut names: Vec<String> = match config.get("mcp_servers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(servers)) => servers.keys().cloned().collect(),
+        Some(_) => {
+            return Err(ProtocolError::shape(
+                WHAT,
+                "`config.mcp_servers` is not an object",
+            ));
+        }
+    };
+    names.sort();
+    Ok(names)
+}
+
+/// Why `account/read` does not give a route.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RouteProblem {
+    /// `account: null` and `requiresOpenaiAuth: true`: no login (#32).
+    #[error("Codex has no login")]
+    LoginNeeded,
+    /// `account: null` and `requiresOpenaiAuth: false`: a model provider of
+    /// the configuration of the user, not the subscription (#32).
+    #[error("Codex uses a model provider that is not OpenAI")]
+    OtherProvider,
+    /// An account type that the driver does not know, for example
+    /// `amazonBedrock`.
+    #[error("Codex reports an unknown account type")]
+    UnknownAccountType,
+    /// The result has an unknown shape.
+    #[error("unexpected shape of the account/read result: {0}")]
+    Shape(&'static str),
+}
+
+/// The route of an `account/read` result (#32): `chatgpt` is the
+/// subscription, `apiKey` is a stored API key. It reads only `account.type`
+/// and `requiresOpenaiAuth`: never the e-mail address or the plan.
+pub fn route_from_account_read(result: &Value) -> Result<Route, RouteProblem> {
+    let result = result
+        .as_object()
+        .ok_or(RouteProblem::Shape("the result is not an object"))?;
+    match result.get("account") {
+        None => Err(RouteProblem::Shape("no `account` member")),
+        Some(Value::Null) => match result.get("requiresOpenaiAuth") {
+            Some(Value::Bool(false)) => Err(RouteProblem::OtherProvider),
+            Some(Value::Bool(true)) | None => Err(RouteProblem::LoginNeeded),
+            Some(_) => Err(RouteProblem::Shape("`requiresOpenaiAuth` is not a boolean")),
+        },
+        Some(Value::Object(account)) => match account.get("type").and_then(Value::as_str) {
+            Some("chatgpt") => Ok(Route::Subscription),
+            Some("apiKey") => Ok(Route::ApiKey),
+            Some(_) => Err(RouteProblem::UnknownAccountType),
+            None => Err(RouteProblem::Shape("`account.type` is not a string")),
+        },
+        Some(_) => Err(RouteProblem::Shape("`account` is not an object")),
+    }
+}
+
+/// The models of one `model/list` page (#10). It skips a model with
+/// `hidden: true`. The effort levels of a model are the normalized levels in
+/// its `supportedReasoningEfforts`. The parser is strict: an entry with a
+/// missing member fails the list, and no fallback list exists.
+pub fn models_from_model_list(result: &Value) -> Result<Vec<ModelInfo>, ProtocolError> {
+    const WHAT: &str = "the model/list result";
+    let data = result
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(ProtocolError::shape(WHAT, "no `data` array"))?;
+    let mut models = Vec::with_capacity(data.len());
+    for entry in data {
+        let entry = entry
+            .as_object()
+            .ok_or(ProtocolError::shape(WHAT, "an entry is not an object"))?;
+        match entry.get("hidden") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => continue,
+            Some(_) => return Err(ProtocolError::shape(WHAT, "`hidden` is not a boolean")),
+        }
+        let id = entry
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or(ProtocolError::shape(WHAT, "an entry has no `model`"))?;
+        let display_name = entry
+            .get("displayName")
+            .and_then(Value::as_str)
+            .ok_or(ProtocolError::shape(WHAT, "an entry has no `displayName`"))?;
+        let is_default = entry
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .ok_or(ProtocolError::shape(WHAT, "an entry has no `isDefault`"))?;
+        let efforts = entry
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .ok_or(ProtocolError::shape(
+                WHAT,
+                "an entry has no `supportedReasoningEfforts`",
+            ))?;
+        let mut supported = Vec::with_capacity(efforts.len());
+        for effort in efforts {
+            let value = effort
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .ok_or(ProtocolError::shape(
+                    WHAT,
+                    "an effort option has no `reasoningEffort`",
+                ))?;
+            supported.extend(effort_from_value(value));
+        }
+        let effort_levels = Effort::ALL
+            .iter()
+            .copied()
+            .filter(|level| supported.contains(level))
+            .collect();
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            display_name: display_name.to_owned(),
+            is_default,
+            effort_levels,
+        });
+    }
+    Ok(models)
+}
+
+/// The cursor of the next `model/list` page. `None`: this is the last page.
+pub fn model_list_next_cursor(result: &Value) -> Result<Option<String>, ProtocolError> {
+    match result.get("nextCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) => Ok(Some(cursor.clone())),
+        Some(_) => Err(ProtocolError::shape(
+            "the model/list result",
+            "`nextCursor` is not a string",
+        )),
+    }
+}
+
+/// The facts of a `thread/start` or `thread/resume` result that the driver
+/// checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedThread {
+    /// `thread.id`. The server makes it (#8).
+    pub id: SessionId,
+    /// `modelProvider`. The subscription route has `"openai"` (#32).
+    pub model_provider: Option<String>,
+}
+
+/// Reads a `thread/start` or `thread/resume` result.
+pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
+    let id = result
+        .get("thread")
+        .and_then(|thread| thread.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(ProtocolError::shape(
+            "the thread/start or thread/resume result",
+            "no `thread.id`",
+        ))?;
+    Ok(OpenedThread {
+        id: SessionId::from(id),
+        model_provider: result
+            .get("modelProvider")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// The parameters of `mcpServerStatus/list` for one thread. The call always
+/// names a thread: with no `threadId` it starts each configured server (#9).
+pub fn mcp_server_status_list_params(thread: &SessionId) -> Value {
+    json!({ "threadId": thread.as_str(), "detail": "toolsAndAuthOnly" })
+}
+
+/// One entry of an `mcpServerStatus/list` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    /// `"connected"` for a server that runs, `"disabled"` for a server with
+    /// `enabled: false` (#9).
+    pub runtime_status: String,
+}
+
+/// The `name` and `runtimeStatus` of each entry of an `mcpServerStatus/list`
+/// result. It reads no other member (the entries hold the tools and the
+/// origin of each server).
+pub fn mcp_server_statuses(result: &Value) -> Result<Vec<McpServerStatus>, ProtocolError> {
+    const WHAT: &str = "the mcpServerStatus/list result";
+    let data = result
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(ProtocolError::shape(WHAT, "no `data` array"))?;
+    data.iter()
+        .map(|entry| {
+            let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+            Ok(McpServerStatus {
+                name: text("name").ok_or(ProtocolError::shape(WHAT, "an entry has no `name`"))?,
+                runtime_status: text("runtimeStatus").ok_or(ProtocolError::shape(
+                    WHAT,
+                    "an entry has no `runtimeStatus`",
+                ))?,
+            })
+        })
+        .collect()
+}
+
+/// The cursor of the next `mcpServerStatus/list` page. `None`: this is the
+/// last page.
+pub fn mcp_server_status_next_cursor(result: &Value) -> Result<Option<String>, ProtocolError> {
+    match result.get("nextCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) => Ok(Some(cursor.clone())),
+        Some(_) => Err(ProtocolError::shape(
+            "the mcpServerStatus/list result",
+            "`nextCursor` is not a string",
+        )),
+    }
+}
+
+/// The state in one `mcpServer/startupStatus/updated` notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpStartupState {
+    Starting,
+    Ready,
+    Failed,
+    /// A value that the recordings do not have.
+    Other,
+}
+
+/// One `mcpServer/startupStatus/updated` notification (#9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStartup {
+    /// The name of the server. Codex sends the notification only for a server
+    /// that it starts.
+    pub name: String,
+    pub state: McpStartupState,
+    /// The error text of a failed start, with no bus token.
+    pub failure: Option<String>,
+}
+
+/// Reads the `params` of one `mcpServer/startupStatus/updated` notification.
+pub fn mcp_startup(params: &Value) -> Result<McpStartup, ProtocolError> {
+    const WHAT: &str = "mcpServer/startupStatus/updated";
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(ProtocolError::shape(WHAT, "no `name`"))?;
+    let state = match params.get("status").and_then(Value::as_str) {
+        Some("starting") => McpStartupState::Starting,
+        Some("ready") => McpStartupState::Ready,
+        Some("failed") => McpStartupState::Failed,
+        Some(_) => McpStartupState::Other,
+        None => return Err(ProtocolError::shape(WHAT, "no `status`")),
+    };
+    let error = params.get("error");
+    let failure = error
+        .and_then(Value::as_str)
+        .or_else(|| {
+            error
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| params.get("failureReason").and_then(Value::as_str))
+        .map(redact_bus_url);
+    Ok(McpStartup {
+        name: name.to_owned(),
+        state,
+        failure,
+    })
+}
+
+/// Why the MCP start check failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpCheckFailure {
+    /// `StartCheck::BusConnection`: the bus server is not `connected`.
+    #[error("the bus MCP server is not connected")]
+    BusNotConnected,
+    /// `StartCheck::McpIsolation`: these servers started or are not disabled.
+    #[error("MCP servers other than the bus are active: {}", .0.join(", "))]
+    OtherServers(Vec<String>),
+}
+
+/// The start check of design 5.4 (`docs/drivers.md`, #9, "The mechanism for
+/// `codex app-server`", step 3). `started` holds the names of the
+/// `mcpServer/startupStatus/updated` notifications of the thread, and `list`
+/// the [`mcp_server_statuses`] of the thread. The check passes when no name
+/// other than the bus is in `started`, each other entry of `list` is
+/// `disabled`, and the bus entry is `connected`.
+pub fn mcp_start_check(
+    started: &[String],
+    list: &[McpServerStatus],
+) -> Result<(), McpCheckFailure> {
+    let mut others: Vec<String> = started
+        .iter()
+        .filter(|name| *name != SERVER_NAME)
+        .cloned()
+        .chain(
+            list.iter()
+                .filter(|server| server.name != SERVER_NAME && server.runtime_status != "disabled")
+                .map(|server| server.name.clone()),
+        )
+        .collect();
+    others.sort();
+    others.dedup();
+    if !others.is_empty() {
+        return Err(McpCheckFailure::OtherServers(others));
+    }
+    let connected = list
+        .iter()
+        .any(|server| server.name == SERVER_NAME && server.runtime_status == "connected");
+    if connected {
+        Ok(())
+    } else {
+        Err(McpCheckFailure::BusNotConnected)
+    }
+}
+
+/// The thread of a notification or of a server request: `params.threadId`, or
+/// `params.thread.id` for `thread/started`. `None`: the message belongs to the
+/// process, not to one thread (for example `account/updated`). One process
+/// serves several threads, so the server routes each message by this value.
+pub fn thread_id_of(params: &Value) -> Option<SessionId> {
+    params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            params
+                .get("thread")
+                .and_then(|thread| thread.get("id"))
+                .and_then(Value::as_str)
+        })
+        .filter(|id| !id.is_empty())
+        .map(SessionId::from)
+}
+
+/// The text that replaces a member token.
+pub const REDACTED: &str = "<redacted>";
+
+/// Replaces the token of each bus URL (`/mcp/<token>`) in `text` with
+/// `/mcp/<redacted>`. Codex puts the full URL of the bus in its error texts
+/// (#9). The JSON form `\/mcp\/<token>` is also replaced. The result is the
+/// same when the function runs two times.
+pub fn redact_bus_url(text: &str) -> String {
+    redact_after(&redact_after(text, "/mcp/"), "\\/mcp\\/")
+}
+
+fn redact_after(text: &str, mark: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(mark) {
+        let after = start + mark.len();
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let token_len = tail.find(|c: char| !is_token_char(c)).unwrap_or(tail.len());
+        if token_len > 0 {
+            out.push_str(REDACTED);
+        }
+        rest = &tail[token_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The characters of a URL path segment that a token can hold.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%')
+}
+
+/// The open requests of the client and their request IDs. The server answers
+/// in any order. An answer with an unknown ID, or a second answer with the
+/// same ID, finds nothing. A [`Incoming::ServerRequest`] does not use these
+/// IDs.
+#[derive(Debug)]
+pub struct PendingRequests<T> {
+    next_id: u64,
+    open: HashMap<u64, T>,
+}
+
+impl<T> Default for PendingRequests<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> PendingRequests<T> {
+    /// IDs start at 0, as in the recordings.
+    pub fn new() -> Self {
+        Self {
+            next_id: 0,
+            open: HashMap::new(),
+        }
+    }
+
+    /// Keeps `value` for a new request and returns the ID of that request.
+    pub fn open(&mut self, value: T) -> u64 {
+        while self.open.contains_key(&self.next_id) {
+            self.next_id = self.next_id.wrapping_add(1);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.open.insert(id, value);
+        id
+    }
+
+    /// The value of the request `id`, one time. `None`: the ID is unknown, or
+    /// it was answered before.
+    pub fn close(&mut self, id: u64) -> Option<T> {
+        self.open.remove(&id)
+    }
+
+    /// Each open request, for example when the process exits.
+    pub fn drain(&mut self) -> Vec<(u64, T)> {
+        let mut open: Vec<(u64, T)> = self.open.drain().collect();
+        open.sort_by_key(|(id, _)| *id);
+        open
+    }
+
+    pub fn len(&self) -> usize {
+        self.open.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::drivers::BusUrl;
+    use crate::drivers::codex::parser::test_support::{
+        recorded_params, recorded_result, run_dir, stdout_lines,
+    };
+    use crate::model::InputId;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn bus_url() -> String {
+        format!("http://127.0.0.1:54810/mcp/{TOKEN}")
+    }
+
+    fn config() -> LaunchConfig {
+        LaunchConfig {
+            launch_env: LaunchEnv::Native,
+            cwd: PathBuf::from("/work/repo"),
+            model: Some("model-from-the-list".into()),
+            effort: Some(Effort::Low),
+            instructions: "the protocol card".into(),
+            bus_url: BusUrl::new(bus_url()),
+            permission_preset: PermissionPreset::FullAuto,
+        }
+    }
+
+    fn disabled() -> Vec<String> {
+        vec!["mail".into(), "github".into()]
+    }
+
+    /// Each string and each key in `value`, with its JSON path.
+    fn strings(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
+        match value {
+            Value::String(text) => out.push((path.to_owned(), text.clone())),
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    strings(item, &format!("{path}[{index}]"), out);
+                }
+            }
+            Value::Object(members) => {
+                for (key, item) in members {
+                    let at = format!("{path}.{key}");
+                    out.push((format!("{at} (key)"), key.clone()));
+                    strings(item, &at, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // parse_line
+
+    #[test]
+    fn parse_line_separates_a_response_a_notification_and_a_server_request() {
+        assert_eq!(
+            parse_line(r#"{"id":4,"result":{"turn":{"id":"v1"}}}"#),
+            Ok(Incoming::Response {
+                id: 4,
+                result: Ok(json!({ "turn": { "id": "v1" } })),
+            })
+        );
+        assert_eq!(
+            parse_line(
+                r#"{"method":"turn/started","params":{"turn":{"id":"v1"}},"emittedAtMs":1}"#
+            ),
+            Ok(Incoming::Notification {
+                method: "turn/started".into(),
+                params: json!({ "turn": { "id": "v1" } }),
+            })
+        );
+        assert_eq!(
+            parse_line(
+                r#"{"method":"item/commandExecution/requestApproval","id":0,"params":{"itemId":"x"}}"#
+            ),
+            Ok(Incoming::ServerRequest {
+                id: json!(0),
+                method: "item/commandExecution/requestApproval".into(),
+                params: json!({ "itemId": "x" }),
+            })
+        );
+        // A `jsonrpc` member and unknown members are accepted.
+        assert_eq!(
+            parse_line("{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"other\":[1]}\r\n"),
+            Ok(Incoming::Notification {
+                method: "x".into(),
+                params: Value::Null,
+            })
+        );
+        assert!(matches!(
+            parse_line(r#"{"id":"req-7","method":"x","params":{}}"#),
+            Ok(Incoming::ServerRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_line_reads_each_line_of_the_recordings() {
+        let mut counts = [0usize; 3];
+        for line in stdout_lines(&run_dir("app-server-mcp-approval")) {
+            match parse_line(&line).unwrap() {
+                Incoming::Response { .. } => counts[0] += 1,
+                Incoming::Notification { .. } => counts[1] += 1,
+                Incoming::ServerRequest { id, method, .. } => {
+                    assert_eq!(id, json!(0));
+                    assert_eq!(method, "mcpServer/elicitation/request");
+                    counts[2] += 1;
+                }
+            }
+        }
+        // `stdin.txt` has 6 requests. The server sent one request.
+        assert_eq!(counts[0], 6);
+        assert_eq!(counts[2], 1);
+        assert!(counts[1] > 20);
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_message_is_an_error_with_no_text_of_the_line() {
+        let secret = format!("http://127.0.0.1:1/mcp/{TOKEN}");
+        let cases = [
+            (String::new(), ProtocolError::Empty),
+            ("   \r\n".to_owned(), ProtocolError::Empty),
+            (
+                format!("not json {secret}"),
+                ProtocolError::NotJson { column: 2 },
+            ),
+            (
+                format!(r#"{{"method":"x","params":{{"url":"{secret}"#),
+                ProtocolError::NotJson { column: 0 },
+            ),
+            (format!(r#"["{secret}"]"#), ProtocolError::NotObject),
+            ("42".to_owned(), ProtocolError::NotObject),
+            (format!(r#""{secret}""#), ProtocolError::NotObject),
+            (
+                format!(r#"{{"method":7,"params":"{secret}"}}"#),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                format!(r#"{{"params":"{secret}"}}"#),
+                ProtocolError::Envelope(""),
+            ),
+            (r#"{"id":1}"#.to_owned(), ProtocolError::Envelope("")),
+            (
+                r#"{"id":1,"result":1,"error":{"code":1,"message":"m"}}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                r#"{"id":-1,"result":1}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                r#"{"id":"a","result":1}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                r#"{"id":null,"error":{"code":-32700,"message":"m"}}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                r#"{"id":1,"error":{"message":"m"}}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                r#"{"id":1,"error":{"code":1}}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+            (
+                r#"{"id":[1],"method":"x"}"#.to_owned(),
+                ProtocolError::Envelope(""),
+            ),
+        ];
+        for (line, expected) in cases {
+            let error = parse_line(&line).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "{line}: {error:?}"
+            );
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(TOKEN), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_line_parses_and_a_line_over_the_limit_is_refused() {
+        let text = "é".repeat(2 * 1024 * 1024);
+        let line =
+            json!({ "method": "item/agentMessage/delta", "params": { "delta": text } }).to_string();
+        let Ok(Incoming::Notification { params, .. }) = parse_line(&line) else {
+            panic!("the long line does not parse")
+        };
+        assert_eq!(params["delta"].as_str().map(str::len), Some(text.len()));
+        let too_long = " ".repeat(MAX_LINE_BYTES + 1);
+        assert_eq!(
+            parse_line(&too_long),
+            Err(ProtocolError::TooLong {
+                bytes: MAX_LINE_BYTES + 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_line_is_an_error_and_not_a_stack_overflow() {
+        let depth = 100_000;
+        let line = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(matches!(
+            parse_line(&line),
+            Err(ProtocolError::NotJson { .. })
+        ));
+        let line = format!(
+            r#"{{"method":"x","params":{}{}}}"#,
+            "{\"a\":".repeat(depth),
+            "}".repeat(depth)
+        );
+        assert!(matches!(
+            parse_line(&line),
+            Err(ProtocolError::NotJson { .. })
+        ));
+    }
+
+    #[test]
+    fn an_error_response_has_the_code_and_a_message_with_no_bus_token() {
+        let line = json!({ "id": 3, "error": { "code": -32603, "message": format!(
+            "error creating thread: Fatal error: Failed to initialize session: required MCP \
+             servers failed to initialize: room: connection to {} failed", bus_url()) } })
+        .to_string();
+        let Ok(Incoming::Response {
+            id: 3,
+            result: Err(error),
+        }) = parse_line(&line)
+        else {
+            panic!("not an error response")
+        };
+        assert_eq!(error.code, -32603);
+        assert!(!error.message.contains(TOKEN), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains("http://127.0.0.1:54810/mcp/<redacted> failed")
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("error -32603: error creating thread")
+        );
+        // A recorded error response.
+        let recorded = stdout_lines(&run_dir("app-server-interrupt"))
+            .into_iter()
+            .find_map(|line| match parse_line(&line) {
+                Ok(Incoming::Response {
+                    result: Err(error), ..
+                }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            recorded,
+            RpcError {
+                code: -32600,
+                message: "no active turn to interrupt".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_protocol_error_becomes_a_driver_protocol_error() {
+        let error: DriverError = ProtocolError::Shape {
+            what: "turn/started",
+            reason: "no `turn.id`",
+        }
+        .into();
+        assert!(matches!(error, DriverError::Protocol(_)));
+        assert_eq!(
+            error.to_string(),
+            "protocol error: unexpected shape of turn/started: no `turn.id`"
+        );
+    }
+
+    // Builders of lines and requests.
+
+    #[test]
+    fn each_built_message_is_one_line_with_a_line_end() {
+        let input = TurnInput {
+            id: InputId::from("in-1"),
+            text: "line one\nline two\r\n\u{2028}end".into(),
+        };
+        let lines = [
+            request(
+                5,
+                method::TURN_START,
+                turn_start_params(&SessionId::from("t"), &input),
+            ),
+            notification(method::INITIALIZED, json!({})),
+            response(&json!(0), json!({ "decision": "decline" })),
+            error_response(&json!("r-1"), -32601, "not supported\nby the client"),
+        ];
+        for text in &lines {
+            assert!(text.ends_with('\n'), "{text}");
+            assert_eq!(text.matches('\n').count(), 1, "{text}");
+            assert!(!text.contains('\r'), "{text}");
+            assert!(!text.contains("jsonrpc"), "{text}");
+        }
+        let sent: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(sent["id"], 5);
+        assert_eq!(sent["method"], "turn/start");
+        assert_eq!(sent["params"]["input"][0]["text"], input.text);
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[1]).unwrap(),
+            json!({ "method": "initialized", "params": {} })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[2]).unwrap(),
+            json!({ "id": 0, "result": { "decision": "decline" } })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[3]).unwrap()["error"]["code"],
+            -32601
+        );
+    }
+
+    #[test]
+    fn the_handshake_and_read_requests_equal_the_recorded_requests() {
+        let recorded = recorded_params("app-server", method::INITIALIZE);
+        let built = initialize_params("agent-rooms-spike", "0.0.0");
+        assert_eq!(built["clientInfo"]["name"], recorded["clientInfo"]["name"]);
+        assert_eq!(
+            built["clientInfo"]["version"],
+            recorded["clientInfo"]["version"]
+        );
+        assert_eq!(
+            account_read_params(),
+            recorded_params("app-server-mcp-approval", method::ACCOUNT_READ)
+        );
+        let config_read = recorded_params("app-server-mcp-approval", method::CONFIG_READ);
+        let cwd = PathBuf::from(config_read["cwd"].as_str().unwrap());
+        assert_eq!(config_read_params(&cwd).unwrap(), config_read);
+        assert_eq!(
+            model_list_params(None),
+            recorded_params("app-server-model-list", method::MODEL_LIST)
+        );
+        assert_eq!(model_list_params(Some("1")), json!({ "cursor": "1" }));
+        assert!(config_read_params(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn thread_start_params_have_the_shape_of_drivers_md() {
+        let params = thread_start_params(&config(), &disabled()).unwrap();
+        assert_eq!(
+            params,
+            json!({
+                "cwd": "/work/repo",
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+                "developerInstructions": "the protocol card",
+                "model": "model-from-the-list",
+                "config": {
+                    "features.apps": false,
+                    "model_reasoning_effort": "low",
+                    "mcp_servers": {
+                        "room": {
+                            "url": bus_url(),
+                            "required": true,
+                            "default_tools_approval_mode": "approve",
+                        },
+                        "mail": { "enabled": false },
+                        "github": { "enabled": false },
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn the_bus_url_occurs_only_in_the_url_of_the_room_entry() {
+        let thread = SessionId::from("01a23d5e-6a9e-7d51-b91e-5c4da67de26f");
+        for params in [
+            thread_start_params(&config(), &disabled()).unwrap(),
+            thread_resume_params(&config(), &thread, &disabled()).unwrap(),
+        ] {
+            let mut found = Vec::new();
+            strings(&params, "", &mut found);
+            let with_token: Vec<&String> = found
+                .iter()
+                .filter(|(_, text)| text.contains(TOKEN))
+                .map(|(path, _)| path)
+                .collect();
+            assert_eq!(with_token, [".config.mcp_servers.room.url"]);
+        }
+        let line = request(
+            3,
+            method::THREAD_START,
+            thread_start_params(&config(), &[]).unwrap(),
+        );
+        assert_eq!(line.matches(TOKEN).count(), 1);
+    }
+
+    #[test]
+    fn a_configured_server_with_the_bus_name_is_invalid_config() {
+        let names = vec!["mail".to_owned(), SERVER_NAME.to_owned()];
+        let thread = SessionId::from("t");
+        for result in [
+            thread_start_params(&config(), &names),
+            thread_resume_params(&config(), &thread, &names),
+        ] {
+            let Err(DriverError::InvalidConfig(text)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(text.contains("\"room\""), "{text}");
+            assert!(text.contains("rename"), "{text}");
+            assert!(
+                !text.contains(TOKEN) && !text.contains("127.0.0.1"),
+                "{text}"
+            );
+        }
+        // A name twice is one entry.
+        let names = vec!["mail".to_owned(), "mail".to_owned()];
+        let params = thread_start_params(&config(), &names).unwrap();
+        let servers = params["config"]["mcp_servers"].as_object().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers["mail"], json!({ "enabled": false }));
+    }
+
+    #[test]
+    fn model_and_effort_are_sent_only_when_they_are_set() {
+        let mut cfg = config();
+        cfg.model = None;
+        cfg.effort = None;
+        let params = thread_start_params(&cfg, &[]).unwrap();
+        assert!(params.get("model").is_none());
+        assert!(params["config"].get("model_reasoning_effort").is_none());
+        for (effort, value) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+            (Effort::Max, "max"),
+        ] {
+            cfg.effort = Some(effort);
+            let params = thread_start_params(&cfg, &[]).unwrap();
+            assert_eq!(params["config"]["model_reasoning_effort"], value);
+        }
+    }
+
+    #[test]
+    fn a_preset_other_than_full_auto_is_unsupported_and_a_bad_config_is_invalid() {
+        for preset in [PermissionPreset::Ask, PermissionPreset::EditWorktree] {
+            let mut cfg = config();
+            cfg.permission_preset = preset;
+            assert!(matches!(
+                thread_start_params(&cfg, &[]),
+                Err(DriverError::Unsupported(_))
+            ));
+            assert!(matches!(
+                thread_resume_params(&cfg, &SessionId::from("t"), &[]),
+                Err(DriverError::Unsupported(_))
+            ));
+        }
+        let mut cfg = config();
+        cfg.cwd = PathBuf::from("relative/dir");
+        assert!(matches!(
+            thread_start_params(&cfg, &[]),
+            Err(DriverError::InvalidConfig(_))
+        ));
+        let mut cfg = config();
+        cfg.model = Some(String::new());
+        assert!(matches!(
+            thread_start_params(&cfg, &[]),
+            Err(DriverError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn thread_start_params_equal_the_recorded_request_for_the_keys_that_the_driver_sets() {
+        // Spike #11 started this thread with a model, an effort, a card and
+        // `approvalPolicy: "never"`.
+        let recorded = recorded_params("app-server-auto-compact", method::THREAD_START);
+        let cfg = LaunchConfig {
+            cwd: PathBuf::from(recorded["cwd"].as_str().unwrap()),
+            model: recorded["model"].as_str().map(str::to_owned),
+            effort: Some(Effort::Low),
+            instructions: recorded["developerInstructions"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            ..config()
+        };
+        let built = thread_start_params(&cfg, &[]).unwrap();
+        for key in ["cwd", "model", "developerInstructions", "approvalPolicy"] {
+            assert_eq!(built[key], recorded[key], "{key}");
+        }
+        assert_eq!(
+            built["config"]["model_reasoning_effort"],
+            recorded["config"]["model_reasoning_effort"]
+        );
+    }
+
+    #[test]
+    fn thread_resume_params_equal_the_recorded_request_and_hold_each_start_value() {
+        let recorded = recorded_params("app-server-resume", method::THREAD_RESUME);
+        let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
+        let built = thread_resume_params(&config(), &thread, &disabled()).unwrap();
+        // The spike sent only `threadId`. The driver sends it in the same form.
+        for (key, value) in recorded.as_object().unwrap() {
+            assert_eq!(&built[key], value, "{key}");
+        }
+        // And each value of `thread/start` again (#9, #12).
+        let mut start = thread_start_params(&config(), &disabled()).unwrap();
+        start["threadId"] = json!(thread.as_str());
+        assert_eq!(built, start);
+    }
+
+    #[test]
+    fn turn_start_params_equal_the_recorded_request() {
+        let recorded = recorded_params("app-server-resume", method::TURN_START);
+        let input = TurnInput {
+            id: InputId::from("in-1"),
+            text: recorded["input"][0]["text"].as_str().unwrap().to_owned(),
+        };
+        let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
+        assert_eq!(turn_start_params(&thread, &input), recorded);
+    }
+
+    // Readers of results.
+
+    #[test]
+    fn server_names_from_config_read_returns_only_the_names() {
+        let secret = "sk-FAKE-secret-value-123";
+        let result = json!({
+            "config": {
+                "model": "x",
+                "mcp_servers": {
+                    "mail": { "command": "mail-mcp", "args": ["--token", secret],
+                              "env": { "MAIL_TOKEN": secret } },
+                    "github": { "url": format!("https://example.com/mcp/{secret}"),
+                                "http_headers": { "Authorization": format!("Bearer {secret}") } },
+                },
+                "projects": { "/home/someone/secret-project": { "trust_level": "trusted" } },
+            },
+            "origins": { "mcp_servers.mail": { "name": { "type": "user", "file": secret } } },
+        });
+        let logs = crate::logging::capture(tracing::Level::TRACE);
+        let names = server_names_from_config_read(&result).unwrap();
+        assert_eq!(names, ["github", "mail"]);
+        assert!(!format!("{names:?}").contains(secret));
+        let bad = [
+            json!({ "config": { "mcp_servers": secret } }),
+            json!({ "settings": { "mcp_servers": { "a": secret } } }),
+            json!(secret),
+        ];
+        for result in bad {
+            let error = server_names_from_config_read(&result).unwrap_err();
+            assert!(!format!("{error} {error:?}").contains(secret), "{error}");
+        }
+        assert!(!logs.text().contains(secret), "{}", logs.text());
+        // The recorded stub, and a configuration with no table.
+        assert_eq!(
+            server_names_from_config_read(&recorded_result(
+                "app-server-mcp-approval",
+                "config/read"
+            )),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            server_names_from_config_read(&json!({ "config": {} })),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            server_names_from_config_read(&json!({ "config": { "mcp_servers": null } })),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn route_from_account_read_reads_the_account_type_and_never_the_plan() {
+        let subscription = recorded_result("app-server", "account/read");
+        assert_eq!(subscription["account"]["planType"], "PLAN");
+        assert_eq!(
+            route_from_account_read(&subscription),
+            Ok(Route::Subscription)
+        );
+        assert_eq!(
+            route_from_account_read(&recorded_result("app-server-logged-out", "account/read")),
+            Err(RouteProblem::LoginNeeded)
+        );
+        let cases = [
+            (
+                json!({ "account": { "type": "apiKey" }, "requiresOpenaiAuth": true }),
+                Ok(Route::ApiKey),
+            ),
+            (
+                json!({ "account": null, "requiresOpenaiAuth": false }),
+                Err(RouteProblem::OtherProvider),
+            ),
+            (json!({ "account": null }), Err(RouteProblem::LoginNeeded)),
+            (
+                json!({ "account": { "type": "amazonBedrock" } }),
+                Err(RouteProblem::UnknownAccountType),
+            ),
+            (
+                json!({ "account": { "email": "EMAIL" } }),
+                Err(RouteProblem::Shape("")),
+            ),
+            (
+                json!({ "account": "chatgpt" }),
+                Err(RouteProblem::Shape("")),
+            ),
+            (
+                json!({ "requiresOpenaiAuth": true }),
+                Err(RouteProblem::Shape("")),
+            ),
+            (
+                json!({ "account": null, "requiresOpenaiAuth": "yes" }),
+                Err(RouteProblem::Shape("")),
+            ),
+            (json!([]), Err(RouteProblem::Shape(""))),
+        ];
+        for (result, expected) in cases {
+            let route = route_from_account_read(&result);
+            match (&route, &expected) {
+                (Err(RouteProblem::Shape(_)), Err(RouteProblem::Shape(_))) => {}
+                _ => assert_eq!(route, expected, "{result}"),
+            }
+        }
+        let text = format!("{:?}", route_from_account_read(&subscription));
+        assert!(!text.contains("PLAN") && !text.contains("EMAIL"), "{text}");
+    }
+
+    #[test]
+    fn models_from_model_list_gives_the_visible_models_with_one_default_and_effort_levels() {
+        let result = recorded_result("app-server-model-list", "model/list");
+        let models = models_from_model_list(&result).unwrap();
+        assert!(!models.is_empty());
+        assert_eq!(models.iter().filter(|model| model.is_default).count(), 1);
+        for model in &models {
+            assert!(!model.effort_levels.is_empty(), "{}", model.id);
+            assert!(!model.display_name.is_empty(), "{}", model.id);
+        }
+        // The IDs are the `model` values of the recording, in order.
+        let recorded: Vec<&str> = result["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["model"].as_str().unwrap())
+            .collect();
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, recorded);
+        // `xhigh` and `ultra` have no normalized level (PRD 6.3).
+        let first = &result["data"][0]["supportedReasoningEfforts"];
+        assert!(first.to_string().contains("xhigh"));
+        assert_eq!(models[0].effort_levels, Effort::ALL);
+        assert_eq!(model_list_next_cursor(&result), Ok(None));
+    }
+
+    #[test]
+    fn models_from_model_list_skips_hidden_models_and_reads_the_cursor() {
+        let path = run_dir("app-server-model-list");
+        let pages: Vec<Value> = stdout_lines(&path)
+            .iter()
+            .filter_map(|line| match parse_line(line) {
+                Ok(Incoming::Response {
+                    result: Ok(result), ..
+                }) if result.get("data").is_some() => Some(result),
+                _ => None,
+            })
+            .collect();
+        // The second request has `includeHidden: true`.
+        let all = &pages[1];
+        let visible = all["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["hidden"] == false)
+            .count();
+        assert!(visible < all["data"].as_array().unwrap().len());
+        assert_eq!(models_from_model_list(all).unwrap().len(), visible);
+        // The third request has `limit: 1`.
+        assert_eq!(models_from_model_list(&pages[2]).unwrap().len(), 1);
+        assert_eq!(model_list_next_cursor(&pages[2]), Ok(Some("1".to_owned())));
+        assert!(model_list_next_cursor(&json!({ "nextCursor": 1 })).is_err());
+    }
+
+    #[test]
+    fn a_model_list_entry_with_a_missing_member_fails_the_list() {
+        let good = json!({ "model": "m", "displayName": "M", "isDefault": true, "hidden": false,
+            "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "ultra" }] });
+        assert_eq!(
+            models_from_model_list(&json!({ "data": [good] })).unwrap(),
+            [ModelInfo {
+                id: "m".into(),
+                display_name: "M".into(),
+                is_default: true,
+                effort_levels: vec![Effort::Low],
+            }]
+        );
+        for key in [
+            "model",
+            "displayName",
+            "isDefault",
+            "supportedReasoningEfforts",
+        ] {
+            let mut entry = good.clone();
+            entry.as_object_mut().unwrap().remove(key);
+            assert!(
+                models_from_model_list(&json!({ "data": [entry] })).is_err(),
+                "{key}"
+            );
+        }
+        let mut entry = good.clone();
+        entry["supportedReasoningEfforts"] = json!([{ "description": "x" }]);
+        assert!(models_from_model_list(&json!({ "data": [entry] })).is_err());
+        let mut entry = good.clone();
+        entry["hidden"] = json!("no");
+        assert!(models_from_model_list(&json!({ "data": [entry] })).is_err());
+        assert!(models_from_model_list(&json!({ "data": [1] })).is_err());
+        assert!(models_from_model_list(&json!({})).is_err());
+        // A model with no known level has an empty list.
+        let mut entry = good;
+        entry["supportedReasoningEfforts"] = json!([{ "reasoningEffort": "xhigh" }]);
+        assert!(
+            models_from_model_list(&json!({ "data": [entry] })).unwrap()[0]
+                .effort_levels
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn opened_thread_reads_the_thread_id_and_the_model_provider() {
+        let thread = opened_thread(&recorded_result("app-server", "thread/start")).unwrap();
+        let recorded = recorded_params("app-server", method::TURN_START);
+        assert_eq!(thread.id.as_str(), recorded["threadId"].as_str().unwrap());
+        assert_eq!(thread.model_provider.as_deref(), Some("openai"));
+        let resumed =
+            opened_thread(&recorded_result("app-server-resume", "thread/resume")).unwrap();
+        assert_eq!(resumed.id, thread.id);
+        assert!(opened_thread(&json!({ "thread": {} })).is_err());
+    }
+
+    #[test]
+    fn thread_id_of_routes_each_message_of_a_thread() {
+        let thread = recorded_params("app-server", method::TURN_START)["threadId"].clone();
+        let mut with_thread = 0;
+        for line in stdout_lines(&run_dir("app-server")) {
+            let (method, params) = match parse_line(&line).unwrap() {
+                Incoming::Notification { method, params } => (method, params),
+                _ => continue,
+            };
+            match thread_id_of(&params) {
+                Some(id) => {
+                    assert_eq!(id.as_str(), thread, "{method}");
+                    with_thread += 1;
+                }
+                None => assert!(
+                    [
+                        "account/updated",
+                        "account/rateLimits/updated",
+                        "remoteControl/status/changed"
+                    ]
+                    .contains(&method.as_str()),
+                    "{method}"
+                ),
+            }
+        }
+        assert!(with_thread > 10);
+        assert_eq!(
+            thread_id_of(&json!({ "thread": { "id": "a" } })),
+            Some(SessionId::from("a"))
+        );
+        assert_eq!(thread_id_of(&json!({ "threadId": "" })), None);
+        assert_eq!(thread_id_of(&json!({ "threadId": 4 })), None);
+    }
+
+    // The MCP start check (issue #95).
+
+    fn status(name: &str, runtime_status: &str) -> McpServerStatus {
+        McpServerStatus {
+            name: name.into(),
+            runtime_status: runtime_status.into(),
+        }
+    }
+
+    /// The startup notifications of the thread of a recorded run.
+    fn recorded_startups(run: &str) -> Vec<McpStartup> {
+        stdout_lines(&run_dir(run))
+            .iter()
+            .filter_map(|line| match parse_line(line) {
+                Ok(Incoming::Notification { method, params })
+                    if method == MCP_STARTUP_STATUS_UPDATED =>
+                {
+                    Some(mcp_startup(&params).unwrap())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mcp_server_status_list_params_equal_the_recorded_request() {
+        let recorded = recorded_params("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
+        let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
+        assert_eq!(mcp_server_status_list_params(&thread), recorded);
+    }
+
+    #[test]
+    fn mcp_server_statuses_reads_the_name_and_the_runtime_status_of_the_recorded_result() {
+        let result = recorded_result("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
+        // The test server of spike #9 has the name `bus`.
+        assert_eq!(
+            mcp_server_statuses(&result),
+            Ok(vec![status("bus", "connected")])
+        );
+        assert_eq!(mcp_server_status_next_cursor(&result), Ok(None));
+        assert_eq!(
+            mcp_server_status_next_cursor(&json!({ "nextCursor": "2" })),
+            Ok(Some("2".into()))
+        );
+        assert!(mcp_server_status_next_cursor(&json!({ "nextCursor": 2 })).is_err());
+        for bad in [
+            json!({}),
+            json!({ "data": [{ "name": "a" }] }),
+            json!({ "data": [{ "runtimeStatus": "connected" }] }),
+            json!({ "data": [3] }),
+        ] {
+            assert!(mcp_server_statuses(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mcp_startup_reads_the_recorded_notifications() {
+        assert_eq!(
+            recorded_startups("app-server-mcp-approval"),
+            [
+                McpStartup {
+                    name: "bus".into(),
+                    state: McpStartupState::Starting,
+                    failure: None
+                },
+                McpStartup {
+                    name: "bus".into(),
+                    state: McpStartupState::Ready,
+                    failure: None
+                },
+            ]
+        );
+        let startups = recorded_startups("app-server");
+        assert!(!startups.is_empty());
+        assert!(startups.iter().all(|startup| startup.name == "codex_apps"));
+    }
+
+    #[test]
+    fn mcp_startup_reads_a_failure_with_no_bus_token_and_refuses_a_bad_shape() {
+        let failure = format!("handshake with {} failed", bus_url());
+        for params in [
+            json!({ "name": "room", "status": "failed", "error": failure }),
+            json!({ "name": "room", "status": "failed", "error": { "message": failure } }),
+            json!({ "name": "room", "status": "failed", "error": null, "failureReason": failure }),
+        ] {
+            let startup = mcp_startup(&params).unwrap();
+            assert_eq!(startup.state, McpStartupState::Failed);
+            let text = startup.failure.unwrap();
+            assert!(!text.contains(TOKEN), "{text}");
+            assert!(text.contains("/mcp/<redacted>"), "{text}");
+        }
+        assert_eq!(
+            mcp_startup(&json!({ "name": "room", "status": "paused" }))
+                .unwrap()
+                .state,
+            McpStartupState::Other
+        );
+        assert!(mcp_startup(&json!({ "status": "ready" })).is_err());
+        assert!(mcp_startup(&json!({ "name": "room" })).is_err());
+    }
+
+    #[test]
+    fn mcp_start_check_passes_only_for_a_connected_bus_and_no_other_active_server() {
+        let room = SERVER_NAME;
+        assert_eq!(
+            mcp_start_check(&[room.into()], &[status(room, "connected")]),
+            Ok(())
+        );
+        assert_eq!(
+            mcp_start_check(
+                &[room.into(), room.into()],
+                &[status("mail", "disabled"), status(room, "connected")]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            mcp_start_check(
+                &[room.into(), "codex_apps".into()],
+                &[status(room, "connected")]
+            ),
+            Err(McpCheckFailure::OtherServers(vec!["codex_apps".into()]))
+        );
+        assert_eq!(
+            mcp_start_check(
+                &[room.into()],
+                &[
+                    status(room, "connected"),
+                    status("mail", "connected"),
+                    status("b", "starting")
+                ]
+            ),
+            Err(McpCheckFailure::OtherServers(vec![
+                "b".into(),
+                "mail".into()
+            ]))
+        );
+        for list in [
+            vec![],
+            vec![status(room, "failed")],
+            vec![status(room, "disabled"), status("mail", "disabled")],
+        ] {
+            assert_eq!(
+                mcp_start_check(&[room.into()], &list),
+                Err(McpCheckFailure::BusNotConnected),
+                "{list:?}"
+            );
+        }
+        assert_eq!(
+            McpCheckFailure::OtherServers(vec!["a".into(), "b".into()]).to_string(),
+            "MCP servers other than the bus are active: a, b"
+        );
+    }
+
+    #[test]
+    fn mcp_start_check_on_the_recorded_runs() {
+        // The run of spike #9 with the isolation config passes when its test
+        // server takes the bus name.
+        let rename = |name: &str| {
+            if name == "bus" {
+                SERVER_NAME.to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        let started: Vec<String> = recorded_startups("app-server-mcp-approval")
+            .iter()
+            .map(|startup| rename(&startup.name))
+            .collect();
+        let list: Vec<McpServerStatus> = mcp_server_statuses(&recorded_result(
+            "app-server-mcp-approval",
+            method::MCP_SERVER_STATUS_LIST,
+        ))
+        .unwrap()
+        .into_iter()
+        .map(|server| McpServerStatus {
+            name: rename(&server.name),
+            ..server
+        })
+        .collect();
+        assert_eq!(mcp_start_check(&started, &list), Ok(()));
+        // The run of spike #8 had no isolation: `codex_apps` started.
+        let started: Vec<String> = recorded_startups("app-server")
+            .into_iter()
+            .map(|startup| startup.name)
+            .collect();
+        assert_eq!(
+            mcp_start_check(&started, &list),
+            Err(McpCheckFailure::OtherServers(vec!["codex_apps".into()]))
+        );
+    }
+
+    // redact_bus_url
+
+    #[test]
+    fn redact_bus_url_removes_the_token_from_the_error_text_of_drivers_md() {
+        // `docs/drivers.md` (#9): `thread/start` with `"required": true` fails
+        // with this text, and the text holds the full URL of the bus.
+        let text = format!(
+            "error creating thread: Fatal error: Failed to initialize session: required MCP \
+             servers failed to initialize: room: handshake with {} failed",
+            bus_url()
+        );
+        let redacted = redact_bus_url(&text);
+        assert!(!redacted.contains(TOKEN), "{redacted}");
+        assert_eq!(
+            redacted,
+            "error creating thread: Fatal error: Failed to initialize session: required MCP \
+             servers failed to initialize: room: handshake with \
+             http://127.0.0.1:54810/mcp/<redacted> failed"
+        );
+        assert_eq!(redact_bus_url(&redacted), redacted);
+    }
+
+    #[test]
+    fn redact_bus_url_handles_each_position_and_form() {
+        let cases = [
+            ("no url here", "no url here".to_owned()),
+            ("/mcp/", "/mcp/".to_owned()),
+            ("/mcp/ and /mcp/x", "/mcp/ and /mcp/<redacted>".to_owned()),
+            (
+                "a /mcp/abc, b \"/mcp/DEF-1\" c",
+                "a /mcp/<redacted>, b \"/mcp/<redacted>\" c".to_owned(),
+            ),
+            (
+                "url=http://h/mcp/t0k3n?x=1#y",
+                "url=http://h/mcp/<redacted>?x=1#y".to_owned(),
+            ),
+            (
+                "{\"u\":\"http:\\/\\/h\\/mcp\\/tok\"}",
+                "{\"u\":\"http:\\/\\/h\\/mcp\\/<redacted>\"}".to_owned(),
+            ),
+            ("é/mcp/é", "é/mcp/é".to_owned()),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(redact_bus_url(text), expected, "{text}");
+        }
+    }
+
+    // PendingRequests
+
+    #[test]
+    fn pending_requests_correlate_answers_in_any_order_and_only_one_time() {
+        let mut pending = PendingRequests::new();
+        let a = pending.open("initialize");
+        let b = pending.open("account/read");
+        let c = pending.open("thread/start");
+        assert_eq!((a, b, c), (0, 1, 2));
+        assert_eq!(pending.len(), 3);
+        // Out of order.
+        assert_eq!(pending.close(c), Some("thread/start"));
+        assert_eq!(pending.close(a), Some("initialize"));
+        // A second answer with the same ID, and an unknown ID.
+        assert_eq!(pending.close(a), None);
+        assert_eq!(pending.close(99), None);
+        assert_eq!(pending.open("turn/start"), 3);
+        assert_eq!(pending.drain(), [(1, "account/read"), (3, "turn/start")]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_server_request_does_not_answer_a_request_of_the_client() {
+        let mut pending = PendingRequests::new();
+        let id = pending.open("thread/start");
+        assert_eq!(id, 0);
+        let line = r#"{"method":"item/commandExecution/requestApproval","id":0,"params":{}}"#;
+        let Ok(Incoming::ServerRequest { id: server_id, .. }) = parse_line(line) else {
+            panic!("not a server request")
+        };
+        assert_eq!(server_id, json!(0));
+        // Only a response closes the request of the client.
+        assert_eq!(pending.len(), 1);
+        let Ok(Incoming::Response { id: answer, .. }) = parse_line(r#"{"id":0,"result":{}}"#)
+        else {
+            panic!("not a response")
+        };
+        assert_eq!(pending.close(answer), Some("thread/start"));
+    }
+
+    #[test]
+    fn pending_requests_skip_an_id_that_is_still_open_after_a_wrap() {
+        let mut pending = PendingRequests::new();
+        assert_eq!(pending.open('a'), 0);
+        pending.next_id = u64::MAX;
+        assert_eq!(pending.open('b'), u64::MAX);
+        assert_eq!(pending.open('c'), 1);
+        assert_eq!(pending.close(0), Some('a'));
+    }
+
+    proptest! {
+        #[test]
+        fn redact_bus_url_never_leaves_a_token(
+            prefix in "[ g-z:,\"(]{0,20}",
+            token in "[0-9a-f]{16,64}",
+            suffix in "[ g-z:,\"()]{0,20}",
+        ) {
+            let text = format!("{prefix}http://127.0.0.1:1/mcp/{token}{suffix}");
+            let redacted = redact_bus_url(&text);
+            prop_assert!(!redacted.contains(&token));
+            prop_assert_eq!(redact_bus_url(&redacted), redacted.clone());
+        }
+
+        #[test]
+        fn parse_line_never_panics_on_arbitrary_text(text in "\\PC{0,256}") {
+            let _ = parse_line(&text);
+        }
+
+        #[test]
+        fn pending_requests_answer_each_open_request_one_time(
+            order in Just((0u64..32).collect::<Vec<_>>()).prop_shuffle(),
+        ) {
+            let mut pending = PendingRequests::new();
+            for n in 0u64..32 {
+                prop_assert_eq!(pending.open(n), n);
+            }
+            for id in order {
+                prop_assert_eq!(pending.close(id), Some(id));
+                prop_assert_eq!(pending.close(id), None);
+            }
+            prop_assert!(pending.is_empty());
+        }
+    }
+}

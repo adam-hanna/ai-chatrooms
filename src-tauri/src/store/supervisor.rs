@@ -1,10 +1,13 @@
 //! `SupervisorStore`: the writes to `sessions`, `turns` and `turn_events`
 //! (`docs/design.md`, section 3.3).
 //!
-//! Stub of wave 0 (#56). Issue #57 writes the bodies.
+//! Each write is one transaction on the write pool. Each read is one read on
+//! the read pool.
 
 use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteRow;
 
+use super::rows;
 use super::{StoreError, StoreResult};
 use crate::model::{
     MemberId, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId,
@@ -14,9 +17,7 @@ use crate::model::{
 /// The writer of the supervisor tables. Clones share the pools.
 #[derive(Debug, Clone)]
 pub struct SupervisorStore {
-    #[allow(dead_code, reason = "Issue #57 writes the bodies.")]
     writer: SqlitePool,
-    #[allow(dead_code, reason = "Issue #57 writes the bodies.")]
     reader: SqlitePool,
 }
 
@@ -78,6 +79,55 @@ pub struct TurnEventRow {
     pub payload: serde_json::Value,
 }
 
+fn session_from_row(row: &SqliteRow) -> StoreResult<SessionRow> {
+    Ok(SessionRow {
+        id: SessionRowId(rows::get_text(row, "id")?),
+        member: MemberId(rows::get_text(row, "member_id")?),
+        vendor: SessionId(rows::get_text(row, "vendor_session_id")?),
+        origin: rows::get_enum(row, "origin")?,
+        route: rows::get_opt_enum(row, "route")?,
+        started_at: rows::get_i64(row, "started_at")?,
+        ended_at: rows::get_opt_i64(row, "ended_at")?,
+    })
+}
+
+fn turn_from_row(row: &SqliteRow) -> StoreResult<TurnRow> {
+    let context_tokens = rows::get_opt_u64(row, "context_tokens")?;
+    let input_tokens = rows::get_opt_u64(row, "input_tokens")?;
+    let output_tokens = rows::get_opt_u64(row, "output_tokens")?;
+    let context_window = rows::get_opt_u64(row, "context_window")?;
+    // `end_turn` writes the three counts together, or none of them.
+    let usage = match (context_tokens, input_tokens, output_tokens) {
+        (Some(context_tokens), Some(input_tokens), Some(output_tokens)) => Some(TurnUsage {
+            context_tokens,
+            context_window,
+            input_tokens,
+            output_tokens,
+        }),
+        _ => None,
+    };
+    Ok(TurnRow {
+        id: TurnId(rows::get_text(row, "id")?),
+        member: MemberId(rows::get_text(row, "member_id")?),
+        session: SessionRowId(rows::get_text(row, "session_id")?),
+        trigger: rows::get_enum(row, "trigger")?,
+        state: rows::get_enum(row, "state")?,
+        input: rows::get_text(row, "input")?,
+        usage,
+        started_at: rows::get_i64(row, "started_at")?,
+        ended_at: rows::get_opt_i64(row, "ended_at")?,
+    })
+}
+
+fn turn_event_from_row(row: &SqliteRow) -> StoreResult<TurnEventRow> {
+    Ok(TurnEventRow {
+        turn: TurnId(rows::get_text(row, "turn_id")?),
+        idx: rows::get_u32(row, "idx")?,
+        kind: rows::get_enum(row, "type")?,
+        payload: rows::parse_json(&rows::get_text(row, "payload_json")?, "payload_json")?,
+    })
+}
+
 impl SupervisorStore {
     pub(super) fn new(writer: SqlitePool, reader: SqlitePool) -> Self {
         Self { writer, reader }
@@ -88,15 +138,36 @@ impl SupervisorStore {
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::Conflict`] when the member has an open session,
+    /// and [`StoreError::NotFound`] when the member does not exist.
     pub async fn open_session(
         &self,
-        _member: &MemberId,
-        _vendor: &SessionId,
-        _origin: SessionOrigin,
-        _route: Route,
+        member: &MemberId,
+        vendor: &SessionId,
+        origin: SessionOrigin,
+        route: Route,
     ) -> StoreResult<SessionRowId> {
-        Err(StoreError::NotImplemented)
+        let id = SessionRowId::new_v7();
+        sqlx::query(
+            "INSERT INTO sessions (id, member_id, vendor_session_id, origin, route, started_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.as_str())
+        .bind(member.as_str())
+        .bind(vendor.as_str())
+        .bind(origin.as_str())
+        .bind(route.as_str())
+        .bind(rows::now_millis())
+        .execute(&self.writer)
+        .await
+        .map_err(|error| {
+            rows::write_error(
+                error,
+                || format!("member {member} has an open session"),
+                || format!("member {member} does not exist"),
+            )
+        })?;
+        Ok(id)
     }
 
     /// The session row of the member with no `ended_at`.
@@ -104,55 +175,140 @@ impl SupervisorStore {
     /// # Errors
     ///
     /// Returns a [`StoreError`].
-    pub async fn open_session_of(&self, _member: &MemberId) -> StoreResult<Option<SessionRow>> {
-        Err(StoreError::NotImplemented)
+    pub async fn open_session_of(&self, member: &MemberId) -> StoreResult<Option<SessionRow>> {
+        let row = sqlx::query(
+            "SELECT id, member_id, vendor_session_id, origin, route, started_at, ended_at \
+             FROM sessions WHERE member_id = ? AND ended_at IS NULL",
+        )
+        .bind(member.as_str())
+        .fetch_optional(&self.reader)
+        .await?;
+        row.as_ref().map(session_from_row).transpose()
     }
 
-    /// Writes `ended_at` of a session row.
+    /// Writes `ended_at` of a session row. A session that already ended keeps
+    /// its first `ended_at`.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
-    pub async fn end_session(&self, _id: &SessionRowId) -> StoreResult<()> {
-        Err(StoreError::NotImplemented)
+    /// Returns [`StoreError::NotFound`] when the row does not exist.
+    pub async fn end_session(&self, id: &SessionRowId) -> StoreResult<()> {
+        let result =
+            sqlx::query("UPDATE sessions SET ended_at = COALESCE(ended_at, ?) WHERE id = ?")
+                .bind(rows::now_millis())
+                .bind(id.as_str())
+                .execute(&self.writer)
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("session {}", id.as_str())));
+        }
+        Ok(())
     }
 
     /// Writes a turn in the state `running`.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
-    pub async fn begin_turn(&self, _turn: &NewTurn) -> StoreResult<()> {
-        Err(StoreError::NotImplemented)
+    /// Returns [`StoreError::Conflict`] when a turn has the same ID, and
+    /// [`StoreError::NotFound`] when the member or the session does not
+    /// exist.
+    pub async fn begin_turn(&self, turn: &NewTurn) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO turns (id, member_id, session_id, trigger, state, input, started_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(turn.id.as_str())
+        .bind(turn.member.as_str())
+        .bind(turn.session.as_str())
+        .bind(turn.trigger.as_str())
+        .bind(TurnState::Running.as_str())
+        .bind(&turn.input)
+        .bind(rows::now_millis())
+        .execute(&self.writer)
+        .await
+        .map_err(|error| {
+            rows::write_error(
+                error,
+                || format!("turn {} exists", turn.id),
+                || format!("turn {}: the member or the session does not exist", turn.id),
+            )
+        })?;
+        Ok(())
     }
 
-    /// Writes the end state, the usage and `ended_at` of a turn.
+    /// Writes the end state, the usage and `ended_at` of a turn. With no
+    /// usage, the usage columns stay empty. A turn that already ended keeps
+    /// its first end: its state, usage and `ended_at` do not change, and the
+    /// call returns `Ok`. `end_session` and `ProcessLog::record_ended` follow
+    /// the same rule.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when the turn does not exist.
     pub async fn end_turn(
         &self,
-        _turn: &TurnId,
-        _stop: StopReason,
-        _usage: Option<&TurnUsage>,
+        turn: &TurnId,
+        stop: StopReason,
+        usage: Option<&TurnUsage>,
     ) -> StoreResult<()> {
-        Err(StoreError::NotImplemented)
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let result = sqlx::query(
+            "UPDATE turns SET state = ?, context_tokens = ?, context_window = ?, \
+               input_tokens = ?, output_tokens = ?, ended_at = ? \
+             WHERE id = ? AND ended_at IS NULL",
+        )
+        .bind(TurnState::from(stop).as_str())
+        .bind(usage.map(|usage| rows::tokens_to_sql(usage.context_tokens)))
+        .bind(usage.and_then(|usage| usage.context_window.map(rows::tokens_to_sql)))
+        .bind(usage.map(|usage| rows::tokens_to_sql(usage.input_tokens)))
+        .bind(usage.map(|usage| rows::tokens_to_sql(usage.output_tokens)))
+        .bind(rows::now_millis())
+        .bind(turn.as_str())
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM turns WHERE id = ?")
+                .bind(turn.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound(format!("turn {turn}")));
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Writes one transcript row.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::Conflict`] when the turn has a row with this
+    /// `idx`, and [`StoreError::NotFound`] when the turn does not exist.
     pub async fn append_turn_event(
         &self,
-        _turn: &TurnId,
-        _idx: u32,
-        _kind: TurnEventKind,
-        _payload: &serde_json::Value,
+        turn: &TurnId,
+        idx: u32,
+        kind: TurnEventKind,
+        payload: &serde_json::Value,
     ) -> StoreResult<()> {
-        Err(StoreError::NotImplemented)
+        sqlx::query(
+            "INSERT INTO turn_events (turn_id, idx, type, payload_json) VALUES (?, ?, ?, ?)",
+        )
+        .bind(turn.as_str())
+        .bind(i64::from(idx))
+        .bind(kind.as_str())
+        .bind(payload.to_string())
+        .execute(&self.writer)
+        .await
+        .map_err(|error| {
+            rows::write_error(
+                error,
+                || format!("turn {turn}, event {idx} exists"),
+                || format!("turn {turn} does not exist"),
+            )
+        })?;
+        Ok(())
     }
 
     /// The turns of the member, in the order in which they started.
@@ -160,8 +316,16 @@ impl SupervisorStore {
     /// # Errors
     ///
     /// Returns a [`StoreError`].
-    pub async fn turns_of(&self, _member: &MemberId) -> StoreResult<Vec<TurnRow>> {
-        Err(StoreError::NotImplemented)
+    pub async fn turns_of(&self, member: &MemberId) -> StoreResult<Vec<TurnRow>> {
+        let rows = sqlx::query(
+            "SELECT id, member_id, session_id, trigger, state, input, context_tokens, \
+               context_window, input_tokens, output_tokens, started_at, ended_at \
+             FROM turns WHERE member_id = ? ORDER BY started_at, rowid",
+        )
+        .bind(member.as_str())
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(turn_from_row).collect()
     }
 
     /// The transcript of a turn, in `idx` order.
@@ -169,17 +333,458 @@ impl SupervisorStore {
     /// # Errors
     ///
     /// Returns a [`StoreError`].
-    pub async fn turn_events(&self, _turn: &TurnId) -> StoreResult<Vec<TurnEventRow>> {
-        Err(StoreError::NotImplemented)
+    pub async fn turn_events(&self, turn: &TurnId) -> StoreResult<Vec<TurnEventRow>> {
+        let rows = sqlx::query(
+            "SELECT turn_id, idx, type, payload_json FROM turn_events \
+             WHERE turn_id = ? ORDER BY idx",
+        )
+        .bind(turn.as_str())
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(turn_event_from_row).collect()
     }
 
-    /// Startup. Each turn in `running` goes to `interrupted`. Returns the
-    /// count.
+    /// Startup. Each turn in `running` goes to `interrupted`, with `ended_at`.
+    /// Returns the count.
     ///
     /// # Errors
     ///
     /// Returns a [`StoreError`].
     pub async fn close_open_turns(&self) -> StoreResult<u32> {
-        Err(StoreError::NotImplemented)
+        let result = sqlx::query("UPDATE turns SET state = ?, ended_at = ? WHERE state = ?")
+            .bind(TurnState::Interrupted.as_str())
+            .bind(rows::now_millis())
+            .bind(TurnState::Running.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(rows::count(result.rows_affected()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::hub::testing::{agent, human, open, room};
+    use super::super::{Store, StoreError};
+    use super::*;
+    use crate::model::Member;
+
+    /// A store with one room and two agents.
+    async fn setup() -> (tempfile::TempDir, Store, SupervisorStore, Member, Member) {
+        let (dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (a, b) = (agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[human(&room), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        (dir, store, supervisor, a, b)
+    }
+
+    #[tokio::test]
+    async fn a_session_opens_one_time_and_ends() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        assert_eq!(supervisor.open_session_of(&a.id).await.unwrap(), None);
+
+        let vendor = SessionId::from("vendor-1");
+        let id = supervisor
+            .open_session(&a.id, &vendor, SessionOrigin::Started, Route::Subscription)
+            .await
+            .unwrap();
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!(
+            SessionRow {
+                started_at: 0,
+                ..open.clone()
+            },
+            SessionRow {
+                id: id.clone(),
+                member: a.id.clone(),
+                vendor: vendor.clone(),
+                origin: SessionOrigin::Started,
+                route: Some(Route::Subscription),
+                started_at: 0,
+                ended_at: None,
+            }
+        );
+        assert!(open.started_at > 0);
+        // The other member has no session.
+        assert_eq!(supervisor.open_session_of(&b.id).await.unwrap(), None);
+
+        // A second open session of one member is a conflict.
+        let error = supervisor
+            .open_session(&a.id, &vendor, SessionOrigin::Started, Route::Subscription)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+        let error = supervisor
+            .open_session(
+                &MemberId::from("nobody"),
+                &vendor,
+                SessionOrigin::Started,
+                Route::ApiKey,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+
+        supervisor.end_session(&id).await.unwrap();
+        assert_eq!(supervisor.open_session_of(&a.id).await.unwrap(), None);
+        // An end again is accepted.
+        supervisor.end_session(&id).await.unwrap();
+
+        // Then a new session can open.
+        let next = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("vendor-2"),
+                SessionOrigin::Restarted,
+                Route::ApiKey,
+            )
+            .await
+            .unwrap();
+        assert_ne!(next, id);
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!(
+            (open.id, open.origin, open.route),
+            (next, SessionOrigin::Restarted, Some(Route::ApiKey))
+        );
+
+        let error = supervisor
+            .end_session(&SessionRowId::from("none"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_begins_gets_its_transcript_and_ends() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let first = NewTurn {
+            id: TurnId::from("turn-1"),
+            member: a.id.clone(),
+            session: session.clone(),
+            trigger: TurnTrigger::Start,
+            input: "the first turn".to_owned(),
+        };
+        supervisor.begin_turn(&first).await.unwrap();
+        let error = supervisor.begin_turn(&first).await.unwrap_err();
+        assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+
+        let events = [
+            (TurnEventKind::Text, json!({"text": "hello"})),
+            (
+                TurnEventKind::ToolCall,
+                json!({"tool": "send", "args": {"to": ["review"]}}),
+            ),
+            (TurnEventKind::ToolResult, json!({"ok": true})),
+            (TurnEventKind::Error, json!({"message": "late"})),
+        ];
+        // Written out of order: the read gives `idx` order.
+        for idx in [2_u32, 0, 3, 1] {
+            let (kind, payload) = &events[idx as usize];
+            supervisor
+                .append_turn_event(&first.id, idx, *kind, payload)
+                .await
+                .unwrap();
+        }
+        let error = supervisor
+            .append_turn_event(&first.id, 1, TurnEventKind::Text, &json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+        let error = supervisor
+            .append_turn_event(&TurnId::from("none"), 0, TurnEventKind::Text, &json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+
+        let transcript = supervisor.turn_events(&first.id).await.unwrap();
+        let expected: Vec<TurnEventRow> = events
+            .iter()
+            .enumerate()
+            .map(|(idx, (kind, payload))| TurnEventRow {
+                turn: first.id.clone(),
+                idx: u32::try_from(idx).unwrap(),
+                kind: *kind,
+                payload: payload.clone(),
+            })
+            .collect();
+        assert_eq!(transcript, expected);
+
+        let turns = supervisor.turns_of(&a.id).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            (turns[0].state, turns[0].usage, turns[0].ended_at),
+            (TurnState::Running, None, None)
+        );
+        assert_eq!(turns[0].input, "the first turn");
+        assert_eq!(turns[0].trigger, TurnTrigger::Start);
+        assert_eq!(turns[0].session, session);
+
+        let usage = TurnUsage {
+            context_tokens: 12_000,
+            context_window: Some(200_000),
+            input_tokens: 300,
+            output_tokens: 40,
+        };
+        supervisor
+            .end_turn(&first.id, StopReason::Completed, Some(&usage))
+            .await
+            .unwrap();
+        let second = NewTurn {
+            id: TurnId::from("turn-2"),
+            trigger: TurnTrigger::Delivery,
+            input: "the second turn".to_owned(),
+            ..first.clone()
+        };
+        supervisor.begin_turn(&second).await.unwrap();
+        supervisor
+            .end_turn(&second.id, StopReason::Failed, None)
+            .await
+            .unwrap();
+
+        let turns = supervisor.turns_of(&a.id).await.unwrap();
+        let ids: Vec<&TurnId> = turns.iter().map(|turn| &turn.id).collect();
+        assert_eq!(ids, vec![&first.id, &second.id]);
+        assert_eq!(turns[0].state, TurnState::Completed);
+        assert_eq!(turns[0].usage, Some(usage));
+        assert!(turns[0].ended_at.is_some());
+        assert_eq!(turns[1].state, TurnState::Failed);
+        assert_eq!(turns[1].usage, None);
+        assert_eq!(turns[1].trigger, TurnTrigger::Delivery);
+
+        let error = supervisor
+            .end_turn(&TurnId::from("none"), StopReason::Completed, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+        let error = supervisor
+            .begin_turn(&NewTurn {
+                id: TurnId::from("turn-3"),
+                session: SessionRowId::from("none"),
+                ..first.clone()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn close_open_turns_interrupts_only_the_running_turns() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        let mut ids = Vec::new();
+        for member in [&a, &b] {
+            let session = supervisor
+                .open_session(
+                    &member.id,
+                    &SessionId::from("v"),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+            for n in 0..2 {
+                let id = TurnId::from(format!("{}-{n}", member.name));
+                supervisor
+                    .begin_turn(&NewTurn {
+                        id: id.clone(),
+                        member: member.id.clone(),
+                        session: session.clone(),
+                        trigger: TurnTrigger::Delivery,
+                        input: String::new(),
+                    })
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+        }
+        // One turn of each member ended.
+        supervisor
+            .end_turn(&ids[0], StopReason::Completed, None)
+            .await
+            .unwrap();
+        supervisor
+            .end_turn(&ids[2], StopReason::Failed, None)
+            .await
+            .unwrap();
+
+        assert_eq!(supervisor.close_open_turns().await.unwrap(), 2);
+        let a_turns = supervisor.turns_of(&a.id).await.unwrap();
+        let b_turns = supervisor.turns_of(&b.id).await.unwrap();
+        let states: Vec<TurnState> = a_turns.iter().chain(&b_turns).map(|t| t.state).collect();
+        assert_eq!(
+            states,
+            vec![
+                TurnState::Completed,
+                TurnState::Interrupted,
+                TurnState::Failed,
+                TurnState::Interrupted
+            ]
+        );
+        assert!(a_turns.iter().chain(&b_turns).all(|t| t.ended_at.is_some()));
+        assert_eq!(supervisor.close_open_turns().await.unwrap(), 0);
+    }
+
+    /// The `ended_at` of a session row.
+    async fn session_ended_at(supervisor: &SupervisorStore, id: &SessionRowId) -> Option<i64> {
+        sqlx::query_scalar("SELECT ended_at FROM sessions WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_one(&supervisor.reader)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn end_session_keeps_the_first_ended_at() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let id = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        supervisor.end_session(&id).await.unwrap();
+        let first = session_ended_at(&supervisor, &id).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        supervisor.end_session(&id).await.unwrap();
+        assert_eq!(session_ended_at(&supervisor, &id).await, Some(first));
+    }
+
+    #[tokio::test]
+    async fn end_turn_keeps_the_first_end() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let turn = NewTurn {
+            id: TurnId::from("turn-1"),
+            member: a.id.clone(),
+            session,
+            trigger: TurnTrigger::Delivery,
+            input: String::new(),
+        };
+        supervisor.begin_turn(&turn).await.unwrap();
+        let usage = TurnUsage {
+            context_tokens: 10,
+            context_window: Some(100),
+            input_tokens: 3,
+            output_tokens: 4,
+        };
+        supervisor
+            .end_turn(&turn.id, StopReason::Completed, Some(&usage))
+            .await
+            .unwrap();
+        let first = supervisor.turns_of(&a.id).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        supervisor
+            .end_turn(&turn.id, StopReason::Failed, None)
+            .await
+            .unwrap();
+        assert_eq!(supervisor.turns_of(&a.id).await.unwrap(), first);
+        // `close_open_turns` does not touch it either.
+        assert_eq!(supervisor.close_open_turns().await.unwrap(), 0);
+        assert_eq!(supervisor.turns_of(&a.id).await.unwrap(), first);
+        assert_eq!(first[0].state, TurnState::Completed);
+        assert_eq!(first[0].usage, Some(usage));
+    }
+
+    #[tokio::test]
+    async fn the_reads_return_only_the_rows_of_the_member_or_the_turn() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        for member in [&a, &b] {
+            let session = supervisor
+                .open_session(
+                    &member.id,
+                    &SessionId::from(format!("v-{}", member.name)),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+            let turn = NewTurn {
+                id: TurnId::from(format!("turn-{}", member.name)),
+                member: member.id.clone(),
+                session,
+                trigger: TurnTrigger::Delivery,
+                input: member.name.clone(),
+            };
+            supervisor.begin_turn(&turn).await.unwrap();
+            supervisor
+                .append_turn_event(
+                    &turn.id,
+                    0,
+                    TurnEventKind::Text,
+                    &json!({"text": member.name}),
+                )
+                .await
+                .unwrap();
+        }
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!(open.member, a.id);
+        assert_eq!(open.vendor, SessionId::from("v-impl"));
+        let turns = supervisor.turns_of(&a.id).await.unwrap();
+        let inputs: Vec<&str> = turns.iter().map(|turn| turn.input.as_str()).collect();
+        assert_eq!(inputs, vec!["impl"]);
+        let events = supervisor
+            .turn_events(&TurnId::from("turn-review"))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload, json!({"text": "review"}));
+
+        // A session that ended is not the open session.
+        supervisor.end_session(&open.id).await.unwrap();
+        assert_eq!(supervisor.open_session_of(&a.id).await.unwrap(), None);
+        assert!(supervisor.open_session_of(&b.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_usage_of_zero_is_a_usage() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let turn = NewTurn {
+            id: TurnId::from("turn-1"),
+            member: a.id.clone(),
+            session,
+            trigger: TurnTrigger::Start,
+            input: String::new(),
+        };
+        supervisor.begin_turn(&turn).await.unwrap();
+        supervisor
+            .end_turn(&turn.id, StopReason::Completed, Some(&TurnUsage::default()))
+            .await
+            .unwrap();
+        let turns = supervisor.turns_of(&a.id).await.unwrap();
+        assert_eq!(turns[0].usage, Some(TurnUsage::default()));
     }
 }

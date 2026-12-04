@@ -19,9 +19,9 @@
 //! - `process.rs`: [`ProcessLog`], the writes to `child_processes` and the
 //!   heartbeat.
 //!
-//! Wave 0 (#56) declares each type and signature. Each body returns
-//! [`StoreError::NotImplemented`]. Issue #57 writes the bodies. The variant
-//! stays, and after #57 no method returns it.
+//! No method returns [`StoreError::NotImplemented`]. The variant stays for
+//! the stubs of wave 0 (#56), and a test in `read.rs` proves that no method
+//! returns it.
 //!
 //! # Writes and reads
 //!
@@ -75,6 +75,7 @@ use crate::error::Result;
 pub mod hub;
 pub mod process;
 mod read;
+mod rows;
 pub mod supervisor;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
@@ -95,6 +96,8 @@ pub enum StoreError {
     #[error("not found: {0}")]
     NotFound(String),
     /// A unique constraint failed, for example a second room with one name.
+    /// Also a value of the call that does not agree with another value of the
+    /// call, for example a member of `create_room` with another room ID.
     #[error("conflict: {0}")]
     Conflict(String),
     /// [`Store::take_hub_writer`] was already called on this store.
@@ -185,7 +188,7 @@ impl Store {
         if self.hub_writer_taken.swap(true, Ordering::SeqCst) {
             return Err(StoreError::HubWriterTaken);
         }
-        Ok(HubWriter::new(self.writer.clone(), self.reader.clone()))
+        Ok(HubWriter::new(self.writer.clone()))
     }
 
     /// Returns the writer of the supervisor tables.
