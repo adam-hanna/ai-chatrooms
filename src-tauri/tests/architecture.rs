@@ -23,7 +23,7 @@
 //!    `signal::unix` and `net::Unix..`. The check reads only code: no comment
 //!    and no string.
 //! 4. The test seams of `cli_env` (each use of the names `for_fake_providers`
-//!    and `check_cli`) occur in `src/` only in `cli_env/` and in test code: a
+//!    and `check_cli`), and the seam `with_test_providers` of the supervisor, occur in `src/` only in `cli_env/` and in test code: a
 //!    file `tests.rs` or in a directory `tests`, a file that starts with
 //!    `#![cfg(test)]`, the file of a test module (`#[cfg(test)] mod name;` at
 //!    the top level, and each module in such a file), and an item or block
@@ -115,9 +115,16 @@ static UNIX_OR_WINDOWS: LazyLock<Regex> =
 static CFG_TEST_ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#\s*\[\s*cfg\s*\(").unwrap());
 
-/// A use of a test seam of `cli_env`: each use of the names.
-static TEST_SEAM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:for_fake_providers|check_cli)\b").unwrap());
+/// A use of a test seam of `cli_env`: each use of the names. The supervisor
+/// has one more seam that skips the CLI checks: `with_test_providers` of
+/// `SupervisorOptions` (issue #72, review round 1 of PR #132). Its
+/// definition (`fn with_test_providers`) is not a use.
+static TEST_SEAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:for_fake_providers|check_cli|with_test_providers)\b").unwrap()
+});
+
+/// The definition of the seam of the supervisor.
+const SEAM_DEFINITION: &str = "fn with_test_providers";
 
 /// The line number (from 1) of a byte offset of `text`.
 fn line_at(text: &str, offset: usize) -> usize {
@@ -575,6 +582,7 @@ fn seam_uses(file: &str, source: &str) -> Vec<String> {
     TEST_SEAM
         .find_iter(&code)
         .filter(|hit| !tests.iter().any(|region| region.contains(&hit.start())))
+        .filter(|hit| !code[..hit.end()].ends_with(SEAM_DEFINITION))
         .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
         .collect()
 }
@@ -890,6 +898,32 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
     }
     assert!(seam_uses("cli_env/service.rs", app).is_empty());
     assert!(seam_uses("drivers/fake/tests.rs", app).is_empty());
+    // The seam of the supervisor: a use in app code is a hit, the definition
+    // and a use in test code are not.
+    let supervisor =
+        "spawn_supervisor_with(rx, deps, SupervisorOptions::default().with_test_providers(p));";
+    assert!(!seam_uses("state.rs", supervisor).is_empty());
+    assert!(
+        !seam_uses(
+            "supervisor/manager.rs",
+            &format!("fn run() {{ {supervisor} }}")
+        )
+        .is_empty()
+    );
+    assert!(
+        seam_uses(
+            "supervisor/manager.rs",
+            "pub fn with_test_providers(mut self) -> Self { self }"
+        )
+        .is_empty()
+    );
+    assert!(
+        seam_uses(
+            "state.rs",
+            &format!("#[cfg(test)]\nmod tests {{ {supervisor} }}")
+        )
+        .is_empty()
+    );
     // Review of PR #96, P3-7: a file in a directory `tests`.
     assert!(seam_uses("supervisor/tests/actor.rs", app).is_empty());
     // Code after a test module is app code again.

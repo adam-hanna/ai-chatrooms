@@ -251,13 +251,38 @@ impl FakeBus for TestBus {
 // Providers: a gate over the fake factory, with failures on demand.
 // ---------------------------------------------------------------------------
 
-/// A factory over `FakeProvider` that can fail `create`, and whose drivers can
-/// panic or hang in `prompt`.
+/// A factory over `FakeProvider` with failures on demand:
+/// - `fail_creates`: `create` fails.
+/// - `hold_creates`: `create` waits until the test sets it to `false`.
+/// - `panic_prompts`: `prompt` panics (a panic in the actor task).
+/// - `hang_prompts`: `prompt` never returns and starts no turn.
+/// - `stall_prompts`: `prompt` runs the turn of the fake, then never returns.
+/// - `flush_on_shutdown`: `shutdown` first sends this many events and waits
+///   for room for each one (a driver that flushes its reader).
+///
+/// Each driver also checks the rule "after a dropped call, only `shutdown`"
+/// for the calls that it does not pass to the fake (the fake checks the
+/// calls that it gets), and puts each break in `violations`.
 struct TestFactory {
     inner: Arc<FakeProvider>,
     fail_creates: AtomicU32,
-    panic_prompts: Arc<AtomicU32>,
-    hang_prompts: Arc<AtomicU32>,
+    hold_creates: watch::Sender<bool>,
+    knobs: Arc<DriverKnobs>,
+}
+
+#[derive(Default)]
+struct DriverKnobs {
+    panic_prompts: AtomicU32,
+    hang_prompts: AtomicU32,
+    stall_prompts: AtomicU32,
+    flush_on_shutdown: AtomicUsize,
+    violations: Mutex<Vec<String>>,
+}
+
+impl TestFactory {
+    fn violations(&self) -> Vec<String> {
+        self.knobs.violations.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -271,25 +296,52 @@ impl DriverFactory for TestFactory {
     }
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+        let mut hold = self.hold_creates.subscribe();
+        let _ = hold.wait_for(|held| !*held).await;
         if take_one(&self.fail_creates) {
             return Err(DriverError::Protocol("create failed (test)".to_owned()));
         }
+        let events = ctx.events.clone();
+        let member = ctx.member.clone();
         let inner = self.inner.create(ctx).await?;
         Ok(Box::new(TestDriver {
             inner,
-            panic_prompts: Arc::clone(&self.panic_prompts),
-            hang_prompts: Arc::clone(&self.hang_prompts),
+            member,
+            events,
+            knobs: Arc::clone(&self.knobs),
+            dropped: Arc::new(AtomicBool::new(false)),
         }))
     }
 }
 
-/// A driver over a fake driver. `prompt` panics while `panic_prompts` is not
-/// 0 (a panic in the actor task), and never returns while `hang_prompts` is
-/// not 0.
+/// A driver over a fake driver (see `TestFactory`).
 struct TestDriver {
     inner: Box<dyn AgentDriver>,
-    panic_prompts: Arc<AtomicU32>,
-    hang_prompts: Arc<AtomicU32>,
+    member: MemberId,
+    events: tokio::sync::mpsc::Sender<DriverEvent>,
+    knobs: Arc<DriverKnobs>,
+    /// A call future of this driver was dropped while it waited here.
+    dropped: Arc<AtomicBool>,
+}
+
+/// Sets the flag when the future that holds it is dropped before its end.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl TestDriver {
+    fn check(&self, call: &str) {
+        if self.dropped.load(Ordering::SeqCst) {
+            self.knobs.violations.lock().unwrap().push(format!(
+                "{}: {call} after a dropped call (only shutdown is valid)",
+                self.member
+            ));
+        }
+    }
 }
 
 fn take_one(counter: &AtomicU32) -> bool {
@@ -304,12 +356,14 @@ impl AgentDriver for TestDriver {
         self.inner.capabilities()
     }
     async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+        self.check("list_models");
         self.inner.list_models().await
     }
     async fn start(
         &mut self,
         cfg: &ai_chatrooms::drivers::LaunchConfig,
     ) -> DriverResult<SessionId> {
+        self.check("start");
         self.inner.start(cfg).await
     }
     async fn resume(
@@ -317,39 +371,66 @@ impl AgentDriver for TestDriver {
         cfg: &ai_chatrooms::drivers::LaunchConfig,
         id: &SessionId,
     ) -> DriverResult<()> {
+        self.check("resume");
         self.inner.resume(cfg, id).await
     }
     async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+        self.check("list_sessions");
         self.inner.list_sessions(cwd).await
     }
     async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
-        if take_one(&self.panic_prompts) {
+        self.check("prompt");
+        if take_one(&self.knobs.panic_prompts) {
             panic!("a test panic in the member actor");
         }
-        if take_one(&self.hang_prompts) {
+        if take_one(&self.knobs.hang_prompts) {
+            let _flag = DropFlag(Arc::clone(&self.dropped));
             std::future::pending::<()>().await;
         }
-        self.inner.prompt(input).await
+        let stall = take_one(&self.knobs.stall_prompts);
+        let result = self.inner.prompt(input).await;
+        if stall {
+            let _flag = DropFlag(Arc::clone(&self.dropped));
+            std::future::pending::<()>().await;
+        }
+        result
     }
     async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
+        self.check("steer");
         self.inner.steer(input).await
     }
     async fn interrupt(&mut self) -> DriverResult<()> {
+        self.check("interrupt");
         self.inner.interrupt().await
     }
     async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
+        self.check("compact");
         self.inner.compact(keep).await
     }
     async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
+        self.check("answer_permission");
         self.inner.answer_permission(id, d).await
     }
     async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()> {
+        self.check("set_model");
         self.inner.set_model(model, effort).await
     }
     async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
+        self.check("set_permission_preset");
         self.inner.set_permission_preset(preset).await
     }
     async fn shutdown(&mut self) -> DriverResult<()> {
+        let flush = self.knobs.flush_on_shutdown.swap(0, Ordering::SeqCst);
+        for index in 0..flush {
+            let event = DriverEvent::Error {
+                message: format!("flushed at shutdown {index}"),
+                kind: ai_chatrooms::drivers::ErrorKind::Other,
+                recoverable: true,
+            };
+            if self.events.send(event).await.is_err() {
+                break;
+            }
+        }
         self.inner.shutdown().await
     }
 }
@@ -595,8 +676,8 @@ impl Harness {
         let factory = Arc::new(TestFactory {
             inner,
             fail_creates: AtomicU32::new(0),
-            panic_prompts: Arc::new(AtomicU32::new(0)),
-            hang_prompts: Arc::new(AtomicU32::new(0)),
+            hold_creates: watch::Sender::new(false),
+            knobs: Arc::new(DriverKnobs::default()),
         });
         let bus = Arc::new(TestBus {
             hub: hub.clone(),
@@ -645,15 +726,13 @@ impl Harness {
                 scratch_root: dir.path().join("scratch"),
                 core_token: token,
             };
-            let options = SupervisorOptions {
-                clock: Arc::new(clock.clone()) as Arc<dyn Clock>,
-                limits: Limits::default(),
-                providers: if config.real_provider_service {
-                    None
-                } else {
-                    Some(providers.clone() as Arc<dyn Providers>)
-                },
-            };
+            let mut options = SupervisorOptions::new(
+                Arc::new(clock.clone()) as Arc<dyn Clock>,
+                Limits::default(),
+            );
+            if !config.real_provider_service {
+                options = options.with_test_providers(providers.clone() as Arc<dyn Providers>);
+            }
             let manager = spawn_supervisor_with(supervisor_rx, deps, options);
             // The core owns the manager task, so that `Core::abort` aborts
             // it. The test learns when it ended by itself.
@@ -775,11 +854,15 @@ impl Harness {
         self.status(member).await.state == state
     }
 
+    /// Waits until the store holds the state. The hub writes a status before
+    /// it emits `MemberChanged`, so one hub round trip follows: then the
+    /// event of that write is in the sink too.
     async fn wait_state(&self, member: &MemberId, state: MemberState) {
         self.eventually(&format!("the member is {}", state.as_str()), async || {
             self.state_is(member, state).await
         })
         .await;
+        self.hub_round_trip().await;
     }
 
     /// Each delivery of the room, in `seq` order.
@@ -818,6 +901,9 @@ impl Harness {
             async || self.delivery(room, seq, member).await.state == state,
         )
         .await;
+        // The hub writes, then emits: the events of that write are out
+        // after one more hub command.
+        self.hub_round_trip().await;
     }
 
     async fn all_settled(&self, room: &RoomId) -> bool {
@@ -871,9 +957,21 @@ impl Harness {
     /// `JoinSet` is empty), no task of the fake runs, and the fake saw no
     /// break of the contract. The store stays open for reads.
     async fn stop(&mut self) {
+        let running = self.manager.is_some() && !self.aborted;
         tokio::time::timeout(WAIT, self.supervisor.shutdown())
             .await
             .expect("Shutdown of the supervisor did not return");
+        if running {
+            // `Shutdown` answers only after each actor shut its driver down
+            // (#74 stops the hub after it).
+            for member in self.fake.members() {
+                assert_eq!(
+                    self.fake.calls(&member).last(),
+                    Some(&FakeCall::Shutdown),
+                    "{member}: the driver is not shut down when Shutdown returns"
+                );
+            }
+        }
         if let Some(manager) = self.manager.take() {
             let ended = tokio::time::timeout(WAIT, manager)
                 .await
@@ -882,6 +980,12 @@ impl Harness {
                 // The manager answers `Shutdown` only after its `JoinSet` is
                 // empty, and then returns.
                 assert_eq!(ended, Ok(true), "the manager did not end by itself");
+                // Each actor task ended: no task holds the context.
+                assert_eq!(
+                    Arc::strong_count(&self.providers),
+                    1,
+                    "a task of the supervisor still runs"
+                );
             }
         }
         self.hub_round_trip().await;
@@ -890,6 +994,7 @@ impl Harness {
             .expect("Core::abort did not return: a task holds a token");
         assert_eq!(self.fake.live_tasks(), 0, "a task of the fake still runs");
         assert_eq!(self.fake.violations(), Vec::<String>::new());
+        assert_eq!(self.factory.violations(), Vec::<String>::new());
     }
 
     /// [`Self::stop`], then closes the store. Returns the data directory.
@@ -1119,7 +1224,7 @@ async fn a_human_message_for_an_idle_member_gives_one_prompt_with_the_exact_text
     assert_eq!(Some(&row.id), delivery.turn_id.as_ref());
     assert!(!row.input.contains(marker_of(text).as_str()));
     assert!(row.input.contains("hello <<<not a header>>>"));
-    assert!(row.input.starts_with("[marker <marker>]"));
+    assert!(row.input.starts_with("[marker MARKER]"));
     h.finish().await;
 }
 
@@ -1670,7 +1775,7 @@ async fn a_prompt_that_does_not_return_in_its_limit_gives_other_and_counts_an_at
     let (room, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
     h.wait_state(a, MemberState::Idle).await;
-    h.factory.hang_prompts.store(1, Ordering::SeqCst);
+    h.factory.knobs.hang_prompts.store(1, Ordering::SeqCst);
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_state(a, MemberState::Running).await;
     h.wait_sleep(|left| left == Duration::from_secs(30)).await;
@@ -2051,7 +2156,7 @@ async fn an_actor_that_panics_returns_its_inputs_with_an_attempt_and_retry_start
     let (room, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
     h.wait_state(a, MemberState::Idle).await;
-    h.factory.panic_prompts.store(3, Ordering::SeqCst);
+    h.factory.knobs.panic_prompts.store(3, Ordering::SeqCst);
     let seq = h.post(&room.id, "a", "panic").await;
     for attempt in 1..=3u32 {
         h.eventually("the cleanup", async || {
@@ -2063,6 +2168,11 @@ async fn an_actor_that_panics_returns_its_inputs_with_an_attempt_and_retry_start
         let error = h.status(a).await.error.unwrap();
         assert_eq!(error.kind, MemberErrorKind::Other);
         assert_eq!(error.message, ACTOR_FAILED_TEXT);
+        // The cleanup revoked the bus token of the stopped actor.
+        let url = h.bus.issued(a).last().unwrap().clone();
+        assert!(h.bus.resolve(&url).is_none(), "the old URL still works");
+        let send = json!({"to": ["human"], "body": "as a stopped member"});
+        assert!(h.bus.call(&url, "send", send).await.is_err());
         h.supervisor.retry(a.clone()).await.unwrap();
     }
     // The third panic made the delivery fail: no loop of panics.
@@ -2072,6 +2182,13 @@ async fn an_actor_that_panics_returns_its_inputs_with_an_attempt_and_retry_start
     let next = h.post(&room.id, "a", "after").await;
     h.wait_delivery(&room.id, next, a, DeliveryState::Done)
         .await;
+    // Each new actor showed `starting` after the `error` of the panic.
+    let states = h.sink.states(a);
+    let restarts = states
+        .windows(2)
+        .filter(|pair| pair == &[MemberState::Error, MemberState::Starting])
+        .count();
+    assert_eq!(restarts, 3, "{states:?}");
     assert_eq!(
         h.supervisor.retry(MemberId::from("nobody")).await,
         Err(SupervisorError::UnknownMember(MemberId::from("nobody")))
@@ -2275,6 +2392,11 @@ async fn a_failed_end_session_is_sent_again_before_the_new_row_opens() {
             .is_some_and(|row| row.id != old.id)
     })
     .await;
+    // The first turn of the new session ran while only the old row was
+    // open: its turn row is not written under the old row (P3-4).
+    let turns = h.store.supervisor().turns_of(&a).await.unwrap();
+    assert!(turns.iter().all(|turn| turn.session == old.id), "{turns:?}");
+    assert_eq!(turns.len(), 1, "only the first turn of the old session");
     h.finish().await;
 }
 
@@ -2438,14 +2560,13 @@ async fn a_late_tool_result_goes_to_its_turn_and_a_late_usage_is_not_stored() {
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
     let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
-    h.eventually("the late row", async || {
-        h.store
-            .supervisor()
-            .turn_events(&turn_id)
-            .await
-            .unwrap()
-            .len()
-            == 2
+    // The actor writes the row, then emits its activity: wait for the
+    // activity, not for the row.
+    h.eventually("the late activity", async || {
+        h.sink
+            .activity(a)
+            .last()
+            .is_some_and(|activity| activity.kind == ActivityKind::ToolResult)
     })
     .await;
     let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
@@ -2613,7 +2734,7 @@ fn no_body_tool_input_text_marker_or_token_is_logged_above_debug() {
         runtime.block_on(check_the_logs());
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "no_body_tool_input_text_marker_or_token_is_logged_above_debug",
@@ -2621,18 +2742,48 @@ fn no_body_tool_input_text_marker_or_token_is_logged_above_debug() {
             "--nocapture",
         ])
         .env(LOG_CHILD, "1")
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout);
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{text}\n{errors}");
+    // A limit for the child: a hang outside the limits of the harness must
+    // not hang this test. The pipes are read on threads, so that a full pipe
+    // does not stop the child.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut text);
+        text
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            // Our own child, by its handle.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child of the log test did not end in 120 s");
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    };
+    let text = out.join().unwrap();
+    let errors = err.join().unwrap();
+    assert!(status.success(), "{text}\n{errors}");
     assert!(text.contains("1 passed"), "{text}");
 }
 
 /// The body of the log test, on the current-thread runtime that the doc of
 /// `logging::capture` asks for.
 async fn check_the_logs() {
-    let logs = ai_chatrooms::logging::capture(tracing::Level::INFO);
+    let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
     let steps = vec![
         FakeStep::Text("AGENT-TEXT-4711".into()),
         FakeStep::Tool {
@@ -2650,7 +2801,27 @@ async fn check_the_logs() {
     let marker = marker_of(&h.prompts(a)[1]).as_str().to_owned();
     let url = h.bus.issued(a)[0].expose().to_owned();
     h.finish().await;
-    let text = logs.text();
+    let all = logs.text();
+    // No level holds the marker or the member token.
+    for secret in [marker.as_str(), url.as_str()] {
+        assert!(!all.contains(secret), "{secret} is in the log:\n{all}");
+    }
+    // The turn input goes to the debug log with its marker replaced.
+    assert!(all.contains("[marker MARKER]"), "{all}");
+    // Above debug: no body, no text of the agent, no tool input.
+    // A record starts with its time stamp; a line break in a field (the turn
+    // input) continues the record.
+    let mut text = String::new();
+    let mut above_debug = false;
+    for line in all.lines() {
+        if line.starts_with(|c: char| c.is_ascii_digit()) {
+            above_debug = !line.contains(" DEBUG ") && !line.contains(" TRACE ");
+        }
+        if above_debug {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
     assert!(text.contains("the member actor starts"), "{text}");
     assert!(text.contains("the member status changes"), "{text}");
     for secret in [
@@ -2658,8 +2829,6 @@ async fn check_the_logs() {
         "TOOL-INPUT-4711",
         "AGENT-TEXT-4711",
         "REPLY-BODY-4711",
-        marker.as_str(),
-        url.as_str(),
     ] {
         assert!(!text.contains(secret), "{secret} is in the log:\n{text}");
     }
@@ -2883,4 +3052,126 @@ async fn stress_random_scripts_end_with_each_delivery_done_or_failed() {
     for seed in first..first + runs {
         stress_run(seed).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Review round 1 of PR #132
+// ---------------------------------------------------------------------------
+
+/// P1-1: a call that the actor dropped at its time limit poisons the driver.
+/// The turn of the prompt ran and completed, but `prompt` never returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_dropped_prompt_only_shutdown_reaches_that_driver() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.factory.knobs.stall_prompts.store(1, Ordering::SeqCst);
+    let first = h.post(&room.id, "a", "one").await;
+    // The turn completes inside the stalled `prompt`.
+    h.wait_delivery(&room.id, first, a, DeliveryState::Done)
+        .await;
+    h.wait_sleep(|left| left == secs(30)).await;
+    h.clock.advance(secs(30));
+    // The actor drops the call, and the machine drops the driver and resumes.
+    h.eventually("the new driver", async || {
+        h.calls(a)
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Resume(_)))
+            .count()
+            == 1
+    })
+    .await;
+    h.wait_state(a, MemberState::Idle).await;
+    let second = h.post(&room.id, "a", "two").await;
+    h.wait_delivery(&room.id, second, a, DeliveryState::Done)
+        .await;
+    let calls = h.calls(a);
+    let resume = calls
+        .iter()
+        .position(|call| matches!(call, FakeCall::Resume(_)))
+        .unwrap();
+    assert_eq!(calls[resume - 1], FakeCall::Shutdown, "{calls:?}");
+    assert_eq!(h.prompts(a).len(), 3);
+    assert_eq!(h.factory.violations(), Vec::<String>::new());
+    h.finish().await;
+}
+
+/// The limit of 60 s counts from the start of the launch: `create` and
+/// `start` share it (issue #72, "Contract").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_limit_of_a_launch_covers_create_and_start_together() {
+    let h = Harness::start(config_for(
+        "a",
+        FakeScript {
+            starts: vec![FakeStart::Hang],
+            ..FakeScript::default()
+        },
+    ))
+    .await;
+    h.factory.hold_creates.send_replace(true);
+    let (_, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_sleep(|left| left == secs(60)).await;
+    // `create` takes 30 s of the limit.
+    h.clock.advance(secs(30));
+    h.factory.hold_creates.send_replace(false);
+    h.eventually("the start call", async || h.calls(a) == [FakeCall::Start])
+        .await;
+    // `start` gets the rest of the same limit, not a new one.
+    h.wait_sleep(|left| left == secs(30)).await;
+    h.clock.advance(secs(30));
+    h.wait_state(a, MemberState::Error).await;
+    assert!(
+        h.status(a)
+            .await
+            .error
+            .unwrap()
+            .message
+            .contains("did not answer")
+    );
+    h.finish().await;
+}
+
+/// The driver sends more events than the channel holds while `shutdown`
+/// runs. The clock does not move, so an actor that does not drain the
+/// events during the shutdown waits for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_actor_drains_the_events_while_a_driver_shuts_down() {
+    let mut h = Harness::new().await;
+    let (_, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    h.factory
+        .knobs
+        .flush_on_shutdown
+        .store(600, Ordering::SeqCst);
+    h.stop().await;
+    assert_eq!(h.calls(&a).last(), Some(&FakeCall::Shutdown));
+    assert_eq!(h.factory.knobs.flush_on_shutdown.load(Ordering::SeqCst), 0);
+    h.finish().await;
+}
+
+/// P3-1: a finish that waits for its backoff at `Shutdown` is sent once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finish_that_waits_for_its_backoff_is_sent_at_shutdown() {
+    let mut h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    h.faults.fail("finish", 1);
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_sleep(|left| left == secs(1)).await;
+    assert_eq!(
+        h.delivery(&room.id, seq, &a).await.state,
+        DeliveryState::InTurn
+    );
+    // The clock does not move: the shutdown sends the finish.
+    h.stop().await;
+    let delivery = h.delivery(&room.id, seq, &a).await;
+    assert_eq!(
+        (delivery.state, delivery.attempts),
+        (DeliveryState::Done, 0)
+    );
+    h.finish().await;
 }

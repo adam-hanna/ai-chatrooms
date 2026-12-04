@@ -57,18 +57,39 @@ pub struct SupervisorOptions {
     /// The time source of each limit and delay.
     pub clock: Arc<dyn Clock>,
     pub limits: Limits,
-    /// `None`: the provider service of [`SupervisorDeps`]. A test can give
-    /// its own implementation over `FakeProvider` values.
-    pub providers: Option<Arc<dyn Providers>>,
+    /// `None`: the provider service of [`SupervisorDeps`]. Only
+    /// [`SupervisorOptions::with_test_providers`] sets it.
+    providers: Option<Arc<dyn Providers>>,
 }
 
 impl Default for SupervisorOptions {
     fn default() -> Self {
+        Self::new(Arc::new(TokioClock::new()), Limits::default())
+    }
+}
+
+impl SupervisorOptions {
+    /// Options with this clock and these limits, and the provider service of
+    /// [`SupervisorDeps`].
+    pub fn new(clock: Arc<dyn Clock>, limits: Limits) -> Self {
         Self {
-            clock: Arc::new(TokioClock::new()),
-            limits: Limits::default(),
+            clock,
+            limits,
             providers: None,
         }
+    }
+
+    /// Tests only: the actors use `providers` in place of the provider
+    /// service, so that a test can start `FakeProvider` agents while
+    /// `ProviderService` is the stub of wave 0 (PR #85). It skips the CLI
+    /// checks of the service, so `tests/architecture.rs` (rule 4) permits
+    /// it only in test code, as `for_fake_providers`.
+    // TODO(#85): remove it when `ProviderService::start_with` with
+    // `ProviderOptions::for_fake_providers` starts fake agents.
+    #[must_use]
+    pub fn with_test_providers(mut self, providers: Arc<dyn Providers>) -> Self {
+        self.providers = Some(providers);
+        self
     }
 }
 
@@ -108,6 +129,7 @@ pub fn spawn_supervisor_with(
         tasks: JoinSet::new(),
         owners: HashMap::new(),
         crashed: HashMap::new(),
+        early_retries: HashSet::new(),
         cleanups: Vec::new(),
         scan_due: None,
         scan_failures: 0,
@@ -141,6 +163,9 @@ struct Manager {
     tasks: JoinSet<TaskEnd>,
     owners: HashMap<tokio::task::Id, Owner>,
     crashed: HashMap<MemberId, Crashed>,
+    /// A Retry for a member whose actor task ended, before the manager saw
+    /// the end. The end decides what it does.
+    early_retries: HashSet<MemberId>,
     cleanups: Vec<AbortHandle>,
     /// The time of the next try of the startup scan.
     scan_due: Option<Duration>,
@@ -260,11 +285,12 @@ impl Manager {
 
     fn retry(&mut self, member: MemberId) -> Result<(), SupervisorError> {
         if let Some((link, _)) = self.actors.get(&member) {
-            return if link.retry() {
-                Ok(())
-            } else {
-                Err(SupervisorError::UnknownMember(member))
-            };
+            if !link.retry() {
+                // The task ended, and its end is not handled yet. After a
+                // panic the Retry starts a new actor after the cleanup.
+                self.early_retries.insert(member);
+            }
+            return Ok(());
         }
         match self.crashed.get_mut(&member) {
             Some(crashed) if crashed.cleanup_done => {
@@ -289,6 +315,7 @@ impl Manager {
         match (owner, end) {
             (_, Ok(TaskEnd::Actor(member, exit))) => {
                 self.forget_actor(&member, task);
+                self.early_retries.remove(&member);
                 tracing::debug!(member = %member, ?exit, "an actor task ended");
             }
             (_, Ok(TaskEnd::Cleanup(member))) => self.cleanup_ended(member),
@@ -299,12 +326,24 @@ impl Manager {
                     panic = error.is_panic(),
                     "the actor of a member stopped with no Shutdown; its inputs go back"
                 );
-                self.crashed.insert(member.clone(), Crashed::default());
+                let restart_requested = self.early_retries.remove(&member);
+                self.crashed.insert(
+                    member.clone(),
+                    Crashed {
+                        cleanup_done: false,
+                        restart_requested,
+                    },
+                );
                 self.start_cleanup(member);
             }
             (Some(Owner::Cleanup(member)), Err(error)) => {
-                tracing::error!(member = %member, panic = error.is_panic(), "a cleanup task stopped");
-                self.cleanup_ended(member);
+                // The inputs of the member can still be `in_turn`: no new
+                // actor starts for it. The next startup recovers them.
+                tracing::error!(
+                    member = %member,
+                    panic = error.is_panic(),
+                    "a cleanup task stopped; the member stays stopped until the next startup"
+                );
             }
             (None, Err(error)) => {
                 tracing::error!(panic = error.is_panic(), "a task with no owner stopped");
@@ -407,6 +446,9 @@ impl Manager {
 /// `Shutdown`, with a counted attempt, and sets the member to `error`. Tries
 /// again after a backoff delay until both succeed.
 async fn cleanup(ctx: &ActorContext, member: &MemberId) {
+    // The bus token of the stopped actor must not work (issue #72, notes of
+    // PR #98). The unwind dropped the driver, but not the token.
+    ctx.bus.revoke(member);
     let mut failures = 0u32;
     loop {
         match cleanup_once(ctx, member).await {
