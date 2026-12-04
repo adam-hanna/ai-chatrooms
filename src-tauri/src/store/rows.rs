@@ -13,8 +13,8 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
 use super::StoreError;
 use super::StoreResult;
@@ -91,17 +91,31 @@ pub(super) fn now_millis() -> UnixMillis {
         .unwrap_or(0)
 }
 
+/// Starts a write transaction with `BEGIN IMMEDIATE`. The transaction takes
+/// the write lock at its start, so a transaction that reads first cannot fail
+/// with `SQLITE_BUSY_SNAPSHOT` at its first write. In the app the write pool
+/// has one connection, but a second process on the same file is possible.
+pub(super) async fn begin_write(
+    pool: &SqlitePool,
+) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 /// Maps an error of a write. A unique constraint gives
-/// [`StoreError::Conflict`], a foreign key gives [`StoreError::NotFound`],
-/// both with the text of `what`. Each other error is
+/// [`StoreError::Conflict`] with the text of `conflict`. A foreign key gives
+/// [`StoreError::NotFound`] with the text of `missing`. Each other error is
 /// [`StoreError::Database`].
-pub(super) fn write_error(error: sqlx::Error, what: impl FnOnce() -> String) -> StoreError {
+pub(super) fn write_error(
+    error: sqlx::Error,
+    conflict: impl FnOnce() -> String,
+    missing: impl FnOnce() -> String,
+) -> StoreError {
     let kind = error
         .as_database_error()
         .map(|db| (db.is_unique_violation(), db.is_foreign_key_violation()));
     match kind {
-        Some((true, _)) => StoreError::Conflict(what()),
-        Some((_, true)) => StoreError::NotFound(what()),
+        Some((true, _)) => StoreError::Conflict(conflict()),
+        Some((_, true)) => StoreError::NotFound(missing()),
         _ => StoreError::Database(error),
     }
 }
@@ -363,5 +377,39 @@ mod tests {
         assert_eq!(count(u64::MAX), u32::MAX);
         assert_eq!(tokens_to_sql(u64::MAX), i64::MAX);
         assert_eq!(tokens_to_sql(5), 5);
+    }
+
+    #[tokio::test]
+    async fn a_write_transaction_takes_the_write_lock_at_its_start() {
+        use sqlx::Connection;
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::DATABASE_FILE);
+        let store = super::super::Store::open(&path).await.unwrap();
+        // A second connection, as of a second process, that does not wait for
+        // a lock.
+        let mut other = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .busy_timeout(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+
+        let tx = begin_write(&store.writer).await.unwrap();
+        // The transaction has not read or written yet, but it holds the lock.
+        let blocked = sqlx::query("INSERT INTO app_meta (key, value) VALUES ('k', 'v')")
+            .execute(&mut other)
+            .await;
+        assert!(blocked.is_err(), "the second writer must wait for the lock");
+        tx.rollback().await.unwrap();
+
+        sqlx::query("INSERT INTO app_meta (key, value) VALUES ('k', 'v')")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        other.close().await.unwrap();
+        store.close().await;
     }
 }

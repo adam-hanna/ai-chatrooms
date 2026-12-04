@@ -1,0 +1,45 @@
+{
+  "room": {
+    "id": "room-new",
+    "name": "parser",
+    "brief": "Write a parser.",
+    "repoPath": "/repo",
+    "state": "running",
+    "lastSeq": 0,
+    "createdAt": 3000
+  },
+  "members": [
+    {
+      "id": "m-new-human",
+      "roomId": "room-new",
+      "name": "human",
+      "kind": "human",
+      "role": "",
+      "provider": null,
+      "model": null,
+      "effort": null,
+      "permissionPreset": null,
+      "state": "idle",
+      "error": null,
+      "route": null,
+      "pendingDeliveries": 0,
+      "removed": false
+    },
+    {
+      "id": "m-new-impl",
+      "roomId": "room-new",
+      "name": "impl",
+      "kind": "agent",
+      "role": "implementer",
+      "provider": "fake",
+      "model": null,
+      "effort": null,
+      "permissionPreset": "full_auto",
+      "state": "starting",
+      "error": null,
+      "route": null,
+      "pendingDeliveries": 0,
+      "removed": false
+    }
+  ]
+}

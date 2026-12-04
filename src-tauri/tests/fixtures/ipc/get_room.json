@@ -1,0 +1,61 @@
+{
+  "room": {
+    "id": "room-1",
+    "name": "billing",
+    "brief": "Fix the bill.",
+    "repoPath": "/repo",
+    "state": "running",
+    "lastSeq": 3,
+    "createdAt": 1000
+  },
+  "members": [
+    {
+      "id": "m-human",
+      "roomId": "room-1",
+      "name": "human",
+      "kind": "human",
+      "role": "",
+      "provider": null,
+      "model": null,
+      "effort": null,
+      "permissionPreset": null,
+      "state": "idle",
+      "error": null,
+      "route": null,
+      "pendingDeliveries": 0,
+      "removed": false
+    },
+    {
+      "id": "m-impl",
+      "roomId": "room-1",
+      "name": "impl",
+      "kind": "agent",
+      "role": "implementer",
+      "provider": "fake",
+      "model": null,
+      "effort": "high",
+      "permissionPreset": "full_auto",
+      "state": "idle",
+      "error": null,
+      "route": "subscription",
+      "pendingDeliveries": 2,
+      "removed": false
+    },
+    {
+      "id": "m-reviewer",
+      "roomId": "room-1",
+      "name": "reviewer",
+      "kind": "agent",
+      "role": "reviewer",
+      "provider": "fake",
+      "model": null,
+      "effort": "high",
+      "permissionPreset": "full_auto",
+      "state": "error",
+      "error": { "kind": "login_needed", "message": "Log in to the fake CLI." },
+      "route": null,
+      "pendingDeliveries": 1,
+      "removed": false
+    }
+  ]
+}

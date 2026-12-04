@@ -13,14 +13,22 @@
 //!    quoted name or a schema prefix such as `main.`. A statement starts at
 //!    the start of the string, after `;`, or after the `)` of a `WITH` clause,
 //!    so prose such as "cannot insert into rooms" is not a hit.
+//!    To keep prose out, it also needs the word that SQL puts after the table
+//!    (`docs/design.md`, section 3.2, lists the forms and the known hits).
 //! 3. Platform-specific code occurs only in `process/platform.rs`: the keyword
 //!    `unsafe`, the words `target_os`, `target_family` and `target_vendor`, a
-//!    `cfg` with `unix` or `windows`, and the paths `os::unix` and
-//!    `os::windows`. The check reads only code: no comment and no string.
-//! 4. The test seams of `cli_env` (`ProviderOptions::for_fake_providers` and
-//!    `check_cli: false`) occur in `src/` only in `cli_env/` and in test code
-//!    (a file `tests.rs`, or after `#[cfg(test)]` in the file). The app thus
-//!    always runs the CLI checks.
+//!    `#[cfg]`, `#![cfg]`, `#[cfg_attr]`, `cfg!` or `cfg_select!` with `unix`
+//!    or `windows` up to its closing bracket, and the paths `os::unix`,
+//!    `os::windows`, `os::fd`, `os::macos`, `os::linux`, `os::darwin`,
+//!    `signal::unix` and `net::Unix..`. The check reads only code: no comment
+//!    and no string.
+//! 4. The test seams of `cli_env` (each use of the names `for_fake_providers`
+//!    and `check_cli`) occur in `src/` only in `cli_env/` and in test code: a
+//!    file `tests.rs` or in a directory `tests`, a file that starts with
+//!    `#![cfg(test)]`, the file of a test module (`#[cfg(test)] mod name;` at
+//!    the top level, and each module in such a file), and an item or block
+//!    with `#[cfg(test)]`, `#[cfg(all(test, ..))]` or an inner
+//!    `#![cfg(test)]`. The app thus always runs the CLI checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,32 +48,100 @@ const PLATFORM_FILE: &str = "process/platform.rs";
 /// The only directory that may use the test seams of rule 4 outside tests.
 const SEAM_DIR: &str = "cli_env/";
 
-/// An SQL write to a hub table, at the start of a statement.
+/// An SQL write to a hub table: a statement start, the write, the table,
+/// and a word that SQL puts after the table there. Prose such as "delete
+/// from messages failed" or "update members set to idle" does not match.
 static HUB_WRITE: LazyLock<Regex> = LazyLock::new(|| {
+    let start = r"(?:^|;|\)|\bbegin\b|\bexplain(?:\s+query\s+plan)?)\s*";
     let table = r#"(?:(?:main|temp)\s*\.\s*)?["`\[]?(?:rooms|members|messages|deliveries)["`\]]?"#;
-    let end = r"(?:[^A-Za-z0-9_]|$)";
-    let alias = r"(?:\s+(?:as\s+)?\w+)?";
-    Regex::new(&format!(
-        r"(?is)(?:^|[;)])\s*(?:(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+{table}{end}|update(?:\s+or\s+\w+)?\s+{table}{alias}\s+set\b|delete\s+from\s+{table}{end})"
-    ))
-    .unwrap()
+    let index = r"(?:\s+indexed\s+by\s+\w+|\s+not\s+indexed)?";
+    let insert = format!(
+        r"(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+{table}(?:\s+as\s+\w+)?\s*(?:\(|\{{|;|$|\b(?:values|select|default|with)\b)"
+    );
+    let update = format!(
+        r#"update(?:\s+or\s+\w+)?\s+{table}(?:\s*\{{|(?:\s+(?:as\s+)?\w+)?{index}\s+set\b\s*(?:\w+\s*=|[("`\[{{]|$))"#
+    );
+    let delete = format!(
+        r"delete\s+from\s+{table}(?:\s+as\s+\w+)?{index}\s*(?:;|\{{|$|\b(?:where|returning|order|limit)\b)"
+    );
+    Regex::new(&format!(r"(?is){start}(?:{insert}|{update}|{delete})")).unwrap()
 });
 
-/// An SQL comment: `-- ..` to the end of the line, or `/* .. */`.
-static SQL_COMMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)--[^\n]*|/\*.*?\*/").unwrap());
+/// An SQL text literal, or an SQL comment (`-- ..` to the end of the line,
+/// or `/* .. */`). A literal keeps its quotes and loses its content, so that
+/// a `--` in it is not a comment.
+static SQL_NOISE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/").unwrap());
 
-/// Platform-specific code.
+/// Platform-specific words and paths.
 static PLATFORM_CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:unsafe|target_os|target_family|target_vendor)\b|\bcfg(?:_attr)?\s*!?\s*\([^\n]*\b(?:unix|windows)\b|\bos\s*::\s*(?:unix|windows)\b",
+        r"\b(?:unsafe|target_os|target_family|target_vendor)\b|\b(?:os|signal)\s*::\s*(?:\{[^}]*?\b)?(?:unix|windows|fd|macos|linux|darwin)\b|\bnet\s*::\s*(?:\{[^}]*?\b)?Unix\w*",
     )
     .unwrap()
 });
 
-/// A use of a test seam of `cli_env`.
+/// The start of a `#[cfg(..)]`, `#![cfg(..)]`, `#[cfg_attr(..)]` or
+/// `cfg!(..)`. A call of a function `cfg(..)` is not one.
+static CFG_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"#\s*!?\s*\[\s*cfg(?:_attr)?\s*\(|\bcfg(?:_select)?\s*!\s*[(\[{]").unwrap()
+});
+
+/// An inner attribute `#![cfg(test)]`.
+static INNER_CFG_TEST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap());
+
+/// A file whose first inner attributes have `#![cfg(test)]`: the whole file
+/// is test code. An inner attribute can stand only at the start of a file or
+/// of a block, so a later one belongs to a block (see `test_regions`).
+static FILE_CFG_TEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A\s*(?:#\s*!\s*\[[^\]]*\]\s*)*#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap()
+});
+
+/// `mod name;` with its outer attributes: a module in a file of its own.
+static MODULE_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;").unwrap()
+});
+
+/// An outer `cfg` attribute and its condition.
+static CFG_CONDITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#\s*\[\s*cfg\s*\(([^\]]*)\)\s*\]").unwrap());
+
+/// `unix` or `windows` as a word.
+static UNIX_OR_WINDOWS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:unix|windows)\b").unwrap());
+
+/// An attribute that starts a `cfg` with `test`.
+static CFG_TEST_ATTRIBUTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#\s*\[\s*cfg\s*\(").unwrap());
+
+/// A use of a test seam of `cli_env`: each use of the names.
 static TEST_SEAM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bfor_fake_providers\b|\bcheck_cli\s*:\s*false\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\b(?:for_fake_providers|check_cli)\b").unwrap());
+
+/// The line number (from 1) of a byte offset of `text`.
+fn line_at(text: &str, offset: usize) -> usize {
+    text[..offset].matches('\n').count() + 1
+}
+
+/// The byte offset after the bracket that closes the one at `open`, in code
+/// with no string and no comment. `None` when it does not close.
+fn close_of(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, byte) in code.bytes().enumerate().skip(open) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 fn src_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -105,16 +181,17 @@ struct Lexed {
     /// The source with each comment and each string or char literal replaced
     /// by spaces. Newlines stay, so that a line number stays correct.
     code: String,
-    /// The content of each string literal, decoded: a `\` at the end of a
-    /// line and the white space after it give one space, and an escape gives
-    /// its character (or a space).
-    strings: Vec<String>,
+    /// The line and the content of each string literal, decoded: a `\` at
+    /// the end of a line and the white space after it give one space, and an
+    /// escape gives its character (or a space).
+    strings: Vec<(usize, String)>,
 }
 
 fn lex(source: &str) -> Lexed {
     let chars: Vec<char> = source.chars().collect();
     let mut code = String::with_capacity(source.len());
     let mut strings = Vec::new();
+    let mut line = 1;
     let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
     let mut i = 0;
     while i < chars.len() {
@@ -146,6 +223,7 @@ fn lex(source: &str) -> Lexed {
                     }
                 } else {
                     code.push(blank(chars[i]));
+                    line += usize::from(chars[i] == '\n');
                     i += 1;
                 }
             }
@@ -175,9 +253,10 @@ fn lex(source: &str) -> Lexed {
                     end += 1;
                 }
                 let close = (end + 1 + hashes).min(chars.len());
-                strings.push(chars[body..end.min(chars.len())].iter().collect());
+                strings.push((line, chars[body..end.min(chars.len())].iter().collect()));
                 for &ch in &chars[i..close] {
                     code.push(blank(ch));
+                    line += usize::from(ch == '\n');
                 }
                 i = close;
                 continue;
@@ -185,37 +264,63 @@ fn lex(source: &str) -> Lexed {
         }
         // A string (also b".." and c"..": the prefix is code).
         if c == '"' {
+            let start_line = line;
             let mut text = String::new();
-            code.push(' ');
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' {
-                    let escaped = chars.get(i + 1).copied();
-                    code.push(' ');
-                    code.push(escaped.map_or(' ', blank));
-                    i += 2;
-                    match escaped {
-                        Some('\n') => {
-                            while i < chars.len() && chars[i].is_whitespace() {
-                                code.push(blank(chars[i]));
-                                i += 1;
-                            }
-                            text.push(' ');
-                        }
-                        Some(ch @ ('"' | '\\' | '\'')) => text.push(ch),
-                        _ => text.push(' '),
+            // Moves past `count` chars of the literal: blanks in `code`.
+            let skip = |i: &mut usize, count: usize, code: &mut String, line: &mut usize| {
+                for _ in 0..count {
+                    if let Some(&ch) = chars.get(*i) {
+                        code.push(blank(ch));
+                        *line += usize::from(ch == '\n');
                     }
-                } else {
+                    *i += 1;
+                }
+            };
+            skip(&mut i, 1, &mut code, &mut line);
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] != '\\' {
                     text.push(chars[i]);
-                    code.push(blank(chars[i]));
-                    i += 1;
+                    skip(&mut i, 1, &mut code, &mut line);
+                    continue;
+                }
+                let escaped = chars.get(i + 1).copied();
+                skip(&mut i, 2, &mut code, &mut line);
+                match escaped {
+                    Some('\n' | '\r') => {
+                        while i < chars.len() && chars[i].is_whitespace() {
+                            skip(&mut i, 1, &mut code, &mut line);
+                        }
+                        text.push(' ');
+                    }
+                    Some('x') => {
+                        let hex: String = chars.iter().skip(i).take(2).collect();
+                        skip(&mut i, 2, &mut code, &mut line);
+                        text.push(
+                            u32::from_str_radix(&hex, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .unwrap_or(' '),
+                        );
+                    }
+                    Some('u') if chars.get(i) == Some(&'{') => {
+                        let close = (i..chars.len()).find(|&j| chars[j] == '}').unwrap_or(i);
+                        let hex: String =
+                            chars[i + 1..close].iter().filter(|c| **c != '_').collect();
+                        let count = close + 1 - i;
+                        skip(&mut i, count, &mut code, &mut line);
+                        text.push(
+                            u32::from_str_radix(&hex, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .unwrap_or(' '),
+                        );
+                    }
+                    Some(ch @ ('"' | '\\' | '\'')) => text.push(ch),
+                    _ => text.push(' '),
                 }
             }
-            if i < chars.len() {
-                code.push(' ');
-                i += 1;
-            }
-            strings.push(text);
+            skip(&mut i, 1, &mut code, &mut line);
+            strings.push((start_line, text));
             continue;
         }
         // A char literal ('x', '\n', '\u{..}'), not a lifetime ('a).
@@ -236,6 +341,7 @@ fn lex(source: &str) -> Lexed {
             }
         }
         code.push(c);
+        line += usize::from(c == '\n');
         i += 1;
     }
     Lexed { code, strings }
@@ -258,15 +364,24 @@ fn hub_table_writes(source: &str) -> Vec<String> {
     lex(source)
         .strings
         .iter()
-        .flat_map(|text| {
-            let sql = SQL_COMMENT.replace_all(text, " ");
+        .flat_map(|(line, text)| {
+            let sql = SQL_NOISE.replace_all(text, |noise: &regex::Captures<'_>| {
+                if noise[0].starts_with('\'') {
+                    "''"
+                } else {
+                    " "
+                }
+                .to_owned()
+            });
             HUB_WRITE
                 .find_iter(&sql)
                 .map(|hit| {
-                    hit.as_str()
+                    let words = hit
+                        .as_str()
                         .split_whitespace()
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(" ");
+                    format!("line {line}: {words}")
                 })
                 .collect::<Vec<_>>()
         })
@@ -276,30 +391,191 @@ fn hub_table_writes(source: &str) -> Vec<String> {
 /// Rule 3: each line with platform-specific code.
 fn platform_code(source: &str) -> Vec<String> {
     let code = lex(source).code;
-    code.lines()
-        .zip(source.lines())
-        .enumerate()
-        .filter(|(_, (code, _))| PLATFORM_CODE.is_match(code))
-        .map(|(index, (_, line))| format!("line {}: {}", index + 1, line.trim()))
+    let mut offsets: Vec<usize> = PLATFORM_CODE
+        .find_iter(&code)
+        .map(|hit| hit.start())
+        .collect();
+    // A `cfg` with `unix` or `windows` anywhere up to its closing bracket,
+    // also over more than one line.
+    for start in CFG_START.find_iter(&code) {
+        let open = start.end() - 1;
+        let close = close_of(&code, open).unwrap_or(code.len());
+        if UNIX_OR_WINDOWS.is_match(&code[open..close]) {
+            offsets.push(start.start());
+        }
+    }
+    let mut lines: Vec<usize> = offsets
+        .iter()
+        .map(|&offset| line_at(&code, offset))
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let source_lines: Vec<&str> = source.lines().collect();
+    lines
+        .into_iter()
+        .map(|line| {
+            let text = source_lines.get(line - 1).map_or("", |text| text.trim());
+            format!("line {line}: {text}")
+        })
         .collect()
+}
+
+/// Tells if the condition of a `cfg` holds only in tests: `test`, or
+/// `all(..)` / `any(..)` with `test` and no `not(test)`.
+fn is_test_condition(condition: &str) -> bool {
+    let condition: String = condition.split_whitespace().collect();
+    condition == "test"
+        || ((condition.starts_with("all(") || condition.starts_with("any("))
+            && condition.contains("test")
+            && !condition.contains("not(test"))
+}
+
+/// The brace depth of `code` at a byte offset.
+fn brace_depth(code: &str, offset: usize) -> usize {
+    code[..offset]
+        .bytes()
+        .fold(0usize, |depth, byte| match byte {
+            b'{' => depth + 1,
+            b'}' => depth.saturating_sub(1),
+            _ => depth,
+        })
+}
+
+/// The byte ranges of `code` that are test code: each item (a module, a
+/// function, a `use`) with an attribute `cfg(test)` or `cfg(all(test, ..))`,
+/// and each block with an inner `#![cfg(test)]`.
+fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
+    let mut regions = Vec::new();
+    // A block with an inner `#![cfg(test)]`, for example
+    // `mod tests { #![cfg(test)] .. }`: from its `{` to its `}`.
+    for inner in INNER_CFG_TEST.find_iter(code) {
+        let mut depth = 0usize;
+        let open = code[..inner.start()].bytes().rposition(|byte| match byte {
+            b'}' => {
+                depth += 1;
+                false
+            }
+            b'{' if depth == 0 => true,
+            b'{' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        });
+        if let Some(open) = open {
+            regions.push(open..close_of(code, open).unwrap_or(code.len()));
+        }
+    }
+    for attribute in CFG_TEST_ATTRIBUTE.find_iter(code) {
+        let open = attribute.end() - 1;
+        let Some(close) = close_of(code, open) else {
+            continue;
+        };
+        if !is_test_condition(&code[open + 1..close - 1]) {
+            continue;
+        }
+        // The item ends at its block, or at `;` when it has no block. Search
+        // at bracket depth 0, so that `[u8; 4]` in a signature does not end
+        // it.
+        let mut depth = 0usize;
+        let found = code[close..].bytes().position(|byte| match byte {
+            b'(' | b'[' => {
+                depth += 1;
+                false
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            b'{' | b';' => depth == 0,
+            _ => false,
+        });
+        let Some(end) = found else {
+            continue;
+        };
+        let end = close + end;
+        let item_end = if code.as_bytes()[end] == b'{' {
+            close_of(code, end).unwrap_or(code.len())
+        } else {
+            end + 1
+        };
+        regions.push(attribute.start()..item_end);
+    }
+    regions
+}
+
+/// Tells if a whole file is test code: a file `tests.rs`, a file in a
+/// directory `tests`, or a file that starts with `#![cfg(test)]`.
+fn is_test_file(file: &str, code: &str) -> bool {
+    file.split('/')
+        .any(|part| part == "tests" || part == "tests.rs")
+        || FILE_CFG_TEST.is_match(code)
+}
+
+/// The module directory of a file: where the files of its `mod name;` are.
+fn module_dir(file: &str) -> String {
+    match file.rsplit_once('/') {
+        Some((parent, "mod.rs")) => format!("{parent}/"),
+        None if matches!(file, "lib.rs" | "main.rs" | "mod.rs") => String::new(),
+        _ => format!("{}/", file.trim_end_matches(".rs")),
+    }
+}
+
+/// The files of the test modules: `name.rs` or `name/mod.rs` for each
+/// `#[cfg(test)] mod name;` (also `cfg(all(test, ..))`) at the top level of a
+/// file, and then each module that such a file declares.
+fn test_module_files(files: &[(String, String)]) -> Vec<String> {
+    let declarations: Vec<(String, Vec<(bool, String)>)> = files
+        .iter()
+        .map(|(file, source)| {
+            let code = lex(source).code;
+            let modules = MODULE_FILE
+                .captures_iter(&code)
+                .filter(|module| brace_depth(&code, module.get(0).map_or(0, |m| m.start())) == 0)
+                .map(|module| {
+                    let is_test = CFG_CONDITION
+                        .captures_iter(&module[1])
+                        .any(|cfg| is_test_condition(&cfg[1]));
+                    (is_test, module[2].to_owned())
+                })
+                .collect();
+            (file.clone(), modules)
+        })
+        .collect();
+    let mut found: Vec<String> = Vec::new();
+    loop {
+        let before = found.len();
+        for (file, modules) in &declarations {
+            let file_is_test = found.contains(file);
+            let dir = module_dir(file);
+            for (is_test, name) in modules {
+                if *is_test || file_is_test {
+                    for path in [format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")] {
+                        if !found.contains(&path) {
+                            found.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
 }
 
 /// Rule 4: each use of a test seam outside test code. `file` is the path
 /// relative to `src/`.
 fn seam_uses(file: &str, source: &str) -> Vec<String> {
-    if file.starts_with(SEAM_DIR) || file == "tests.rs" || file.ends_with("/tests.rs") {
+    let code = lex(source).code;
+    if file.starts_with(SEAM_DIR) || is_test_file(file, &code) {
         return Vec::new();
     }
-    let code = lex(source).code;
-    // Test modules come at the end of a file, after `#[cfg(test)]`.
-    let test_start = code.find("#[cfg(test)]").unwrap_or(code.len());
+    let tests = test_regions(&code);
     TEST_SEAM
         .find_iter(&code)
-        .filter(|hit| hit.start() < test_start)
-        .map(|hit| {
-            let line = code[..hit.start()].matches('\n').count() + 1;
-            format!("line {line}: {}", hit.as_str())
-        })
+        .filter(|hit| !tests.iter().any(|region| region.contains(&hit.start())))
+        .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
         .collect()
 }
 
@@ -381,8 +657,12 @@ fn only_process_platform_rs_has_platform_code() {
 #[test]
 fn the_test_seams_of_cli_env_occur_only_in_test_code() {
     let files = rust_files(&src_dir());
+    let test_modules = test_module_files(&files);
     let mut errors = Vec::new();
     for (file, source) in &files {
+        if test_modules.contains(file) {
+            continue;
+        }
         for hit in seam_uses(file, source) {
             errors.push(format!("{file}: {hit}"));
         }
@@ -429,7 +709,6 @@ fn the_hub_table_check_finds_each_form_of_a_write() {
         "\"INSERT OR ABORT INTO deliveries (seq)\"",
         "\"INSERT INTO main.messages (seq)\"",
         "\"insert into `members` (id)\"",
-        // Round 2 review of PR #80, P2-2.
         "\"UPDATE deliveries \\\n         SET state = ?\"",
         "\"INSERT INTO \\\n     messages (seq)\"",
         "\"DELETE FROM \\\n rooms\"",
@@ -442,6 +721,30 @@ fn the_hub_table_check_finds_each_form_of_a_write() {
         "cr#\"DELETE FROM rooms\"#",
         "br\"DELETE FROM rooms\"",
         "\"\n    INSERT INTO rooms (id) VALUES (?)\n\"",
+        // Review of PR #83, P3-3.
+        "\"CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE rooms SET a = 1; END\"",
+        "\"EXPLAIN UPDATE rooms SET a = 1\"",
+        "\"EXPLAIN QUERY PLAN DELETE FROM messages WHERE seq = 1\"",
+        "\"UPDATE rooms INDEXED BY i SET a = 1\"",
+        "\"DELETE FROM messages NOT INDEXED WHERE seq = 1\"",
+        "\"SELECT '--'; DELETE FROM rooms\"",
+        "\"\\x55PDATE rooms SET a = 1\"",
+        "\"\\u{55}PDATE rooms SET a = 1\"",
+        "\"INSERT INTO messages SELECT * FROM x\"",
+        "\"INSERT INTO rooms DEFAULT VALUES\"",
+        "\"UPDATE members SET (state, status_json) = (?, ?)\"",
+        "\"DELETE FROM deliveries RETURNING seq\"",
+        "\"INSERT INTO rooms AS r (id) VALUES (?)\"",
+        // Review of PR #96, P2-4: forms that `develop` found.
+        "QueryBuilder::new(\"UPDATE members SET \")",
+        "format!(\"UPDATE rooms SET {column} = ?\")",
+        "format!(\"DELETE FROM deliveries {filter}\")",
+        "format!(\"UPDATE members {set_clause} WHERE id = ?\")",
+        "format!(\"INSERT INTO messages {columns} VALUES (?)\")",
+        "\"UPDATE rooms SET \\\"name\\\" = ?\"",
+        "\"UPDATE rooms SET [name] = ?\"",
+        "\"UPDATE rooms SET `name` = ?\"",
+        "\"INSERT INTO rooms WITH x AS (SELECT 1) SELECT * FROM x\"",
     ];
     for hit in hits {
         assert_eq!(hub_table_writes(hit).len(), 1, "{hit}");
@@ -458,15 +761,29 @@ fn the_hub_table_check_ignores_comments_prose_and_other_tables() {
         "\"UPDATE rooms_archive SET a = 1\"",
         "\"INSERT INTO child_processes (id)\"",
         "tracing::info!(\"we update members of the room\")",
-        // Round 2 review of PR #80, P2-2.
         "format!(\"cannot insert into rooms: {e}\")",
         "\"did not delete from messages\"",
         "let insert_into_rooms = 1; delete_from(messages);",
         "\"SELECT * FROM rooms -- UPDATE rooms SET a = 1\"",
+        // Review of PR #83, P2-5: prose at the start of a string, or after
+        // `;` or `)`.
+        "tracing::warn!(\"delete from deliveries failed: {error}\")",
+        "\"delete from messages failed: {e}\"",
+        "\"insert into rooms failed\"",
+        "\"update members set to idle\"",
+        "\"store error; insert into rooms failed\"",
+        "\"the hub (old) delete from rooms is slow\"",
+        "\"SELECT 'x; DELETE FROM rooms' FROM y\"",
     ];
     for miss in misses {
         assert!(hub_table_writes(miss).is_empty(), "{miss}");
     }
+}
+
+#[test]
+fn a_hub_table_hit_names_its_line() {
+    let source = "fn a() {}\n\nfn b() {\n    query(\"DELETE FROM rooms\");\n}\n";
+    assert_eq!(hub_table_writes(source), ["line 4: DELETE FROM rooms"]);
 }
 
 #[test]
@@ -479,7 +796,6 @@ fn the_platform_check_finds_each_form_of_platform_code() {
         "#[cfg(not(target_os = \"windows\"))]",
         "if cfg!(target_os = \"macos\") {}",
         "unsafe fn f() {}",
-        // Round 2 review of PR #80, P2-2.
         "#[cfg(unix)]",
         "#[cfg(windows)]",
         "#[cfg(all(test, unix))]",
@@ -489,6 +805,21 @@ fn the_platform_check_finds_each_form_of_platform_code() {
         "#[cfg(target_vendor = \"apple\")]",
         "use std::os::unix::fs::PermissionsExt;",
         "use std::os::windows::process::CommandExt;",
+        // Review of PR #83, P2-4.
+        "#[cfg(any(\n    unix,\n    test\n))]\nfn f() {}",
+        "#[cfg(not(\n    windows\n))]",
+        "use std::os::{fd::OwnedFd, unix::fs::PermissionsExt};",
+        "use std::os::fd::AsRawFd;",
+        "use std::os::macos::fs::MetadataExt;",
+        "use std::os::linux::fs::MetadataExt;",
+        "use std::os::darwin::fs::MetadataExt;",
+        "use tokio::signal::unix::{signal, SignalKind};",
+        "let s = tokio::net::UnixStream::connect(p);",
+        "use std::{fs, os::unix::ffi::OsStrExt};",
+        // Review round 2 of PR #96, P3-5.
+        "if cfg![unix] {}",
+        "if cfg!{windows} {}",
+        "cfg_select! { unix => { a() } _ => { b() } }",
     ];
     for hit in hits {
         assert_eq!(platform_code(hit).len(), 1, "{hit}");
@@ -509,6 +840,14 @@ fn the_platform_check_ignores_comments_strings_and_names() {
         "fn f<'a>(x: &'a str) -> &'a str { x } // unsafe",
         "#[cfg(test)]",
         "let unix_time = 1; let os = 2;",
+        "#[cfg(feature = \"unix\")]",
+        // Review of PR #83, P3-4.
+        "#[cfg(test)] mod windows;",
+        "if cfg!(debug_assertions) { for w in v.windows(2) {} }",
+        "use tokio::signal::ctrl_c;",
+        // Review of PR #96, P3-9: a function with the name `cfg`.
+        "let config = self.cfg(windows);",
+        "let x = cfg(unix);",
     ];
     for miss in misses {
         assert!(platform_code(miss).is_empty(), "{miss}");
@@ -518,29 +857,109 @@ fn the_platform_check_ignores_comments_strings_and_names() {
 #[test]
 fn the_seam_check_permits_cli_env_and_test_code_only() {
     let app = "let options = ProviderOptions::for_fake_providers(env, &ids);";
-    assert_eq!(seam_uses("state.rs", app).len(), 1);
-    assert_eq!(
-        seam_uses("state.rs", "ProviderOptions { check_cli: false, .. }").len(),
-        1
-    );
+    let hits = [
+        app.to_owned(),
+        "ProviderOptions { check_cli: false, .. }".to_owned(),
+        // Review of PR #83, P2-6.
+        "let mut o = ProviderOptions::default(); o.check_cli = false;".to_owned(),
+        "let check_cli = false; ProviderOptions { check_cli, ..d }".to_owned(),
+        format!("#[cfg(test)]\nuse x::Y;\nfn run() {{ {app} }}"),
+        format!("#[cfg(not(test))]\nmod real {{ {app} }}"),
+        // Review round 2 of PR #96, P2-1: an inner `#![cfg(test)]` in a
+        // module does not make the rest of the file test code.
+        format!("fn run() {{ {app} }}\nmod tests {{ #![cfg(test)] fn t() {{}} }}"),
+    ];
+    for hit in &hits {
+        assert!(!seam_uses("state.rs", hit).is_empty(), "{hit}");
+    }
+    let misses = [
+        format!("fn run() {{}}\n#[cfg(test)]\nmod tests {{ {app} }}"),
+        format!("#[cfg(all(test, feature = \"x\"))]\nmod tests {{ {app} }}"),
+        format!("#[cfg(test)]\n#[allow(dead_code)]\nfn helper() {{ {app} }}\nfn run() {{}}"),
+        // Review of PR #96, P3-6: a `;` in the signature.
+        format!("#[cfg(test)]\nfn helper(x: [u8; 4]) {{ {app} }}"),
+        // Review of PR #96, P3-7: an inner attribute.
+        format!("#![cfg(test)]\nfn helper() {{ {app} }}"),
+        format!("//! A test file.\n#![allow(dead_code)]\n#![cfg(test)]\nfn helper() {{ {app} }}"),
+        format!("fn run() {{}}\nmod tests {{ #![cfg(test)] fn t() {{ {app} }} }}"),
+        "// for_fake_providers".to_owned(),
+        "\"check_cli: false\"".to_owned(),
+    ];
+    for miss in &misses {
+        assert!(seam_uses("state.rs", miss).is_empty(), "{miss}");
+    }
     assert!(seam_uses("cli_env/service.rs", app).is_empty());
     assert!(seam_uses("drivers/fake/tests.rs", app).is_empty());
-    let test_module = format!("fn run() {{}}\n#[cfg(test)]\nmod tests {{ {app} }}");
-    assert!(seam_uses("state.rs", &test_module).is_empty());
-    // A comment or a string is not a use.
-    assert!(seam_uses("state.rs", "// for_fake_providers").is_empty());
-    assert!(seam_uses("state.rs", "\"check_cli: false\"").is_empty());
-    assert!(seam_uses("state.rs", "check_cli: true").is_empty());
+    // Review of PR #96, P3-7: a file in a directory `tests`.
+    assert!(seam_uses("supervisor/tests/actor.rs", app).is_empty());
+    // Code after a test module is app code again.
+    let after = format!("#[cfg(test)]\nmod tests {{}}\nfn run() {{ {app} }}");
+    assert_eq!(
+        seam_uses("state.rs", &after),
+        ["line 3: for_fake_providers"]
+    );
 }
 
 #[test]
 fn the_lexer_keeps_the_lines_and_decodes_the_strings() {
-    let source = "a // one\n/* two\nthree */ b \"four\\\n   five\" c";
+    let source = "a // one\n/* two\nthree */ b \"four\\\n   five\" c\n\"\\x41\\u{42}\"";
     let lexed = lex(source);
     assert_eq!(lexed.code.lines().count(), source.lines().count());
     assert!(lexed.code.contains('a') && lexed.code.contains('b') && lexed.code.contains('c'));
     for gone in ["one", "three", "four", "five"] {
         assert!(!lexed.code.contains(gone), "{gone}");
     }
-    assert_eq!(lexed.strings, ["four five"]);
+    assert_eq!(
+        lexed.strings,
+        [(3, "four five".to_owned()), (5, "AB".to_owned())]
+    );
+}
+
+#[test]
+fn a_test_module_in_a_file_of_its_own_is_test_code() {
+    // Review of PR #96, P3-7.
+    let files = vec![
+        (
+            "supervisor/mod.rs".to_owned(),
+            "pub mod actor;\n#[cfg(test)]\nmod actor_tests;\n".to_owned(),
+        ),
+        (
+            "supervisor/actor.rs".to_owned(),
+            "#[cfg(test)]\n#[path = \"x\"]\nmod helpers;\nmod real;\n".to_owned(),
+        ),
+        (
+            "lib.rs".to_owned(),
+            "#[cfg(test)]\nmod test_support;\n".to_owned(),
+        ),
+        // Review round 2 of PR #96, P3-2.
+        (
+            "hub/mod.rs".to_owned(),
+            "mod inner { #[cfg(test)] mod nested; }\n#[cfg(all(test, feature = \"x\"))]\nmod gated;\n#[cfg(test)]\n#[allow(dead_code)]\nmod support;\n".to_owned(),
+        ),
+        ("hub/support.rs".to_owned(), "mod deeper;\n".to_owned()),
+    ];
+    let found = test_module_files(&files);
+    for expected in [
+        "supervisor/actor_tests.rs",
+        "supervisor/actor/helpers.rs",
+        "test_support.rs",
+        "hub/gated.rs",
+        "hub/support.rs",
+        "hub/support/deeper.rs",
+    ] {
+        assert!(
+            found.iter().any(|file| file == expected),
+            "{expected}: {found:?}"
+        );
+    }
+    assert!(!found.iter().any(|file| file.contains("real")), "{found:?}");
+    // A declaration in an inline module names another file: not read.
+    assert!(
+        !found.iter().any(|file| file.contains("nested")),
+        "{found:?}"
+    );
+    assert!(
+        !found.iter().any(|file| file.ends_with("/actor.rs")),
+        "{found:?}"
+    );
 }

@@ -19,9 +19,9 @@
 //! - `process.rs`: [`ProcessLog`], the writes to `child_processes` and the
 //!   heartbeat.
 //!
-//! Wave 0 (#56) declares each type and signature. Each body returns
-//! [`StoreError::NotImplemented`]. Issue #57 writes the bodies. The variant
-//! stays, and after #57 no method returns it.
+//! No method returns [`StoreError::NotImplemented`]. The variant stays for
+//! the stubs of wave 0 (#56), and a test in `read.rs` proves that no method
+//! returns it.
 //!
 //! # Writes and reads
 //!
@@ -29,9 +29,14 @@
 //! this module is the only module that holds SQL.
 //!
 //! - The write pool has one connection. All writes use it, so writes never run
-//!   at the same time. With one write connection, a transaction that reads and
-//!   then writes cannot fail with `SQLITE_BUSY_SNAPSHOT`, and `busy_timeout`
-//!   covers the rest. Only the hub task writes messages, deliveries and routing
+//!   at the same time, and the hub task, the supervisor and the process
+//!   manager wait for each other here and not on a lock of SQLite. A test
+//!   checks the count. Each write transaction starts with `BEGIN IMMEDIATE`
+//!   (`rows::begin_write`, `docs/design.md`, section 3.3). That, not the
+//!   count of connections, is why a transaction that reads first cannot fail
+//!   with `SQLITE_BUSY_SNAPSHOT`: it holds the write lock from its start, also
+//!   when a second process opens the file. `busy_timeout` covers the wait for
+//!   that lock. Only the hub task writes messages, deliveries and routing
 //!   rows (PRD 5).
 //! - The read pool has read-only connections. A write through it fails.
 //!
@@ -80,6 +85,7 @@ pub mod supervisor;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
 pub use process::{ChildRow, ProcessLog};
+pub use read::RoomRows;
 pub use supervisor::{NewTurn, SessionRow, SupervisorStore, TurnEventRow, TurnRow, TurnUsage};
 
 /// The result of a store method.
@@ -96,6 +102,8 @@ pub enum StoreError {
     #[error("not found: {0}")]
     NotFound(String),
     /// A unique constraint failed, for example a second room with one name.
+    /// Also a value of the call that does not agree with another value of the
+    /// call, for example a member of `create_room` with another room ID.
     #[error("conflict: {0}")]
     Conflict(String),
     /// [`Store::take_hub_writer`] was already called on this store.
@@ -186,7 +194,7 @@ impl Store {
         if self.hub_writer_taken.swap(true, Ordering::SeqCst) {
             return Err(StoreError::HubWriterTaken);
         }
-        Ok(HubWriter::new(self.writer.clone(), self.reader.clone()))
+        Ok(HubWriter::new(self.writer.clone()))
     }
 
     /// Returns the writer of the supervisor tables.
@@ -654,5 +662,28 @@ mod tests {
         ] {
             assert!(parse_file_name(bad).is_err(), "{bad} must be rejected");
         }
+    }
+
+    #[tokio::test]
+    async fn the_write_pool_has_one_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let tx = rows::begin_write(&store.writer).await.unwrap();
+        // While the transaction holds the one connection, a second statement
+        // on the write pool waits. With a second connection, this read would
+        // run at once: WAL mode lets it read beside the open transaction.
+        let second = tokio::time::timeout(
+            Duration::from_millis(200),
+            sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&store.writer),
+        )
+        .await;
+        assert!(second.is_err(), "the second statement must wait");
+        tx.rollback().await.unwrap();
+        let after: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&store.writer)
+            .await
+            .unwrap();
+        assert_eq!(after, 1);
+        store.close().await;
     }
 }

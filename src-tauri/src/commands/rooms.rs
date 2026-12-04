@@ -4,23 +4,26 @@
 //! that takes the [`Core`]. Tests with no Tauri runtime (issue #75) call that
 //! function.
 //!
-//! Stub of wave 0 (#56): the signatures are final, and each body returns a
-//! `CommandError` of the kind `unavailable`. Issue #69 writes the bodies.
+//! The reads go to the store and map each row to its view with the `from_*`
+//! functions of `model`, so that a read gives the same view as the event of
+//! the hub. The writes go to the hub. No command decides a rule of the hub.
+//! No log line holds a message body.
+
+use std::collections::{BTreeMap, HashMap};
 
 use tauri::State;
 
+use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::CommandError;
+use crate::hub::PostOrigin;
 use crate::model::{
-    MessageDraft, MessageView, NewRoom, PostReceipt, RoomId, RoomSnapshot, RoomSummary, Seq,
+    MemberId, MemberView, MessageDraft, MessageView, NewRoom, PostReceipt, RoomId, RoomSnapshot,
+    RoomSummary, Seq,
 };
 use crate::state::{Core, CoreState};
 
 /// The most messages that `read_messages` returns.
 pub const READ_MESSAGES_LIMIT: u32 = 200;
-
-fn stub(name: &str) -> CommandError {
-    CommandError::unavailable(format!("{name} is not implemented (issue #69)"))
-}
 
 /// Returns each room.
 ///
@@ -29,17 +32,23 @@ fn stub(name: &str) -> CommandError {
 /// Returns a [`CommandError`].
 #[tauri::command]
 pub async fn list_rooms(core: State<'_, CoreState>) -> Result<Vec<RoomSummary>, CommandError> {
-    list_rooms_with(&*core.ready().await?).await
+    list_rooms_with(&*ready(&core, "list_rooms").await?).await
 }
 
-/// The body of [`list_rooms`].
+/// The body of [`list_rooms`]: each room, in the order of creation.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 pub async fn list_rooms_with(core: &Core) -> Result<Vec<RoomSummary>, CommandError> {
-    let _ = core;
-    Err(stub("list_rooms"))
+    const COMMAND: &str = "list_rooms";
+    tracing::debug!(command = COMMAND, "command");
+    let rooms = core
+        .store()
+        .rooms()
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
+    Ok(rooms.iter().map(RoomSummary::from_room).collect())
 }
 
 /// Makes a room in the state `running`, with one human member named `human`
@@ -54,17 +63,21 @@ pub async fn create_room(
     core: State<'_, CoreState>,
     spec: NewRoom,
 ) -> Result<RoomSnapshot, CommandError> {
-    create_room_with(&*core.ready().await?, spec).await
+    create_room_with(&*ready(&core, "create_room").await?, spec).await
 }
 
-/// The body of [`create_room`].
+/// The body of [`create_room`]. The hub checks the spec and writes the room.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 pub async fn create_room_with(core: &Core, spec: NewRoom) -> Result<RoomSnapshot, CommandError> {
-    let _ = (core, spec);
-    Err(stub("create_room"))
+    const COMMAND: &str = "create_room";
+    tracing::debug!(command = COMMAND, agents = spec.agents.len(), "command");
+    core.hub()
+        .create_room(spec)
+        .await
+        .map_err(|error| hub_error(COMMAND, error))
 }
 
 /// Returns a room with its members.
@@ -77,17 +90,42 @@ pub async fn get_room(
     core: State<'_, CoreState>,
     room_id: RoomId,
 ) -> Result<RoomSnapshot, CommandError> {
-    get_room_with(&*core.ready().await?, room_id).await
+    get_room_with(&*ready(&core, "get_room").await?, room_id).await
 }
 
-/// The body of [`get_room`].
+/// The body of [`get_room`]. The room, its members and their pending
+/// counts come from one read transaction (`Store::room_snapshot`), so the
+/// snapshot is one point in time. It has each member in the order in which
+/// they joined, also a removed member (`removed: true`), so that the UI can
+/// show the name of each sender.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot, CommandError> {
-    let _ = (core, room_id);
-    Err(stub("get_room"))
+    const COMMAND: &str = "get_room";
+    tracing::debug!(command = COMMAND, room = %room_id, "command");
+    let Some(rows) = core
+        .store()
+        .room_snapshot(&room_id)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?
+    else {
+        return Err(room_not_found(COMMAND, room_id));
+    };
+    let pending: HashMap<MemberId, u32> = rows.pending.into_iter().collect();
+    let members = rows
+        .members
+        .iter()
+        .map(|member| {
+            let count = pending.get(&member.id).copied().unwrap_or(0);
+            MemberView::from_member(member, count)
+        })
+        .collect();
+    Ok(RoomSnapshot {
+        room: RoomSummary::from_room(&rows.room),
+        members,
+    })
 }
 
 /// Returns the messages of a room with `seq > after_seq`, in order. With no
@@ -104,22 +142,64 @@ pub async fn read_messages(
     after_seq: Option<Seq>,
     limit: Option<u32>,
 ) -> Result<Vec<MessageView>, CommandError> {
-    read_messages_with(&*core.ready().await?, room_id, after_seq, limit).await
+    read_messages_with(
+        &*ready(&core, "read_messages").await?,
+        room_id,
+        after_seq,
+        limit,
+    )
+    .await
 }
 
-/// The body of [`read_messages`].
+/// The body of [`read_messages`]. `limit: None` and a limit above
+/// [`READ_MESSAGES_LIMIT`] give [`READ_MESSAGES_LIMIT`]. `failedFor` of each
+/// message comes from one read of `Store::failed_deliveries`.
 ///
 /// # Errors
 ///
-/// Returns a [`CommandError`].
+/// Returns a [`CommandError`] of the kind `not_found` for an unknown room.
 pub async fn read_messages_with(
     core: &Core,
     room_id: RoomId,
     after_seq: Option<Seq>,
     limit: Option<u32>,
 ) -> Result<Vec<MessageView>, CommandError> {
-    let _ = (core, room_id, after_seq, limit);
-    Err(stub("read_messages"))
+    const COMMAND: &str = "read_messages";
+    let limit = limit.map_or(READ_MESSAGES_LIMIT, |limit| limit.min(READ_MESSAGES_LIMIT));
+    tracing::debug!(command = COMMAND, room = %room_id, ?after_seq, limit, "command");
+    let store = core.store();
+    // An unknown room has no messages. Tell the UI that the room is unknown,
+    // not that it is empty.
+    if store
+        .room(&room_id)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?
+        .is_none()
+    {
+        return Err(room_not_found(COMMAND, room_id));
+    }
+    let messages = store
+        .messages(&room_id, after_seq, limit, None)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
+    let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+        return Ok(Vec::new());
+    };
+    let mut failed: BTreeMap<Seq, Vec<MemberId>> = BTreeMap::new();
+    for (seq, member) in store
+        .failed_deliveries(&room_id, first.seq, last.seq)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?
+    {
+        failed.entry(seq).or_default().push(member);
+    }
+    Ok(messages
+        .iter()
+        .map(|message| {
+            let failed_for = failed.remove(&message.seq).unwrap_or_default();
+            MessageView::from_message(message, failed_for)
+        })
+        .collect())
 }
 
 /// Posts a message as the human.
@@ -134,10 +214,12 @@ pub async fn post_message(
     room_id: RoomId,
     draft: MessageDraft,
 ) -> Result<PostReceipt, CommandError> {
-    post_message_with(&*core.ready().await?, room_id, draft).await
+    post_message_with(&*ready(&core, "post_message").await?, room_id, draft).await
 }
 
-/// The body of [`post_message`].
+/// The body of [`post_message`]. The sender is always the human of the room:
+/// the hub finds the human member from the room. The UI cannot give a member
+/// ID as the sender.
 ///
 /// # Errors
 ///
@@ -147,6 +229,17 @@ pub async fn post_message_with(
     room_id: RoomId,
     draft: MessageDraft,
 ) -> Result<PostReceipt, CommandError> {
-    let _ = (core, room_id, draft);
-    Err(stub("post_message"))
+    const COMMAND: &str = "post_message";
+    // The draft holds the body. Log only its size.
+    tracing::debug!(
+        command = COMMAND,
+        room = %room_id,
+        recipients = draft.to.len(),
+        bytes = draft.body.len(),
+        "command"
+    );
+    core.hub()
+        .post(PostOrigin::Human { room: room_id }, draft)
+        .await
+        .map_err(|error| hub_error(COMMAND, error))
 }

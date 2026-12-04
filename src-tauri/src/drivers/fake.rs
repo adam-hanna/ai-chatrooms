@@ -44,6 +44,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use async_trait::async_trait;
@@ -62,6 +63,7 @@ use crate::model::{
     Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProviderId, Route,
     SessionId, TurnId,
 };
+use crate::state::{CoreToken, WeakCoreToken};
 
 /// The one model of the fake driver. `start` and `resume` refuse any other
 /// model with `DriverError::InvalidConfig`, as a real driver does for a model
@@ -222,6 +224,10 @@ pub enum FakeStep {
 
 /// The bus that a fake agent calls. A test can give a fake bus, the tool
 /// logic of the real bus, or an MCP client over HTTP.
+///
+/// The fake makes the first poll of a call under its start lock (see
+/// `Drop`). A bus must not drop or shut down the driver in that first poll.
+/// `FakeControl::exit` and `FakeControl::release` from a bus are safe.
 #[async_trait]
 pub trait FakeBus: Send + Sync {
     async fn call(&self, url: &BusUrl, tool: &str, args: serde_json::Value) -> ToolOutcome;
@@ -352,6 +358,28 @@ impl FakeControl {
         self.shared.lock().violations.clone()
     }
 
+    /// The count of tasks of the drivers of this provider that run now: the
+    /// turn tasks, and the tasks that send `Exited` for [`Self::exit`]. A
+    /// dropped driver aborts its turn task, so the count goes to 0 when no
+    /// driver of a member lives.
+    pub fn live_tasks(&self) -> usize {
+        self.shared.tasks.load(Ordering::SeqCst)
+    }
+
+    /// Each task of a driver of this provider holds a token of the core of
+    /// `token`, so that `Core::abort` of that core also waits for them. A weak
+    /// token does not keep the core alive: a task gets a token while the core
+    /// runs. Use `core.weak_token()` (also for a core from
+    /// `Core::start_with`), or `parts.token().downgrade()`. Give it before the
+    /// first driver starts a turn.
+    pub fn hold_core_token(&self, token: WeakCoreToken) {
+        *self
+            .shared
+            .core_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(token);
+    }
+
     /// Lets one `Wait` step with this gate continue. A release before the
     /// `Wait` is kept: the next `Wait` with this gate then does not stop.
     pub fn release(&self, gate: &str) {
@@ -375,7 +403,7 @@ impl FakeControl {
             .members
             .get(member)
             .and_then(|fake| fake.live.upgrade());
-        live.is_some_and(|live| live.exit_from_outside(code))
+        live.is_some_and(|live| live.exit_from_outside(code, TaskGuard::new(&self.shared)))
     }
 }
 
@@ -393,7 +421,7 @@ impl DriverFactory for FakeProvider {
         let live = Arc::new(Live {
             events: ctx.events,
             state: Mutex::new(LiveState::default()),
-            send_lock: tokio::sync::Mutex::new(()),
+            start_lock: Mutex::new(()),
         });
         {
             let mut state = self.shared.lock();
@@ -422,6 +450,38 @@ struct Shared {
     state: Mutex<SharedState>,
     /// Wakes each `Wait` step after a release.
     notify: Notify,
+    /// The count of tasks of the drivers that did not stop yet.
+    tasks: AtomicUsize,
+    /// The core under test. Each task of a driver holds a token of it.
+    core_token: Mutex<Option<WeakCoreToken>>,
+}
+
+/// Each task of a driver holds one, from its creation to its drop.
+struct TaskGuard {
+    shared: Arc<Shared>,
+    _token: Option<CoreToken>,
+}
+
+impl TaskGuard {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.tasks.fetch_add(1, Ordering::SeqCst);
+        let token = shared
+            .core_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(WeakCoreToken::upgrade);
+        Self {
+            shared: Arc::clone(shared),
+            _token: token,
+        }
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.shared.tasks.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -560,28 +620,78 @@ fn next_of<T: Clone>(list: &[T], next: &mut usize, rest: &T) -> T {
 
 /// The part of one driver that its turn task and the control also use.
 ///
-/// Each event goes out while `send_lock` is held, after a check of `state`.
-/// The end of a turn, an interrupt, an exit and a shutdown also take
-/// `send_lock`, or set `state` first. Thus no event can pass after the event
-/// that ends a turn or the driver.
+/// Each event goes out in one step under the `state` lock: the sender first
+/// waits for room in the channel with no lock held, then takes the lock,
+/// checks the state, puts the event in the channel (`Permit::send`, which
+/// does not wait), and releases the lock. The end of a turn, an interrupt, an
+/// exit, `shutdown` and the drop of the driver change the state under the same
+/// lock. Thus no event passes the event that ends a turn or the driver, and
+/// none goes out after `shutdown` or the drop returned.
 struct Live {
     events: mpsc::Sender<DriverEvent>,
     state: Mutex<LiveState>,
-    send_lock: tokio::sync::Mutex<()>,
+    /// Held while a turn task checks the state and makes the first poll of a
+    /// bus call, and while `Drop` and `shutdown` close the driver. Thus a bus
+    /// call starts before the close, or never. Take it before `state`.
+    start_lock: Mutex<()>,
 }
 
 #[derive(Default)]
 struct LiveState {
     turn: Option<RunningTurn>,
-    /// `Some(code)` after `Exited`.
+    /// `Some(code)` after the exit.
     exited: Option<Option<i32>>,
-    /// After `shutdown`.
+    /// The `Exited` event is in the channel.
+    exited_sent: bool,
+    /// After `shutdown` or a drop of the driver.
     closed: bool,
+    /// Each task of the driver that may still run: the turn tasks (also one
+    /// that sends the `Event` steps after `End`) and the exit task.
+    tasks: Vec<AbortHandle>,
 }
 
 impl LiveState {
     fn alive(&self) -> bool {
         self.exited.is_none() && !self.closed
+    }
+
+    /// Keeps the abort handle of a task of the driver. When the driver is
+    /// already closed (a drop that raced the start of the task), it aborts the
+    /// task at once.
+    fn keep(&mut self, task: AbortHandle) {
+        if self.closed {
+            task.abort();
+            return;
+        }
+        self.tasks.retain(|task| !task.is_finished());
+        self.tasks.push(task);
+    }
+
+    /// Marks the driver as exited and stops the running turn. Returns `false`
+    /// when it already ended. `own_turn` is the turn of the caller when the
+    /// caller is that turn task, which must not abort itself.
+    fn mark_exited(&mut self, code: Option<i32>, own_turn: Option<&TurnId>) -> bool {
+        if !self.alive() {
+            return false;
+        }
+        self.exited = Some(code);
+        if let Some(running) = self.turn.take()
+            && Some(&running.id) != own_turn
+            && let Some(task) = running.task
+        {
+            task.abort();
+        }
+        true
+    }
+
+    /// Closes the driver: no event goes out after this, and each task stops
+    /// at its next await.
+    fn close(&mut self) {
+        self.closed = true;
+        self.turn = None;
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
     }
 }
 
@@ -600,140 +710,136 @@ enum SendGate<'a> {
     Turn(&'a TurnId),
 }
 
+impl SendGate<'_> {
+    fn permits(self, state: &LiveState) -> bool {
+        state.alive()
+            && match self {
+                Self::Driver => true,
+                Self::Turn(turn) => state
+                    .turn
+                    .as_ref()
+                    .is_some_and(|running| &running.id == turn),
+            }
+    }
+}
+
 impl Live {
     fn lock(&self) -> MutexGuard<'_, LiveState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends the event if the gate permits it. Returns `false` when it does
-    /// not: the caller then stops.
-    async fn send(&self, gate: SendGate<'_>, event: DriverEvent) -> bool {
-        let _order = self.send_lock.lock().await;
-        let permitted = {
-            let state = self.lock();
-            state.alive()
-                && match gate {
-                    SendGate::Driver => true,
-                    SendGate::Turn(turn) => state
-                        .turn
-                        .as_ref()
-                        .is_some_and(|running| &running.id == turn),
-                }
-        };
-        if permitted {
-            self.deliver(event).await;
-        }
-        permitted
+    fn start_lock(&self) -> MutexGuard<'_, ()> {
+        self.start_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn deliver(&self, event: DriverEvent) {
-        if self.events.send(event).await.is_err() {
+    /// Closes the driver for `Drop` and `shutdown`: after this returns, no
+    /// task of the driver sends an event or starts a bus call.
+    fn close(&self) {
+        let _start = self.start_lock();
+        self.lock().close();
+    }
+
+    /// The one way to send: wait for room, then under the state lock let
+    /// `decide` change the state and return the event, and send it before the
+    /// lock is released. Returns `false` when `decide` sends nothing, or when
+    /// the supervisor dropped the channel: the caller then stops.
+    async fn send_with(&self, decide: impl FnOnce(&mut LiveState) -> Option<DriverEvent>) -> bool {
+        let Ok(permit) = self.events.reserve().await else {
             tracing::debug!("the supervisor dropped the event channel");
-        }
-    }
-
-    /// Ends the turn `turn` with `stop`, if it still runs. Returns `false`
-    /// when an interrupt or an exit ended it first.
-    async fn complete(&self, turn: &TurnId, stop: StopReason) -> bool {
-        let _order = self.send_lock.lock().await;
-        let inputs = {
-            let mut state = self.lock();
-            let ours = state.alive()
-                && state
-                    .turn
-                    .as_ref()
-                    .is_some_and(|running| &running.id == turn);
-            if ours {
-                state.turn.take().map(|running| running.inputs)
-            } else {
-                None
-            }
+            return false;
         };
-        match inputs {
-            Some(inputs) => {
-                self.deliver(DriverEvent::TurnCompleted {
-                    turn_id: turn.clone(),
-                    stop,
-                    inputs,
-                })
-                .await;
+        let mut state = self.lock();
+        match decide(&mut state) {
+            Some(event) => {
+                permit.send(event);
                 true
             }
+            // The unused permit gives its room back.
             None => false,
         }
     }
 
+    /// Sends the event if the gate permits it.
+    async fn send(&self, gate: SendGate<'_>, event: DriverEvent) -> bool {
+        self.send_with(|state| gate.permits(state).then_some(event))
+            .await
+    }
+
+    /// Ends the turn `turn` with `stop`, if it still runs. Returns `false`
+    /// when an interrupt, an exit or the drop ended it first.
+    async fn complete(&self, turn: &TurnId, stop: StopReason) -> bool {
+        self.send_with(|state| {
+            if !SendGate::Turn(turn).permits(state) {
+                return None;
+            }
+            let running = state.turn.take()?;
+            Some(DriverEvent::TurnCompleted {
+                turn_id: running.id,
+                stop,
+                inputs: running.inputs,
+            })
+        })
+        .await
+    }
+
     /// Ends the running turn with `Interrupted`. Nothing occurs with no turn.
     async fn interrupt(&self) {
-        let _order = self.send_lock.lock().await;
-        let running = {
-            let mut state = self.lock();
-            if state.alive() {
-                state.turn.take()
-            } else {
-                None
+        self.send_with(|state| {
+            if !state.alive() {
+                return None;
             }
-        };
-        if let Some(running) = running {
+            let running = state.turn.take()?;
             if let Some(task) = running.task {
                 task.abort();
             }
-            self.deliver(DriverEvent::TurnCompleted {
+            Some(DriverEvent::TurnCompleted {
                 turn_id: running.id,
                 stop: StopReason::Interrupted,
                 inputs: running.inputs,
             })
-            .await;
-        }
+        })
+        .await;
     }
 
-    /// Marks the driver as exited and stops the running turn. Returns `false`
-    /// when it already ended. `own_turn` is the turn of the caller when the
-    /// caller is that turn task, which must not abort itself.
-    fn mark_exited(&self, code: Option<i32>, own_turn: Option<&TurnId>) -> bool {
-        let mut state = self.lock();
-        if !state.alive() {
-            return false;
-        }
-        state.exited = Some(code);
-        if let Some(running) = state.turn.take()
-            && Some(&running.id) != own_turn
-            && let Some(task) = running.task
-        {
-            task.abort();
-        }
-        true
-    }
-
-    /// The `Exit` step of a turn.
-    async fn exit_in_turn(&self, code: Option<i32>, turn: &TurnId) {
-        let _order = self.send_lock.lock().await;
-        if self.mark_exited(code, Some(turn)) {
-            self.deliver(DriverEvent::Exited { code }).await;
-        }
+    /// The exit of the process in a turn or in a resume: marks the driver as
+    /// exited and sends `Exited`, in one step.
+    async fn exit_now(&self, code: Option<i32>, own_turn: Option<&TurnId>) {
+        self.send_with(|state| {
+            if !state.mark_exited(code, own_turn) {
+                return None;
+            }
+            state.exited_sent = true;
+            Some(DriverEvent::Exited { code })
+        })
+        .await;
     }
 
     /// `FakeControl::exit`: a sync caller. The state changes at once, so that
-    /// no later event passes. `Exited` goes out from a task, after each send
-    /// that holds the lock now.
-    fn exit_from_outside(self: Arc<Self>, code: Option<i32>) -> bool {
-        if !self.mark_exited(code, None) {
+    /// no later event passes. `Exited` goes out from a task, unless the driver
+    /// is closed first.
+    fn exit_from_outside(self: Arc<Self>, code: Option<i32>, guard: TaskGuard) -> bool {
+        if !self.lock().mark_exited(code, None) {
             return false;
         }
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    let _order = self.send_lock.lock().await;
-                    // `shutdown` takes the same lock. After it returned, the
-                    // driver sends nothing, also not this `Exited`.
-                    let closed = self.lock().closed;
-                    if !closed {
-                        self.deliver(DriverEvent::Exited { code }).await;
-                    }
-                });
-            }
-            Err(_) => tracing::warn!("FakeControl::exit with no tokio runtime: no Exited event"),
-        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("FakeControl::exit with no tokio runtime: no Exited event");
+            return true;
+        };
+        let live = Arc::clone(&self);
+        let task = runtime.spawn(async move {
+            let _guard = guard;
+            live.send_with(|state| {
+                if state.closed {
+                    return None;
+                }
+                state.exited_sent = true;
+                Some(DriverEvent::Exited { code })
+            })
+            .await;
+        });
+        self.lock().keep(task.abort_handle());
         true
     }
 }
@@ -769,17 +875,25 @@ impl FakeDriver {
         if is_shutdown {
             return;
         }
-        let (exited, closed) = {
+        let (exited, exited_read, closed) = {
             let state = self.live.lock();
-            (state.exited.is_some(), state.closed)
+            // `Exited` is the last event. When it went into the channel and
+            // the channel is now empty, the supervisor has read it.
+            let empty = self.live.events.capacity() == self.live.events.max_capacity();
+            (
+                state.exited.is_some(),
+                state.exited_sent && empty,
+                state.closed,
+            )
         };
         // A call after the exit and before the supervisor can know of it (the
-        // `Exited` event can still be in the channel) is correct: it gets
-        // `DriverError::Exited`. Only a call after such an error is wrong.
+        // `Exited` event is not sent yet, or is still in the channel) is
+        // correct: it gets `DriverError::Exited`. A call after the supervisor
+        // read `Exited`, or after a call returned that error, is wrong.
         let problem = if self.abandoned {
             Some("after a dropped call future (only shutdown is valid)")
-        } else if exited && self.saw_exited {
-            Some("after a call returned Exited (drop the driver)")
+        } else if exited && (self.saw_exited || exited_read) {
+            Some("after the supervisor knew of Exited (drop the driver)")
         } else if closed {
             Some("after shutdown")
         } else {
@@ -793,6 +907,13 @@ impl FakeDriver {
 
     fn leave(&mut self) {
         self.in_call = false;
+    }
+
+    /// `Exited` (or `NoSession` after `shutdown`) on a dead driver, else
+    /// `Unsupported`: each call on a dead driver returns the same error.
+    fn unsupported<T>(&mut self, what: &'static str) -> DriverResult<T> {
+        self.check_alive()?;
+        Err(DriverError::Unsupported(what))
     }
 
     /// Fails after `Exited` and after `shutdown`.
@@ -901,10 +1022,7 @@ impl FakeDriver {
             FakeResume::UnknownSession => Err(DriverError::UnknownSession(id.to_string())),
             FakeResume::Fail => Err(DriverError::Protocol("the fake resume failed".to_owned())),
             FakeResume::Exited(code) => {
-                let _order = self.live.send_lock.lock().await;
-                if self.live.mark_exited(code, None) {
-                    self.live.deliver(DriverEvent::Exited { code }).await;
-                }
+                self.live.exit_now(code, None).await;
                 self.saw_exited = true;
                 Err(DriverError::Exited { code })
             }
@@ -970,7 +1088,8 @@ impl FakeDriver {
         // abort handle is stored. Thus a turn that is not ours here was ended
         // by an exit, and only then is the task aborted (it has sent nothing).
         let (go, wait_for_go) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(run_turn(
+        let guard = TaskGuard::new(&self.shared);
+        let turn_run = run_turn(
             wait_for_go,
             Arc::clone(&self.shared),
             Arc::clone(&self.live),
@@ -978,12 +1097,17 @@ impl FakeDriver {
             self.bus_url.clone(),
             turn_id.clone(),
             turn.steps,
-        ));
+        );
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            turn_run.await;
+        });
         let ours = {
             let mut state = self.live.lock();
             match state.turn.as_mut() {
                 Some(running) if running.id == turn_id => {
                     running.task = Some(task.abort_handle());
+                    state.keep(task.abort_handle());
                     true
                 }
                 _ => false,
@@ -1011,13 +1135,16 @@ impl AgentDriver for FakeDriver {
 
     async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
         self.enter(FakeCall::ListModels);
+        let result = self.check_alive().map(|()| {
+            vec![ModelInfo {
+                id: FAKE_MODEL.to_owned(),
+                display_name: "Fake model".to_owned(),
+                is_default: true,
+                effort_levels: Effort::ALL.to_vec(),
+            }]
+        });
         self.leave();
-        Ok(vec![ModelInfo {
-            id: FAKE_MODEL.to_owned(),
-            display_name: "Fake model".to_owned(),
-            is_default: true,
-            effort_levels: Effort::ALL.to_vec(),
-        }])
+        result
     }
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
@@ -1036,8 +1163,9 @@ impl AgentDriver for FakeDriver {
 
     async fn list_sessions(&mut self, _cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
         self.enter(FakeCall::ListSessions);
+        let result = self.unsupported("list_sessions");
         self.leave();
-        Err(DriverError::Unsupported("list_sessions"))
+        result
     }
 
     async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
@@ -1074,44 +1202,54 @@ impl AgentDriver for FakeDriver {
 
     async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
         self.enter(FakeCall::Compact(keep));
+        let result = self.unsupported("compact");
         self.leave();
-        Err(DriverError::Unsupported("compact"))
+        result
     }
 
     async fn answer_permission(&mut self, id: PermissionId, _d: Decision) -> DriverResult<()> {
         self.enter(FakeCall::AnswerPermission(id));
+        let result = self.unsupported("answer_permission");
         self.leave();
-        Err(DriverError::Unsupported("answer_permission"))
+        result
     }
 
     async fn set_model(&mut self, model: &str, _effort: Effort) -> DriverResult<()> {
         self.enter(FakeCall::SetModel(model.to_owned()));
+        let result = self.unsupported("set_model");
         self.leave();
-        Err(DriverError::Unsupported("set_model"))
+        result
     }
 
     async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
         self.enter(FakeCall::SetPermissionPreset(preset));
+        let result = self.unsupported("set_permission_preset");
         self.leave();
-        Err(DriverError::Unsupported("set_permission_preset"))
+        result
     }
 
     async fn shutdown(&mut self) -> DriverResult<()> {
         self.enter(FakeCall::Shutdown);
-        {
-            // Take the lock, so that no send is in progress when this returns.
-            let _order = self.live.send_lock.lock().await;
-            let mut state = self.live.lock();
-            state.closed = true;
-            if let Some(running) = state.turn.take()
-                && let Some(task) = running.task
-            {
-                task.abort();
-            }
-        }
+        // Each send and each start of a bus call happens under these locks,
+        // so none is in progress after the close.
+        self.live.close();
         self.abandoned = false;
         self.leave();
         Ok(())
+    }
+}
+
+impl Drop for FakeDriver {
+    /// The owner of the driver (the member actor) is gone. The invariant of
+    /// `docs/design.md`, section 2.2: when `drop` returns, no task of the
+    /// driver sends an event or starts a bus call after that point, and each
+    /// task ends with no help of the receiver. Each send and each start of a
+    /// bus call is one step under the locks that the close takes, and the
+    /// close aborts each task of the driver. A bus call that started before
+    /// the close stops at its next await and gives no `ToolResult`.
+    /// `FakeControl::live_tasks` shows when each task has stopped.
+    fn drop(&mut self) {
+        self.live.close();
     }
 }
 
@@ -1192,7 +1330,7 @@ async fn run_turn(
                 live.send(gate, error).await
             }
             FakeStep::Exit(code) => {
-                live.exit_in_turn(code, &turn_id).await;
+                live.exit_now(code, Some(&turn_id)).await;
                 return;
             }
             FakeStep::End(reason) => {
@@ -1248,10 +1386,30 @@ impl ToolStep<'_> {
         }
         let bus = self.shared.lock().bus.clone();
         let (ok, summary) = match (bus, self.bus_url) {
-            (Some(bus), Some(url)) => match bus.call(url, tool, args).await {
-                Ok(value) => (true, value.to_string()),
-                Err(error) => (false, error.message),
-            },
+            (Some(bus), Some(url)) => {
+                // The check of the gate and the first poll of the call (its
+                // start) are one step under the start lock, which `Drop` and
+                // `shutdown` also take. After the close the call never starts.
+                let mut call = std::pin::pin!(bus.call(url, tool, args));
+                let mut started = false;
+                let outcome = std::future::poll_fn(|cx| {
+                    if !started {
+                        let _start = self.live.start_lock();
+                        if !gate.permits(&self.live.lock()) {
+                            return std::task::Poll::Ready(None);
+                        }
+                        started = true;
+                        return call.as_mut().poll(cx).map(Some);
+                    }
+                    call.as_mut().poll(cx).map(Some)
+                })
+                .await;
+                match outcome {
+                    None => return false,
+                    Some(Ok(value)) => (true, value.to_string()),
+                    Some(Err(error)) => (false, error.message),
+                }
+            }
             _ => (false, "the fake provider has no bus".to_owned()),
         };
         self.live
