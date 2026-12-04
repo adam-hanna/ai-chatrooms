@@ -21,6 +21,7 @@ dependencies = [
 name = "ai-chatrooms"
 version = "0.1.0"
 dependencies = [
+ "ai-chatrooms",
  "async-trait",
  "axum",
  "futures",
