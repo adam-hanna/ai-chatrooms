@@ -193,9 +193,12 @@ impl StreamParser {
     /// the `TurnStarted` of each waiting input, or cancel them with the
     /// `interrupt` control request (`cancel_queued: true`) and give the
     /// `cancelled` list of its reply to [`on_cancelled`](Self::on_cancelled).
-    /// Give the wait a time limit: when no event names a waiting input, call
+    /// Give the wait a time limit. When no event names a waiting input in that
+    /// time, first make the CLI drop it (the `interrupt` control request with
+    /// `cancel_queued: true`, or stop the process), then call
     /// [`clear_queued`](Self::clear_queued) and return its inputs to the
-    /// supervisor.
+    /// supervisor. Do not call `clear_queued` while the CLI can still run the
+    /// input: its reply then becomes text of the next turn of the parser.
     pub fn on_prompt(&mut self, input: &InputId) -> DriverResult<TurnId> {
         if self.turn.is_some() || !self.queued.is_empty() {
             return Err(DriverError::TurnRunning);
@@ -212,8 +215,14 @@ impl StreamParser {
 
     /// Forgets each steered input that waits, and returns them in order. The
     /// way out when the CLI names a waiting input in no event (see
-    /// [`on_prompt`](Self::on_prompt)). In M1 the list is always empty,
-    /// because M1 does not steer.
+    /// [`on_prompt`](Self::on_prompt)). M3 only: in M1 the list is always
+    /// empty, because M1 does not steer.
+    ///
+    /// Call it only after the CLI dropped the inputs: send the `interrupt`
+    /// control request with `cancel_queued: true`, or stop the process.
+    /// Otherwise the CLI can still run a waiting input after the next prompt,
+    /// and its reply becomes text of the wrong turn. The parser only forgets
+    /// the inputs; it cannot make the CLI forget them.
     pub fn clear_queued(&mut self) -> Vec<InputId> {
         std::mem::take(&mut self.queued)
     }
@@ -273,29 +282,44 @@ impl StreamParser {
     /// [`read_line`](super::protocol::read_line)) gives a [`Parsed::Invalid`]
     /// before the results of the line.
     ///
-    /// The bounds of the result of one line (the line has at most
-    /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes and
-    /// [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES) JSON values, else
-    /// it gives only `Ignore`):
+    /// The bounds of the result of one line. A line has at most
+    /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes, and the parse
+    /// keeps at most [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES)
+    /// values of it, else the line gives only `Ignore`. The parse keeps only the
+    /// keys that the parser reads (see [`read_line`](super::protocol::read_line)).
     ///
     /// - [`Parsed::Invalid`]: at most
     ///   [`MAX_PROBLEMS_PER_LINE`](super::protocol::MAX_PROBLEMS_PER_LINE).
     ///   [`dropped_problems`](Self::dropped_problems) counts the others.
-    /// - `ToolCall` and `ToolResult`: at most one for each content block, so
-    ///   at most `MAX_LINE_VALUES / 4` together. The CLI sends one block for
-    ///   each line. The `input` of each call and the IDs are parts of the line.
+    /// - `ToolCall` and `ToolResult`: at most one for each content block. A
+    ///   kept block has at least 3 values, so at most `MAX_LINE_VALUES / 3`
+    ///   together (measured: 2 726 from one line of minimal `tool_result`
+    ///   blocks). The CLI sends one block for each line.
+    /// - The `input` of all calls of one line, and a control payload: together
+    ///   at most [`MAX_KEPT_VALUE_BYTES`](super::protocol::MAX_KEPT_VALUE_BYTES),
+    ///   cut with [`TOOL_INPUT_CUT_MARK`](super::protocol::TOOL_INPUT_CUT_MARK).
+    ///   An ID or a tool name: at most 256 bytes.
     /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` each.
     ///   `Error.message`: at most `MAX_ERROR_BYTES`.
     /// - `TextDelta`: one for each line, at most the size of the line.
-    /// - `Init`: the MCP servers of the line. `Control`: the payload of the
-    ///   reply, which is a part of the line.
-    /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`, `Error`: at most
-    ///   one each (two `Error` values for one `result`). `TurnCompleted.inputs`
+    /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`: at most one
+    ///   each. `Error`: at most two for one `result`. `TurnCompleted.inputs`
     ///   holds only inputs that the driver gave.
     ///
-    /// Thus the result holds at most about the size of the line, and the
-    /// parse of the line needs at most a few times the size of the line. A
-    /// test checks the peak memory with hostile lines of the maximum size.
+    /// Memory, measured by `tests/claude_line_memory.rs` (a counting
+    /// allocator, 17 hostile shapes, a line of `MAX_LINE_BYTES` = 32 MiB):
+    ///
+    /// - The result keeps at most the size of the line and 4 MiB. Measured:
+    ///   32 MiB for a text of 32 MiB, 8.2 MiB for 2 044 long tool results, at
+    ///   most 1 MiB for each other shape.
+    /// - The peak heap while `on_line` runs is at most 3 times the size of the
+    ///   line and 16 MiB, above the line itself. Measured: 96 MiB for a text of
+    ///   32 MiB with one escape (serde_json decodes it into a scratch buffer
+    ///   that grows by doubling, and the parse copies the text out of it),
+    ///   32 MiB with no escape, 33 MiB for 2 044 long tool results, at most
+    ///   2 MiB for each other shape. Before #109 a tool input of nested objects
+    ///   took 141.6 MiB above a line of 32 MiB, and kept 70.8 MiB.
+    /// - The test fails when a later change breaks these bounds.
     pub fn on_line(&mut self, line: &str) -> Vec<Parsed> {
         let line = line.trim_end_matches(['\n', '\r']);
         let mut out = Vec::new();
@@ -613,20 +637,34 @@ fn on_user(user: User, out: &mut Vec<Parsed>) {
 /// The text of a tool result for the transcript, at most
 /// [`MAX_SUMMARY_BYTES`].
 fn summary(content: &ToolResultContent) -> String {
-    let text = match content {
+    match content {
         ToolResultContent::Empty => String::new(),
-        ToolResultContent::Text(text) => text.clone(),
-        ToolResultContent::Blocks(blocks) => blocks
-            .iter()
-            .map(|block| match block {
-                ResultBlock::Text(text) => text.clone(),
-                ResultBlock::ToolReference(name) => name.clone(),
-                ResultBlock::Other(kind) => format!("[{kind}]"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
-    truncate(&text, MAX_SUMMARY_BYTES)
+        ToolResultContent::Text(text) => truncate(text, MAX_SUMMARY_BYTES),
+        ToolResultContent::Blocks(blocks) => {
+            // Join the parts only up to one byte past the limit, so that the
+            // cut shows its mark: a list can have many parts.
+            let mut text = String::new();
+            for (index, block) in blocks.iter().enumerate() {
+                if text.len() > MAX_SUMMARY_BYTES {
+                    break;
+                }
+                if index > 0 {
+                    text.push('\n');
+                }
+                match block {
+                    ResultBlock::Text(part) | ResultBlock::ToolReference(part) => {
+                        text.push_str(part);
+                    }
+                    ResultBlock::Other(kind) => {
+                        text.push('[');
+                        text.push_str(kind);
+                        text.push(']');
+                    }
+                }
+            }
+            truncate(&text, MAX_SUMMARY_BYTES)
+        }
+    }
 }
 
 /// The `Error` event of a `result` with `is_error: true` that is not an
@@ -830,8 +868,8 @@ mod tests {
     use serde_json::json;
 
     use super::super::protocol::{
-        ControlBody, MAX_LINE_BYTES, MAX_LINE_VALUES, MAX_PROBLEMS_PER_LINE, SYNTHETIC_MODEL,
-        control_request, parse_line, user_message,
+        ControlBody, MAX_LINE_BYTES, MAX_PROBLEMS_PER_LINE, SYNTHETIC_MODEL, control_request,
+        parse_line, user_message,
     };
     use super::*;
     use crate::bus_mcp::SERVER_NAME;
@@ -2543,6 +2581,23 @@ mod tests {
         );
         parser.on_prompt(&InputId::from("c")).unwrap();
 
+        // `clear_queued` returns the waiting inputs in order, and empties the
+        // queue (review of PR #124, P3-4).
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("q1")).unwrap();
+        parser.on_steer(&InputId::from("q2")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1"]})),
+        );
+        assert_eq!(
+            parser.clear_queued(),
+            [InputId::from("q1"), InputId::from("q2")]
+        );
+        assert!(parser.queued_inputs().is_empty());
+        assert!(parser.clear_queued().is_empty());
+        parser.on_prompt(&InputId::from("q3")).unwrap();
+
         // An input that the CLI cancelled no longer blocks a prompt.
         let (mut parser, _) = running();
         parser.on_steer(&InputId::from("d")).unwrap();
@@ -2915,162 +2970,8 @@ mod tests {
     // Bounds of one line (#109)
     // ---------------------------------------------------------------------
 
-    /// The heap bytes that a JSON value holds, about. A map entry counts 64
-    /// bytes for its node.
-    fn value_bytes(value: &Value) -> usize {
-        std::mem::size_of::<Value>()
-            + match value {
-                Value::String(text) => text.capacity(),
-                Value::Array(items) => items.iter().map(value_bytes).sum(),
-                Value::Object(map) => map
-                    .iter()
-                    .map(|(key, value)| key.capacity() + 64 + value_bytes(value))
-                    .sum(),
-                _ => 0,
-            }
-    }
-
-    /// The heap bytes that the result of one line holds, about.
-    fn result_bytes(parsed: &Vec<Parsed>) -> usize {
-        let items: usize = parsed
-            .iter()
-            .map(|item| match item {
-                Parsed::Event(DriverEvent::TextDelta { text }) => text.capacity(),
-                Parsed::Event(DriverEvent::ToolCall { id, name, input }) => {
-                    id.capacity() + name.capacity() + value_bytes(input)
-                }
-                Parsed::Event(DriverEvent::ToolResult { id, summary, .. }) => {
-                    id.capacity() + summary.capacity()
-                }
-                Parsed::Event(DriverEvent::Error { message, .. }) => message.capacity(),
-                Parsed::Init(init) => init
-                    .mcp_servers
-                    .iter()
-                    .map(|server| {
-                        std::mem::size_of::<McpServer>()
-                            + server.name.capacity()
-                            + server.status.capacity()
-                    })
-                    .sum(),
-                Parsed::Control(reply) => match &reply.outcome {
-                    Ok(payload) => value_bytes(payload),
-                    Err(failure) => failure.message.capacity(),
-                },
-                _ => 0,
-            })
-            .sum();
-        parsed.capacity() * std::mem::size_of::<Parsed>() + items
-    }
-
-    /// `value` with the string at `pointer` filled with `x` so that the line
-    /// has exactly `MAX_LINE_BYTES` bytes.
-    fn max_size_line(mut value: Value, pointer: &str) -> String {
-        let base = value.to_string().len();
-        *value.pointer_mut(pointer).unwrap() = json!("x".repeat(MAX_LINE_BYTES - base));
-        let line = value.to_string();
-        assert_eq!(line.len(), MAX_LINE_BYTES);
-        line
-    }
-
-    /// Hostile lines of the maximum size. The result of each one holds at most
-    /// about the size of the line, and at most `MAX_PROBLEMS_PER_LINE`
-    /// problems. (The crate denies `unsafe`, so the test cannot count the
-    /// allocations of the parse. `MAX_LINE_VALUES` bounds the parse.)
-    #[test]
-    fn a_hostile_line_of_the_maximum_size_gives_a_bounded_result() {
-        let room = 2 * 1024 * 1024;
-        // As many blocks as the value limit permits; each tool use counts 6.
-        let blocks = (MAX_LINE_VALUES - 16) / 6;
-        let tool_uses: Vec<Value> = (0..blocks)
-            .map(|index| {
-                json!({"type": "tool_use", "id": format!("t{index}"), "name": "B",
-                "input": {}})
-            })
-            .collect();
-        let bad_blocks = vec![json!(0); MAX_LINE_VALUES - 16];
-        let results: Vec<Value> = (0..blocks)
-            .map(|index| {
-                json!({"type": "tool_result", "tool_use_id": format!("r{index}"),
-                "content": "y".repeat(MAX_LINE_BYTES / blocks / 2)})
-            })
-            .collect();
-        let servers: Vec<Value> = (0..blocks)
-            .map(|index| json!({"name": format!("server-{index}"), "status": "connected"}))
-            .collect();
-        let cases = [
-            (
-                "tool calls",
-                max_size_line(
-                    json!({"type": "assistant", "pad": "", "message": {"id": "m",
-                        "content": tool_uses}}),
-                    "/pad",
-                ),
-                blocks,
-            ),
-            (
-                "bad blocks",
-                max_size_line(
-                    json!({"type": "assistant", "pad": "", "message": {"id": "m",
-                        "content": bad_blocks}}),
-                    "/pad",
-                ),
-                0,
-            ),
-            (
-                "text",
-                max_size_line(text_delta(""), "/event/delta/text"),
-                1,
-            ),
-            (
-                "tool results",
-                max_size_line(
-                    json!({"type": "user", "pad": "", "message": {"role": "user",
-                        "content": results}}),
-                    "/pad",
-                ),
-                blocks,
-            ),
-            (
-                "servers",
-                max_size_line(
-                    json!({"type": "system", "subtype": "init", "session_id": "s", "pad": "",
-                        "mcp_servers": servers}),
-                    "/pad",
-                ),
-                0,
-            ),
-            (
-                "control reply",
-                max_size_line(
-                    json!({"type": "control_response", "response": {"subtype": "success",
-                        "request_id": "r", "response": {"pad": ""}}}),
-                    "/response/response/pad",
-                ),
-                0,
-            ),
-        ];
-        for (name, line, events_expected) in cases {
-            let (mut parser, _) = running();
-            let parsed = parser.on_line(&line);
-            let invalid = parsed
-                .iter()
-                .filter(|item| matches!(item, Parsed::Invalid(_)))
-                .count();
-            assert!(invalid <= MAX_PROBLEMS_PER_LINE, "{name}: {invalid}");
-            assert_eq!(events(&parsed).len(), events_expected, "{name}");
-            let bytes = result_bytes(&parsed);
-            assert!(bytes <= line.len() + room, "{name}: {bytes} bytes");
-        }
-
-        // The hostile line of the review: 5 000 000 bad blocks in 10 MB. It is
-        // refused before the parse.
-        let line = format!(
-            r#"{{"type":"assistant","message":{{"id":"m","content":[{}]}}}}"#,
-            vec!["0"; 5_000_000].join(",")
-        );
-        let (mut parser, _) = running();
-        assert_eq!(parser.on_line(&line), [Parsed::Ignore]);
-    }
+    // The memory of one line is measured by `tests/claude_line_memory.rs`,
+    // with a counting allocator: this crate denies `unsafe`.
 
     #[test]
     fn on_line_gives_at_most_the_problem_limit_and_counts_the_others() {

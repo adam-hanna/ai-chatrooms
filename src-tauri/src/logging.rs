@@ -1,10 +1,12 @@
 //! Diagnostic logs through `tracing`.
 //!
 //! The logs go to standard error. Set `RUST_LOG` to change the filter, for
-//! example `RUST_LOG=ai_chatrooms=debug`. The default is `info`. The filter
-//! always gets `rmcp=warn`, unless `RUST_LOG` names `rmcp` itself: `rmcp`
-//! writes three INFO lines for each bus request, and its debug lines hold the
-//! arguments of each tool call (PR #98).
+//! example `RUST_LOG=ai_chatrooms=debug`. The default is `info`. A second
+//! filter hides each `rmcp` line below WARN, unless `RUST_LOG` names `rmcp`
+//! itself: `rmcp` writes three INFO lines for each bus request, and its debug
+//! lines hold the arguments of each tool call (PR #98). This filter only hides
+//! lines. It never shows an `rmcp` line that `RUST_LOG` hides: with
+//! `RUST_LOG=off`, `error` or `ai_chatrooms=debug`, no `rmcp` warning shows.
 //!
 //! Rules for every log line in the core (PRD 12):
 //!
@@ -24,38 +26,55 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tracing::Dispatch;
+use tracing::Metadata;
 use tracing::dispatcher::DefaultGuard;
 use tracing::subscriber::NoSubscriber;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::combinator::And;
+use tracing_subscriber::filter::{FilterExt, FilterFn, filter_fn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 const DEFAULT_FILTER: &str = "info";
 
-/// The directive that `init` adds for the MCP library of the bus.
-const RMCP_FILTER: &str = "rmcp=warn";
+/// The target prefix of the MCP library of the bus.
+const RMCP_TARGET: &str = "rmcp";
 
-/// The filter of `init` for the value of `RUST_LOG`. An empty or a bad value
-/// gives the default.
-fn env_filter(rust_log: Option<&str>) -> EnvFilter {
-    let default = || EnvFilter::new(format!("{DEFAULT_FILTER},{RMCP_FILTER}"));
-    match rust_log.map(str::trim) {
-        None | Some("") => default(),
-        Some(value) if value.contains("rmcp") => {
-            EnvFilter::try_new(value).unwrap_or_else(|_| default())
-        }
-        Some(value) => {
-            EnvFilter::try_new(format!("{value},{RMCP_FILTER}")).unwrap_or_else(|_| default())
-        }
-    }
+/// The filter of the log layer: the filter of `RUST_LOG` (an empty or a bad
+/// value gives the default), and a second filter that hides each `rmcp` line
+/// below WARN. The second filter can only hide lines. It hides nothing when
+/// `RUST_LOG` names `rmcp`.
+type LogFilter<S> = And<EnvFilter, FilterFn<fn(&Metadata<'_>) -> bool>, S>;
+
+fn log_filter<S>(rust_log: Option<&str>) -> LogFilter<S> {
+    let value = rust_log.map(str::trim).unwrap_or_default();
+    let user = if value.is_empty() {
+        None
+    } else {
+        EnvFilter::try_new(value).ok()
+    };
+    let names_rmcp = user.is_some() && value.contains(RMCP_TARGET);
+    let cap: fn(&Metadata<'_>) -> bool = if names_rmcp {
+        |_| true
+    } else {
+        |meta| !meta.target().starts_with(RMCP_TARGET) || *meta.level() <= tracing::Level::WARN
+    };
+    user.unwrap_or_else(|| EnvFilter::new(DEFAULT_FILTER))
+        .and(filter_fn(cap))
 }
 
 /// Installs the global `tracing` subscriber. A second call has no effect.
 pub fn init() {
-    let filter = env_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
+    let filter = log_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
     // `try_init` fails only when a subscriber is already installed, for example
     // in tests. That is not an error.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(filter),
+        )
         .try_init();
 }
 
@@ -203,16 +222,18 @@ mod tests {
         KEEPER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::clone(&buffer);
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(env_filter(rust_log))
-            .with_ansi(false)
-            .with_writer(move || BufferWriter(Arc::clone(&writer)))
-            .finish();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || BufferWriter(Arc::clone(&writer)))
+                .with_filter(log_filter(rust_log)),
+        );
         tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
             tracing::info!(target: "rmcp::service", "rmcp info line");
             tracing::debug!(target: "rmcp::service", "rmcp debug line");
             tracing::warn!(target: "rmcp::service", "rmcp warn line");
+            tracing::error!(target: "rmcp::service", "rmcp error line");
             tracing::info!(target: "ai_chatrooms::bus_mcp", "app info line");
             tracing::debug!(target: "ai_chatrooms::bus_mcp", "app debug line");
         });
@@ -240,6 +261,21 @@ mod tests {
         let text = filtered(Some("info,rmcp=info"));
         assert!(text.contains("rmcp info line"), "{text}");
         assert!(!text.contains("rmcp debug line"), "{text}");
+    }
+
+    /// The `rmcp` filter only hides lines: it never shows an `rmcp` line that
+    /// a stricter `RUST_LOG` hides (review of PR #124, P3-2).
+    #[test]
+    fn the_rmcp_filter_never_shows_more_than_rust_log() {
+        let text = filtered(Some("off"));
+        assert!(text.is_empty(), "{text}");
+        let text = filtered(Some("error"));
+        assert!(text.contains("rmcp error line"), "{text}");
+        assert!(!text.contains("rmcp warn line"), "{text}");
+        assert!(!text.contains("app info line"), "{text}");
+        let text = filtered(Some("ai_chatrooms=debug"));
+        assert!(text.contains("app debug line"), "{text}");
+        assert!(!text.contains("rmcp"), "{text}");
     }
 
     /// `spawn_blocking` runs on another thread, also on the current-thread
