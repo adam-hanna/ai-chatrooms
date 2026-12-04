@@ -19,10 +19,12 @@
 //! - Each other field degrades alone: a wrong `usage` is absent, and a
 //!   content block that cannot be read is left out, but the other blocks of
 //!   the line stay. [`read_line`] lists each such field.
-//! - The parse keeps only the keys that a reader uses. serde skips each other
-//!   key and allocates nothing for it. A text that the parser only cuts keeps
-//!   its first [`MAX_KEPT_TEXT_BYTES`]. A tool input and a control payload
-//!   share the budget [`MAX_KEPT_VALUE_BYTES`] of the line.
+//! - The parse keeps only the keys that a reader uses, also in the payload of
+//!   a control reply. serde skips each other key and allocates nothing for
+//!   it. An ID, a type or a name longer than 256 bytes is refused, not cut. A
+//!   text that the parser only cuts keeps its first [`MAX_KEPT_TEXT_BYTES`].
+//!   The tool inputs of a line share the budget [`MAX_KEPT_VALUE_BYTES`], and
+//!   a cut gives the problem [`ProtocolError::Cut`].
 //! - The lines for stdin hold no character that a line reader can take as a
 //!   line end.
 //!
@@ -47,38 +49,42 @@ pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// The longest error text that the driver keeps from the CLI, in bytes.
 pub const MAX_ERROR_BYTES: usize = 1024;
 
-/// The most JSON values that [`parse_line`] keeps from one line, outside a
-/// tool `input` and the payload of a control reply (these have the budget
-/// [`MAX_KEPT_VALUE_BYTES`]). A line with more is
-/// [`ProtocolError::TooManyValues`]. The parse keeps only the keys that the
-/// readers use: a key that the parser never reads (for example
-/// `tool_use_result`, which holds the diff of a file edit) costs no memory and
-/// counts no value. A recorded line keeps at most a few dozen values.
+/// The most JSON values that [`parse_line`] keeps from one line, outside the
+/// tool inputs (these have the budget [`MAX_KEPT_VALUE_BYTES`]). A line with
+/// more is [`ProtocolError::TooManyValues`]. The parse keeps only the keys
+/// that a reader uses: a key that no reader uses (for example
+/// `tool_use_result`, which holds the diff of a file edit, or `commands` and
+/// `agents` of the `initialize` reply) costs no memory and counts no value. A
+/// recorded line keeps at most a few dozen values.
 ///
-/// The memory of one line, measured by `tests/claude_line_memory.rs` with 17
-/// hostile shapes: the peak heap of the parse is at most 3 times the line and
-/// 16 MiB above the line (96 MiB for a text of 32 MiB with one escape, at most
-/// 2 MiB for each shape with no long text), and the result keeps at most the
-/// line and 4 MiB. The doc of
-/// [`StreamParser::on_line`](super::parser::StreamParser::on_line) gives each
-/// number.
+/// The memory of one line is measured by `tests/claude_line_memory.rs` (a
+/// counting allocator, 27 hostile shapes, each with its own bound near its
+/// measured value). The doc of
+/// [`StreamParser::on_line`](super::parser::StreamParser::on_line) gives the
+/// numbers: at most about 2.6 MiB of peak heap for each shape with no long
+/// text, and for a long text at most the copies that it needs.
 pub const MAX_LINE_VALUES: usize = 8192;
 
 /// The longest part of a text that the parse keeps when the parser only cuts
-/// the text: the `result` text, a control error text and each tool result
-/// text. It is longer than `MAX_SUMMARY_BYTES` and [`MAX_ERROR_BYTES`], so
-/// each cut still shows its mark.
+/// the text: the `result` text, a control error text, an MCP server error
+/// text and each tool result text. It is longer than `MAX_SUMMARY_BYTES` and
+/// [`MAX_ERROR_BYTES`], so each cut still shows its mark.
 pub const MAX_KEPT_TEXT_BYTES: usize = 8192;
 
-/// The bytes that the tool inputs and the control payload of one line can
-/// take together, counted as a JSON value holds them in memory (a string by
-/// its length, each value 32 bytes, each object 640 bytes). The parse cuts a
-/// value that does not fit, and puts [`TOOL_INPUT_CUT_MARK`] where it cut: at
-/// the end of a cut string, as the last item of a cut list, and as a key with
-/// the value `true` in a cut object.
+/// The bytes that the tool inputs of one line can take together, counted as
+/// the parsed value holds them in memory: 32 bytes for each value (also each
+/// number, `true`, `false` and `null`), the bytes of each string, 640 bytes
+/// for each object, and for each object entry the bytes of its key and
+/// 96 bytes. A list keeps no spare room. A key that does not fit is not read
+/// into memory. The parse cuts the input where the budget ends, and puts
+/// [`TOOL_INPUT_CUT_MARK`] there: at the end of a cut string, as the last
+/// item of a cut list, and as a key with the value `true` in a cut object.
+/// The line then gives the problem [`ProtocolError::Cut`]. A control payload
+/// is not in this budget: it has its own schema of the keys that a reader
+/// uses.
 pub const MAX_KEPT_VALUE_BYTES: usize = 1024 * 1024;
 
-/// The mark of a cut in a tool input or a control payload.
+/// The mark of a cut in a tool input.
 pub const TOOL_INPUT_CUT_MARK: &str = "…[cut: larger than the limit of the driver]";
 
 /// The most problems that [`read_line`] keeps for one line. It counts the
@@ -107,6 +113,11 @@ pub enum ProtocolError {
     /// Added by #109: do not match `ProtocolError` with no `_` arm.
     #[error("the line has more than {limit} JSON values that the driver reads")]
     TooManyValues { limit: usize },
+    /// The tool inputs of the line are larger than [`MAX_KEPT_VALUE_BYTES`]:
+    /// the parse kept a cut part, marked with [`TOOL_INPUT_CUT_MARK`]. The
+    /// other fields of the line are read. Added by #109.
+    #[error("a tool input is larger than the limit of {limit} bytes; the driver keeps a cut part")]
+    Cut { limit: usize },
     #[error("{what}: the field `{field}` is missing or has a wrong type or value")]
     Shape {
         what: &'static str,
@@ -522,17 +533,32 @@ pub fn read_line_counted(line: &str) -> Result<LineRead, ProtocolError> {
 // The pruned parse (#109)
 //
 // A line is not parsed into a full `serde_json::Value`. The schema below
-// names each key that a reader of this module uses. serde skips each other
-// key with `IgnoredAny`, which allocates nothing, so a key that the parser
-// never reads (for example `tool_use_result.structuredPatch` or
-// `wire_tool_inputs`) costs no memory and counts no value. A text that the
-// parser only cuts is kept as a prefix. A tool `input` and the payload of a
-// control reply are kept whole, against one byte budget for each line.
+// names each key that a reader of this module, or of the payload of a control
+// reply, uses. serde skips each other key with `IgnoredAny`, which allocates
+// nothing, so a key that the parser never reads (for example
+// `tool_use_result.structuredPatch`, `wire_tool_inputs`, or `commands` and
+// `agents` of the `initialize` reply) costs no memory and counts no value.
+//
+// - An ID, a type or a name (`Text::Id`) longer than `MAX_KEPT_NAME_BYTES`
+//   is refused: it becomes an empty list, so that its reader sees a wrong
+//   type. A cut could make two IDs equal.
+// - A text that the parser only cuts keeps its first `MAX_KEPT_TEXT_BYTES`.
+// - A tool `input` is kept whole up to the budget `MAX_KEPT_VALUE_BYTES` of
+//   the line. The budget counts the memory that each kept value takes. A cut
+//   adds `TOOL_INPUT_CUT_MARK` and gives the problem `ProtocolError::Cut`.
 // ---------------------------------------------------------------------------
+
+/// The longest ID, type or name that the parse keeps. A longer one is
+/// refused. Each recorded one is shorter than 100 bytes.
+const MAX_KEPT_NAME_BYTES: usize = 256;
 
 /// What the pruned parse keeps of a text.
 #[derive(Clone, Copy)]
 enum Text {
+    /// An ID, a type or a name: kept whole up to `MAX_KEPT_NAME_BYTES`, else
+    /// refused (kept as an empty list, a wrong type for each reader).
+    Id,
+    /// The whole text.
     Full,
     /// The first bytes, cut at a character boundary.
     Prefix(usize),
@@ -558,12 +584,8 @@ enum Keep {
     Present,
 }
 
-/// The longest name, ID or type that the parse keeps. Each recorded one is
-/// shorter than 100 bytes. A call and its result cut their ID the same way.
-const MAX_KEPT_NAME_BYTES: usize = 256;
-const S: Keep = Keep::Scalar(Text::Prefix(MAX_KEPT_NAME_BYTES));
+const S: Keep = Keep::Scalar(Text::Id);
 const KEPT_TEXT: Keep = Keep::Scalar(Text::Prefix(MAX_KEPT_TEXT_BYTES));
-const NAME: Keep = S;
 const USAGE: Keep = Keep::Object(&[
     ("input_tokens", S),
     ("output_tokens", S),
@@ -589,7 +611,51 @@ const MESSAGE: Keep = Keep::Object(&[
     ("usage", USAGE),
     ("content", Keep::TextOrList(Text::Empty, &BLOCK)),
 ]);
-const SERVER: Keep = Keep::Object(&[("name", NAME), ("status", NAME)]);
+const SERVER: Keep = Keep::Object(&[("name", S), ("status", S)]);
+
+/// The payload of a control reply (`response.response`): the keys that
+/// `route_from_account`, `models_from_initialize` and `bus_status` read, and
+/// the keys of the replies that M3 reads (`interrupt`, `set_model`,
+/// `set_permission_mode`, `get_settings`, `get_context_usage`). Each other
+/// key, for example `commands` and `agents` of `initialize`, the e-mail
+/// address of `account` and the bus URL in `mcpServers[].config`, is
+/// skipped. `subscriptionType` keeps only its presence.
+const PAYLOAD: Keep = Keep::Object(&[
+    (
+        "account",
+        Keep::Object(&[
+            ("apiProvider", S),
+            ("apiKeySource", S),
+            ("tokenSource", S),
+            ("subscriptionType", Keep::Present),
+        ]),
+    ),
+    (
+        "models",
+        Keep::List(&Keep::Object(&[
+            ("value", S),
+            ("displayName", S),
+            ("supportsEffort", S),
+            ("supportedEffortLevels", Keep::List(&S)),
+        ])),
+    ),
+    (
+        "mcpServers",
+        Keep::List(&Keep::Object(&[
+            ("name", S),
+            ("status", S),
+            ("error", KEPT_TEXT),
+        ])),
+    ),
+    ("still_queued", Keep::List(&S)),
+    ("cancelled", Keep::List(&S)),
+    ("model", S),
+    ("mode", S),
+    ("applied", Keep::Object(&[("model", S), ("effort", S)])),
+    ("totalTokens", S),
+    ("maxTokens", S),
+]);
+
 const LINE: Keep = Keep::Object(&[
     ("type", S),
     ("subtype", S),
@@ -631,7 +697,7 @@ const LINE: Keep = Keep::Object(&[
             ("request_id", S),
             ("error", KEPT_TEXT),
             ("error_code", S),
-            ("response", Keep::Bounded),
+            ("response", PAYLOAD),
         ]),
     ),
     ("request_id", S),
@@ -640,18 +706,24 @@ const LINE: Keep = Keep::Object(&[
     ("state", S),
 ]);
 
-/// The bytes that the budget counts for one value, and for an object with
-/// keys (a `BTreeMap` leaf node holds 11 entries).
+/// The memory of one kept value: the `Value` itself, 32 bytes.
 const VALUE_COST: usize = std::mem::size_of::<Value>();
+/// The memory of an object with keys: its first `BTreeMap` node.
 const OBJECT_COST: usize = 640;
+/// The memory of one object entry, besides its key text and its value: the
+/// `String` of the key (24 bytes) and a share of the nodes (11 entries in a
+/// node of 640 bytes, and the inner nodes).
+const ENTRY_COST: usize = 96;
 
 /// The state of the pruned parse of one line.
 struct Prune {
     /// The values kept outside the budget.
     values: Cell<usize>,
-    /// The bytes that a tool input or a control payload can still take.
+    /// The bytes that the tool inputs of the line can still take.
     budget: Cell<usize>,
     too_many: Cell<bool>,
+    /// A tool input was cut.
+    cut: Cell<bool>,
 }
 
 impl Prune {
@@ -660,6 +732,7 @@ impl Prune {
             values: Cell::new(0),
             budget: Cell::new(MAX_KEPT_VALUE_BYTES),
             too_many: Cell::new(false),
+            cut: Cell::new(false),
         }
     }
 
@@ -674,7 +747,7 @@ impl Prune {
     }
 
     /// Takes `bytes` of the budget. `false` when the budget is too small: the
-    /// budget is then empty.
+    /// budget is then empty, and the parse records a cut.
     fn spend(&self, bytes: usize) -> bool {
         let budget = self.budget.get();
         if bytes <= budget {
@@ -682,6 +755,7 @@ impl Prune {
             true
         } else {
             self.budget.set(0);
+            self.cut.set(true);
             false
         }
     }
@@ -701,6 +775,14 @@ fn prefix(text: Cow<'_, str>, max: usize) -> String {
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+/// `head` and the cut mark, in a string of the exact size.
+fn with_cut_mark(head: &str) -> String {
+    let mut text = String::with_capacity(head.len() + TOOL_INPUT_CUT_MARK.len());
+    text.push_str(head);
+    text.push_str(TOOL_INPUT_CUT_MARK);
+    text
 }
 
 #[derive(Clone, Copy)]
@@ -743,6 +825,33 @@ impl de::Visitor<'_> for KeyIndex {
     }
 }
 
+/// Reads a key of a tool input. It allocates the key only when the key and
+/// its entry fit the budget; else it gives `None`.
+struct BoundedKey<'a>(&'a Prune);
+
+impl<'de> de::DeserializeSeed<'de> for BoundedKey<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for BoundedKey<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.spend(key.len() + ENTRY_COST).then(|| key.to_owned()))
+    }
+}
+
 fn skip_seq<'de, A: de::SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
     while seq.next_element::<de::IgnoredAny>()?.is_some() {}
     Ok(())
@@ -761,6 +870,7 @@ impl Pruned<'_> {
         match self.keep {
             Keep::Present if value.is_null() => Ok(Value::Null),
             Keep::Present => Ok(Value::Bool(true)),
+            // A scalar takes the memory of one value.
             Keep::Bounded if self.prune.spend(VALUE_COST) => Ok(value),
             Keep::Bounded => Ok(Value::from(TOOL_INPUT_CUT_MARK)),
             _ => {
@@ -774,25 +884,25 @@ impl Pruned<'_> {
         let rule = match self.keep {
             Keep::Present => return Ok(Value::Bool(true)),
             Keep::Bounded => {
+                // A string takes one value and its bytes (`into_owned` and
+                // `prefix` allocate the exact size).
                 let budget = self.prune.budget.get();
                 if self.prune.spend(VALUE_COST + text.len()) {
                     return Ok(Value::String(text.into_owned()));
                 }
-                let head = prefix(text, budget.saturating_sub(VALUE_COST));
-                let mut kept = String::with_capacity(head.len() + TOOL_INPUT_CUT_MARK.len());
-                kept.push_str(&head);
-                kept.push_str(TOOL_INPUT_CUT_MARK);
-                return Ok(Value::String(kept));
+                let room = budget.saturating_sub(VALUE_COST + TOOL_INPUT_CUT_MARK.len());
+                return Ok(Value::String(with_cut_mark(&prefix(text, room))));
             }
             Keep::Scalar(rule) | Keep::TextOrList(rule, _) => rule,
             Keep::Object(_) | Keep::List(_) => Text::Empty,
         };
         self.prune.count()?;
-        Ok(Value::String(match rule {
-            Text::Full => text.into_owned(),
-            Text::Prefix(max) => prefix(text, max),
-            Text::Empty => String::new(),
-        }))
+        Ok(match rule {
+            Text::Id if text.len() > MAX_KEPT_NAME_BYTES => Value::Array(Vec::new()),
+            Text::Id | Text::Full => Value::String(text.into_owned()),
+            Text::Prefix(max) => Value::String(prefix(text, max)),
+            Text::Empty => Value::String(String::new()),
+        })
     }
 }
 
@@ -846,6 +956,7 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
                 })? {
                     items.push(value);
                 }
+                items.shrink_to_fit();
                 Ok(Value::Array(items))
             }
             Keep::Bounded => {
@@ -856,8 +967,12 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
                 let mut items = Vec::new();
                 loop {
                     if self.prune.out_of_budget() {
-                        items.push(Value::from(TOOL_INPUT_CUT_MARK));
-                        skip_seq(seq)?;
+                        // Mark the cut only when an item is left out.
+                        if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                            self.prune.cut.set(true);
+                            items.push(Value::from(TOOL_INPUT_CUT_MARK));
+                            skip_seq(seq)?;
+                        }
                         break;
                     }
                     match seq.next_element_seed(self)? {
@@ -865,6 +980,9 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
                         None => break,
                     }
                 }
+                // Each item paid for its own value: the list keeps no spare
+                // room.
+                items.shrink_to_fit();
                 Ok(Value::Array(items))
             }
             Keep::Present => {
@@ -906,22 +1024,34 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
                     return Ok(Value::from(TOOL_INPUT_CUT_MARK));
                 }
                 let mut out = Map::new();
+                let mut cut = false;
                 loop {
                     if self.prune.out_of_budget() {
-                        out.insert(TOOL_INPUT_CUT_MARK.to_owned(), Value::Bool(true));
-                        skip_map(map)?;
+                        // Mark the cut only when an entry is left out.
+                        if map.next_key::<de::IgnoredAny>()?.is_some() {
+                            map.next_value::<de::IgnoredAny>()?;
+                            cut = true;
+                        }
                         break;
                     }
-                    let Some(key) = map.next_key::<String>()? else {
-                        break;
-                    };
-                    let value = if self.prune.spend(key.len() + VALUE_COST) {
-                        map.next_value_seed(self)?
-                    } else {
-                        map.next_value::<de::IgnoredAny>()?;
-                        Value::from(TOOL_INPUT_CUT_MARK)
-                    };
-                    out.insert(key, value);
+                    match map.next_key_seed(BoundedKey(self.prune))? {
+                        None => break,
+                        Some(Some(key)) => {
+                            let value = map.next_value_seed(self)?;
+                            out.insert(key, value);
+                        }
+                        Some(None) => {
+                            // The key does not fit: it is not allocated.
+                            map.next_value::<de::IgnoredAny>()?;
+                            cut = true;
+                            break;
+                        }
+                    }
+                }
+                if cut {
+                    self.prune.cut.set(true);
+                    out.insert(TOOL_INPUT_CUT_MARK.to_owned(), Value::Bool(true));
+                    skip_map(map)?;
                 }
                 Ok(Value::Object(out))
             }
@@ -938,8 +1068,9 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
     }
 }
 
-/// Parses `line` with the schema [`LINE`].
-fn parse_pruned(line: &str) -> Result<Value, ProtocolError> {
+/// Parses `line` with the schema [`LINE`]. The flag is true when the parse
+/// cut a tool input.
+fn parse_pruned(line: &str) -> Result<(Value, bool), ProtocolError> {
     let prune = Prune::new();
     let mut deserializer = serde_json::Deserializer::from_str(line);
     let value = de::DeserializeSeed::deserialize(
@@ -951,7 +1082,7 @@ fn parse_pruned(line: &str) -> Result<Value, ProtocolError> {
     )
     .and_then(|value| deserializer.end().map(|()| value));
     match value {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok((value, prune.cut.get())),
         Err(_) if prune.too_many.get() => Err(ProtocolError::TooManyValues {
             limit: MAX_LINE_VALUES,
         }),
@@ -968,9 +1099,24 @@ fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, Protocol
     }
     // serde_json has a recursion limit, so a deep line is an error, not a
     // stack overflow. The pruned parse keeps only what the readers use.
-    let Value::Object(mut map) = parse_pruned(line)? else {
+    let (value, cut) = parse_pruned(line)?;
+    let Value::Object(map) = value else {
         return Err(ProtocolError::NotObject);
     };
+    if cut {
+        problems.push(ProtocolError::Cut {
+            limit: MAX_KEPT_VALUE_BYTES,
+        });
+    }
+    read_map(map, problems)
+}
+
+/// Reads the object of one line. The tests also give it a full parse, to
+/// check that the schema keeps each key that a reader uses.
+fn read_map(
+    mut map: Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<Inbound, ProtocolError> {
     let Some(kind) = map.get("type").and_then(Value::as_str).map(str::to_owned) else {
         return Ok(Inbound::Unknown { kind: None });
     };
@@ -978,7 +1124,7 @@ fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, Protocol
         "system" => parse_system(&map, problems).map(Inbound::System),
         "stream_event" => parse_stream_event(&mut map).map(Inbound::StreamEvent),
         "assistant" => parse_assistant(&mut map, problems).map(Inbound::Assistant),
-        "user" => parse_user(&map, problems).map(Inbound::User),
+        "user" => parse_user(&mut map, problems).map(Inbound::User),
         "result" => parse_result(&map, problems).map(Inbound::Result),
         "control_response" => parse_control_response(map, problems).map(Inbound::ControlResponse),
         "control_request" => parse_control_request(&map).map(Inbound::ControlRequest),
@@ -1378,12 +1524,19 @@ fn read_assistant_block(
     })
 }
 
-fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User, ProtocolError> {
-    let line = Fields::new(map, USER);
-    let message = line.obj("message")?;
-    let content = match message.get("content") {
+fn parse_user(
+    map: &mut Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<User, ProtocolError> {
+    Fields::new(map, USER).obj("message")?;
+    // The readers of the blocks move each text out of the parsed line: a
+    // tool result text is never copied.
+    let content = match map
+        .get_mut("message")
+        .and_then(|message| message.get_mut("content"))
+    {
         Some(Value::String(_)) => vec![UserBlock::Text],
-        Some(Value::Array(items)) => each(items, problems, read_user_block),
+        Some(Value::Array(items)) => each_mut(items, problems, read_user_block),
         _ => {
             return Err(ProtocolError::Shape {
                 what: USER,
@@ -1391,6 +1544,7 @@ fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User,
             });
         }
     };
+    let line = Fields::new(map, USER);
     // The three flags are strict: they tell a summary, a replay or a subagent.
     Ok(User {
         is_synthetic: line.opt_bool("isSynthetic")?.unwrap_or(false),
@@ -1400,51 +1554,82 @@ fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User,
     })
 }
 
-fn read_user_block(item: &Value, problems: &mut Problems) -> Result<UserBlock, ProtocolError> {
-    let block = Fields::of(item, USER, "message.content")?;
-    match block.str("type")? {
-        "tool_result" => {
-            let content = match block.get("content") {
-                None => ToolResultContent::Empty,
-                Some(Value::String(text)) => ToolResultContent::Text(text.clone()),
-                Some(Value::Array(items)) => {
-                    ToolResultContent::Blocks(each(items, problems, |item, _| {
-                        let part = Fields::of(item, USER, "tool_result.content")?;
-                        Ok(match part.str("type")? {
-                            "text" => ResultBlock::Text(part.str("text")?.to_owned()),
-                            "tool_reference" => {
-                                ResultBlock::ToolReference(part.str("tool_name")?.to_owned())
-                            }
-                            other => ResultBlock::Other(plain_name(other)),
-                        })
-                    }))
-                }
-                Some(_) => {
-                    problems.push(ProtocolError::Shape {
-                        what: USER,
-                        field: "tool_result.content",
-                    });
-                    ToolResultContent::Empty
-                }
-            };
-            // An unreadable `is_error` is an error result: never a good result
-            // by guess.
-            let is_error = match block.opt_bool("is_error") {
-                Ok(flag) => flag.unwrap_or(false),
-                Err(error) => {
-                    problems.push(error);
-                    true
-                }
-            };
-            Ok(UserBlock::ToolResult {
-                tool_use_id: non_empty(&block, "tool_use_id")?.to_owned(),
-                is_error,
-                content,
-            })
+/// [`each`] for items that the reader can take values out of.
+fn each_mut<T>(
+    items: &mut [Value],
+    problems: &mut Problems,
+    mut read: impl FnMut(&mut Value, &mut Problems) -> Result<T, ProtocolError>,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match read(item, problems) {
+            Ok(value) => out.push(value),
+            Err(error) => problems.push(error),
         }
-        "text" => Ok(UserBlock::Text),
-        _ => Ok(UserBlock::Other),
     }
+    out
+}
+
+/// Takes the string at `key` out of an object, if it is a string.
+fn take_string(item: &mut Value, key: &str) -> Option<String> {
+    match item.as_object_mut()?.get_mut(key)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
+fn read_user_block(item: &mut Value, problems: &mut Problems) -> Result<UserBlock, ProtocolError> {
+    match Fields::of(item, USER, "message.content")?.str("type")? {
+        "tool_result" => {}
+        "text" => return Ok(UserBlock::Text),
+        _ => return Ok(UserBlock::Other),
+    }
+    let content = match item
+        .as_object_mut()
+        .and_then(|block| block.get_mut("content"))
+    {
+        None | Some(Value::Null) => ToolResultContent::Empty,
+        Some(Value::String(text)) => ToolResultContent::Text(std::mem::take(text)),
+        Some(Value::Array(parts)) => {
+            ToolResultContent::Blocks(each_mut(parts, problems, |part, _| {
+                let kind = Fields::of(part, USER, "tool_result.content")?.str("type")?;
+                Ok(match kind {
+                    "text" => {
+                        Fields::of(part, USER, "tool_result.content")?.str("text")?;
+                        ResultBlock::Text(take_string(part, "text").unwrap_or_default())
+                    }
+                    "tool_reference" => ResultBlock::ToolReference(
+                        Fields::of(part, USER, "tool_result.content")?
+                            .str("tool_name")?
+                            .to_owned(),
+                    ),
+                    other => ResultBlock::Other(plain_name(other)),
+                })
+            }))
+        }
+        Some(_) => {
+            problems.push(ProtocolError::Shape {
+                what: USER,
+                field: "tool_result.content",
+            });
+            ToolResultContent::Empty
+        }
+    };
+    let block = Fields::of(item, USER, "message.content")?;
+    // An unreadable `is_error` is an error result: never a good result by
+    // guess.
+    let is_error = match block.opt_bool("is_error") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(error) => {
+            problems.push(error);
+            true
+        }
+    };
+    Ok(UserBlock::ToolResult {
+        tool_use_id: non_empty(&block, "tool_use_id")?.to_owned(),
+        is_error,
+        content,
+    })
 }
 
 fn parse_result(
@@ -1576,6 +1761,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The pruned value of a line, with no cut flag.
+    fn pruned(line: &str) -> Result<Value, ProtocolError> {
+        parse_pruned(line).map(|(value, _)| value)
+    }
 
     fn parse(value: Value) -> Result<Inbound, ProtocolError> {
         parse_line(&value.to_string())
@@ -2005,15 +2195,16 @@ mod tests {
     #[test]
     fn the_debug_output_of_a_control_response_holds_no_payload() {
         let line = json!({"type": "control_response", "response": {"subtype": "success",
-            "request_id": "r1", "response": {"account": {"email": "SECRET"}}}});
+            "request_id": "r1", "response": {"account": {"email": "SECRET-MAIL",
+                "apiProvider": "SECRET"}}}});
         let Inbound::ControlResponse(reply) = parse(line).unwrap() else {
             panic!("not a control response");
         };
         assert_eq!(reply.request_id, "r1");
-        assert_eq!(
-            reply.outcome.as_ref().unwrap()["account"]["email"],
-            "SECRET"
-        );
+        let account = &reply.outcome.as_ref().unwrap()["account"];
+        assert_eq!(account["apiProvider"], "SECRET");
+        // #109: the payload schema keeps no e-mail address at all.
+        assert_eq!(account["email"], Value::Null);
         let text = format!("{reply:?} {:?}", Inbound::ControlResponse(reply.clone()));
         assert!(!text.contains("SECRET"), "{text}");
     }
@@ -2037,7 +2228,7 @@ mod tests {
             "content": [{"type": "text", "text": "the reply", "citations": []},
                 {"type": "tool_use", "id": "t", "name": "B", "input": {"a": [1, {"b": "c"}]},
                     "caller": {"type": "direct"}}]}});
-        let value = parse_pruned(&line.to_string()).unwrap();
+        let value = pruned(&line.to_string()).unwrap();
         assert_eq!(
             value,
             json!({"type": "assistant", "message": {"id": "m", "model": "x",
@@ -2047,20 +2238,20 @@ mod tests {
         );
         // A list or an object where the rule wants a scalar stays visible as
         // an empty one; a scalar where it wants an object stays as it is.
-        let value = parse_pruned(r#"{"type":["x"],"message":5,"status":{"a":1}}"#).unwrap();
+        let value = pruned(r#"{"type":["x"],"message":5,"status":{"a":1}}"#).unwrap();
         assert_eq!(value, json!({"type": [], "message": 5, "status": {}}));
         // `local_command` keeps only its presence.
-        let value = parse_pruned(r#"{"local_command":{"big":[1,2,3]}}"#).unwrap();
+        let value = pruned(r#"{"local_command":{"big":[1,2,3]}}"#).unwrap();
         assert_eq!(value, json!({"local_command": true}));
-        let value = parse_pruned(r#"{"local_command":null}"#).unwrap();
+        let value = pruned(r#"{"local_command":null}"#).unwrap();
         assert_eq!(value, json!({"local_command": null}));
         // A text that the parser only cuts keeps its first bytes.
         let long = "é".repeat(MAX_KEPT_TEXT_BYTES);
-        let value = parse_pruned(&json!({"result": long}).to_string()).unwrap();
+        let value = pruned(&json!({"result": long}).to_string()).unwrap();
         let kept = value["result"].as_str().unwrap();
         assert!(kept.len() <= MAX_KEPT_TEXT_BYTES && long.starts_with(kept));
         // A user message text is not kept.
-        let value = parse_pruned(r#"{"message":{"content":"a long prompt text"}}"#).unwrap();
+        let value = pruned(r#"{"message":{"content":"a long prompt text"}}"#).unwrap();
         assert_eq!(value, json!({"message": {"content": ""}}));
     }
 
@@ -2224,5 +2415,290 @@ mod tests {
         assert!(message.len() <= MAX_ERROR_BYTES, "{}", message.len());
         assert!(message.ends_with('…'));
         assert!(long.starts_with(message.trim_end_matches('…')));
+    }
+
+    // ---------------------------------------------------------------------
+    // Round 2 of the review of PR #124
+    // ---------------------------------------------------------------------
+
+    fn fixture_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-2.1.335")
+    }
+
+    /// The recorded `initialize` reply, with the rows of `commands` and of
+    /// `agents` replaced, in the key order of the CLI (`commands` and
+    /// `agents` come before `models` and `account`).
+    fn initialize_reply(commands: usize, agents: usize, description: usize) -> String {
+        let path = fixture_dir().join("turn-control/initialize/stdout.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().next().unwrap();
+        let rows = |key: &str| {
+            let start = line.find(&format!("\"{key}\":[")).unwrap() + key.len() + 4;
+            let mut depth = 1;
+            let mut end = start;
+            for (index, byte) in line[start..].bytes().enumerate() {
+                match byte {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = start + index;
+                    break;
+                }
+            }
+            (start, end)
+        };
+        let (command_start, command_end) = rows("commands");
+        let command_rows: Vec<&str> =
+            vec![&line[command_start..command_end]; commands.div_ceil(70)];
+        let (agent_start, agent_end) = rows("agents");
+        assert!(command_end < agent_start);
+        let agent_rows: Vec<String> = (0..agents)
+            .map(|index| {
+                format!(
+                    r#"{{"name":"agent-{index}","description":"{}"}}"#,
+                    "d".repeat(description)
+                )
+            })
+            .collect();
+        let agent_rows = if agents == 0 {
+            line[agent_start..agent_end].to_owned()
+        } else {
+            agent_rows.join(",")
+        };
+        let reply = format!(
+            "{}{}{}{}{}",
+            &line[..command_start],
+            command_rows.join(","),
+            &line[command_end..agent_start],
+            agent_rows,
+            &line[agent_end..]
+        );
+        let models_at = reply.find("\"models\":").unwrap();
+        assert!(reply.find("\"commands\":").unwrap() < models_at);
+        assert!(reply.find("\"agents\":").unwrap() < models_at);
+        reply
+    }
+
+    /// Review P1-1: many commands or agents before `account` and `models` do
+    /// not cut the reply. The payload keeps only the keys that a reader
+    /// uses.
+    #[test]
+    fn a_large_initialize_reply_keeps_the_account_and_the_models() {
+        use super::super::parser::{models_from_initialize, route_from_account};
+        for (commands, agents, description) in
+            [(70, 0, 0), (750, 0, 0), (1000, 0, 0), (70, 300, 3000)]
+        {
+            let line = initialize_reply(commands, agents, description);
+            let (inbound, problems) = read_line(&line).unwrap();
+            assert!(problems.is_empty(), "{commands}/{agents}: {problems:?}");
+            let Inbound::ControlResponse(reply) = inbound else {
+                panic!("{inbound:?}");
+            };
+            let payload = reply.outcome.unwrap();
+            assert_eq!(
+                route_from_account(&payload["account"]),
+                Ok(crate::model::Route::Subscription),
+                "{commands} commands, {agents} agents ({} bytes)",
+                line.len()
+            );
+            assert!(!models_from_initialize(&payload).unwrap().is_empty());
+            // Each other key is skipped: also the e-mail address.
+            let keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["account", "models"], "{keys:?}");
+            assert_eq!(payload["account"]["email"], Value::Null);
+            assert_eq!(payload["account"]["subscriptionType"], true);
+        }
+    }
+
+    /// Review P2-2: an ID that is longer than the limit is refused, not cut. A
+    /// cut could make two IDs equal. An ID at the limit is kept.
+    #[test]
+    fn an_over_long_id_is_refused() {
+        let id = |len: usize, last: char| format!("{}{last}", "a".repeat(len - 1));
+        for (len, kept) in [
+            (MAX_KEPT_NAME_BYTES, true),
+            (MAX_KEPT_NAME_BYTES + 1, false),
+            (267, false),
+        ] {
+            let line = json!({"type": "assistant", "message": {"id": "m", "content": [
+                {"type": "tool_use", "id": id(len, 'x'), "name": "B", "input": {}}]}});
+            let (inbound, problems) = read_line(&line.to_string()).unwrap();
+            let Inbound::Assistant(assistant) = inbound else {
+                panic!("{inbound:?}");
+            };
+            assert_eq!(assistant.content.len(), usize::from(kept), "{len}");
+            assert_eq!(problems.len(), usize::from(!kept), "{len}");
+            let line = json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id(len, 'y'), "content": "ok"}]}});
+            let (inbound, _) = read_line(&line.to_string()).unwrap();
+            let Inbound::User(user) = inbound else {
+                panic!("{inbound:?}");
+            };
+            assert_eq!(user.content.len(), usize::from(kept), "{len}");
+        }
+        let long = "s".repeat(300);
+        for line in [
+            json!({"type": "system", "subtype": "init", "session_id": long}),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": long}}),
+            json!({"type": "command_lifecycle", "command_uuid": long, "state": "started"}),
+        ] {
+            assert!(
+                matches!(parse(line.clone()), Err(ProtocolError::Shape { .. })),
+                "{line}"
+            );
+        }
+    }
+
+    /// Review P3-1: an input that fits the budget exactly has no cut mark. One
+    /// more item has the mark.
+    #[test]
+    fn an_input_that_fits_the_budget_has_no_cut_mark() {
+        let read = |input: &str| {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"t","name":"B","input":{input}}}]}}}}"#
+            );
+            let (inbound, problems) = read_line(&line).unwrap();
+            let Inbound::Assistant(assistant) = inbound else {
+                panic!("{inbound:?}");
+            };
+            let AssistantBlock::ToolUse { input, .. } = assistant.content[0].clone() else {
+                panic!("{assistant:?}");
+            };
+            (input, problems)
+        };
+        // A list of one string uses the budget exactly: the list and the
+        // string take one value each, and the string its bytes.
+        let exact = "s".repeat(MAX_KEPT_VALUE_BYTES - 2 * VALUE_COST);
+        let (input, problems) = read(&format!(r#"["{exact}"]"#));
+        assert_eq!(input, json!([exact]));
+        assert!(problems.is_empty());
+        let (input, problems) = read(&format!(r#"["{exact}",1]"#));
+        assert_eq!(input, json!([exact, TOOL_INPUT_CUT_MARK]));
+        assert_eq!(
+            problems,
+            [ProtocolError::Cut {
+                limit: MAX_KEPT_VALUE_BYTES
+            }]
+        );
+        // The same for an object: its last entry fits exactly.
+        let key_room = MAX_KEPT_VALUE_BYTES - 2 * VALUE_COST - OBJECT_COST - ENTRY_COST - 1;
+        let (input, problems) = read(&format!(r#"{{"k":"{}"}}"#, "v".repeat(key_room)));
+        assert_eq!(input["k"].as_str().unwrap().len(), key_room);
+        assert!(problems.is_empty());
+        let (input, problems) = read(&format!(r#"{{"k":"{}","l":1}}"#, "v".repeat(key_room)));
+        assert_eq!(input[TOOL_INPUT_CUT_MARK], true);
+        assert_eq!(problems.len(), 1);
+        // A key that does not fit is not kept, not even in part.
+        let (input, _) = read(&format!(
+            r#"{{"{}":1}}"#,
+            "k".repeat(2 * MAX_KEPT_VALUE_BYTES)
+        ));
+        assert_eq!(input, json!({TOOL_INPUT_CUT_MARK: true}));
+    }
+
+    /// Review P3-2: a cut inside a character of 3 bytes moves back to the
+    /// start of the character, at each limit.
+    #[test]
+    fn a_cut_inside_a_character_keeps_whole_characters() {
+        // `€` has 3 bytes: neither 8 192 nor the budget is a multiple of 3.
+        let euros = "€".repeat(MAX_KEPT_TEXT_BYTES);
+        let line = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": euros}]}});
+        let (inbound, _) = read_line(&line.to_string()).unwrap();
+        let Inbound::User(user) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let UserBlock::ToolResult {
+            content: ToolResultContent::Text(kept),
+            ..
+        } = &user.content[0]
+        else {
+            panic!("{user:?}");
+        };
+        assert!(kept.len() <= MAX_KEPT_TEXT_BYTES && kept.len() > MAX_KEPT_TEXT_BYTES - 3);
+        assert!(euros.starts_with(kept.as_str()));
+        let big = "€".repeat(MAX_KEPT_VALUE_BYTES);
+        let line = json!({"type": "assistant", "message": {"id": "m", "content": [
+            {"type": "tool_use", "id": "t", "name": "B", "input": [big]}]}});
+        let (inbound, _) = read_line(&line.to_string()).unwrap();
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let AssistantBlock::ToolUse { input, .. } = &assistant.content[0] else {
+            panic!("{assistant:?}");
+        };
+        let text = input[0].as_str().unwrap();
+        let head = text.strip_suffix(TOOL_INPUT_CUT_MARK).unwrap();
+        assert!(big.starts_with(head));
+        assert_eq!(head.len() % 3, 0);
+        assert!(prefix(Cow::Borrowed("a€"), 2) == "a");
+    }
+
+    /// Review P3-3: the schema keeps each key that a reader uses. Each recorded
+    /// line gives the same result with the pruned parse and with a full
+    /// parse (for a control reply: the same results of its readers).
+    #[test]
+    fn the_schema_keeps_each_key_that_a_reader_uses() {
+        use super::super::parser::{bus_status, models_from_initialize, route_from_account};
+        let mut files = Vec::new();
+        let mut dirs = vec![fixture_dir()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut lines = 0;
+        for file in files {
+            for line in std::fs::read_to_string(&file).unwrap().lines() {
+                let Ok(Value::Object(full)) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                lines += 1;
+                let mut full_problems = Problems::default();
+                let full = read_map(full, &mut full_problems);
+                let pruned = read_line_counted(line);
+                match (full, pruned) {
+                    (Ok(Inbound::ControlResponse(full)), Ok(read)) => {
+                        let Inbound::ControlResponse(pruned) = read.inbound else {
+                            panic!("{}", file.display());
+                        };
+                        assert_eq!(full.request_id, pruned.request_id);
+                        match (full.outcome, pruned.outcome) {
+                            (Ok(full), Ok(pruned)) => {
+                                assert_eq!(
+                                    route_from_account(&full["account"]),
+                                    route_from_account(&pruned["account"])
+                                );
+                                assert_eq!(
+                                    models_from_initialize(&full).ok(),
+                                    models_from_initialize(&pruned).ok()
+                                );
+                                assert_eq!(
+                                    bus_status(&full, "room").ok(),
+                                    bus_status(&pruned, "room").ok()
+                                );
+                            }
+                            (full, pruned) => assert_eq!(full.err(), pruned.err()),
+                        }
+                    }
+                    (Ok(full), Ok(read)) => {
+                        assert_eq!(full, read.inbound, "{}", file.display());
+                        assert_eq!(full_problems.kept, read.problems, "{}", file.display());
+                    }
+                    (full, pruned) => {
+                        assert_eq!(full.err(), pruned.err(), "{}", file.display());
+                    }
+                }
+            }
+        }
+        assert!(lines > 1000, "{lines} lines");
     }
 }

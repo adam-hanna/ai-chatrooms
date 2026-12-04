@@ -283,10 +283,11 @@ impl StreamParser {
     /// before the results of the line.
     ///
     /// The bounds of the result of one line. A line has at most
-    /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes, and the parse
-    /// keeps at most [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES)
-    /// values of it, else the line gives only `Ignore`. The parse keeps only the
-    /// keys that the parser reads (see [`read_line`](super::protocol::read_line)).
+    /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes (else it
+    /// gives `Ignore`), and the parse keeps at most
+    /// [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES) values of it
+    /// (else it gives `Invalid(TooManyValues)`). The parse keeps only the keys
+    /// that a reader uses (see [`read_line`](super::protocol::read_line)).
     ///
     /// - [`Parsed::Invalid`]: at most
     ///   [`MAX_PROBLEMS_PER_LINE`](super::protocol::MAX_PROBLEMS_PER_LINE).
@@ -295,31 +296,40 @@ impl StreamParser {
     ///   kept block has at least 3 values, so at most `MAX_LINE_VALUES / 3`
     ///   together (measured: 2 726 from one line of minimal `tool_result`
     ///   blocks). The CLI sends one block for each line.
-    /// - The `input` of all calls of one line, and a control payload: together
-    ///   at most [`MAX_KEPT_VALUE_BYTES`](super::protocol::MAX_KEPT_VALUE_BYTES),
-    ///   cut with [`TOOL_INPUT_CUT_MARK`](super::protocol::TOOL_INPUT_CUT_MARK).
-    ///   An ID or a tool name: at most 256 bytes.
+    /// - The `input` of all calls of one line: together at most
+    ///   [`MAX_KEPT_VALUE_BYTES`](super::protocol::MAX_KEPT_VALUE_BYTES) of
+    ///   memory, cut with
+    ///   [`TOOL_INPUT_CUT_MARK`](super::protocol::TOOL_INPUT_CUT_MARK), and a
+    ///   cut gives `Invalid(Cut)`.
+    /// - An ID, a type or a name: at most 256 bytes. A longer one is refused
+    ///   (its block or its line is unreadable), never cut.
     /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` each.
     ///   `Error.message`: at most `MAX_ERROR_BYTES`.
     /// - `TextDelta`: one for each line, at most the size of the line.
+    /// - `Control`: only the payload keys that a reader uses.
     /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`: at most one
     ///   each. `Error`: at most two for one `result`. `TurnCompleted.inputs`
     ///   holds only inputs that the driver gave.
     ///
     /// Memory, measured by `tests/claude_line_memory.rs` (a counting
-    /// allocator, 17 hostile shapes, a line of `MAX_LINE_BYTES` = 32 MiB):
+    /// allocator; 27 hostile shapes, many of `MAX_LINE_BYTES` = 32 MiB). Each
+    /// shape has its own bound near its measured value, so that one more copy
+    /// of a value breaks a test. Heap above the line:
     ///
-    /// - The result keeps at most the size of the line and 4 MiB. Measured:
-    ///   32 MiB for a text of 32 MiB, 8.2 MiB for 2 044 long tool results, at
-    ///   most 1 MiB for each other shape.
-    /// - The peak heap while `on_line` runs is at most 3 times the size of the
-    ///   line and 16 MiB, above the line itself. Measured: 96 MiB for a text of
-    ///   32 MiB with one escape (serde_json decodes it into a scratch buffer
-    ///   that grows by doubling, and the parse copies the text out of it),
-    ///   32 MiB with no escape, 33 MiB for 2 044 long tool results, at most
-    ///   2 MiB for each other shape. Before #109 a tool input of nested objects
-    ///   took 141.6 MiB above a line of 32 MiB, and kept 70.8 MiB.
-    /// - The test fails when a later change breaks these bounds.
+    /// - A text delta, which is kept whole: peak 32.0 MiB and kept 32.0 MiB
+    ///   for 32 MiB of text; peak 96.0 MiB with one escape (serde_json
+    ///   decodes it into a scratch buffer that grows by doubling, and the
+    ///   parse copies the text out of it).
+    /// - Tool results with long texts: peak 17.5 MiB and kept 8.2 MiB for
+    ///   2 044 texts of 16 KiB; peak 22.4 MiB for one result of 2 700 parts
+    ///   of 8 KB. A `result` text of 32 MiB of escapes: peak 24.0 MiB.
+    /// - Each other shape (tool inputs of nested objects, of nested lists, of
+    ///   many scalars, strings or keys, a key of 8 MiB, many tool calls,
+    ///   2 040 calls with IDs of 255 bytes, a tool name of 32 MiB, unused keys
+    ///   of 32 MiB, bad blocks, control payloads, the `initialize` reply with
+    ///   1 000 commands): peak at most 2.6 MiB, kept at most 1.4 MiB.
+    /// - Before #109, a tool input of nested objects took 141.6 MiB of peak
+    ///   above a line of 32 MiB, and kept 70.8 MiB.
     pub fn on_line(&mut self, line: &str) -> Vec<Parsed> {
         let line = line.trim_end_matches(['\n', '\r']);
         let mut out = Vec::new();
@@ -384,10 +394,13 @@ impl StreamParser {
                     self.finish_turn(StopReason::Failed, &[], out);
                 }
             }
-            ProtocolError::TooLong { .. }
-            | ProtocolError::TooManyValues { .. }
-            | ProtocolError::NotJson
-            | ProtocolError::NotObject => {
+            // A line of a known shape that is too large to keep: the driver
+            // sees it, so that the loss is not silent.
+            ProtocolError::TooManyValues { .. } | ProtocolError::Cut { .. } => {
+                debug!(%error, bytes, "claude: refused a line that is too large");
+                out.push(Parsed::Invalid(error));
+            }
+            ProtocolError::TooLong { .. } | ProtocolError::NotJson | ProtocolError::NotObject => {
                 debug!(%error, bytes, "claude: ignored a line that is not an event");
             }
         }

@@ -15,7 +15,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use ai_chatrooms::drivers::DriverEvent;
-use ai_chatrooms::drivers::claude::parser::{Parsed, StreamParser};
+use ai_chatrooms::drivers::claude::parser::{
+    Parsed, StreamParser, models_from_initialize, route_from_account,
+};
 use ai_chatrooms::drivers::claude::protocol::{
     MAX_KEPT_VALUE_BYTES, MAX_LINE_BYTES, MAX_LINE_VALUES, MAX_PROBLEMS_PER_LINE,
 };
@@ -82,22 +84,6 @@ static ALLOCATOR: Counting = Counting;
 
 const MIB: usize = 1024 * 1024;
 
-/// The bound of the peak heap of `on_line` above the line: three times the
-/// line and 16 MiB. For a text with an escape, serde_json decodes into a
-/// scratch buffer that grows by doubling (the old and the new buffer can live
-/// together), and the parse copies the text out of it. The parsed tree is at
-/// most `MAX_LINE_VALUES` values with names of 256 bytes or less, and the
-/// budget `MAX_KEPT_VALUE_BYTES`.
-fn peak_bound(line: usize) -> usize {
-    3 * line + 16 * MIB
-}
-
-/// The bound of the heap that the result of `on_line` keeps: the line and
-/// 4 MiB.
-fn kept_bound(line: usize) -> usize {
-    line + 4 * MIB
-}
-
 struct Measure {
     name: &'static str,
     line: usize,
@@ -158,167 +144,348 @@ fn invalid(parsed: &[Parsed]) -> usize {
         .count()
 }
 
-#[test]
-fn the_memory_of_one_line_has_its_bound() {
-    let mut results = Vec::new();
+/// One hostile line and the bounds of its heap above the line, in MiB: the
+/// peak while `on_line` runs and the bytes that its result keeps. Each bound
+/// is near the measured value, so that one more copy of a value breaks it.
+struct Shape {
+    name: &'static str,
+    line: String,
+    peak_mib: f64,
+    kept_mib: f64,
+}
+
+fn shape(name: &'static str, line: String, peak_mib: f64, kept_mib: f64) -> Shape {
+    Shape {
+        name,
+        line,
+        peak_mib,
+        kept_mib,
+    }
+}
+
+const TOOL_HEAD: &str = r#"{"type":"assistant","message":{"id":"m","model":"m","content":[{"type":"tool_use","id":"t","name":"B","input":["#;
+const TOOL_TAIL: &str = r#"]}]},"parent_tool_use_id":null}"#;
+const USER_HEAD: &str = r#"{"type":"user","message":{"role":"user","content":["#;
+const BLOCK_HEAD: &str = r#"{"type":"assistant","message":{"id":"m","content":["#;
+const CONTROL_HEAD: &str =
+    r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"#;
+
+/// A tool input `[...]` of `body`, with no pad.
+fn tool_input(body: &str) -> String {
+    format!("{TOOL_HEAD}{body}{TOOL_TAIL}")
+}
+
+/// A tool input `[body, "xxx..."]` padded to the maximum size.
+fn tool_input_padded(body: &str, escape: bool) -> String {
+    let head = format!("{TOOL_HEAD}{body},\"");
+    padded(
+        &head,
+        "x",
+        if escape { "\\n" } else { "" },
+        &format!("\"{TOOL_TAIL}"),
+    )
+}
+
+/// The recorded `initialize` reply with its `commands` repeated to `count`
+/// rows, in the key order of the CLI (`commands` before `models` and
+/// `account`).
+fn initialize_reply(count: usize) -> String {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude-2.1.335/turn-control/initialize/stdout.jsonl"
+    );
+    let line = std::fs::read_to_string(path).unwrap();
+    let line = line.lines().next().unwrap();
+    // The rows of `commands` are the text between `"commands":[` and the next
+    // `],"agents"`.
+    let start = line.find(r#""commands":["#).unwrap() + r#""commands":["#.len();
+    let end = line[start..].find(r#"],"agents""#).unwrap() + start;
+    let rows = &line[start..end];
+    let mut many = String::from(rows);
+    let mut rows_now = 70;
+    while rows_now < count {
+        many.push(',');
+        many.push_str(rows);
+        rows_now += 70;
+    }
+    format!("{}{}{}", &line[..start], many, &line[end..])
+}
+
+fn shapes() -> Vec<Shape> {
     let text_head = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":""#;
     let text_tail = r#""}},"parent_tool_use_id":null}"#;
-    results.push(measure("text", padded(text_head, "x", "", text_tail)));
-    results.push(measure(
-        "text, one escape",
-        padded(text_head, "x", "\\n", text_tail),
-    ));
-    results.push(measure(
-        "text, escapes",
-        padded(text_head, "xxxxxxx\\n", "", text_tail),
-    ));
-
-    // A tool input of many nested one-key objects: the worst shape of the
-    // round 1 review (each object is a map node of the parse).
-    let tool_head = r#"{"type":"assistant","message":{"id":"m","model":"m","content":[{"type":"tool_use","id":"t","name":"B","input":["#;
-    let tool_tail = r#"]}]},"parent_tool_use_id":null}"#;
-    results.push(measure(
-        "tool input, nested objects",
-        format!("{tool_head}{}{tool_tail}", nested(100, 648)),
-    ));
-    results.push(measure(
-        "tool input, flat objects",
-        format!("{tool_head}{}{tool_tail}", nested(1, 32_000)),
-    ));
-    let head = format!("{tool_head}{},\"", nested(100, 648));
-    results.push(measure(
-        "tool input, nested objects, pad",
-        padded(&head, "x", "", &format!("\"{tool_tail}")),
-    ));
-    results.push(measure(
-        "tool input, nested, pad, escape",
-        padded(&head, "x", "\\n", &format!("\"{tool_tail}")),
-    ));
-    // Many tool calls, each with a small input, and a long tool name.
-    let calls: Vec<String> = (0..MAX_LINE_VALUES / 8)
+    let ids: Vec<String> = (0..2040)
+        .map(|index| {
+            format!(
+                r#"{{"type":"tool_use","id":"{}{index:05}","name":"B","input":[1]}}"#,
+                "i".repeat(250)
+            )
+        })
+        .collect();
+    let calls: Vec<String> = (0..1024)
         .map(|index| {
             format!(r#"{{"type":"tool_use","id":"t{index}","name":"B","input":{{"a":"b"}}}}"#)
         })
         .collect();
-    let calls = calls.join(",");
-    results.push(measure(
-        "many tool calls, long name",
-        padded(
-            &format!(
-                r#"{{"type":"assistant","message":{{"id":"m","content":[{calls},{{"type":"tool_use","id":"t","input":{{}},"name":""#
-            ),
-            "n",
-            "",
-            r#""}]}}"#,
-        ),
-    ));
-
-    // The same nested objects in keys that no reader uses.
-    let unused = format!(
-        r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"ok"}}]}},"tool_use_result":[{},""#,
-        nested(100, 648)
-    );
-    results.push(measure(
-        "unused key, nested objects, pad",
-        padded(&unused, "x", "", "\"]}"),
-    ));
     let lines: Vec<String> = (0..70_000).map(|i| format!("\"+line {i}\"")).collect();
-    results.push(measure(
-        "diff of 70 000 lines",
-        format!(
-            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"ok"}}]}},"tool_use_result":{{"type":"update","structuredPatch":[{{"oldStart":1,"lines":[{}]}}]}}}}"#,
-            lines.join(",")
-        ),
-    ));
-
-    // Bad blocks at the limit, and the line of the round 2 review.
-    let block_head = r#"{"type":"assistant","message":{"id":"m","content":["#;
-    results.push(measure(
-        "bad blocks at the limit",
-        format!(
-            "{block_head}{}]}}}}",
-            vec!["0"; MAX_LINE_VALUES - 5].join(",")
-        ),
-    ));
-    results.push(measure(
-        "5 000 000 bad blocks",
-        format!("{block_head}{}]}}}}", vec!["0"; 5_000_000].join(",")),
-    ));
-
-    // Tool results: many minimal blocks, and blocks with long texts.
-    let user_head = r#"{"type":"user","message":{"role":"user","content":["#;
-    let minimal = r#"{"type":"tool_result","tool_use_id":"r"}"#;
-    results.push(measure(
-        "minimal tool results",
-        format!(
-            "{user_head}{}]}}}}",
-            vec![minimal; MAX_LINE_VALUES / 3 - 4].join(",")
-        ),
-    ));
-    let long = format!(
+    let long_result = format!(
         r#"{{"type":"tool_result","tool_use_id":"r","content":"{}"}}"#,
         "z".repeat(MAX_LINE_BYTES / (MAX_LINE_VALUES / 4) - 64)
     );
-    results.push(measure(
-        "tool results with long texts",
-        format!(
-            "{user_head}{}]}}}}",
-            vec![long; MAX_LINE_VALUES / 4 - 4].join(",")
-        ),
-    ));
-    let parts = format!(
+    let big_parts = format!(
         r#"{{"type":"tool_result","tool_use_id":"r","content":[{}]}}"#,
-        vec![r#"{"type":"text","text":"part"}"#; MAX_LINE_VALUES / 3 - 8].join(",")
+        vec![format!(r#"{{"type":"text","text":"{}"}}"#, "p".repeat(8000)); 2700].join(",")
     );
-    results.push(measure(
-        "one tool result, many parts",
-        format!("{user_head}{parts}]}}}}"),
-    ));
-    // A `result` text and a control payload of the maximum size.
-    results.push(measure(
-        "result text with escapes",
-        padded(
-            r#"{"type":"result","is_error":true,"terminal_reason":"api_error","result":""#,
-            "\\\"",
-            "",
-            r#""}"#,
+    let nested_lists = format!("{}0{}", "[".repeat(120), "]".repeat(120));
+    vec![
+        // Texts. The text of a delta is the reply: it is kept whole.
+        shape("text", padded(text_head, "x", "", text_tail), 33.0, 32.5),
+        shape(
+            "text, one escape",
+            padded(text_head, "x", "\\n", text_tail),
+            97.0,
+            32.5,
         ),
-    ));
-    results.push(measure(
-        "control payload",
-        padded(
-            r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"a":""#,
-            "x",
-            "",
-            r#""}}}"#,
+        shape(
+            "text, escapes",
+            padded(text_head, "xxxxxxx\\n", "", text_tail),
+            61.0,
+            29.0,
         ),
-    ));
+        // Tool inputs: each is cut at the budget of 1 MiB.
+        shape(
+            "tool input, nested objects",
+            tool_input(&nested(100, 648)),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, flat objects",
+            tool_input(&nested(1, 32_000)),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, nested objects, pad",
+            tool_input_padded(&nested(100, 648), false),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, nested, pad, escape",
+            tool_input_padded(&nested(100, 648), true),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, many scalars",
+            tool_input(&vec!["0"; 2_000_000].join(",")),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, many scalars, pad",
+            tool_input_padded(&vec!["0"; 2_000_000].join(","), false),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, many strings",
+            tool_input(&vec![r#""ab""#; 1_000_000].join(",")),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, nested lists",
+            tool_input(&vec![nested_lists.as_str(); 4000].join(",")),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, many keys",
+            tool_input(&format!(
+                "{{{}}}",
+                (0..400_000)
+                    .map(|i| format!(r#""k{i}":1"#))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "tool input, key of 8 MiB",
+            tool_input(&format!(r#"{{"{}":1}}"#, "k".repeat(8 * MIB))),
+            1.6,
+            1.2,
+        ),
+        shape(
+            "2 040 calls, IDs of 255 bytes",
+            format!("{BLOCK_HEAD}{}]}}}}", ids.join(",")),
+            3.2,
+            1.6,
+        ),
+        shape(
+            "many tool calls, long name",
+            padded(
+                &format!(
+                    r#"{{"type":"assistant","message":{{"id":"m","content":[{},{{"type":"tool_use","id":"t","input":{{}},"name":""#,
+                    calls.join(",")
+                ),
+                "n",
+                "",
+                r#""}]}}"#,
+            ),
+            1.8,
+            1.0,
+        ),
+        // Keys that no reader uses cost nothing.
+        shape(
+            "unused key, nested objects, pad",
+            padded(
+                &format!(
+                    r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"ok"}}]}},"tool_use_result":[{},""#,
+                    nested(100, 648)
+                ),
+                "x",
+                "",
+                "\"]}",
+            ),
+            0.1,
+            0.1,
+        ),
+        shape(
+            "diff of 70 000 lines",
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"ok"}}]}},"tool_use_result":{{"type":"update","structuredPatch":[{{"oldStart":1,"lines":[{}]}}]}}}}"#,
+                lines.join(",")
+            ),
+            0.1,
+            0.1,
+        ),
+        // Many kept values: the limit `MAX_LINE_VALUES` refuses more.
+        shape(
+            "bad blocks at the limit",
+            format!(
+                "{BLOCK_HEAD}{}]}}}}",
+                vec!["0"; MAX_LINE_VALUES - 5].join(",")
+            ),
+            1.4,
+            0.1,
+        ),
+        shape(
+            "50 000 bad blocks",
+            format!("{BLOCK_HEAD}{}]}}}}", vec!["0"; 50_000].join(",")),
+            0.6,
+            0.1,
+        ),
+        shape(
+            "5 000 000 bad blocks",
+            format!("{BLOCK_HEAD}{}]}}}}", vec!["0"; 5_000_000].join(",")),
+            0.6,
+            0.1,
+        ),
+        shape(
+            "minimal tool results",
+            format!(
+                "{USER_HEAD}{}]}}}}",
+                vec![r#"{"type":"tool_result","tool_use_id":"r"}"#; MAX_LINE_VALUES / 3 - 4]
+                    .join(",")
+            ),
+            2.4,
+            0.45,
+        ),
+        // Tool results: the texts are cut to their summaries.
+        shape(
+            "tool results with long texts",
+            format!(
+                "{USER_HEAD}{}]}}}}",
+                vec![long_result; MAX_LINE_VALUES / 4 - 4].join(",")
+            ),
+            19.0,
+            8.5,
+        ),
+        shape(
+            "one tool result, many long parts",
+            format!("{USER_HEAD}{big_parts}]}}}}"),
+            23.5,
+            0.1,
+        ),
+        shape(
+            "result text with escapes",
+            padded(
+                r#"{"type":"result","is_error":true,"terminal_reason":"api_error","result":""#,
+                "\\\"",
+                "",
+                r#""}"#,
+            ),
+            25.0,
+            0.1,
+        ),
+        // Control payloads: only the keys that a reader uses.
+        shape(
+            "control payload, unused key",
+            padded(
+                &format!(r#"{CONTROL_HEAD}"commands":""#),
+                "x",
+                "",
+                r#""}}}"#,
+            ),
+            0.1,
+            0.1,
+        ),
+        shape(
+            "control payload, many IDs",
+            format!(
+                r#"{CONTROL_HEAD}"still_queued":[{}]}}}}}}"#,
+                vec![r#""uuid-0123456789""#; MAX_LINE_VALUES - 10].join(",")
+            ),
+            0.6,
+            0.45,
+        ),
+        shape(
+            "initialize, 1 000 commands",
+            initialize_reply(1000),
+            0.2,
+            0.1,
+        ),
+    ]
+}
 
+#[test]
+fn the_memory_of_one_line_has_its_bound() {
     let mut failures = Vec::new();
-    for result in &results {
+    let mut results = Vec::new();
+    for shape in shapes() {
+        let result = measure(shape.name, shape.line);
+        let peak = result.peak as f64 / MIB as f64;
+        let kept = result.kept as f64 / MIB as f64;
         println!(
-            "{:<34} line {:>6.2} MiB, peak above the line {:>6.2} MiB, kept {:>6.2} MiB, {} events, {} invalid",
+            "{:<34} line {:>6.2} MiB, peak {:>7.3} MiB (bound {:>5.1}), kept {:>7.3} MiB (bound {:>5.1}), {} events, {} invalid",
             result.name,
             result.line as f64 / MIB as f64,
-            result.peak as f64 / MIB as f64,
-            result.kept as f64 / MIB as f64,
+            peak,
+            shape.peak_mib,
+            kept,
+            shape.kept_mib,
             events(&result.parsed),
             invalid(&result.parsed),
         );
-        if result.peak > peak_bound(result.line) {
-            failures.push(format!("{}: peak {} bytes", result.name, result.peak));
+        if peak > shape.peak_mib {
+            failures.push(format!("{}: peak {peak:.3} MiB", result.name));
         }
-        if result.kept > kept_bound(result.line) {
-            failures.push(format!("{}: kept {} bytes", result.name, result.kept));
+        if kept > shape.kept_mib {
+            failures.push(format!("{}: kept {kept:.3} MiB", result.name));
         }
         if invalid(&result.parsed) > MAX_PROBLEMS_PER_LINE {
             failures.push(format!("{}: too many problems", result.name));
         }
+        results.push(result);
     }
     assert!(failures.is_empty(), "{failures:#?}");
 
-    // The lines that the parser must still read.
     let find = |name: &str| results.iter().find(|result| result.name == name).unwrap();
+    // The lines that the parser must still read.
     for name in ["diff of 70 000 lines", "unused key, nested objects, pad"] {
         assert!(
             find(name)
@@ -332,14 +499,34 @@ fn the_memory_of_one_line_has_its_bound() {
         item,
         Parsed::Event(DriverEvent::TextDelta { text }) if text.len() > MAX_LINE_BYTES - 200
     )));
-    // A cut tool input is smaller than the budget and the cut mark.
-    let Some(Parsed::Event(DriverEvent::ToolCall { input, .. })) =
-        find("tool input, nested objects")
-            .parsed
+    assert_eq!(events(&find("2 040 calls, IDs of 255 bytes").parsed), 2040);
+    // A cut tool input is smaller than the budget, and the line says so.
+    for name in [
+        "tool input, nested objects",
+        "tool input, many scalars",
+        "tool input, key of 8 MiB",
+    ] {
+        let parsed = &find(name).parsed;
+        let Some(Parsed::Event(DriverEvent::ToolCall { input, .. })) = parsed
             .iter()
             .find(|item| matches!(item, Parsed::Event(DriverEvent::ToolCall { .. })))
+        else {
+            panic!("{name}: no tool call");
+        };
+        assert!(input.to_string().len() < MAX_KEPT_VALUE_BYTES, "{name}");
+        assert!(invalid(parsed) >= 1, "{name}: the cut is not reported");
+    }
+    // The `initialize` reply keeps the account and the models.
+    let Some(Parsed::Control(reply)) = find("initialize, 1 000 commands")
+        .parsed
+        .iter()
+        .find(|item| matches!(item, Parsed::Control(_)))
     else {
-        panic!("no tool call");
+        panic!("no control reply");
     };
-    assert!(input.to_string().len() < MAX_KEPT_VALUE_BYTES);
+    let payload = reply.outcome.as_ref().unwrap();
+    assert!(route_from_account(&payload["account"]).is_ok());
+    assert!(!models_from_initialize(payload).unwrap().is_empty());
+    // A line that keeps too many values is refused, and the refusal shows.
+    assert_eq!(invalid(&find("50 000 bad blocks").parsed), 1);
 }
