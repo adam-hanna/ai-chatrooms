@@ -1,15 +1,14 @@
-import { type JSX, useEffect, useId, useRef, useState } from "react";
+import { type JSX, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { isRemoved } from "../../state/members";
 import type { MemberActivity } from "../../state/reducer";
-import { FULL_AUTO_WARNING } from "../setup/FullAuto";
 import { MemberCard } from "./MemberCard";
 import { stateIsAnnounced, stateLabel } from "./memberText";
-import { UNKNOWN_PRESET_NOTE } from "./PresetWarningBadge";
+import { FULL_AUTO_WARNING, UNKNOWN_PRESET_NOTE } from "./PresetWarningBadge";
 import { ProviderList } from "./ProviderList";
-import { presetWarning } from "./presetWarning";
+import { roomWarnings } from "./presetWarning";
 import "./members.css";
 
 /**
@@ -36,12 +35,8 @@ export function MembersPanel(props: {
 }): JSX.Element {
   const { members, providers, activity, onRetry } = props;
   const headingId = useId();
-  const announcement = useStateAnnouncement(members);
-  const warnings = new Set(
-    members.map((member) =>
-      isRemoved(member) ? null : presetWarning(member.permissionPreset, member.kind),
-    ),
-  );
+  const { announcements, retry } = useStateAnnouncements(members, onRetry);
+  const warnings = new Set(roomWarnings(members));
 
   return (
     <div className="members-panel">
@@ -75,19 +70,18 @@ export function MembersPanel(props: {
                   // render, so that `memo` of the card works.
                   provider={providers.find((status) => status.id === member.provider)}
                   activity={activity[member.id]}
-                  onRetry={onRetry}
+                  onRetry={retry}
                 />
               </li>
             ))}
           </ul>
         )}
-        {/* Polite, and only for the states that need the user (see
-            `stateIsAnnounced`). A new element for each announcement, so
-            that the same text is announced again (a second error). */}
+        {/* Polite, and only for the states that need the user. See
+            `useStateAnnouncements`. */}
         <p className="members-sr-only" role="status">
-          {announcement.text.length > 0 && (
-            <span key={announcement.count}>{announcement.text}</span>
-          )}
+          {announcements.map((item) => (
+            <span key={item.key}>{item.text} </span>
+          ))}
         </p>
       </section>
       <ProviderList providers={providers} />
@@ -159,35 +153,126 @@ function SmallRow(props: { name: string; note: string }): JSX.Element {
   );
 }
 
+/** One announcement of the live region: a member that went to a state that needs the user. */
+type Announcement = { key: number; id: string; state: MemberState; text: string };
+
+/** A Retry of a member, from the click until the first new value of the member decides. */
+type RetryMark = { replied: boolean; errorAgain: boolean };
+
 /**
- * The text of the polite live region. It changes only when a member with a
- * card goes to a state that needs the user (`stateIsAnnounced`), not at the
- * first render, not for a member with no earlier state, and not when
- * `running` and `idle` change at each turn. `count` changes at each
- * announcement. The text is cleared when no member is in such a state.
+ * The polite live region (design 8.4). It announces a member with a card that
+ * goes to a state that needs the user (`stateIsAnnounced`). It is silent at
+ * the first render, for a member with no earlier value, and when `running`
+ * and `idle` change at each turn.
+ *
+ * - Each announcement is a new element, so the same text is announced again
+ *   (a second error).
+ * - After a Retry, a new value of the member that is still in `error` is
+ *   announced again, also when `starting` and `error` arrive in one render.
+ *   A change of the member while the call runs (for example its pending
+ *   count) can then give one more announcement of a state that the card
+ *   also shows.
+ * - The region keeps only the announcements that are still true: when a
+ *   member leaves the state, its element goes away. A screen reader does not
+ *   announce a removal.
+ *
+ * Returns the announcements and the Retry function for the cards.
  */
-function useStateAnnouncement(members: MemberView[]): { count: number; text: string } {
-  const previous = useRef<Map<string, MemberState> | null>(null);
-  const [announcement, setAnnouncement] = useState({ count: 0, text: "" });
+function useStateAnnouncements(
+  members: MemberView[],
+  onRetry: (memberId: string) => Promise<void>,
+): { announcements: Announcement[]; retry: (memberId: string) => Promise<void> } {
+  const previous = useRef<Map<string, MemberView> | null>(null);
+  const marks = useRef(new Map<string, RetryMark>());
+  const nextKey = useRef(0);
+  const latest = useRef(members);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+
+  useLayoutEffect(() => {
+    latest.current = members;
+  }, [members]);
+
+  const announce = useCallback((said: MemberView[]) => {
+    setAnnouncements((last) => {
+      const now = new Map(latest.current.map((member) => [member.id, member]));
+      const kept = last.filter(
+        (item) =>
+          !said.some((member) => member.id === item.id) && now.get(item.id)?.state === item.state,
+      );
+      const added = said.map((member) => {
+        nextKey.current += 1;
+        return {
+          key: nextKey.current,
+          id: member.id,
+          state: member.state,
+          text: `${member.name}: ${stateLabel(member.state)}.`,
+        };
+      });
+      return added.length === 0 && kept.length === last.length ? last : [...kept, ...added];
+    });
+  }, []);
+
+  const retry = useCallback(
+    async (memberId: string) => {
+      marks.current.set(memberId, { replied: false, errorAgain: false });
+      try {
+        await onRetry(memberId);
+      } catch (reason: unknown) {
+        // The card shows the error of the call itself (`role="alert"`).
+        marks.current.delete(memberId);
+        throw reason;
+      }
+      const mark = marks.current.get(memberId);
+      if (mark === undefined) {
+        return;
+      }
+      const member = latest.current.find((item) => item.id === memberId);
+      if (mark.errorAgain && member?.state === "error" && hasCard(member)) {
+        // The member went to `error` again before the reply.
+        marks.current.delete(memberId);
+        announce([member]);
+      } else {
+        mark.replied = true;
+      }
+    },
+    [onRetry, announce],
+  );
+
   useEffect(() => {
     const before = previous.current;
-    previous.current = new Map(members.map((member) => [member.id, member.state]));
+    previous.current = new Map(members.map((member) => [member.id, member]));
     if (before === null) {
       return;
     }
-    const watched = members.filter((member) => !isRemoved(member) && rowKind(member) === "card");
-    const changes: string[] = [];
-    for (const member of watched) {
+    const said: MemberView[] = [];
+    for (const member of members) {
       const old = before.get(member.id);
-      if (old !== undefined && old !== member.state && stateIsAnnounced(member.state)) {
-        changes.push(`${member.name}: ${stateLabel(member.state)}.`);
+      if (!hasCard(member) || old === undefined || old === member) {
+        continue;
+      }
+      const mark = marks.current.get(member.id);
+      let again = false;
+      if (mark !== undefined) {
+        if (member.state !== "error") {
+          marks.current.delete(member.id);
+        } else if (mark.replied) {
+          marks.current.delete(member.id);
+          again = true;
+        } else {
+          mark.errorAgain = true;
+        }
+      }
+      if (stateIsAnnounced(member.state) && (old.state !== member.state || again)) {
+        said.push(member);
       }
     }
-    if (changes.length > 0) {
-      setAnnouncement((last) => ({ count: last.count + 1, text: changes.join(" ") }));
-    } else if (!watched.some((member) => stateIsAnnounced(member.state))) {
-      setAnnouncement((last) => (last.text.length === 0 ? last : { ...last, text: "" }));
-    }
-  }, [members]);
-  return announcement;
+    announce(said);
+  }, [members, announce]);
+
+  return { announcements, retry };
+}
+
+/** A member that is not removed and has a card. */
+function hasCard(member: MemberView): boolean {
+  return !isRemoved(member) && rowKind(member) === "card";
 }

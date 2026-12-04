@@ -173,6 +173,23 @@ describe("providers", () => {
       "/opt/Users/someone/x and a/home/b",
     );
     expect(shortenHomePaths("no path here")).toBe("no path here");
+    // Two macOS paths in one text: each one changes.
+    expect(shortenHomePaths("/Users/one/a and /Users/two/b")).toBe("~/a and ~/b");
+    // A URL, brackets, a comma, angle brackets and braces.
+    expect(shortenHomePaths("file:///Users/someone/x")).toBe("file://~/x");
+    expect(shortenHomePaths("[/Users/someone/x]")).toBe("[~/x]");
+    expect(shortenHomePaths("a,/Users/someone/x")).toBe("a,~/x");
+    expect(shortenHomePaths("</Users/someone/x>")).toBe("<~/x>");
+    expect(shortenHomePaths("{/home/someone/x}")).toBe("{~/x}");
+    // A full stop after the account name stays.
+    expect(shortenHomePaths("at /Users/someone.")).toBe("at ~.");
+    expect(shortenHomePaths("at /Users/someone/x.")).toBe("at ~/x.");
+    // An account name with a dot in it.
+    expect(shortenHomePaths("/Users/first.last/x")).toBe("~/x");
+    // Not after a letter, a digit, a dot, a tilde or a hyphen.
+    expect(shortenHomePaths("x/Users/a ./Users/b ~/Users/c -/Users/d")).toBe(
+      "x/Users/a ./Users/b ~/Users/c -/Users/d",
+    );
   });
 
   test("the home directory at the start of a path becomes ~", () => {

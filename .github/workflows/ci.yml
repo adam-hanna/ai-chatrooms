@@ -16,6 +16,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # No test may run the login shell of the runner account (docs/design.md,
+  # section 6): the probe refuses a probe with no HOME and ZDOTDIR of its own.
+  AICHATROOMS_NO_LOGIN_SHELL: "1"
 
 # Each action is pinned to a commit SHA, with its tag in a comment. To update an
 # action, resolve the new tag to its commit and change both.

@@ -1,4 +1,13 @@
-import { type JSX, memo, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type JSX,
+  memo,
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { toCoreError } from "../../core/errors";
@@ -18,6 +27,9 @@ import {
 } from "./memberText";
 import { PresetWarningBadge } from "./PresetWarningBadge";
 import { presetWarning } from "./presetWarning";
+
+/** How long Retry stays busy after a reply with no error, when no new member value comes. */
+export const RETRY_WAIT_MS = 15_000;
 
 export type MemberCardProps = {
   member: MemberView;
@@ -155,14 +167,25 @@ function MemberErrorPart(props: {
   const { member, provider, onRetry, card } = props;
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
-  // The ref blocks a second call before React renders the busy button.
+  // Retry is busy in two steps:
+  // 1. `pending`: from the click until the call settles. The ref also blocks
+  //    a second click before React renders the busy button.
+  // 2. `waitingOn`: after a reply with no error, until the core sends a new
+  //    value of the member. The reply of `retry_member` can arrive before
+  //    `member://changed`. If no new value comes in `RETRY_WAIT_MS`, Retry is
+  //    active again. A new read of the room (a resync, or the window that
+  //    comes back to the front) also gives a new value.
   const running = useRef(false);
-  // The member value of the last Retry that did not fail. The reply of
-  // `retry_member` can arrive before `member://changed`, so Retry stays busy
-  // until the core sends a new value of the member.
+  const [pending, setPending] = useState(false);
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const busy = waitingOn === member;
+  // The newest member value, for the end of a call that started with an older one.
+  const latest = useRef(member);
+  useLayoutEffect(() => {
+    latest.current = member;
+  }, [member]);
+  const waiting = waitingOn !== null && waitingOn === member;
+  const busy = pending || waiting;
   const error = member.error;
   const message =
     error === null || error.message.trim().length === 0
@@ -184,20 +207,31 @@ function MemberErrorPart(props: {
     };
   }, [card]);
 
+  // The time limit of step 2.
+  useEffect(() => {
+    if (!waiting || pending) {
+      return;
+    }
+    const timer = setTimeout(() => setWaitingOn(null), RETRY_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting, pending]);
+
   async function retry(): Promise<void> {
     if (running.current || busy) {
       return;
     }
     running.current = true;
-    setWaitingOn(member);
+    setPending(true);
+    setWaitingOn(null);
     setFailure(null);
     try {
       await onRetry(member.id);
+      setWaitingOn(latest.current);
     } catch (reason: unknown) {
-      setWaitingOn(null);
       setFailure(firstChars(shortenHomePaths(toCoreError(reason).message), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;
+      setPending(false);
     }
   }
 
