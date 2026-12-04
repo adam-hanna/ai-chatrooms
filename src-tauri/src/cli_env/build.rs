@@ -42,8 +42,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cli_env::probe::tests::{RcHome, shells};
-    use crate::cli_env::probe_login_shell_with;
+    use crate::cli_env::probe::tests::{RcHome, probe_ok, shells};
     use crate::drivers::DriverFactory;
     use crate::drivers::fake::FakeProvider;
 
@@ -148,7 +147,7 @@ mod tests {
         let home = RcHome::new(&body);
         for shell in shells() {
             let options = home.options(Some(&shell), Duration::from_secs(10));
-            let (base, report) = probe_login_shell_with(&options).await.unwrap();
+            let (base, report) = probe_ok(&options).await;
             for name in routes {
                 assert!(base.contains_key(OsStr::new(name)), "{shell:?}: {name}");
             }

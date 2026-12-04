@@ -753,7 +753,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 1. Open the store and run the migrations.
 2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
 3. `HubWriter::recover` and `SupervisorStore::close_open_turns`. No actor runs at this time.
-4. `ProviderService::start`: probe the login shell and build the agent environment.
+4. `ProviderService::start_with` with the `ProviderOptions` that the caller gives: probe the login shell (the app gives `ProviderOptions::login_shell()`, a test gives `Probe::Given`) and build the agent environment.
 5. Its first `refresh`: discovery, flag check and credential state for each factory.
 6. `supervisor_channel`, then `spawn_hub` with the link of the supervisor.
 7. `BusServer::start` with the `HubHandle`, on a free loopback port. Then `spawn_supervisor` with the bus.
@@ -1026,7 +1026,9 @@ impl AgentEnv {
 }
 
 pub struct ProbeReport { pub shell: PathBuf, pub count: usize, pub elapsed: Duration }
-pub enum ProbeError { Timeout, Spawn(String), NoMarkers, NoShell }
+pub enum ProbeError { Timeout, Spawn(String), NoMarkers, NoShell, Disabled }
+/// `1`: the probe refuses a probe with no `HOME` of its own (`Disabled`), as in a test build.
+pub const NO_LOGIN_SHELL_VAR: &str = "AICHATROOMS_NO_LOGIN_SHELL";               // probe.rs
 
 /// Runs `<shell> -l -i -c "/bin/sh -c 'printf %s <m>; /usr/bin/env -0 && printf %s <m>'"` in a new session.
 pub async fn probe_login_shell(limit: Duration)
@@ -1057,9 +1059,8 @@ pub fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) ->
 
 pub struct ProviderService { /* factories, AgentEnv, statuses */ }                   // service.rs
 impl ProviderService {
-    /// Runs the probe, builds the environment, and does the first `refresh`.
-    pub async fn start(factories: Vec<Arc<dyn DriverFactory>>, store: Store,
-                       events: Arc<dyn EventSink>) -> Arc<Self>;   // start_with(.., default())
+    /// Runs the probe of `options`, builds the environment, and does the first
+    /// `refresh`. There is no `start` with default options (review of PR #85).
     pub async fn start_with(factories: Vec<Arc<dyn DriverFactory>>, store: Store,
                             events: Arc<dyn EventSink>, options: ProviderOptions) -> Arc<Self>;
     pub async fn refresh(&self) -> Vec<ProviderStatus>;
@@ -1087,8 +1088,10 @@ pub struct ProviderOptions {
     /// check). The credential state still comes from the factory.
     pub check_cli: bool,
 }
-impl Default for ProviderOptions { /* LoginShell(from_app_env(PROBE_LIMIT)), no paths, checks */ }
+// No `Default`: each caller says where the environment comes from.
 impl ProviderOptions {
+    /// The app: LoginShell(from_app_env(PROBE_LIMIT)), no paths, checks. Only lib.rs calls it.
+    pub fn login_shell() -> Self;
     /// Tests: a given environment, and FakeProvider paths that are not run.
     pub fn for_fake_providers(env: BTreeMap<OsString, OsString>, providers: &[ProviderId]) -> Self;
 }
@@ -1096,14 +1099,16 @@ impl ProviderOptions {
 
 Rules:
 
-- **Probe.** One time at startup, with a limit of 10 s. The login shell runs one command, `/bin/sh -c 'printf %s <m>; /usr/bin/env -0 && printf %s <m>'`: a shell hook that prints before each command (a `DEBUG` trap) then prints only before the opening marker, and the closing marker comes only when `env` succeeded (an environment too large for `exec` gives `E2BIG`). Read only the bytes between the markers. The closing marker counts only directly after a NUL. An empty environment is a failure (`NoMarkers`). Stop at the closing marker, not at end of file. The limit holds also for a shell that prints with no end: the probe checks the deadline before each read, searches each byte one time, and keeps no text before the opening marker. An environment larger than 8 MiB is `NoMarkers`. On a failure, stop the shell, its process group and its descendants with the stop procedure of section 4.5 (`stop_tree`, no graceful step), after the identity check of the shell. On success, do not stop the group: give the shell 2 s to exit, then kill only the shell, and read and drop the rest of the output, so that a daemon of an rc file that writes to its stdout later gets no `SIGPIPE`. When `SHELL` is not set, use the shell of the account (`getpwuid`), not `/bin/sh`. If the probe fails, use the environment of the app and set `ProviderStatus.probe_failed`. The debug log line of a failure holds the pid of the shell and its exit before the stop (for example `signal 9`).
+- **Probe.** One time at startup, with a limit of 10 s. The login shell runs one command, `/bin/sh -c 'printf %s <m>; /usr/bin/env -0 && printf %s <m>'`: a shell hook that prints before each command (a `DEBUG` trap) then prints only before the opening marker, and the closing marker comes only when `env` succeeded (an environment too large for `exec` gives `E2BIG`). Read only the bytes between the markers. The closing marker counts only directly after a NUL. An empty environment is a failure (`NoMarkers`). Stop at the closing marker, not at end of file. The limit holds also for a shell that prints with no end: the probe checks the deadline before each read, searches each byte one time, and keeps no text before the opening marker. An environment larger than 8 MiB is `NoMarkers`. The shell starts through the watched launcher (below). When the shell exits and another process keeps the output open, the probe waits 500 ms, not the full limit (`NoMarkers`). On a failure, stop the shell, its process group and its descendants with the stop procedure of section 4.5 (`stop_tree`, no graceful step), after the identity check of the shell, then close the watch pipe: when the shell already exited (a zombie, which `stop_tree` cannot find), the watcher kills the rest of the group. On success, do not stop the group: give the shell 2 s to exit, then kill only the shell, and read and drop the rest of the output, so that a daemon of an rc file that writes to its stdout later gets no `SIGPIPE`. When `SHELL` is not set, use the shell of the account (`getpwuid`), not `/bin/sh`. If the probe fails, use the environment of the app and set `ProviderStatus.probe_failed`. The warn log line of a failure holds the pid of the shell and its exit before the stop (for example `signal 9`). A shell path that is not an executable file is `Spawn`, with no process started.
 - **Build.** In this order: take the probe result. Remove `_`, `SHLVL`, `PWD` and `OLDPWD`. Remove each route variable of each `ProviderDescriptor`. Set `SHELL` if it is absent. The removal comes after the probe, because an rc file can put a key back. Do not remove `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
 - **One environment for all agents.** In M1 the route variables of all providers are removed from it.
 - **Discovery order.** (1) The environment variable `AICHATROOMS_CLI_<EXECUTABLE NAME IN UPPER CASE>`, in which each character that is not an ASCII letter or digit becomes `_` (`aichatrooms-fake-cli` gives `AICHATROOMS_CLI_AICHATROOMS_FAKE_CLI`). The core reads it from the agent environment: the probe shell inherits the environment of the app, so a variable of the app or of an rc file counts. A path of `ProviderOptions.cli_paths` takes the place of this variable. (2) The setting `cli.path.<provider id>` in `app_meta`. M1 has no UI for it. The core reads it only when (1) is not set. A store error counts as no setting and is logged. (3) The `PATH` of the probe. (4) `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A path from (1) or (2) that starts with `~/` is relative to `HOME`. A path from (1) or (2) that does not exist, or that is not absolute, is `ConfiguredPathMissing`. It is not a fall-through. A directory and a file that this user cannot execute (`access` with `X_OK`) are not hits. A relative entry of `PATH` is skipped. The core starts each CLI by its full path.
-- **CLI runs.** The core runs `version_args` and `help_args` with the agent environment, in `/`, with no stdin, in a new process group, with a limit of 10 s each. It keeps at most 1 MiB of stdout and of stderr. When the CLI prints more or does not exit in time, the stop procedure of section 4.5 stops its group and its descendants. These short runs are not recorded in `child_processes`. The version is the first line of the output that is not empty. When the version run fails, or the descriptor has no `version_args`, the version is empty and the provider can still be usable.
+- **CLI runs.** The core runs `version_args` and `help_args` with the agent environment, in `/`, with no stdin, in a new process group through the watched launcher, with a limit of 10 s each. It keeps at most 1 MiB of stdout and of stderr. When the CLI prints more, does not exit in time, or exits while a process that it started keeps its output open (500 ms after the exit), the stop procedure of section 4.5 stops its group and its descendants. These short runs are not recorded in `child_processes`: the watched launcher ends them when the core dies. The version is the first line of the output that is not empty. When the version run fails, or the descriptor has no `version_args`, the version is empty and the provider can still be usable.
+- **Watched launcher.** The probe shell and each CLI run start as `/bin/sh -c 'exec 3<&0; (if read line <&3; then exit 0; fi; kill -KILL 0) >/dev/null 2>&1 & exec "$@" 3<&- </dev/null' sh <program> <args>`, with stdin a pipe from the core. The watcher in the background is a member of the group of the program. When the core writes a line, it exits. When the core dies, the pipe gives end of file, and it kills its own process group (`docs/drivers.md`, "Process cleanup details (#18)": the pipe needs no pid). The core writes the line after a probe that succeeded (a daemon of an rc file stays) and after a CLI run that ended normally. A job of an interactive shell that has a group of its own is not in the group.
 - **Flag check.** Run the CLI with `help_args`. Each flag of `required_flags` must be in the output (stdout and stderr), except those in `undeclared_flags`. A flag counts only as a whole word: `--foo-bar` does not declare `--foo`. A missing flag makes the provider not usable. A descriptor with no flag to check skips the run. When the help run fails, or the descriptor has flags to check and no `help_args`, each flag to check is missing (the check fails closed).
 - **Credential state.** `DriverFactory::credential_state`, with the agent environment and the full path, with a limit of 10 s. A check that does not answer in time is `Unknown`. A provider that is not found gets `Unknown` with no check. `ready` returns the provider only for `Subscription` (interim rule, section 2.2). `ready` runs the credential check again at each call, so that Retry after a login works with no refresh. When the state changed, `ready` updates the status and sends `UiEvent::ProvidersChanged`.
 - **Test seams.** A test never changes the environment of its own process (`std::env::set_var` is `unsafe`). It gives `ProbeOptions` to the probe and `ProviderOptions` to the service. With `check_cli: false` a test runs no child process, so it can use `tokio::time::pause`. Code outside `cli_env/` and outside tests never uses the names `for_fake_providers` or `check_cli` (`tests/architecture.rs`).
+- **No login shell by default (review of PR #85).** `ProviderOptions` has no `Default`, and `ProviderService` has no `start` with default options. Only the entry point of the app (`lib.rs`) calls `ProviderOptions::login_shell()`; `Core::start`, `state::start` and `state::start_in` take the options. In a test build of the library, and with `AICHATROOMS_NO_LOGIN_SHELL=1`, the probe refuses a probe whose `shell_env` has no `HOME` (`ProbeError::Disabled`): an integration test, which builds the library with no `cfg(test)`, gets the guard from the variable. Rule 5 of `tests/architecture.rs` checks the sources.
 - **Never log** a value of the environment. Log the shell, the count and the time.
 - **Working directory.** The app runs in `/` when Finder starts it. Each path in the core is absolute, and each child gets an explicit `cwd`.
 

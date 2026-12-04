@@ -850,3 +850,161 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
         "{found:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Rule 5 (issue #58, review round 2 of PR #85): only the entry point of the
+// app runs the login shell of the user.
+//
+// The login-shell probe runs the rc files of the user. A test must never do
+// that by default. Thus:
+//
+// - The words `login_shell` (`ProviderOptions::login_shell`), `from_app_env`
+//   and `probe_login_shell` occur only in code that is not test code of
+//   `lib.rs` (the entry point, `login_shell` only), `cli_env/mod.rs` and
+//   `cli_env/probe.rs` (the definitions). `ProviderOptions::default` and
+//   `impl Default for ProviderOptions` occur nowhere: a forgotten option
+//   must not compile into a run of the user's shell.
+// - `Probe::LoginShell` and a `ProbeOptions { .. }` literal occur only in
+//   `cli_env/`. Its tests give the probe shell a throwaway `HOME`, and the
+//   probe refuses a probe with no `HOME` of its own in a test build.
+//
+// The check reads `src/` and `tests/`, code only (no comment, no string).
+
+/// The words of the login shell of the app.
+static LOGIN_SHELL_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:login_shell|from_app_env|probe_login_shell)\b|\bProviderOptions\s*::\s*default\b|\bimpl\s+Default\s+for\s+ProviderOptions\b",
+    )
+    .unwrap()
+});
+
+/// A login-shell probe with options of its own.
+static LOGIN_SHELL_PROBE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bProbe\s*::\s*LoginShell\b|\bProbeOptions\s*\{").unwrap());
+
+/// Tells if `word` may occur in the code (not the test code) of `file`.
+fn login_shell_word_permitted(file: &str, word: &str) -> bool {
+    matches!(
+        (file, word),
+        ("lib.rs", "login_shell")
+            | (
+                "cli_env/mod.rs",
+                "login_shell" | "from_app_env" | "probe_login_shell"
+            )
+            | ("cli_env/probe.rs", "from_app_env" | "probe_login_shell")
+    )
+}
+
+/// Rule 5: each use of the login shell outside the permitted places. `file`
+/// is the path relative to `src/`, or `tests/<name>` for an integration test.
+fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
+    let code = lex(source).code;
+    let whole_test = file.starts_with("tests/") || is_test_file(file, &code);
+    let tests = test_regions(&code);
+    let in_test = |at: usize| whole_test || tests.iter().any(|region| region.contains(&at));
+    let mut hits = Vec::new();
+    for hit in LOGIN_SHELL_ENTRY.find_iter(&code) {
+        let word = hit.as_str();
+        if in_test(hit.start()) || !login_shell_word_permitted(file, word) {
+            hits.push(format!("line {}: {word}", line_at(&code, hit.start())));
+        }
+    }
+    if !file.starts_with(SEAM_DIR) {
+        for hit in LOGIN_SHELL_PROBE.find_iter(&code) {
+            hits.push(format!(
+                "line {}: {}",
+                line_at(&code, hit.start()),
+                hit.as_str()
+            ));
+        }
+    }
+    hits
+}
+
+/// Each `.rs` file of `tests/`, as `tests/<name>`.
+fn integration_test_files() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files: Vec<(String, String)> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (format!("tests/{name}"), fs::read_to_string(&path).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn only_the_entry_point_of_the_app_runs_the_login_shell() {
+    let files = rust_files(&src_dir());
+    // The check finds the one permitted use, so it can find another one.
+    let lib = files.iter().find(|(file, _)| file == "lib.rs").unwrap();
+    assert!(
+        LOGIN_SHELL_ENTRY.is_match(&lex(&lib.1).code),
+        "lib.rs builds the login-shell options"
+    );
+    let mut errors = Vec::new();
+    for (file, source) in files.iter().chain(&integration_test_files()) {
+        for hit in login_shell_uses(file, source) {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "the login shell of the user outside the entry point of the app (docs/design.md, section 6):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_login_shell_check_finds_the_default_of_before_review_round_2() {
+    // The code that ran the login shell in the IPC tests.
+    let old_contract = "impl Default for ProviderOptions {\n    fn default() -> Self {\n        Self { probe: Probe::LoginShell(ProbeOptions::from_app_env(PROBE_LIMIT)), cli_paths: BTreeMap::new(), check_cli: true }\n    }\n}\n";
+    assert_eq!(
+        login_shell_uses("cli_env/mod.rs", old_contract),
+        ["line 1: impl Default for ProviderOptions"]
+    );
+    let old_service =
+        "Self::start_with(factories, store, events, ProviderOptions::default()).await";
+    assert_eq!(
+        login_shell_uses("cli_env/service.rs", old_service),
+        ["line 1: ProviderOptions::default"]
+    );
+}
+
+#[test]
+fn the_login_shell_check_permits_the_entry_point_and_the_definitions_only() {
+    let entry = "state::start(&handle, cli_env::ProviderOptions::login_shell()).await;";
+    assert!(login_shell_uses("lib.rs", entry).is_empty());
+    assert_eq!(login_shell_uses("state.rs", entry), ["line 1: login_shell"]);
+    assert_eq!(
+        login_shell_uses("tests/ipc.rs", entry),
+        ["line 1: login_shell"]
+    );
+    // In test code of a permitted file: not permitted.
+    let test = "#[cfg(test)]\nmod tests {\n    fn t() { ProviderOptions::login_shell(); probe_login_shell(LIMIT); }\n}\n";
+    assert_eq!(
+        login_shell_uses("lib.rs", test),
+        ["line 3: login_shell", "line 3: probe_login_shell"]
+    );
+    let definition = "pub async fn probe_login_shell(limit: Duration) { probe_login_shell_with(&ProbeOptions::from_app_env(limit)).await }";
+    assert!(login_shell_uses("cli_env/probe.rs", definition).is_empty());
+    assert_eq!(
+        login_shell_uses("hub/mod.rs", definition),
+        ["line 1: probe_login_shell", "line 1: from_app_env"]
+    );
+    // A probe with options of its own: only in `cli_env/`.
+    let probe =
+        "let p = Probe::LoginShell(ProbeOptions { limit, shell_var: None, shell_env: vec![] });";
+    assert!(login_shell_uses("cli_env/service.rs", probe).is_empty());
+    assert_eq!(
+        login_shell_uses("tests/ipc.rs", probe),
+        ["line 1: Probe::LoginShell", "line 1: ProbeOptions {"]
+    );
+    // Comments, strings and longer names are not hits.
+    let quiet = "// ProviderOptions::login_shell()\nlet s = \"from_app_env\";\nprobe_login_shell_with(&o);\nlet a_login_shell_x = 1;\n";
+    assert!(login_shell_uses("state.rs", quiet).is_empty());
+}

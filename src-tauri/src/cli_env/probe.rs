@@ -35,16 +35,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::Instant;
 
 use super::{ProbeError, ProbeOptions, ProbeReport};
-use crate::process::platform::{self, ProcessIdentity};
+use crate::process::platform::{self, IdentityCheck, ProcessIdentity};
 use crate::process::stop::{Graceful, StopTarget, stop_tree};
 
 /// The most bytes of the environment between the markers. A larger output
@@ -60,7 +60,14 @@ const CHUNK: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// After a kill, the time that the probe waits for the shell to exit.
-const KILL_WAIT: Duration = Duration::from_secs(1);
+pub(super) const KILL_WAIT: Duration = Duration::from_secs(1);
+
+/// When the leader exited and another process keeps the output open, the
+/// time to wait for the rest of the output.
+pub(super) const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// The interval of the check that the leader still runs.
+pub(super) const LEADER_POLL: Duration = Duration::from_millis(100);
 
 /// Runs the login shell of the app and returns its environment.
 ///
@@ -102,8 +109,8 @@ pub async fn probe_login_shell_with(
             "the login-shell probe has the environment"
         ),
         // The exit of the shell before the stop procedure tells if another
-        // process ended it.
-        Err(error) => tracing::debug!(
+        // process ended it. The line holds no value of the environment.
+        Err(error) => tracing::warn!(
             elapsed_ms = started.elapsed().as_millis(),
             %error,
             pid = diag.pid,
@@ -114,6 +121,23 @@ pub async fn probe_login_shell_with(
         ),
     }
     result
+}
+
+/// The variable that turns the login-shell probe off, except for a probe
+/// with a `HOME` of its own. The test scripts set it, so that an integration
+/// test cannot run the rc files of the user.
+pub const NO_LOGIN_SHELL_VAR: &str = "AICHATROOMS_NO_LOGIN_SHELL";
+
+/// Tells if the probe must refuse to start: in a test build of the library,
+/// or with [`NO_LOGIN_SHELL_VAR`] set to `1`, a probe that gives the shell no
+/// `HOME` of its own would run the rc files of the user.
+fn refuses(test_build: bool, variable: Option<&std::ffi::OsStr>, options: &ProbeOptions) -> bool {
+    let off = test_build || variable.is_some_and(|value| value == "1");
+    let own_home = options
+        .shell_env
+        .iter()
+        .any(|(name, value)| name == "HOME" && !value.is_empty());
+    off && !own_home
 }
 
 /// Facts about one run for the log line of a failure. They hold no value of
@@ -132,18 +156,32 @@ async fn run_probe(
     started: Instant,
     diag: &mut Diagnostic,
 ) -> Result<(BTreeMap<OsString, OsString>, ProbeReport), ProbeError> {
+    if refuses(
+        cfg!(test),
+        std::env::var_os(NO_LOGIN_SHELL_VAR).as_deref(),
+        options,
+    ) {
+        return Err(ProbeError::Disabled);
+    }
     let shell = match options.shell_var.as_ref().filter(|shell| !shell.is_empty()) {
         Some(shell) => PathBuf::from(shell),
         None => platform::account_shell().ok_or(ProbeError::NoShell)?,
     };
+    // The shell starts through the watched launcher (`/bin/sh`), which cannot
+    // report a failed `exec` of the shell as a spawn error. Check it here.
+    if !shell.is_absolute() || !platform::is_executable_file(&shell) {
+        return Err(ProbeError::Spawn(format!(
+            "{}: not an executable file",
+            shell.display()
+        )));
+    }
     let deadline = started + options.limit;
     let marker = new_marker();
 
-    let mut command = Command::new(&shell);
+    let mut command = watched_command(&shell);
     command
         .args(["-l", "-i", "-c"])
         .arg(probe_command(&marker))
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         // stderr can hold values, for example with `set -x`. Discard it.
         .stderr(Stdio::null())
@@ -159,24 +197,28 @@ async fn run_probe(
         .spawn()
         .map_err(|error| ProbeError::Spawn(format!("{}: {error}", shell.display())))?;
     diag.pid = child.id().unwrap_or_default();
-    // `spawn` returns after the `exec`, so the shell already leads its own
-    // session and process group. The identity holds the start time, so that
-    // no signal reaches a later process with the same pid.
+    // With a `pre_exec` closure, `spawn` returns after the `exec`, so the
+    // launcher already leads its own session and group, and its `exec` of the
+    // shell keeps the pid and the start time. The code does not depend on
+    // it: `signal_group` checks the live group of the leader and refuses the
+    // group of the core. The identity holds the start time, so that no signal
+    // reaches a later process with the same pid.
     let leader = child
         .id()
         .and_then(platform::facts)
         .map(|facts| facts.identity());
     diag.leader_found = leader.is_some();
-    let Some(mut stdout) = child.stdout.take() else {
-        stop_shell(&mut child, leader).await;
-        return Err(ProbeError::Spawn("the shell has no stdout pipe".to_owned()));
+    let (Some(mut stdout), Some(watch)) = (child.stdout.take(), child.stdin.take()) else {
+        stop_child(&mut child, leader, None).await;
+        return Err(ProbeError::Spawn("the shell has no pipes".to_owned()));
     };
 
     let mut scanner = Scanner::new(marker.as_bytes(), MAX_OUTPUT);
-    let outcome = read_environment(&mut stdout, &mut scanner, deadline).await;
+    let outcome = read_environment(&mut stdout, &mut scanner, deadline, leader).await;
     diag.bytes_read = scanner.bytes_read;
     match outcome {
         Ok(vars) => {
+            release_watch(watch).await;
             reap_in_background(child, stdout);
             let report = ProbeReport {
                 shell,
@@ -186,32 +228,82 @@ async fn run_probe(
             Ok((vars, report))
         }
         Err(error) => {
-            diag.exit_before_stop = match child.try_wait() {
-                Ok(Some(status)) => describe(status),
-                Ok(None) => "running".to_owned(),
-                Err(error) => format!("unknown: {error}"),
+            // Read the state of the shell with no `wait`: a `wait` reaps it,
+            // and then the stop cannot find its group.
+            let exited = leader.map(|leader| platform::check(&leader) != IdentityCheck::Same);
+            let status = stop_child(&mut child, leader, Some(watch)).await;
+            diag.exit_before_stop = match (exited, status) {
+                (Some(true), Some(status)) => describe(status),
+                (Some(false), _) => "running".to_owned(),
+                _ => "unknown".to_owned(),
             };
-            stop_shell(&mut child, leader).await;
             Err(error)
         }
     }
 }
 
+/// The script of the watched launcher. It keeps its stdin (a pipe from the
+/// core) in a watcher in the background, then runs the program with stdin
+/// from `/dev/null`. The watcher exits when the core writes a line. When the
+/// core dies, the pipe gives end of file, and the watcher kills its process
+/// group, which is the group of the program (`docs/drivers.md`, "Process
+/// cleanup details (#18)": the pipe needs no pid). The watcher writes nothing
+/// to the output of the program.
+const WATCHED_LAUNCHER: &str = "exec 3<&0; (if read line <&3; then exit 0; fi; kill -KILL 0) >/dev/null 2>&1 & exec \"$@\" 3<&- </dev/null";
+
+/// A command that runs `program` through the watched launcher, with a piped
+/// stdin. The caller adds the arguments of the program, starts the command
+/// in a new group or session, and calls [`release_watch`] when the program
+/// may outlive the core.
+pub(super) fn watched_command(program: &Path) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(WATCHED_LAUNCHER)
+        .arg("sh")
+        .arg(program)
+        .stdin(Stdio::piped());
+    command
+}
+
+/// Tells the watcher of [`watched_command`] to exit with no kill. An error
+/// (the watcher is gone) is not a problem.
+pub(super) async fn release_watch(mut watch: ChildStdin) {
+    let _ = watch.write_all(b"done\n").await;
+    let _ = watch.flush().await;
+}
+
 /// Reads the stdout of the shell until the variables between the markers are
-/// complete, the output ends, or the deadline passes.
+/// complete, the output ends, or the deadline passes. When the shell exits
+/// and another process keeps the pipe open, the probe waits
+/// [`PIPE_GRACE`], not the full limit.
 async fn read_environment(
     stdout: &mut ChildStdout,
     scanner: &mut Scanner<'_>,
     deadline: Instant,
+    leader: Option<ProcessIdentity>,
 ) -> Result<BTreeMap<OsString, OsString>, ProbeError> {
     let mut chunk = vec![0_u8; CHUNK];
+    let mut exited_at: Option<Instant> = None;
     loop {
-        // A pipe that is always ready never lets `timeout_at` fire.
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        // A pipe that is always ready never lets a timer fire.
+        if now >= deadline {
             return Err(ProbeError::Timeout);
         }
-        let count = match tokio::time::timeout_at(deadline, stdout.read(&mut chunk)).await {
-            Err(_) => return Err(ProbeError::Timeout),
+        if exited_at.is_some_and(|at| now.duration_since(at) >= PIPE_GRACE) {
+            return Err(ProbeError::NoMarkers);
+        }
+        let wake = deadline.min(now + LEADER_POLL);
+        let count = match tokio::time::timeout_at(wake, stdout.read(&mut chunk)).await {
+            Err(_) => {
+                if exited_at.is_none()
+                    && leader.is_some_and(|leader| platform::check(&leader) != IdentityCheck::Same)
+                {
+                    exited_at = Some(Instant::now());
+                }
+                continue;
+            }
             Ok(Ok(0) | Err(_)) => return Err(ProbeError::NoMarkers),
             Ok(Ok(count)) => count,
         };
@@ -247,27 +339,42 @@ fn reap_in_background(mut child: Child, mut stdout: ChildStdout) {
     });
 }
 
-/// Stops the shell, its process group and its descendants with the one stop
-/// procedure of `process/`, so that a command that hangs in an rc file also
-/// stops, also when it runs in another process group. Then reaps the shell.
-async fn stop_shell(child: &mut Child, leader: Option<ProcessIdentity>) {
+/// Stops a child of [`watched_command`] that leads its own process group: its
+/// group and its descendants with the one stop procedure of `process/`, so
+/// that a command that hangs also stops when it runs in another group. Then
+/// it closes the watch pipe and reaps the child, and returns its exit status.
+///
+/// Call it before any `wait` of the child. A child that exited is a zombie
+/// until `wait`: `stop_tree` then finds no tree and refuses the group. The
+/// close of the watch pipe makes the watcher kill the rest of the group from
+/// inside it (`kill -KILL 0`): the watcher is a member, so the group ID cannot
+/// belong to another group.
+pub(super) async fn stop_child(
+    child: &mut Child,
+    leader: Option<ProcessIdentity>,
+    watch: Option<ChildStdin>,
+) -> Option<ExitStatus> {
     if let Some(leader) = leader {
-        // `new_session` made the group ID equal to the pid of the shell.
+        // The group ID is the pid of the leader (`new_session` or a new
+        // process group).
         let target = StopTarget {
             leader,
             pgid: leader.pid,
             recorded_descendants: Vec::new(),
         };
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || stop_tree(&target, Graceful::No)).await
-        {
-            tracing::warn!(%error, "the stop task of the probe shell failed");
+        let stop = tokio::task::spawn_blocking(move || stop_tree(&target, Graceful::No));
+        if let Err(error) = stop.await {
+            tracing::warn!(%error, "the stop task of a child failed");
         }
     }
-    // The shell is not reaped yet, so its pid is still its own. A shell that
+    drop(watch);
+    // The child is not reaped yet, so its pid is still its own. A child that
     // already exited is a zombie, and the kill has no effect.
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(KILL_WAIT, child.wait()).await;
+    tokio::time::timeout(KILL_WAIT, child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok)
 }
 
 /// The exit status as text for the log: `code N` or `signal N`.
@@ -582,6 +689,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// A probe that must fail: the error, and the log of the probe for the
+    /// failure text of the test (the exit of the shell before the stop).
+    pub(crate) async fn probe_err(options: &ProbeOptions) -> (ProbeError, String) {
+        let capture = capture_trace();
+        match probe_login_shell_with(options).await {
+            Ok((_, report)) => panic!("the probe did not fail: {report:?}"),
+            Err(error) => (error, capture.logs.text()),
+        }
+    }
+
     /// The real shells of the acceptance tests. macOS has both. A Linux
     /// machine can have no zsh: then only bash runs.
     pub(crate) fn shells() -> Vec<PathBuf> {
@@ -796,6 +913,7 @@ pub(crate) mod tests {
             "echo $! > \"$HOME/hung.pid\"\n",
             "wait\n",
         ));
+        let capture = capture_trace();
         let own_group = platform::facts(std::process::id()).unwrap().pgid;
         let own_session = platform::session_id(std::process::id()).unwrap();
         for shell in shells() {
@@ -827,7 +945,12 @@ pub(crate) mod tests {
 
             let result = probe.await.unwrap();
             let elapsed = begin.elapsed();
-            assert_eq!(result.unwrap_err(), ProbeError::Timeout, "{shell:?}");
+            assert_eq!(
+                result.unwrap_err(),
+                ProbeError::Timeout,
+                "{shell:?}\n{}",
+                capture.logs.text()
+            );
             assert!(
                 elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(5),
                 "{shell:?}: {elapsed:?}"
@@ -924,14 +1047,12 @@ pub(crate) mod tests {
     async fn a_shell_that_does_not_start_or_prints_no_markers_fails() {
         let home = RcHome::new("");
         let missing = home.path().join("no-such-shell");
-        let result =
-            probe_login_shell_with(&home.options(Some(&missing), Duration::from_secs(5))).await;
-        assert!(matches!(result, Err(ProbeError::Spawn(_))), "{result:?}");
+        let (error, log) = probe_err(&home.options(Some(&missing), Duration::from_secs(5))).await;
+        assert!(matches!(error, ProbeError::Spawn(_)), "{error:?}\n{log}");
 
         let quiet = write_script(home.path(), "quiet", "#!/bin/sh\necho junk\nexit 0\n");
-        let result =
-            probe_login_shell_with(&home.options(Some(&quiet), Duration::from_secs(10))).await;
-        assert_eq!(result.unwrap_err(), ProbeError::NoMarkers);
+        let (error, log) = probe_err(&home.options(Some(&quiet), Duration::from_secs(10))).await;
+        assert_eq!(error, ProbeError::NoMarkers, "{log}");
     }
 
     #[tokio::test]
@@ -939,10 +1060,9 @@ pub(crate) mod tests {
         let home = RcHome::new("");
         let endless = write_script(home.path(), "endless", "#!/bin/sh\nexec /usr/bin/yes\n");
         let begin = std::time::Instant::now();
-        let result =
-            probe_login_shell_with(&home.options(Some(&endless), Duration::from_secs(1))).await;
+        let (error, log) = probe_err(&home.options(Some(&endless), Duration::from_secs(1))).await;
         let elapsed = begin.elapsed();
-        assert_eq!(result.unwrap_err(), ProbeError::Timeout);
+        assert_eq!(error, ProbeError::Timeout, "{log}");
         assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
     }
 
@@ -955,10 +1075,129 @@ pub(crate) mod tests {
             "export AICHATROOMS_BIG\n",
         ));
         for shell in shells() {
-            let result =
-                probe_login_shell_with(&home.options(Some(&shell), Duration::from_secs(10))).await;
-            assert_eq!(result.unwrap_err(), ProbeError::NoMarkers, "{shell:?}");
+            let (error, log) =
+                probe_err(&home.options(Some(&shell), Duration::from_secs(10))).await;
+            assert_eq!(error, ProbeError::NoMarkers, "{shell:?}\n{log}");
         }
+    }
+
+    #[test]
+    fn the_guard_refuses_a_probe_with_no_home_of_its_own_in_tests_and_with_the_variable() {
+        let home = RcHome::new("");
+        let isolated = home.options(None, Duration::from_secs(1));
+        let mut shared = isolated.clone();
+        shared.shell_env.retain(|(name, _)| name != "HOME");
+        let mut empty_home = isolated.clone();
+        for (name, value) in &mut empty_home.shell_env {
+            if name == "HOME" {
+                *value = OsString::new();
+            }
+        }
+        let on = Some(std::ffi::OsStr::new("1"));
+        let other = Some(std::ffi::OsStr::new("0"));
+        // The app: no test build, no variable. Each probe runs.
+        assert!(!refuses(false, None, &shared));
+        assert!(!refuses(false, other, &shared));
+        // A test build or the variable: only a probe with its own HOME runs.
+        for (test_build, variable) in [(true, None), (false, on), (true, on)] {
+            assert!(refuses(test_build, variable, &shared));
+            assert!(refuses(test_build, variable, &empty_home));
+            assert!(!refuses(test_build, variable, &isolated));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_test_build_never_runs_a_shell_with_the_home_of_the_user() {
+        // A stand-in shell that records each start.
+        let home = RcHome::new("");
+        let record = home.path().join("started");
+        let shell = write_script(
+            home.path(),
+            "recording-shell",
+            &format!("#!/bin/sh\necho started >> '{}'\n", record.display()),
+        );
+        let mut options = home.options(Some(&shell), Duration::from_secs(5));
+        options.shell_env.retain(|(name, _)| name != "HOME");
+        let (error, log) = probe_err(&options).await;
+        assert_eq!(error, ProbeError::Disabled, "{log}");
+        assert!(!record.exists(), "the stand-in shell started");
+        // With a HOME of its own, the same shell starts.
+        let (error, log) = probe_err(&home.options(Some(&shell), Duration::from_secs(5))).await;
+        assert_eq!(error, ProbeError::NoMarkers, "{log}");
+        assert!(record.exists(), "the stand-in shell did not start");
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_exits_while_a_job_keeps_its_output_open_fails_fast() {
+        // The rc file starts a job that holds stdout, then the shell exits
+        // with no marker.
+        let home = RcHome::new(concat!(
+            "/bin/sleep 45 &\n",
+            "echo $! > \"$HOME/job.pid\"\n",
+            "exit 0\n",
+        ));
+        for shell in shells() {
+            let _ = std::fs::remove_file(home.path().join("job.pid"));
+            let mut started = Started::default();
+            let options = home.options(Some(&shell), Duration::from_secs(10));
+            let begin = std::time::Instant::now();
+            let probe = tokio::spawn(async move { probe_err(&options).await });
+            let job = started.record(home.wait_for_pid("job.pid").await);
+            let (error, log) = probe.await.unwrap();
+            let elapsed = begin.elapsed();
+            assert_eq!(error, ProbeError::NoMarkers, "{shell:?}\n{log}");
+            assert!(elapsed < Duration::from_secs(4), "{shell:?}: {elapsed:?}");
+            assert!(
+                is_gone(&job).await,
+                "{shell:?}: the job of the exited shell is alive"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_watched_launcher_kills_the_program_when_the_core_dies() {
+        // A stand-in core: a process that holds the write end of the pipe to
+        // the launcher. Its death closes the pipe, as the death of the core
+        // does.
+        let home = RcHome::new("");
+        let core_pid = home.path().join("core.pid");
+        let child_pid = home.path().join("child.pid");
+        let mut outer = Command::new("/bin/sh");
+        outer
+            .arg("-c")
+            .arg("/bin/sh -c \"$1\" | /bin/sh -c \"$2\" sh /bin/sh -c \"$3\"")
+            .arg("outer")
+            .arg(format!(
+                "echo $$ > '{}'; exec /bin/sleep 600",
+                core_pid.display()
+            ))
+            .arg(WATCHED_LAUNCHER)
+            .arg(format!(
+                "echo $$ > '{}'; exec /bin/sleep 600",
+                child_pid.display()
+            ))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        platform::new_process_group(&mut outer);
+        let mut outer = outer.spawn().unwrap();
+        let mut started = Started::default();
+        let core = started.record(home.wait_for_pid("core.pid").await);
+        let child = started.record(home.wait_for_pid("child.pid").await);
+        assert!(platform::signal(&core, Signal::Kill));
+        assert!(is_gone(&child).await, "the program outlived the core");
+        let _ = tokio::time::timeout(Duration::from_secs(3), outer.wait()).await;
+
+        // A released watch: the program stays when the pipe closes.
+        let mut command = watched_command(Path::new("/bin/sleep"));
+        command.arg("30").kill_on_drop(true);
+        platform::new_process_group(&mut command);
+        let mut kept = command.spawn().unwrap();
+        let identity = started.record(kept.id().unwrap());
+        release_watch(kept.stdin.take().unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(platform::check(&identity), IdentityCheck::Same);
+        stop_child(&mut kept, Some(identity), None).await;
+        assert!(is_gone(&identity).await);
     }
 
     #[tokio::test]
@@ -968,7 +1207,10 @@ pub(crate) mod tests {
         let capture = capture_trace();
         let shell = shells().remove(0);
         let options = home.options(Some(&shell), Duration::from_secs(10));
-        let (vars, report) = probe_login_shell_with(&options).await.unwrap();
+        let (vars, report) = match probe_login_shell_with(&options).await {
+            Ok(result) => result,
+            Err(error) => panic!("{error}\n{}", capture.logs.text()),
+        };
         assert_eq!(get(&vars, "AICHATROOMS_PROBE_SECRET"), Some(secret));
 
         // A failed probe logs too.

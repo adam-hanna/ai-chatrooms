@@ -796,7 +796,12 @@ fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
 
     let ready_rx = listen(&app, CORE_READY);
 
-    tauri::async_runtime::block_on(state::start_in(app.handle(), data_dir.path()));
+    tauri::async_runtime::block_on(state::start_in(
+        app.handle(),
+        data_dir.path(),
+        // No login shell in a test: an empty environment, no provider.
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    ));
 
     assert!(data_dir.path().join(store::DATABASE_FILE).is_file());
 
@@ -820,7 +825,12 @@ fn app_info_returns_a_startup_error_when_the_store_does_not_open() {
     // A regular file where the data directory must be. The store cannot create
     // its directory there.
     let blocker = tempfile::NamedTempFile::new().unwrap();
-    tauri::async_runtime::block_on(state::start_in(app.handle(), blocker.path()));
+    tauri::async_runtime::block_on(state::start_in(
+        app.handle(),
+        blocker.path(),
+        // No login shell in a test: an empty environment, no provider.
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    ));
 
     let error = invoke(&window, "app_info").unwrap_err();
     assert_eq!(error["kind"], "startup");
@@ -925,7 +935,12 @@ fn each_listed_command_is_registered_and_granted() {
     let app = app();
     let window = main_window(&app);
     let data_dir = tempfile::tempdir().unwrap();
-    tauri::async_runtime::block_on(state::start_in(app.handle(), data_dir.path()));
+    tauri::async_runtime::block_on(state::start_in(
+        app.handle(),
+        data_dir.path(),
+        // No login shell in a test: an empty environment, no provider.
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    ));
 
     // Each command runs with no arguments against a core in a temporary
     // directory, so it has no effect outside this test. A command with
