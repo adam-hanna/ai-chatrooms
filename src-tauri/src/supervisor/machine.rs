@@ -360,14 +360,20 @@ pub enum Effect {
 /// - The text has at most [`SAFE_ID_MAX_BYTES`] bytes.
 /// - Each character is an ASCII letter, a digit, `_`, `.` or `-` (the form of
 ///   each ID and tool name). A URL with a member token cannot pass.
-/// - No run of [`SECRET_HEX_RUN`] or more hex digits (either case) is in it.
-///   A member token is 32 random bytes as 64 hex characters (design 5.1), a
-///   turn marker and a child marker are 16 bytes as 32 hex characters, and a
-///   token hash is 64 hex characters: each is such a run. The code encodes no
-///   secret in another form. A UUID has runs of at most 12 hex digits, and a
-///   tool name or a tool call ID has no long run in practice, so the rule
-///   hides no normal ID. (A rule on base64 characters would hide long tool
-///   names such as `mcp__server__a_long_tool_name`.)
+/// - No run of [`SECRET_HEX_RUN`] or more hex digits (either case) is in it,
+///   at any place in the text. A member token is 32 random bytes as 64 hex
+///   characters (design 5.1), and a turn marker and a child marker are 16
+///   bytes as 32 hex characters: each is such a run. (A token hash is raw
+///   bytes and is never made into text.) A UUID has runs of at most 12 hex
+///   digits, and a tool name or a tool call ID has no long run in practice,
+///   so the rule hides no normal ID. (A rule on base64 characters would hide
+///   long tool names such as `mcp__server__a_long_tool_name`.)
+///
+/// The rule hides the accidental forms of a secret: a URL, a bare token, a
+/// token in a name, a marker. It does not hide a token that is split into
+/// short runs by `.`, `-` or `_`. That has no security impact: only an agent
+/// that knows the token can make such a text, and that agent can already use
+/// the token.
 pub struct SafeId<'a>(pub &'a str);
 
 /// The longest text that [`SafeId`] shows.
@@ -3052,8 +3058,9 @@ mod tests {
 
         /// Each form of a secret, with the text that must not appear: a bus
         /// URL with a token (PRD 9, PRD 12), a bare token in lower and upper
-        /// case, a token in a name, a turn marker, and an ID over the length
-        /// limit of `SafeId`.
+        /// case, a token at the end of a name and in the middle of a name
+        /// (so that the check covers each run, not only the last one), a turn
+        /// marker, and an ID over the length limit of `SafeId`.
         fn secret_forms() -> Vec<(String, String)> {
             let upper = HEX_TOKEN.to_uppercase();
             let marker = "a1b2c3d4".repeat(4);
@@ -3067,6 +3074,10 @@ mod tests {
                 (HEX_TOKEN.to_owned(), HEX_TOKEN.to_owned()),
                 (upper.clone(), upper),
                 (format!("mcp__room__{HEX_TOKEN}"), HEX_TOKEN.to_owned()),
+                (
+                    format!("mcp__room__{HEX_TOKEN}__send"),
+                    HEX_TOKEN.to_owned(),
+                ),
                 (marker.clone(), marker),
                 (long.clone(), long),
             ]
