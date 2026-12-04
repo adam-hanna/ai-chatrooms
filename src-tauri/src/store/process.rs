@@ -362,4 +362,103 @@ mod tests {
             Err(StoreError::Corrupt(_))
         ));
     }
+
+    #[tokio::test]
+    async fn record_ended_keeps_the_first_time_and_reason() {
+        let (_dir, _store, log) = open().await;
+        let id = log.record_spawning("member-1", "marker").await.unwrap();
+        log.record_ended(&id, EndReason::Exited).await.unwrap();
+        let read = |log: ProcessLog, id: String| async move {
+            let row: (Option<i64>, Option<String>) =
+                sqlx::query_as("SELECT ended_at, end_reason FROM child_processes WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&log.reader)
+                    .await
+                    .unwrap();
+            row
+        };
+        let first = read(log.clone(), id.clone()).await;
+        assert!(first.0.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        log.record_ended(&id, EndReason::Swept).await.unwrap();
+        assert_eq!(read(log.clone(), id.clone()).await, first);
+        assert_eq!(first.1.as_deref(), Some(EndReason::Exited.as_str()));
+    }
+
+    #[tokio::test]
+    async fn each_update_changes_only_its_own_row() {
+        let (_dir, _store, log) = open().await;
+        let first = log.record_spawning("member-1", "m1").await.unwrap();
+        let second = log.record_spawning("member-2", "m2").await.unwrap();
+        log.record_started(&first, 10, 10, 100, "/bin/a")
+            .await
+            .unwrap();
+        log.record_descendants(
+            &first,
+            &[ProcessIdentity {
+                pid: 11,
+                started_at_us: 101,
+            }],
+        )
+        .await
+        .unwrap();
+        let rows = log.open_children().await.unwrap();
+        assert_eq!(rows[1].id, second);
+        assert_eq!(
+            (
+                rows[1].pid,
+                rows[1].executable.as_deref(),
+                rows[1].descendants.len()
+            ),
+            (None, None, 0)
+        );
+        log.record_ended(&first, EndReason::Stopped).await.unwrap();
+        let open: Vec<String> = log
+            .open_children()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(open, vec![second]);
+    }
+
+    #[tokio::test]
+    async fn open_children_with_one_time_come_in_the_order_of_the_records() {
+        let (_dir, _store, log) = open().await;
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            ids.push(
+                log.record_spawning("owner", &format!("m{n}"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // The same record time for each row, so that only the order of the
+        // records decides.
+        sqlx::query("UPDATE child_processes SET recorded_at = 7")
+            .execute(&log.writer)
+            .await
+            .unwrap();
+        let open: Vec<String> = log
+            .open_children()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(open, ids);
+    }
+
+    #[tokio::test]
+    async fn last_heartbeat_reads_only_its_own_key() {
+        let (_dir, _store, log) = open().await;
+        sqlx::query("INSERT INTO app_meta (key, value) VALUES ('cli.path.fake', '42')")
+            .execute(&log.writer)
+            .await
+            .unwrap();
+        assert_eq!(log.last_heartbeat().await.unwrap(), None);
+        log.heartbeat(1_000).await.unwrap();
+        assert_eq!(log.last_heartbeat().await.unwrap(), Some(1_000));
+    }
 }
