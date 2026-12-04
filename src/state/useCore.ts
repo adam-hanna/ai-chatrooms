@@ -30,12 +30,31 @@ export const coreApi: CoreApi = {
  * Gives the state of the UI and the actions of the user. The hook listens to
  * the six events of the core first, then reads `app_info`, `list_providers`,
  * `list_rooms`, and the snapshot and the messages of the active room. After a
- * gap in `seq` it reads the missing messages (`createCoreController`). `api` is
- * read one time, at the first render.
+ * gap in `seq` it reads the missing messages (`createCoreController`). On
+ * `core://resync`, and when the window comes back to the front, it reads each
+ * snapshot again. `api` is read one time, at the first render.
  */
 export function useCore(api: CoreApi = coreApi): { state: UiState; actions: CoreActions } {
   const [controller] = useState(() => createCoreController(api));
   const state = useSyncExternalStore(controller.subscribe, controller.getState);
   useEffect(() => controller.start(), [controller]);
+
+  // A resync that the core could not send waits for the next event of the
+  // core, and a quiet room sends none. So read each snapshot again when the
+  // window comes back to the front (design 8.2). The controller coalesces
+  // the reads of a burst of such events.
+  useEffect(() => {
+    const again = () => {
+      if (document.visibilityState === "visible") {
+        void controller.resync();
+      }
+    };
+    document.addEventListener("visibilitychange", again);
+    window.addEventListener("focus", again);
+    return () => {
+      document.removeEventListener("visibilitychange", again);
+      window.removeEventListener("focus", again);
+    };
+  }, [controller]);
   return { state, actions: controller };
 }

@@ -23,21 +23,9 @@ export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
   };
 }
 
-/**
- * The fields of `MemberView` that PR #110 adds (`removed`). A spread adds them
- * with no excess-property error before #110, and gives the required field
- * after it. When #110 is in this branch, move `removed: false` into the
- * object below and delete this constant.
- */
-const LATER_MEMBER_FIELDS = { removed: false };
-
 /** The one factory of each `MemberView` in the tests. */
-export function member(
-  id: string,
-  change: Partial<MemberView> & { removed?: boolean } = {},
-): MemberView {
+export function member(id: string, change: Partial<MemberView> = {}): MemberView {
   return {
-    ...LATER_MEMBER_FIELDS,
     id,
     roomId: ROOM_ID,
     name: id,
@@ -51,6 +39,7 @@ export function member(
     error: null,
     route: "subscription",
     pendingDeliveries: 0,
+    removed: false,
     ...change,
   };
 }
