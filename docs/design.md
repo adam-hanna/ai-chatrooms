@@ -1127,6 +1127,13 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 `error.rs` gets these `ErrorKind` values for `CommandError`: `startup`, `database`, `io`, `internal` (scaffold), and `invalid` (a `HubError` that the user can correct), `not_found`, `unavailable` (an actor stopped).
 
+Rules of the commands (`commands/support.rs`):
+
+- A command that arrives while the core starts waits for the startup. After a failed startup it rejects with `startup` and the reason.
+- A database error of a store read (`StoreError::Database`, `StoreError::Corrupt`) rejects with `database` and a fixed text. The SQLite text can name a file, a table or a column, so only the log gets it. `HubError::Store` keeps its general text (section 5.3).
+- After `Store::close` (the exit of the app) a store read rejects with `unavailable`. A stopped hub or supervisor also gives `unavailable`.
+- The text of a `HubError` and of a `SupervisorError` goes to the UI as it is. A command logs an `invalid` or `not_found` rejection at debug level, and each other rejection as a warning. No log line holds a message body.
+
 ## 8. UI boundary
 
 **One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. Each type has `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]` and a name that is unique in the crate. `pnpm --dir <worktree> bindings` writes the files. CI fails when the committed files differ from the Rust types (`AGENTS.md`, "Generated files"). Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
@@ -1184,7 +1191,12 @@ type ProviderStatus = { id: string; displayName: string;
 | `post_message` | `{ roomId: string; draft: MessageDraft }` | `PostReceipt` |
 | `retry_member` | `{ memberId: string }` | `null` |
 
-Each command waits for the core and calls a plain function `<name>_with(core: &Core, ..)` with the same result, for example `create_room_with(&core, spec)`. A test with no Tauri runtime calls that function. Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages.
+Each command waits for the core and calls a plain function `<name>_with(core: &Core, ..)` with the same result, for example `create_room_with(&core, spec)`. A test with no Tauri runtime calls that function. Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages: `limit: null` and a limit above 200 give 200.
+
+- `get_room` and `read_messages` reject an unknown room with `not_found` (the text of `HubError::RoomNotFound`). `read_messages` does not return an empty list for it.
+- `get_room` returns each member of the room in the order in which they joined, also a removed member, so that the UI can show the name of each sender.
+- `post_message` sends `PostOrigin::Human { room }`. No argument names the sender.
+- `list_providers` with `refresh: false` returns `ProviderService::statuses` and runs nothing.
 
 | Event | Payload | Sent when |
 | --- | --- | --- |
@@ -1194,6 +1206,10 @@ Each command waits for the core and calls a plain function `<name>_with(core: &C
 | `message://appended` | `MessageView` | A message is committed, and again when one of its deliveries fails |
 | `member://activity` | `ActivityEvent` | A driver event of a turn |
 | `providers://changed` | `ProviderStatus[]` | A refresh ends |
+
+Each event has a command that returns the same state, except `member://activity`: `room://changed` has `list_rooms` and `get_room`, `member://changed` has `get_room`, `message://appended` has `read_messages`, and `providers://changed` has `list_providers`. `member://activity` is a live view. A lost activity event loses only live text, and `get_room` gives the state of each member. `tests/ipc.rs` checks that a snapshot and the later events give the state that the commands then read.
+
+`TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event, so `emit` only puts the event in a bounded queue (1024 events). One thread of the sink sends the events in the order of `emit`, so the events of each room keep their order. A full queue drops the event. A failed or panicked send is logged, and the thread sends the next event. The log holds the event name and never the payload, and repeated failures give a warning only at the counts 1, 2, 4, 8 and so on. The UI recovers a lost event as section 8.3 says.
 
 ```rust
 pub enum UiEvent {
