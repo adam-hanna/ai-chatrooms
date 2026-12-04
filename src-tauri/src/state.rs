@@ -260,11 +260,16 @@ impl Core {
         }
     }
 
-    /// A liveness token of this core, while the core runs (`None` after
-    /// [`Core::abort`]). A test gives it, or [`Core::weak_token`], to code that
-    /// starts tasks of the core, for example
+    /// A liveness token of this core. A test gives it, or
+    /// [`Core::weak_token`], to code that starts tasks of the core, for example
     /// `FakeControl::hold_core_token`. This works also for a core from
     /// `Core::start_with`, which shows no `CoreParts`.
+    ///
+    /// It gives `Some` while the core runs, and also while an `abort` waits or
+    /// after a cancelled `abort`, as long as a task still holds a token. It
+    /// gives `None` when a completed `abort` returned. A drop of a `Core` is
+    /// not an `abort`: the tasks of a core dropped with no `abort` stay alive,
+    /// and its weak token still gives a token while one of them holds one.
     pub fn token(&self) -> Option<CoreToken> {
         self.weak.upgrade()
     }

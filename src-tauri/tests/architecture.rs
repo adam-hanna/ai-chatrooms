@@ -13,14 +13,22 @@
 //!    quoted name or a schema prefix such as `main.`. A statement starts at
 //!    the start of the string, after `;`, or after the `)` of a `WITH` clause,
 //!    so prose such as "cannot insert into rooms" is not a hit.
+//!    To keep prose out, it also needs the word that SQL puts after the table
+//!    (`docs/design.md`, section 3.2, lists the forms and the known hits).
 //! 3. Platform-specific code occurs only in `process/platform.rs`: the keyword
 //!    `unsafe`, the words `target_os`, `target_family` and `target_vendor`, a
-//!    `cfg` with `unix` or `windows`, and the paths `os::unix` and
-//!    `os::windows`. The check reads only code: no comment and no string.
-//! 4. The test seams of `cli_env` (`ProviderOptions::for_fake_providers` and
-//!    `check_cli: false`) occur in `src/` only in `cli_env/` and in test code
-//!    (a file `tests.rs`, or after `#[cfg(test)]` in the file). The app thus
-//!    always runs the CLI checks.
+//!    `#[cfg]`, `#![cfg]`, `#[cfg_attr]`, `cfg!` or `cfg_select!` with `unix`
+//!    or `windows` up to its closing bracket, and the paths `os::unix`,
+//!    `os::windows`, `os::fd`, `os::macos`, `os::linux`, `os::darwin`,
+//!    `signal::unix` and `net::Unix..`. The check reads only code: no comment
+//!    and no string.
+//! 4. The test seams of `cli_env` (each use of the names `for_fake_providers`
+//!    and `check_cli`) occur in `src/` only in `cli_env/` and in test code: a
+//!    file `tests.rs` or in a directory `tests`, a file that starts with
+//!    `#![cfg(test)]`, the file of a test module (`#[cfg(test)] mod name;` at
+//!    the top level, and each module in such a file), and an item or block
+//!    with `#[cfg(test)]`, `#[cfg(all(test, ..))]` or an inner
+//!    `#![cfg(test)]`. The app thus always runs the CLI checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,17 +83,29 @@ static PLATFORM_CODE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The start of a `#[cfg(..)]`, `#![cfg(..)]`, `#[cfg_attr(..)]` or
 /// `cfg!(..)`. A call of a function `cfg(..)` is not one.
-static CFG_START: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"#\s*!?\s*\[\s*cfg(?:_attr)?\s*\(|\bcfg\s*!\s*\(").unwrap());
+static CFG_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"#\s*!?\s*\[\s*cfg(?:_attr)?\s*\(|\bcfg(?:_select)?\s*!\s*[(\[{]").unwrap()
+});
 
-/// An inner attribute `#![cfg(test)]`: the whole file is test code.
+/// An inner attribute `#![cfg(test)]`.
 static INNER_CFG_TEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap());
 
-/// `#[cfg(test)] mod name;`: a test module in a file of its own.
-static TEST_MODULE_FILE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;").unwrap()
+/// A file whose first inner attributes have `#![cfg(test)]`: the whole file
+/// is test code. An inner attribute can stand only at the start of a file or
+/// of a block, so a later one belongs to a block (see `test_regions`).
+static FILE_CFG_TEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A\s*(?:#\s*!\s*\[[^\]]*\]\s*)*#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap()
 });
+
+/// `mod name;` with its outer attributes: a module in a file of its own.
+static MODULE_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;").unwrap()
+});
+
+/// An outer `cfg` attribute and its condition.
+static CFG_CONDITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#\s*\[\s*cfg\s*\(([^\]]*)\)\s*\]").unwrap());
 
 /// `unix` or `windows` as a word.
 static UNIX_OR_WINDOWS: LazyLock<Regex> =
@@ -400,21 +420,58 @@ fn platform_code(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// Tells if the condition of a `cfg` holds only in tests: `test`, or
+/// `all(..)` / `any(..)` with `test` and no `not(test)`.
+fn is_test_condition(condition: &str) -> bool {
+    let condition: String = condition.split_whitespace().collect();
+    condition == "test"
+        || ((condition.starts_with("all(") || condition.starts_with("any("))
+            && condition.contains("test")
+            && !condition.contains("not(test"))
+}
+
+/// The brace depth of `code` at a byte offset.
+fn brace_depth(code: &str, offset: usize) -> usize {
+    code[..offset]
+        .bytes()
+        .fold(0usize, |depth, byte| match byte {
+            b'{' => depth + 1,
+            b'}' => depth.saturating_sub(1),
+            _ => depth,
+        })
+}
+
 /// The byte ranges of `code` that are test code: each item (a module, a
-/// function, a `use`) with an attribute `cfg(test)` or `cfg(all(test, ..))`.
+/// function, a `use`) with an attribute `cfg(test)` or `cfg(all(test, ..))`,
+/// and each block with an inner `#![cfg(test)]`.
 fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
     let mut regions = Vec::new();
+    // A block with an inner `#![cfg(test)]`, for example
+    // `mod tests { #![cfg(test)] .. }`: from its `{` to its `}`.
+    for inner in INNER_CFG_TEST.find_iter(code) {
+        let mut depth = 0usize;
+        let open = code[..inner.start()].bytes().rposition(|byte| match byte {
+            b'}' => {
+                depth += 1;
+                false
+            }
+            b'{' if depth == 0 => true,
+            b'{' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        });
+        if let Some(open) = open {
+            regions.push(open..close_of(code, open).unwrap_or(code.len()));
+        }
+    }
     for attribute in CFG_TEST_ATTRIBUTE.find_iter(code) {
         let open = attribute.end() - 1;
         let Some(close) = close_of(code, open) else {
             continue;
         };
-        let condition: String = code[open + 1..close - 1].split_whitespace().collect();
-        let is_test = condition == "test"
-            || ((condition.starts_with("all(") || condition.starts_with("any("))
-                && condition.contains("test")
-                && !condition.contains("not(test"));
-        if !is_test {
+        if !is_test_condition(&code[open + 1..close - 1]) {
             continue;
         }
         // The item ends at its block, or at `;` when it has no block. Search
@@ -448,30 +505,63 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Tells if a whole file is test code: a file `tests.rs`, a file in a
-/// directory `tests`, or a file with `#![cfg(test)]`.
+/// directory `tests`, or a file that starts with `#![cfg(test)]`.
 fn is_test_file(file: &str, code: &str) -> bool {
     file.split('/')
         .any(|part| part == "tests" || part == "tests.rs")
-        || INNER_CFG_TEST.is_match(code)
+        || FILE_CFG_TEST.is_match(code)
 }
 
-/// The files of the test modules that `#[cfg(test)] mod name;` declares:
-/// `name.rs` or `name/mod.rs` in the module directory of the declaring file.
+/// The module directory of a file: where the files of its `mod name;` are.
+fn module_dir(file: &str) -> String {
+    match file.rsplit_once('/') {
+        Some((parent, "mod.rs")) => format!("{parent}/"),
+        None if matches!(file, "lib.rs" | "main.rs" | "mod.rs") => String::new(),
+        _ => format!("{}/", file.trim_end_matches(".rs")),
+    }
+}
+
+/// The files of the test modules: `name.rs` or `name/mod.rs` for each
+/// `#[cfg(test)] mod name;` (also `cfg(all(test, ..))`) at the top level of a
+/// file, and then each module that such a file declares.
 fn test_module_files(files: &[(String, String)]) -> Vec<String> {
-    let mut found = Vec::new();
-    for (file, source) in files {
-        let code = lex(source).code;
-        let dir = match file.rsplit_once('/') {
-            Some((parent, "mod.rs")) => format!("{parent}/"),
-            None if matches!(file.as_str(), "lib.rs" | "main.rs" | "mod.rs") => String::new(),
-            _ => format!("{}/", file.trim_end_matches(".rs")),
-        };
-        for module in TEST_MODULE_FILE.captures_iter(&code) {
-            found.push(format!("{dir}{}.rs", &module[1]));
-            found.push(format!("{dir}{}/mod.rs", &module[1]));
+    let declarations: Vec<(String, Vec<(bool, String)>)> = files
+        .iter()
+        .map(|(file, source)| {
+            let code = lex(source).code;
+            let modules = MODULE_FILE
+                .captures_iter(&code)
+                .filter(|module| brace_depth(&code, module.get(0).map_or(0, |m| m.start())) == 0)
+                .map(|module| {
+                    let is_test = CFG_CONDITION
+                        .captures_iter(&module[1])
+                        .any(|cfg| is_test_condition(&cfg[1]));
+                    (is_test, module[2].to_owned())
+                })
+                .collect();
+            (file.clone(), modules)
+        })
+        .collect();
+    let mut found: Vec<String> = Vec::new();
+    loop {
+        let before = found.len();
+        for (file, modules) in &declarations {
+            let file_is_test = found.contains(file);
+            let dir = module_dir(file);
+            for (is_test, name) in modules {
+                if *is_test || file_is_test {
+                    for path in [format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")] {
+                        if !found.contains(&path) {
+                            found.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        if found.len() == before {
+            return found;
         }
     }
-    found
 }
 
 /// Rule 4: each use of a test seam outside test code. `file` is the path
@@ -726,6 +816,10 @@ fn the_platform_check_finds_each_form_of_platform_code() {
         "use tokio::signal::unix::{signal, SignalKind};",
         "let s = tokio::net::UnixStream::connect(p);",
         "use std::{fs, os::unix::ffi::OsStrExt};",
+        // Review round 2 of PR #96, P3-5.
+        "if cfg![unix] {}",
+        "if cfg!{windows} {}",
+        "cfg_select! { unix => { a() } _ => { b() } }",
     ];
     for hit in hits {
         assert_eq!(platform_code(hit).len(), 1, "{hit}");
@@ -771,6 +865,9 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         "let check_cli = false; ProviderOptions { check_cli, ..d }".to_owned(),
         format!("#[cfg(test)]\nuse x::Y;\nfn run() {{ {app} }}"),
         format!("#[cfg(not(test))]\nmod real {{ {app} }}"),
+        // Review round 2 of PR #96, P2-1: an inner `#![cfg(test)]` in a
+        // module does not make the rest of the file test code.
+        format!("fn run() {{ {app} }}\nmod tests {{ #![cfg(test)] fn t() {{}} }}"),
     ];
     for hit in &hits {
         assert!(!seam_uses("state.rs", hit).is_empty(), "{hit}");
@@ -783,6 +880,8 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         format!("#[cfg(test)]\nfn helper(x: [u8; 4]) {{ {app} }}"),
         // Review of PR #96, P3-7: an inner attribute.
         format!("#![cfg(test)]\nfn helper() {{ {app} }}"),
+        format!("//! A test file.\n#![allow(dead_code)]\n#![cfg(test)]\nfn helper() {{ {app} }}"),
+        format!("fn run() {{}}\nmod tests {{ #![cfg(test)] fn t() {{ {app} }} }}"),
         "// for_fake_providers".to_owned(),
         "\"check_cli: false\"".to_owned(),
     ];
@@ -832,12 +931,21 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
             "lib.rs".to_owned(),
             "#[cfg(test)]\nmod test_support;\n".to_owned(),
         ),
+        // Review round 2 of PR #96, P3-2.
+        (
+            "hub/mod.rs".to_owned(),
+            "mod inner { #[cfg(test)] mod nested; }\n#[cfg(all(test, feature = \"x\"))]\nmod gated;\n#[cfg(test)]\n#[allow(dead_code)]\nmod support;\n".to_owned(),
+        ),
+        ("hub/support.rs".to_owned(), "mod deeper;\n".to_owned()),
     ];
     let found = test_module_files(&files);
     for expected in [
         "supervisor/actor_tests.rs",
         "supervisor/actor/helpers.rs",
         "test_support.rs",
+        "hub/gated.rs",
+        "hub/support.rs",
+        "hub/support/deeper.rs",
     ] {
         assert!(
             found.iter().any(|file| file == expected),
@@ -845,6 +953,11 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
         );
     }
     assert!(!found.iter().any(|file| file.contains("real")), "{found:?}");
+    // A declaration in an inline module names another file: not read.
+    assert!(
+        !found.iter().any(|file| file.contains("nested")),
+        "{found:?}"
+    );
     assert!(
         !found.iter().any(|file| file.ends_with("/actor.rs")),
         "{found:?}"

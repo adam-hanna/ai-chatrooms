@@ -22,7 +22,8 @@
       "state": "idle",
       "error": null,
       "route": null,
-      "pendingDeliveries": 0
+      "pendingDeliveries": 0,
+      "removed": false
     },
     {
       "id": "m-impl",
@@ -37,7 +38,8 @@
       "state": "idle",
       "error": null,
       "route": "subscription",
-      "pendingDeliveries": 2
+      "pendingDeliveries": 2,
+      "removed": false
     },
     {
       "id": "m-reviewer",
@@ -52,7 +54,8 @@
       "state": "error",
       "error": { "kind": "login_needed", "message": "Log in to the fake CLI." },
       "route": null,
-      "pendingDeliveries": 1
+      "pendingDeliveries": 1,
+      "removed": false
     }
   ]
 }

@@ -30,10 +30,12 @@ use ai_chatrooms::commands::{self, AppInfo, READ_MESSAGES_LIMIT};
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
 use ai_chatrooms::events::{
-    CORE_READY, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED, MESSAGE_APPENDED, PROVIDERS_CHANGED,
-    ROOM_CHANGED, TauriSink, UiEvent,
+    CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED, MESSAGE_APPENDED,
+    PROVIDERS_CHANGED, ROOM_CHANGED, TauriSink, UiEvent,
 };
-use ai_chatrooms::hub::{HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin};
+use ai_chatrooms::hub::{
+    HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, SupervisorLink, spawn_hub,
+};
 use ai_chatrooms::model::{
     ActivityEvent, ActivityKind, Effort, InputId, LaunchEnv, MAX_DELIVERY_ATTEMPTS, Member,
     MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
@@ -652,18 +654,33 @@ async fn seed(writer: &mut HubWriter) {
         .unwrap();
 }
 
+/// The hub of a test core.
+enum HubMode {
+    /// A handle with no task behind it: each call returns "stopped".
+    Stopped,
+    /// A task that answers each command by hand.
+    Answer(HubAnswer),
+    /// The real hub actor (`spawn_hub`) on the seeded store.
+    Real,
+}
+
 /// A core with the seeded database. `None` for the hub or the supervisor
 /// gives a handle with no task behind it: each call returns "stopped".
 struct Harness {
     app: App<MockRuntime>,
     window: WebviewWindow<MockRuntime>,
     core: Arc<Core>,
-    writer: HubWriter,
+    /// The writer of the store. `None` when the real hub holds it.
+    writer: Option<HubWriter>,
     dir: TempDir,
 }
 
 impl Harness {
     fn new(hub: Option<HubAnswer>, supervisor: Option<SupervisorAnswer>) -> Self {
+        Self::with(hub.map_or(HubMode::Stopped, HubMode::Answer), supervisor)
+    }
+
+    fn with(hub: HubMode, supervisor: Option<SupervisorAnswer>) -> Self {
         let app = app();
         let window = main_window(&app);
         let (core, writer, dir) = build_core(&app, hub, supervisor);
@@ -677,6 +694,10 @@ impl Harness {
         }
     }
 
+    fn writer(&mut self) -> &mut HubWriter {
+        self.writer.as_mut().expect("the real hub holds the writer")
+    }
+
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, Value> {
         invoke_with(&self.window, cmd, args)
     }
@@ -688,9 +709,9 @@ impl Harness {
 
 fn build_core(
     app: &App<MockRuntime>,
-    hub: Option<HubAnswer>,
+    hub: HubMode,
     supervisor: Option<SupervisorAnswer>,
-) -> (Arc<Core>, HubWriter, TempDir) {
+) -> (Arc<Core>, Option<HubWriter>, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let events: Arc<dyn EventSink> = Arc::new(TauriSink::new(app.handle().clone()));
     let path = dir.path().join(store::DATABASE_FILE);
@@ -706,18 +727,24 @@ fn build_core(
             ProviderService::start_with(factories, store.clone(), Arc::clone(&events), options)
                 .await;
 
-        let (hub_handle, mut hub_rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
-        match hub {
-            Some(mut answer) => {
+        let (supervisors, mut supervisor_rx) = supervisor_channel();
+        let (hub_handle, writer) = match hub {
+            HubMode::Stopped => (HubHandle::channel(HUB_CHANNEL_CAPACITY).0, Some(writer)),
+            HubMode::Answer(mut answer) => {
+                let (handle, mut hub_rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
                 tauri::async_runtime::spawn(async move {
                     while let Some(command) = hub_rx.recv().await {
                         answer(command);
                     }
                 });
+                (handle, Some(writer))
             }
-            None => drop(hub_rx),
-        }
-        let (supervisors, mut supervisor_rx) = supervisor_channel();
+            HubMode::Real => {
+                let link: Arc<dyn SupervisorLink> = Arc::new(supervisors.clone());
+                let (handle, _task) = spawn_hub(writer, store.clone(), link, Arc::clone(&events));
+                (handle, None)
+            }
+        };
         match supervisor {
             Some(mut answer) => {
                 tauri::async_runtime::spawn(async move {
@@ -788,6 +815,9 @@ fn listen(app: &App<MockRuntime>, name: &str) -> mpsc::Receiver<Value> {
 // The scaffold: startup, ACL and registration.
 // ---------------------------------------------------------------------------
 
+/// `state::start_in` takes the provider options (#58): this test gives the
+/// options of the fake providers, so no login shell runs. The other tests use
+/// `build_core`.
 #[test]
 fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
     let app = app();
@@ -932,15 +962,10 @@ fn main_capability_grants_no_app_command() {
 
 #[test]
 fn each_listed_command_is_registered_and_granted() {
-    let app = app();
-    let window = main_window(&app);
-    let data_dir = tempfile::tempdir().unwrap();
-    tauri::async_runtime::block_on(state::start_in(
-        app.handle(),
-        data_dir.path(),
-        // No login shell in a test: an empty environment, no provider.
-        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
-    ));
+    // The core of `build_core` uses the options of the fake providers, so no
+    // login shell runs.
+    let harness = Harness::new(None, None);
+    let window = &harness.window;
 
     // Each command runs with no arguments against a core in a temporary
     // directory, so it has no effect outside this test. A command with
@@ -948,7 +973,7 @@ fn each_listed_command_is_registered_and_granted() {
     // own, for example with "room not found". Only a rejection by Tauri itself
     // shows a missing grant or a missing handler.
     for name in commands::COMMAND_NAMES {
-        if let Err(error) = invoke(&window, name) {
+        if let Err(error) = invoke(window, name) {
             assert!(
                 !is_tauri_rejection(name, &error),
                 "command {name} is not granted or not registered: {error}"
@@ -1028,7 +1053,7 @@ fn a_command_waits_until_the_core_is_ready() {
     // The core is still starting: no answer.
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 
-    let (core, _writer, _dir) = build_core(&app, None, None);
+    let (core, _writer, _dir) = build_core(&app, HubMode::Stopped, None);
     app.state::<CoreState>().set_ready(core);
     let rooms = rx.recv_timeout(LIMIT).unwrap().unwrap();
     assert_eq!(rooms, fixture("list_rooms"));
@@ -1060,6 +1085,7 @@ fn during_shutdown_each_command_gets_a_defined_error() {
     harness.block_on(harness.core.store().close());
 
     for name in [
+        "app_info",
         "list_rooms",
         "get_room",
         "read_messages",
@@ -1069,6 +1095,11 @@ fn during_shutdown_each_command_gets_a_defined_error() {
     ] {
         let error = harness.invoke(name, valid_args(name)).unwrap_err();
         assert_eq!(error_kind(&error), "unavailable", "{name}: {error}");
+        // A read of the closed store says why. A stopped actor keeps the
+        // text of its error.
+        if !["create_room", "post_message", "retry_member"].contains(&name) {
+            assert_eq!(error["message"], "the core is stopping", "{name}: {error}");
+        }
     }
     // The provider service holds its statuses in memory.
     assert!(
@@ -1089,20 +1120,26 @@ fn a_database_error_rejects_with_database_and_a_text_with_no_internals() {
         let mut connection = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        sqlx::query("ALTER TABLE rooms RENAME TO rooms_moved")
-            .execute(&mut connection)
-            .await
-            .unwrap();
+        for statement in [
+            "ALTER TABLE rooms RENAME TO rooms_moved",
+            "ALTER TABLE _sqlx_migrations RENAME TO migrations_moved",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
         connection.close().await.unwrap();
     });
     let dir = harness.dir.path().to_string_lossy().into_owned();
-    for name in ["list_rooms", "get_room", "read_messages"] {
+    for name in ["app_info", "list_rooms", "get_room", "read_messages"] {
         let error = harness.invoke(name, valid_args(name)).unwrap_err();
         assert_eq!(error_kind(&error), "database", "{name}: {error}");
         let message = error["message"].as_str().unwrap();
         assert!(!message.contains(&dir), "{name}: {message}");
         assert!(!message.contains("rooms"), "{name}: {message}");
         assert!(!message.contains("no such table"), "{name}: {message}");
+        assert!(!message.contains("migrations"), "{name}: {message}");
     }
 }
 
@@ -1197,7 +1234,7 @@ fn read_messages_after_a_seq_returns_only_the_later_messages() {
 fn read_messages_returns_at_most_the_limit_of_the_core() {
     let mut harness = Harness::new(None, None);
     let count = i64::from(READ_MESSAGES_LIMIT) + 5;
-    let writer = &mut harness.writer;
+    let writer = harness.writer();
     tauri::async_runtime::block_on(async {
         writer
             .create_room(
@@ -1675,20 +1712,16 @@ struct UiCache {
 }
 
 impl UiCache {
-    fn read(harness: &Harness) -> Self {
-        let rooms = harness.invoke("list_rooms", json!({})).unwrap();
-        let snapshot = harness
-            .invoke("get_room", json!({ "roomId": ROOM }))
-            .unwrap();
-        let messages = harness
-            .invoke(
-                "read_messages",
-                json!({ "roomId": ROOM, "afterSeq": null, "limit": null }),
-            )
-            .unwrap();
-        let providers = harness
-            .invoke("list_providers", json!({ "refresh": false }))
-            .unwrap();
+    fn read(window: &WebviewWindow<MockRuntime>) -> Self {
+        let rooms = invoke_with(window, "list_rooms", json!({})).unwrap();
+        let snapshot = invoke_with(window, "get_room", json!({ "roomId": ROOM })).unwrap();
+        let messages = invoke_with(
+            window,
+            "read_messages",
+            json!({ "roomId": ROOM, "afterSeq": null, "limit": null }),
+        )
+        .unwrap();
+        let providers = invoke_with(window, "list_providers", json!({ "refresh": false })).unwrap();
         Self {
             rooms: by_id(&rooms),
             members: by_id(&snapshot["members"]),
@@ -1731,6 +1764,16 @@ impl UiCache {
     }
 }
 
+/// The rooms of a cache with no `lastSeq`. `lastSeq` of a room summary is
+/// the value at the time of the read. No event keeps it current (design 8.2).
+fn without_last_seq(cache: &UiCache) -> BTreeMap<String, Value> {
+    let mut rooms = cache.rooms.clone();
+    for room in rooms.values_mut() {
+        room["lastSeq"] = Value::Null;
+    }
+    rooms
+}
+
 fn by_id(list: &Value) -> BTreeMap<String, Value> {
     list.as_array()
         .unwrap()
@@ -1757,7 +1800,7 @@ fn a_snapshot_and_the_later_events_give_the_state_that_the_commands_read() {
             let _ = tx.send((name.to_owned(), payload));
         });
     }
-    let mut cache = UiCache::read(&harness);
+    let mut cache = UiCache::read(&harness.window);
 
     // The test does what the hub does: it commits, then it emits the view
     // from the store.
@@ -1765,7 +1808,8 @@ fn a_snapshot_and_the_later_events_give_the_state_that_the_commands_read() {
     let impl_id = MemberId::from(IMPL);
     let sink = Arc::clone(harness.core.events());
     let store = harness.core.store().clone();
-    let writer = &mut harness.writer;
+    // A field borrow: the block below also reads `harness.core`.
+    let writer = harness.writer.as_mut().unwrap();
     let emitted = tauri::async_runtime::block_on(async {
         let mut emitted = 0;
         let message = new_message(
@@ -1844,7 +1888,7 @@ fn a_snapshot_and_the_later_events_give_the_state_that_the_commands_read() {
         let (name, payload) = events.recv_timeout(LIMIT).unwrap();
         cache.apply(&name, payload);
     }
-    assert_eq!(cache, UiCache::read(&harness));
+    assert_eq!(cache, UiCache::read(&harness.window));
     let failed: Vec<&Value> = cache
         .messages
         .iter()
@@ -1913,4 +1957,448 @@ fn the_typescript_check_rejects_json_that_does_not_match() {
         .is_ok()
     );
     assert!(check_ts(&json!({ "a": 1 }), &TsParser::parse("number[]"), "$").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Event loss: the lanes of the sink and `core://resync`.
+// ---------------------------------------------------------------------------
+
+/// Listens to each event of `names`. Gives each one as (name, payload), in
+/// the order in which the sink sent them.
+fn listen_all(app: &App<MockRuntime>, names: &[&'static str]) -> mpsc::Receiver<(String, Value)> {
+    let (tx, rx) = mpsc::channel();
+    for &name in names {
+        let tx = tx.clone();
+        app.listen_any(name, move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
+            let _ = tx.send((name.to_owned(), payload));
+        });
+    }
+    rx
+}
+
+/// A listener that stops the thread of the sink, as a webview that does not
+/// run the scripts of the events. Only `room://changed` with the room ID
+/// `gate` stops it.
+struct Gate {
+    inside: mpsc::Receiver<()>,
+    open: mpsc::Sender<()>,
+}
+
+const GATE_ROOM: &str = "gate";
+
+impl Gate {
+    fn install(app: &App<MockRuntime>) -> Self {
+        let (inside_tx, inside) = mpsc::channel();
+        let (open, open_rx) = mpsc::channel::<()>();
+        app.listen_any(ROOM_CHANGED, move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
+            if payload["id"] == GATE_ROOM {
+                let _ = inside_tx.send(());
+                let _ = open_rx.recv_timeout(LIMIT);
+            }
+        });
+        Self { inside, open }
+    }
+
+    /// Sends the gate event and returns when the thread of the sink waits in
+    /// it. Each later event waits in the queue.
+    fn close(&self, sink: &dyn EventSink) {
+        let room = RoomSummary {
+            id: RoomId::from(GATE_ROOM),
+            name: GATE_ROOM.into(),
+            brief: String::new(),
+            repo_path: None,
+            state: RoomState::Running,
+            last_seq: 0,
+            created_at: 0,
+        };
+        sink.emit(UiEvent::RoomChanged(room));
+        self.inside.recv_timeout(LIMIT).unwrap();
+    }
+
+    fn open(&self) {
+        self.open.send(()).unwrap();
+    }
+}
+
+/// A message view of `room` with this `seq`, from message 1 of the store.
+fn message_view(harness: &Harness, room: &str, seq: i64) -> UiEvent {
+    let mut rows = harness
+        .block_on(
+            harness
+                .core
+                .store()
+                .messages(&RoomId::from(ROOM), None, 1, None),
+        )
+        .unwrap();
+    let mut message = rows.remove(0);
+    message.room_id = RoomId::from(room);
+    message.seq = seq;
+    UiEvent::MessageAppended(MessageView::from_message(&message, Vec::new()))
+}
+
+fn activity_of(room: &str, text: &str) -> UiEvent {
+    UiEvent::Activity(ActivityEvent {
+        room_id: RoomId::from(room),
+        member_id: MemberId::from(IMPL),
+        turn_id: None,
+        kind: ActivityKind::Text,
+        text: Some(text.to_owned()),
+        tool: None,
+        ok: None,
+        stop: None,
+    })
+}
+
+#[test]
+fn a_full_state_queue_gives_one_resync_after_the_kept_events() {
+    let harness = Harness::new(None, None);
+    let gate = Gate::install(&harness.app);
+    let events = listen_all(&harness.app, &[MESSAGE_APPENDED, CORE_RESYNC]);
+    let sink = harness.core.events();
+    let views: Vec<UiEvent> = (1..=1100)
+        .map(|seq| message_view(&harness, ROOM, seq))
+        .collect();
+    let total = views.len();
+
+    gate.close(sink.as_ref());
+    for view in views {
+        sink.emit(view);
+    }
+    gate.open();
+
+    // The kept events arrive in order. Then one resync comes with the count
+    // of the lost events.
+    let mut seqs = Vec::new();
+    let resync = loop {
+        let (name, payload) = events.recv_timeout(LIMIT).unwrap();
+        if name == CORE_RESYNC {
+            break payload;
+        }
+        seqs.push(payload["seq"].as_i64().unwrap());
+    };
+    let kept = seqs.len();
+    assert!(kept > 0 && kept < total, "kept {kept} of {total}");
+    assert_eq!(seqs, (1..=kept as i64).collect::<Vec<_>>());
+    assert_ts(&resync, &event_payload_types()[CORE_RESYNC]);
+    assert_eq!(resync["lost"], json!(total - kept));
+
+    // The stall is over: the next event comes, and no second resync.
+    sink.emit(message_view(&harness, ROOM, total as i64 + 1));
+    let (name, payload) = events.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        (name.as_str(), payload["seq"].clone()),
+        (MESSAGE_APPENDED, json!(total + 1))
+    );
+    assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn activity_never_pushes_out_a_state_event_and_each_room_keeps_its_order() {
+    let harness = Harness::new(None, None);
+    let gate = Gate::install(&harness.app);
+    let events = listen_all(
+        &harness.app,
+        &[MESSAGE_APPENDED, MEMBER_ACTIVITY, CORE_RESYNC],
+    );
+    let sink = harness.core.events();
+    let rooms = [ROOM, "room-2"];
+    let count = 300;
+    let mut emitted = Vec::new();
+    for seq in 1..=count {
+        for room in rooms {
+            emitted.push(activity_of(room, &seq.to_string()));
+            emitted.push(message_view(&harness, room, seq));
+        }
+    }
+
+    gate.close(sink.as_ref());
+    for event in emitted {
+        sink.emit(event);
+    }
+    gate.open();
+
+    let mut seqs: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut texts: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    // The last emitted event is the message `count` of the last room.
+    loop {
+        let (name, payload) = events.recv_timeout(LIMIT).unwrap();
+        let room = payload["roomId"].as_str().unwrap_or_default().to_owned();
+        match name.as_str() {
+            MESSAGE_APPENDED => {
+                let seq = payload["seq"].as_i64().unwrap();
+                seqs.entry(room.clone()).or_default().push(seq);
+                if room == rooms[1] && seq == count {
+                    break;
+                }
+            }
+            MEMBER_ACTIVITY => {
+                let text = payload["text"].as_str().unwrap().parse().unwrap();
+                texts.entry(room).or_default().push(text);
+            }
+            other => panic!("unexpected event {other}: {payload}"),
+        }
+    }
+    // Each state event arrives, in order, in each room. No resync.
+    for room in rooms {
+        assert_eq!(seqs[room], (1..=count).collect::<Vec<_>>(), "{room}");
+    }
+    assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+    // Some activity is dropped. What arrives is the newest, in order.
+    let arrived: usize = texts.values().map(Vec::len).sum();
+    assert!(
+        arrived > 0 && arrived < rooms.len() * count as usize,
+        "{arrived}"
+    );
+    for room in rooms {
+        let texts = &texts[room];
+        let first = texts[0];
+        assert_eq!(*texts, (first..=count).collect::<Vec<_>>(), "{room}");
+    }
+}
+
+#[test]
+fn events_during_a_read_applied_after_the_snapshot_give_the_state_of_the_commands() {
+    // The real hub commits and emits while the UI reads in another thread.
+    // As the UI does (design 8.2), the test holds each event that arrives
+    // during the read and applies it after the snapshot.
+    let harness = Harness::with(HubMode::Real, None);
+    let events = listen_all(
+        &harness.app,
+        &[
+            ROOM_CHANGED,
+            MEMBER_CHANGED,
+            MESSAGE_APPENDED,
+            PROVIDERS_CHANGED,
+            CORE_RESYNC,
+        ],
+    );
+    let hub = harness.core.hub().clone();
+    let sink = Arc::clone(harness.core.events());
+    let impl_id = MemberId::from(IMPL);
+
+    for round in 0..8 {
+        let window = harness.window.clone();
+        let reader = std::thread::spawn(move || UiCache::read(&window));
+
+        // The human posts, the supervisor claims and retries, and the state of
+        // the member changes. Each delivery to `impl` fails after its third
+        // attempt, and the hub then sends its message again.
+        let draft = json!({ "to": ["impl"], "body": format!("Round {round}."), "kind": null, "replyTo": null });
+        harness
+            .invoke("post_message", json!({ "roomId": ROOM, "draft": draft }))
+            .unwrap();
+        harness.block_on(async {
+            let input = InputId::from(format!("input-{round}").as_str());
+            if hub
+                .claim_deliveries(impl_id.clone(), input.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                hub.finish_inputs(
+                    impl_id.clone(),
+                    vec![input],
+                    None,
+                    InputOutcome::Retry {
+                        count_attempt: true,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let state = if round % 2 == 0 {
+                MemberState::Running
+            } else {
+                MemberState::Idle
+            };
+            hub.set_member_status(impl_id.clone(), MemberStatus::new(state))
+                .await
+                .unwrap();
+        });
+
+        let mut cache = reader.join().unwrap();
+        // The hub sent each event of its commands before it answered. A last
+        // event of the test marks the end of this round. No core code sends
+        // it: the provider service sends `providers://changed` with the status
+        // of its one fake provider (its first `refresh` can arrive late), and
+        // the marker has an empty list. The marker is not applied.
+        sink.emit(UiEvent::ProvidersChanged(Vec::new()));
+        loop {
+            let (name, payload) = events.recv_timeout(LIMIT).unwrap();
+            if name == PROVIDERS_CHANGED && payload == json!([]) {
+                break;
+            }
+            cache.apply(&name, payload);
+        }
+        let read = UiCache::read(&harness.window);
+        assert_eq!(
+            without_last_seq(&cache),
+            without_last_seq(&read),
+            "round {round}"
+        );
+        assert_eq!(cache.members, read.members, "round {round}");
+        assert_eq!(cache.messages, read.messages, "round {round}");
+        assert_eq!(cache.providers, read.providers, "round {round}");
+    }
+    // The rounds failed deliveries, and the cache shows them.
+    let read = UiCache::read(&harness.window);
+    assert!(
+        read.messages
+            .iter()
+            .any(|message| message["failedFor"] == json!([IMPL]))
+    );
+}
+
+/// The UI of the consistency tests: it applies each event that arrives, and
+/// on `core://resync` it starts a new read of each snapshot (design 8.2).
+fn apply_until_quiet(
+    harness: &Harness,
+    cache: &mut UiCache,
+    events: &mpsc::Receiver<(String, Value)>,
+) -> usize {
+    let mut resyncs = 0;
+    while let Ok((name, payload)) = events.recv_timeout(Duration::from_millis(300)) {
+        if name == CORE_RESYNC {
+            resyncs += 1;
+            *cache = UiCache::read(&harness.window);
+        } else if name == ROOM_CHANGED && payload["id"] == GATE_ROOM {
+            // The event of the gate is not a room of the core.
+        } else {
+            cache.apply(&name, payload);
+        }
+    }
+    resyncs
+}
+
+const STATE_EVENTS: [&str; 5] = [
+    ROOM_CHANGED,
+    MEMBER_CHANGED,
+    MESSAGE_APPENDED,
+    PROVIDERS_CHANGED,
+    CORE_RESYNC,
+];
+
+/// The hub work of one step: the human posts, the supervisor claims and
+/// retries, and the state of the member changes.
+fn hub_step(harness: &Harness, step: usize) {
+    let draft =
+        json!({ "to": ["impl"], "body": format!("Step {step}."), "kind": null, "replyTo": null });
+    harness
+        .invoke("post_message", json!({ "roomId": ROOM, "draft": draft }))
+        .unwrap();
+    let hub = harness.core.hub().clone();
+    let impl_id = MemberId::from(IMPL);
+    harness.block_on(async {
+        let input = InputId::from(format!("input-{step}").as_str());
+        if hub
+            .claim_deliveries(impl_id.clone(), input.clone())
+            .await
+            .unwrap()
+            .is_some()
+        {
+            hub.finish_inputs(
+                impl_id.clone(),
+                vec![input],
+                None,
+                InputOutcome::Retry {
+                    count_attempt: true,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let state = if step.is_multiple_of(2) {
+            MemberState::Running
+        } else {
+            MemberState::Idle
+        };
+        hub.set_member_status(impl_id, MemberStatus::new(state))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn forced_interleavings_of_a_read_and_hub_commits_converge() {
+    // The gate holds the events of the hub until the test opens it. So the
+    // events of commits before and after the read arrive after the snapshot,
+    // as the hold rule of design 8.2 makes them.
+    let harness = Harness::with(HubMode::Real, None);
+    let gate = Gate::install(&harness.app);
+    let events = listen_all(&harness.app, &STATE_EVENTS);
+    let sink = Arc::clone(harness.core.events());
+    let mut step = 0;
+    // Each case: the hub steps before the read, then the hub steps after it.
+    for (before, after) in [(1, 0), (0, 1), (1, 1), (2, 2), (3, 0)] {
+        gate.close(sink.as_ref());
+        for _ in 0..before {
+            hub_step(&harness, step);
+            step += 1;
+        }
+        let mut cache = UiCache::read(&harness.window);
+        for _ in 0..after {
+            hub_step(&harness, step);
+            step += 1;
+        }
+        gate.open();
+        assert_eq!(apply_until_quiet(&harness, &mut cache, &events), 0);
+        let read = UiCache::read(&harness.window);
+        assert_eq!(
+            without_last_seq(&cache),
+            without_last_seq(&read),
+            "before {before}, after {after}"
+        );
+        assert_eq!(
+            cache.members, read.members,
+            "before {before}, after {after}"
+        );
+        assert_eq!(
+            cache.messages, read.messages,
+            "before {before}, after {after}"
+        );
+    }
+}
+
+#[test]
+fn the_real_hub_through_a_stall_a_resync_and_a_new_read_converges() {
+    let harness = Harness::with(HubMode::Real, None);
+    let gate = Gate::install(&harness.app);
+    let events = listen_all(&harness.app, &STATE_EVENTS);
+    let sink = Arc::clone(harness.core.events());
+    let mut cache = UiCache::read(&harness.window);
+
+    // The webview stops. Events of no value fill the state lane, so that the
+    // events of the hub are lost.
+    gate.close(sink.as_ref());
+    let statuses = harness.core.providers().statuses();
+    for _ in 0..2000 {
+        sink.emit(UiEvent::ProvidersChanged(statuses.clone()));
+    }
+    for step in 0..4 {
+        hub_step(&harness, step);
+    }
+    // Without the resync, the cache would stay old.
+    let stale = UiCache::read(&harness.window);
+    assert_ne!(cache.members, stale.members);
+    gate.open();
+
+    assert_eq!(apply_until_quiet(&harness, &mut cache, &events), 1);
+    let read = UiCache::read(&harness.window);
+    assert_eq!(without_last_seq(&cache), without_last_seq(&read));
+    assert_eq!(cache.members, read.members);
+    assert_eq!(cache.messages, read.messages);
+    assert_eq!(cache.providers, read.providers);
+}
+
+#[test]
+fn a_hub_command_after_the_store_closes_is_unavailable() {
+    let harness = Harness::with(HubMode::Real, None);
+    harness.block_on(harness.core.store().close());
+    let error = harness
+        .invoke("post_message", valid_args("post_message"))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "unavailable", "{error}");
+    assert_eq!(error["message"], "the core is stopping");
 }

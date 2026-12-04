@@ -1,8 +1,38 @@
+/*
+ * The styles of the app shell, the setup form and the room layout.
+ *
+ * The tokens on :root and the classes badge, badge-warning, muted, hint and
+ * field-error are for each feature. A feature that needs its own rules keeps
+ * them in its own CSS file beside its component and imports that file. The
+ * bundle has a strict content security policy: use CSS files, not inline
+ * style elements.
+ *
+ * The room-* classes are the layout of RoomView. No other component uses them
+ * (design 8.4).
+ */
+
 :root {
   --color-bg: #f7f7f8;
+  --color-surface: #ffffff;
+  --color-surface-muted: #eef0f3;
+  --color-border: #d4d7dd;
   --color-text: #1b1d22;
   --color-muted: #5b606b;
+  --color-accent: #2554c7;
+  --color-accent-text: #ffffff;
+  --color-focus: #2554c7;
   --color-error: #b42318;
+  --color-error-bg: #fef3f2;
+  --color-warning: #8a4b00;
+  --color-warning-bg: #fff6e0;
+  --color-warning-border: #e9b44c;
+
+  --radius: 6px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
 
   color-scheme: light dark;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -13,10 +43,32 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --color-bg: #16181d;
+    --color-surface: #1f2228;
+    --color-surface-muted: #2a2e36;
+    --color-border: #3a3f49;
     --color-text: #e6e7ea;
     --color-muted: #9da2ad;
+    --color-accent: #7b9cff;
+    --color-accent-text: #0d1020;
+    --color-focus: #9db5ff;
     --color-error: #f97066;
+    --color-error-bg: #3a1d1b;
+    --color-warning: #f5c26b;
+    --color-warning-bg: #352a12;
+    --color-warning-border: #8a6a24;
   }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
@@ -25,24 +77,383 @@ body {
   color: var(--color-text);
 }
 
-.shell {
-  padding: 32px;
+h1 {
+  font-size: 1.4rem;
+  margin: 0 0 var(--space-2);
 }
 
-.facts {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 4px 16px;
+h2 {
+  font-size: 1.1rem;
+  margin: 0 0 var(--space-3);
 }
 
-.facts dt {
+p {
+  margin: 0 0 var(--space-2);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+input,
+select,
+textarea {
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+textarea {
+  resize: vertical;
+}
+
+[aria-invalid="true"] {
+  border-color: var(--color-error);
+}
+
+button {
+  padding: var(--space-1) var(--space-3);
+  background: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+button.primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.muted,
+.hint {
   color: var(--color-muted);
 }
 
-.facts dd {
+.hint {
+  font-size: 0.87rem;
+  margin: var(--space-1) 0 0;
+}
+
+[role="alert"],
+.field-error {
+  color: var(--color-error);
+}
+
+.field-error {
+  font-size: 0.87rem;
+  margin: var(--space-1) 0 0;
+}
+
+.field-error p {
   margin: 0;
 }
 
-[role="alert"] {
+.badge {
+  display: inline-block;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.6;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.badge-warning {
+  background: var(--color-warning-bg);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+/* The shell. */
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.app-bar {
+  flex: none;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.app-name {
+  font-weight: 600;
+}
+
+.app-main {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.panel {
+  max-width: 640px;
+  margin: var(--space-6) auto;
+  padding: 0 var(--space-4);
+}
+
+/* The setup form. */
+
+.setup {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4);
+}
+
+.setup-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.card {
+  padding: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.card-header h2 {
+  margin: 0;
+}
+
+.field {
+  min-width: 0;
+  margin-bottom: var(--space-3);
+}
+
+.field label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+
+.agent {
+  margin-bottom: var(--space-3);
+}
+
+.agent legend {
+  padding: 0 var(--space-1);
+  font-weight: 600;
+}
+
+.agent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0 var(--space-4);
+}
+
+.field-wide {
+  grid-column: 1 / -1;
+}
+
+.agent-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.warning {
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  color: var(--color-text);
+}
+
+.warning p:last-child {
+  margin-bottom: 0;
+}
+
+.providers {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.provider {
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.provider:first-child {
+  border-top: 0;
+}
+
+.provider-name {
+  font-weight: 600;
+}
+
+.reasons {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-6);
   color: var(--color-error);
+}
+
+.error-summary,
+.submit-error,
+.notice-error {
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-error-bg);
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius);
+}
+
+.error-summary {
+  margin-bottom: var(--space-4);
+}
+
+.error-summary ul {
+  margin: 0;
+}
+
+.form-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.submit-error {
+  align-self: stretch;
+}
+
+/* The room: the timeline in the centre with the composer below, the members on the right. */
+
+.room {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas:
+    "header header"
+    "timeline members";
+  height: 100%;
+}
+
+.room-header {
+  grid-area: header;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.room-header h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* At most 4 lines (line-height 1.5); a longer brief scrolls. */
+.room-brief {
+  flex-basis: 100%;
+  max-height: 6em;
+  margin: 0;
+  overflow-y: auto;
+  color: var(--color-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.room-timeline {
+  grid-area: timeline;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The timeline slot: a fixed height, no scrolling. The Timeline scrolls itself. */
+.room-timeline-slot {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.room-composer {
+  flex: none;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-border);
+}
+
+.room-members {
+  grid-area: members;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-3) var(--space-4);
+  border-left: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.notice {
+  margin: var(--space-2) var(--space-4) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+}
+
+.room-members .notice {
+  margin: 0 0 var(--space-3);
+}
+
+/*
+ * A small window: the members go below the timeline. The room keeps the
+ * height of the window, so that each slot keeps a fixed height.
+ */
+@media (max-width: 720px) {
+  .room {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(160px, 1fr) fit-content(40%);
+    grid-template-areas:
+      "header"
+      "timeline"
+      "members";
+  }
+
+  .room-members {
+    border-left: 0;
+    border-top: 1px solid var(--color-border);
+  }
 }

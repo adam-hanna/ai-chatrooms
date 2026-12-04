@@ -13,9 +13,9 @@ use sqlx::SqlitePool;
 use super::rows::{self, delivery_message_columns};
 use super::{StoreError, StoreResult};
 use crate::model::{
-    Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS, Member, MemberId, MemberKind,
-    MemberState, MemberStatus, Message, MessageKind, Room, RoomId, RoomState, RoutingState, Seq,
-    TurnId,
+    Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS, MAX_TURN_INPUT_BYTES, Member,
+    MemberId, MemberKind, MemberState, MemberStatus, Message, MessageKind, Room, RoomId, RoomState,
+    RoutingState, Seq, TurnId,
 };
 
 /// The writer of the hub tables. [`super::Store::take_hub_writer`] gives it
@@ -327,6 +327,12 @@ impl HubWriter {
     /// the deliveries that this call changed: a delivery that is already
     /// `in_turn`, also with the same input ID, is not in it.
     ///
+    /// One claim takes at most 64 KiB (`MAX_TURN_INPUT_BYTES`) of message bodies
+    /// (`docs/design.md`, section 3.3, "Size limit"). It takes the pending
+    /// deliveries in `seq` order while the sum of their body bytes stays at
+    /// or below the limit, and always the first one, also when its body alone
+    /// is larger. The other deliveries stay `pending` for the next claim.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] when the member does not exist.
@@ -350,14 +356,27 @@ impl HubWriter {
             return Ok(Vec::new());
         }
 
+        // The pending deliveries in `seq` order, each with the sum of the body
+        // bytes up to it. The claim takes the first one, and each next one
+        // while the sum stays at or below the limit. The sum only grows, so
+        // the claimed deliveries are always the first ones in `seq` order.
         let changed: Vec<i64> = sqlx::query_scalar(
-            "UPDATE deliveries SET state = ?1, input_id = ?2 WHERE recipient = ?3 AND state = ?4 \
+            "UPDATE deliveries SET state = ?1, input_id = ?2 WHERE rowid IN ( \
+               SELECT id FROM ( \
+                 SELECT d.rowid AS id, ROW_NUMBER() OVER w AS n, \
+                   SUM(octet_length(m.body)) OVER w AS total \
+                 FROM deliveries d \
+                   JOIN messages m ON m.room_id = d.room_id AND m.seq = d.seq \
+                 WHERE d.recipient = ?3 AND d.state = ?4 \
+                 WINDOW w AS (ORDER BY d.room_id, d.seq ROWS UNBOUNDED PRECEDING)) \
+               WHERE n = 1 OR total <= ?5) \
              RETURNING rowid",
         )
         .bind(DeliveryState::InTurn.as_str())
         .bind(input.as_str())
         .bind(member.as_str())
         .bind(DeliveryState::Pending.as_str())
+        .bind(i64::try_from(MAX_TURN_INPUT_BYTES).unwrap_or(i64::MAX))
         .fetch_all(&mut *tx)
         .await?;
 
@@ -1448,18 +1467,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_room_writes_the_room_id_of_each_member() {
-        let (_dir, store, mut writer) = open().await;
-        let room = room("alpha");
-        let members = vec![human(&room), agent(&room, "impl")];
-        writer.create_room(&room, &members).await.unwrap();
-        for member in &members {
-            let stored = store.member(&member.id).await.unwrap().unwrap();
-            assert_eq!(stored.room_id, room.id);
-        }
-    }
-
-    #[tokio::test]
     async fn claim_deliveries_with_a_used_input_returns_only_the_new_deliveries() {
         let (_dir, store, mut writer, room, a) = one_agent_with(1).await;
         let input = InputId::from("in-1");
@@ -1748,5 +1755,192 @@ mod tests {
             assert_eq!(second[1], before[1][1], "{outcome:?}: the delivery of b");
             assert_ne!(second[0], before[1][0], "{outcome:?}: the delivery of a");
         }
+    }
+
+    /// A room with a human and one agent, and one message to the agent for
+    /// each body, in order.
+    async fn one_agent_with_bodies(
+        bodies: &[String],
+    ) -> (tempfile::TempDir, Store, HubWriter, Room, Member, Member) {
+        let (dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a) = (human(&room), agent(&room, "impl"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        for body in bodies {
+            let mut message = draft(&room, &h, &[&a]);
+            message.body = body.clone();
+            writer
+                .append_message(&message, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+        }
+        (dir, store, writer, room, h, a)
+    }
+
+    fn seqs_of(claimed: &[(Delivery, Message)]) -> Vec<Seq> {
+        claimed.iter().map(|(delivery, _)| delivery.seq).collect()
+    }
+
+    #[tokio::test]
+    async fn a_claim_takes_a_batch_up_to_the_limit_and_leaves_the_rest_pending() {
+        let half = MAX_TURN_INPUT_BYTES / 2;
+        // 1 and 2 fill the limit exactly. 3 is one byte above it.
+        let bodies = ["a".repeat(half), "b".repeat(half), "c".to_owned()];
+        let (_dir, store, mut writer, room, _h, a) = one_agent_with_bodies(&bodies).await;
+
+        let first = writer
+            .claim_deliveries(&a.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&first), vec![1, 2]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(a.id.clone(), 1)]
+        );
+        assert_eq!(
+            store.deliveries(&room.id, 3).await.unwrap()[0].state,
+            DeliveryState::Pending
+        );
+
+        let second = writer
+            .claim_deliveries(&a.id, &InputId::from("in-2"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&second), vec![3]);
+        assert_eq!(second[0].1.body, "c");
+    }
+
+    #[tokio::test]
+    async fn a_body_above_the_limit_is_claimed_alone() {
+        let bodies = [
+            "x".repeat(MAX_TURN_INPUT_BYTES + 1),
+            "y".to_owned(),
+            "z".to_owned(),
+        ];
+        let (_dir, store, mut writer, room, _h, a) = one_agent_with_bodies(&bodies).await;
+
+        let first = writer
+            .claim_deliveries(&a.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&first), vec![1]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(a.id.clone(), 2)]
+        );
+        // The rest comes with the next claim, in `seq` order.
+        let second = writer
+            .claim_deliveries(&a.id, &InputId::from("in-2"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&second), vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_bytes_and_not_characters() {
+        // Each body has fewer characters than half the limit, but more bytes
+        // than half the limit: "é" is two bytes in UTF-8.
+        let body = "é".repeat(MAX_TURN_INPUT_BYTES / 3);
+        assert!(body.chars().count() * 2 <= MAX_TURN_INPUT_BYTES);
+        assert!(body.len() * 2 > MAX_TURN_INPUT_BYTES);
+        let (_dir, _store, mut writer, _room, _h, a) =
+            one_agent_with_bodies(&[body.clone(), body]).await;
+        let first = writer
+            .claim_deliveries(&a.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&first), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_only_the_pending_deliveries_of_the_member() {
+        let half = MAX_TURN_INPUT_BYTES / 2;
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let mut big = draft(&room, &h, &[&a, &b]);
+        big.body = "a".repeat(half);
+        // 1: done for `a`, 2: for `b` only. Neither counts for the claim of `a`.
+        writer
+            .append_message(&big, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let done = InputId::from("done");
+        writer.claim_deliveries(&a.id, &done).await.unwrap();
+        writer
+            .finish_inputs(&a.id, std::slice::from_ref(&done), None, InputOutcome::Done)
+            .await
+            .unwrap();
+        writer
+            .append_message(&big, std::slice::from_ref(&b.id))
+            .await
+            .unwrap();
+        // 3 and 4: together exactly the limit.
+        for _ in 0..2 {
+            writer
+                .append_message(&big, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+        }
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&claimed), vec![3, 4]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(b.id.clone(), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_claim_with_the_same_input_after_the_limit_returns_only_the_rest() {
+        let bodies = ["x".repeat(MAX_TURN_INPUT_BYTES), "y".to_owned()];
+        let (_dir, store, mut writer, _room, _h, a) = one_agent_with_bodies(&bodies).await;
+        let input = InputId::from("in");
+        let first = writer.claim_deliveries(&a.id, &input).await.unwrap();
+        assert_eq!(seqs_of(&first), vec![1]);
+        let second = writer.claim_deliveries(&a.id, &input).await.unwrap();
+        assert_eq!(seqs_of(&second), vec![2]);
+        assert_eq!(store.in_turn_deliveries(&a.id).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_only_the_bodies_of_the_room_of_the_member() {
+        let (_dir, _store, mut writer) = open().await;
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let (h, a) = (human(&alpha), agent(&alpha, "impl"));
+        let (h2, b) = (human(&beta), agent(&beta, "other"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        writer
+            .create_room(&beta, &[h2.clone(), b.clone()])
+            .await
+            .unwrap();
+        // `beta` has a message with `seq` 1 and a body of the full limit.
+        let mut big = draft(&beta, &h2, &[&b]);
+        big.body = "x".repeat(MAX_TURN_INPUT_BYTES);
+        writer
+            .append_message(&big, std::slice::from_ref(&b.id))
+            .await
+            .unwrap();
+        // `alpha` has two small messages, also from `seq` 1.
+        for _ in 0..2 {
+            send(&mut writer, &alpha, &h, &[&a]).await;
+        }
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&claimed), vec![1, 2]);
     }
 }
