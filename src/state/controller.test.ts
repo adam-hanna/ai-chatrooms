@@ -1100,6 +1100,140 @@ describe("older pages (loadOlder)", () => {
     expect(cache[1]?.failedFor).toEqual(["impl"]);
   });
 
+  /** Answers one room read of a resync: the lists, the room, its page, and each read again. */
+  async function answerResync(
+    core: FakeCore,
+    page: MessageView[],
+    log: MessageView[],
+  ): Promise<number> {
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", page);
+    await flush();
+    // Answer each read again (`afterSeq` set); the page of a next room read waits.
+    let reads = 0;
+    for (;;) {
+      const index = core.calls("readMessages").findIndex((call) => call[1] !== null);
+      const call = core.calls("readMessages")[index];
+      if (call === undefined) {
+        return reads;
+      }
+      const [, afterSeq, limit] = call;
+      const from = afterSeq ?? 0;
+      core.resolveAt(
+        "readMessages",
+        index,
+        log.filter((item) => item.seq > from).slice(0, limit ?? 200),
+      );
+      reads += 1;
+      await flush();
+    }
+  }
+
+  test("loaded pages stay across two room reads in a row (a focus and visibilitychange)", async () => {
+    const log = messages(1, 9);
+    const { core, controller } = await started(messages(7, 9), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(4, 6));
+    await older;
+    // Two resyncs: one room read, then one more ("again").
+    const first = controller.resync();
+    const second = controller.resync();
+    expect(await answerResync(core, messages(7, 9), log)).toBe(1);
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(
+      messages(4, 9).map((item) => item.seq),
+    );
+    expect(await answerResync(core, messages(7, 9), log)).toBe(1);
+    await Promise.all([first, second]);
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(
+      messages(4, 9).map((item) => item.seq),
+    );
+  });
+
+  test("live messages after one loadOlder are not read again (review round 1 of PR #135, P2-1)", async () => {
+    const log = messages(1, 69);
+    const { core, controller } = await started(messages(7, 9), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(4, 6));
+    await older;
+    for (const batch of [
+      [10, 39],
+      [40, 49],
+      [50, 59],
+      [60, 69],
+    ] as const) {
+      for (let seq = batch[0]; seq <= batch[1]; seq += 1) {
+        core.emit(appended(message(seq)));
+      }
+      const resync = controller.resync();
+      // The page is the last 3 messages; the loaded pages (4 to 6) are far below it.
+      expect(await answerResync(core, messages(batch[1] - 2, batch[1]), log)).toBe(0);
+      await resync;
+      expect(controller.getState().room?.messages[0]?.seq).toBe(batch[1] - 2);
+    }
+  });
+
+  test("live messages between the loaded pages and the page stay as the bridge until the window passes the pages", async () => {
+    // readLimit 3, keepOlderPages 2: the window is the 6 messages before the page.
+    const log = messages(1, 17);
+    const { core, controller } = await started(messages(7, 9), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(4, 6));
+    await older;
+    const steps: [number, number, number[], number][] = [
+      // live messages up to, the page first, the cache after, the reads again
+      [11, 9, [4, 5, 6, 7, 8, 9, 10, 11], 2],
+      [14, 12, [6, 7, 8, 9, 10, 11, 12, 13, 14], 2],
+      [17, 15, [15, 16, 17], 0],
+    ];
+    let next = 10;
+    for (const [upTo, pageFirst, cache, reads] of steps) {
+      for (; next <= upTo; next += 1) {
+        core.emit(appended(message(next)));
+      }
+      const resync = controller.resync();
+      expect(await answerResync(core, messages(pageFirst, upTo), log)).toBe(reads);
+      await resync;
+      expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(cache);
+    }
+  });
+
+  test("the kept range ends at the first seq of the page in seq order, not at the first raw item", async () => {
+    const { core, controller } = await started(messages(7, 9), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(4, 6));
+    await older;
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    // A page in another order: its first seq is 7, not 9.
+    core.resolve("readMessages", [message(9), message(7), message(8)]);
+    await flush();
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 3, 3]]);
+    core.resolve("readMessages", messages(4, 6));
+    await resync;
+    expect(core.calls("readMessages")).toEqual([]);
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(
+      messages(4, 9).map((item) => item.seq),
+    );
+  });
+
+  test("a list_rooms result drops a cached room that it does not hold when the room is older", async () => {
+    const { core, controller } = await started();
+    core.emit(roomChanged(summary({ id: "room-2", name: "Two" })));
+    expect(controller.getState().rooms["room-2"]).toBeDefined();
+    // The list is read after the event: the core has no room-2 now.
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await resync;
+    expect(controller.getState().rooms["room-2"]).toBeUndefined();
+  });
+
   test("a resync keeps at most keepOlderPages pages of older messages, and reads only them again", async () => {
     // readLimit 3, keepOlderPages 2: at most 6 older messages stay.
     const { core, controller } = await started(messages(13, 15), 3);

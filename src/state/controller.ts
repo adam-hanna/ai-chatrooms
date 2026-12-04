@@ -164,11 +164,16 @@ export function createCoreController(
   /** Goes up at each snapshot of the room. A messages read of an older epoch is dropped. */
   let roomEpoch = 0;
   /**
-   * The first `seq` of the older messages that `loadOlder` put in the cache
-   * since the last snapshot, or `null`. Only these older messages stay across
-   * a snapshot: messages that came live are in the page of the snapshot.
+   * The range of `seq` of the older messages that `loadOlder` put in the cache
+   * and that are still in it, or `null` (design 8.3, "older pages"). Messages
+   * that came live are never in it. A snapshot keeps the cached messages from
+   * `max(from, pageFirst - keepOlderLimit)` up to its page only while that
+   * window still holds a message of this range; the live messages between
+   * the range and the page then stay as the bridge. When the page moves past
+   * the range (live messages), the window holds none of it, and the snapshot
+   * keeps nothing.
    */
-  let olderFrom: number | null = null;
+  let loaded: { from: number; to: number } | null = null;
   /**
    * The providers can come from `list_providers(false)` and from a refresh at
    * the same time. Each read takes a ticket, and an older result that arrives
@@ -406,16 +411,25 @@ export function createCoreController(
             // Keep the older pages that the user loaded, at most
             // `keepOlderLimit` messages before the page (design 8.3).
             const pageFirst = pageRun(messages, roomId)[0]?.seq;
-            const keepFrom =
-              olderFrom === null || pageFirst === undefined
+            const range = loaded;
+            const window =
+              range === null || pageFirst === undefined
                 ? null
-                : Math.max(olderFrom, pageFirst - keepOlderLimit);
+                : Math.max(range.from, pageFirst - keepOlderLimit);
+            const keepFrom =
+              range !== null && window !== null && window <= range.to ? window : null;
             if (applySnapshot(snapshot, messages, marks, keepFrom)) {
               const first = state.room?.messages[0]?.seq;
-              const kept = first !== undefined && pageFirst !== undefined && first < pageFirst;
-              olderFrom = kept ? first : null;
-              if (kept) {
+              if (
+                range !== null &&
+                first !== undefined &&
+                pageFirst !== undefined &&
+                first < pageFirst
+              ) {
+                loaded = { from: first, to: Math.min(range.to, pageFirst - 1) };
                 await refreshKept(roomId, first, pageFirst);
+              } else {
+                loaded = null;
               }
             }
           }),
@@ -584,7 +598,7 @@ export function createCoreController(
         if (now >= first) {
           throw new CoreError("internal", `The messages before #${first} are missing.`);
         }
-        olderFrom = now;
+        loaded = { from: now, to: loaded?.to ?? first - 1 };
       });
     }).finally(() => {
       readingOlder = null;
@@ -665,7 +679,7 @@ export function createCoreController(
             // The events of the new room that arrived during the call are held.
             // The gate gives them to the reducer after this snapshot.
             if (applySnapshot(snapshot, [], marks)) {
-              olderFrom = null;
+              loaded = null;
             }
             return snapshot;
           }),

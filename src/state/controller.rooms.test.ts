@@ -433,7 +433,6 @@ class HB {
     if (kind === undefined) return false;
     const index = Math.floor(this.next() * this.core.calls(kind).length);
     this.captured[kind].splice(index, 1);
-    if (kind === "createRoom") this.createdIds.splice(index, 1);
     this.core.rejectAt(kind, index, { kind: "unavailable", message: "busy" });
     return true;
   }
@@ -631,12 +630,12 @@ const MODES: [string, Mode][] = [
 ];
 /** 40 seeds in each mode, in groups of 10. Each group takes some 100 ms. */
 const GROUPS = MODES.flatMap(([name, mode]) =>
-  [1, 11, 21, 31].map((first) => [name, mode, first] as const),
+  [1, 11, 21, 31].map((first) => [name, first, mode] as const),
 );
 
 test.each(GROUPS)(
   "several rooms (%s), seeds %i to +9",
-  async (_, mode, firstSeed) => {
+  async (_, firstSeed, mode) => {
     for (let seed = firstSeed; seed < firstSeed + 10; seed += 1) {
       try {
         await run(seed, mode);

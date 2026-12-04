@@ -13,13 +13,16 @@
 //    `timers`. Such a wait is slow and fails at random under load (PR #87,
 //    review round 2). The fake core answers with promises, and `settle()` and
 //    `flushPromises()` drain them.
-// 3. Fake timers are allowed: they remove the clock. A test that installs
-//    them restores the real timers. `failOnConsoleErrors()` checks this at
-//    run time after each test (it restores them and fails the test). A test
-//    file that does not call it restores them in an `afterEach` or in a
-//    `finally` of each install.
+// 3. Fake timers are allowed: they remove the clock. `src/testSetup.ts` (the
+//    setup file of each test file) fails a test that leaves them on, at run
+//    time (`checkFakeTimers`, src/state/testTimers.ts).
+//
+// A test helper is a module that a test file or the setup file imports, and
+// that the app (from `src/main.tsx`) does not import. The rules find them by
+// the import graph, not by a name.
 
 import { describe, expect, test } from "vitest";
+import viteConfig from "../../vite.config.ts?raw";
 
 const sources = import.meta.glob<string>("/src/**/*.{ts,tsx}", {
   query: "?raw",
@@ -31,19 +34,69 @@ function isTest(path: string): boolean {
   return /\.test\.tsx?$/.test(path);
 }
 
-/**
- * A test helper: a module that the tests import and the app does not. It has
- * a name that starts with `test` or `fake`, or it imports Vitest or React
- * Testing Library.
- */
-function isHelper(path: string, text: string): boolean {
-  if (isTest(path) || path.startsWith("/src/bindings/")) {
-    return false;
+/** The setup files of Vitest, from `test.setupFiles` in vite.config.ts. */
+function setupFiles(config: string): string[] {
+  const list = /setupFiles:\s*\[([^\]]*)\]/.exec(config)?.[1] ?? "";
+  return [...list.matchAll(/["']([^"']+)["']/g)].map((match) => `/${match[1] ?? ""}`);
+}
+
+/** Joins a relative import to the path of the file that has it. */
+function joinPath(from: string, spec: string): string {
+  const parts = from.split("/").slice(0, -1);
+  for (const part of spec.split("/")) {
+    if (part === "..") {
+      parts.pop();
+    } else if (part !== ".") {
+      parts.push(part);
+    }
   }
-  return (
-    /\/(test|fake)[A-Za-z]*\.tsx?$/.test(path) ||
-    /from\s+["'](vitest|@testing-library\/[\w-]+)["']/.test(text)
-  );
+  return parts.join("/");
+}
+
+/** The files that a file imports with a relative path (also `import type` and `export … from`). */
+function importsOf(path: string, text: string, files: Record<string, string>): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"'?]+)["']/g)) {
+    const base = joinPath(path, match[1] ?? "");
+    const hit = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]
+      .map((ending) => base + ending)
+      .find((candidate) => candidate in files);
+    if (hit !== undefined) {
+      found.push(hit);
+    }
+  }
+  return found;
+}
+
+/** Each file that `starts` reach through relative imports, the starts included. */
+function reach(starts: string[], files: Record<string, string>): Set<string> {
+  const seen = new Set<string>();
+  const queue = starts.filter((path) => path in files);
+  while (queue.length > 0) {
+    const path = queue.pop() ?? "";
+    if (seen.has(path)) {
+      continue;
+    }
+    seen.add(path);
+    queue.push(...importsOf(path, files[path] ?? "", files));
+  }
+  return seen;
+}
+
+/**
+ * The test helpers: each module that a test file or a setup file reaches
+ * through relative imports, and that the app does not reach from `main.tsx`.
+ */
+function testHelpers(files: Record<string, string>, setup: string[]): Set<string> {
+  const app = reach(["/src/main.tsx"], files);
+  const roots = [...Object.keys(files).filter(isTest), ...setup];
+  const helpers = new Set<string>();
+  for (const path of reach(roots, files)) {
+    if (!isTest(path) && !app.has(path)) {
+      helpers.add(path);
+    }
+  }
+  return helpers;
 }
 
 /**
@@ -161,25 +214,12 @@ function clockWaits(text: string): string[] {
     ...(body.match(
       /[=:,(]\s*(globalThis\.|window\.)?(setTimeout|setInterval|requestAnimationFrame)\b(?!\s*\()/g,
     ) ?? []),
+    // An alias by destructuring: `const { setTimeout: later } = globalThis`.
+    ...(body.match(/\{[^}]*\b(setTimeout|setInterval|requestAnimationFrame)\s*:/g) ?? []),
     // The timers of Node, for example `setTimeout` of "node:timers/promises".
     ...(text.match(/from\s+["'](node:)?timers(\/promises)?["']/g) ?? []),
   ];
   return [...new Set(found.map((item) => item.replace(/\s+/g, "")))];
-}
-
-/** `true` when each install of fake timers has a restore of the real timers. */
-function restoresRealTimers(text: string): boolean {
-  const body = code(text);
-  const installs = body.match(/\buseFakeTimers\s*\(/g)?.length ?? 0;
-  if (installs === 0 || callsFailOnConsoleErrors(text)) {
-    // `failOnConsoleErrors()` checks the restore at run time.
-    return true;
-  }
-  if (/afterEach\(\s*(async\s*)?\(\)\s*=>\s*(\{[^}]*)?\b(vi\.)?useRealTimers\(\)/.test(body)) {
-    return true;
-  }
-  const finallies = body.match(/finally\s*\{[^}]*\buseRealTimers\(\)/g)?.length ?? 0;
-  return finallies >= installs;
 }
 
 describe("the rules", () => {
@@ -193,7 +233,7 @@ describe("the rules", () => {
     expect(
       clockWaits('const pattern = "src/*";\nawait sleep(20);\nconst x = 1; /* end */'),
     ).toEqual(["sleep("]);
-    expect(clockWaits("const re = /\\/\\*/;\nawait sleep(5);\n// */")).toEqual(["sleep("]);
+    expect(clockWaits("const re = /[/*]/;\nawait sleep(5);\n// */")).toEqual(["sleep("]);
     expect(clockWaits(`const text = \`a $${"{"}await sleep(1)} b\`;`)).toEqual(["sleep("]);
   });
 
@@ -212,6 +252,7 @@ describe("the rules", () => {
       "await sleep(5);",
       "await delay(5);",
       "const later = globalThis.setTimeout; later(r, 20);",
+      "const { setTimeout: later } = globalThis; await new Promise((r) => later(r, 20));",
       'import { setTimeout as pause } from "node:timers/promises";',
     ];
     for (const wait of waits) {
@@ -226,45 +267,38 @@ describe("the rules", () => {
     expect(clockWaits("// a comment about waitFor(...)")).toEqual([]);
   });
 
-  test("a file with fake timers and no failOnConsoleErrors() restores them in an accepted form", () => {
-    const install = "test('a', () => { vi.useFakeTimers(); });";
-    expect(restoresRealTimers(install)).toBe(false);
-    expect(restoresRealTimers(`afterEach(() => {\n  vi.useRealTimers();\n});\n${install}`)).toBe(
-      true,
-    );
-    expect(restoresRealTimers(`afterEach(() => vi.useRealTimers());\n${install}`)).toBe(true);
-    expect(
-      restoresRealTimers(`afterEach(async () => {\n  vi.useRealTimers();\n});\n${install}`),
-    ).toBe(true);
-    expect(
-      restoresRealTimers(
-        "test('a', () => {\n  vi.useFakeTimers({ toFake: ['Date'] });\n  try {\n    x();\n  } finally {\n    vi.useRealTimers();\n  }\n});",
-      ),
-    ).toBe(true);
-    expect(
-      restoresRealTimers(
-        "test('a', () => { vi.useFakeTimers(); try {} finally { vi.useRealTimers(); } });\ntest('b', () => { vi.useFakeTimers(); });",
-      ),
-    ).toBe(false);
-    expect(restoresRealTimers(`failOnConsoleErrors();\n${install}`)).toBe(true);
-    expect(restoresRealTimers("no timers here")).toBe(true);
+  test("a helper is found by the import graph, whatever its name (review round 1 of PR #135, P2-2)", () => {
+    const files: Record<string, string> = {
+      "/src/main.tsx": 'import { App } from "./App";',
+      "/src/App.tsx": 'import { run } from "./state/controller";',
+      "/src/state/controller.ts": 'import type { X } from "./types";',
+      "/src/state/types.ts": "",
+      "/src/zz/pause.ts":
+        "export const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));",
+      "/src/zz/more.ts": 'export * from "./pause";',
+      "/src/zz/pause.test.ts":
+        'import { pause } from "./more";\nimport { run } from "../state/controller";',
+      "/src/setup.ts": 'import "./zz/setupOnly";',
+      "/src/zz/setupOnly.ts": "",
+    };
+    expect([...testHelpers(files, ["/src/setup.ts"])].sort()).toEqual([
+      "/src/setup.ts",
+      "/src/zz/more.ts",
+      "/src/zz/pause.ts",
+      "/src/zz/setupOnly.ts",
+    ]);
+    expect(clockWaits(files["/src/zz/pause.ts"] ?? "")).toEqual(["setTimeout("]);
   });
 
-  test("a helper is found by its name or by its imports", () => {
-    expect(isHelper("/src/features/timeline/testLayout.ts", "")).toBe(true);
-    expect(isHelper("/src/state/fakeCore.ts", "")).toBe(true);
-    expect(isHelper("/src/zz/pause.ts", 'import { vi } from "vitest";')).toBe(true);
-    expect(isHelper("/src/zz/wait.ts", 'import { act } from "@testing-library/react";')).toBe(true);
-    expect(isHelper("/src/state/controller.ts", 'import { x } from "./gate";')).toBe(false);
-    expect(isHelper("/src/state/testing.test.ts", "")).toBe(false);
+  test("the setup files come from vite.config.ts", () => {
+    expect(setupFiles(viteConfig)).toEqual(["/src/testSetup.ts"]);
   });
 });
 
 describe("the test files and the test helpers of the UI", () => {
   const tests = Object.entries(sources).filter(([path]) => isTest(path));
-  const scanned = Object.entries(sources).filter(
-    ([path, text]) => isTest(path) || isHelper(path, text),
-  );
+  const helpers = testHelpers(sources, setupFiles(viteConfig));
+  const scanned = Object.entries(sources).filter(([path]) => isTest(path) || helpers.has(path));
 
   test("the glob finds the test files and the helpers", () => {
     const paths = scanned.map(([path]) => path);
@@ -275,6 +309,8 @@ describe("the test files and the test helpers of the UI", () => {
       "/src/state/testingDom.ts",
       "/src/state/fakeCore.ts",
       "/src/features/room/testDoubles.tsx",
+      "/src/state/testTimers.ts",
+      "/src/testSetup.ts",
     ]) {
       expect(paths).toContain(helper);
     }
@@ -292,10 +328,5 @@ describe("the test files and the test helpers of the UI", () => {
       .map(([path, text]) => [path, clockWaits(text)] as const)
       .filter(([, waits]) => waits.length > 0);
     expect(waiting).toEqual([]);
-  });
-
-  test("each test file that installs fake timers restores the real timers", () => {
-    const leaking = tests.filter(([, text]) => !restoresRealTimers(text)).map(([path]) => path);
-    expect(leaking).toEqual([]);
   });
 });

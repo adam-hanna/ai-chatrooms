@@ -55,14 +55,6 @@ export function failOnConsoleErrors(): void {
     for (const spy of spies) {
       spy.mockRestore();
     }
-    // A test that installs fake timers restores them (in an `afterEach` of
-    // its `describe`, or in a `finally`). Those hooks run before this one, so
-    // fake timers here leak into the next test: restore them and fail.
-    const leaked = vi.isFakeTimers();
-    if (leaked) {
-      vi.useRealTimers();
-    }
     expect(messages, "console.error or console.warn during the test").toEqual([]);
-    expect(leaked, "the test left fake timers on: call vi.useRealTimers()").toBe(false);
   });
 }
