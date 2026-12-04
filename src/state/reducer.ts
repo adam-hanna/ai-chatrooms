@@ -1,0 +1,330 @@
+// The state of the UI (docs/design.md, section 8.3).
+//
+// The UI holds no source of truth. This reducer builds a cache from the
+// snapshots and the events of the core. It is pure: it imports no React and no
+// Tauri code at run time, and it never computes the state of a member or a room.
+//
+// "Listen first, then read": the controller (controller.ts) listens to the
+// events before it reads, holds back the events that arrive during a read, and
+// gives them to the reducer after the result of the read. The reducer also accepts an event
+// that arrives before the first snapshot. It keeps the parts that need no room
+// and ignores the parts of a room that it does not show.
+
+import type { ActivityEvent } from "../bindings/ActivityEvent";
+import type { AppInfo } from "../bindings/AppInfo";
+import type { MemberView } from "../bindings/MemberView";
+import type { MessageView } from "../bindings/MessageView";
+import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomSnapshot } from "../bindings/RoomSnapshot";
+import type { RoomSummary } from "../bindings/RoomSummary";
+import type { CoreError } from "../core/errors";
+import type { CoreEvent } from "../core/events";
+
+/** The live activity of one member: the text and the tool of its current turn. */
+export type MemberActivity = { turnId: string | null; text: string; tool: string | null };
+
+/** The cache of the room that the UI shows. */
+export type RoomCache = {
+  members: Record<string, MemberView>;
+  /** In `seq` order, with no gap and no duplicate. */
+  messages: MessageView[];
+  activity: Record<string, MemberActivity>;
+  /** A gap in `seq` was seen. The hook reads the messages again. */
+  stale: boolean;
+};
+
+/** The reads of the core that the hook does. Each one has its own error. */
+export type ReadName = "providers" | "rooms" | "room" | "messages";
+
+export type UiState = {
+  core:
+    | { state: "starting" }
+    | { state: "ready"; info: AppInfo }
+    | { state: "failed"; error: CoreError };
+  providers: ProviderStatus[];
+  rooms: Record<string, RoomSummary>;
+  /** `true` after the first `list_rooms` result. Before it, the UI does not know if a room exists. */
+  roomsLoaded: boolean;
+  activeRoomId: string | null;
+  /** The cache of the room `activeRoomId`. `null` until its snapshot arrives. */
+  room: RoomCache | null;
+  /** The last error of each read. A read that succeeds clears its error. */
+  readErrors: Record<ReadName, CoreError | null>;
+};
+
+export type Action =
+  | { type: "snapshot"; snapshot: RoomSnapshot; messages: MessageView[] }
+  | { type: "event"; event: CoreEvent }
+  | { type: "rooms"; rooms: RoomSummary[] }
+  | { type: "providers"; providers: ProviderStatus[] }
+  | { type: "core"; core: UiState["core"] }
+  /**
+   * One page of `read_messages` after a gap: merge it into the cache.
+   * `complete: false` means that more messages can follow this page, so
+   * `stale` stays set until the last page.
+   */
+  | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }
+  /** A read starts. It clears the last error of that read. */
+  | { type: "reading"; read: ReadName }
+  | { type: "readFailed"; read: ReadName; error: CoreError };
+
+/** The live text of a member is cut to this count of characters. The newest text stays. */
+export const ACTIVITY_TEXT_LIMIT = 4000;
+
+export const initialState: UiState = {
+  core: { state: "starting" },
+  providers: [],
+  rooms: {},
+  roomsLoaded: false,
+  activeRoomId: null,
+  room: null,
+  readErrors: { providers: null, rooms: null, room: null, messages: null },
+};
+
+export function reduce(state: UiState, action: Action): UiState {
+  switch (action.type) {
+    case "core":
+      return { ...state, core: action.core };
+    case "providers":
+      return { ...withReadError(state, "providers", null), providers: action.providers };
+    case "rooms":
+      return reduceRooms(state, action.rooms);
+    case "snapshot":
+      return reduceSnapshot(state, action.snapshot, action.messages);
+    case "messages":
+      return reduceMessages(state, action.roomId, action.messages, action.complete);
+    case "reading":
+      return withReadError(state, action.read, null);
+    case "readFailed":
+      return withReadError(state, action.read, action.error);
+    case "event":
+      return reduceEvent(state, action.event);
+  }
+}
+
+function withReadError(state: UiState, read: ReadName, error: CoreError | null): UiState {
+  if (state.readErrors[read] === error) {
+    return state;
+  }
+  return { ...state, readErrors: { ...state.readErrors, [read]: error } };
+}
+
+function reduceRooms(state: UiState, list: RoomSummary[]): UiState {
+  const rooms: Record<string, RoomSummary> = {};
+  for (const room of list) {
+    rooms[room.id] = room;
+  }
+  // M1 shows one room: the first room of `list_rooms` (design 8.3).
+  const activeRoomId = state.activeRoomId ?? list[0]?.id ?? null;
+  return {
+    ...withReadError(state, "rooms", null),
+    rooms,
+    roomsLoaded: true,
+    activeRoomId,
+    room: activeRoomId === state.activeRoomId ? state.room : null,
+  };
+}
+
+function reduceSnapshot(state: UiState, snapshot: RoomSnapshot, list: MessageView[]): UiState {
+  const roomId = snapshot.room.id;
+  const members: Record<string, MemberView> = {};
+  for (const member of snapshot.members) {
+    members[member.id] = member;
+  }
+  // A new snapshot of the same room keeps the live activity of its members.
+  const previous = state.activeRoomId === roomId ? state.room : null;
+  const activity: Record<string, MemberActivity> = {};
+  if (previous !== null) {
+    for (const [memberId, value] of Object.entries(previous.activity)) {
+      if (memberId in members) {
+        activity[memberId] = value;
+      }
+    }
+  }
+  // A new snapshot of the same room keeps the older cached messages that join
+  // the new list. The new list wins for a `seq` that both have.
+  const { messages, gap } = contiguous(
+    [...(previous?.messages ?? []), ...list.filter((message) => message.roomId === roomId)],
+    null,
+  );
+  let next = withReadError(state, "room", null);
+  next = withReadError(next, "messages", null);
+  return {
+    ...next,
+    rooms: { ...state.rooms, [roomId]: snapshot.room },
+    activeRoomId: roomId,
+    room: { members, messages, activity, stale: gap },
+  };
+}
+
+function reduceMessages(
+  state: UiState,
+  roomId: string,
+  list: MessageView[],
+  complete: boolean,
+): UiState {
+  const room = state.room;
+  if (room === null || state.activeRoomId !== roomId) {
+    return state;
+  }
+  const anchor = room.messages.at(-1)?.seq ?? null;
+  const { messages, gap } = contiguous(
+    [...room.messages, ...list.filter((message) => message.roomId === roomId)],
+    anchor,
+  );
+  return {
+    ...withReadError(state, "messages", null),
+    room: { ...room, messages, stale: gap || !complete },
+  };
+}
+
+/**
+ * Sorts the messages by `seq` and removes duplicates: a later item replaces an
+ * earlier item with the same `seq`. Returns the run with no gap that holds
+ * `anchor` (with no anchor, the run that holds the newest message). `gap` is
+ * `true` when the input has a newer message that the run does not hold.
+ */
+function contiguous(
+  list: MessageView[],
+  anchor: number | null,
+): { messages: MessageView[]; gap: boolean } {
+  const bySeq = new Map<number, MessageView>();
+  for (const message of list) {
+    bySeq.set(message.seq, message);
+  }
+  if (bySeq.size === 0) {
+    return { messages: [], gap: false };
+  }
+  let newest = Number.NEGATIVE_INFINITY;
+  for (const seq of bySeq.keys()) {
+    newest = Math.max(newest, seq);
+  }
+  const start = anchor !== null && bySeq.has(anchor) ? anchor : newest;
+  let first = start;
+  while (bySeq.has(first - 1)) {
+    first -= 1;
+  }
+  let last = start;
+  while (bySeq.has(last + 1)) {
+    last += 1;
+  }
+  const messages: MessageView[] = [];
+  for (let seq = first; seq <= last; seq += 1) {
+    const message = bySeq.get(seq);
+    if (message !== undefined) {
+      messages.push(message);
+    }
+  }
+  return { messages, gap: newest > last };
+}
+
+function reduceEvent(state: UiState, event: CoreEvent): UiState {
+  switch (event.name) {
+    case "core://ready":
+      return { ...state, core: { state: "ready", info: event.payload } };
+    case "providers://changed":
+      return reduce(state, { type: "providers", providers: event.payload });
+    case "room://changed":
+      return reduceRoomChanged(state, event.payload);
+    case "member://changed":
+      return reduceMemberChanged(state, event.payload);
+    case "message://appended":
+      return reduceMessageAppended(state, event.payload);
+    case "member://activity":
+      return reduceActivity(state, event.payload);
+    default:
+      // An event that this version does not know changes nothing.
+      return state;
+  }
+}
+
+function reduceRoomChanged(state: UiState, summary: RoomSummary): UiState {
+  const rooms = { ...state.rooms, [summary.id]: summary };
+  // A room that appears while the UI shows no room becomes the active room.
+  // The hook then reads its snapshot. Before the first `list_rooms` result,
+  // that result decides.
+  if (state.roomsLoaded && state.activeRoomId === null) {
+    return { ...state, rooms, activeRoomId: summary.id, room: null };
+  }
+  return { ...state, rooms };
+}
+
+function reduceMemberChanged(state: UiState, member: MemberView): UiState {
+  const room = state.room;
+  if (room === null || member.roomId !== state.activeRoomId) {
+    return state;
+  }
+  return { ...state, room: { ...room, members: { ...room.members, [member.id]: member } } };
+}
+
+function reduceMessageAppended(state: UiState, message: MessageView): UiState {
+  const room = state.room;
+  if (room === null || message.roomId !== state.activeRoomId) {
+    return state;
+  }
+  const last = room.messages.at(-1)?.seq ?? 0;
+  if (message.seq === last + 1) {
+    return { ...state, room: { ...room, messages: [...room.messages, message] } };
+  }
+  if (message.seq > last + 1) {
+    // A gap: an event was lost. Keep the list with no gap and read again.
+    return room.stale ? state : { ...state, room: { ...room, stale: true } };
+  }
+  // A message that the cache has: the event replaces it (for example a new
+  // `failedFor`). A message older than the cache is not shown.
+  const index = room.messages.findIndex((item) => item.seq === message.seq);
+  if (index === -1) {
+    return state;
+  }
+  const messages = room.messages.slice();
+  messages[index] = message;
+  return { ...state, room: { ...room, messages } };
+}
+
+function reduceActivity(state: UiState, event: ActivityEvent): UiState {
+  const room = state.room;
+  if (room === null || event.roomId !== state.activeRoomId) {
+    return state;
+  }
+  const current = room.activity[event.memberId] ?? { turnId: null, text: "", tool: null };
+  return {
+    ...state,
+    room: {
+      ...room,
+      activity: { ...room.activity, [event.memberId]: nextActivity(current, event) },
+    },
+  };
+}
+
+function nextActivity(current: MemberActivity, event: ActivityEvent): MemberActivity {
+  // An event of another turn starts the text again, also when its
+  // `turn_started` was lost.
+  const sameTurn =
+    event.turnId === null || current.turnId === null || event.turnId === current.turnId;
+  const base: MemberActivity = sameTurn
+    ? { ...current, turnId: event.turnId ?? current.turnId }
+    : { turnId: event.turnId, text: "", tool: null };
+  switch (event.kind) {
+    case "turn_started":
+      return { turnId: event.turnId, text: "", tool: null };
+    case "text":
+      return { ...base, text: limitText(base.text + (event.text ?? "")) };
+    case "tool_call":
+      return { ...base, tool: event.tool };
+    case "tool_result":
+    case "turn_completed":
+      return { ...base, tool: null };
+    case "error": {
+      const text = event.text ?? "";
+      if (text.length === 0) {
+        return base;
+      }
+      const separator = base.text.length === 0 || base.text.endsWith("\n") ? "" : "\n";
+      return { ...base, text: limitText(base.text + separator + text) };
+    }
+  }
+}
+
+function limitText(text: string): string {
+  return text.length > ACTIVITY_TEXT_LIMIT ? text.slice(text.length - ACTIVITY_TEXT_LIMIT) : text;
+}

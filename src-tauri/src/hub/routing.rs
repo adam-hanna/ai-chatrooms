@@ -65,6 +65,10 @@ pub fn route(draft: &CheckedDraft) -> Result<Routing, HubError> {
     Ok(Routing {
         recipients: addressees
             .iter()
+            // `validate_draft` already removed the sender from `to`. The
+            // second test of the sender is a guard: a sender never receives
+            // its own message (PRD 7.2), also if a later change of the
+            // check forgets it.
             .filter(|member| member.kind != MemberKind::Human && member.id != *draft.from())
             .map(|member| member.id.clone())
             .collect(),
@@ -200,9 +204,6 @@ mod tests {
             assert_eq!(routing.routing_state, RoutingState::Addressed, "{kind}");
             assert_eq!(routing.recipients, ids(&["reviewer"]));
         }
-        // The human can send `system`. It is routed as each other kind.
-        let (_, routing) = send("human", &draft_of_kind(&["impl"], MessageKind::System)).unwrap();
-        assert_eq!(routing.recipients, ids(&["impl"]));
     }
 
     #[test]
@@ -304,6 +305,37 @@ mod tests {
         let (checked, routing) = send("impl", &draft(&["@human", "reviewer"], "hi")).unwrap();
         assert_eq!(routing.recipients, ids(&["reviewer"]));
         assert_eq!(checked.to(), ids(&["human", "reviewer"]));
+    }
+
+    #[test]
+    fn rule_3_to_human_says_that_the_human_got_the_message() {
+        let (checked, routing) = send("impl", &draft(&["human"], "a question")).unwrap();
+        assert!(checked.to_human());
+        assert!(routing.recipients.is_empty());
+
+        let (checked, _) = send("impl", &draft(&["@human", "reviewer"], "hi")).unwrap();
+        assert!(checked.to_human());
+
+        let (checked, _) = send("impl", &draft_of_kind(&["human"], MessageKind::Fyi)).unwrap();
+        assert!(checked.to_human());
+
+        for (sender, to) in [
+            ("impl", &["reviewer"][..]),
+            ("impl", &[][..]),
+            ("human", &["all"][..]),
+        ] {
+            let (checked, _) = send(sender, &draft(to, "hi")).unwrap();
+            assert!(!checked.to_human(), "{sender} to {to:?}");
+        }
+    }
+
+    #[test]
+    fn the_kind_system_from_the_human_is_rejected() {
+        let error = send("human", &draft_of_kind(&["impl"], MessageKind::System)).unwrap_err();
+        assert!(matches!(
+            error,
+            HubError::KindNotAllowed(MessageKind::System)
+        ));
     }
 
     // ----- empty `to` (rule 5) -----
@@ -451,7 +483,7 @@ mod tests {
             let first_bad = bare.iter().find(|n| {
                 if **n == ALL_MEMBERS { !is_human } else { !active(n) }
             });
-            if !is_human && kind == MessageKind::System {
+            if kind == MessageKind::System {
                 prop_assert!(matches!(result, Err(HubError::KindNotAllowed(_))));
                 return Ok(());
             }
@@ -490,6 +522,7 @@ mod tests {
             let to_ids = checked.to();
             let to_set: HashSet<MemberId> = to_ids.iter().cloned().collect();
             prop_assert_eq!(to_set.len(), to_ids.len(), "no duplicate in to");
+            prop_assert_eq!(checked.to_human(), to_set.contains(&id("human")));
             let expected_ids: HashSet<MemberId> = expected_to.iter().map(|n| id(n)).collect();
             prop_assert_eq!(&to_set, &expected_ids);
 

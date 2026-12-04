@@ -590,7 +590,7 @@ The hub applies the first rule that matches.
 
 1. Room is closed: reject the send with an error.
 2. `kind` is `fyi`, or the sender is the moderator and `to` is empty: store only. No deliveries.
-3. `to` is not empty: create one delivery per named recipient. `@all` is accepted only from the human or the moderator and expands to every agent except the sender.
+3. `to` is not empty: create one delivery per named recipient, except the human. The human can be named, but gets no delivery and no turn: the human reads the room. `@all` is accepted only from the human or the moderator and expands to every agent except the sender.
 4. `to` is empty and the room has a moderator: create one delivery to the moderator, flagged `needs_routing`.
 5. `to` is empty and there is no moderator: flag the message Needs routing for the human. No agent turn starts.
 
@@ -795,7 +795,7 @@ Agents reach the room through one MCP server named `room`, served by the app at 
 
 | Tool | Listed for | Parameters | Behaviour |
 | --- | --- | --- | --- |
-| `send` | Everyone | `to: string[]`, `body: string`, `kind?: string`, `reply_to?: int` | Stores the message and routes it per section 7.2. Returns `{seq, delivered_to}`: `delivered_to` names the members that get a turn, and it is empty when nobody does. `to` holds member names. A leading `@` is ignored, and `all` is a reserved name that means each agent. An agent cannot send the kind `system`. |
+| `send` | Everyone | `to: string[]`, `body: string`, `kind?: string`, `reply_to?: int` | Stores the message and routes it per section 7.2. Returns `{seq, delivered_to, to_human}`: `delivered_to` names the members that get a turn, and it is empty when nobody does. The human never gets a turn: `to_human` is true when `to` names the human, who sees the message in the room. `to` holds member names. A leading `@` is ignored, and `all` is a reserved name that means each agent. Only the app makes the kind `system`: an agent and the human cannot send it. |
 | `members` | Everyone | none | Returns each member's name, role, kind, provider and state. |
 | `read_log` | Everyone | `since_seq?: int`, `limit?: int` (default 20, max 100), `from?: string` | Returns room messages in order. Read-only. With `since_seq`, the messages with a greater `seq`. Without it, the last `limit` messages. |
 | `route` | Moderator | `seq: int`, `to: string[]`, `note?: string` | Delivers an unaddressed message to the named members. |
@@ -811,7 +811,8 @@ Requirements:
 
 - Tokens are 32 random bytes. The core keeps only the hash of a token. An agent that the app drives gets a new token at each start of its process (see the last point of this list), and no agent process outlives the core, so the core keeps these hashes in memory and a token is valid only while the core runs. A token is revoked when the member is removed, the room closes or the member gets a new token. `members.token_hash` is for the deferred external members, which need a token that outlives the core.
 - Tool errors are short and actionable, for example `unknown member "reviwer"; members are: lead, impl, reviewer`.
-- `send` rejects an empty body, a body over 32 KB, a recipient not in the room, and a duplicate within the window in section 7.5.
+- `send` rejects an empty body, a body over 32 KB, a recipient not in the room, and a duplicate within the window in section 7.5. A body with no visible character is empty: white space and zero-width characters alone are not a message.
+- `send` rejects a body with a character that can change, hide or reorder text in a terminal, a log, the timeline or a model input: the control characters other than tab, line feed, carriage return and form feed (an ANSI colour code starts with one), the bidirectional embeddings, overrides and isolates, the line and paragraph separators U+2028 and U+2029, the tag characters, the interlinear annotations and the deprecated format characters. It also rejects a row of more than 8 hidden characters (for example zero-width characters or variation selectors) with no visible character between them, with 1 more for each line feed in the row. The error names each refused character with its count and line, so that the agent can correct the message in one retry. The hub never changes a body. The same rule applies to the human. `docs/design.md`, section 5.3 gives the exact sets, the attack that each check stops, its honest cost, and what the rule does not stop. This rule is hygiene, not the defence against a forged sender: a body can hold line feeds and so copy a header line of section 7.4. The format of the turn input alone guarantees the sender of each message.
 - Every tool call is recorded with member, tool, arguments and result status, and is visible in that agent's transcript.
 - The bus URL holds the member token. It never goes in the arguments of a process. The Claude driver writes it to a configuration file with mode 0600 in a directory with mode 0700, and removes the file when the process exits. The Codex driver sends it in the thread `config` on stdin (#4, #9).
 - The bus tools run with no permission request in each preset. Section 6.2, row "Bus tool allowance".
