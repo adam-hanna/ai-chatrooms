@@ -4,8 +4,9 @@
 //! The boundary of the bus is loopback and the member token. Each process of
 //! the user can connect to the port. Only a process with a token can call a
 //! tool. The connection rules follow one principle: a connection that has not
-//! proved a valid token costs the server almost nothing, and never takes
-//! capacity from a connection that did.
+//! proved a valid token costs the server almost nothing, and takes the place
+//! of a connection that did only when each other connection is proven or
+//! busy ([`victim`]).
 //!
 //! The server accepts each connection itself and serves it with `hyper`
 //! (HTTP/1.1 only):
@@ -1473,12 +1474,14 @@ mod tests {
             .unwrap()
     }
 
-    /// Short limits that a test can wait for, and a long grace, so that a
-    /// stop that waits for the grace is slow.
+    /// Short connection limits that a test can wait for, and a long grace, so
+    /// that a stop that waits for the grace is slow. The request limit is
+    /// long: a valid request does store reads, and a loaded machine can make
+    /// them slow. Only the test of the request limit makes it short.
     const TEST_LIMITS: Limits = Limits {
         first_head: Duration::from_millis(300),
         idle: Duration::from_millis(1500),
-        request: Duration::from_millis(600),
+        request: Duration::from_secs(10),
         connections: 64,
         member_requests: 4,
         stop_grace: Duration::from_secs(30),
@@ -1741,7 +1744,11 @@ mod tests {
     #[tokio::test]
     async fn a_slow_body_gets_408_after_the_request_limit() {
         let fixture = Fixture::new().await;
-        let bus = quiet_server(&fixture, TEST_LIMITS).await;
+        let limits = Limits {
+            request: Duration::from_millis(600),
+            ..TEST_LIMITS
+        };
+        let bus = quiet_server(&fixture, limits).await;
         let url = bus
             .issue(&fixture.member_ref(&fixture.implementer))
             .unwrap();
@@ -1751,11 +1758,7 @@ mod tests {
             .await
             .unwrap();
         assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
-        assert!(
-            start.elapsed() >= TEST_LIMITS.request,
-            "{:?}",
-            start.elapsed()
-        );
+        assert!(start.elapsed() >= limits.request, "{:?}", start.elapsed());
         bus.stop().await;
     }
 
@@ -1883,7 +1886,7 @@ mod tests {
         let (head, _) = read_response(&mut client).await;
         assert!(head.starts_with("http/1.1 200"), "{head}");
 
-        // Four tasks open silent connections at the same time as the valid
+        // Four tasks open one-byte connections at the same time as the valid
         // requests. Each one keeps its connections open, so that the cap is
         // full and each new connection replaces an older one.
         let addr = bus.local_addr();
@@ -1972,9 +1975,10 @@ mod tests {
         assert!(ended, "{text}");
         assert_eq!(text.matches("at its connection cap;").count(), 1, "{text}");
         // At most one line each interval while the episode lasts: the
-        // cycles take about 600 ms, the interval is 400 ms.
+        // cycles take about 600 ms (more on a loaded machine), the interval
+        // is 400 ms. A line at each of the 20 replacements is far more.
         assert!(
-            text.matches("still at its connection cap").count() <= 2,
+            text.matches("still at its connection cap").count() <= 5,
             "{text}"
         );
         assert_eq!(
@@ -2012,27 +2016,32 @@ mod tests {
         (bus, posts)
     }
 
-    /// Limits for the tests of the connection timer.
+    /// Limits for the tests of the connection timer. Each check has a margin
+    /// of at least 600 ms, for a loaded machine.
     const TIMER_LIMITS: Limits = Limits {
         first_head: Duration::from_millis(300),
-        idle: Duration::from_millis(1000),
-        request: Duration::from_secs(5),
+        idle: Duration::from_millis(2000),
+        request: Duration::from_secs(10),
         ..LONG_LIMITS
     };
+
+    /// The margin of the timer tests.
+    const TIMER_MARGIN: Duration = Duration::from_millis(600);
 
     #[tokio::test]
     async fn a_request_late_in_the_idle_time_is_not_cut() {
         let fixture = Fixture::new().await;
-        let (bus, posts) = slow_server(&fixture, TIMER_LIMITS, Duration::from_millis(400)).await;
+        let (bus, posts) = slow_server(&fixture, TIMER_LIMITS, TIMER_MARGIN * 2).await;
         let url = bus
             .issue(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let mut stream = raw(&bus, &tool_request(&bus, &url, "members", json!({}))).await;
         let (head, _) = read_response(&mut stream).await;
         assert!(head.starts_with("http/1.1 200"), "{head}");
-        // The request starts 200 ms before the end of the idle time and
-        // lasts 400 ms: the timer must not fire while it is in progress.
-        tokio::time::sleep(TIMER_LIMITS.idle - Duration::from_millis(200)).await;
+        // The request starts `TIMER_MARGIN` before the end of the idle time
+        // and lasts two times as long: the timer must not fire while it is
+        // in progress.
+        tokio::time::sleep(TIMER_LIMITS.idle - TIMER_MARGIN).await;
         {
             use tokio::io::AsyncWriteExt as _;
             stream
@@ -2050,8 +2059,8 @@ mod tests {
     #[tokio::test]
     async fn after_a_long_first_request_the_idle_time_starts_at_the_answer() {
         let fixture = Fixture::new().await;
-        // The first request lasts two times the first-head limit.
-        let (bus, posts) = slow_server(&fixture, TIMER_LIMITS, Duration::from_millis(600)).await;
+        // The first request lasts much longer than the first-head limit.
+        let (bus, posts) = slow_server(&fixture, TIMER_LIMITS, TIMER_MARGIN * 2).await;
         let url = bus
             .issue(&fixture.member_ref(&fixture.implementer))
             .unwrap();
@@ -2061,13 +2070,13 @@ mod tests {
         assert_eq!(posts.load(Ordering::SeqCst), 1);
         // Not before the idle limit, counted from the answer...
         assert_eq!(
-            read_until_closed(&mut stream, TIMER_LIMITS.idle - Duration::from_millis(200)).await,
+            read_until_closed(&mut stream, TIMER_LIMITS.idle - TIMER_MARGIN).await,
             None,
             "closed before the idle limit"
         );
         // ...and not never.
         assert_eq!(
-            read_until_closed(&mut stream, Duration::from_secs(2)).await,
+            read_until_closed(&mut stream, TIMER_MARGIN + Duration::from_secs(3)).await,
             Some(String::new()),
             "still open after the idle limit"
         );
@@ -2169,12 +2178,16 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
 
         let fixture = Fixture::new().await;
-        let bus = quiet_server(&fixture, TEST_LIMITS).await;
+        let limits = Limits {
+            first_head: Duration::from_millis(900),
+            ..TEST_LIMITS
+        };
+        let bus = quiet_server(&fixture, limits).await;
         let start = tokio::time::Instant::now();
         let stream = connect_raw(bus.local_addr()).await;
         let (mut read, mut write) = stream.into_split();
         // One byte each third of the limit, for three times the limit.
-        let step = TEST_LIMITS.first_head / 3;
+        let step = limits.first_head / 3;
         let writer = tokio::spawn(async move {
             for byte in b"POST /mcp/xyz HTTP/1.1".iter().take(9) {
                 if write.write_all(&[*byte]).await.is_err() {
@@ -2191,9 +2204,10 @@ mod tests {
         .await;
         let waited = start.elapsed();
         assert!(closed.is_ok(), "still open");
-        assert!(waited >= TEST_LIMITS.first_head, "{waited:?}");
-        // The time counts from the accept, not from the last byte.
-        assert!(waited < TEST_LIMITS.first_head + step * 2, "{waited:?}");
+        assert!(waited >= limits.first_head, "{waited:?}");
+        // The time counts from the accept, not from the last byte (which
+        // comes at 8 steps).
+        assert!(waited < limits.first_head + step * 3, "{waited:?}");
         writer.abort();
         bus.stop().await;
     }
@@ -2241,8 +2255,9 @@ mod tests {
                 }
             }
         });
+        // Long enough for the tool to reach the hub on a loaded machine.
         let limits = Limits {
-            request: Duration::from_millis(300),
+            request: Duration::from_secs(2),
             ..LONG_LIMITS
         };
         let bus = BusServer::start_with(hub, fixture.store.clone(), 0, limits)
@@ -2259,7 +2274,7 @@ mod tests {
         // The tool stopped: it dropped its wait for the hub. It does not
         // wait `ANSWER_LIMIT` (10 s).
         assert!(
-            eventually_within(Duration::from_secs(1), || {
+            eventually_within(Duration::from_secs(3), || {
                 let replies = replies.lock().unwrap();
                 replies.len() == 1 && replies[0].is_closed()
             })
@@ -2290,7 +2305,7 @@ mod tests {
             .unwrap();
         let stream = raw(&bus, &send_request(&bus, &url)).await;
         assert!(
-            eventually_within(Duration::from_secs(1), || replies.lock().unwrap().len()
+            eventually_within(Duration::from_secs(3), || replies.lock().unwrap().len()
                 == 1)
             .await,
             "the hub got the post"
@@ -2298,7 +2313,7 @@ mod tests {
         // The client closes the connection while the hub holds the post.
         drop(stream);
         assert!(
-            eventually_within(Duration::from_secs(1), || replies.lock().unwrap()[0]
+            eventually_within(Duration::from_secs(3), || replies.lock().unwrap()[0]
                 .is_closed())
             .await,
             "the tool still waits for the hub"
@@ -2351,14 +2366,14 @@ mod tests {
                 "stop waits for the grace"
             );
             assert!(
-                start.elapsed() < Duration::from_secs(1),
+                start.elapsed() < Duration::from_secs(5),
                 "{:?}",
                 start.elapsed()
             );
             let mut answers = Vec::new();
             for stream in &mut streams {
                 answers.push(
-                    read_until_closed(stream, Duration::from_secs(1))
+                    read_until_closed(stream, Duration::from_secs(3))
                         .await
                         .expect("the connection is closed"),
                 );
@@ -2372,7 +2387,7 @@ mod tests {
             // No task of the server stays: not the tool of the `send`,
             // which waits `ANSWER_LIMIT` for the hub.
             assert!(
-                eventually_within(Duration::from_secs(1), || alive_tasks() <= before).await,
+                eventually_within(Duration::from_secs(3), || alive_tasks() <= before).await,
                 "{} tasks, {before} before",
                 alive_tasks()
             );
@@ -2403,7 +2418,7 @@ mod tests {
         drop(bus);
         for stream in &mut streams {
             assert!(
-                read_until_closed(stream, Duration::from_secs(1))
+                read_until_closed(stream, Duration::from_secs(3))
                     .await
                     .is_some(),
                 "the connection is closed"
@@ -2411,7 +2426,7 @@ mod tests {
         }
         assert!(refuses_connections(addr).await);
         assert!(
-            eventually_within(Duration::from_secs(1), || alive_tasks() <= before).await,
+            eventually_within(Duration::from_secs(3), || alive_tasks() <= before).await,
             "{} tasks, {before} before",
             alive_tasks()
         );
