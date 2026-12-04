@@ -6,6 +6,12 @@
 //! stop procedure (`stop.rs`), the watchdog (`watchdog.rs`) and the startup
 //! sweep (`sweep.rs`) together cover each exit path of the core.
 //!
+//! The short children of `cli_env` (the login-shell probe and the CLI runs of
+//! a refresh) start through the watched launcher of `launcher.rs`, not through
+//! [`ProcessSpawner`]: they have no record, because the end of a recorded
+//! child stops its descendants and its group (I1), and the probe must keep
+//! each daemon of an rc file. The watcher stops them when the core dies.
+//!
 //! All platform-specific process code is in `platform.rs`. It is the only file
 //! of the crate with `unsafe` code or a `cfg` on the target OS.
 //!
@@ -32,6 +38,7 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 use crate::cli_env::AgentEnv;
 
+pub mod launcher;
 mod manager;
 pub mod platform;
 pub mod stop;

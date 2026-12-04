@@ -1086,8 +1086,20 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
 //   give the probe shell a throwaway `HOME` and `ZDOTDIR`; the probe refuses
 //   other probes in a test build and with `AICHATROOMS_NO_LOGIN_SHELL=1`,
 //   which the test scripts and CI set.
+// - `tests/no_login_shell.rs`, the test of the guard (issue #139), is the one
+//   place outside `cli_env/` that may call `probe_login_shell`, also in test
+//   code. Its one probe runs only as a child of its parent test, with a
+//   stand-in `SHELL` and a throwaway `HOME` and `ZDOTDIR`.
+// - In `src/` outside `cli_env/`, each word also counts in a comment, a doc
+//   comment or a string, and a `doc` attribute that a macro makes is a hit.
+//   In `cli_env/`, a code block of a doc comment is checked (best effort).
 //
-// The check reads `src/` and `tests/`, code only (no comment, no string).
+// Rule 5 is a second line. The guard is the probe itself: in each test build
+// (`cfg(test)` or the feature `no-login-shell`, which the self dev-dependency
+// turns on) and with `AICHATROOMS_NO_LOGIN_SHELL=1`, it refuses a probe that
+// lacks a `HOME` or a `ZDOTDIR` of its own. The check reads `src/` and
+// `tests/` with their subdirectories: the code, and in `src/` also the
+// comments and the strings.
 
 /// The words of the login shell of the app.
 static LOGIN_SHELL_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
@@ -1203,16 +1215,19 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
     hits
 }
 
-/// A `doc` attribute whose text comes from another file.
-static DOC_INCLUDE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bdoc\s*=\s*include_str\s*!").unwrap());
+/// A `doc` attribute whose text a macro makes: `include_str!`, `concat!`
+/// (which can split a word) or any other macro. The text is not in the
+/// source, so the check cannot read it.
+static DOC_MACRO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bdoc\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*!").unwrap());
 
 /// Rule 5 in the text of `src/` outside `cli_env/`: each word of the login
 /// shell in a comment, a doc comment of any form or a string literal is a
-/// hit, and so is a `doc` attribute that includes a file. Outside `cli_env/`
-/// no prose needs these words, so this part is complete for each doctest
-/// form there. In `cli_env/` the doctest part of rule 5 is best effort; the
-/// feature `no-login-shell` is the guard of each doctest.
+/// hit, and so is a `doc` attribute whose text a macro makes. Two forms stay
+/// unchecked: an escape in a string (`login_\u{73}hell`) and a doc text
+/// that a `macro_rules!` gives (`#[doc = $d]`). In `cli_env/` the doctest
+/// part of rule 5 is best effort. Rule 5 is a second line: the feature
+/// `no-login-shell` is the guard of each doctest.
 fn text_uses(source: &str, code: &str) -> Vec<String> {
     // The lexer keeps each character position: a comment or a literal is
     // white space in `code`.
@@ -1240,10 +1255,12 @@ fn text_uses(source: &str, code: &str) -> Vec<String> {
             )
         })
         .collect();
-    for hit in DOC_INCLUDE.find_iter(code) {
+    for hit in DOC_MACRO.captures_iter(code) {
+        let whole = hit.get(0).map_or(0, |m| m.start());
         hits.push(format!(
-            "line {} (text): doc = include_str!",
-            line_at(code, hit.start())
+            "line {} (text): doc = {}!",
+            line_at(code, whole),
+            &hit[1]
         ));
     }
     hits
@@ -1681,6 +1698,12 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_1_of_pr_142() {
     assert_eq!(
         login_shell_uses("hub/mod.rs", include),
         ["line 1 (text): doc = include_str!"]
+    );
+    // A `concat!` can split a word, so each macro is a hit (issue #141).
+    let split = "#[doc = concat!(\"login_\", \"shell\")]\npub fn f() {}\n";
+    assert_eq!(
+        login_shell_uses("hub/mod.rs", split),
+        ["line 1 (text): doc = concat!"]
     );
     // Code outside `cli_env/` that names no word, and prose in `cli_env/`,
     // are not hits.
