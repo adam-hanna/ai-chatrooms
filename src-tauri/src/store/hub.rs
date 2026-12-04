@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use super::{StoreError, StoreResult};
 use crate::model::{
     Delivery, InputId, Member, MemberId, MemberStatus, Message, MessageKind, Room, RoomId,
-    RoutingState, Seq, TurnId,
+    RoomState, RoutingState, Seq, TurnId,
 };
 
 /// The writer of the hub tables. [`super::Store::take_hub_writer`] gives it
@@ -132,6 +132,16 @@ impl HubWriter {
         Err(StoreError::NotImplemented)
     }
 
+    /// Writes the state of a room. M1 has no command for it: the tests of the
+    /// hub use it to close a room (routing rule 1). M2 pauses and closes rooms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_room_state(&mut self, _room: &RoomId, _state: RoomState) -> StoreResult<()> {
+        Err(StoreError::NotImplemented)
+    }
+
     /// Writes the state, the error and the route of a member.
     ///
     /// # Errors
@@ -187,6 +197,27 @@ mod tests {
         assert!(exec("INSERT INTO deliveries (room_id, seq, recipient, state) VALUES ('r', 1, 'm', 'pending')")
             .execute(&mut *tx).await.is_err());
         exec("INSERT INTO child_processes (id, owner, marker, recorded_at) VALUES ('c', 'm', 'k', 0)")
+            .execute(&mut *tx).await.unwrap();
+        // launch_env has the default `native`.
+        let launch_env: String =
+            sqlx::query_scalar("SELECT launch_env FROM members WHERE id = 'm'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(launch_env, "native");
+        // reply_to must name a message of the room.
+        assert!(exec("INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, reply_to, depth, routing_state, created_at) VALUES ('r', 1, 'm', '[]', 'message', 'b', 9, 0, 'addressed', 0)")
+            .execute(&mut *tx).await.is_err());
+        // One open session for each member.
+        exec("INSERT INTO sessions (id, member_id, vendor_session_id, origin, started_at) VALUES ('s1', 'm', 'v', 'started', 0)")
+            .execute(&mut *tx).await.unwrap();
+        assert!(exec("INSERT INTO sessions (id, member_id, vendor_session_id, origin, started_at) VALUES ('s2', 'm', 'v', 'started', 0)")
+            .execute(&mut *tx).await.is_err());
+        exec("UPDATE sessions SET ended_at = 1 WHERE id = 's1'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        exec("INSERT INTO sessions (id, member_id, vendor_session_id, origin, started_at) VALUES ('s2', 'm', 'v', 'started', 0)")
             .execute(&mut *tx).await.unwrap();
         let descendants: String =
             sqlx::query_scalar("SELECT descendants_json FROM child_processes WHERE id = 'c'")

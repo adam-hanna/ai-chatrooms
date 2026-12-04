@@ -66,7 +66,9 @@ pub enum BusError {
     /// The server failed after the start.
     #[error("the bus server failed: {0}")]
     Serve(String),
-    /// Wave 0 has no server. Issue #65 removes this variant.
+    /// The server is not written. The wave 0 (#56) stub returns it. The
+    /// variant is permanent, so that issue #65 finishes in the files that it
+    /// owns.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 }

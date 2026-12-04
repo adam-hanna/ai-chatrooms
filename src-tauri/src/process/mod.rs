@@ -9,6 +9,14 @@
 //! All platform-specific process code is in `platform.rs`. It is the only file
 //! of the crate with `unsafe` code or a `cfg` on the target OS.
 //!
+//! A test that needs a [`ProcessSpawner`] uses [`ProcessManager::without_watchdog`]:
+//! [`ChildControl`] has no public constructor, so a test cannot make a child of
+//! its own spawner.
+//!
+//! The `Debug` output of some types of the crate (for example `TurnInput`,
+//! `HubCommand`, `DriverEvent`) holds message bodies and tool inputs. Log such
+//! a value only at debug level.
+//!
 //! Wave 0 (#56) gives [`ProcessManager`] a plain body: a new process group,
 //! `kill_on_drop`, a group kill in [`ChildControl::stop`], no watchdog and an
 //! empty sweep. Issue #68 ("Process cleanup") replaces it.
@@ -30,7 +38,7 @@ pub mod stop;
 pub mod sweep;
 pub mod watchdog;
 
-pub use manager::{ChildControl, ProcessManager};
+pub use manager::{ChildControl, LiveChild, ProcessManager};
 pub use platform::{IdentityCheck, ProcessFacts, ProcessIdentity, Signal};
 pub use stop::{Graceful, StopReport, StopTarget};
 pub use sweep::SweepReport;
@@ -139,8 +147,9 @@ pub enum ProcessError {
     /// The record of the child in the database failed.
     #[error("process record: {0}")]
     Store(#[from] crate::store::StoreError),
-    /// A part of the process module that wave 0 does not have. Issue #68
-    /// removes this variant.
+    /// A part of the process module that is not written. The wave 0 (#56)
+    /// body of the watchdog returns it. The variant is permanent, so that
+    /// issue #68 finishes in the files that it owns.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 }

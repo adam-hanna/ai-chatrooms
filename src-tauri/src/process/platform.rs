@@ -283,6 +283,50 @@ pub fn new_process_group(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
+/// The login shell of the account of the core, from the user database
+/// (`getpwuid_r`). `cli_env` uses it when `SHELL` is not set
+/// (`docs/design.md`, section 6, "Probe"). `None` when the account has no
+/// shell entry.
+#[allow(unsafe_code)]
+pub fn account_shell() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: `getuid` only reads.
+    let uid = unsafe { libc::getuid() };
+    let mut buffer: Vec<libc::c_char> = vec![0; 1024];
+    loop {
+        // SAFETY: `passwd` is plain data, so all zero bytes are a valid value.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: each pointer is valid for the call, and `buffer.len()` is
+        // the size of the buffer.
+        let code = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut result,
+            )
+        };
+        if code == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if code != 0 || result.is_null() || entry.pw_shell.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_shell` points into `buffer`, which lives here, and it
+        // ends with a NUL.
+        let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) };
+        let bytes = shell.to_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+    }
+}
+
 /// The signal that ended a process, if a signal ended it.
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
@@ -321,6 +365,13 @@ mod tests {
             started_at_us: 1,
         };
         assert_eq!(check(&no_process), IdentityCheck::Gone);
+    }
+
+    #[test]
+    fn account_shell_is_an_absolute_path_that_exists() {
+        let shell = account_shell().expect("the account has a shell");
+        assert!(shell.is_absolute(), "{}", shell.display());
+        assert!(shell.exists(), "{}", shell.display());
     }
 
     #[test]

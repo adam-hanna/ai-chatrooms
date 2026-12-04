@@ -26,7 +26,17 @@ use super::{
 use crate::store::ProcessLog;
 
 /// The live children, by a key of the manager.
-type LiveChildren = Arc<Mutex<HashMap<u64, StopTarget>>>;
+type LiveChildren = Arc<Mutex<HashMap<u64, LiveChild>>>;
+
+/// One live child of the manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveChild {
+    /// The owner of [`super::ChildSpec`].
+    pub owner: String,
+    /// The child. It leads its process group.
+    pub leader: ProcessIdentity,
+    pub pgid: u32,
+}
 
 /// Starts and stops the child processes of the core. One for each core.
 #[derive(Debug)]
@@ -46,11 +56,29 @@ impl ProcessManager {
     ///
     /// Returns a [`ProcessError`] when the watchdog does not start.
     pub async fn start(log: ProcessLog, _app_executable: &Path) -> Result<Arc<Self>, ProcessError> {
-        Ok(Arc::new(Self {
+        Ok(Self::without_watchdog(log))
+    }
+
+    /// A manager with no watchdog process, for tests. A test binary is not the
+    /// app binary, so it cannot run as the watchdog. Each other part (the
+    /// record, the heartbeat, the stop procedure) works as with [`Self::start`].
+    pub fn without_watchdog(log: ProcessLog) -> Arc<Self> {
+        Arc::new(Self {
             log,
             live: Arc::default(),
             next_key: AtomicU64::new(1),
-        }))
+        })
+    }
+
+    /// Each child that the manager started and that did not end under its
+    /// control. Tests and the live tests use it to find or check a process.
+    pub fn live_children(&self) -> Vec<LiveChild> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Startup, before the first agent starts: stops each child that an
@@ -99,7 +127,11 @@ impl ProcessManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .cloned()
+            .map(|child| StopTarget {
+                leader: child.leader,
+                pgid: child.pgid,
+                recorded_descendants: Vec::new(),
+            })
             .collect()
     }
 }
@@ -168,7 +200,14 @@ impl ProcessSpawner for ProcessManager {
         self.live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, target.clone());
+            .insert(
+                key,
+                LiveChild {
+                    owner: spec.owner.clone(),
+                    leader,
+                    pgid: pid,
+                },
+            );
         tracing::debug!(owner = %spec.owner, pid, "child started");
 
         Ok(ManagedChild {
@@ -340,7 +379,7 @@ mod tests {
         assert_eq!(platform::check(&leader), platform::IdentityCheck::Gone);
         // A second stop is safe.
         child.control.stop(Duration::from_millis(10)).await;
-        assert!(manager.live_targets().is_empty());
+        assert!(manager.live_children().is_empty());
     }
 
     #[tokio::test]
@@ -359,6 +398,9 @@ mod tests {
             platform::facts(a.control.pid()).unwrap().identity(),
             platform::facts(b.control.pid()).unwrap().identity(),
         ];
+        let live = manager.live_children();
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().all(|child| child.owner == "m1"));
         manager.stop_all(Duration::from_secs(2)).await;
         let (mut a, mut b) = (a.control, b.control);
         a.wait().await;

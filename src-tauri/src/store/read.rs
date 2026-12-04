@@ -78,6 +78,36 @@ impl Store {
         Err(StoreError::NotImplemented)
     }
 
+    /// The deliveries of the member in `in_turn`, with their messages, in
+    /// `seq` order. The hub reads the depths of the open inputs of a member
+    /// from them after a restart (`docs/design.md`, section 4.1, step 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn in_turn_deliveries(
+        &self,
+        _member: &MemberId,
+    ) -> StoreResult<Vec<(Delivery, Message)>> {
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The recipient of each `failed` delivery of the messages with
+    /// `first <= seq <= last`, in `seq` order. `read_messages` fills
+    /// `MessageView.failed_for` with one read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn failed_deliveries(
+        &self,
+        _room: &RoomId,
+        _first: Seq,
+        _last: Seq,
+    ) -> StoreResult<Vec<(Seq, MemberId)>> {
+        Err(StoreError::NotImplemented)
+    }
+
     /// A value of `app_meta`, for example `cli.path.<provider id>`.
     ///
     /// # Errors

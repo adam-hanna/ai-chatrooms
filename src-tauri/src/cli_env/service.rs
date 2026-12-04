@@ -11,7 +11,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::{AgentEnv, ProviderError, ReadyProvider};
+use super::{AgentEnv, ProviderError, ProviderOptions, ReadyProvider};
 use crate::drivers::DriverFactory;
 use crate::events::EventSink;
 use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus};
@@ -39,11 +39,23 @@ impl fmt::Debug for ProviderService {
 }
 
 impl ProviderService {
-    /// Runs the probe, builds the environment, and does the first `refresh`.
+    /// Runs the probe, builds the environment, and does the first `refresh`,
+    /// with [`ProviderOptions::default`].
     pub async fn start(
+        factories: Vec<Arc<dyn DriverFactory>>,
+        store: Store,
+        events: Arc<dyn EventSink>,
+    ) -> Arc<Self> {
+        Self::start_with(factories, store, events, ProviderOptions::default()).await
+    }
+
+    /// [`Self::start`] with options. Tests give a probe result and the paths
+    /// of fake CLIs (`docs/design.md`, section 6).
+    pub async fn start_with(
         factories: Vec<Arc<dyn DriverFactory>>,
         _store: Store,
         _events: Arc<dyn EventSink>,
+        _options: ProviderOptions,
     ) -> Arc<Self> {
         let service = Arc::new(Self {
             factories,
@@ -91,7 +103,8 @@ impl ProviderService {
     }
 
     /// Fails unless the provider is installed, has each flag, and is on the
-    /// subscription login.
+    /// subscription login. It runs the credential check of the factory again
+    /// at each call, so that a Retry after a login works with no refresh.
     ///
     /// # Errors
     ///

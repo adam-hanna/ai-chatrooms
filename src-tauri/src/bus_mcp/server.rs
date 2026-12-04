@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
-// Issue #65 builds the server with these two crates. Wave 0 added them to
+// Issue #65 builds the server with these crates. Wave 0 added them to
 // `Cargo.toml`, so that no later issue edits the manifest. These lines keep
 // the lint `cargo::unused_dependencies` quiet until then.
 use axum as _;
 use rmcp as _;
+use tower_service as _;
 
 use super::{BusEndpoints, BusError, MemberRef, ToolError, ToolOutcome};
 use crate::drivers::BusUrl;

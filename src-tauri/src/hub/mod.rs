@@ -497,7 +497,7 @@ mod tests {
                 "invalid arguments: to is missing",
             ),
             (
-                HubError::Store(StoreError::NotImplemented),
+                HubError::Store(StoreError::HubWriterTaken),
                 "the room cannot store the message now; try one more time",
             ),
             (

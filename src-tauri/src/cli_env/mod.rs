@@ -33,8 +33,99 @@ pub mod service;
 pub use build::build_agent_env;
 pub use discover::discover;
 pub use help::missing_flags;
-pub use probe::probe_login_shell;
+pub use probe::{probe_login_shell, probe_login_shell_with};
 pub use service::ProviderService;
+
+/// The time limit of the login-shell probe at startup.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
+/// The inputs of one probe. `probe_login_shell(limit)` reads them from the
+/// environment of the app. A test gives them, so that it changes no variable
+/// of its own process (`std::env::set_var` is `unsafe`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProbeOptions {
+    pub limit: Duration,
+    /// The value of `SHELL`. `None`: use `process::platform::account_shell`.
+    pub shell_var: Option<OsString>,
+    /// Variables for the probe shell only, for example a throwaway `HOME` or
+    /// `ZDOTDIR` with test rc files. They go to no agent.
+    pub shell_env: Vec<(OsString, OsString)>,
+}
+
+impl ProbeOptions {
+    /// The options of the app: its own `SHELL`, no extra variable.
+    pub fn from_app_env(limit: Duration) -> Self {
+        Self {
+            limit,
+            shell_var: std::env::var_os("SHELL").filter(|shell| !shell.is_empty()),
+            shell_env: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for ProbeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&OsString> = self.shell_env.iter().map(|(name, _)| name).collect();
+        f.debug_struct("ProbeOptions")
+            .field("limit", &self.limit)
+            .field("shell_var", &self.shell_var)
+            .field("shell_env", &names)
+            .finish()
+    }
+}
+
+/// Where the base environment of agent processes comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// Run the login shell (`docs/design.md`, section 6). The app uses it.
+    LoginShell(ProbeOptions),
+    /// Use these variables as the probe result, with no shell. Tests use it.
+    Given(BTreeMap<OsString, OsString>),
+}
+
+/// The options of [`ProviderService::start_with`]. `ProviderService::start`
+/// uses [`ProviderOptions::default`]: the login shell of the app, no path of
+/// its own, and each check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderOptions {
+    pub probe: Probe,
+    /// A path for the CLI of a provider. It has the place of the override
+    /// variable in the discovery order: it wins, and a path that is not an
+    /// executable file is `ConfiguredPathMissing`.
+    pub cli_paths: BTreeMap<ProviderId, PathBuf>,
+    /// `false`: do not run the CLI (no `--version`, no `--help`, no check of
+    /// the path) for a provider with an entry in `cli_paths`. The credential
+    /// state still comes from the factory. Tests with `FakeProvider` and
+    /// `tokio::time::pause` use it: a paused clock and a child process do not
+    /// mix.
+    pub check_cli: bool,
+}
+
+impl Default for ProviderOptions {
+    fn default() -> Self {
+        Self {
+            probe: Probe::LoginShell(ProbeOptions::from_app_env(PROBE_LIMIT)),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+        }
+    }
+}
+
+impl ProviderOptions {
+    /// Options for a test: the given environment, and `FakeProvider` paths
+    /// that are not run. Each provider of `providers` is then installed,
+    /// unless its credential state says otherwise.
+    pub fn for_fake_providers(env: BTreeMap<OsString, OsString>, providers: &[ProviderId]) -> Self {
+        Self {
+            probe: Probe::Given(env),
+            cli_paths: providers
+                .iter()
+                .map(|id| (id.clone(), PathBuf::from("/nonexistent/fake-cli")))
+                .collect(),
+            check_cli: false,
+        }
+    }
+}
 
 /// The environment of agent processes. `Debug` prints only the count of
 /// variables, never a name or a value.

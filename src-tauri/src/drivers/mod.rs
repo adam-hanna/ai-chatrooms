@@ -20,6 +20,10 @@
 //! - `prompt` returns when the CLI has the input, and returns `TurnRunning` if
 //!   a turn runs.
 //! - `shutdown` is graceful, has a limit, and is safe to call two times.
+//! - The supervisor can drop the future of a call (a time limit, a shutdown).
+//!   After that, the only valid call is `shutdown`, and `shutdown` must then
+//!   stop each process that the driver started, also one that the dropped call
+//!   started. `FakeDriver` records any other call as a violation.
 //! - A driver logs CLI output only at debug level. `AgentEnv` and [`BusUrl`]
 //!   print no value in `Debug`.
 

@@ -20,8 +20,8 @@
 //!   heartbeat.
 //!
 //! Wave 0 (#56) declares each type and signature. Each body returns
-//! [`StoreError::NotImplemented`]. Issue #57 writes the bodies and removes
-//! that variant.
+//! [`StoreError::NotImplemented`]. Issue #57 writes the bodies. The variant
+//! stays, and after #57 no method returns it.
 //!
 //! # Writes and reads
 //!
@@ -79,7 +79,7 @@ pub mod supervisor;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
 pub use process::{ChildRow, ProcessLog};
-pub use supervisor::{NewTurn, SessionRow, SupervisorStore, TurnUsage};
+pub use supervisor::{NewTurn, SessionRow, SupervisorStore, TurnEventRow, TurnRow, TurnUsage};
 
 /// The result of a store method.
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
@@ -103,9 +103,10 @@ pub enum StoreError {
     /// A row holds a value that the code cannot read.
     #[error("the database holds a value that is not valid: {0}")]
     Corrupt(String),
-    /// The body of the method is not written yet. Issue #57 removes this
-    /// variant.
-    #[error("the store method is not implemented (issue #57)")]
+    /// The body of the method is not written. The stubs of wave 0 (#56)
+    /// return it. The variant is permanent, so that issue #57 finishes in the
+    /// files that it owns: after #57 no method returns it.
+    #[error("the store method is not implemented")]
     NotImplemented,
 }
 
@@ -629,40 +630,6 @@ mod tests {
         let again = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
         assert!(again.take_hub_writer().is_ok());
         again.close().await;
-        store.close().await;
-    }
-
-    #[tokio::test]
-    async fn each_store_method_of_wave_0_reports_not_implemented() {
-        // The stubs never succeed in silence. Issue #57 replaces this test.
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
-        let room = crate::model::RoomId::from("r");
-        assert!(matches!(
-            store.rooms().await,
-            Err(StoreError::NotImplemented)
-        ));
-        assert!(matches!(
-            store.room(&room).await,
-            Err(StoreError::NotImplemented)
-        ));
-        assert!(matches!(
-            store.setting("k").await,
-            Err(StoreError::NotImplemented)
-        ));
-        let mut writer = store.take_hub_writer().unwrap();
-        assert!(matches!(
-            writer.recover().await,
-            Err(StoreError::NotImplemented)
-        ));
-        assert!(matches!(
-            store.supervisor().close_open_turns().await,
-            Err(StoreError::NotImplemented)
-        ));
-        assert!(matches!(
-            store.process_log().open_children().await,
-            Err(StoreError::NotImplemented)
-        ));
         store.close().await;
     }
 

@@ -16,17 +16,20 @@
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
+use crate::bus_mcp::BusServer;
 use crate::cli_env::ProviderService;
 use crate::commands::AppInfo;
 use crate::data_dir::{self, Build};
 use crate::error::{Error, Result};
 use crate::events::{self, EventSink, TauriSink};
 use crate::hub::HubHandle;
+use crate::process::ProcessManager;
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::{SupervisorHandle, supervisor_channel};
 
@@ -40,10 +43,18 @@ pub struct Core {
     supervisors: SupervisorHandle,
     providers: Arc<ProviderService>,
     events: Arc<dyn EventSink>,
+    bus: Option<Arc<BusServer>>,
+    processes: Option<Arc<ProcessManager>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// The parts of a [`Core`]. Tests of the commands build a core from handles
-/// with [`Core::from_parts`].
+/// with [`CoreParts::new`] and [`Core::from_parts`].
+///
+/// The struct is `non_exhaustive`: code outside the crate (the integration
+/// tests) must use [`CoreParts::new`] and the `with_*` methods, so that a later
+/// part with a default breaks no test.
+#[non_exhaustive]
 pub struct CoreParts {
     pub name: String,
     pub version: String,
@@ -52,6 +63,60 @@ pub struct CoreParts {
     pub supervisors: SupervisorHandle,
     pub providers: Arc<ProviderService>,
     pub events: Arc<dyn EventSink>,
+    /// The bus MCP server. `None` in tests of the commands.
+    pub bus: Option<Arc<BusServer>>,
+    /// The process manager. `None` in tests of the commands.
+    pub processes: Option<Arc<ProcessManager>>,
+    /// The tasks of the actors (the hub, the supervisor manager). `Core::abort`
+    /// aborts them.
+    pub tasks: Vec<JoinHandle<()>>,
+}
+
+impl CoreParts {
+    /// The parts that each core has. The other parts are empty.
+    pub fn new(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        store: Store,
+        hub: HubHandle,
+        supervisors: SupervisorHandle,
+        providers: Arc<ProviderService>,
+        events: Arc<dyn EventSink>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+            store,
+            hub,
+            supervisors,
+            providers,
+            events,
+            bus: None,
+            processes: None,
+            tasks: Vec::new(),
+        }
+    }
+
+    /// Adds the bus server.
+    #[must_use]
+    pub fn with_bus(mut self, bus: Arc<BusServer>) -> Self {
+        self.bus = Some(bus);
+        self
+    }
+
+    /// Adds the process manager.
+    #[must_use]
+    pub fn with_processes(mut self, processes: Arc<ProcessManager>) -> Self {
+        self.processes = Some(processes);
+        self
+    }
+
+    /// Adds the task of an actor.
+    #[must_use]
+    pub fn with_task(mut self, task: JoinHandle<()>) -> Self {
+        self.tasks.push(task);
+        self
+    }
 }
 
 impl fmt::Debug for Core {
@@ -91,7 +156,7 @@ impl Core {
         // Handles with no task behind them: each call returns "stopped".
         let (hub, _) = HubHandle::channel(1);
         let (supervisors, _) = supervisor_channel();
-        Ok(Self::from_parts(CoreParts {
+        Ok(Self::from_parts(CoreParts::new(
             name,
             version,
             store,
@@ -99,7 +164,7 @@ impl Core {
             supervisors,
             providers,
             events,
-        }))
+        )))
     }
 
     /// Builds a core from its parts. Tests of the commands use it.
@@ -112,6 +177,23 @@ impl Core {
             supervisors: parts.supervisors,
             providers: parts.providers,
             events: parts.events,
+            bus: parts.bus,
+            processes: parts.processes,
+            tasks: Mutex::new(parts.tasks),
+        }
+    }
+
+    /// Aborts the task of each actor, with no shutdown step. It is the test
+    /// equivalent of a kill of the core (issue #75): the store stays as the
+    /// last commit left it.
+    pub fn abort(&self) {
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
         }
     }
 
@@ -151,6 +233,16 @@ impl Core {
     /// Returns the event sink.
     pub fn events(&self) -> &Arc<dyn EventSink> {
         &self.events
+    }
+
+    /// Returns the bus server, when the core has one.
+    pub fn bus(&self) -> Option<&Arc<BusServer>> {
+        self.bus.as_ref()
+    }
+
+    /// Returns the process manager, when the core has one.
+    pub fn processes(&self) -> Option<&Arc<ProcessManager>> {
+        self.processes.as_ref()
     }
 }
 
@@ -198,6 +290,17 @@ impl CoreState {
             Status::Failed(reason) => Err(Error::Startup(reason.clone())),
             Status::Starting => Err(Error::Startup("the core is still starting".to_owned())),
         }
+    }
+
+    /// Sets the core as ready. [`start_in`] calls it after a startup. Tests
+    /// of the commands call it with a core from [`Core::from_parts`].
+    pub fn set_ready(&self, core: Arc<Core>) {
+        self.set(Status::Ready(core));
+    }
+
+    /// Sets the startup as failed with this reason. Tests use it.
+    pub fn set_failed(&self, reason: impl Into<String>) {
+        self.set(Status::Failed(reason.into()));
     }
 
     /// Returns the core if the startup is complete. It does not wait.
@@ -303,5 +406,71 @@ fn fail<R: Runtime>(app: &AppHandle<R>, error: &Error) {
     match app.try_state::<CoreState>() {
         Some(state) => state.set(Status::Failed(error.to_string())),
         None => tracing::error!("the app does not manage a CoreState"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::RecordingSink;
+    use crate::supervisor::supervisor_channel;
+
+    async fn core(dir: &Path, task: JoinHandle<()>) -> Arc<Core> {
+        let store = Store::open(&dir.join(DATABASE_FILE)).await.unwrap();
+        let events: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+        let providers = ProviderService::start_with(
+            Vec::new(),
+            store.clone(),
+            Arc::clone(&events),
+            crate::cli_env::ProviderOptions::for_fake_providers(Default::default(), &[]),
+        )
+        .await;
+        let (hub, _rx) = HubHandle::channel(1);
+        let (supervisors, _rx) = supervisor_channel();
+        let parts =
+            CoreParts::new("n", "v", store, hub, supervisors, providers, events).with_task(task);
+        Arc::new(Core::from_parts(parts))
+    }
+
+    fn idle_task() -> JoinHandle<()> {
+        tokio::spawn(std::future::pending::<()>())
+    }
+
+    #[tokio::test]
+    async fn set_ready_gives_the_core_to_each_waiting_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(CoreState::new());
+        let waiter = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { state.ready().await.map(|core| core.name.clone()) })
+        };
+        state.set_ready(core(dir.path(), idle_task()).await);
+        assert_eq!(waiter.await.unwrap().unwrap(), "n");
+        assert!(state.current().is_some());
+        assert!(state.current().unwrap().bus().is_none());
+    }
+
+    #[tokio::test]
+    async fn set_failed_gives_a_startup_error() {
+        let state = CoreState::new();
+        state.set_failed("no disk");
+        let error = state.ready().await.unwrap_err();
+        assert!(error.to_string().contains("no disk"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn abort_ends_each_task_one_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        });
+        let core = core(dir.path(), task).await;
+        core.abort();
+        core.abort();
+        // The sender is dropped only when the task stops.
+        assert!(stopped.await.is_err());
+        assert!(core.tasks.lock().unwrap().is_empty());
     }
 }

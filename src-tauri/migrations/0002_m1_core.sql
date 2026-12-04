@@ -36,7 +36,7 @@ CREATE TABLE members (
   effort            TEXT,               -- low | medium | high | max
   prompt            TEXT NOT NULL DEFAULT '',
   permission_preset TEXT,               -- ask | edit_worktree | full_auto
-  launch_env        TEXT,               -- native (the only value in v1)
+  launch_env        TEXT NOT NULL DEFAULT 'native',  -- native (the only value in v1)
   cwd               TEXT,
   worktree_path     TEXT,
   branch            TEXT,
@@ -64,6 +64,8 @@ CREATE TABLE sessions (
   ended_at          INTEGER
 );
 CREATE INDEX sessions_by_member ON sessions(member_id, ended_at);
+-- A member has at most one open session (open_session_of reads it).
+CREATE UNIQUE INDEX one_open_session ON sessions(member_id) WHERE ended_at IS NULL;
 
 CREATE TABLE messages (
   room_id       TEXT NOT NULL REFERENCES rooms(id),
@@ -78,7 +80,8 @@ CREATE TABLE messages (
   routing_state TEXT NOT NULL,          -- addressed | needs_routing | routed | dismissed | stored_only
   sent_in_turn  TEXT,
   created_at    INTEGER NOT NULL,
-  PRIMARY KEY (room_id, seq)
+  PRIMARY KEY (room_id, seq),
+  FOREIGN KEY (room_id, reply_to) REFERENCES messages(room_id, seq)
 );
 
 CREATE TABLE deliveries (

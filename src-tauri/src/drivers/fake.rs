@@ -3,19 +3,39 @@
 //!
 //! A test makes a [`FakeProvider`] (a `DriverFactory`) and keeps its
 //! [`FakeControl`]. The control gives each member a [`FakeScript`], lets a
-//! [`FakeStep::Wait`] continue, simulates a crash, and lists each call of the
-//! supervisor. No sleep is necessary: a `Wait` step and the control make each
-//! interleaving exact.
+//! [`FakeStep::Wait`] continue, simulates a crash, lists each call of the
+//! supervisor, and lists each break of the driver contract. No sleep is
+//! necessary: a `Wait` step and the control make each interleaving exact.
 //!
 //! The driver keeps the contract of `drivers/mod.rs`:
 //!
 //! - `start` and `resume` send `SessionReady` before they return.
 //! - `prompt` sends `TurnStarted` before it returns. A task then runs the
 //!   steps of the turn and sends `TurnCompleted` one time, or `Exited`.
-//! - `prompt` while a turn runs **panics**. Each test with the fake driver thus
-//!   checks "one turn at a time".
-//! - `Exited` is the last event. After it each call returns
-//!   `DriverError::Exited`.
+//! - No event follows `Exited`. No event of a turn follows its `TurnCompleted`,
+//!   except the events of the steps after `End` in the script (a late
+//!   `ToolResult`, PRD 6.1). Each event goes through one lock that also
+//!   guards the end of a turn, so this holds on a multi-thread runtime too.
+//! - After `shutdown` returns, the driver sends no event.
+//!
+//! A break of the contract by the supervisor is a **violation**: `prompt`
+//! while a turn runs (it also panics, as design 9 says), a call after
+//! `Exited`, a call after `shutdown`, and a call other than `shutdown` after
+//! the future of an earlier call was dropped. [`FakeControl::violations`]
+//! lists them, so that a test sees a panic in a task that it does not join.
+//!
+//! # Scripts and member IDs
+//!
+//! The hub makes the member IDs in `create_room` and the supervisor starts the
+//! actors at once, so a test cannot always give a script by member ID before
+//! the member starts. Three ways work:
+//!
+//! 1. One `FakeProvider` for each agent, with [`FakeControl::default_script`].
+//! 2. [`FakeControl::script_for_text`]: the member whose instruction text (the
+//!    protocol card, the brief and the agent prompt) holds a text, for example
+//!    a unique agent prompt, takes the script at its first start or resume.
+//! 3. [`FakeControl::script`] by member ID, when the test makes the room before
+//!    the supervisor runs.
 //!
 //! This module is public and is not behind `cfg(test)`, because integration
 //! tests use it.
@@ -55,7 +75,7 @@ pub enum FakeStart {
     LoginNeeded,
     /// Returns `DriverError::StartCheck` with this check.
     StartCheck(StartCheck),
-    /// Never returns.
+    /// Never returns. The supervisor must drop the future (its time limit).
     Hang,
 }
 
@@ -69,19 +89,33 @@ pub enum FakeResume {
     UnknownSession,
     /// Returns `DriverError::Protocol`.
     Fail,
+    /// The process exits during the resume: sends `Exited` and returns
+    /// `DriverError::Exited`.
+    Exited(Option<i32>),
 }
 
 /// The script of one member.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FakeScript {
+    /// What each `start` does after `starts` is used up.
     pub start: FakeStart,
+    /// Used in order, one for each `start`, before `start`.
+    pub starts: Vec<FakeStart>,
+    /// What each `resume` does after `resumes` is used up.
     pub resume: FakeResume,
+    /// Used in order, one for each `resume`, before `resume`.
+    pub resumes: Vec<FakeResume>,
+    /// `start` and `resume` send this many recoverable `Error` events before
+    /// `SessionReady`. With more than the capacity of the event channel (256),
+    /// a supervisor that does not read events while the call is pending
+    /// blocks (`docs/design.md`, section 2.2).
+    pub errors_before_ready: usize,
     /// The first prompt after a successful `start` runs this turn.
     pub first_turn: FakeTurn,
     /// Used in order, one for each later prompt. The order continues over a
     /// new driver of the same member (after `Exited`).
     pub turns: Vec<FakeTurn>,
-    /// Used when `turns` is empty.
+    /// Used when `turns` is used up.
     pub then: FakeTurn,
 }
 
@@ -93,7 +127,10 @@ impl Default for FakeScript {
             start: FakeStart::Ok {
                 route: Route::Subscription,
             },
+            starts: Vec::new(),
             resume: FakeResume::Ok,
+            resumes: Vec::new(),
+            errors_before_ready: 0,
             first_turn: FakeTurn::default(),
             turns: Vec::new(),
             then: FakeTurn::default(),
@@ -101,16 +138,34 @@ impl Default for FakeScript {
     }
 }
 
-/// The steps of one turn.
+/// One turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FakeTurn {
     pub steps: Vec<FakeStep>,
+    /// `prompt` sends this many `TextDelta` events after `TurnStarted` and
+    /// before it returns. With more than 256, a supervisor that does not read
+    /// events while `prompt` is pending blocks.
+    pub deltas_before_return: usize,
+    /// `prompt` returns `DriverError::Protocol` and starts no turn
+    /// (`docs/design.md`, section 7, "`prompt` returns an error").
+    pub reject: bool,
 }
 
 impl FakeTurn {
     /// A turn with these steps.
     pub fn new(steps: Vec<FakeStep>) -> Self {
-        Self { steps }
+        Self {
+            steps,
+            ..Self::default()
+        }
+    }
+
+    /// A prompt that fails.
+    pub fn rejected() -> Self {
+        Self {
+            reject: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -120,7 +175,7 @@ pub enum FakeStep {
     /// Sends `TextDelta`.
     Text(String),
     /// Calls the bus tool `send` through the [`FakeBus`], with `ToolCall` and
-    /// `ToolResult` events.
+    /// `ToolResult` events. The tool call ID is `<turn id>-<step index>`.
     Send {
         to: Vec<String>,
         body: String,
@@ -131,6 +186,17 @@ pub enum FakeStep {
         tool: String,
         args: serde_json::Value,
     },
+    /// Sends `Usage`.
+    Usage {
+        context_tokens: u64,
+        context_window: Option<u64>,
+        input: u64,
+        output: u64,
+    },
+    /// Sends this event as it is, for example a `ToolCall` with an ID of the
+    /// test, or a `Compacted { cause: Provider }`. It is the only kind of step
+    /// that runs after `End`.
+    Event(DriverEvent),
     /// Waits for [`FakeControl::release`] with this gate.
     Wait(String),
     /// Sends `DriverEvent::Error`.
@@ -141,8 +207,11 @@ pub enum FakeStep {
     },
     /// The process exits in the turn: `Exited` and no `TurnCompleted`.
     Exit(Option<i32>),
-    /// Ends the turn with this stop reason. The steps after it do not run. A
-    /// turn with no `End` step ends with `Completed`.
+    /// Ends the turn with this stop reason. A turn with no `End` step ends
+    /// with `Completed`. Each `Event` step after `End` sends its event after
+    /// `TurnCompleted`, for example a late `ToolResult` (PRD 6.1). Another
+    /// kind of step after `End` is a script error: it is a violation, and it
+    /// does not run.
     End(StopReason),
 }
 
@@ -212,15 +281,25 @@ impl FakeProvider {
 }
 
 impl FakeControl {
-    /// Gives the member this script. It replaces the default script and the
-    /// progress of an earlier script. Give it before the member starts.
+    /// Gives the member this script. It replaces the script that the member
+    /// has, and the progress of that script.
     pub fn script(&self, member: &MemberId, script: FakeScript) {
         let mut state = self.shared.lock();
         state.member(member).script = Some(ScriptRun::new(script));
     }
 
-    /// The script of each member with no script of its own. A member takes
-    /// a copy at its first `start` or `resume`.
+    /// The first member with no script whose instruction text holds `text`
+    /// takes this script at its first `start` or `resume`. Use a text that
+    /// only one agent has, for example its prompt.
+    pub fn script_for_text(&self, text: &str, script: FakeScript) {
+        self.shared
+            .lock()
+            .text_scripts
+            .push((text.to_owned(), script));
+    }
+
+    /// The script of each member with no other script. A member takes a copy
+    /// at its first `start` or `resume`.
     pub fn default_script(&self, script: FakeScript) {
         self.shared.lock().default_script = script;
     }
@@ -246,6 +325,11 @@ impl FakeControl {
             .unwrap_or_default()
     }
 
+    /// The members that made a driver, in the order of their first `create`.
+    pub fn members(&self) -> Vec<MemberId> {
+        self.shared.lock().order.clone()
+    }
+
     /// The `LaunchConfig` of each `start` and `resume` of the member, in
     /// order.
     pub fn launches(&self, member: &MemberId) -> Vec<LaunchConfig> {
@@ -255,6 +339,12 @@ impl FakeControl {
             .get(member)
             .map(|fake| fake.launches.clone())
             .unwrap_or_default()
+    }
+
+    /// Each break of the driver contract so far, as a text that names the
+    /// member. A test checks that the list is empty at its end.
+    pub fn violations(&self) -> Vec<String> {
+        self.shared.lock().violations.clone()
     }
 
     /// Lets one `Wait` step with this gate continue. A release before the
@@ -270,18 +360,17 @@ impl FakeControl {
     }
 
     /// Simulates a crash of the process of the member: the running turn
-    /// stops with no `TurnCompleted`, and the driver sends `Exited`. Nothing
-    /// occurs when the member has no live driver.
-    pub fn exit(&self, member: &MemberId, code: Option<i32>) {
+    /// stops with no `TurnCompleted`, and the driver sends `Exited`. Returns
+    /// `false` when the member has no live driver (no driver, or its driver
+    /// already exited or was shut down). Call it in a tokio runtime.
+    pub fn exit(&self, member: &MemberId, code: Option<i32>) -> bool {
         let live = self
             .shared
             .lock()
             .members
             .get(member)
             .and_then(|fake| fake.live.upgrade());
-        if let Some(live) = live {
-            live.exit(code, None);
-        }
+        live.is_some_and(|live| live.exit_from_outside(code))
     }
 }
 
@@ -299,8 +388,15 @@ impl DriverFactory for FakeProvider {
         let live = Arc::new(Live {
             events: ctx.events,
             state: Mutex::new(LiveState::default()),
+            send_lock: tokio::sync::Mutex::new(()),
         });
-        self.shared.lock().member(&ctx.member).live = Arc::downgrade(&live);
+        {
+            let mut state = self.shared.lock();
+            if !state.order.contains(&ctx.member) {
+                state.order.push(ctx.member.clone());
+            }
+            state.member(&ctx.member).live = Arc::downgrade(&live);
+        }
         Ok(Box::new(FakeDriver {
             member: ctx.member,
             shared: Arc::clone(&self.shared),
@@ -308,6 +404,8 @@ impl DriverFactory for FakeProvider {
             bus_url: None,
             session: None,
             first_turn_due: false,
+            in_call: false,
+            abandoned: false,
         }))
     }
 }
@@ -324,24 +422,35 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, SharedState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn violation(&self, member: &MemberId, text: String) {
+        tracing::warn!(%member, violation = %text, "FakeDriver: contract violation");
+        self.lock().violations.push(format!("{member}: {text}"));
+    }
 }
 
 struct SharedState {
     default_script: FakeScript,
+    text_scripts: Vec<(String, FakeScript)>,
     credential: CredentialState,
     bus: Option<Arc<dyn FakeBus>>,
     permits: HashMap<String, u32>,
     members: HashMap<MemberId, MemberFake>,
+    order: Vec<MemberId>,
+    violations: Vec<String>,
 }
 
 impl Default for SharedState {
     fn default() -> Self {
         Self {
             default_script: FakeScript::default(),
+            text_scripts: Vec::new(),
             credential: CredentialState::Subscription,
             bus: None,
             permits: HashMap::new(),
             members: HashMap::new(),
+            order: Vec::new(),
+            violations: Vec::new(),
         }
     }
 }
@@ -351,13 +460,27 @@ impl SharedState {
         self.members.entry(member.clone()).or_default()
     }
 
-    /// The script run of the member. A member with no script takes a copy of
-    /// the default script.
-    fn script_run(&mut self, member: &MemberId) -> &mut ScriptRun {
-        let default = self.default_script.clone();
+    /// The script run of the member. A member with no script takes the first
+    /// text script that matches its instructions, else the default script.
+    fn script_run(&mut self, member: &MemberId, instructions: &str) -> &mut ScriptRun {
+        let has_script = self
+            .members
+            .get(member)
+            .is_some_and(|fake| fake.script.is_some());
+        if !has_script {
+            let script = match self
+                .text_scripts
+                .iter()
+                .position(|(text, _)| instructions.contains(text.as_str()))
+            {
+                Some(index) => self.text_scripts.remove(index).1,
+                None => self.default_script.clone(),
+            };
+            self.member(member).script = Some(ScriptRun::new(script));
+        }
         self.member(member)
             .script
-            .get_or_insert_with(|| ScriptRun::new(default))
+            .get_or_insert_with(|| ScriptRun::new(FakeScript::default()))
     }
 }
 
@@ -371,9 +494,11 @@ struct MemberFake {
     live: Weak<Live>,
 }
 
-/// A script and the count of its `turns` that ran.
+/// A script and its progress.
 struct ScriptRun {
     script: FakeScript,
+    next_start: usize,
+    next_resume: usize,
     next_turn: usize,
 }
 
@@ -381,25 +506,62 @@ impl ScriptRun {
     fn new(script: FakeScript) -> Self {
         Self {
             script,
+            next_start: 0,
+            next_resume: 0,
             next_turn: 0,
         }
     }
 
+    fn next_start(&mut self) -> FakeStart {
+        next_of(
+            &self.script.starts,
+            &mut self.next_start,
+            &self.script.start,
+        )
+    }
+
+    fn next_resume(&mut self) -> FakeResume {
+        next_of(
+            &self.script.resumes,
+            &mut self.next_resume,
+            &self.script.resume,
+        )
+    }
+
     fn next_turn(&mut self) -> FakeTurn {
-        match self.script.turns.get(self.next_turn) {
-            Some(turn) => {
-                self.next_turn += 1;
-                turn.clone()
-            }
-            None => self.script.then.clone(),
+        next_of(&self.script.turns, &mut self.next_turn, &self.script.then)
+    }
+
+    /// The route of `SessionReady` after a resume.
+    fn route(&self) -> Route {
+        match self.script.start {
+            FakeStart::Ok { route } => route,
+            _ => Route::Subscription,
         }
     }
 }
 
+/// The item at `*next` of `list` (and moves `next`), else `rest`.
+fn next_of<T: Clone>(list: &[T], next: &mut usize, rest: &T) -> T {
+    match list.get(*next) {
+        Some(item) => {
+            *next += 1;
+            item.clone()
+        }
+        None => rest.clone(),
+    }
+}
+
 /// The part of one driver that its turn task and the control also use.
+///
+/// Each event goes out while `send_lock` is held, after a check of `state`.
+/// The end of a turn, an interrupt, an exit and a shutdown also take
+/// `send_lock`, or set `state` first. Thus no event can pass after the event
+/// that ends a turn or the driver.
 struct Live {
     events: mpsc::Sender<DriverEvent>,
     state: Mutex<LiveState>,
+    send_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -411,10 +573,25 @@ struct LiveState {
     closed: bool,
 }
 
+impl LiveState {
+    fn alive(&self) -> bool {
+        self.exited.is_none() && !self.closed
+    }
+}
+
 struct RunningTurn {
     id: TurnId,
     inputs: Vec<InputId>,
     task: Option<AbortHandle>,
+}
+
+/// Which events a send permits.
+#[derive(Clone, Copy)]
+enum SendGate<'a> {
+    /// The driver is alive.
+    Driver,
+    /// The driver is alive and this turn runs.
+    Turn(&'a TurnId),
 }
 
 impl Live {
@@ -422,71 +599,131 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ends the turn `turn` with `stop`, if it still runs. The caller that
-    /// takes the turn sends the one `TurnCompleted`.
-    async fn complete(&self, turn: &TurnId, stop: StopReason) {
-        let inputs = {
-            let mut state = self.lock();
-            match &state.turn {
-                Some(running) if &running.id == turn => {
-                    state.turn.take().map(|running| running.inputs)
+    /// Sends the event if the gate permits it. Returns `false` when it does
+    /// not: the caller then stops.
+    async fn send(&self, gate: SendGate<'_>, event: DriverEvent) -> bool {
+        let _order = self.send_lock.lock().await;
+        let permitted = {
+            let state = self.lock();
+            state.alive()
+                && match gate {
+                    SendGate::Driver => true,
+                    SendGate::Turn(turn) => state
+                        .turn
+                        .as_ref()
+                        .is_some_and(|running| &running.id == turn),
                 }
-                _ => None,
-            }
         };
-        if let Some(inputs) = inputs {
-            self.send(DriverEvent::TurnCompleted {
-                turn_id: turn.clone(),
-                stop,
-                inputs,
-            })
-            .await;
+        if permitted {
+            self.deliver(event).await;
         }
+        permitted
     }
 
-    /// The process exits: the running turn stops with no `TurnCompleted`, and
-    /// `Exited` is the last event. `own_turn` is the turn of a caller that is
-    /// the turn task itself, which must not abort itself.
-    fn exit(&self, code: Option<i32>, own_turn: Option<&TurnId>) {
-        {
-            let mut state = self.lock();
-            if state.exited.is_some() || state.closed {
-                return;
-            }
-            state.exited = Some(code);
-            if let Some(running) = state.turn.take()
-                && Some(&running.id) != own_turn
-                && let Some(task) = running.task
-            {
-                task.abort();
-            }
-        }
-        self.send_last(DriverEvent::Exited { code });
-    }
-
-    async fn send(&self, event: DriverEvent) {
+    async fn deliver(&self, event: DriverEvent) {
         if self.events.send(event).await.is_err() {
             tracing::debug!("the supervisor dropped the event channel");
         }
     }
 
-    /// Sends the last event without a wait when the channel has room, else
-    /// from a task.
-    fn send_last(&self, event: DriverEvent) {
-        match self.events.try_send(event) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(event)) => {
-                let events = self.events.clone();
-                match tokio::runtime::Handle::try_current() {
-                    Ok(runtime) => {
-                        runtime.spawn(async move {
-                            let _ = events.send(event).await;
-                        });
-                    }
-                    Err(_) => tracing::warn!("no runtime: the fake Exited event is lost"),
-                }
+    /// Ends the turn `turn` with `stop`, if it still runs. Returns `false`
+    /// when an interrupt or an exit ended it first.
+    async fn complete(&self, turn: &TurnId, stop: StopReason) -> bool {
+        let _order = self.send_lock.lock().await;
+        let inputs = {
+            let mut state = self.lock();
+            let ours = state.alive()
+                && state
+                    .turn
+                    .as_ref()
+                    .is_some_and(|running| &running.id == turn);
+            if ours {
+                state.turn.take().map(|running| running.inputs)
+            } else {
+                None
             }
+        };
+        match inputs {
+            Some(inputs) => {
+                self.deliver(DriverEvent::TurnCompleted {
+                    turn_id: turn.clone(),
+                    stop,
+                    inputs,
+                })
+                .await;
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Ends the running turn with `Interrupted`. Nothing occurs with no turn.
+    async fn interrupt(&self) {
+        let _order = self.send_lock.lock().await;
+        let running = {
+            let mut state = self.lock();
+            if state.alive() {
+                state.turn.take()
+            } else {
+                None
+            }
+        };
+        if let Some(running) = running {
+            if let Some(task) = running.task {
+                task.abort();
+            }
+            self.deliver(DriverEvent::TurnCompleted {
+                turn_id: running.id,
+                stop: StopReason::Interrupted,
+                inputs: running.inputs,
+            })
+            .await;
+        }
+    }
+
+    /// Marks the driver as exited and stops the running turn. Returns `false`
+    /// when it already ended. `own_turn` is the turn of the caller when the
+    /// caller is that turn task, which must not abort itself.
+    fn mark_exited(&self, code: Option<i32>, own_turn: Option<&TurnId>) -> bool {
+        let mut state = self.lock();
+        if !state.alive() {
+            return false;
+        }
+        state.exited = Some(code);
+        if let Some(running) = state.turn.take()
+            && Some(&running.id) != own_turn
+            && let Some(task) = running.task
+        {
+            task.abort();
+        }
+        true
+    }
+
+    /// The `Exit` step of a turn.
+    async fn exit_in_turn(&self, code: Option<i32>, turn: &TurnId) {
+        let _order = self.send_lock.lock().await;
+        if self.mark_exited(code, Some(turn)) {
+            self.deliver(DriverEvent::Exited { code }).await;
+        }
+    }
+
+    /// `FakeControl::exit`: a sync caller. The state changes at once, so that
+    /// no later event passes. `Exited` goes out from a task, after each send
+    /// that holds the lock now.
+    fn exit_from_outside(self: Arc<Self>, code: Option<i32>) -> bool {
+        if !self.mark_exited(code, None) {
+            return false;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    let _order = self.send_lock.lock().await;
+                    self.deliver(DriverEvent::Exited { code }).await;
+                });
+            }
+            Err(_) => tracing::warn!("FakeControl::exit with no tokio runtime: no Exited event"),
+        }
+        true
     }
 }
 
@@ -498,11 +735,47 @@ struct FakeDriver {
     bus_url: Option<BusUrl>,
     session: Option<SessionId>,
     first_turn_due: bool,
+    /// A call runs. Still `true` at the next call: its future was dropped.
+    in_call: bool,
+    /// The future of a call was dropped. Only `shutdown` is valid now.
+    abandoned: bool,
 }
 
 impl FakeDriver {
-    fn record(&self, call: FakeCall) {
+    /// Records the call and checks the order of calls. Each method calls it
+    /// first, and [`Self::leave`] last.
+    fn enter(&mut self, call: FakeCall) {
+        if self.in_call {
+            self.abandoned = true;
+        }
+        self.in_call = true;
+        let name = format!("{call:?}");
+        let is_shutdown = call == FakeCall::Shutdown;
         self.shared.lock().member(&self.member).calls.push(call);
+        if is_shutdown {
+            return;
+        }
+        let (exited, closed) = {
+            let state = self.live.lock();
+            (state.exited.is_some(), state.closed)
+        };
+        let problem = if self.abandoned {
+            Some("after a dropped call future (only shutdown is valid)")
+        } else if exited {
+            Some("after Exited (drop the driver)")
+        } else if closed {
+            Some("after shutdown")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.shared
+                .violation(&self.member, format!("{name} {problem}"));
+        }
+    }
+
+    fn leave(&mut self) {
+        self.in_call = false;
     }
 
     /// Fails after `Exited` and after `shutdown`.
@@ -517,13 +790,13 @@ impl FakeDriver {
         Ok(())
     }
 
-    /// Records the launch and checks the model.
+    /// Records the launch, resolves the script and checks the model.
     fn launch(&mut self, cfg: &LaunchConfig) -> DriverResult<()> {
-        self.shared
-            .lock()
-            .member(&self.member)
-            .launches
-            .push(cfg.clone());
+        {
+            let mut state = self.shared.lock();
+            state.member(&self.member).launches.push(cfg.clone());
+            state.script_run(&self.member, &cfg.instructions);
+        }
         self.check_alive()?;
         if let Some(model) = &cfg.model
             && model != FAKE_MODEL
@@ -535,48 +808,49 @@ impl FakeDriver {
         self.bus_url = Some(cfg.bus_url.clone());
         Ok(())
     }
-}
 
-#[async_trait]
-impl AgentDriver for FakeDriver {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            resume: true,
-            steer: true,
-            effort_levels: Effort::ALL.to_vec(),
-            ..Capabilities::default()
-        }
-    }
-
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
-        self.record(FakeCall::ListModels);
-        Ok(vec![ModelInfo {
-            id: FAKE_MODEL.to_owned(),
-            display_name: "Fake model".to_owned(),
-            is_default: true,
-            effort_levels: Effort::ALL.to_vec(),
-        }])
-    }
-
-    async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
-        self.record(FakeCall::Start);
-        self.launch(cfg)?;
-        let start = self
+    /// The recoverable errors before `SessionReady`, then `SessionReady`.
+    async fn ready(&self, session: &SessionId, route: Route) {
+        let noise = self
             .shared
             .lock()
-            .script_run(&self.member)
+            .member(&self.member)
             .script
-            .start
-            .clone();
+            .as_ref()
+            .map_or(0, |run| run.script.errors_before_ready);
+        for index in 0..noise {
+            let error = DriverEvent::Error {
+                message: format!("fake start event {index}"),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            };
+            if !self.live.send(SendGate::Driver, error).await {
+                return;
+            }
+        }
+        self.live
+            .send(
+                SendGate::Driver,
+                DriverEvent::SessionReady {
+                    session_id: session.clone(),
+                    route,
+                },
+            )
+            .await;
+    }
+
+    async fn do_start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
+        self.launch(cfg)?;
+        let start = {
+            let mut state = self.shared.lock();
+            state
+                .script_run(&self.member, &cfg.instructions)
+                .next_start()
+        };
         match start {
             FakeStart::Ok { route } => {
                 let session = SessionId::new_v7();
-                self.live
-                    .send(DriverEvent::SessionReady {
-                        session_id: session.clone(),
-                        route,
-                    })
-                    .await;
+                self.ready(&session, route).await;
                 self.session = Some(session.clone());
                 self.first_turn_due = true;
                 Ok(session)
@@ -592,247 +866,360 @@ impl AgentDriver for FakeDriver {
         }
     }
 
-    async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
-        self.record(FakeCall::Resume(id.clone()));
+    async fn do_resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
         self.launch(cfg)?;
-        let script = self.shared.lock().script_run(&self.member).script.clone();
-        match script.resume {
+        let (resume, route) = {
+            let mut state = self.shared.lock();
+            let run = state.script_run(&self.member, &cfg.instructions);
+            (run.next_resume(), run.route())
+        };
+        match resume {
             FakeResume::Ok => {
-                let route = match script.start {
-                    FakeStart::Ok { route } => route,
-                    _ => Route::Subscription,
-                };
-                self.live
-                    .send(DriverEvent::SessionReady {
-                        session_id: id.clone(),
-                        route,
-                    })
-                    .await;
+                self.ready(id, route).await;
                 self.session = Some(id.clone());
                 self.first_turn_due = false;
                 Ok(())
             }
             FakeResume::UnknownSession => Err(DriverError::UnknownSession(id.to_string())),
             FakeResume::Fail => Err(DriverError::Protocol("the fake resume failed".to_owned())),
+            FakeResume::Exited(code) => {
+                let _order = self.live.send_lock.lock().await;
+                if self.live.mark_exited(code, None) {
+                    self.live.deliver(DriverEvent::Exited { code }).await;
+                }
+                Err(DriverError::Exited { code })
+            }
         }
-    }
-
-    async fn list_sessions(&mut self, _cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
-        self.record(FakeCall::ListSessions);
-        Err(DriverError::Unsupported("list_sessions"))
     }
 
     #[allow(
         clippy::panic,
         reason = "docs/design.md, section 9: the fake driver panics on a second turn, so that each test checks one turn at a time."
     )]
-    async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
-        self.record(FakeCall::Prompt(input.text.clone()));
+    async fn do_prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
         self.check_alive()?;
         if self.session.is_none() {
             return Err(DriverError::NoSession);
         }
         let turn = {
             let mut state = self.shared.lock();
-            let run = state.script_run(&self.member);
+            let run = state.script_run(&self.member, "");
             if std::mem::take(&mut self.first_turn_due) {
                 run.script.first_turn.clone()
             } else {
                 run.next_turn()
             }
         };
-        let turn_id = TurnId::new_v7();
-        {
-            let mut state = self.live.lock();
-            if let Some(running) = &state.turn {
-                panic!(
-                    "FakeDriver: prompt while the turn {} runs (one turn at a time)",
-                    running.id
-                );
-            }
-            state.turn = Some(RunningTurn {
-                id: turn_id.clone(),
-                inputs: vec![input.id],
-                task: None,
-            });
+        if turn.reject {
+            return Err(DriverError::Protocol("the fake prompt failed".to_owned()));
         }
+        let turn_id = TurnId::new_v7();
+        let running = self
+            .live
+            .lock()
+            .turn
+            .as_ref()
+            .map(|running| running.id.clone());
+        if let Some(running) = running {
+            let text = format!("prompt while the turn {running} runs (one turn at a time)");
+            self.shared.violation(&self.member, text.clone());
+            panic!("FakeDriver: {text}");
+        }
+        self.live.lock().turn = Some(RunningTurn {
+            id: turn_id.clone(),
+            inputs: vec![input.id],
+            task: None,
+        });
+        let gate = SendGate::Turn(&turn_id);
         self.live
-            .send(DriverEvent::TurnStarted {
-                turn_id: turn_id.clone(),
-            })
+            .send(
+                gate,
+                DriverEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                },
+            )
             .await;
+        for _ in 0..turn.deltas_before_return {
+            let delta = DriverEvent::TextDelta {
+                text: ".".to_owned(),
+            };
+            if !self.live.send(gate, delta).await {
+                break;
+            }
+        }
         let task = tokio::spawn(run_turn(
             Arc::clone(&self.shared),
             Arc::clone(&self.live),
+            self.member.clone(),
             self.bus_url.clone(),
             turn_id.clone(),
-            turn,
+            turn.steps,
         ));
         let mut state = self.live.lock();
-        if let Some(running) = state.turn.as_mut()
-            && running.id == turn_id
-        {
-            running.task = Some(task.abort_handle());
+        match state.turn.as_mut() {
+            Some(running) if running.id == turn_id => running.task = Some(task.abort_handle()),
+            _ => task.abort(),
         }
         Ok(turn_id)
     }
+}
+
+#[async_trait]
+impl AgentDriver for FakeDriver {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: true,
+            steer: true,
+            effort_levels: Effort::ALL.to_vec(),
+            ..Capabilities::default()
+        }
+    }
+
+    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+        self.enter(FakeCall::ListModels);
+        self.leave();
+        Ok(vec![ModelInfo {
+            id: FAKE_MODEL.to_owned(),
+            display_name: "Fake model".to_owned(),
+            is_default: true,
+            effort_levels: Effort::ALL.to_vec(),
+        }])
+    }
+
+    async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
+        self.enter(FakeCall::Start);
+        let result = self.do_start(cfg).await;
+        self.leave();
+        result
+    }
+
+    async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
+        self.enter(FakeCall::Resume(id.clone()));
+        let result = self.do_resume(cfg, id).await;
+        self.leave();
+        result
+    }
+
+    async fn list_sessions(&mut self, _cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+        self.enter(FakeCall::ListSessions);
+        self.leave();
+        Err(DriverError::Unsupported("list_sessions"))
+    }
+
+    async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
+        self.enter(FakeCall::Prompt(input.text.clone()));
+        let result = self.do_prompt(input).await;
+        self.leave();
+        result
+    }
 
     async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
-        self.record(FakeCall::Steer(input.text.clone()));
-        self.check_alive()?;
-        match self.live.lock().turn.as_mut() {
-            Some(running) => {
-                running.inputs.push(input.id);
-                Ok(())
-            }
-            None => Err(DriverError::Protocol("no turn runs".to_owned())),
-        }
+        self.enter(FakeCall::Steer(input.text.clone()));
+        let result = self
+            .check_alive()
+            .and_then(|()| match self.live.lock().turn.as_mut() {
+                Some(running) => {
+                    running.inputs.push(input.id);
+                    Ok(())
+                }
+                None => Err(DriverError::Protocol("no turn runs".to_owned())),
+            });
+        self.leave();
+        result
     }
 
     async fn interrupt(&mut self) -> DriverResult<()> {
-        self.record(FakeCall::Interrupt);
-        self.check_alive()?;
-        let running = self.live.lock().turn.take();
-        if let Some(running) = running {
-            if let Some(task) = running.task {
-                task.abort();
-            }
-            self.live
-                .send(DriverEvent::TurnCompleted {
-                    turn_id: running.id,
-                    stop: StopReason::Interrupted,
-                    inputs: running.inputs,
-                })
-                .await;
+        self.enter(FakeCall::Interrupt);
+        let result = self.check_alive();
+        if result.is_ok() {
+            self.live.interrupt().await;
         }
-        Ok(())
+        self.leave();
+        result
     }
 
     async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
-        self.record(FakeCall::Compact(keep));
+        self.enter(FakeCall::Compact(keep));
+        self.leave();
         Err(DriverError::Unsupported("compact"))
     }
 
     async fn answer_permission(&mut self, id: PermissionId, _d: Decision) -> DriverResult<()> {
-        self.record(FakeCall::AnswerPermission(id));
+        self.enter(FakeCall::AnswerPermission(id));
+        self.leave();
         Err(DriverError::Unsupported("answer_permission"))
     }
 
     async fn set_model(&mut self, model: &str, _effort: Effort) -> DriverResult<()> {
-        self.record(FakeCall::SetModel(model.to_owned()));
+        self.enter(FakeCall::SetModel(model.to_owned()));
+        self.leave();
         Err(DriverError::Unsupported("set_model"))
     }
 
     async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
-        self.record(FakeCall::SetPermissionPreset(preset));
+        self.enter(FakeCall::SetPermissionPreset(preset));
+        self.leave();
         Err(DriverError::Unsupported("set_permission_preset"))
     }
 
     async fn shutdown(&mut self) -> DriverResult<()> {
-        self.record(FakeCall::Shutdown);
-        let mut state = self.live.lock();
-        state.closed = true;
-        if let Some(running) = state.turn.take()
-            && let Some(task) = running.task
+        self.enter(FakeCall::Shutdown);
         {
-            task.abort();
+            // Take the lock, so that no send is in progress when this returns.
+            let _order = self.live.send_lock.lock().await;
+            let mut state = self.live.lock();
+            state.closed = true;
+            if let Some(running) = state.turn.take()
+                && let Some(task) = running.task
+            {
+                task.abort();
+            }
         }
+        self.abandoned = false;
+        self.leave();
         Ok(())
     }
 }
 
 /// Runs the steps of one turn. The task ends the turn one time: with
-/// `TurnCompleted`, or with `Exited` for an `Exit` step.
+/// `TurnCompleted`, or with `Exited` for an `Exit` step. It stops when an
+/// interrupt, an exit or a shutdown ended the turn first.
 async fn run_turn(
     shared: Arc<Shared>,
     live: Arc<Live>,
+    member: MemberId,
     bus_url: Option<BusUrl>,
     turn_id: TurnId,
-    turn: FakeTurn,
+    steps: Vec<FakeStep>,
 ) {
-    for (index, step) in turn.steps.into_iter().enumerate() {
-        match step {
-            FakeStep::Text(text) => live.send(DriverEvent::TextDelta { text }).await,
+    let gate = SendGate::Turn(&turn_id);
+    let mut steps = steps.into_iter().enumerate();
+    let mut stop = StopReason::Completed;
+    for (index, step) in steps.by_ref() {
+        let sent = match step {
+            FakeStep::Text(text) => live.send(gate, DriverEvent::TextDelta { text }).await,
             FakeStep::Send { to, body, kind } => {
                 let mut args = json!({ "to": to, "body": body });
                 if let Some(kind) = kind {
                     args["kind"] = json!(kind.as_str());
                 }
-                call_tool(
-                    &shared,
-                    &live,
-                    bus_url.as_ref(),
-                    &turn_id,
+                let call = ToolStep {
+                    shared: &shared,
+                    live: &live,
+                    bus_url: bus_url.as_ref(),
+                    turn_id: &turn_id,
                     index,
-                    "send",
-                    args,
-                )
-                .await;
+                };
+                call.run("send", args).await
             }
             FakeStep::Tool { tool, args } => {
-                call_tool(
-                    &shared,
-                    &live,
-                    bus_url.as_ref(),
-                    &turn_id,
+                let call = ToolStep {
+                    shared: &shared,
+                    live: &live,
+                    bus_url: bus_url.as_ref(),
+                    turn_id: &turn_id,
                     index,
-                    &tool,
-                    args,
-                )
-                .await;
+                };
+                call.run(&tool, args).await
             }
-            FakeStep::Wait(gate) => wait_for(&shared, &gate).await,
+            FakeStep::Usage {
+                context_tokens,
+                context_window,
+                input,
+                output,
+            } => {
+                let usage = DriverEvent::Usage {
+                    context_tokens,
+                    context_window,
+                    input,
+                    output,
+                };
+                live.send(gate, usage).await
+            }
+            FakeStep::Event(event) => live.send(gate, event).await,
+            FakeStep::Wait(gate_name) => {
+                wait_for(&shared, &gate_name).await;
+                true
+            }
             FakeStep::Error {
                 message,
                 kind,
                 recoverable,
             } => {
-                live.send(DriverEvent::Error {
+                let error = DriverEvent::Error {
                     message,
                     kind,
                     recoverable,
-                })
-                .await;
+                };
+                live.send(gate, error).await
             }
             FakeStep::Exit(code) => {
-                live.exit(code, Some(&turn_id));
+                live.exit_in_turn(code, &turn_id).await;
                 return;
             }
-            FakeStep::End(stop) => {
-                live.complete(&turn_id, stop).await;
-                return;
+            FakeStep::End(reason) => {
+                stop = reason;
+                break;
             }
+        };
+        if !sent {
+            return;
         }
     }
-    live.complete(&turn_id, StopReason::Completed).await;
+    if !live.complete(&turn_id, stop).await {
+        return;
+    }
+    // The steps after `End`: only `Event` steps run.
+    for (index, step) in steps {
+        match step {
+            FakeStep::Event(event) => {
+                if !live.send(SendGate::Driver, event).await {
+                    return;
+                }
+            }
+            other => shared.violation(
+                &member,
+                format!("script error: step {index} ({other:?}) after End does not run"),
+            ),
+        }
+    }
 }
 
-/// Calls one bus tool with a `ToolCall` and a `ToolResult` event.
-async fn call_tool(
-    shared: &Shared,
-    live: &Live,
-    bus_url: Option<&BusUrl>,
-    turn_id: &TurnId,
+/// One bus tool call of a turn.
+struct ToolStep<'a> {
+    shared: &'a Shared,
+    live: &'a Live,
+    bus_url: Option<&'a BusUrl>,
+    turn_id: &'a TurnId,
     index: usize,
-    tool: &str,
-    args: serde_json::Value,
-) {
-    let id = format!("{turn_id}-{index}");
-    live.send(DriverEvent::ToolCall {
-        id: id.clone(),
-        name: format!("mcp__{SERVER_NAME}__{tool}"),
-        input: args.clone(),
-    })
-    .await;
-    let bus = shared.lock().bus.clone();
-    let (ok, summary) = match (bus, bus_url) {
-        (Some(bus), Some(url)) => match bus.call(url, tool, args).await {
-            Ok(value) => (true, value.to_string()),
-            Err(error) => (false, error.message),
-        },
-        _ => (false, "the fake provider has no bus".to_owned()),
-    };
-    live.send(DriverEvent::ToolResult { id, ok, summary }).await;
+}
+
+impl ToolStep<'_> {
+    /// Calls the tool with a `ToolCall` and a `ToolResult` event. Returns
+    /// `false` when the turn ended first.
+    async fn run(&self, tool: &str, args: serde_json::Value) -> bool {
+        let gate = SendGate::Turn(self.turn_id);
+        let id = format!("{}-{}", self.turn_id, self.index);
+        let call = DriverEvent::ToolCall {
+            id: id.clone(),
+            name: format!("mcp__{SERVER_NAME}__{tool}"),
+            input: args.clone(),
+        };
+        if !self.live.send(gate, call).await {
+            return false;
+        }
+        let bus = self.shared.lock().bus.clone();
+        let (ok, summary) = match (bus, self.bus_url) {
+            (Some(bus), Some(url)) => match bus.call(url, tool, args).await {
+                Ok(value) => (true, value.to_string()),
+                Err(error) => (false, error.message),
+            },
+            _ => (false, "the fake provider has no bus".to_owned()),
+        };
+        self.live
+            .send(gate, DriverEvent::ToolResult { id, ok, summary })
+            .await
+    }
 }
 
 /// Waits until a release of `gate` is available, and takes it.
@@ -857,573 +1244,4 @@ async fn wait_for(shared: &Shared, gate: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::bus_mcp::ToolError;
-    use crate::model::LaunchEnv;
-    use crate::process::{ChildSpec, ManagedChild, ProcessError, ProcessSpawner};
-
-    /// A spawner that the fake driver never calls.
-    struct NoSpawner;
-
-    #[async_trait]
-    impl ProcessSpawner for NoSpawner {
-        async fn spawn(&self, _spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
-            Err(ProcessError::NotImplemented("no spawner in this test"))
-        }
-    }
-
-    /// A bus that records each call and answers with a fixed `seq`.
-    #[derive(Default)]
-    struct RecordingBus {
-        calls: Mutex<Vec<(String, String, serde_json::Value)>>,
-    }
-
-    #[async_trait]
-    impl FakeBus for RecordingBus {
-        async fn call(&self, url: &BusUrl, tool: &str, args: serde_json::Value) -> ToolOutcome {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((url.expose().to_owned(), tool.to_owned(), args));
-            if tool == "send" {
-                Ok(json!({ "seq": 1, "delivered_to": ["reviewer"] }))
-            } else {
-                Err(ToolError::new("unknown tool"))
-            }
-        }
-    }
-
-    const URL: &str = "http://127.0.0.1:1/mcp/token";
-
-    fn cfg() -> LaunchConfig {
-        LaunchConfig {
-            launch_env: LaunchEnv::Native,
-            cwd: PathBuf::from("/repo"),
-            model: None,
-            effort: None,
-            instructions: "card".into(),
-            bus_url: BusUrl::new(URL.to_owned()),
-            permission_preset: PermissionPreset::FullAuto,
-        }
-    }
-
-    fn member() -> MemberId {
-        MemberId::from("impl")
-    }
-
-    fn input(text: &str) -> TurnInput {
-        TurnInput {
-            id: InputId::new_v7(),
-            text: text.to_owned(),
-        }
-    }
-
-    struct Harness {
-        provider: Arc<FakeProvider>,
-        control: FakeControl,
-        events: mpsc::Receiver<DriverEvent>,
-        driver: Box<dyn AgentDriver>,
-    }
-
-    async fn harness(script: FakeScript) -> Harness {
-        let (provider, control) = FakeProvider::new("fake");
-        control.script(&member(), script);
-        let (driver, events) = driver(&provider).await;
-        Harness {
-            provider,
-            control,
-            events,
-            driver,
-        }
-    }
-
-    async fn driver(
-        provider: &FakeProvider,
-    ) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
-        let (tx, rx) = mpsc::channel(crate::drivers::EVENT_CHANNEL_CAPACITY);
-        let driver = provider
-            .create(DriverContext {
-                member: member(),
-                executable: PathBuf::from("/bin/false"),
-                env: Arc::new(AgentEnv::default()),
-                spawner: Arc::new(NoSpawner),
-                scratch_dir: PathBuf::from("/tmp"),
-                events: tx,
-            })
-            .await
-            .unwrap();
-        (driver, rx)
-    }
-
-    async fn next(events: &mut mpsc::Receiver<DriverEvent>) -> DriverEvent {
-        tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .expect("an event in time")
-            .expect("the channel is open")
-    }
-
-    /// Receives events until a `TurnCompleted` or `Exited`, and returns them.
-    async fn until_end(events: &mut mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
-        let mut seen = Vec::new();
-        loop {
-            let event = next(events).await;
-            let end = matches!(
-                event,
-                DriverEvent::TurnCompleted { .. } | DriverEvent::Exited { .. }
-            );
-            seen.push(event);
-            if end {
-                return seen;
-            }
-        }
-    }
-
-    /// Lets the turn task run, then tells if an event is waiting.
-    async fn nothing_waits(events: &mut mpsc::Receiver<DriverEvent>) -> bool {
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
-        events.try_recv().is_err()
-    }
-
-    async fn started(h: &mut Harness) -> SessionId {
-        let session = h.driver.start(&cfg()).await.unwrap();
-        assert_eq!(
-            next(&mut h.events).await,
-            DriverEvent::SessionReady {
-                session_id: session.clone(),
-                route: Route::Subscription
-            }
-        );
-        session
-    }
-
-    #[tokio::test]
-    async fn a_script_runs_in_order_and_send_calls_the_fake_bus() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![
-                FakeStep::Text("hel".into()),
-                FakeStep::Text("lo".into()),
-                FakeStep::Send {
-                    to: vec!["reviewer".into()],
-                    body: "please review".into(),
-                    kind: Some(MessageKind::Task),
-                },
-                FakeStep::Error {
-                    message: "slow".into(),
-                    kind: ErrorKind::Other,
-                    recoverable: true,
-                },
-            ]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        let bus = Arc::new(RecordingBus::default());
-        h.control.bus(bus.clone());
-        started(&mut h).await;
-
-        let first = input("first turn");
-        let turn = h.driver.prompt(first.clone()).await.unwrap();
-        let events = until_end(&mut h.events).await;
-        let id = format!("{turn}-2");
-        assert_eq!(
-            events,
-            vec![
-                DriverEvent::TurnStarted {
-                    turn_id: turn.clone()
-                },
-                DriverEvent::TextDelta { text: "hel".into() },
-                DriverEvent::TextDelta { text: "lo".into() },
-                DriverEvent::ToolCall {
-                    id: id.clone(),
-                    name: "mcp__room__send".into(),
-                    input: json!({ "to": ["reviewer"], "body": "please review", "kind": "task" }),
-                },
-                DriverEvent::ToolResult {
-                    id,
-                    ok: true,
-                    summary: json!({ "seq": 1, "delivered_to": ["reviewer"] }).to_string(),
-                },
-                DriverEvent::Error {
-                    message: "slow".into(),
-                    kind: ErrorKind::Other,
-                    recoverable: true
-                },
-                DriverEvent::TurnCompleted {
-                    turn_id: turn,
-                    stop: StopReason::Completed,
-                    inputs: vec![first.id],
-                },
-            ]
-        );
-        let calls = bus.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls,
-            vec![(
-                URL.to_owned(),
-                "send".to_owned(),
-                json!({ "to": ["reviewer"], "body": "please review", "kind": "task" })
-            )]
-        );
-    }
-
-    #[tokio::test]
-    async fn the_first_turn_then_the_turns_in_order_then_the_rest() {
-        let turn = |text: &str| FakeTurn::new(vec![FakeStep::Text(text.into())]);
-        let script = FakeScript {
-            first_turn: turn("first"),
-            turns: vec![turn("one"), turn("two")],
-            then: turn("then"),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        let mut texts = Vec::new();
-        for _ in 0..5 {
-            h.driver.prompt(input("x")).await.unwrap();
-            for event in until_end(&mut h.events).await {
-                if let DriverEvent::TextDelta { text } = event {
-                    texts.push(text);
-                }
-            }
-        }
-        assert_eq!(texts, ["first", "one", "two", "then", "then"]);
-    }
-
-    #[tokio::test]
-    async fn wait_stops_the_turn_until_release() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![
-                FakeStep::Wait("gate".into()),
-                FakeStep::Text("after".into()),
-            ]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        h.driver.prompt(input("x")).await.unwrap();
-        assert!(matches!(
-            next(&mut h.events).await,
-            DriverEvent::TurnStarted { .. }
-        ));
-        assert!(nothing_waits(&mut h.events).await, "the turn waits");
-        // Another gate does not release it.
-        h.control.release("other");
-        assert!(nothing_waits(&mut h.events).await, "the turn still waits");
-
-        h.control.release("gate");
-        let events = until_end(&mut h.events).await;
-        assert_eq!(
-            events[0],
-            DriverEvent::TextDelta {
-                text: "after".into()
-            }
-        );
-        assert!(matches!(
-            events[1],
-            DriverEvent::TurnCompleted {
-                stop: StopReason::Completed,
-                ..
-            }
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_release_before_the_wait_is_kept() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![FakeStep::Wait("gate".into())]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        h.control.release("gate");
-        started(&mut h).await;
-        h.driver.prompt(input("x")).await.unwrap();
-        let events = until_end(&mut h.events).await;
-        assert!(matches!(
-            events.last(),
-            Some(DriverEvent::TurnCompleted { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn exit_sends_exited_and_no_turn_completed() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![
-                FakeStep::Text("a".into()),
-                FakeStep::Exit(Some(1)),
-                FakeStep::Text("never".into()),
-            ]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        h.driver.prompt(input("x")).await.unwrap();
-        let events = until_end(&mut h.events).await;
-        assert!(matches!(events[0], DriverEvent::TurnStarted { .. }));
-        assert_eq!(events[1], DriverEvent::TextDelta { text: "a".into() });
-        assert_eq!(events[2], DriverEvent::Exited { code: Some(1) });
-        assert_eq!(events.len(), 3);
-        assert!(
-            nothing_waits(&mut h.events).await,
-            "Exited is the last event"
-        );
-        assert!(matches!(
-            h.driver.prompt(input("y")).await,
-            Err(DriverError::Exited { code: Some(1) })
-        ));
-    }
-
-    #[tokio::test]
-    async fn control_exit_stops_a_waiting_turn_with_exited() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![FakeStep::Wait("never".into())]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        h.driver.prompt(input("x")).await.unwrap();
-        assert!(matches!(
-            next(&mut h.events).await,
-            DriverEvent::TurnStarted { .. }
-        ));
-        h.control.exit(&member(), None);
-        assert_eq!(
-            next(&mut h.events).await,
-            DriverEvent::Exited { code: None }
-        );
-        assert!(nothing_waits(&mut h.events).await);
-        // A release after the crash gives no event.
-        h.control.release("never");
-        assert!(nothing_waits(&mut h.events).await);
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "one turn at a time")]
-    async fn prompt_in_a_running_turn_panics() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![FakeStep::Wait("gate".into())]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        h.driver.prompt(input("one")).await.unwrap();
-        let _ = h.driver.prompt(input("two")).await;
-    }
-
-    #[tokio::test]
-    async fn interrupt_ends_the_turn_with_interrupted_and_its_steered_inputs() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![FakeStep::Wait("gate".into())]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        let first = input("one");
-        let steered = input("urgent");
-        let turn = h.driver.prompt(first.clone()).await.unwrap();
-        h.driver.steer(steered.clone()).await.unwrap();
-        h.driver.interrupt().await.unwrap();
-        let events = until_end(&mut h.events).await;
-        assert_eq!(
-            events.last(),
-            Some(&DriverEvent::TurnCompleted {
-                turn_id: turn,
-                stop: StopReason::Interrupted,
-                inputs: vec![first.id, steered.id],
-            })
-        );
-        // The aborted task sends nothing more, also after a release.
-        h.control.release("gate");
-        assert!(nothing_waits(&mut h.events).await);
-        // An interrupt with no running turn returns Ok and gives no event.
-        h.driver.interrupt().await.unwrap();
-        assert!(nothing_waits(&mut h.events).await);
-        // The member is idle again: the next prompt does not panic.
-        h.driver.prompt(input("two")).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn end_sets_the_stop_reason() {
-        let script = FakeScript {
-            first_turn: FakeTurn::new(vec![
-                FakeStep::End(StopReason::Failed),
-                FakeStep::Text("never".into()),
-            ]),
-            ..FakeScript::default()
-        };
-        let mut h = harness(script).await;
-        started(&mut h).await;
-        h.driver.prompt(input("x")).await.unwrap();
-        let events = until_end(&mut h.events).await;
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            events[1],
-            DriverEvent::TurnCompleted {
-                stop: StopReason::Failed,
-                ..
-            }
-        ));
-    }
-
-    #[tokio::test]
-    async fn calls_lists_each_call_and_launches_each_config() {
-        let mut h = harness(FakeScript::default()).await;
-        assert!(h.control.calls(&member()).is_empty());
-        h.driver.list_models().await.unwrap();
-        let session = started(&mut h).await;
-        h.driver.prompt(input("first turn text")).await.unwrap();
-        until_end(&mut h.events).await;
-        assert!(matches!(
-            h.driver.compact(None).await,
-            Err(DriverError::Unsupported("compact"))
-        ));
-        h.driver.shutdown().await.unwrap();
-        h.driver.shutdown().await.unwrap();
-
-        // A new driver of the same member resumes the session.
-        let (mut driver, mut events) = driver(&h.provider).await;
-        driver.resume(&cfg(), &session).await.unwrap();
-        assert!(matches!(
-            next(&mut events).await,
-            DriverEvent::SessionReady { .. }
-        ));
-
-        assert_eq!(
-            h.control.calls(&member()),
-            vec![
-                FakeCall::ListModels,
-                FakeCall::Start,
-                FakeCall::Prompt("first turn text".into()),
-                FakeCall::Compact(None),
-                FakeCall::Shutdown,
-                FakeCall::Shutdown,
-                FakeCall::Resume(session),
-            ]
-        );
-        let launches = h.control.launches(&member());
-        assert_eq!(launches.len(), 2);
-        assert_eq!(launches[1].bus_url.expose(), URL);
-    }
-
-    #[tokio::test]
-    async fn start_and_resume_follow_the_script() {
-        for (start, expected) in [
-            (FakeStart::LoginNeeded, "login"),
-            (FakeStart::StartCheck(StartCheck::BusConnection), "check"),
-        ] {
-            let mut h = harness(FakeScript {
-                start,
-                ..FakeScript::default()
-            })
-            .await;
-            let error = h.driver.start(&cfg()).await.unwrap_err();
-            match expected {
-                "login" => assert!(matches!(error, DriverError::LoginNeeded(_))),
-                _ => assert!(matches!(
-                    error,
-                    DriverError::StartCheck {
-                        check: StartCheck::BusConnection,
-                        ..
-                    }
-                )),
-            }
-            assert!(nothing_waits(&mut h.events).await, "no SessionReady");
-        }
-
-        let mut h = harness(FakeScript {
-            resume: FakeResume::UnknownSession,
-            ..FakeScript::default()
-        })
-        .await;
-        let error = h
-            .driver
-            .resume(&cfg(), &SessionId::from("s"))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, DriverError::UnknownSession(id) if id == "s"));
-
-        // A model that is not in the list is refused.
-        let mut h = harness(FakeScript::default()).await;
-        let mut other = cfg();
-        other.model = Some("other".into());
-        assert!(matches!(
-            h.driver.start(&other).await,
-            Err(DriverError::InvalidConfig(_))
-        ));
-        other.model = Some(FAKE_MODEL.into());
-        h.driver.start(&other).await.unwrap();
-
-        // A hanging start does not return.
-        let mut h = harness(FakeScript {
-            start: FakeStart::Hang,
-            ..FakeScript::default()
-        })
-        .await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), h.driver.start(&cfg()))
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn the_default_script_and_the_credential_state_come_from_the_control() {
-        let (provider, control) = FakeProvider::new("fake");
-        assert_eq!(provider.descriptor().id, ProviderId::from("fake"));
-        let env = AgentEnv::default();
-        assert_eq!(
-            provider.credential_state(Path::new("/x"), &env).await,
-            CredentialState::Subscription
-        );
-        control.set_credential_state(CredentialState::LoginNeeded);
-        assert_eq!(
-            provider.credential_state(Path::new("/x"), &env).await,
-            CredentialState::LoginNeeded
-        );
-
-        control.default_script(FakeScript {
-            start: FakeStart::Ok {
-                route: Route::ApiKey,
-            },
-            ..FakeScript::default()
-        });
-        let (mut driver, mut events) = driver(&provider).await;
-        driver.start(&cfg()).await.unwrap();
-        assert!(matches!(
-            next(&mut events).await,
-            DriverEvent::SessionReady {
-                route: Route::ApiKey,
-                ..
-            }
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_driver_moves_into_a_spawned_task() {
-        let (provider, control) = FakeProvider::new("fake");
-        let (mut driver, mut events) = driver(&provider).await;
-        // `Box<dyn AgentDriver>` is `Send`, and so is each future of the trait.
-        let task = tokio::spawn(async move {
-            let session = driver.start(&cfg()).await.unwrap();
-            driver.prompt(input("x")).await.unwrap();
-            (driver, session)
-        });
-        let (_driver, session) = task.await.unwrap();
-        assert!(
-            matches!(next(&mut events).await, DriverEvent::SessionReady { session_id, .. } if session_id == session)
-        );
-        let end = until_end(&mut events).await;
-        assert!(matches!(
-            end.last(),
-            Some(DriverEvent::TurnCompleted { .. })
-        ));
-        assert_eq!(control.calls(&member()).len(), 2);
-        // A factory is shared as `Arc<dyn DriverFactory>`.
-        let factory: Arc<dyn DriverFactory> = provider;
-        assert_eq!(factory.descriptor().display_name, "Fake");
-    }
-}
+mod tests;

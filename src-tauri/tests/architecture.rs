@@ -2,27 +2,46 @@
 //! sections 1 and 3.2). The test reads the source files as text.
 //!
 //! 1. The texts `claude` and `codex` (in any case) do not occur in `hub/`,
-//!    `supervisor/`, `bus_mcp/`, `store/` or `model/`. A provider is a
-//!    `ProviderId` value, never a literal.
-//! 2. An `INSERT`, `UPDATE` or `DELETE` on a hub table (`rooms`, `members`,
-//!    `messages`, `deliveries`) occurs only in `store/hub.rs`.
-//! 3. The keyword `unsafe` and `cfg(target_os` occur only in
-//!    `process/platform.rs`. Line comments are not read for this rule.
+//!    `supervisor/`, `bus_mcp/`, `store/` or `model/`, also not in comments.
+//!    A provider is a `ProviderId` value, never a literal.
+//! 2. An SQL write to a hub table (`rooms`, `members`, `messages`,
+//!    `deliveries`) occurs only in `store/hub.rs`. The check reads the code and
+//!    its string literals, not the comments. It finds `INSERT [OR x] INTO`,
+//!    `REPLACE INTO`, `UPDATE [OR x] ... SET` and `DELETE FROM`, also with a
+//!    quoted name or a schema prefix such as `main.`.
+//! 3. The keyword `unsafe` and the word `target_os` occur only in
+//!    `process/platform.rs`. The check reads only code: no comment and no
+//!    string literal.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// The directories that must not name a provider.
 const PROVIDER_FREE: &[&str] = &["hub", "supervisor", "bus_mcp", "store", "model"];
-
-/// The tables that only `HubWriter` writes.
-const HUB_TABLES: &[&str] = &["rooms", "members", "messages", "deliveries"];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";
 
 /// The only file with platform-specific process code.
 const PLATFORM_FILE: &str = "process/platform.rs";
+
+/// An SQL write to a hub table.
+static HUB_WRITE: LazyLock<Regex> = LazyLock::new(|| {
+    let table =
+        r#"(?:(?:main|temp)\s*\.\s*)?\\?["`\[]?(?:rooms|members|messages|deliveries)\\?["`\]]?"#;
+    let end = r"(?:[^A-Za-z0-9_]|$)";
+    Regex::new(&format!(
+        r"(?is)\b(?:(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+{table}{end}|update(?:\s+or\s+\w+)?\s+{table}\s+set\b|delete\s+from\s+{table}{end})"
+    ))
+    .unwrap()
+});
+
+/// Platform-specific code.
+static PLATFORM_CODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:unsafe|target_os)\b").unwrap());
 
 fn src_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -53,23 +72,125 @@ fn rust_files(dir: &Path) -> Vec<(String, String)> {
     files
 }
 
-fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
-/// The text of a source line without its line comment. A `//` in a string
-/// also cuts the line: this gives fewer hits, never more.
-fn code_of(line: &str) -> &str {
-    line.split_once("//").map_or(line, |(code, _)| code)
-}
-
-/// Tells if `word` occurs in `text` as a whole word.
-fn has_word(text: &str, word: &str) -> bool {
-    text.match_indices(word).any(|(start, _)| {
-        let before = text[..start].chars().next_back();
-        let after = text[start + word.len()..].chars().next();
-        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
-    })
+/// The source with each comment replaced by spaces. With `strings: false`,
+/// each string and char literal is also replaced by spaces. Newlines stay,
+/// so that a line number stays correct.
+fn strip(source: &str, strings: bool) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        // A line comment.
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        // A block comment, also nested.
+        if c == '/' && next == Some('*') {
+            let mut depth = 0;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push(blank(chars[i]));
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // A raw string: r"..", r#".."#, br#".."#.
+        if (c == 'r' || (c == 'b' && next == Some('r'))) && !prev.is_some_and(is_ident) {
+            let start = if c == 'b' { i + 2 } else { i + 1 };
+            let mut hashes = 0;
+            while chars.get(start + hashes) == Some(&'#') {
+                hashes += 1;
+            }
+            if chars.get(start + hashes) == Some(&'"') {
+                let body = start + hashes + 1;
+                let mut end = body;
+                loop {
+                    if end >= chars.len() {
+                        break;
+                    }
+                    if chars[end] == '"'
+                        && (0..hashes).all(|h| chars.get(end + 1 + h) == Some(&'#'))
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                let close = (end + 1 + hashes).min(chars.len());
+                for (index, &ch) in chars.iter().enumerate().take(close).skip(i) {
+                    out.push(if strings || index < body || index >= end {
+                        ch
+                    } else {
+                        blank(ch)
+                    });
+                }
+                i = close;
+                continue;
+            }
+        }
+        // A string.
+        if c == '"' {
+            out.push('"');
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                let width = if chars[i] == '\\' { 2 } else { 1 };
+                for ch in chars.iter().skip(i).take(width) {
+                    out.push(if strings { *ch } else { blank(*ch) });
+                }
+                i += width;
+            }
+            if i < chars.len() {
+                out.push('"');
+                i += 1;
+            }
+            continue;
+        }
+        // A char literal ('x', '\n', '\u{..}'), not a lifetime ('a).
+        if c == '\'' {
+            let close = if next == Some('\\') {
+                (i + 2..chars.len()).find(|&j| chars[j] == '\'')
+            } else if chars.get(i + 2) == Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                out.push('\'');
+                for &ch in &chars[i + 1..close] {
+                    out.push(if strings { ch } else { blank(ch) });
+                }
+                out.push('\'');
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Rule 1: each line that names a provider.
@@ -84,42 +205,35 @@ fn provider_names(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// Rule 2: each write to a hub table. The SQL keyword and the table name can
-/// be on two lines, so the check reads the text with each run of white space
-/// as one space.
-fn hub_table_writes(source: &str) -> Vec<String> {
-    let flat = source
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let mut hits = Vec::new();
-    for table in HUB_TABLES {
-        for pattern in [
-            format!("insert into {table}"),
-            format!("insert or ignore into {table}"),
-            // Also matches `INSERT OR REPLACE INTO`.
-            format!("replace into {table}"),
-            format!("update {table}"),
-            format!("delete from {table}"),
-        ] {
-            if has_word(&flat, &pattern) {
-                hits.push(pattern);
-            }
-        }
-    }
-    hits
+/// The line number (from 1) of a byte offset.
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset].matches('\n').count() + 1
 }
 
-/// Rule 3: each line with `unsafe` or `cfg(target_os` in code.
-fn platform_code(source: &str) -> Vec<String> {
-    source
-        .lines()
-        .filter(|line| {
-            let code = code_of(line);
-            has_word(code, "unsafe") || code.replace(' ', "").contains("cfg(target_os")
+/// Rule 2: each SQL write to a hub table, with its line.
+fn hub_table_writes(source: &str) -> Vec<String> {
+    let code = strip(source, true);
+    HUB_WRITE
+        .find_iter(&code)
+        .map(|hit| {
+            let text = hit
+                .as_str()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("line {}: {text}", line_of(&code, hit.start()))
         })
-        .map(str::to_owned)
+        .collect()
+}
+
+/// Rule 3: each line with `unsafe` or `target_os` in code.
+fn platform_code(source: &str) -> Vec<String> {
+    let code = strip(source, false);
+    code.lines()
+        .zip(source.lines())
+        .enumerate()
+        .filter(|(_, (code, _))| PLATFORM_CODE.is_match(code))
+        .map(|(index, (_, line))| format!("line {}: {}", index + 1, line.trim()))
         .collect()
 }
 
@@ -145,16 +259,22 @@ fn no_provider_name_in_the_provider_free_modules() {
 #[test]
 fn only_store_hub_rs_writes_the_hub_tables() {
     let files = rust_files(&src_dir());
+    let writer = files
+        .iter()
+        .find(|(file, _)| file == HUB_WRITER_FILE)
+        .expect("store/hub.rs exists");
+    // The rule finds the writes of the one permitted file, so it can find
+    // a write elsewhere.
     assert!(
-        files.iter().any(|(file, _)| file == HUB_WRITER_FILE),
-        "{HUB_WRITER_FILE} exists"
+        !hub_table_writes(&writer.1).is_empty(),
+        "the check finds the SQL writes in {HUB_WRITER_FILE}"
     );
     let mut errors = Vec::new();
-    for (file, source) in files {
+    for (file, source) in &files {
         if file == HUB_WRITER_FILE {
             continue;
         }
-        for hit in hub_table_writes(&source) {
+        for hit in hub_table_writes(source) {
             errors.push(format!("{file}: {hit}"));
         }
     }
@@ -166,19 +286,23 @@ fn only_store_hub_rs_writes_the_hub_tables() {
 }
 
 #[test]
-fn only_process_platform_rs_has_unsafe_or_cfg_target_os() {
+fn only_process_platform_rs_has_unsafe_or_target_os() {
     let files = rust_files(&src_dir());
+    let platform = files
+        .iter()
+        .find(|(file, _)| file == PLATFORM_FILE)
+        .expect("process/platform.rs exists");
     assert!(
-        files.iter().any(|(file, _)| file == PLATFORM_FILE),
-        "{PLATFORM_FILE} exists"
+        !platform_code(&platform.1).is_empty(),
+        "the check finds the platform code in {PLATFORM_FILE}"
     );
     let mut errors = Vec::new();
-    for (file, source) in files {
+    for (file, source) in &files {
         if file == PLATFORM_FILE {
             continue;
         }
-        for line in platform_code(&source) {
-            errors.push(format!("{file}: {}", line.trim()));
+        for line in platform_code(source) {
+            errors.push(format!("{file}: {line}"));
         }
     }
     assert!(
@@ -198,8 +322,8 @@ fn the_crate_lint_denies_unsafe_code() {
     );
 }
 
-// The checkers themselves. Each rule must find a violation, so that the tests
-// above cannot pass on an empty result.
+// The checkers themselves: each rule finds each form of a violation, and no
+// false hit stops normal work.
 
 #[test]
 fn the_provider_check_finds_a_name_in_any_case() {
@@ -209,36 +333,80 @@ fn the_provider_check_finds_a_name_in_any_case() {
 }
 
 #[test]
-fn the_hub_table_check_finds_each_kind_of_write() {
-    assert_eq!(
-        hub_table_writes("sqlx::query(\"INSERT INTO rooms (id)\")"),
-        ["insert into rooms"]
-    );
-    assert_eq!(
-        hub_table_writes("\"UPDATE\n    deliveries SET\""),
-        ["update deliveries"]
-    );
-    assert_eq!(
-        hub_table_writes("DELETE FROM messages"),
-        ["delete from messages"]
-    );
-    assert_eq!(
-        hub_table_writes("insert or replace into members"),
-        ["replace into members"]
-    );
-    // Other tables and reads are not hits.
-    assert!(hub_table_writes("INSERT INTO turns; SELECT * FROM rooms").is_empty());
-    assert!(hub_table_writes("UPDATE rooms_archive").is_empty());
-    assert!(hub_table_writes("INSERT INTO child_processes").is_empty());
+fn the_hub_table_check_finds_each_form_of_a_write() {
+    let hits = [
+        "sqlx::query(\"INSERT INTO rooms (id) VALUES (?)\")",
+        "\"UPDATE\n    deliveries SET state = ?\"",
+        "\"DELETE FROM messages WHERE seq = ?\"",
+        "\"DELETE FROM messages\"",
+        "\"INSERT OR REPLACE INTO members (id)\"",
+        "\"REPLACE INTO members (id)\"",
+        "\"INSERT INTO \\\"rooms\\\" (id)\"",
+        "r#\"INSERT INTO \"rooms\" (id)\"#",
+        "\"UPDATE OR IGNORE rooms SET name = ?\"",
+        "\"INSERT OR ABORT INTO deliveries (seq)\"",
+        "\"INSERT INTO main.messages (seq)\"",
+        "\"insert into `members` (id)\"",
+    ];
+    for hit in hits {
+        assert_eq!(hub_table_writes(hit).len(), 1, "{hit}");
+    }
 }
 
 #[test]
-fn the_platform_check_finds_unsafe_and_cfg_target_os() {
-    assert_eq!(platform_code("let x = unsafe { f() };").len(), 1);
-    assert_eq!(platform_code("#[cfg( target_os = \"macos\")]").len(), 1);
-    assert_eq!(platform_code("#[cfg(target_os = \"linux\")]").len(), 1);
-    // The lint name, a comment and an identifier are not hits.
-    assert!(platform_code("#[allow(unsafe_code)]").is_empty());
-    assert!(platform_code("// no unsafe here").is_empty());
-    assert!(platform_code("let unsafe_count = 1;").is_empty());
+fn the_hub_table_check_ignores_comments_prose_and_other_tables() {
+    let misses = [
+        "/// The hub must update members of the cache here.",
+        "// DELETE FROM messages in a comment",
+        "/* INSERT INTO rooms (id) */",
+        "\"INSERT INTO turns (id)\"; \"SELECT * FROM rooms\"",
+        "\"UPDATE rooms_archive SET a = 1\"",
+        "\"INSERT INTO child_processes (id)\"",
+        "tracing::info!(\"we update members of the room\")",
+    ];
+    for miss in misses {
+        assert!(hub_table_writes(miss).is_empty(), "{miss}");
+    }
+}
+
+#[test]
+fn the_platform_check_finds_unsafe_and_each_target_os_form() {
+    let hits = [
+        "let x = unsafe { f() };",
+        "#[cfg(target_os = \"linux\")]",
+        "#[cfg( target_os = \"macos\")]",
+        "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]",
+        "#[cfg(not(target_os = \"windows\"))]",
+        "if cfg!(target_os = \"macos\") {}",
+        "unsafe fn f() {}",
+    ];
+    for hit in hits {
+        assert_eq!(platform_code(hit).len(), 1, "{hit}");
+    }
+}
+
+#[test]
+fn the_platform_check_ignores_comments_strings_and_names() {
+    let misses = [
+        "#[allow(unsafe_code)]",
+        "// no unsafe here",
+        "/* unsafe */ let a = 1;",
+        "let unsafe_count = 1;",
+        "let text = \"the preset is unsafe\";",
+        "let text = r#\"cfg(target_os)\"#;",
+        "let c = '\"'; let s = \"unsafe\";",
+        "fn f<'a>(x: &'a str) -> &'a str { x } // unsafe",
+    ];
+    for miss in misses {
+        assert!(platform_code(miss).is_empty(), "{miss}");
+    }
+}
+
+#[test]
+fn strip_keeps_the_lines() {
+    let source = "a // one\n/* two\nthree */ b \"four\nfive\" c";
+    let code = strip(source, false);
+    assert_eq!(code.lines().count(), source.lines().count());
+    assert!(code.contains('a') && code.contains('b') && code.contains('c'));
+    assert!(!code.contains("one") && !code.contains("three") && !code.contains("five"));
 }

@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use super::{StoreError, StoreResult};
 use crate::model::{
     MemberId, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId,
-    TurnTrigger, UnixMillis,
+    TurnState, TurnTrigger, UnixMillis,
 };
 
 /// The writer of the supervisor tables. Clones share the pools.
@@ -52,6 +52,30 @@ pub struct TurnUsage {
     pub context_window: Option<u64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+}
+
+/// A row of `turns`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRow {
+    pub id: TurnId,
+    pub member: MemberId,
+    pub session: SessionRowId,
+    pub trigger: TurnTrigger,
+    pub state: TurnState,
+    pub input: String,
+    /// `None` when `end_turn` got no usage.
+    pub usage: Option<TurnUsage>,
+    pub started_at: UnixMillis,
+    pub ended_at: Option<UnixMillis>,
+}
+
+/// A row of `turn_events`: one item of the transcript of a turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnEventRow {
+    pub turn: TurnId,
+    pub idx: u32,
+    pub kind: TurnEventKind,
+    pub payload: serde_json::Value,
 }
 
 impl SupervisorStore {
@@ -128,6 +152,24 @@ impl SupervisorStore {
         _kind: TurnEventKind,
         _payload: &serde_json::Value,
     ) -> StoreResult<()> {
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The turns of the member, in the order in which they started.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn turns_of(&self, _member: &MemberId) -> StoreResult<Vec<TurnRow>> {
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The transcript of a turn, in `idx` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn turn_events(&self, _turn: &TurnId) -> StoreResult<Vec<TurnEventRow>> {
         Err(StoreError::NotImplemented)
     }
 
