@@ -54,7 +54,7 @@ use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
     Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, ResultBlock, Stream,
     StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User, UserBlock, plain_name,
-    read_line, redact_bus_urls, truncate,
+    read_line_counted, redact_bus_urls, truncate,
 };
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
@@ -142,7 +142,10 @@ pub struct StreamParser {
     /// From `system/status` `"compacting"` to the end of the compaction. No
     /// recording shows if the CLI streams the summary request, and the summary
     /// holds the home directory. Thus no text and no tool call in this time.
+    /// See [`StreamParser::is_compacting`] for what ends it.
     compacting: bool,
+    /// The problems that `on_line` did not give as `Parsed::Invalid`.
+    dropped_problems: u64,
 }
 
 impl StreamParser {
@@ -169,6 +172,19 @@ impl StreamParser {
     /// message is written. Returns `TurnRunning` when a turn runs: the
     /// supervisor never causes this.
     ///
+    /// `on_prompt` refuses in two states. Each one has an end that the CLI
+    /// sends and an end that the driver can always make:
+    ///
+    /// | State | The CLI ends it with | The driver ends it with |
+    /// | --- | --- | --- |
+    /// | A turn runs ([`running_turn`](Self::running_turn)) | the `result` line of the turn, also an unreadable one or a slash command reply | [`on_exit`](Self::on_exit), after it stops the process (for example at the time limit of the turn) |
+    /// | A steered input waits ([`queued_inputs`](Self::queued_inputs)) | `command_lifecycle` `started` or `cancelled` of the input, `user_message_uuids` of a `result`, the next `system/init` with no running turn | [`clear_queued`](Self::clear_queued), [`on_cancelled`](Self::on_cancelled), [`on_exit`](Self::on_exit) |
+    ///
+    /// Thus, after any lines and calls, at most two calls (`clear_queued`,
+    /// then `on_exit` if a turn still runs) make the next `on_prompt` succeed.
+    /// A compaction ([`is_compacting`](Self::is_compacting)) does not block a
+    /// prompt.
+    ///
     /// Also returns `TurnRunning` while a steered input waits
     /// ([`queued_inputs`](Self::queued_inputs) is not empty): the CLI runs that
     /// input as the next turn, so a new user message would be taken into it,
@@ -177,6 +193,12 @@ impl StreamParser {
     /// the `TurnStarted` of each waiting input, or cancel them with the
     /// `interrupt` control request (`cancel_queued: true`) and give the
     /// `cancelled` list of its reply to [`on_cancelled`](Self::on_cancelled).
+    /// Give the wait a time limit. When no event names a waiting input in that
+    /// time, first make the CLI drop it (the `interrupt` control request with
+    /// `cancel_queued: true`, or stop the process), then call
+    /// [`clear_queued`](Self::clear_queued) and return its inputs to the
+    /// supervisor. Do not call `clear_queued` while the CLI can still run the
+    /// input: its reply then becomes text of the next turn of the parser.
     pub fn on_prompt(&mut self, input: &InputId) -> DriverResult<TurnId> {
         if self.turn.is_some() || !self.queued.is_empty() {
             return Err(DriverError::TurnRunning);
@@ -189,6 +211,48 @@ impl StreamParser {
     /// `cancel_queued: true`. No turn takes them (M3).
     pub fn on_cancelled(&mut self, inputs: &[InputId]) {
         self.queued.retain(|queued| !inputs.contains(queued));
+    }
+
+    /// Forgets each steered input that waits, and returns them in order. The
+    /// way out when the CLI names a waiting input in no event (see
+    /// [`on_prompt`](Self::on_prompt)). M3 only: in M1 the list is always
+    /// empty, because M1 does not steer.
+    ///
+    /// Call it only after the CLI dropped the inputs: send the `interrupt`
+    /// control request with `cancel_queued: true`, or stop the process.
+    /// Otherwise the CLI can still run a waiting input after the next prompt,
+    /// and its reply becomes text of the wrong turn. The parser only forgets
+    /// the inputs; it cannot make the CLI forget them.
+    pub fn clear_queued(&mut self) -> Vec<InputId> {
+        std::mem::take(&mut self.queued)
+    }
+
+    /// True from `system/status` `"compacting"` to the end of the compaction.
+    /// While it is true, no text delta and no `assistant` event become an
+    /// event. These end it: `system/status` with `status: null` (a good or a
+    /// failed compaction), `system/compact_boundary`, any `result` line, the
+    /// call [`end_compaction`](Self::end_compaction), and
+    /// [`on_exit`](Self::on_exit). A new prompt does not end it: the summary
+    /// must not become text of the new turn. If a `result` of a turn comes
+    /// while it is true, the CLI did not end the compaction, and the parser
+    /// sends `Error { kind: Other, recoverable: true }` before the other
+    /// events of that `result`, so that the hidden text is not silent.
+    pub fn is_compacting(&self) -> bool {
+        self.compacting
+    }
+
+    /// Ends the compaction state of [`is_compacting`](Self::is_compacting).
+    /// Call it when the end of a compaction does not come in the time limit
+    /// that the driver sets. The text after it is text again.
+    pub fn end_compaction(&mut self) {
+        self.compacting = false;
+    }
+
+    /// The count of problems that [`on_line`](Self::on_line) did not give as
+    /// [`Parsed::Invalid`], because their line had more than
+    /// [`MAX_PROBLEMS_PER_LINE`](super::protocol::MAX_PROBLEMS_PER_LINE).
+    pub fn dropped_problems(&self) -> u64 {
+        self.dropped_problems
     }
 
     /// Records a steered input: a user message that is written while a turn
@@ -214,19 +278,90 @@ impl StreamParser {
 
     /// Reads one stdout line. A line end at the end is permitted. The result
     /// is never empty: a line that gives nothing is `[Parsed::Ignore]`. A
-    /// field that degraded (see [`read_line`]) gives a [`Parsed::Invalid`]
+    /// field that degraded (see
+    /// [`read_line`](super::protocol::read_line)) gives a [`Parsed::Invalid`]
     /// before the results of the line.
+    ///
+    /// The bounds of the result of one line. A line has at most
+    /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes (else it
+    /// gives `Ignore`), and the parse keeps at most
+    /// [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES) values of it
+    /// (else it gives `Invalid(TooManyValues)`). The parse keeps only the keys
+    /// that a reader uses (see [`read_line`](super::protocol::read_line)).
+    ///
+    /// - [`Parsed::Invalid`]: at most
+    ///   [`MAX_PROBLEMS_PER_LINE`](super::protocol::MAX_PROBLEMS_PER_LINE).
+    ///   [`dropped_problems`](Self::dropped_problems) counts the others.
+    /// - `ToolCall` and `ToolResult`: at most one for each content block. A
+    ///   kept block has at least 3 values, so at most `MAX_LINE_VALUES / 3`
+    ///   together (measured: 2 726 from one line of minimal `tool_result`
+    ///   blocks). The CLI sends one block for each line.
+    /// - The `input` of all calls of one line: together at most
+    ///   [`MAX_KEPT_VALUE_BYTES`](super::protocol::MAX_KEPT_VALUE_BYTES) of
+    ///   memory, cut with
+    ///   [`TOOL_INPUT_CUT_MARK`](super::protocol::TOOL_INPUT_CUT_MARK), and a
+    ///   cut gives `Invalid(Cut)`.
+    /// - An ID, a type or a name: at most 256 bytes. A longer one is refused
+    ///   (its block or its line is unreadable), never cut.
+    /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` each.
+    ///   `Error.message`: at most `MAX_ERROR_BYTES`.
+    /// - `TextDelta`: one for each line, at most the size of the line.
+    /// - `Control`: only the payload keys that a reader uses.
+    /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`: at most one
+    ///   each. `Error`: at most two for one `result`. `TurnCompleted.inputs`
+    ///   holds only inputs that the driver gave.
+    ///
+    /// Memory, measured by `tests/claude_line_memory.rs` (a counting
+    /// allocator; 29 hostile shapes, many of `MAX_LINE_BYTES` = 32 MiB). Each
+    /// shape has its own bound near its measured value, so that one more copy
+    /// of a value breaks a test. Heap above the line:
+    ///
+    /// - The general rule: serde_json decodes each string that has an escape
+    ///   into a scratch buffer that grows by doubling, and the parse copies the
+    ///   text out of it. This is true for each string that the parse reads: a
+    ///   kept text, an ID, a name, and each object key, also a key or a name
+    ///   that the parse then skips or refuses. Only a value under a skipped key
+    ///   is not decoded. So each string can take up to 3 times its length
+    ///   while the parse runs, and one line can take up to 3 times the line:
+    ///   96 MiB above a line of 32 MiB. This is the measured maximum, for
+    ///   example for a text or a tool name of 32 MiB with one escape.
+    /// - A text delta is kept whole: kept 32.0 MiB for 32 MiB of text.
+    /// - A control payload keeps up to `MAX_KEPT_TEXT_BYTES` (8 KiB) of
+    ///   `error` for each `mcpServers` entry: an `mcp_status` reply of 2 000
+    ///   servers keeps 16.9 MiB. Its other texts are IDs and names of at most
+    ///   256 bytes.
+    /// - Tool results with long texts: peak 17.5 MiB and kept 8.2 MiB for
+    ///   2 044 texts of 16 KiB; peak 22.4 MiB for one result of 2 700 parts
+    ///   of 8 KB. A `result` text of 32 MiB of escapes: peak 24.0 MiB.
+    /// - Each shape with no long string (tool inputs of nested objects, of
+    ///   nested lists, of many scalars, strings or keys, many tool calls,
+    ///   2 040 calls with IDs of 255 bytes, unused keys, bad blocks, a control
+    ///   payload of many IDs, the `initialize` reply with 1 000 commands): peak
+    ///   at most 2.6 MiB, kept at most 1.4 MiB. A long string with no escape
+    ///   that the parse skips or refuses (an unused key of 32 MiB, a key of
+    ///   8 MiB in a tool input, a tool name of 32 MiB) costs about nothing.
+    /// - Before #109, a tool input of nested objects took 141.6 MiB of peak
+    ///   above a line of 32 MiB, and kept 70.8 MiB.
     pub fn on_line(&mut self, line: &str) -> Vec<Parsed> {
         let line = line.trim_end_matches(['\n', '\r']);
         let mut out = Vec::new();
         if !line.trim().is_empty() {
-            match read_line(line) {
-                Ok((inbound, problems)) => {
-                    for problem in problems {
+            match read_line_counted(line) {
+                Ok(read) => {
+                    for problem in read.problems {
                         debug!(%problem, "claude: a field of a line has an unknown shape");
                         out.push(Parsed::Invalid(problem));
                     }
-                    self.on_inbound(inbound, &mut out);
+                    if read.dropped_problems > 0 {
+                        debug!(
+                            count = read.dropped_problems,
+                            "claude: more problems in the line, not given"
+                        );
+                        self.dropped_problems = self.dropped_problems.saturating_add(
+                            u64::try_from(read.dropped_problems).unwrap_or(u64::MAX),
+                        );
+                    }
+                    self.on_inbound(read.inbound, &mut out);
                 }
                 Err(error) => self.on_error(error, line.len(), &mut out),
             }
@@ -238,7 +373,6 @@ impl StreamParser {
     }
 
     fn start_turn(&mut self, input: InputId) -> TurnId {
-        self.compacting = false;
         let id = TurnId::new_v7();
         self.turn = Some(Turn {
             id: id.clone(),
@@ -254,6 +388,10 @@ impl StreamParser {
             ProtocolError::Shape { what, .. } => {
                 debug!(%error, "claude: a known line has an unknown shape");
                 let result_of_turn = what == RESULT_LINE && self.turn.is_some();
+                if what == RESULT_LINE {
+                    // Any `result` ends a compaction.
+                    self.compacting = false;
+                }
                 out.push(Parsed::Invalid(error));
                 if result_of_turn {
                     // The turn ended, but the parser cannot judge it. Fail
@@ -267,6 +405,12 @@ impl StreamParser {
                     }));
                     self.finish_turn(StopReason::Failed, &[], out);
                 }
+            }
+            // A line of a known shape that is too large to keep: the driver
+            // sees it, so that the loss is not silent.
+            ProtocolError::TooManyValues { .. } | ProtocolError::Cut { .. } => {
+                debug!(%error, bytes, "claude: refused a line that is too large");
+                out.push(Parsed::Invalid(error));
             }
             ProtocolError::TooLong { .. } | ProtocolError::NotJson | ProtocolError::NotObject => {
                 debug!(%error, bytes, "claude: ignored a line that is not an event");
@@ -406,9 +550,20 @@ impl StreamParser {
     }
 
     fn on_result(&mut self, result: TurnResult, out: &mut Vec<Parsed>) {
+        // Any `result` ends a compaction.
+        let compaction_open = std::mem::take(&mut self.compacting);
         if self.turn.is_none() {
             debug!("claude: ignored a result with no running turn");
             return;
+        }
+        if compaction_open {
+            out.push(Parsed::Event(DriverEvent::Error {
+                message: "The CLI did not end a compaction. The driver hid the text and the \
+                          tool calls of the turn after the compaction started."
+                    .to_owned(),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            }));
         }
         if result.is_local_command() {
             // The reply to a slash command is not a turn (PRD 6.1). The driver
@@ -507,20 +662,34 @@ fn on_user(user: User, out: &mut Vec<Parsed>) {
 /// The text of a tool result for the transcript, at most
 /// [`MAX_SUMMARY_BYTES`].
 fn summary(content: &ToolResultContent) -> String {
-    let text = match content {
+    match content {
         ToolResultContent::Empty => String::new(),
-        ToolResultContent::Text(text) => text.clone(),
-        ToolResultContent::Blocks(blocks) => blocks
-            .iter()
-            .map(|block| match block {
-                ResultBlock::Text(text) => text.clone(),
-                ResultBlock::ToolReference(name) => name.clone(),
-                ResultBlock::Other(kind) => format!("[{kind}]"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
-    truncate(&text, MAX_SUMMARY_BYTES)
+        ToolResultContent::Text(text) => truncate(text, MAX_SUMMARY_BYTES),
+        ToolResultContent::Blocks(blocks) => {
+            // Join the parts only up to one byte past the limit, so that the
+            // cut shows its mark: a list can have many parts.
+            let mut text = String::new();
+            for (index, block) in blocks.iter().enumerate() {
+                if text.len() > MAX_SUMMARY_BYTES {
+                    break;
+                }
+                if index > 0 {
+                    text.push('\n');
+                }
+                match block {
+                    ResultBlock::Text(part) | ResultBlock::ToolReference(part) => {
+                        text.push_str(part);
+                    }
+                    ResultBlock::Other(kind) => {
+                        text.push('[');
+                        text.push_str(kind);
+                        text.push(']');
+                    }
+                }
+            }
+            truncate(&text, MAX_SUMMARY_BYTES)
+        }
+    }
 }
 
 /// The `Error` event of a `result` with `is_error: true` that is not an
@@ -724,7 +893,8 @@ mod tests {
     use serde_json::json;
 
     use super::super::protocol::{
-        ControlBody, MAX_LINE_BYTES, SYNTHETIC_MODEL, control_request, parse_line, user_message,
+        ControlBody, MAX_LINE_BYTES, MAX_PROBLEMS_PER_LINE, SYNTHETIC_MODEL, control_request,
+        parse_line, user_message,
     };
     use super::*;
     use crate::bus_mcp::SERVER_NAME;
@@ -2297,15 +2467,94 @@ mod tests {
             ["compacted Provider before=None", "text \"shown\""]
         );
 
-        // A new turn and an exit also end it, if the CLI sent no end.
+        // #109: a new prompt does not end it: a summary that streams after the
+        // prompt is not text of the new turn. The end of the compaction ends
+        // it, also after the prompt.
         let mut parser = StreamParser::new();
         feed(&mut parser, status(Some("compacting"), None));
         parser.on_prompt(&InputId::from("in-1")).unwrap();
+        assert!(parser.is_compacting());
+        assert_eq!(feed(&mut parser, text_delta("SUMMARY")), [Parsed::Ignore]);
+        feed(&mut parser, status(None, Some("success")));
         assert_eq!(render(&feed(&mut parser, text_delta("a"))), ["text \"a\""]);
+
+        // `end_compaction` and an exit end it, if the CLI sent no end.
+        feed(&mut parser, status(Some("compacting"), None));
+        parser.end_compaction();
+        assert!(!parser.is_compacting());
+        assert_eq!(render(&feed(&mut parser, text_delta("b"))), ["text \"b\""]);
         feed(&mut parser, status(Some("compacting"), None));
         parser.on_exit(None);
+        assert!(!parser.is_compacting());
         parser.on_prompt(&InputId::from("in-2")).unwrap();
-        assert_eq!(render(&feed(&mut parser, text_delta("b"))), ["text \"b\""]);
+        assert_eq!(render(&feed(&mut parser, text_delta("c"))), ["text \"c\""]);
+    }
+
+    /// #109: when the end of a compaction is lost (here: a `status` line that
+    /// cannot be read), the `result` of the turn ends the compaction and says
+    /// with an `Error` that text was hidden. The next turn has text again.
+    #[test]
+    fn a_lost_end_of_a_compaction_is_reported_at_the_result() {
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        for line in [
+            status(Some("compacting"), None),
+            json!({"type": "system", "subtype": "status", "status": 5}),
+            text_delta("hidden reply"),
+            assistant_line(
+                "m",
+                json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]),
+                Some(json!({"input_tokens": 1})),
+            ),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}}),
+            result_line(json!({})),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        assert_eq!(
+            render(&out),
+            [
+                "invalid: a `system` line: the field `status` is missing or has a wrong type or value",
+                "result t ok",
+                "error Other recoverable=true: The CLI did not end a compaction. The driver hid \
+                 the text and the tool calls of the turn after the compaction started.",
+                "end t1 completed [in-1]",
+            ]
+        );
+        assert!(!parser.is_compacting());
+        parser.on_prompt(&InputId::from("in-2")).unwrap();
+        assert_eq!(render(&feed(&mut parser, text_delta("x"))), ["text \"x\""]);
+
+        // A failed turn: two errors, the compaction one first.
+        let (mut parser, _) = running();
+        feed(&mut parser, status(Some("compacting"), None));
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "result": "boom"})),
+        );
+        let rendered = render(&parsed);
+        assert_eq!(rendered.len(), 3, "{rendered:?}");
+        assert!(
+            rendered[0].starts_with("error Other recoverable=true"),
+            "{rendered:?}"
+        );
+        assert_eq!(rendered[1], "error Other recoverable=false: boom");
+
+        // A `result` with no running turn and an unreadable `result` also end
+        // it.
+        let mut parser = StreamParser::new();
+        feed(&mut parser, status(Some("compacting"), None));
+        feed(
+            &mut parser,
+            json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+                "local_command": "compact", "result": ""}),
+        );
+        assert!(!parser.is_compacting());
+        feed(&mut parser, status(Some("compacting"), None));
+        feed(&mut parser, json!({"type": "result"}));
+        assert!(!parser.is_compacting());
     }
 
     /// Review P2-3. A bad `usage` does not drop the tool call.
@@ -2356,6 +2605,23 @@ mod tests {
             ["start t1", "text \"for b\"", "end t1 completed [b]"]
         );
         parser.on_prompt(&InputId::from("c")).unwrap();
+
+        // `clear_queued` returns the waiting inputs in order, and empties the
+        // queue (review of PR #124, P3-4).
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("q1")).unwrap();
+        parser.on_steer(&InputId::from("q2")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1"]})),
+        );
+        assert_eq!(
+            parser.clear_queued(),
+            [InputId::from("q1"), InputId::from("q2")]
+        );
+        assert!(parser.queued_inputs().is_empty());
+        assert!(parser.clear_queued().is_empty());
+        parser.on_prompt(&InputId::from("q3")).unwrap();
 
         // An input that the CLI cancelled no longer blocks a prompt.
         let (mut parser, _) = running();
@@ -2726,6 +2992,126 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
+    // Bounds of one line (#109)
+    // ---------------------------------------------------------------------
+
+    // The memory of one line is measured by `tests/claude_line_memory.rs`,
+    // with a counting allocator: this crate denies `unsafe`.
+
+    #[test]
+    fn on_line_gives_at_most_the_problem_limit_and_counts_the_others() {
+        let (mut parser, _) = running();
+        let mut blocks = vec![json!(0); 20];
+        blocks.push(json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}}));
+        let parsed = feed(&mut parser, assistant_line("m", json!(blocks), None));
+        let rendered = render(&parsed);
+        assert_eq!(rendered.len(), MAX_PROBLEMS_PER_LINE + 1, "{rendered:?}");
+        assert_eq!(rendered.last().unwrap(), "call t Bash");
+        assert_eq!(parser.dropped_problems(), 20 - MAX_PROBLEMS_PER_LINE as u64);
+        feed(
+            &mut parser,
+            assistant_line("m", json!(vec![json!(0); 10]), None),
+        );
+        assert_eq!(parser.dropped_problems(), 14);
+    }
+
+    /// #109: `num_turns` is strict. A slash command reply with an unreadable
+    /// `num_turns` is an unreadable `result`: the turn fails, never
+    /// `Completed`.
+    #[test]
+    fn an_unreadable_num_turns_fails_the_turn() {
+        for num_turns in [json!("0"), json!(-1), json!(0.0)] {
+            let (mut parser, _) = running();
+            let parsed = feed(
+                &mut parser,
+                json!({"type": "result", "subtype": "success", "is_error": false,
+                    "terminal_reason": "completed", "num_turns": num_turns,
+                    "local_command": "compact", "result": ""}),
+            );
+            let rendered = render(&parsed);
+            assert_eq!(
+                rendered.last().unwrap(),
+                "end t1 failed [in-1]",
+                "{rendered:?}"
+            );
+            assert!(
+                rendered[0].starts_with("invalid: the `result` line"),
+                "{rendered:?}"
+            );
+        }
+    }
+
+    /// One step of the recovery property.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Recorded(usize),
+        Made(u8, u8),
+        Prompt(u8),
+        Steer(u8),
+        Cancel(u8),
+        EndCompaction,
+        Exit,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (0..ALL_LINES.len()).prop_map(Step::Recorded),
+            (0u8..11, 0u8..4).prop_map(|(kind, input)| Step::Made(kind, input)),
+            (0u8..4).prop_map(Step::Prompt),
+            (0u8..4).prop_map(Step::Steer),
+            (0u8..4).prop_map(Step::Cancel),
+            Just(Step::EndCompaction),
+            Just(Step::Exit),
+        ]
+    }
+
+    /// A hand-made line of kind `kind` for the input `i<input>`.
+    fn made_line(kind: u8, input: u8) -> Value {
+        let id = format!("i{input}");
+        match kind {
+            0 => status(Some("compacting"), None),
+            1 => status(None, Some("success")),
+            2 => json!({"type": "system", "subtype": "status", "status": 5}),
+            3 => result_line(json!({"user_message_uuids": [id]})),
+            4 => json!({"type": "result"}),
+            5 => json!({"type": "result", "is_error": false, "num_turns": 0,
+                "local_command": "compact"}),
+            6 => json!({"type": "command_lifecycle", "command_uuid": id, "state": "started"}),
+            7 => json!({"type": "command_lifecycle", "command_uuid": id, "state": "cancelled"}),
+            8 => json!({"type": "system", "subtype": "init", "session_id": "s"}),
+            9 => text_delta("t"),
+            _ => result_line(json!({"terminal_reason": "aborted_tools", "is_error": true})),
+        }
+    }
+
+    fn run_steps(steps: &[Step]) -> StreamParser {
+        let mut parser = StreamParser::new();
+        for step in steps {
+            let id = |input: &u8| InputId::from(format!("i{input}"));
+            match step {
+                Step::Recorded(index) => {
+                    parser.on_line(&ALL_LINES[*index]);
+                }
+                Step::Made(kind, input) => {
+                    parser.on_line(&made_line(*kind, *input).to_string());
+                }
+                Step::Prompt(input) => {
+                    let _ = parser.on_prompt(&id(input));
+                }
+                Step::Steer(input) => {
+                    let _ = parser.on_steer(&id(input));
+                }
+                Step::Cancel(input) => parser.on_cancelled(&[id(input)]),
+                Step::EndCompaction => parser.end_compaction(),
+                Step::Exit => {
+                    parser.on_exit(None);
+                }
+            }
+        }
+        parser
+    }
+
+    // ---------------------------------------------------------------------
     // Fuzz
     // ---------------------------------------------------------------------
 
@@ -2744,6 +3130,41 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// #109: after any lines and calls, the driver always has a way to the
+        /// next prompt: at most two calls (`clear_queued`, then `on_exit` if a
+        /// turn runs). A turn also ends with no call, at its `result` line.
+        /// After the prompt and `end_compaction`, text is text.
+        #[test]
+        fn a_prompt_is_always_reachable(steps in proptest::collection::vec(step(), 0..40)) {
+            let new = InputId::from("new");
+
+            // With driver calls only.
+            let mut parser = run_steps(&steps);
+            let mut calls = 0;
+            if parser.on_prompt(&new).is_err() {
+                parser.clear_queued();
+                calls += 1;
+                if parser.running_turn().is_some() {
+                    parser.on_exit(None);
+                    calls += 1;
+                }
+                prop_assert!(parser.on_prompt(&new).is_ok());
+            }
+            prop_assert!(calls <= 2);
+            parser.end_compaction();
+            let text = parser.on_line(&text_delta("visible").to_string());
+            prop_assert_eq!(render(&text), ["text \"visible\""]);
+
+            // With no exit: the `result` line of the CLI ends a running turn.
+            let mut parser = run_steps(&steps);
+            if parser.running_turn().is_some() {
+                parser.on_line(&result_line(json!({})).to_string());
+                prop_assert!(parser.running_turn().is_none());
+            }
+            parser.clear_queued();
+            prop_assert!(parser.on_prompt(&new).is_ok());
+        }
 
         #[test]
         fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {

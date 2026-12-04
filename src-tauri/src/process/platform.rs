@@ -328,6 +328,31 @@ pub fn new_process_group(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
+/// Makes the directory `path` with mode 0700: only the owner can list it or
+/// open a file in it. The parent must exist, and `path` must not exist. The
+/// Claude driver keeps the MCP configuration file with the member token in
+/// such a directory (PRD 12).
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Makes the new file `path` with mode 0600 and writes `bytes`. The file is
+/// never readable by another user: the mode is set when the file is made, in
+/// one step (`O_CREAT | O_EXCL`). The call fails when `path` exists, also as
+/// a symbolic link.
+pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
 /// The login shell of the account of the core, from the user database
 /// (`getpwuid_r`). `cli_env` uses it when `SHELL` is not set
 /// (`docs/design.md`, section 6, "Probe"). `None` when the account has no

@@ -43,7 +43,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
 import { EventGate } from "./gate";
-import { type Action, initialState, type ReadName, reduce, type UiState } from "./reducer";
+import { type Action, initialState, pageRun, type ReadName, reduce, type UiState } from "./reducer";
 
 /** The commands and the events that the UI uses. */
 export type CoreApi = {
@@ -105,7 +105,15 @@ export type CoreController = CoreActions & {
 export type ControllerOptions = {
   /** The page size of `read_messages` after a gap and for older pages. Tests use a small value. */
   readLimit?: number;
+  /**
+   * The most pages (of `readLimit` messages) of older messages that a room
+   * snapshot keeps before its page and reads again (design 8.3). Default 2.
+   */
+  keepOlderPages?: number;
 };
+
+/** The default of `keepOlderPages`. */
+export const KEEP_OLDER_PAGES = 2;
 
 /** The part of the state that an event changes. */
 type Domain = "providers" | "rooms" | "room";
@@ -134,6 +142,7 @@ export function createCoreController(
   options: ControllerOptions = {},
 ): CoreController {
   const readLimit = options.readLimit ?? READ_LIMIT;
+  const keepOlderLimit = (options.keepOlderPages ?? KEEP_OLDER_PAGES) * readLimit;
   let state = initialState;
   const listeners = new Set<() => void>();
   // One gate for each part of the state, so that a slow read of one part
@@ -154,6 +163,17 @@ export function createCoreController(
   let readingOlder: Promise<void> | null = null;
   /** Goes up at each snapshot of the room. A messages read of an older epoch is dropped. */
   let roomEpoch = 0;
+  /**
+   * The range of `seq` of the older messages that `loadOlder` put in the cache
+   * and that are still in it, or `null` (design 8.3, "older pages"). Messages
+   * that came live are never in it. A snapshot keeps the cached messages from
+   * `max(from, pageFirst - keepOlderLimit)` up to its page only while that
+   * window still holds a message of this range; the live messages between
+   * the range and the page then stay as the bridge. When the page moves past
+   * the range (live messages), the window holds none of it, and the snapshot
+   * keeps nothing.
+   */
+  let loaded: { from: number; to: number } | null = null;
   /**
    * The providers can come from `list_providers(false)` and from a refresh at
    * the same time. Each read takes a ticket, and an older result that arrives
@@ -302,6 +322,7 @@ export function createCoreController(
     snapshot: RoomSnapshot,
     messages: MessageView[],
     marks: { rooms: number; room: number; ticket: number },
+    keepOlderFrom: number | null = null,
   ): boolean {
     const roomId = snapshot.room.id;
     if ((appliedSnapshot.get(roomId) ?? -1) > marks.ticket) {
@@ -317,7 +338,7 @@ export function createCoreController(
     if (!roomIsNewer(roomId, marks.rooms)) {
       roomTimes.set(roomId, marks.rooms);
     }
-    dispatch({ type: "snapshot", snapshot: fresh, messages });
+    dispatch({ type: "snapshot", snapshot: fresh, messages, keepOlderFrom });
     gates.rooms.drop(
       marks.rooms,
       (event) => event.name === "room://changed" && event.payload.id === roomId,
@@ -356,6 +377,15 @@ export function createCoreController(
               roomTimes.set(room.id, mark);
               return room;
             });
+            // A room that the list does not hold stays when its summary is
+            // newer than the list (for example a room of `create_room` whose
+            // commit came after the list was read).
+            const listedIds = new Set(listed.map((room) => room.id));
+            for (const room of Object.values(state.rooms)) {
+              if (!listedIds.has(room.id) && roomIsNewer(room.id, mark)) {
+                rooms.push(room);
+              }
+            }
             dispatch({ type: "rooms", rooms });
             gates.rooms.drop(mark, (event) => event.name === "room://changed");
           }),
@@ -378,8 +408,31 @@ export function createCoreController(
               // The UI shows another room now. This snapshot is not for it.
               return;
             }
-            if (applySnapshot(snapshot, messages, marks)) {
-              await refreshKept(roomId, messages[0]?.seq);
+            // Keep the older pages that the user loaded, at most
+            // `keepOlderLimit` messages before the page (design 8.3).
+            const pageFirst = pageRun(messages, roomId)[0]?.seq;
+            const range = loaded;
+            const windowStart =
+              range === null || pageFirst === undefined
+                ? null
+                : Math.max(range.from, pageFirst - keepOlderLimit);
+            const keepFrom =
+              range !== null && windowStart !== null && windowStart <= range.to
+                ? windowStart
+                : null;
+            if (applySnapshot(snapshot, messages, marks, keepFrom)) {
+              const first = state.room?.messages[0]?.seq;
+              if (
+                range !== null &&
+                first !== undefined &&
+                pageFirst !== undefined &&
+                first < pageFirst
+              ) {
+                loaded = { from: first, to: Math.min(range.to, pageFirst - 1) };
+                await refreshKept(roomId, first, pageFirst);
+              } else {
+                loaded = null;
+              }
             }
           }),
         );
@@ -388,16 +441,13 @@ export function createCoreController(
   }
 
   /**
-   * After a snapshot that kept older cached messages (they join its page),
-   * reads them again in pages, so that none keeps a lost change. The count of
-   * reads is bounded by the size of the cache. It runs inside the gated room
-   * read, so the held events still come after it.
+   * After a snapshot that kept older cached messages (`first` to the page
+   * before `pageFirst`), reads them again in pages, so that none keeps a lost
+   * change. The kept part has at most `keepOlderLimit` messages, so one room
+   * read makes at most `keepOlderPages` of these reads. It runs inside the
+   * gated room read, so the held events still come after it.
    */
-  async function refreshKept(roomId: string, pageFirst: number | undefined): Promise<void> {
-    const first = state.room?.messages[0]?.seq;
-    if (pageFirst === undefined || first === undefined || first >= pageFirst) {
-      return;
-    }
+  async function refreshKept(roomId: string, first: number, pageFirst: number): Promise<void> {
     const epoch = roomEpoch;
     let afterSeq = first - 1;
     while (afterSeq < pageFirst - 1) {
@@ -546,9 +596,11 @@ export function createCoreController(
           return;
         }
         dispatch({ type: "older", roomId, messages: list });
-        if ((state.room?.messages[0]?.seq ?? first) >= first) {
+        const now = state.room?.messages[0]?.seq ?? first;
+        if (now >= first) {
           throw new CoreError("internal", `The messages before #${first} are missing.`);
         }
+        loaded = { from: now, to: loaded?.to ?? first - 1 };
       });
     }).finally(() => {
       readingOlder = null;
@@ -628,7 +680,9 @@ export function createCoreController(
             const snapshot = await api.createRoom(spec);
             // The events of the new room that arrived during the call are held.
             // The gate gives them to the reducer after this snapshot.
-            applySnapshot(snapshot, [], marks);
+            if (applySnapshot(snapshot, [], marks)) {
+              loaded = null;
+            }
             return snapshot;
           }),
         );
