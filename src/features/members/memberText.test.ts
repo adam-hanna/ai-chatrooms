@@ -10,9 +10,11 @@ import {
   effortLabel,
   errorHint,
   installFacts,
+  MODEL_LIMIT,
   modelLabel,
   routeLabel,
   shortenHome,
+  shortenHomePaths,
   stateIsAnnounced,
   stateLabel,
   stateTone,
@@ -100,6 +102,7 @@ describe("effort and model", () => {
     expect(modelLabel(null)).toBe("CLI default");
     expect(modelLabel("  ")).toBe("CLI default");
     expect(modelLabel("model-x")).toBe("model-x");
+    expect(modelLabel("m".repeat(500))).toBe(`${"m".repeat(MODEL_LIMIT - 1)}…`);
   });
 
   test("an effort that this version does not know shows its name", () => {
@@ -155,6 +158,21 @@ describe("providers", () => {
       path: "Unknown",
       version: null,
     });
+  });
+
+  test("each home directory in a text becomes ~", () => {
+    expect(
+      shortenHomePaths(
+        'the configured path /Users/someone/bin/cli of A is "/home/other/x" (C:\\Users\\third\\y)',
+      ),
+    ).toBe('the configured path ~/bin/cli of A is "~/x" (~\\y)');
+    expect(shortenHomePaths("/Users/someone")).toBe("~");
+    expect(shortenHomePaths("path=/home/someone/a:b")).toBe("path=~/a:b");
+    // Not a home directory: a path that only holds the word, or a URL.
+    expect(shortenHomePaths("/opt/Users/someone/x and a/home/b")).toBe(
+      "/opt/Users/someone/x and a/home/b",
+    );
+    expect(shortenHomePaths("no path here")).toBe("no path here");
   });
 
   test("the home directory at the start of a path becomes ~", () => {

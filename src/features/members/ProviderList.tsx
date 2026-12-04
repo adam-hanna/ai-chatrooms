@@ -18,7 +18,8 @@ export const ProviderList = memo(function ProviderList(props: {
       {props.providers.length === 0 ? (
         <p className="muted">No provider status is available.</p>
       ) : (
-        <ul className="members-provider-list">
+        // biome-ignore lint/a11y/noRedundantRoles: VoiceOver does not read a ul with list-style none as a list.
+        <ul className="members-provider-list" role="list">
           {props.providers.map((status) => (
             <ProviderItem key={status.id} status={status} />
           ))}
@@ -68,7 +69,8 @@ function ProviderItem(props: { status: ProviderStatus }): JSX.Element {
         </div>
       </dl>
       {reasons !== null && (
-        <ul className="members-provider-reasons">
+        // biome-ignore lint/a11y/noRedundantRoles: VoiceOver does not read a ul with list-style none as a list.
+        <ul className="members-provider-reasons" role="list">
           {reasons.map((reason) => (
             <li key={reason} className="members-untrusted" dir="auto">
               {reason}

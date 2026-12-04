@@ -16,14 +16,25 @@ import type { ProviderInstall } from "../../bindings/ProviderInstall";
 import type { Route } from "../../bindings/Route";
 import type { MemberActivity } from "../../state/reducer";
 
-/** The longest activity line that a card shows. The newest characters stay. */
-export const ACTIVITY_LINE_LIMIT = 200;
+/**
+ * The longest activity line that a card shows. The newest characters stay.
+ * The members column is 240 to 320 px wide, and 3 lines of the card hold
+ * about 75 to 115 characters. The CSS also clips the line at the top, so the
+ * newest text stays in view when the line is longer than 3 lines.
+ */
+export const ACTIVITY_LINE_LIMIT = 90;
 
 /** The longest tool name that a card shows. */
 export const TOOL_NAME_LIMIT = 80;
 
 /** The longest error text that a card shows. */
 export const ERROR_TEXT_LIMIT = 1000;
+
+/** The longest role that a card shows. The core and the setup form do not limit it. */
+export const ROLE_LIMIT = 120;
+
+/** The longest model name that a card shows. */
+export const MODEL_LIMIT = 80;
 
 /** The longest text of an unknown enum value. */
 const UNKNOWN_VALUE_LIMIT = 40;
@@ -122,7 +133,9 @@ export function effortLabel(effort: Effort | null): string {
 
 /** The label of a model. `null` is the default of the CLI. */
 export function modelLabel(model: string | null): string {
-  return model === null || model.trim().length === 0 ? "CLI default" : model;
+  return model === null || model.trim().length === 0
+    ? "CLI default"
+    : firstChars(model, MODEL_LIMIT);
 }
 
 /**
@@ -213,6 +226,28 @@ export function shortenHome(path: string): string {
     }
   }
   return path;
+}
+
+// The same home directories as `HOME_PREFIXES`, inside a text: at the start
+// or after a space, a quote, a bracket, `=` or `:`.
+const HOME_IN_TEXT = [
+  /(^|[\s"'`(=:])\/Users\/[^/\s"'`)]+(?=[/\s"'`)]|$)/g,
+  /(^|[\s"'`(=:])\/home\/[^/\s"'`)]+(?=[/\s"'`)]|$)/g,
+  /(^|[\s"'`(=:])[A-Za-z]:\\Users\\[^\\\s"'`)]+(?=[\\\s"'`)]|$)/g,
+];
+
+/**
+ * Replaces each home directory in a text of the core (for example an error
+ * that names the configured path of a CLI) with `~`, as `shortenHome` does
+ * for a path. The core is meant to send safe texts. This only keeps the name
+ * of the user account out of a screenshot.
+ */
+export function shortenHomePaths(text: string): string {
+  let result = text;
+  for (const pattern of HOME_IN_TEXT) {
+    result = result.replace(pattern, "$1~");
+  }
+  return result;
 }
 
 /** Cuts a text to its last `limit` characters. */

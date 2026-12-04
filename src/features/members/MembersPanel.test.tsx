@@ -3,12 +3,20 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MemberErrorKind } from "../../bindings/MemberErrorKind";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { FULL_AUTO_WARNING } from "../setup/FullAuto";
-import { FULL_AUTO_NAME } from "./AgentFullAutoBadge";
 import { MembersPanel } from "./MembersPanel";
+import { ERROR_TEXT_LIMIT, MODEL_LIMIT, ROLE_LIMIT } from "./memberText";
+import {
+  FULL_AUTO_NAME,
+  UNKNOWN_PRESET_NAME,
+  UNKNOWN_PRESET_NOTE,
+  UNKNOWN_PRESET_WARNING,
+} from "./PresetWarningBadge";
+import type { PresetWarning } from "./presetWarning";
 
 failOnConsoleErrors();
 
@@ -65,18 +73,6 @@ function isExposed(element: Element): boolean {
     }
   }
   return true;
-}
-
-function fullAutoBadges(scope: HTMLElement): HTMLElement[] {
-  return within(scope)
-    .queryAllByText(FULL_AUTO_NAME)
-    .map((text) => {
-      const badge = text.closest(".member-full-auto");
-      if (!(badge instanceof HTMLElement)) {
-        throw new Error("the Full auto name is not in a badge");
-      }
-      return badge;
-    });
 }
 
 // One row for each value of the bindings. A new value fails the type check.
@@ -177,13 +173,17 @@ describe("the card of an agent", () => {
 });
 
 describe("the live activity", () => {
+  function activityText(name: string): string | null | undefined {
+    return card(name).querySelector(".member-activity-text")?.textContent;
+  }
+
   test("shows the tool name during a tool call", () => {
     renderPanel({
       members: [member("impl", { state: "running" })],
       activity: { impl: { turnId: "t1", text: "Reading the parser", tool: "Bash" } },
     });
-    const line = card("impl").querySelector(".member-activity");
-    expect(line?.textContent).toBe("Tool: Bash");
+    expect(card("impl").querySelector(".member-activity-label")?.textContent).toBe("Tool:");
+    expect(activityText("impl")).toBe("Bash");
   });
 
   test("shows the end of the text when no tool runs", () => {
@@ -191,7 +191,9 @@ describe("the live activity", () => {
       members: [member("impl", { state: "running" })],
       activity: { impl: { turnId: "t1", text: "First line\nNow the tests", tool: null } },
     });
-    expect(card("impl").querySelector(".member-activity")?.textContent).toBe("Now: Now the tests");
+    expect(card("impl").querySelector(".member-activity-label")?.textContent).toBe("Now:");
+    expect(activityText("impl")).toBe("Now the tests");
+    expect(card("impl").querySelector(".member-activity-text")?.getAttribute("dir")).toBe("auto");
   });
 
   test("is not shown when the member does not work", () => {
@@ -202,81 +204,200 @@ describe("the live activity", () => {
     expect(card("impl").querySelector(".member-activity")).toBeNull();
   });
 
-  test("a long text is cut to its end and stays text", () => {
+  test("a long text shows its newest end, fits in 3 lines, and stays text", () => {
     const hostile = `<img src=x onerror=alert(1)>${"y".repeat(5000)}<b>end</b>`;
     renderPanel({
       members: [member("impl", { state: "running" })],
       activity: { impl: { turnId: "t1", text: hostile, tool: null } },
     });
-    const line = card("impl").querySelector(".member-activity");
-    expect(line?.textContent?.endsWith("<b>end</b>")).toBe(true);
-    expect((line?.textContent ?? "").length).toBeLessThan(220);
+    const text = activityText("impl") ?? "";
+    expect(text.endsWith("<b>end</b>")).toBe(true);
+    // 3 lines of the narrowest card hold about 75 characters. The clip box
+    // hides the oldest text if a line is longer (no layout in jsdom).
+    expect(text.length).toBeLessThanOrEqual(90);
     expect(card("impl").querySelector("img, b")).toBeNull();
+    // The text is the last child of the box that clips at the top.
+    const clip = card("impl").querySelector(".member-activity-clip");
+    expect(clip?.lastElementChild?.classList.contains("member-activity-text")).toBe(true);
+    expect(clip?.contains(card("impl").querySelector(".member-activity-label") ?? null)).toBe(
+      false,
+    );
   });
 });
 
-describe("the Full auto badge", () => {
-  test("is on each agent whose preset is full_auto, with an accessible name", () => {
+/** The safety badges in a scope, found by their screen reader name. */
+function badges(scope: HTMLElement, name: string): HTMLElement[] {
+  return within(scope)
+    .queryAllByText(name)
+    .map((text) => {
+      const badge = text.closest(".member-warning");
+      if (!(badge instanceof HTMLElement)) {
+        throw new Error("the badge name is not in a badge");
+      }
+      return badge;
+    });
+}
+
+function allBadges(scope: HTMLElement): HTMLElement[] {
+  return [...badges(scope, FULL_AUTO_NAME), ...badges(scope, UNKNOWN_PRESET_NAME)];
+}
+
+/** Checks one badge: visible text, the icon, a screen reader name, and the tooltip. */
+function expectBadge(badge: HTMLElement | undefined, text: string, name: string, title: string) {
+  if (badge === undefined) {
+    throw new Error(`no badge ${text}`);
+  }
+  const visible = within(badge).getByText(text);
+  expect(visible.getAttribute("aria-hidden")).toBe("true");
+  expect(badge.querySelector("svg[aria-hidden='true'] .member-warning-triangle")).not.toBeNull();
+  expect(isExposed(within(badge).getByText(name))).toBe(true);
+  expect(badge.getAttribute("title")).toBe(title);
+  // The same look for both warnings.
+  expect(badge.classList.contains("badge-warning")).toBe(true);
+  expect(badge.parentElement?.classList.contains("member-flags")).toBe(true);
+}
+
+// The warning of each preset. A new `PermissionPreset` value fails the type
+// check here and in `presetWarning.ts`.
+const PRESET_WARNINGS = {
+  full_auto: "full_auto",
+  ask: null,
+  edit_worktree: null,
+} satisfies Record<PermissionPreset, PresetWarning>;
+
+describe("the safety badge", () => {
+  test.each(rows(PRESET_WARNINGS))("preset %s gives the warning %s", (preset, warning) => {
+    renderPanel({ members: [member("impl", { permissionPreset: preset })] });
+    const article = card("impl");
+    if (warning === "full_auto") {
+      expectBadge(
+        badges(article, FULL_AUTO_NAME)[0],
+        "Full auto",
+        FULL_AUTO_NAME,
+        FULL_AUTO_WARNING,
+      );
+      expect(allBadges(article)).toHaveLength(1);
+      expect(screen.getByText(FULL_AUTO_WARNING)).toBeTruthy();
+    } else {
+      expect(allBadges(article)).toHaveLength(0);
+      expect(screen.queryByText(FULL_AUTO_WARNING)).toBeNull();
+      expect(screen.queryByText(UNKNOWN_PRESET_NOTE)).toBeNull();
+    }
+  });
+
+  test("is on each agent on full_auto", () => {
     renderPanel({
       members: [
         HUMAN,
         member("impl", { permissionPreset: "full_auto" }),
         member("rev", { permissionPreset: "full_auto" }),
         member("ask", { permissionPreset: "ask" }),
-        member("edit", { permissionPreset: "edit_worktree" }),
-        member("none", { permissionPreset: null }),
       ],
     });
-    for (const name of ["impl", "rev"]) {
-      const [badge, ...more] = fullAutoBadges(card(name));
-      expect(more).toHaveLength(0);
-      if (badge === undefined) {
-        throw new Error(`no badge on ${name}`);
-      }
-      // Visible text, an icon, and a name that says what it means.
-      expect(within(badge).getByText("Full auto")).toBeTruthy();
-      expect(badge.querySelector("svg[aria-hidden='true']")).not.toBeNull();
-      const name_ = within(badge).getByText(FULL_AUTO_NAME);
-      expect(isExposed(name_)).toBe(true);
-      // The tooltip has the full warning. The panel also shows it as text.
-      expect(badge.getAttribute("title")).toBe(FULL_AUTO_WARNING);
-    }
-    for (const name of ["ask", "edit", "none"]) {
-      expect(fullAutoBadges(card(name))).toHaveLength(0);
-    }
+    expect(badges(card("impl"), FULL_AUTO_NAME)).toHaveLength(1);
+    expect(badges(card("rev"), FULL_AUTO_NAME)).toHaveLength(1);
+    expect(allBadges(card("ask"))).toHaveLength(0);
+  });
+
+  test.each([
+    ["no preset on an agent", member("impl", { permissionPreset: null })],
+    ["a preset from a newer core", member("impl", { permissionPreset: fromNewerCore("bypass") })],
+    [
+      "a member kind from a newer core with no preset",
+      member("impl", { kind: fromNewerCore("moderator"), permissionPreset: null }),
+    ],
+    [
+      "a member kind from a newer core with a preset from a newer core",
+      member("impl", { kind: fromNewerCore("moderator"), permissionPreset: fromNewerCore("x") }),
+    ],
+  ])("fails closed: %s shows Safety unknown and the note", (_case, value) => {
+    renderPanel({ members: [HUMAN, value] });
+    const article = card("impl");
+    expectBadge(
+      badges(article, UNKNOWN_PRESET_NAME)[0],
+      "Safety unknown",
+      UNKNOWN_PRESET_NAME,
+      UNKNOWN_PRESET_WARNING,
+    );
+    expect(allBadges(article)).toHaveLength(1);
+    expect(screen.getByText(UNKNOWN_PRESET_NOTE)).toBeTruthy();
+  });
+
+  test("a member kind from a newer core on full_auto shows the Full auto badge", () => {
+    renderPanel({
+      members: [
+        member("impl", { kind: fromNewerCore("moderator"), permissionPreset: "full_auto" }),
+      ],
+    });
+    expect(badges(card("impl"), FULL_AUTO_NAME)).toHaveLength(1);
     expect(screen.getByText(FULL_AUTO_WARNING)).toBeTruthy();
   });
 
-  test("is not on the human or on a removed member", () => {
+  test("a member kind from a newer core with a safe preset shows no badge", () => {
+    renderPanel({
+      members: [member("impl", { kind: fromNewerCore("moderator"), permissionPreset: "ask" })],
+    });
+    expect(allBadges(card("impl"))).toHaveLength(0);
+  });
+
+  test("the note names each warning that a member has", () => {
+    renderPanel({
+      members: [
+        member("impl", { permissionPreset: "full_auto" }),
+        member("rev", { permissionPreset: null }),
+      ],
+    });
+    expect(screen.getByText(FULL_AUTO_WARNING)).toBeTruthy();
+    expect(screen.getByText(UNKNOWN_PRESET_NOTE)).toBeTruthy();
+  });
+
+  test("is not on the human, an external member or a removed member", () => {
     renderPanel({
       members: [
         member("human", { kind: "human", permissionPreset: "full_auto" }),
+        member("ext", { kind: "external", permissionPreset: null }),
         member("gone", { permissionPreset: "full_auto", removed: true }),
+        member("gone2", { permissionPreset: null, removed: true }),
       ],
     });
-    expect(fullAutoBadges(document.body)).toHaveLength(0);
-    // No agent on Full auto: no warning note.
+    expect(allBadges(document.body)).toHaveLength(0);
     expect(screen.queryByText(FULL_AUTO_WARNING)).toBeNull();
+    expect(screen.queryByText(UNKNOWN_PRESET_NOTE)).toBeNull();
   });
 
-  test("a long name and a long activity text do not move the badge out of the card", () => {
+  test("a long name, role, model and activity text do not move the badge out of the flags", () => {
     const name = "n".repeat(10_000);
     renderPanel({
-      members: [member("impl", { name, state: "running", role: "r".repeat(10_000) })],
+      members: [
+        member("impl", {
+          name,
+          state: "running",
+          role: "r".repeat(10_000),
+          model: "m".repeat(10_000),
+        }),
+      ],
       activity: { impl: { turnId: "t1", text: "z".repeat(4000), tool: null } },
     });
     const article = card(name);
-    const [badge] = fullAutoBadges(article);
+    const [badge] = badges(article, FULL_AUTO_NAME);
     if (badge === undefined) {
       throw new Error("no badge");
     }
     const heading = within(article).getByRole("heading");
     const activity = article.querySelector(".member-activity");
-    // The badge is not in the name or the activity, and it comes before both.
+    // The badge is in the flags row, not in the name or the activity. The
+    // name comes first in the DOM (for a screen reader that moves by
+    // heading); the CSS shows the flags first.
     expect(heading.contains(badge)).toBe(false);
     expect(activity?.contains(badge)).toBe(false);
-    expect(badge.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(badge.parentElement?.classList.contains("member-flags")).toBe(true);
+    expect(heading.nextElementSibling?.classList.contains("member-flags")).toBe(true);
+    // The card names the flags as its description.
+    const flags = badge.parentElement;
+    expect(article.getAttribute("aria-describedby")).toBe(flags?.id);
+    // The role and the model are cut.
+    expect(article.querySelector(".member-role")?.textContent?.length).toBe(ROLE_LIMIT);
+    expect(within(article).getByText(/^m+…$/).textContent?.length).toBe(MODEL_LIMIT);
   });
 });
 
@@ -350,9 +471,25 @@ describe("the error and Retry", () => {
       fireEvent.click(busy);
     });
     expect(onRetry).toHaveBeenCalledTimes(1);
-    await settle(() => call.resolve());
+  });
+
+  test("Retry stays busy after the reply until the core sends a new member value", async () => {
+    const onRetry = vi.fn(() => Promise.resolve());
+    const view = renderPanel({ members: [errored("process_exited")], onRetry });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    // The reply came first. The event of the member did not arrive yet.
+    const busy = within(card("impl")).getByRole("button", { name: "Retrying… impl" });
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    await settle(() => fireEvent.click(busy));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    // The core sends the member again: still in error, with the same error.
+    await settle(() => view.update({ members: [errored("process_exited")] }));
     const again = within(card("impl")).getByRole("button", { name: "Retry impl" });
     expect(again.getAttribute("aria-disabled")).toBe("false");
+    await settle(() => fireEvent.click(again));
+    expect(onRetry).toHaveBeenCalledTimes(2);
   });
 
   test("a double click before the next render calls onRetry one time", async () => {
@@ -376,6 +513,13 @@ describe("the error and Retry", () => {
     );
     const alert = within(card("impl")).getByRole("alert");
     expect(alert.textContent).toBe("Retry failed: The core stopped.");
+    expect(alert.querySelector("[dir='auto']")?.textContent).toBe("The core stopped.");
+    // A rejected call makes Retry active again at once.
+    expect(
+      within(card("impl"))
+        .getByRole("button", { name: "Retry impl" })
+        .getAttribute("aria-disabled"),
+    ).toBe("false");
     // A new attempt clears the old error while it runs.
     onRetry.mockImplementation(() => new Promise<void>(() => undefined));
     await settle(() =>
@@ -403,12 +547,72 @@ describe("the error and Retry", () => {
     await settle(() => view.update({ members: [errored("other")] }));
     expect(within(card("impl")).queryByRole("alert")).toBeNull();
   });
+
+  test("a change from one error to another error drops the old Retry error", async () => {
+    const onRetry = vi.fn(() => Promise.reject(new CoreError("invalid", "first failure")));
+    const view = renderPanel({ members: [errored("other", "one")], onRetry });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    expect(within(card("impl")).getByRole("alert").textContent).toContain("first failure");
+    await settle(() => view.update({ members: [errored("login_needed", "two")] }));
+    expect(within(card("impl")).queryByRole("alert")).toBeNull();
+    expect(within(card("impl")).getByText("two")).toBeTruthy();
+  });
+
+  test("the error text is a box that the keyboard can focus, with a name", () => {
+    renderPanel({ members: [errored("other", "line\n".repeat(50))] });
+    const box = within(card("impl")).getByRole("region", { name: "Error of impl" });
+    expect(box.tabIndex).toBe(0);
+    expect(box.querySelector("[dir='auto']")?.textContent).toContain("line");
+  });
+
+  test("a long error text and a long Retry error are cut", async () => {
+    const onRetry = vi.fn(() => Promise.reject(new CoreError("invalid", "f".repeat(5000))));
+    renderPanel({ members: [errored("other", "e".repeat(5000))], onRetry });
+    const box = within(card("impl")).getByRole("region", { name: "Error of impl" });
+    expect(box.textContent?.length).toBe(ERROR_TEXT_LIMIT);
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    const failure = within(card("impl")).getByRole("alert").querySelector("[dir='auto']");
+    expect(failure?.textContent?.length).toBe(ERROR_TEXT_LIMIT);
+  });
+
+  test("a home directory in the error text and in the Retry error shows as ~", async () => {
+    const onRetry = vi.fn(() =>
+      Promise.reject(new CoreError("invalid", "cannot read /home/someone/.config/x")),
+    );
+    renderPanel({
+      members: [
+        errored(
+          "provider_not_found",
+          "the configured path /Users/someone/bin/cli of Alpha is not an executable file",
+        ),
+      ],
+      onRetry,
+    });
+    expect(
+      within(card("impl")).getByText(
+        "the configured path ~/bin/cli of Alpha is not an executable file",
+      ),
+    ).toBeTruthy();
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    expect(within(card("impl")).getByRole("alert").textContent).toBe(
+      "Retry failed: cannot read ~/.config/x",
+    );
+    expect(document.body.textContent).not.toContain("someone");
+  });
 });
 
 describe("the other members", () => {
   test("the human is one small row with no state", () => {
     renderPanel({ members: [HUMAN, member("impl")] });
-    const row = screen.getByText("human").closest("li");
+    const name = screen.getByText("human");
+    expect(name.getAttribute("dir")).toBe("auto");
+    const row = name.closest("li");
     expect(row?.textContent).toBe("human (you)");
     expect(row?.querySelector("article, .member-state, button")).toBeNull();
   });
@@ -443,9 +647,15 @@ describe("the other members", () => {
     expect(names).toEqual(["b", "human", "a"]);
   });
 
-  test("a member kind that this version does not know shows its name only", () => {
-    renderPanel({ members: [member("odd", { kind: fromNewerCore("robot") })] });
-    expect(screen.getByText("odd").closest("li")?.textContent).toBe("odd (member)");
+  test("a member kind that this version does not know gets a full card", () => {
+    renderPanel({ members: [member("odd", { kind: fromNewerCore("robot"), state: "running" })] });
+    expect(stateOf("odd")).toBe("Working");
+  });
+
+  test("an external member is one small row", () => {
+    renderPanel({ members: [member("ext", { kind: "external" })] });
+    expect(screen.getByText("ext").closest("li")?.textContent).toBe("ext (external member)");
+    expect(screen.queryByRole("article")).toBeNull();
   });
 
   test("an empty room says so", () => {
@@ -518,6 +728,58 @@ describe("announcements", () => {
     await settle(() => view.update({ activity: { impl: { turnId: "t", text: "x", tool: null } } }));
     expect(liveText()).toBe("");
   });
+
+  test("say a second error of the same agent again, with a new element", async () => {
+    const view = renderPanel({ members: [member("impl", { state: "running" })] });
+    await settle(() => view.update({ members: [errored("other")] }));
+    const first = screen.getByRole("status").firstElementChild;
+    expect(first?.textContent).toBe("impl: Error.");
+    // Retry: the agent starts, works, and fails again.
+    await settle(() => view.update({ members: [member("impl", { state: "starting" })] }));
+    // No member needs the user: the old text goes away.
+    expect(liveText()).toBe("");
+    await settle(() => view.update({ members: [member("impl", { state: "idle" })] }));
+    await settle(() => view.update({ members: [errored("other")] }));
+    const second = screen.getByRole("status").firstElementChild;
+    expect(second?.textContent).toBe("impl: Error.");
+    expect(second).not.toBe(first);
+  });
+
+  test("say the same text again while another agent stays in error", async () => {
+    const rev = member("rev", { state: "error", error: { kind: "other", message: "m" } });
+    const view = renderPanel({ members: [member("impl", { state: "running" }), rev] });
+    await settle(() => view.update({ members: [errored("other"), rev] }));
+    const first = screen.getByRole("status").firstElementChild;
+    expect(first?.textContent).toBe("impl: Error.");
+    // rev stays in error, so the text stays. impl starts and fails again.
+    await settle(() => view.update({ members: [member("impl", { state: "starting" }), rev] }));
+    expect(liveText()).toBe("impl: Error.");
+    await settle(() => view.update({ members: [errored("other"), rev] }));
+    const second = screen.getByRole("status").firstElementChild;
+    expect(second?.textContent).toBe("impl: Error.");
+    // A new element: a screen reader announces the same text again.
+    expect(second).not.toBe(first);
+  });
+
+  test("say nothing for a member that joins in error (no earlier state)", async () => {
+    const view = renderPanel({ members: [member("impl")] });
+    await settle(() =>
+      view.update({
+        members: [
+          member("impl"),
+          member("late", { state: "error", error: { kind: "other", message: "m" } }),
+        ],
+      }),
+    );
+    expect(liveText()).toBe("");
+  });
+
+  test("say the state of a member kind from a newer core, which has a card", async () => {
+    const odd = { kind: fromNewerCore<MemberView["kind"]>("robot") };
+    const view = renderPanel({ members: [member("odd", { ...odd, state: "running" })] });
+    await settle(() => view.update({ members: [member("odd", { ...odd, state: "stopped" })] }));
+    expect(liveText()).toBe("odd: Stopped.");
+  });
 });
 
 describe("the provider list", () => {
@@ -559,6 +821,10 @@ describe("the provider list", () => {
     expect(text).toContain("Subscription login");
     // The home directory is not shown.
     expect(document.body.textContent).not.toContain("/Users/someone");
+    // The name and the path are untrusted text.
+    expect(within(item("Ready CLI")).getByText("~/.local/bin/ready").getAttribute("dir")).toBe(
+      "auto",
+    );
   });
 
   test("shows not found, login needed and the missing flags", () => {
@@ -568,6 +834,8 @@ describe("the provider list", () => {
     expect(item("Login CLI").textContent).toContain("login needed");
     expect(item("Login CLI").textContent).toContain("login-cli auth login");
     expect(item("Old CLI").textContent).toContain("--strict-mcp-config, --resume");
+    const reason = within(item("Old CLI")).getByText(/--strict-mcp-config, --resume/);
+    expect(reason.getAttribute("dir")).toBe("auto");
   });
 
   test("a configured path that is missing shows the short path", () => {
@@ -595,6 +863,10 @@ describe("accessibility", () => {
     renderPanel({ members: [HUMAN, member("impl"), member("rev")] });
     const members = screen.getByRole("region", { name: "Room members" });
     expect(within(members).getAllByRole("list").length).toBeGreaterThan(0);
+    // WebKit drops the list role of a list with no bullets. Each list sets it.
+    for (const list of document.querySelectorAll("ul")) {
+      expect(list.getAttribute("role")).toBe("list");
+    }
     expect(screen.getByRole("region", { name: "Providers" })).toBeTruthy();
     expect(within(members).getAllByRole("article")).toHaveLength(2);
   });

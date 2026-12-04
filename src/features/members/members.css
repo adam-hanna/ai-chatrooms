@@ -36,13 +36,17 @@
   overflow-wrap: anywhere;
 }
 
-.members-full-auto-note {
+.members-warning-note {
   padding: var(--space-2) var(--space-3);
   background: var(--color-warning-bg);
   border: 1px solid var(--color-warning-border);
   border-radius: var(--radius);
   color: var(--color-text);
   font-size: 0.87rem;
+}
+
+.members-warning-note p:last-child {
+  margin-bottom: 0;
 }
 
 .members-list,
@@ -70,7 +74,13 @@
 
 /* The card of an agent. */
 
+/*
+ * A flex column, so that the flags show above the name (order: -1). In the DOM
+ * the name comes first, for a screen reader that moves by heading.
+ */
 .member-card {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   padding: var(--space-3);
   background: var(--color-surface);
@@ -97,6 +107,7 @@
  * activity text cannot push them out of view.
  */
 .member-flags {
+  order: -1;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -104,18 +115,19 @@
   margin-bottom: var(--space-1);
 }
 
-.member-full-auto,
+.member-warning,
 .member-state {
   flex: none;
 }
 
-.member-full-auto {
+/* The safety badge. "Safety unknown" has the same look as "Full auto". */
+.member-warning {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
 }
 
-.member-full-auto-icon {
+.member-warning-icon {
   flex: none;
 }
 
@@ -190,17 +202,36 @@
   min-width: 0;
 }
 
-/* At most 3 lines (line-height 1.5). The text is also cut to its last characters. */
 .member-activity {
+  display: flex;
+  gap: var(--space-1);
   margin: var(--space-2) 0 0;
-  max-height: 4.5em;
-  overflow: hidden;
   font-size: 0.87rem;
-  overflow-wrap: anywhere;
 }
 
 .member-activity-label {
+  flex: none;
   color: var(--color-muted);
+}
+
+/*
+ * At most 3 lines (line-height 1.5). The box is a flex column that ends at
+ * the bottom, so a longer text overflows at the top and the clip hides the
+ * oldest text. The newest text stays in view. The text is also cut to its
+ * last characters (ACTIVITY_LINE_LIMIT).
+ */
+.member-activity-clip {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-width: 0;
+  max-height: 4.5em;
+  overflow: hidden;
+}
+
+.member-activity-text {
+  overflow-wrap: anywhere;
 }
 
 .member-error {
@@ -209,8 +240,9 @@
   border-top: 1px solid var(--color-border);
 }
 
-/* The error text of the core: at most 6 lines, then it scrolls. */
+/* The error text of the core: at most 6 lines, then it scrolls. It takes the focus. */
 .member-error-message {
+  margin: 0 0 var(--space-2);
   max-height: 9em;
   overflow-y: auto;
   color: var(--color-error);

@@ -7,7 +7,9 @@ import type { MemberActivity } from "../../state/reducer";
 import { FULL_AUTO_WARNING } from "../setup/FullAuto";
 import { MemberCard } from "./MemberCard";
 import { stateIsAnnounced, stateLabel } from "./memberText";
+import { UNKNOWN_PRESET_NOTE } from "./PresetWarningBadge";
 import { ProviderList } from "./ProviderList";
+import { presetWarning } from "./presetWarning";
 import "./members.css";
 
 /**
@@ -35,24 +37,36 @@ export function MembersPanel(props: {
   const { members, providers, activity, onRetry } = props;
   const headingId = useId();
   const announcement = useStateAnnouncement(members);
-  const fullAuto = members.some(
-    (member) =>
-      member.kind === "agent" && !isRemoved(member) && member.permissionPreset === "full_auto",
+  const warnings = new Set(
+    members.map((member) =>
+      isRemoved(member) ? null : presetWarning(member.permissionPreset, member.kind),
+    ),
   );
 
   return (
     <div className="members-panel">
       <section aria-labelledby={headingId}>
         <h2 id={headingId}>Room members</h2>
-        {fullAuto && (
-          <p className="members-full-auto-note">
-            <strong>Full auto:</strong> {FULL_AUTO_WARNING}
-          </p>
+        {(warnings.has("full_auto") || warnings.has("unknown")) && (
+          <div className="members-warning-note">
+            {warnings.has("full_auto") && (
+              <p>
+                <strong>Full auto:</strong> {FULL_AUTO_WARNING}
+              </p>
+            )}
+            {warnings.has("unknown") && (
+              <p>
+                <strong>Safety unknown:</strong> {UNKNOWN_PRESET_NOTE}
+              </p>
+            )}
+          </div>
         )}
         {members.length === 0 ? (
           <p className="muted">This room has no members.</p>
         ) : (
-          <ul className="members-list">
+          // WebKit removes the list role of a list with no bullets, so set it again.
+          // biome-ignore lint/a11y/noRedundantRoles: VoiceOver does not read a ul with list-style none as a list.
+          <ul className="members-list" role="list">
             {members.map((member) => (
               <li key={member.id}>
                 <MemberRow
@@ -68,14 +82,42 @@ export function MembersPanel(props: {
           </ul>
         )}
         {/* Polite, and only for the states that need the user (see
-            `stateIsAnnounced`). */}
+            `stateIsAnnounced`). A new element for each announcement, so
+            that the same text is announced again (a second error). */}
         <p className="members-sr-only" role="status">
-          {announcement}
+          {announcement.text.length > 0 && (
+            <span key={announcement.count}>{announcement.text}</span>
+          )}
         </p>
       </section>
       <ProviderList providers={providers} />
     </div>
   );
+}
+
+/** How a member shows in the list. */
+type RowKind = "card" | "you" | "external";
+
+function rowKind(member: MemberView): RowKind {
+  switch (member.kind) {
+    case "agent":
+      return "card";
+    case "human":
+      return "you";
+    case "external":
+      // External members are deferred (PRD 6.5). Show the name only.
+      return "external";
+    default:
+      return unknownKind(member.kind);
+  }
+}
+
+/**
+ * A member kind that this version does not know. The app can run it, so it
+ * gets a full card with its state and its safety badge (`presetWarning`).
+ */
+function unknownKind(_kind: never): RowKind {
+  return "card";
 }
 
 function MemberRow(props: {
@@ -88,8 +130,8 @@ function MemberRow(props: {
   if (isRemoved(member)) {
     return <SmallRow name={member.name} note="removed" />;
   }
-  switch (member.kind) {
-    case "agent":
+  switch (rowKind(member)) {
+    case "card":
       return (
         <MemberCard
           member={member}
@@ -98,19 +140,11 @@ function MemberRow(props: {
           onRetry={props.onRetry}
         />
       );
-    case "human":
+    case "you":
       return <SmallRow name={member.name} note="you" />;
     case "external":
-      // External members are deferred (PRD 6.5). Show the name only.
       return <SmallRow name={member.name} note="external member" />;
-    default:
-      return unknownKind(member.kind, member.name);
   }
-}
-
-/** A member kind that this version does not know: the name only. */
-function unknownKind(_kind: never, name: string): JSX.Element {
-  return <SmallRow name={name} note="member" />;
 }
 
 /** One small row with no state: the human, a removed member. */
@@ -126,35 +160,34 @@ function SmallRow(props: { name: string; note: string }): JSX.Element {
 }
 
 /**
- * The text of the polite live region. It changes only when an agent goes to a
- * state that needs the user (`stateIsAnnounced`), not at the first render and
- * not when `running` and `idle` change at each turn.
+ * The text of the polite live region. It changes only when a member with a
+ * card goes to a state that needs the user (`stateIsAnnounced`), not at the
+ * first render, not for a member with no earlier state, and not when
+ * `running` and `idle` change at each turn. `count` changes at each
+ * announcement. The text is cleared when no member is in such a state.
  */
-function useStateAnnouncement(members: MemberView[]): string {
+function useStateAnnouncement(members: MemberView[]): { count: number; text: string } {
   const previous = useRef<Map<string, MemberState> | null>(null);
-  const [text, setText] = useState("");
+  const [announcement, setAnnouncement] = useState({ count: 0, text: "" });
   useEffect(() => {
     const before = previous.current;
     previous.current = new Map(members.map((member) => [member.id, member.state]));
     if (before === null) {
       return;
     }
+    const watched = members.filter((member) => !isRemoved(member) && rowKind(member) === "card");
     const changes: string[] = [];
-    for (const member of members) {
+    for (const member of watched) {
       const old = before.get(member.id);
-      if (
-        member.kind === "agent" &&
-        !isRemoved(member) &&
-        old !== undefined &&
-        old !== member.state &&
-        stateIsAnnounced(member.state)
-      ) {
+      if (old !== undefined && old !== member.state && stateIsAnnounced(member.state)) {
         changes.push(`${member.name}: ${stateLabel(member.state)}.`);
       }
     }
     if (changes.length > 0) {
-      setText(changes.join(" "));
+      setAnnouncement((last) => ({ count: last.count + 1, text: changes.join(" ") }));
+    } else if (!watched.some((member) => stateIsAnnounced(member.state))) {
+      setAnnouncement((last) => (last.text.length === 0 ? last : { ...last, text: "" }));
     }
   }, [members]);
-  return text;
+  return announcement;
 }

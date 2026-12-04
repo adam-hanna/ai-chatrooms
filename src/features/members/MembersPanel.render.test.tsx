@@ -20,11 +20,15 @@ import {
 } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { MembersPanel } from "./MembersPanel";
-import { modelLabel } from "./memberText";
+import { credentialLabel, modelLabel } from "./memberText";
 
 vi.mock("./memberText", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./memberText")>();
-  return { ...actual, modelLabel: vi.fn(actual.modelLabel) };
+  return {
+    ...actual,
+    modelLabel: vi.fn(actual.modelLabel),
+    credentialLabel: vi.fn(actual.credentialLabel),
+  };
 });
 
 // The shell parts that this issue does not own. The tests look only at the members panel.
@@ -39,6 +43,7 @@ failOnConsoleErrors();
 
 beforeEach(() => {
   vi.mocked(modelLabel).mockClear();
+  vi.mocked(credentialLabel).mockClear();
 });
 
 afterEach(async () => {
@@ -86,6 +91,28 @@ describe("the render count of the cards", () => {
     expect(renders("model-rev")).toBe(1);
     expect(renders("model-tester")).toBe(1);
     expect(within(screen.getByRole("article", { name: "impl" })).getByText("line 20")).toBeTruthy();
+  });
+
+  test("an activity event does not render the provider list again", () => {
+    const members = [HUMAN, IMPL];
+    const providers = [provider("provider-a"), provider("provider-b")];
+    const onRetry = vi.fn(() => Promise.resolve());
+    const view = render(
+      <MembersPanel members={members} providers={providers} activity={{}} onRetry={onRetry} />,
+    );
+    // `credentialLabel` runs one time for each provider row.
+    expect(vi.mocked(credentialLabel)).toHaveBeenCalledTimes(2);
+    for (let index = 1; index <= 5; index += 1) {
+      view.rerender(
+        <MembersPanel
+          members={members}
+          providers={providers}
+          activity={{ impl: { turnId: "t", text: `line ${index}`, tool: null } }}
+          onRetry={onRetry}
+        />,
+      );
+    }
+    expect(vi.mocked(credentialLabel)).toHaveBeenCalledTimes(2);
   });
 
   test("a change of one member renders only its card again", () => {
@@ -136,7 +163,7 @@ describe("the panel in the app", () => {
     }
     await settle(() => core.emit(activityEvent(activity("impl", "tool_call", { tool: "Edit" }))));
     const impl = screen.getByRole("article", { name: "impl" });
-    expect(impl.querySelector(".member-activity")?.textContent).toBe("Tool: Edit");
+    expect(impl.querySelector(".member-activity-text")?.textContent).toBe("Edit");
     expect(renders("model-rev")).toBe(before);
   });
 

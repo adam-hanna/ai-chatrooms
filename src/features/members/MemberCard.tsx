@@ -3,7 +3,6 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
-import { AgentFullAutoBadge } from "./AgentFullAutoBadge";
 import {
   activityLine,
   ERROR_TEXT_LIMIT,
@@ -11,10 +10,14 @@ import {
   errorHint,
   firstChars,
   modelLabel,
+  ROLE_LIMIT,
   routeLabel,
+  shortenHomePaths,
   stateLabel,
   stateTone,
 } from "./memberText";
+import { PresetWarningBadge } from "./PresetWarningBadge";
+import { presetWarning } from "./presetWarning";
 
 export type MemberCardProps = {
   member: MemberView;
@@ -38,38 +41,44 @@ export type MemberCardProps = {
  */
 export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.Element {
   const { member, provider, activity } = props;
-  const nameId = useId();
+  const id = useId();
   const card = useRef<HTMLElement>(null);
   const tone = stateTone(member.state);
   const route = routeLabel(member.route);
+  const warning = presetWarning(member.permissionPreset, member.kind);
   const line = member.state === "running" ? activityLine(activity) : null;
   const providerName = provider?.displayName ?? member.provider ?? "Unknown";
+  const error = member.error;
 
   return (
     // The card takes the focus when its Retry button goes away (see
-    // `MemberErrorPart`), so that the keyboard focus is not lost.
+    // `MemberErrorPart`), so that the keyboard focus is not lost. The flags
+    // describe the card, so a screen reader that lands on it reads them.
     <article
       ref={card}
       className={`member-card member-card-${tone}`}
-      aria-labelledby={nameId}
+      aria-labelledby={`${id}-name`}
+      aria-describedby={`${id}-flags`}
       tabIndex={-1}
     >
-      {/* The flags come first, on their own line: a long name or a long
-          activity text cannot push them out of the card. */}
-      <div className="member-flags">
-        {member.permissionPreset === "full_auto" && <AgentFullAutoBadge />}
+      {/* The heading comes first in the DOM, so that a screen reader that
+          moves by heading reads the flags next. The CSS shows the flags
+          above the name, on their own line: a long name or a long activity
+          text cannot push them out of the card. */}
+      <h3 id={`${id}-name`} className="member-name members-untrusted" dir="auto">
+        {member.name}
+      </h3>
+      <div className="member-flags" id={`${id}-flags`}>
+        {warning !== null && <PresetWarningBadge warning={warning} />}
         <span className={`member-state member-state-${tone}`}>
           <span className="member-state-mark" aria-hidden="true" />
           <span className="members-sr-only">State: </span>
           {stateLabel(member.state)}
         </span>
       </div>
-      <h3 id={nameId} className="member-name members-untrusted" dir="auto">
-        {member.name}
-      </h3>
       {member.role.length > 0 && (
         <p className="member-role members-untrusted" dir="auto">
-          {member.role}
+          {firstChars(member.role, ROLE_LIMIT)}
         </p>
       )}
       <dl className="member-facts">
@@ -107,15 +116,25 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
         )}
       </dl>
       {line !== null && (
-        <p className="member-activity">
-          <span className="member-activity-label">{line.kind === "tool" ? "Tool:" : "Now:"}</span>{" "}
-          <span className="members-untrusted" dir="auto">
-            {line.text}
-          </span>
-        </p>
+        <div className="member-activity">
+          <span className="member-activity-label">{line.kind === "tool" ? "Tool:" : "Now:"}</span>
+          {/* The box clips at the top, so the newest text stays in view. */}
+          <div className="member-activity-clip">
+            <span className="member-activity-text members-untrusted" dir="auto">
+              {line.text}
+            </span>
+          </div>
+        </div>
       )}
       {member.state === "error" && (
-        <MemberErrorPart member={member} provider={provider} onRetry={props.onRetry} card={card} />
+        <MemberErrorPart
+          // A new error starts a new part: no old "Retry failed" text stays.
+          key={`${error?.kind ?? ""}\u0000${error?.message ?? ""}`}
+          member={member}
+          provider={provider}
+          onRetry={props.onRetry}
+          card={card}
+        />
       )}
     </article>
   );
@@ -123,8 +142,9 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
 
 /**
  * The error of a member in the state `error`, with Retry (design 7, "What the
- * UI shows"). The part exists only in that state, so its local state (the
- * running Retry and its error) starts again at each new error.
+ * UI shows"). The part exists only in that state and has a key for each
+ * error, so its local state (the running Retry and its error) starts again at
+ * each new error.
  */
 function MemberErrorPart(props: {
   member: MemberView;
@@ -135,15 +155,19 @@ function MemberErrorPart(props: {
   const { member, provider, onRetry, card } = props;
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
-  // The ref blocks a second call before React renders the disabled button.
+  // The ref blocks a second call before React renders the busy button.
   const running = useRef(false);
-  const [busy, setBusy] = useState(false);
+  // The member value of the last Retry that did not fail. The reply of
+  // `retry_member` can arrive before `member://changed`, so Retry stays busy
+  // until the core sends a new value of the member.
+  const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const busy = waitingOn === member;
   const error = member.error;
   const message =
     error === null || error.message.trim().length === 0
       ? "The agent stopped with an error."
-      : firstChars(error.message, ERROR_TEXT_LIMIT);
+      : firstChars(shortenHomePaths(error.message), ERROR_TEXT_LIMIT);
   const kind = error?.kind ?? "other";
   const loginCommand = kind === "login_needed" ? (provider?.loginCommand.trim() ?? "") : "";
 
@@ -161,27 +185,32 @@ function MemberErrorPart(props: {
   }, [card]);
 
   async function retry(): Promise<void> {
-    if (running.current) {
+    if (running.current || busy) {
       return;
     }
     running.current = true;
-    setBusy(true);
+    setWaitingOn(member);
     setFailure(null);
     try {
       await onRetry(member.id);
     } catch (reason: unknown) {
-      setFailure(toCoreError(reason).message);
+      setWaitingOn(null);
+      setFailure(firstChars(shortenHomePaths(toCoreError(reason).message), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;
-      setBusy(false);
     }
   }
 
   return (
     <div className="member-error" ref={root}>
-      <p className="member-error-message members-untrusted" dir="auto">
-        {message}
-      </p>
+      {/* The text can be long and scroll, so the box takes the keyboard
+          focus (WCAG 2.1.1), as the brief box of the room does. */}
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus. */}
+      <section className="member-error-message" aria-label={`Error of ${member.name}`} tabIndex={0}>
+        <span className="members-untrusted" dir="auto">
+          {message}
+        </span>
+      </section>
       {loginCommand.length > 0 && (
         <div className="member-login">
           <label htmlFor={`${id}-login`}>Login command</label>
@@ -202,7 +231,7 @@ function MemberErrorPart(props: {
         {errorHint(kind)}
       </p>
       {/* `aria-disabled` and not `disabled`: a disabled button loses the
-          keyboard focus. The click does nothing while the call runs. The
+          keyboard focus. The click does nothing while Retry is busy. The
           name holds the agent name, because each card can have a Retry. */}
       <button
         type="button"
@@ -218,7 +247,7 @@ function MemberErrorPart(props: {
         <p className="field-error" role="alert">
           Retry failed:{" "}
           <span className="members-untrusted" dir="auto">
-            {firstChars(failure, ERROR_TEXT_LIMIT)}
+            {failure}
           </span>
         </p>
       )}
