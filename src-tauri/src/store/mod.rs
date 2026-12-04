@@ -75,6 +75,7 @@ use crate::error::Result;
 pub mod hub;
 pub mod process;
 mod read;
+mod rows;
 pub mod supervisor;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};

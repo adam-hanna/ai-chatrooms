@@ -1,20 +1,59 @@
-//! End-to-end tests of the command and the event, through the Tauri IPC layer.
+//! End-to-end tests of the commands and the events, through the Tauri IPC layer.
 //!
 //! The tests use the Tauri mock runtime and the real `tauri.conf.json` and
-//! capabilities, so they also prove that the capability grants the command. They
-//! open no window and use a temporary data directory.
+//! capabilities, so they also prove that the capability grants each command.
+//! They open no window and use a temporary data directory.
+//!
+//! The tests of the M1 commands build the core with `Core::from_parts`: the
+//! real store on a temporary database, a task that answers hub commands by
+//! hand, a task that answers supervisor commands by hand, and the provider
+//! service with a `FakeProvider` (no login shell, no CLI). The core sends its
+//! events through a real `TauriSink`.
+//!
+//! The JSON of each command and each event is checked against the TypeScript
+//! type that the UI declares for it: the test reads the type of each command
+//! from `src/core/commands.ts`, the type of each event from
+//! `src/core/events.ts`, and each type from the generated files in
+//! `src/bindings/`. The JSON fixtures in `tests/fixtures/ipc/` give the exact
+//! values for the seeded database.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use ai_chatrooms::commands::{self, AppInfo};
-use ai_chatrooms::events::CORE_READY;
-use ai_chatrooms::state::{self, CoreState};
-use ai_chatrooms::{MAIN_WINDOW, store};
+use ai_chatrooms::MAIN_WINDOW;
+use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
+use ai_chatrooms::commands::{self, AppInfo, READ_MESSAGES_LIMIT};
+use ai_chatrooms::drivers::DriverFactory;
+use ai_chatrooms::drivers::fake::FakeProvider;
+use ai_chatrooms::events::{
+    CORE_READY, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED, MESSAGE_APPENDED, PROVIDERS_CHANGED,
+    ROOM_CHANGED, TauriSink, UiEvent,
+};
+use ai_chatrooms::hub::{HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin};
+use ai_chatrooms::model::{
+    ActivityEvent, ActivityKind, Effort, InputId, LaunchEnv, MAX_DELIVERY_ATTEMPTS, Member,
+    MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
+    MessageDraft, MessageKind, MessageView, NewRoom, PermissionPreset, PostReceipt, ProviderId,
+    Room, RoomId, RoomSnapshot, RoomState, RoomSummary, Route, RoutingState, StopReason, TurnId,
+};
+use ai_chatrooms::state::{self, Core, CoreParts, CoreState};
+use ai_chatrooms::store::{self, HubWriter, InputOutcome, NewMessage, Store, StoreError};
+use ai_chatrooms::supervisor::{SupervisorCommand, SupervisorError, supervisor_channel};
+use regex::Regex;
 use serde_json::{Value, json};
+use tauri::ipc::{Invoke, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
 use tauri::{App, Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+use tempfile::TempDir;
+
+/// The time limit of each wait for an answer or an event. A test that passes
+/// never waits this long.
+const LIMIT: Duration = Duration::from_secs(10);
 
 /// The version of the last embedded migration. Each migration PR changes it, so
 /// no test writes it as a literal.
@@ -40,14 +79,29 @@ fn is_tauri_rejection(name: &str, error: &Value) -> bool {
         || text == format!("Command {name} not found")
 }
 
-fn app() -> App<MockRuntime> {
+/// Tells if `error` is a rejection of the ACL, not of a missing handler.
+fn is_acl_rejection(name: &str, error: &Value) -> bool {
+    error.as_str().is_some_and(|text| {
+        text.starts_with(&format!("{name} not allowed"))
+            || text == format!("Command {name} not allowed by ACL")
+    })
+}
+
+fn app_with<F>(handler: F) -> App<MockRuntime>
+where
+    F: Fn(Invoke<MockRuntime>) -> bool + Send + Sync + 'static,
+{
     mock_builder()
         .manage(CoreState::new())
-        .invoke_handler(commands::handler())
+        .invoke_handler(handler)
         // `test = true` stops a second copy of the macOS Info.plist symbol, which
         // the library already embeds.
         .build(tauri::generate_context!(test = true))
         .unwrap()
+}
+
+fn app() -> App<MockRuntime> {
+    app_with(commands::handler())
 }
 
 fn main_window(app: &App<MockRuntime>) -> WebviewWindow<MockRuntime> {
@@ -59,7 +113,13 @@ fn main_window(app: &App<MockRuntime>) -> WebviewWindow<MockRuntime> {
     }
 }
 
-fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str) -> Result<Value, Value> {
+/// Calls a command through the IPC layer with the JSON arguments `args`, as
+/// `invoke` of `@tauri-apps/api` does.
+fn invoke_with(
+    window: &WebviewWindow<MockRuntime>,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, Value> {
     let url = if cfg!(windows) {
         "http://tauri.localhost"
     } else {
@@ -72,7 +132,7 @@ fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str) -> Result<Value, Value
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
             url: url.parse().unwrap(),
-            body: tauri::ipc::InvokeBody::default(),
+            body: InvokeBody::Json(args),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         },
@@ -80,23 +140,667 @@ fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str) -> Result<Value, Value
     .map(|body| body.deserialize::<Value>().unwrap())
 }
 
+fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str) -> Result<Value, Value> {
+    invoke_with(window, cmd, json!({}))
+}
+
+// ---------------------------------------------------------------------------
+// The TypeScript types of the UI.
+// ---------------------------------------------------------------------------
+
+/// A TypeScript type in the subset that ts-rs writes.
+#[derive(Debug, Clone)]
+enum TsType {
+    String,
+    Number,
+    Boolean,
+    Null,
+    Literal(String),
+    Array(Box<TsType>),
+    Object(Vec<(String, TsType)>),
+    Union(Vec<TsType>),
+    Named(String),
+}
+
+fn repo_file(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)
+}
+
+fn read_repo_file(path: &str) -> String {
+    let path = repo_file(path);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// Removes the `/* */` and `//` comments of TypeScript code. A string such as
+/// `"core://ready"` stays as it is.
+fn strip_comments(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.find("*/").map_or("", |end| &after[end + 2..]);
+        } else if let Some(after) = rest.strip_prefix("//") {
+            rest = after.find('\n').map_or("", |end| &after[end..]);
+        } else if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let end = rest[1..].find(quote).map_or(rest.len(), |end| end + 2);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else {
+            let c = rest.chars().next().unwrap();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// A parser of TypeScript type expressions.
+struct TsParser<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> TsParser<'a> {
+    fn parse(text: &'a str) -> TsType {
+        let mut parser = Self { text, at: 0 };
+        let ty = parser.union();
+        parser.space();
+        assert_eq!(parser.at, text.len(), "text after the type: {text:?}");
+        ty
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    fn space(&mut self) {
+        let rest = self.rest();
+        self.at += rest.len() - rest.trim_start().len();
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        self.space();
+        if self.rest().starts_with(token) {
+            self.at += token.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, token: &str) {
+        assert!(self.eat(token), "expected {token:?} at {:?}", self.rest());
+    }
+
+    fn union(&mut self) -> TsType {
+        let mut members = vec![self.term()];
+        while self.eat("|") {
+            members.push(self.term());
+        }
+        if members.len() == 1 {
+            members.remove(0)
+        } else {
+            TsType::Union(members)
+        }
+    }
+
+    fn quoted(&mut self) -> String {
+        self.expect("\"");
+        let end = self.rest().find('"').unwrap();
+        let value = self.rest()[..end].to_owned();
+        self.at += end + 1;
+        value
+    }
+
+    fn ident(&mut self) -> String {
+        self.space();
+        let len = self
+            .rest()
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(self.rest().len());
+        assert!(len > 0, "expected a name at {:?}", self.rest());
+        let name = self.rest()[..len].to_owned();
+        self.at += len;
+        name
+    }
+
+    fn term(&mut self) -> TsType {
+        self.space();
+        let mut ty = if self.eat("{") {
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                self.space();
+                let key = if self.rest().starts_with('"') {
+                    self.quoted()
+                } else {
+                    self.ident()
+                };
+                self.expect(":");
+                fields.push((key, self.union()));
+                self.eat(",");
+            }
+            TsType::Object(fields)
+        } else if self.rest().starts_with('"') {
+            TsType::Literal(self.quoted())
+        } else {
+            match self.ident().as_str() {
+                "string" => TsType::String,
+                "number" => TsType::Number,
+                "boolean" => TsType::Boolean,
+                "null" => TsType::Null,
+                "Array" => {
+                    self.expect("<");
+                    let item = self.union();
+                    self.expect(">");
+                    TsType::Array(Box::new(item))
+                }
+                other => {
+                    assert!(
+                        other.starts_with(|c: char| c.is_ascii_uppercase()),
+                        "unknown TypeScript type {other}"
+                    );
+                    TsType::Named(other.to_owned())
+                }
+            }
+        };
+        while self.eat("[]") {
+            ty = TsType::Array(Box::new(ty));
+        }
+        ty
+    }
+}
+
+/// The type of a generated file `src/bindings/<name>.ts`.
+fn binding(name: &str) -> TsType {
+    let code = strip_comments(&read_repo_file(&format!("src/bindings/{name}.ts")));
+    let marker = format!("export type {name} = ");
+    let start = code.find(&marker).unwrap_or_else(|| panic!("no {marker}")) + marker.len();
+    let body = code[start..].trim_end();
+    TsParser::parse(body.strip_suffix(';').unwrap_or(body))
+}
+
+/// Checks that `value` is a value of the TypeScript type `ty`. An object must
+/// have exactly the fields of the type.
+fn check_ts(value: &Value, ty: &TsType, path: &str) -> Result<(), String> {
+    let fail = |what: &str| Err(format!("{path}: {value} is not {what}"));
+    match ty {
+        TsType::String => value
+            .is_string()
+            .then_some(())
+            .map_or_else(|| fail("a string"), Ok),
+        TsType::Number => value
+            .is_number()
+            .then_some(())
+            .map_or_else(|| fail("a number"), Ok),
+        TsType::Boolean => value
+            .is_boolean()
+            .then_some(())
+            .map_or_else(|| fail("a boolean"), Ok),
+        TsType::Null => value
+            .is_null()
+            .then_some(())
+            .map_or_else(|| fail("null"), Ok),
+        TsType::Literal(text) => (value.as_str() == Some(text))
+            .then_some(())
+            .map_or_else(|| fail(&format!("{text:?}")), Ok),
+        TsType::Array(item) => {
+            let Some(items) = value.as_array() else {
+                return fail("an array");
+            };
+            for (index, element) in items.iter().enumerate() {
+                check_ts(element, item, &format!("{path}[{index}]"))?;
+            }
+            Ok(())
+        }
+        TsType::Object(fields) => {
+            let Some(object) = value.as_object() else {
+                return fail("an object");
+            };
+            let expected: BTreeSet<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+            let actual: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+            if expected != actual {
+                return Err(format!(
+                    "{path}: the fields are {actual:?}, the type has {expected:?}"
+                ));
+            }
+            for (key, field) in fields {
+                check_ts(&object[key], field, &format!("{path}.{key}"))?;
+            }
+            Ok(())
+        }
+        TsType::Union(members) => {
+            let errors: Vec<String> = members
+                .iter()
+                .filter_map(|member| check_ts(value, member, path).err())
+                .collect();
+            if errors.len() < members.len() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{path}: no member of the union matches: {errors:?}"
+                ))
+            }
+        }
+        TsType::Named(name) => check_ts(value, &binding(name), &format!("{path}<{name}>")),
+    }
+}
+
+fn assert_ts(value: &Value, ty: &TsType) {
+    if let Err(error) = check_ts(value, ty, "$") {
+        panic!("the JSON does not match the TypeScript type {ty:?}: {error}");
+    }
+}
+
+/// Reads `name: "value"` entries of the object `export const <object> = {`.
+fn ts_const_object(code: &str, object: &str) -> BTreeMap<String, String> {
+    let start = code
+        .find(&format!("export const {object} = {{"))
+        .unwrap_or_else(|| panic!("no {object}"));
+    let end = start + code[start..].find("} as const").unwrap();
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(\w+): "([^"]+)""#).unwrap());
+    ENTRY
+        .captures_iter(&code[start..end])
+        .map(|entry| (entry[1].to_owned(), entry[2].to_owned()))
+        .collect()
+}
+
+/// The result type of each command, from the wrappers in `src/core/commands.ts`.
+fn command_result_types() -> BTreeMap<String, TsType> {
+    let code = strip_comments(&read_repo_file("src/core/commands.ts"));
+    let names = ts_const_object(&code, "COMMANDS");
+    let call = Regex::new(r"call<([^>]+)>\(\s*COMMANDS\.(\w+)").unwrap();
+    call.captures_iter(&code)
+        .map(|capture| (names[&capture[2]].clone(), TsParser::parse(&capture[1])))
+        .collect()
+}
+
+/// The payload type of each event, from `EventPayloads` in `src/core/events.ts`.
+fn event_payload_types() -> BTreeMap<String, TsType> {
+    let code = strip_comments(&read_repo_file("src/core/events.ts"));
+    let names = ts_const_object(&code, "EVENTS");
+    let payload = Regex::new(r"\[EVENTS\.(\w+)\]: ([^;]+);").unwrap();
+    payload
+        .captures_iter(&code)
+        .map(|capture| {
+            (
+                names[&capture[1]].clone(),
+                TsParser::parse(capture[2].trim()),
+            )
+        })
+        .collect()
+}
+
+/// Checks the result of a command against its type in `src/core/commands.ts`.
+fn assert_command_result(command: &str, value: &Value) {
+    let types = command_result_types();
+    let ty = types
+        .get(command)
+        .unwrap_or_else(|| panic!("src/core/commands.ts has no wrapper for {command}"));
+    assert_ts(value, ty);
+}
+
+/// Checks a rejection of a command against the `CommandError` type and
+/// returns its kind.
+fn error_kind(error: &Value) -> &str {
+    assert_ts(error, &binding("CommandError"));
+    error["kind"].as_str().unwrap()
+}
+
+fn fixture(name: &str) -> Value {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/ipc/{name}.json"));
+    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// Sets `createdAt` of each message to 0. The store sets it to the time of the
+/// append. Each time must be a positive number first.
+fn without_message_times(mut messages: Value) -> Value {
+    for message in messages.as_array_mut().unwrap() {
+        assert!(message["createdAt"].as_i64().unwrap() > 0, "{message}");
+        message["createdAt"] = json!(0);
+    }
+    messages
+}
+
+// ---------------------------------------------------------------------------
+// A core of the M1 commands with a seeded database.
+// ---------------------------------------------------------------------------
+
+const ROOM: &str = "room-1";
+const FAKE: &str = "fake";
+const HUMAN: &str = "m-human";
+const IMPL: &str = "m-impl";
+const REVIEWER: &str = "m-reviewer";
+
+/// A task that answers the commands of the hub by hand.
+type HubAnswer = Box<dyn FnMut(HubCommand) + Send + 'static>;
+/// A task that answers the commands of the supervisor by hand.
+type SupervisorAnswer = Box<dyn FnMut(SupervisorCommand) + Send + 'static>;
+
+fn room_row(id: &str, name: &str, brief: &str, repo: Option<&str>, created_at: i64) -> Room {
+    Room {
+        id: RoomId::from(id),
+        name: name.into(),
+        brief: brief.into(),
+        repo_path: repo.map(str::to_owned),
+        state: RoomState::Running,
+        next_seq: 1,
+        created_at,
+    }
+}
+
+fn human_row(id: &str, room: &str) -> Member {
+    Member {
+        id: MemberId::from(id),
+        room_id: RoomId::from(room),
+        name: "human".into(),
+        kind: MemberKind::Human,
+        role: String::new(),
+        is_moderator: false,
+        provider: None,
+        model: None,
+        effort: None,
+        prompt: String::new(),
+        permission_preset: None,
+        launch_env: LaunchEnv::Native,
+        cwd: None,
+        status: MemberStatus::new(MemberState::Idle),
+        joined_seq: 0,
+        removed_at: None,
+    }
+}
+
+fn agent_row(id: &str, name: &str, role: &str, status: MemberStatus) -> Member {
+    Member {
+        id: MemberId::from(id),
+        room_id: RoomId::from(ROOM),
+        name: name.into(),
+        kind: MemberKind::Agent,
+        role: role.into(),
+        is_moderator: false,
+        provider: Some(ProviderId::from(FAKE)),
+        model: None,
+        effort: Some(Effort::High),
+        prompt: format!("You are the {role}."),
+        permission_preset: Some(PermissionPreset::FullAuto),
+        launch_env: LaunchEnv::Native,
+        cwd: Some("/repo".into()),
+        status,
+        joined_seq: 0,
+        removed_at: None,
+    }
+}
+
+fn new_message(
+    room: &str,
+    from: &str,
+    to: &[&str],
+    kind: MessageKind,
+    body: &str,
+    reply_to: Option<i64>,
+    depth: u32,
+) -> NewMessage {
+    NewMessage {
+        room_id: RoomId::from(room),
+        from: MemberId::from(from),
+        to: to.iter().map(|id| MemberId::from(*id)).collect(),
+        kind,
+        body: body.into(),
+        reply_to,
+        depth,
+        urgent: false,
+        routing_state: RoutingState::Addressed,
+        sent_in_turn: None,
+    }
+}
+
+/// Lets each delivery of `member` fail, as the hub does after the last
+/// attempt of a turn.
+async fn fail_deliveries(writer: &mut HubWriter, member: &str) {
+    let member = MemberId::from(member);
+    for attempt in 0..MAX_DELIVERY_ATTEMPTS {
+        let input = InputId::from(format!("input-{member}-{attempt}").as_str());
+        writer.claim_deliveries(&member, &input).await.unwrap();
+        writer
+            .finish_inputs(
+                &member,
+                &[input],
+                None,
+                InputOutcome::Retry {
+                    count_attempt: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Writes the rooms, members and messages of the fixtures. Message 2 has a
+/// failed delivery to the reviewer. The implementer has two pending
+/// deliveries, and the reviewer one.
+async fn seed(writer: &mut HubWriter) {
+    let reviewer_status = MemberStatus {
+        state: MemberState::Error,
+        error: Some(MemberError {
+            kind: MemberErrorKind::LoginNeeded,
+            message: "Log in to the fake CLI.".into(),
+        }),
+        route: None,
+    };
+    let impl_status = MemberStatus {
+        route: Some(Route::Subscription),
+        ..MemberStatus::new(MemberState::Idle)
+    };
+    writer
+        .create_room(
+            &room_row(ROOM, "billing", "Fix the bill.", Some("/repo"), 1000),
+            &[
+                human_row(HUMAN, ROOM),
+                agent_row(IMPL, "impl", "implementer", impl_status),
+                agent_row(REVIEWER, "reviewer", "reviewer", reviewer_status),
+            ],
+        )
+        .await
+        .unwrap();
+    writer
+        .create_room(&room_row("room-2", "docs", "", None, 2000), &[])
+        .await
+        .unwrap();
+
+    let first = new_message(
+        ROOM,
+        HUMAN,
+        &[IMPL],
+        MessageKind::Message,
+        "Write the parser.",
+        None,
+        0,
+    );
+    writer
+        .append_message(&first, &first.to.clone())
+        .await
+        .unwrap();
+    let second = new_message(
+        ROOM,
+        IMPL,
+        &[REVIEWER],
+        MessageKind::Task,
+        "Review the parser.",
+        Some(1),
+        1,
+    );
+    writer
+        .append_message(&second, &second.to.clone())
+        .await
+        .unwrap();
+    fail_deliveries(writer, REVIEWER).await;
+    let third = NewMessage {
+        urgent: true,
+        ..new_message(
+            ROOM,
+            HUMAN,
+            &[IMPL, REVIEWER],
+            MessageKind::Question,
+            "What is the status?",
+            None,
+            0,
+        )
+    };
+    writer
+        .append_message(&third, &third.to.clone())
+        .await
+        .unwrap();
+}
+
+/// A core with the seeded database. `None` for the hub or the supervisor
+/// gives a handle with no task behind it: each call returns "stopped".
+struct Harness {
+    app: App<MockRuntime>,
+    window: WebviewWindow<MockRuntime>,
+    core: Arc<Core>,
+    writer: HubWriter,
+    dir: TempDir,
+}
+
+impl Harness {
+    fn new(hub: Option<HubAnswer>, supervisor: Option<SupervisorAnswer>) -> Self {
+        let app = app();
+        let window = main_window(&app);
+        let (core, writer, dir) = build_core(&app, hub, supervisor);
+        app.state::<CoreState>().set_ready(Arc::clone(&core));
+        Self {
+            app,
+            window,
+            core,
+            writer,
+            dir,
+        }
+    }
+
+    fn invoke(&self, cmd: &str, args: Value) -> Result<Value, Value> {
+        invoke_with(&self.window, cmd, args)
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        tauri::async_runtime::block_on(future)
+    }
+}
+
+fn build_core(
+    app: &App<MockRuntime>,
+    hub: Option<HubAnswer>,
+    supervisor: Option<SupervisorAnswer>,
+) -> (Arc<Core>, HubWriter, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let events: Arc<dyn EventSink> = Arc::new(TauriSink::new(app.handle().clone()));
+    let path = dir.path().join(store::DATABASE_FILE);
+    let (core, writer) = tauri::async_runtime::block_on(async move {
+        let store = Store::open(&path).await.unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        seed(&mut writer).await;
+        let (factory, _control) = FakeProvider::new(FAKE);
+        let factories: Vec<Arc<dyn DriverFactory>> = vec![factory];
+        let options =
+            ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(FAKE)]);
+        let providers =
+            ProviderService::start_with(factories, store.clone(), Arc::clone(&events), options)
+                .await;
+
+        let (hub_handle, mut hub_rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
+        match hub {
+            Some(mut answer) => {
+                tauri::async_runtime::spawn(async move {
+                    while let Some(command) = hub_rx.recv().await {
+                        answer(command);
+                    }
+                });
+            }
+            None => drop(hub_rx),
+        }
+        let (supervisors, mut supervisor_rx) = supervisor_channel();
+        match supervisor {
+            Some(mut answer) => {
+                tauri::async_runtime::spawn(async move {
+                    while let Some(command) = supervisor_rx.recv().await {
+                        answer(command);
+                    }
+                });
+            }
+            None => drop(supervisor_rx),
+        }
+        let parts = CoreParts::new(
+            "AI Chatrooms test",
+            "0.0.0",
+            store,
+            hub_handle,
+            supervisors,
+            providers,
+            events,
+        );
+        (Arc::new(Core::from_parts(parts)), writer)
+    });
+    (core, writer, dir)
+}
+
+/// Valid arguments for each command, with the camelCase names of design 8.2.
+fn valid_args(command: &str) -> Value {
+    match command {
+        "app_info" | "list_rooms" => json!({}),
+        "list_providers" => json!({ "refresh": false }),
+        "create_room" => json!({ "spec": new_room_spec() }),
+        "get_room" => json!({ "roomId": ROOM }),
+        "read_messages" => json!({ "roomId": ROOM, "afterSeq": null, "limit": null }),
+        "post_message" => json!({ "roomId": ROOM, "draft": draft_json() }),
+        "retry_member" => json!({ "memberId": REVIEWER }),
+        other => panic!("give the arguments of the new command {other} in valid_args"),
+    }
+}
+
+fn new_room_spec() -> Value {
+    json!({
+        "name": "parser",
+        "brief": "Write a parser.",
+        "repoPath": "/repo",
+        "agents": [{
+            "name": "impl", "role": "implementer", "provider": FAKE,
+            "model": null, "effort": null, "prompt": "You write code."
+        }]
+    })
+}
+
+fn draft_json() -> Value {
+    json!({ "to": ["impl"], "body": "Start now.", "kind": null, "replyTo": null })
+}
+
+/// Listens to the event `name` and gives each payload as JSON.
+fn listen(app: &App<MockRuntime>, name: &str) -> mpsc::Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    app.listen_any(name.to_owned(), move |event| {
+        let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
+        // The receiver can be gone at the end of a test. Never panic in a
+        // listener: Tauri calls it with its lock held.
+        let _ = tx.send(payload);
+    });
+    rx
+}
+
+// ---------------------------------------------------------------------------
+// The scaffold: startup, ACL and registration.
+// ---------------------------------------------------------------------------
+
 #[test]
 fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
     let app = app();
     let window = main_window(&app);
     let data_dir = tempfile::tempdir().unwrap();
 
-    let (ready_tx, ready_rx) = mpsc::channel::<String>();
-    app.listen_any(CORE_READY, move |event| {
-        ready_tx.send(event.payload().to_owned()).unwrap();
-    });
+    let ready_rx = listen(&app, CORE_READY);
 
     tauri::async_runtime::block_on(state::start_in(app.handle(), data_dir.path()));
 
     assert!(data_dir.path().join(store::DATABASE_FILE).is_file());
 
-    let payload = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let event: Value = serde_json::from_str(&payload).unwrap();
+    let event = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let package = app.package_info();
     let expected = json!({
         "name": package.name,
@@ -142,6 +846,22 @@ fn the_capability_denies_a_command_that_it_does_not_grant() {
     assert!(is_tauri_rejection("not_a_command", &error));
 }
 
+/// A command with a handler that is not in `command_list.rs`.
+#[tauri::command]
+fn unlisted_command() -> &'static str {
+    "the handler ran"
+}
+
+#[test]
+fn the_acl_rejects_a_registered_command_that_is_not_in_the_list() {
+    // The handler has the command, but `build.rs` made no permission for it.
+    // The ACL thus rejects it before the handler runs.
+    let app = app_with(tauri::generate_handler![unlisted_command]);
+    let window = main_window(&app);
+    let error = invoke(&window, "unlisted_command").unwrap_err();
+    assert!(is_acl_rejection("unlisted_command", &error), "{error}");
+}
+
 #[test]
 fn app_info_payload_matches_the_typescript_binding_fields() {
     // The UI reads these field names (src/bindings/AppInfo.ts).
@@ -151,14 +871,7 @@ fn app_info_payload_matches_the_typescript_binding_fields() {
         schema_version: 1,
     };
     let value = serde_json::to_value(info).unwrap();
-    let mut keys: Vec<&str> = value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["name", "schemaVersion", "version"]);
+    assert_command_result("app_info", &value);
 }
 
 #[test]
@@ -227,4 +940,962 @@ fn each_listed_command_is_registered_and_granted() {
             );
         }
     }
+}
+
+#[test]
+fn the_handler_build_rs_and_commands_ts_have_the_same_commands() {
+    let handler: BTreeSet<String> = commands::COMMAND_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+
+    // build.rs makes its list from command_list.rs, as `handler()` does, and
+    // writes a grant for each command into the generated capability.
+    let build = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs")).unwrap();
+    assert!(
+        build.contains("include!(\"src/command_list.rs\")"),
+        "build.rs does not read command_list.rs"
+    );
+    let generated: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/capabilities/commands.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let granted: BTreeSet<String> = generated["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|permission| {
+            permission
+                .as_str()
+                .unwrap()
+                .strip_prefix("allow-")
+                .unwrap()
+                .replace('-', "_")
+        })
+        .collect();
+    assert_eq!(
+        granted, handler,
+        "build.rs grants other commands than handler() registers"
+    );
+
+    let code = strip_comments(&read_repo_file("src/core/commands.ts"));
+    let wrapped: BTreeSet<String> = ts_const_object(&code, "COMMANDS").into_values().collect();
+    assert_eq!(
+        wrapped, handler,
+        "COMMANDS in src/core/commands.ts differs from handler()"
+    );
+
+    // Each command has a typed wrapper whose result type the tests check.
+    let typed: BTreeSet<String> = command_result_types().into_keys().collect();
+    assert_eq!(
+        typed, handler,
+        "a command has no `call<T>` wrapper in src/core/commands.ts"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The state of the core: starting, failed, stopping.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_command_waits_until_the_core_is_ready() {
+    let app = app();
+    let window = main_window(&app);
+    let (tx, rx) = mpsc::channel();
+    let caller = window.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(invoke_with(&caller, "list_rooms", json!({})));
+    });
+    // The core is still starting: no answer.
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    let (core, _writer, _dir) = build_core(&app, None, None);
+    app.state::<CoreState>().set_ready(core);
+    let rooms = rx.recv_timeout(LIMIT).unwrap().unwrap();
+    assert_eq!(rooms, fixture("list_rooms"));
+}
+
+#[test]
+fn each_command_rejects_with_startup_when_the_startup_failed() {
+    let app = app();
+    let window = main_window(&app);
+    app.state::<CoreState>().set_failed("the disk is full");
+    for name in commands::COMMAND_NAMES {
+        let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
+        assert_eq!(error_kind(&error), "startup", "{name}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("the disk is full"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn during_shutdown_each_command_gets_a_defined_error() {
+    // No hub task and no supervisor task: both stopped. The store is closed,
+    // as at the exit of the app.
+    let harness = Harness::new(None, None);
+    harness.block_on(harness.core.store().close());
+
+    for name in [
+        "list_rooms",
+        "get_room",
+        "read_messages",
+        "create_room",
+        "post_message",
+        "retry_member",
+    ] {
+        let error = harness.invoke(name, valid_args(name)).unwrap_err();
+        assert_eq!(error_kind(&error), "unavailable", "{name}: {error}");
+    }
+    // The provider service holds its statuses in memory.
+    assert!(
+        harness
+            .invoke("list_providers", valid_args("list_providers"))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_database_error_rejects_with_database_and_a_text_with_no_internals() {
+    let harness = Harness::new(None, None);
+    // A second connection breaks the schema under the store.
+    let path = harness.dir.path().join(store::DATABASE_FILE);
+    harness.block_on(async {
+        use sqlx::Connection;
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE rooms RENAME TO rooms_moved")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+    });
+    let dir = harness.dir.path().to_string_lossy().into_owned();
+    for name in ["list_rooms", "get_room", "read_messages"] {
+        let error = harness.invoke(name, valid_args(name)).unwrap_err();
+        assert_eq!(error_kind(&error), "database", "{name}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.contains(&dir), "{name}: {message}");
+        assert!(!message.contains("rooms"), "{name}: {message}");
+        assert!(!message.contains("no such table"), "{name}: {message}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The reads.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_rooms_returns_each_room_as_the_fixture() {
+    let harness = Harness::new(None, None);
+    let rooms = harness.invoke("list_rooms", json!({})).unwrap();
+    assert_command_result("list_rooms", &rooms);
+    assert_eq!(rooms, fixture("list_rooms"));
+}
+
+#[test]
+fn get_room_returns_the_members_with_their_pending_counts() {
+    let harness = Harness::new(None, None);
+    let snapshot = harness
+        .invoke("get_room", json!({ "roomId": ROOM }))
+        .unwrap();
+    assert_command_result("get_room", &snapshot);
+    assert_eq!(snapshot, fixture("get_room"));
+}
+
+#[test]
+fn get_room_rejects_an_unknown_room_with_not_found() {
+    let harness = Harness::new(None, None);
+    let error = harness
+        .invoke("get_room", json!({ "roomId": "room-x" }))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "not_found");
+    assert_eq!(error["message"], "unknown room room-x");
+}
+
+#[test]
+fn a_command_reads_its_arguments_by_the_camel_case_names() {
+    let harness = Harness::new(None, None);
+    // The snake_case name of Rust is not the name of the IPC argument.
+    let error = harness
+        .invoke("get_room", json!({ "room_id": ROOM }))
+        .unwrap_err();
+    assert!(error.as_str().unwrap().contains("roomId"), "{error}");
+}
+
+#[test]
+fn read_messages_returns_the_last_messages_in_order_with_failed_for() {
+    let harness = Harness::new(None, None);
+    let messages = harness
+        .invoke(
+            "read_messages",
+            json!({ "roomId": ROOM, "afterSeq": null, "limit": null }),
+        )
+        .unwrap();
+    assert_command_result("read_messages", &messages);
+    let messages = without_message_times(messages);
+    assert_eq!(messages, fixture("read_messages"));
+    // Message 2 has a failed delivery to the reviewer.
+    assert_eq!(messages[1]["failedFor"], json!([REVIEWER]));
+}
+
+#[test]
+fn read_messages_after_a_seq_returns_only_the_later_messages() {
+    let harness = Harness::new(None, None);
+    let all = fixture("read_messages");
+    for after in 0..=3_usize {
+        let messages = harness
+            .invoke(
+                "read_messages",
+                json!({ "roomId": ROOM, "afterSeq": after, "limit": null }),
+            )
+            .unwrap();
+        let expected = Value::Array(all.as_array().unwrap()[after..].to_vec());
+        assert_eq!(
+            without_message_times(messages),
+            expected,
+            "afterSeq {after}"
+        );
+    }
+    // The last `limit` messages, in order.
+    let messages = harness
+        .invoke(
+            "read_messages",
+            json!({ "roomId": ROOM, "afterSeq": null, "limit": 2 }),
+        )
+        .unwrap();
+    let expected = Value::Array(all.as_array().unwrap()[1..].to_vec());
+    assert_eq!(without_message_times(messages), expected);
+}
+
+#[test]
+fn read_messages_returns_at_most_the_limit_of_the_core() {
+    let mut harness = Harness::new(None, None);
+    let count = i64::from(READ_MESSAGES_LIMIT) + 5;
+    let writer = &mut harness.writer;
+    tauri::async_runtime::block_on(async {
+        writer
+            .create_room(
+                &room_row("room-3", "load", "", None, 3000),
+                &[human_row("m-human-3", "room-3")],
+            )
+            .await
+            .unwrap();
+        for _ in 0..count {
+            let message = new_message("room-3", "m-human-3", &[], MessageKind::Fyi, "x", None, 0);
+            writer.append_message(&message, &[]).await.unwrap();
+        }
+    });
+    let limit = i64::from(READ_MESSAGES_LIMIT);
+    for asked in [Value::Null, json!(limit + 1), json!(u32::MAX)] {
+        let messages = harness
+            .invoke(
+                "read_messages",
+                json!({ "roomId": "room-3", "afterSeq": null, "limit": asked }),
+            )
+            .unwrap();
+        let seqs: Vec<i64> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["seq"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            seqs,
+            (count - limit + 1..=count).collect::<Vec<_>>(),
+            "limit {asked}"
+        );
+    }
+    let messages = harness
+        .invoke(
+            "read_messages",
+            json!({ "roomId": "room-3", "afterSeq": 0, "limit": null }),
+        )
+        .unwrap();
+    assert_eq!(
+        messages.as_array().unwrap().len(),
+        READ_MESSAGES_LIMIT as usize
+    );
+    assert_eq!(messages[0]["seq"], 1);
+}
+
+#[test]
+fn read_messages_rejects_an_unknown_room_with_not_found() {
+    let harness = Harness::new(None, None);
+    let error = harness
+        .invoke(
+            "read_messages",
+            json!({ "roomId": "room-x", "afterSeq": null, "limit": null }),
+        )
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "not_found");
+}
+
+#[test]
+fn list_providers_returns_the_statuses_and_refresh_runs_a_refresh() {
+    let harness = Harness::new(None, None);
+    let before = serde_json::to_value(harness.core.providers().statuses()).unwrap();
+    let statuses = harness
+        .invoke("list_providers", json!({ "refresh": false }))
+        .unwrap();
+    assert_command_result("list_providers", &statuses);
+    assert_eq!(statuses, before);
+    assert_eq!(statuses[0]["id"], FAKE);
+
+    let refreshed = harness
+        .invoke("list_providers", json!({ "refresh": true }))
+        .unwrap();
+    assert_command_result("list_providers", &refreshed);
+    assert_eq!(
+        refreshed,
+        serde_json::to_value(harness.core.providers().statuses()).unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The writes: the hub and the supervisor.
+// ---------------------------------------------------------------------------
+
+/// Makes the error that the hub task of a test answers. `HubError` is not
+/// `Clone`, so each answer makes a new one.
+type MakeHubError = fn() -> HubError;
+
+/// A hub task that answers `CreateRoom` with `answer` and reports each spec.
+fn create_room_hub(
+    mut answer: impl FnMut() -> Result<RoomSnapshot, HubError> + Send + 'static,
+) -> (HubAnswer, mpsc::Receiver<NewRoom>) {
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let hub: HubAnswer = Box::new(move |command| match command {
+        HubCommand::CreateRoom { spec, reply } => {
+            let _ = seen_tx.send(spec);
+            let _ = reply.send(answer());
+        }
+        // Any other command gets no answer: the caller sees "stopped".
+        other => drop(other),
+    });
+    (hub, seen_rx)
+}
+
+/// A hub task that answers `Post` with `answer` and reports each origin and
+/// draft.
+fn post_hub(
+    mut answer: impl FnMut() -> Result<PostReceipt, HubError> + Send + 'static,
+) -> (HubAnswer, mpsc::Receiver<(PostOrigin, MessageDraft)>) {
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let hub: HubAnswer = Box::new(move |command| match command {
+        HubCommand::Post {
+            origin,
+            draft,
+            reply,
+        } => {
+            let _ = seen_tx.send((origin, draft));
+            let _ = reply.send(answer());
+        }
+        other => drop(other),
+    });
+    (hub, seen_rx)
+}
+
+#[test]
+fn create_room_forwards_the_spec_and_returns_the_snapshot_of_the_hub() {
+    let snapshot: RoomSnapshot = serde_json::from_value(fixture("create_room")).unwrap();
+    let answer = snapshot.clone();
+    let (hub, seen) = create_room_hub(move || Ok(answer.clone()));
+    let harness = Harness::new(Some(hub), None);
+
+    let result = harness
+        .invoke("create_room", json!({ "spec": new_room_spec() }))
+        .unwrap();
+    assert_command_result("create_room", &result);
+    assert_eq!(result, fixture("create_room"));
+    let spec = seen.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        spec,
+        serde_json::from_value::<NewRoom>(new_room_spec()).unwrap()
+    );
+}
+
+#[test]
+fn create_room_maps_each_hub_error() {
+    let cases: Vec<(MakeHubError, &str, Option<&str>)> = vec![
+        (
+            || HubError::InvalidRoom("a room with the name parser exists".into()),
+            "invalid",
+            Some("a room with the name parser exists"),
+        ),
+        (
+            || HubError::Store(StoreError::Database(sqlx::Error::PoolTimedOut)),
+            "database",
+            Some("the room cannot store the message now; try one more time"),
+        ),
+        (|| HubError::Stopped, "unavailable", None),
+    ];
+    for (make, kind, text) in cases {
+        let (hub, _seen) = create_room_hub(move || Err(make()));
+        let harness = Harness::new(Some(hub), None);
+        let error = harness
+            .invoke("create_room", json!({ "spec": new_room_spec() }))
+            .unwrap_err();
+        assert_eq!(error_kind(&error), kind, "{error}");
+        if let Some(text) = text {
+            assert_eq!(error["message"], text);
+        }
+    }
+    // No hub task at all.
+    let harness = Harness::new(None, None);
+    let error = harness
+        .invoke("create_room", json!({ "spec": new_room_spec() }))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "unavailable");
+}
+
+#[test]
+fn post_message_sends_human_origin_with_the_room_and_returns_the_receipt() {
+    let receipt: PostReceipt = serde_json::from_value(fixture("post_message")).unwrap();
+    let (hub, seen) = post_hub(move || Ok(receipt.clone()));
+    let harness = Harness::new(Some(hub), None);
+
+    // The UI cannot name the sender: a `from` or a member ID in the request
+    // has no effect.
+    let mut draft = draft_json();
+    draft["from"] = json!(IMPL);
+    let result = harness
+        .invoke(
+            "post_message",
+            json!({ "roomId": ROOM, "draft": draft, "from": IMPL, "memberId": IMPL }),
+        )
+        .unwrap();
+    assert_command_result("post_message", &result);
+    assert_eq!(result, fixture("post_message"));
+
+    let (origin, sent) = seen.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        origin,
+        PostOrigin::Human {
+            room: RoomId::from(ROOM)
+        }
+    );
+    assert_eq!(
+        sent,
+        serde_json::from_value::<MessageDraft>(draft_json()).unwrap()
+    );
+}
+
+#[test]
+fn post_message_maps_each_hub_error() {
+    let unknown = || HubError::UnknownMember {
+        name: "reviwer".into(),
+        members: vec!["impl".into(), "reviewer".into(), "human".into()],
+    };
+    let cases: Vec<(MakeHubError, &str)> = vec![
+        (|| HubError::NoRecipient, "invalid"),
+        (unknown, "invalid"),
+        (|| HubError::RoomClosed, "invalid"),
+        (|| HubError::EmptyBody, "invalid"),
+        (
+            || HubError::RoomNotFound(RoomId::from("room-x")),
+            "not_found",
+        ),
+        (
+            || HubError::Store(StoreError::Database(sqlx::Error::PoolTimedOut)),
+            "database",
+        ),
+        (|| HubError::Stopped, "unavailable"),
+    ];
+    for (make, kind) in cases {
+        let text = make().to_string();
+        let (hub, _seen) = post_hub(move || Err(make()));
+        let harness = Harness::new(Some(hub), None);
+        let error = harness
+            .invoke("post_message", valid_args("post_message"))
+            .unwrap_err();
+        assert_eq!(error_kind(&error), kind, "{error}");
+        // The text of the hub error, as the UI shows it near the composer.
+        assert_eq!(error["message"], text.as_str());
+    }
+    assert_eq!(
+        HubError::NoRecipient.to_string(),
+        "name at least one recipient"
+    );
+}
+
+/// A supervisor task that answers `Retry` with `answer` and reports each member.
+fn retry_supervisor(
+    mut answer: impl FnMut(MemberId) -> Result<(), SupervisorError> + Send + 'static,
+) -> (SupervisorAnswer, mpsc::Receiver<MemberId>) {
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let supervisor: SupervisorAnswer = Box::new(move |command| {
+        if let SupervisorCommand::Retry { member, reply } = command {
+            let _ = seen_tx.send(member.clone());
+            let _ = reply.send(answer(member));
+        }
+    });
+    (supervisor, seen_rx)
+}
+
+#[test]
+fn retry_member_forwards_to_the_supervisor() {
+    let (supervisor, seen) = retry_supervisor(|_| Ok(()));
+    let harness = Harness::new(None, Some(supervisor));
+    let result = harness
+        .invoke("retry_member", json!({ "memberId": REVIEWER }))
+        .unwrap();
+    assert_command_result("retry_member", &result);
+    assert_eq!(result, Value::Null);
+    assert_eq!(seen.recv_timeout(LIMIT).unwrap(), MemberId::from(REVIEWER));
+}
+
+#[test]
+fn retry_member_maps_each_supervisor_error() {
+    let (supervisor, _seen) =
+        retry_supervisor(|member| Err(SupervisorError::UnknownMember(member)));
+    let harness = Harness::new(None, Some(supervisor));
+    let error = harness
+        .invoke("retry_member", json!({ "memberId": "m-x" }))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "not_found");
+    assert_eq!(error["message"], "no agent runs for member m-x");
+
+    let harness = Harness::new(None, None);
+    let error = harness
+        .invoke("retry_member", json!({ "memberId": REVIEWER }))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "unavailable");
+}
+
+// ---------------------------------------------------------------------------
+// The event sink.
+// ---------------------------------------------------------------------------
+
+fn sample_activity(seq: usize) -> ActivityEvent {
+    ActivityEvent {
+        room_id: RoomId::from(ROOM),
+        member_id: MemberId::from(IMPL),
+        turn_id: Some(TurnId::from("turn-1")),
+        kind: ActivityKind::TurnCompleted,
+        text: Some(format!("text {seq}")),
+        tool: None,
+        ok: None,
+        stop: Some(StopReason::Completed),
+    }
+}
+
+/// One event of each kind, with the payloads of the seeded database.
+fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
+    let store = harness.core.store();
+    let room = harness
+        .block_on(store.room(&RoomId::from(ROOM)))
+        .unwrap()
+        .unwrap();
+    let member = harness
+        .block_on(store.member(&MemberId::from(REVIEWER)))
+        .unwrap()
+        .unwrap();
+    let messages = harness
+        .block_on(store.messages(&RoomId::from(ROOM), None, 10, None))
+        .unwrap();
+    vec![
+        UiEvent::RoomChanged(RoomSummary::from_room(&room)),
+        UiEvent::MemberChanged(MemberView::from_member(&member, 1)),
+        UiEvent::MessageAppended(MessageView::from_message(
+            &messages[1],
+            vec![MemberId::from(REVIEWER)],
+        )),
+        UiEvent::Activity(sample_activity(0)),
+        UiEvent::ProvidersChanged(harness.core.providers().statuses()),
+    ]
+}
+
+/// The JSON of the payload of an event.
+fn payload_json(event: &UiEvent) -> Value {
+    match event {
+        UiEvent::RoomChanged(room) => serde_json::to_value(room),
+        UiEvent::MemberChanged(member) => serde_json::to_value(member),
+        UiEvent::MessageAppended(message) => serde_json::to_value(message),
+        UiEvent::Activity(activity) => serde_json::to_value(activity),
+        UiEvent::ProvidersChanged(providers) => serde_json::to_value(providers),
+    }
+    .unwrap()
+}
+
+#[test]
+fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
+    let harness = Harness::new(None, None);
+    let events = one_event_of_each_kind(&harness);
+    let payload_types = event_payload_types();
+    let receivers: Vec<(String, mpsc::Receiver<Value>)> = events
+        .iter()
+        .map(|event| (event.name().to_owned(), listen(&harness.app, event.name())))
+        .collect();
+
+    // Each `UiEvent` name is a constant of events.rs and an event of
+    // src/core/events.ts.
+    let names: BTreeSet<&str> = events.iter().map(UiEvent::name).collect();
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            ROOM_CHANGED,
+            MEMBER_CHANGED,
+            MESSAGE_APPENDED,
+            MEMBER_ACTIVITY,
+            PROVIDERS_CHANGED
+        ])
+    );
+
+    for event in &events {
+        harness.core.events().emit(event.clone());
+    }
+    for (event, (name, receiver)) in events.iter().zip(&receivers) {
+        let payload = receiver
+            .recv_timeout(LIMIT)
+            .unwrap_or_else(|_| panic!("no {name} event"));
+        assert_eq!(payload, payload_json(event), "{name}");
+        let ty = payload_types
+            .get(name)
+            .unwrap_or_else(|| panic!("src/core/events.ts has no payload type for {name}"));
+        assert_ts(&payload, ty);
+        // Exactly one event for each emit.
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(50)).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_tauri_sink_keeps_the_order_of_the_events_of_each_room() {
+    let harness = Harness::new(None, None);
+    let received = listen(&harness.app, MESSAGE_APPENDED);
+    let store = harness.core.store();
+    let template = harness
+        .block_on(store.messages(&RoomId::from(ROOM), None, 1, None))
+        .unwrap();
+    let count = 200;
+    for seq in 1..=count {
+        for room in [ROOM, "room-2"] {
+            let mut message = template[0].clone();
+            message.room_id = RoomId::from(room);
+            message.seq = seq;
+            harness
+                .core
+                .events()
+                .emit(UiEvent::MessageAppended(MessageView::from_message(
+                    &message,
+                    Vec::new(),
+                )));
+        }
+    }
+    let mut seqs: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for _ in 0..count * 2 {
+        let payload = received.recv_timeout(LIMIT).unwrap();
+        seqs.entry(payload["roomId"].as_str().unwrap().to_owned())
+            .or_default()
+            .push(payload["seq"].as_i64().unwrap());
+    }
+    for (room, seqs) in seqs {
+        assert_eq!(seqs, (1..=count).collect::<Vec<_>>(), "{room}");
+    }
+}
+
+#[test]
+fn a_slow_listener_does_not_block_the_caller_of_emit() {
+    let harness = Harness::new(None, None);
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<i64>();
+    // A listener that waits on the gate at the first event, as a webview that
+    // does not run the script of the event.
+    harness.app.listen_any(MEMBER_ACTIVITY, move |event| {
+        let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
+        let text = payload["text"].as_str().unwrap_or_default().to_owned();
+        if text == "text 0" {
+            let _ = gate_rx.recv_timeout(LIMIT);
+        }
+        let index = text.trim_start_matches("text ").parse().unwrap_or(-1);
+        let _ = seen_tx.send(index);
+    });
+
+    // The caller emits in its own thread. If emit waited for the listener,
+    // the thread would not end before the gate opens.
+    let sink = Arc::clone(harness.core.events());
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for index in 0..20 {
+            sink.emit(UiEvent::Activity(sample_activity(index)));
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(LIMIT)
+        .expect("emit waited for a slow listener");
+    assert!(
+        seen_rx.try_recv().is_err(),
+        "the listener is still at the gate"
+    );
+
+    gate_tx.send(()).unwrap();
+    let seen: Vec<i64> = (0..20)
+        .map(|_| seen_rx.recv_timeout(LIMIT).unwrap())
+        .collect();
+    assert_eq!(seen, (0..20).collect::<Vec<_>>());
+}
+
+/// The state of the UI that a snapshot and the later events give, as the
+/// reducer of design 8.3 builds it.
+#[derive(Debug, PartialEq)]
+struct UiCache {
+    rooms: BTreeMap<String, Value>,
+    members: BTreeMap<String, Value>,
+    messages: Vec<Value>,
+    providers: Value,
+}
+
+impl UiCache {
+    fn read(harness: &Harness) -> Self {
+        let rooms = harness.invoke("list_rooms", json!({})).unwrap();
+        let snapshot = harness
+            .invoke("get_room", json!({ "roomId": ROOM }))
+            .unwrap();
+        let messages = harness
+            .invoke(
+                "read_messages",
+                json!({ "roomId": ROOM, "afterSeq": null, "limit": null }),
+            )
+            .unwrap();
+        let providers = harness
+            .invoke("list_providers", json!({ "refresh": false }))
+            .unwrap();
+        Self {
+            rooms: by_id(&rooms),
+            members: by_id(&snapshot["members"]),
+            messages: messages.as_array().unwrap().clone(),
+            providers,
+        }
+    }
+
+    /// Applies one event as the reducer does.
+    fn apply(&mut self, name: &str, payload: Value) {
+        match name {
+            ROOM_CHANGED => {
+                self.rooms
+                    .insert(payload["id"].as_str().unwrap().to_owned(), payload);
+            }
+            MEMBER_CHANGED => {
+                self.members
+                    .insert(payload["id"].as_str().unwrap().to_owned(), payload);
+            }
+            MESSAGE_APPENDED => {
+                let seq = payload["seq"].as_i64().unwrap();
+                let last = self
+                    .messages
+                    .last()
+                    .map_or(0, |message| message["seq"].as_i64().unwrap());
+                if let Some(known) = self
+                    .messages
+                    .iter_mut()
+                    .find(|message| message["seq"] == seq)
+                {
+                    *known = payload;
+                } else {
+                    assert_eq!(seq, last + 1, "a gap in the messages");
+                    self.messages.push(payload);
+                }
+            }
+            PROVIDERS_CHANGED => self.providers = payload,
+            other => panic!("the cache does not keep {other}"),
+        }
+    }
+}
+
+fn by_id(list: &Value) -> BTreeMap<String, Value> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["id"].as_str().unwrap().to_owned(), item.clone()))
+        .collect()
+}
+
+#[test]
+fn a_snapshot_and_the_later_events_give_the_state_that_the_commands_read() {
+    let mut harness = Harness::new(None, None);
+    // Listen first, then read.
+    let names = [
+        ROOM_CHANGED,
+        MEMBER_CHANGED,
+        MESSAGE_APPENDED,
+        PROVIDERS_CHANGED,
+    ];
+    let (tx, events) = mpsc::channel::<(String, Value)>();
+    for name in names {
+        let tx = tx.clone();
+        harness.app.listen_any(name, move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
+            let _ = tx.send((name.to_owned(), payload));
+        });
+    }
+    let mut cache = UiCache::read(&harness);
+
+    // The test does what the hub does: it commits, then it emits the view
+    // from the store.
+    let room_id = RoomId::from(ROOM);
+    let impl_id = MemberId::from(IMPL);
+    let sink = Arc::clone(harness.core.events());
+    let store = harness.core.store().clone();
+    let writer = &mut harness.writer;
+    let emitted = tauri::async_runtime::block_on(async {
+        let mut emitted = 0;
+        let message = new_message(
+            ROOM,
+            HUMAN,
+            &[IMPL],
+            MessageKind::Message,
+            "Next step.",
+            Some(3),
+            0,
+        );
+        let message = writer
+            .append_message(&message, &message.to.clone())
+            .await
+            .unwrap();
+        sink.emit(UiEvent::MessageAppended(MessageView::from_message(
+            &message,
+            Vec::new(),
+        )));
+        emitted += 1;
+        let pending = |counts: Vec<(MemberId, u32)>| {
+            counts
+                .into_iter()
+                .find(|(id, _)| *id == impl_id)
+                .map_or(0, |(_, count)| count)
+        };
+        let member = store.member(&impl_id).await.unwrap().unwrap();
+        let count = pending(store.pending_counts(&room_id).await.unwrap());
+        sink.emit(UiEvent::MemberChanged(MemberView::from_member(
+            &member, count,
+        )));
+        emitted += 1;
+
+        // Each pending delivery to the implementer (messages 1, 3 and 4)
+        // fails. The hub sends each of these messages again with `failedFor`,
+        // and the member with its new count.
+        fail_deliveries(writer, IMPL).await;
+        let failed = store
+            .failed_deliveries(&room_id, 1, message.seq)
+            .await
+            .unwrap();
+        let mut failed_for: BTreeMap<i64, Vec<MemberId>> = BTreeMap::new();
+        for (seq, member) in failed {
+            failed_for.entry(seq).or_default().push(member);
+        }
+        for row in store.messages(&room_id, None, 10, None).await.unwrap() {
+            let failed = failed_for.remove(&row.seq).unwrap_or_default();
+            if failed.contains(&impl_id) {
+                sink.emit(UiEvent::MessageAppended(MessageView::from_message(
+                    &row, failed,
+                )));
+                emitted += 1;
+            }
+        }
+        let status = MemberStatus {
+            state: MemberState::Running,
+            ..member.status.clone()
+        };
+        writer.set_member_status(&impl_id, &status).await.unwrap();
+        let member = store.member(&impl_id).await.unwrap().unwrap();
+        let count = pending(store.pending_counts(&room_id).await.unwrap());
+        sink.emit(UiEvent::MemberChanged(MemberView::from_member(
+            &member, count,
+        )));
+        emitted += 1;
+
+        let room = store.room(&room_id).await.unwrap().unwrap();
+        sink.emit(UiEvent::RoomChanged(RoomSummary::from_room(&room)));
+        sink.emit(UiEvent::ProvidersChanged(
+            harness.core.providers().statuses(),
+        ));
+        emitted + 2
+    });
+
+    for _ in 0..emitted {
+        let (name, payload) = events.recv_timeout(LIMIT).unwrap();
+        cache.apply(&name, payload);
+    }
+    assert_eq!(cache, UiCache::read(&harness));
+    let failed: Vec<&Value> = cache
+        .messages
+        .iter()
+        .map(|message| &message["failedFor"])
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            &json!([IMPL]),
+            &json!([REVIEWER]),
+            &json!([IMPL]),
+            &json!([IMPL])
+        ]
+    );
+    assert_eq!(cache.members[IMPL]["pendingDeliveries"], 0);
+    assert_eq!(cache.rooms[ROOM]["lastSeq"], 4);
+}
+
+#[test]
+fn the_typescript_check_rejects_json_that_does_not_match() {
+    let summary = binding("RoomSummary");
+    let good = fixture("list_rooms")[0].clone();
+    assert!(check_ts(&good, &summary, "$").is_ok());
+
+    let mut extra = good.clone();
+    extra["repo_path"] = json!("/repo");
+    assert!(
+        check_ts(&extra, &summary, "$").is_err(),
+        "a field that the type does not have"
+    );
+    let mut missing = good.clone();
+    missing.as_object_mut().unwrap().remove("lastSeq");
+    assert!(
+        check_ts(&missing, &summary, "$").is_err(),
+        "a missing field"
+    );
+    let mut state = good.clone();
+    state["state"] = json!("Running");
+    assert!(
+        check_ts(&state, &summary, "$").is_err(),
+        "a value that the union does not have"
+    );
+    let mut seq = good;
+    seq["lastSeq"] = json!("3");
+    assert!(
+        check_ts(&seq, &summary, "$").is_err(),
+        "a string for a number"
+    );
+
+    let install = binding("ProviderInstall");
+    assert!(check_ts(&json!({ "state": "not_found" }), &install, "$").is_ok());
+    assert!(
+        check_ts(
+            &json!({ "state": "installed", "path": "/x" }),
+            &install,
+            "$"
+        )
+        .is_err()
+    );
+    assert!(
+        check_ts(
+            &json!([1, null]),
+            &TsParser::parse("Array<number | null>"),
+            "$"
+        )
+        .is_ok()
+    );
+    assert!(check_ts(&json!({ "a": 1 }), &TsParser::parse("number[]"), "$").is_err());
 }
