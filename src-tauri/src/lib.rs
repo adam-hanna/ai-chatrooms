@@ -43,8 +43,11 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
+        // `ExitRequested` comes first. `Exit` also comes after an exit that
+        // was not requested; the second call of `Core::shutdown` returns at
+        // once.
         Ok(app) => app.run(|app, event| {
-            if let RunEvent::Exit = event {
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                 shutdown(app);
             }
         }),
@@ -75,13 +78,15 @@ fn setup<R: Runtime>(app: &App<R>) {
     }));
 }
 
-/// Closes the store, so that SQLite merges the WAL file into the database.
+/// Stops the core (`Core::shutdown`, at most 5 s): the agents, the actors,
+/// the child processes, the bus, the hub and the store. A quit in a turn
+/// loses the reply in progress and no message (`docs/design.md`, section
+/// 4.4).
 fn shutdown<R: Runtime>(app: &AppHandle<R>) {
     if let Some(core) = app
         .try_state::<CoreState>()
         .and_then(|state| state.current())
     {
-        tauri::async_runtime::block_on(core.store().close());
-        tracing::info!("the store is closed");
+        tauri::async_runtime::block_on(core.shutdown());
     }
 }
