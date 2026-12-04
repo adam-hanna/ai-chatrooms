@@ -9,7 +9,9 @@ export function providerShortStatus(status: ProviderStatus): string {
     return "not found";
   }
   if (status.usable) {
-    return status.install.version.length > 0 ? `version ${status.install.version}` : "ready";
+    const version = status.install.version.length > 0 ? ` ${status.install.version}` : "";
+    const login = status.credential === "subscription" ? ", subscription login" : "";
+    return `installed${version}${login}`;
   }
   if (status.missingFlags.length > 0) {
     return "CLI version not supported";

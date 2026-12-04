@@ -1,10 +1,14 @@
 /*
  * The styles of the app shell, the setup form and the room layout.
  *
- * The tokens on :root are for each feature. A feature that needs its own rules
- * keeps them in its own CSS file beside its component and imports that file.
- * The bundle has a strict content security policy: use CSS files, not inline
+ * The tokens on :root and the classes badge, badge-warning, muted, hint and
+ * field-error are for each feature. A feature that needs its own rules keeps
+ * them in its own CSS file beside its component and imports that file. The
+ * bundle has a strict content security policy: use CSS files, not inline
  * style elements.
+ *
+ * The room-* classes are the layout of RoomView. No other component uses them
+ * (design 8.4).
  */
 
 :root {
@@ -168,11 +172,6 @@ fieldset {
 
 .field-error p {
   margin: 0;
-}
-
-.placeholder {
-  color: var(--color-muted);
-  font-style: italic;
 }
 
 .badge {
@@ -401,11 +400,13 @@ fieldset {
   min-height: 0;
 }
 
-.timeline-scroll {
-  flex: 1;
+/* The timeline slot: a fixed height, no scrolling. The Timeline scrolls itself. */
+.room-timeline-slot {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   min-height: 0;
-  overflow: auto;
-  padding: var(--space-3) var(--space-4);
+  overflow: hidden;
 }
 
 .room-composer {
@@ -430,17 +431,22 @@ fieldset {
   border-radius: var(--radius);
 }
 
-/* A small window: the members go below the timeline. */
+.room-members .notice {
+  margin: 0 0 var(--space-3);
+}
+
+/*
+ * A small window: the members go below the timeline. The room keeps the
+ * height of the window, so that each slot keeps a fixed height.
+ */
 @media (max-width: 720px) {
   .room {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(240px, 1fr) auto;
+    grid-template-rows: auto minmax(160px, 1fr) fit-content(40%);
     grid-template-areas:
       "header"
       "timeline"
       "members";
-    height: auto;
-    min-height: 100%;
   }
 
   .room-members {

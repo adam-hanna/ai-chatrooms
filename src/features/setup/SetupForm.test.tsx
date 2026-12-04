@@ -137,6 +137,7 @@ describe("providers that are not usable", () => {
     const options = within(select("Provider")).getAllByRole("option") as HTMLOptionElement[];
     const byValue = Object.fromEntries(options.map((option) => [option.value, option]));
     expect(byValue.a?.disabled).toBe(false);
+    expect(byValue.a?.textContent).toBe("Alpha CLI (installed 1.0.0, subscription login)");
     expect(byValue.nf?.disabled).toBe(true);
     expect(byValue.login?.disabled).toBe(true);
     expect(byValue.flags?.disabled).toBe(true);
@@ -216,7 +217,9 @@ describe("validation", () => {
     type(input("Name", 1), "BAD");
     submit();
     expect(document.activeElement).toBe(input("Room name"));
-    const summary = screen.getByRole("alert");
+    const summary = screen.getByRole("region", { name: "Correct these fields:" });
+    expect(summary.getAttribute("role")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(within(summary).getAllByRole("listitem")).toHaveLength(2);
   });
 

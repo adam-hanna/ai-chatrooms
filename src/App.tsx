@@ -73,6 +73,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         room={state.room}
         providers={state.providers}
         messagesError={state.readErrors.messages}
+        providersError={state.readErrors.providers}
         onSend={actions.postMessage}
         onRetry={actions.retryMember}
         onReload={actions.reload}

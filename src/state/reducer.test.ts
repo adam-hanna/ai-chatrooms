@@ -237,7 +237,12 @@ describe("merge of a read after a gap", () => {
   test("the merge clears `stale` and gives a list with no gap and no duplicate", () => {
     const stale = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(6)) });
     expect(stale.room?.stale).toBe(true);
-    const state = reduce(stale, { type: "messages", roomId: ROOM_ID, messages: messages(3, 6) });
+    const state = reduce(stale, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: messages(3, 6),
+      complete: true,
+    });
     expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(state.room?.stale).toBe(false);
   });
@@ -249,6 +254,7 @@ describe("merge of a read after a gap", () => {
       type: "messages",
       roomId: ROOM_ID,
       messages: [newer, message(4), message(5)],
+      complete: true,
     });
     expect(state.room?.messages[2]).toEqual(newer);
     expect(seqs(state)).toEqual([1, 2, 3, 4, 5]);
@@ -260,32 +266,73 @@ describe("merge of a read after a gap", () => {
       type: "messages",
       roomId: ROOM_ID,
       messages: [message(4), message(5), message(9)],
+      complete: true,
     });
     expect(seqs(state)).toEqual([1, 2, 3, 4, 5]);
     expect(state.room?.stale).toBe(true);
   });
 
+  test("a page that is not the last keeps `stale` until the last page", () => {
+    const stale = reduce(loaded(messages(1, 2)), { type: "event", event: appended(message(9)) });
+    const first = reduce(stale, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: messages(3, 5),
+      complete: false,
+    });
+    expect(seqs(first)).toEqual([1, 2, 3, 4, 5]);
+    expect(first.room?.stale).toBe(true);
+    const last = reduce(first, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: messages(6, 9),
+      complete: true,
+    });
+    expect(seqs(last)).toEqual(messages(1, 9).map((item) => item.seq));
+    expect(last.room?.stale).toBe(false);
+  });
+
   test("an empty read clears `stale`", () => {
     const stale = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(5)) });
-    const state = reduce(stale, { type: "messages", roomId: ROOM_ID, messages: [] });
+    const state = reduce(stale, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: [],
+      complete: true,
+    });
     expect(seqs(state)).toEqual([1, 2, 3]);
     expect(state.room?.stale).toBe(false);
   });
 
   test("a read into an empty cache", () => {
     const stale = reduce(loaded([]), { type: "event", event: appended(message(3)) });
-    const state = reduce(stale, { type: "messages", roomId: ROOM_ID, messages: messages(1, 3) });
+    const state = reduce(stale, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: messages(1, 3),
+      complete: true,
+    });
     expect(seqs(state)).toEqual([1, 2, 3]);
     expect(state.room?.stale).toBe(false);
   });
 
   test("a read of another room or with no room changes nothing", () => {
     const before = loaded();
-    expect(reduce(before, { type: "messages", roomId: "room-2", messages: messages(4, 5) })).toBe(
-      before,
-    );
     expect(
-      reduce(initialState, { type: "messages", roomId: ROOM_ID, messages: messages(1, 2) }),
+      reduce(before, {
+        type: "messages",
+        roomId: "room-2",
+        messages: messages(4, 5),
+        complete: true,
+      }),
+    ).toBe(before);
+    expect(
+      reduce(initialState, {
+        type: "messages",
+        roomId: ROOM_ID,
+        messages: messages(1, 2),
+        complete: true,
+      }),
     ).toBe(initialState);
   });
 
@@ -293,7 +340,7 @@ describe("merge of a read after a gap", () => {
     const stale = reduce(loaded(messages(1, 2)), { type: "event", event: appended(message(4)) });
     const state = run(
       stale,
-      { type: "messages", roomId: ROOM_ID, messages: messages(3, 5) },
+      { type: "messages", roomId: ROOM_ID, messages: messages(3, 5), complete: true },
       { type: "event", event: appended(message(4)) },
       { type: "event", event: appended(message(5)) },
       { type: "event", event: appended(message(6)) },
@@ -485,7 +532,12 @@ describe("errors of the reads", () => {
     const failed = reduce(stale, { type: "readFailed", read: "messages", error });
     expect(failed.readErrors.messages).toBe(error);
     expect(failed.room?.stale).toBe(true);
-    const merged = reduce(failed, { type: "messages", roomId: ROOM_ID, messages: messages(3, 4) });
+    const merged = reduce(failed, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: messages(3, 4),
+      complete: true,
+    });
     expect(merged.readErrors.messages).toBeNull();
     expect(merged.room?.stale).toBe(false);
   });
@@ -511,7 +563,7 @@ test("the reducer does not change its input", () => {
     { type: "event", event: appended(message(9)) },
     { type: "event", event: memberChanged(member("impl", { state: "error" })) },
     { type: "event", event: activityEvent(activity("impl", "text", { text: "x" })) },
-    { type: "messages", roomId: ROOM_ID, messages: messages(1, 9) },
+    { type: "messages", roomId: ROOM_ID, messages: messages(1, 9), complete: true },
   );
   expect(before).toEqual(copy);
 });

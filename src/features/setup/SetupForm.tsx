@@ -182,14 +182,17 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
       <p className="muted">Name the room, give the agents a brief, and choose the agents.</p>
 
       {errors.length > 0 && (
-        <div className="error-summary" role="alert">
-          <p>Correct these fields:</p>
+        // Not an alert: the list changes at each key press. At the submit, the
+        // focus moves to the first field with an error, and a screen reader
+        // reads its error text (aria-describedby).
+        <section className="error-summary" aria-labelledby={`${id}-errors-title`}>
+          <p id={`${id}-errors-title`}>Correct these fields:</p>
           <ul>
             {errors.map((error) => (
               <li key={`${fieldId(error.field)}-${error.message}`}>{error.message}</li>
             ))}
           </ul>
-        </div>
+        </section>
       )}
 
       <fieldset className="setup-body" disabled={submitting}>

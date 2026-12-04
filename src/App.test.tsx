@@ -1,10 +1,11 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
 import { COMMANDS } from "./core/commands";
 import { EVENTS } from "./core/events";
+import { resetSeen, seen, timelineSeqs } from "./features/room/testDoubles";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   appended,
@@ -17,6 +18,22 @@ import {
   summary,
 } from "./state/testing";
 
+// The shell tests check the props that the parts get, not their output. Issues
+// #70 and #71 replace the parts with no change to this file (design 8.4).
+vi.mock("./features/timeline/Timeline", async () => ({
+  Timeline: (await import("./features/room/testDoubles")).TimelineDouble,
+}));
+vi.mock("./features/composer/Composer", async () => ({
+  Composer: (await import("./features/room/testDoubles")).ComposerDouble,
+}));
+vi.mock("./features/members/MembersPanel", async () => ({
+  MembersPanel: (await import("./features/room/testDoubles")).MembersPanelDouble,
+}));
+
+beforeEach(() => {
+  resetSeen();
+});
+
 afterEach(async () => {
   cleanup();
   // The hook stops its listeners in a promise callback after the unmount. Let
@@ -24,6 +41,13 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
   clearMocks();
 });
+
+function element(value: HTMLElement | null | undefined): HTMLElement {
+  if (value === null || value === undefined) {
+    throw new Error("the element does not exist");
+  }
+  return value;
+}
 
 async function waitForCall(core: FakeCore, name: CommandName): Promise<void> {
   await waitFor(() => expect(core.calls(name).length).toBeGreaterThan(0));
@@ -120,8 +144,8 @@ describe("no room", () => {
       target: { value: "/work/repo" },
     });
     const names = screen.getAllByLabelText("Name");
-    fireEvent.change(names[0] as HTMLElement, { target: { value: "impl" } });
-    fireEvent.change(names[1] as HTMLElement, { target: { value: "rev" } });
+    fireEvent.change(element(names[0]), { target: { value: "impl" } });
+    fireEvent.change(element(names[1]), { target: { value: "rev" } });
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
 
     await waitForCall(core, "createRoom");
@@ -143,8 +167,8 @@ describe("no room", () => {
       target: { value: "/missing" },
     });
     const names = screen.getAllByLabelText("Name");
-    fireEvent.change(names[0] as HTMLElement, { target: { value: "impl" } });
-    fireEvent.change(names[1] as HTMLElement, { target: { value: "rev" } });
+    fireEvent.change(element(names[0]), { target: { value: "impl" } });
+    fireEvent.change(element(names[1]), { target: { value: "rev" } });
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
     await waitForCall(core, "createRoom");
     act(() => core.reject("createRoom", { kind: "invalid", message: "/missing does not exist" }));
@@ -158,20 +182,23 @@ describe("a room", () => {
   test("shows the room with the timeline, the composer and the members", async () => {
     const core = await startApp();
     await showRoom(core);
-    expect(screen.getByText("Running")).toBeTruthy();
-    expect(screen.getByText("Full auto")).toBeTruthy();
-    const timeline = screen.getByRole("region", { name: "Timeline" });
-    expect(timeline.textContent).toContain("Timeline: 2 messages.");
-    expect(timeline.textContent).toContain("Composer: 3 members.");
-    const members = screen.getByRole("complementary", { name: "Members" });
-    expect(members.textContent).toContain("Members: 2 agents.");
+    const header = within(
+      element(screen.getByRole("heading", { name: "Review loop" }).closest("header")),
+    );
+    expect(header.getByText("Running")).toBeTruthy();
+    expect(header.getByText("Full auto")).toBeTruthy();
+    expect(timelineSeqs()).toEqual([1, 2]);
+    expect(seen.composer?.members.map((item) => item.name)).toEqual(["human", "impl", "rev"]);
+    expect(seen.composer?.disabled).toBe(false);
+    expect(seen.members?.members.map((item) => item.name)).toEqual(["human", "impl", "rev"]);
+    expect(seen.members?.providers.map((item) => item.id)).toEqual(["a", "b"]);
   });
 
   test("a new message from an event reaches the timeline", async () => {
     const core = await startApp();
     await showRoom(core);
     act(() => core.emit(appended(message(3))));
-    expect(screen.getByText("Timeline: 3 messages.")).toBeTruthy();
+    expect(timelineSeqs()).toEqual([1, 2, 3]);
   });
 
   test("a failed read after a gap shows its error and Read again", async () => {
@@ -187,7 +214,7 @@ describe("a room", () => {
     await waitForCall(core, "readMessages");
     act(() => core.resolve("readMessages", messages(3, 9)));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    expect(screen.getByText("Timeline: 9 messages.")).toBeTruthy();
+    expect(timelineSeqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
   });
 });
 
@@ -238,7 +265,7 @@ describe("with the Tauri IPC", () => {
     );
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Review loop" })).toBeTruthy();
-    expect(screen.getByText("Timeline: 1 message.")).toBeTruthy();
+    expect(timelineSeqs()).toEqual([1]);
   });
 
   test("the core://ready event shows the app also when app_info does not answer", async () => {

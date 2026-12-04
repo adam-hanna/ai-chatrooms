@@ -1,7 +1,25 @@
-// The link between the reducer and the core. It reads the state of the core,
-// feeds the reducer from the commands and the events, and sends the actions of
-// the user. It calls the core only through `CoreApi`, which is
-// `src/core/commands.ts` and `src/core/events.ts` in the app and a fake in tests.
+// The link between the reducer and the core. The controller keeps the state of
+// the UI, feeds the reducer from the commands and the events, starts the reads
+// that the state needs, and sends the actions of the user. It calls the core
+// only through `CoreApi`, which is `src/core/commands.ts` and
+// `src/core/events.ts` in the app and a fake in tests.
+//
+// The reads of the active room are one state machine (design 8.3):
+//
+//   room part   | read in flight      | error           | the controller then
+//   ------------|---------------------|-----------------|---------------------------------
+//   no room     | none                | none            | reads the room (get_room, read_messages)
+//   no room     | room read           | -               | waits
+//   no room     | none                | room error      | waits for `reload`
+//   fresh       | -                   | -               | nothing
+//   stale       | none                | none            | reads the missing messages
+//   stale       | room or messages    | -               | waits; it checks again when the read ends
+//   stale       | none                | messages error  | waits for `reload`
+//
+// The controller checks this table after each change of the state and after
+// each read ends. It does not use a React render to see a change, so a
+// change that a render would merge (for example `stale` true, then false,
+// then true in one task) is never lost.
 
 import type { AppInfo } from "../bindings/AppInfo";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -14,7 +32,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
 import { EventGate } from "./gate";
-import type { Action, ReadName, UiState } from "./reducer";
+import { type Action, initialState, type ReadName, reduce, type UiState } from "./reducer";
 
 /** The commands and the events that the UI uses. */
 export type CoreApi = {
@@ -50,12 +68,16 @@ export type CoreActions = {
 export const READ_LIMIT = 200;
 
 export type CoreController = CoreActions & {
+  getState(): UiState;
+  /** Calls `listener` after each change of the state. Returns the function that stops it. */
+  subscribe(listener: () => void): () => void;
   /** Listens to the events, then reads. Returns the function that stops the listeners. */
   start(): () => void;
-  /** Reads the snapshot of the active room, when the state has none. */
-  loadRoom(roomId: string): Promise<void>;
-  /** Reads the messages after the last cached `seq`, until no message is missing. */
-  readMissing(roomId: string): Promise<void>;
+};
+
+export type ControllerOptions = {
+  /** The page size of `read_messages` after a gap. Tests use a small value. */
+  readLimit?: number;
 };
 
 /** The part of the state that an event changes. */
@@ -78,9 +100,11 @@ function domainOf(event: CoreEvent): Domain | null {
 
 export function createCoreController(
   api: CoreApi,
-  dispatch: (action: Action) => void,
-  getState: () => UiState,
+  options: ControllerOptions = {},
 ): CoreController {
+  const readLimit = options.readLimit ?? READ_LIMIT;
+  let state = initialState;
+  const listeners = new Set<() => void>();
   // One gate for each part of the state, so that a slow read of one part
   // does not hold back the events of another part.
   const gates: Record<Domain, EventGate<CoreEvent>> = {
@@ -88,8 +112,39 @@ export function createCoreController(
     rooms: new EventGate(),
     room: new EventGate(),
   };
+  /** The token of the `start` call whose listeners exist. `null`: no reads start by themselves. */
+  let live: object | null = null;
   let loadingRoom: string | null = null;
-  let readingMessages = false;
+  let readingMessages: string | null = null;
+
+  function dispatch(action: Action): void {
+    const next = reduce(state, action);
+    if (next === state) {
+      return;
+    }
+    state = next;
+    for (const listener of listeners) {
+      listener();
+    }
+    followUp();
+  }
+
+  /** Starts the read that the state needs now (the table at the top of this file). */
+  function followUp(): void {
+    const roomId = state.activeRoomId;
+    if (live === null || roomId === null || loadingRoom !== null || readingMessages !== null) {
+      return;
+    }
+    if (state.room === null) {
+      if (state.readErrors.room === null) {
+        void loadRoom(roomId);
+      }
+      return;
+    }
+    if (state.room.stale && state.readErrors.messages === null) {
+      void readMissing(roomId);
+    }
+  }
 
   function onEvent(event: CoreEvent): void {
     const domain = domainOf(event);
@@ -143,13 +198,15 @@ export function createCoreController(
   }
 
   async function loadRoom(roomId: string): Promise<void> {
-    if (loadingRoom === roomId) {
+    if (loadingRoom !== null) {
       return;
     }
     loadingRoom = roomId;
     try {
+      // The snapshot also writes the summary of the room, so the `rooms`
+      // gate also holds: a newer `room://changed` then wins.
       await track("room", () =>
-        gated(["room"], async () => {
+        gated(["rooms", "room"], async () => {
           const [snapshot, messages] = await Promise.all([
             api.getRoom(roomId),
             api.readMessages(roomId, null, null),
@@ -159,35 +216,51 @@ export function createCoreController(
       );
     } finally {
       loadingRoom = null;
+      followUp();
     }
   }
 
   async function readMissing(roomId: string): Promise<void> {
-    if (readingMessages) {
+    if (readingMessages !== null) {
       return;
     }
-    readingMessages = true;
+    readingMessages = roomId;
     try {
       await track("messages", () =>
         gated(["room"], async () => {
-          let afterSeq = getState().room?.messages.at(-1)?.seq ?? 0;
           for (;;) {
-            const list = await api.readMessages(roomId, afterSeq, READ_LIMIT);
-            dispatch({ type: "messages", roomId, messages: list });
-            const last = list.at(-1);
-            if (list.length < READ_LIMIT || last === undefined) {
+            if (state.activeRoomId !== roomId || state.room === null) {
               return;
             }
-            afterSeq = last.seq;
+            const afterSeq = state.room.messages.at(-1)?.seq ?? 0;
+            const list = await api.readMessages(roomId, afterSeq, readLimit);
+            const last = list.at(-1)?.seq ?? afterSeq;
+            // A page with fewer items than the limit is the last page. A page
+            // that does not go past `afterSeq` is also the last: this stops a
+            // loop when the core does not agree with itself.
+            const complete = list.length < readLimit || last <= afterSeq;
+            dispatch({ type: "messages", roomId, messages: list, complete });
+            if (complete) {
+              const end = state.room?.messages.at(-1)?.seq ?? 0;
+              if (state.room?.stale === true && end <= afterSeq) {
+                // The read gave nothing new and the gap is still there. Do
+                // not read again by itself: show the error and let the user
+                // read again.
+                throw new CoreError("internal", `The messages after #${afterSeq} are missing.`);
+              }
+              return;
+            }
           }
         }),
       );
     } finally {
-      readingMessages = false;
+      readingMessages = null;
+      followUp();
     }
   }
 
   function start(): () => void {
+    const token = {};
     let stopped = false;
     const listening = api.onCoreEvent((event) => {
       if (!stopped) {
@@ -201,6 +274,7 @@ export function createCoreController(
         if (stopped) {
           return;
         }
+        live = token;
         api.appInfo().then(
           (info) => dispatch({ type: "core", core: { state: "ready", info } }),
           (reason: unknown) =>
@@ -217,6 +291,9 @@ export function createCoreController(
     );
     return () => {
       stopped = true;
+      if (live === token) {
+        live = null;
+      }
       listening.then(
         (stop) => stop(),
         () => undefined,
@@ -233,9 +310,14 @@ export function createCoreController(
   }
 
   return {
+    getState: () => state,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     start,
-    loadRoom,
-    readMissing,
 
     createRoom: (spec) =>
       call(() =>
@@ -250,7 +332,7 @@ export function createCoreController(
 
     postMessage: (draft) =>
       call(() => {
-        const roomId = getState().activeRoomId;
+        const roomId = state.activeRoomId;
         if (roomId === null) {
           return Promise.reject(new CoreError("invalid", "No room is open."));
         }
@@ -265,7 +347,6 @@ export function createCoreController(
       }),
 
     async reload() {
-      const state = getState();
       const reads: Promise<void>[] = [];
       if (state.readErrors.providers !== null) {
         reads.push(loadProviders());
@@ -273,11 +354,12 @@ export function createCoreController(
       if (state.readErrors.rooms !== null) {
         reads.push(loadRooms());
       }
-      if (state.activeRoomId !== null && state.room === null) {
-        reads.push(loadRoom(state.activeRoomId));
+      const roomId = state.activeRoomId;
+      if (roomId !== null && state.room === null && state.readErrors.room !== null) {
+        reads.push(loadRoom(roomId));
       }
-      if (state.activeRoomId !== null && state.room?.stale === true) {
-        reads.push(readMissing(state.activeRoomId));
+      if (roomId !== null && state.room !== null && state.readErrors.messages !== null) {
+        reads.push(readMissing(roomId));
       }
       await Promise.all(reads);
     },

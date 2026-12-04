@@ -45,8 +45,12 @@ type Pending<Name extends CommandName> = { args: Calls[Name]; reply: Deferred<Re
 export class FakeCore {
   /** Each step in order: `listen`, `listening` (the listeners exist), then each command name. */
   readonly log: string[] = [];
-  private handler: ((event: CoreEvent) => void) | null = null;
-  private listening: Deferred<() => void> = deferred();
+  /** One entry for each `onCoreEvent` call. */
+  private listeners: {
+    handler: (event: CoreEvent) => void;
+    listening: Deferred<() => void>;
+    state: "waiting" | "active" | "stopped" | "failed";
+  }[] = [];
   private pending: { [Name in CommandName]: Pending<Name>[] } = {
     appInfo: [],
     listProviders: [],
@@ -57,13 +61,12 @@ export class FakeCore {
     postMessage: [],
     retryMember: [],
   };
-  unlistened = false;
-
   readonly api: CoreApi = {
     onCoreEvent: (handler) => {
       this.log.push("listen");
-      this.handler = handler;
-      return this.listening.promise;
+      const listening = deferred<() => void>();
+      this.listeners.push({ handler, listening, state: "waiting" });
+      return listening.promise;
     },
     appInfo: () => this.call("appInfo"),
     listProviders: (refresh) => this.call("listProviders", refresh),
@@ -82,22 +85,46 @@ export class FakeCore {
     return reply.promise;
   }
 
-  /** The listeners now exist. */
+  /** The listeners of each waiting `onCoreEvent` call now exist. */
   listen(): void {
     this.log.push("listening");
-    this.listening.resolve(() => {
-      this.unlistened = true;
-    });
+    for (const listener of this.listeners) {
+      if (listener.state === "waiting") {
+        listener.state = "active";
+        listener.listening.resolve(() => {
+          listener.state = "stopped";
+        });
+      }
+    }
   }
 
-  /** The listeners could not be made. */
+  /** The listeners of each waiting `onCoreEvent` call could not be made. */
   failListen(reason: unknown): void {
-    this.listening.reject(reason);
+    for (const listener of this.listeners) {
+      if (listener.state === "waiting") {
+        listener.state = "failed";
+        listener.listening.reject(reason);
+      }
+    }
   }
 
-  /** The core sends an event. Only a listener that exists gets it. */
+  /** The count of `onCoreEvent` calls whose listeners were stopped. */
+  get unlistened(): number {
+    return this.listeners.filter((listener) => listener.state === "stopped").length;
+  }
+
+  /** The count of `onCoreEvent` calls whose listeners exist now. */
+  get activeListeners(): number {
+    return this.listeners.filter((listener) => listener.state === "active").length;
+  }
+
+  /** The core sends an event. Only the listeners that exist get it. */
   emit(event: CoreEvent): void {
-    this.handler?.(event);
+    for (const listener of this.listeners) {
+      if (listener.state === "active") {
+        listener.handler(event);
+      }
+    }
   }
 
   /** The calls of a command that wait for an answer, oldest first. */

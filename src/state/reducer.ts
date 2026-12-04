@@ -4,9 +4,9 @@
 // snapshots and the events of the core. It is pure: it imports no React and no
 // Tauri code at run time, and it never computes the state of a member or a room.
 //
-// "Listen first, then read": the hook (useCore.ts) listens to the events before
-// it reads, holds back the events that arrive during a read, and gives them to
-// the reducer after the result of the read. The reducer also accepts an event
+// "Listen first, then read": the controller (controller.ts) listens to the
+// events before it reads, holds back the events that arrive during a read, and
+// gives them to the reducer after the result of the read. The reducer also accepts an event
 // that arrives before the first snapshot. It keeps the parts that need no room
 // and ignores the parts of a room that it does not show.
 
@@ -58,8 +58,12 @@ export type Action =
   | { type: "rooms"; rooms: RoomSummary[] }
   | { type: "providers"; providers: ProviderStatus[] }
   | { type: "core"; core: UiState["core"] }
-  /** The result of `read_messages` after a gap: merge it into the cache. */
-  | { type: "messages"; roomId: string; messages: MessageView[] }
+  /**
+   * One page of `read_messages` after a gap: merge it into the cache.
+   * `complete: false` means that more messages can follow this page, so
+   * `stale` stays set until the last page.
+   */
+  | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }
   /** A read starts. It clears the last error of that read. */
   | { type: "reading"; read: ReadName }
   | { type: "readFailed"; read: ReadName; error: CoreError };
@@ -88,7 +92,7 @@ export function reduce(state: UiState, action: Action): UiState {
     case "snapshot":
       return reduceSnapshot(state, action.snapshot, action.messages);
     case "messages":
-      return reduceMessages(state, action.roomId, action.messages);
+      return reduceMessages(state, action.roomId, action.messages, action.complete);
     case "reading":
       return withReadError(state, action.read, null);
     case "readFailed":
@@ -151,7 +155,12 @@ function reduceSnapshot(state: UiState, snapshot: RoomSnapshot, list: MessageVie
   };
 }
 
-function reduceMessages(state: UiState, roomId: string, list: MessageView[]): UiState {
+function reduceMessages(
+  state: UiState,
+  roomId: string,
+  list: MessageView[],
+  complete: boolean,
+): UiState {
   const room = state.room;
   if (room === null || state.activeRoomId !== roomId) {
     return state;
@@ -163,7 +172,7 @@ function reduceMessages(state: UiState, roomId: string, list: MessageView[]): Ui
   );
   return {
     ...withReadError(state, "messages", null),
-    room: { ...room, messages, stale: gap },
+    room: { ...room, messages, stale: gap || !complete },
   };
 }
 
@@ -184,7 +193,10 @@ function contiguous(
   if (bySeq.size === 0) {
     return { messages: [], gap: false };
   }
-  const newest = Math.max(...bySeq.keys());
+  let newest = Number.NEGATIVE_INFINITY;
+  for (const seq of bySeq.keys()) {
+    newest = Math.max(newest, seq);
+  }
   const start = anchor !== null && bySeq.has(anchor) ? anchor : newest;
   let first = start;
   while (bySeq.has(first - 1)) {

@@ -10,6 +10,9 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
  * the live text and tool of the current turn of a member, by member ID (see
  * `MemberActivity` in `src/state/reducer.ts`). `onRetry` rejects with a
  * `CoreError` (`src/core/errors.ts`): show its message near the Retry button.
+ *
+ * Layout (design 8.4): `RoomView` gives this component a slot with a fixed
+ * height that scrolls. This component needs no scroll code.
  */
 export function MembersPanel(props: {
   members: MemberView[];
@@ -19,7 +22,7 @@ export function MembersPanel(props: {
 }): JSX.Element {
   const agents = props.members.filter((member) => member.kind === "agent").length;
   return (
-    <p className="placeholder">
+    <p className="muted">
       Members: {agents} {agents === 1 ? "agent" : "agents"}.
     </p>
   );

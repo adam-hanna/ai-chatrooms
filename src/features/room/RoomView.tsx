@@ -22,15 +22,32 @@ export type RoomViewProps = {
   providers: ProviderStatus[];
   /** The error of the last read of the missing messages, or `null`. */
   messagesError: CoreError | null;
+  /** The error of the last read of the providers, or `null`. */
+  providersError: CoreError | null;
   onSend: (draft: MessageDraft) => Promise<unknown>;
   onRetry: (memberId: string) => Promise<void>;
-  /** Reads the missing messages again. */
+  /** Does each failed read again. */
   onReload: () => Promise<void>;
 };
 
 /**
  * One room (PRD 11): the timeline in the centre with the composer below it,
  * and the members on the right.
+ *
+ * The seams of `Timeline`, `Composer` and `MembersPanel` (design 8.4). This
+ * component owns the layout, and each part fills its slot:
+ *
+ * - Timeline slot: a flex column box with a fixed height that does not
+ *   scroll. The root element of `Timeline` fills it (`flex: 1 1 auto;
+ *   min-height: 0`) and owns its scrolling (`overflow-y: auto`), for example
+ *   with a ref to that root element.
+ * - Composer slot: below the timeline, with the height of its content. It
+ *   does not scroll.
+ * - Members slot: a box with a fixed height that scrolls (`overflow-y: auto`).
+ *   `MembersPanel` needs no scroll code.
+ *
+ * The props of the three parts are their whole contract. No part reads a
+ * class name or an element of this file.
  */
 export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend } = props;
@@ -75,7 +92,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             </button>
           </div>
         )}
-        <div className="timeline-scroll">
+        <div className="room-timeline-slot">
           <Timeline messages={room.messages} members={room.members} />
         </div>
         <div className="room-composer">
@@ -83,6 +100,14 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         </div>
       </section>
       <aside className="room-members" aria-label="Members">
+        {props.providersError !== null && (
+          <div className="notice notice-error" role="alert">
+            <span>The providers could not be read: {props.providersError.message}</span>{" "}
+            <button type="button" onClick={() => void props.onReload()}>
+              Try again
+            </button>
+          </div>
+        )}
         <MembersPanel
           members={members}
           providers={props.providers}

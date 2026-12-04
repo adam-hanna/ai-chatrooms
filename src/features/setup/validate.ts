@@ -96,7 +96,7 @@ export function validate(
   } else if (!isAbsolutePath(repoPath)) {
     errors.push({
       field: { kind: "repoPath" },
-      message: "Enter an absolute path. It starts with /.",
+      message: "Enter an absolute path, for example /path/to/repository.",
     });
   }
   if (draft.agents.length === 0) {

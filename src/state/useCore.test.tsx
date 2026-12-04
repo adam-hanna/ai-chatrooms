@@ -1,4 +1,5 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, test } from "vitest";
 import { CoreError } from "../core/errors";
 import { READ_LIMIT } from "./controller";
@@ -169,16 +170,62 @@ describe("start", () => {
     expect(seqs(hook)).toEqual([1, 2]);
   });
 
+  test("in StrictMode: one set of reads, one active listener, and each event once", async () => {
+    const core = new FakeCore();
+    const hook = renderHook(() => useCore(core.api), { wrapper: StrictMode });
+    act(() => core.listen());
+    await waitForCall(core, "listRooms");
+    expect(core.log.filter((step) => step === "listen")).toHaveLength(2);
+    expect(core.activeListeners).toBe(1);
+    expect(core.calls("appInfo")).toHaveLength(1);
+    expect(core.calls("listProviders")).toHaveLength(1);
+    expect(core.calls("listRooms")).toHaveLength(1);
+    act(() => {
+      core.resolve("appInfo", INFO);
+      core.resolve("listRooms", [summary()]);
+    });
+    await waitForCall(core, "readMessages");
+    expect(core.calls("getRoom")).toHaveLength(1);
+    act(() => {
+      core.resolve("getRoom", snapshot());
+      core.resolve("readMessages", messages(1, 1));
+    });
+    await waitFor(() => expect(seqs(hook)).toEqual([1]));
+    act(() => {
+      core.emit(activityEvent(activity("impl", "text", { text: "a" })));
+      core.emit(appended(message(2)));
+    });
+    expect(hook.result.current.state.room?.activity.impl?.text).toBe("a");
+    expect(seqs(hook)).toEqual([1, 2]);
+    hook.unmount();
+    await waitFor(() => expect(core.unlistened).toBe(2));
+  });
+
   test("it stops the listeners at unmount", async () => {
     const core = new FakeCore();
     const hook = renderCore(core);
     act(() => core.listen());
     hook.unmount();
-    await waitFor(() => expect(core.unlistened).toBe(true));
+    await waitFor(() => expect(core.unlistened).toBe(1));
   });
 });
 
 describe("a gap in seq", () => {
+  test("a gap in the events held during the re-read starts a new read (P2-1)", async () => {
+    const core = new FakeCore();
+    const hook = await startWithRoom(core, messages(1, 2));
+    act(() => core.emit(appended(message(5))));
+    await waitForCall(core, "readMessages");
+    // Events 6 and 7 are lost. Event 8 arrives during the read and is held.
+    act(() => core.emit(appended(message(8))));
+    act(() => core.resolve("readMessages", messages(3, 5)));
+    await waitForCall(core, "readMessages");
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 5, READ_LIMIT]]);
+    act(() => core.resolve("readMessages", messages(6, 8)));
+    await waitFor(() => expect(seqs(hook)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]));
+    expect(hook.result.current.state.room?.stale).toBe(false);
+  });
+
   test("it reads the missing messages after the last seq and merges them", async () => {
     const core = new FakeCore();
     const hook = await startWithRoom(core, messages(1, 3));

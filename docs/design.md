@@ -1195,18 +1195,42 @@ type Action =
   | { type: "event"; event: CoreEvent }      // one of the six events
   | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
   | { type: "core"; core: UiState["core"] }
-  | { type: "messages"; roomId: string; messages: MessageView[] }   // the merge of a read after a gap
+  | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }  // one page of the read after a gap
   | { type: "reading"; read: ReadName } | { type: "readFailed"; read: ReadName; error: CoreError };
 ```
 
 Rules of the reducer:
 
 - Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
-- While a read runs, the hook (`src/state/useCore.ts`) holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
-- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The store hook then calls `read_messages` with `afterSeq` and merges (`messages`). It reads again while a read returns 200 messages. Thus a lost event costs one read.
+- The controller (`src/state/controller.ts`) keeps the state, runs the reducer and starts the reads. The hook `useCore` (`src/state/useCore.ts`) gives its state to React (`useSyncExternalStore`). The controller checks after each change of the state, and after each read ends, if the state needs a read: no snapshot of the active room and no error (read the room), or `stale` and no error (read the missing messages). It does not use a React render to see a change, so a change that React would merge into one render is not lost. The table at the top of `controller.ts` lists the states and the next step of each.
+- While a read runs, the controller holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
+- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The controller then calls `read_messages` with `afterSeq` and merges each page (`messages`). A full page (200 messages) has `complete: false`, so `stale` stays set until the last page. Thus a lost event costs one read. A lost event of the newest message shows at the next event.
+- A read of the missing messages that fails sets `readErrors.messages` and keeps `stale`. The controller does not read again by itself. "Read again" (`reload`) reads from the last cached `seq`. A read that gives nothing new while the gap stays is an error of the same kind, so a core that does not agree with itself cannot cause a loop of reads.
 - `member://changed` replaces the member. The UI computes no state of its own.
 - M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
 - A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
+
+### 8.4 The room view and its parts
+
+`RoomView` (`src/features/room/RoomView.tsx`) owns the layout of a room (PRD 11). The timeline (#70), the composer (#70) and the members panel (#71) each own one directory and fill one slot. Their props are their whole contract:
+
+```ts
+function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView> }): JSX.Element;
+function Composer(props: { members: MemberView[]; disabled: boolean;
+  onSend: (draft: MessageDraft) => Promise<void> }): JSX.Element;
+function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[];
+  activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
+  onRetry: (memberId: string) => Promise<void> }): JSX.Element;
+```
+
+- `messages` is in `seq` order with no gap. `members` holds each member, also the human, by ID (`Timeline`) or in snapshot order (`Composer`, `MembersPanel`).
+- `disabled` is `true` when the room state is not `running`. `onSend` and `onRetry` reject with a `CoreError`. The part shows the message near its control.
+- **Timeline slot**: a flex column box with a fixed height that does not scroll. The root element of `Timeline` fills it (`flex: 1 1 auto; min-height: 0`) and scrolls (`overflow-y: auto`). `Timeline` owns its scroll element, for example with a ref to its root, to keep the view at the end or to go to the message of `replyTo`.
+- **Composer slot**: below the timeline, with the height of its content. It does not scroll. `Composer` limits the height of its text box.
+- **Members slot**: a box with a fixed height that scrolls. `MembersPanel` needs no scroll code. A failed read of the providers shows above it.
+- The slots keep a fixed height also in a small window (below 720 px wide the members go below the timeline).
+- No part reads a class name or an element of `RoomView`. Each part keeps its styles in a CSS file in its own directory. It can use the tokens on `:root` and the classes `badge`, `badge-warning`, `muted`, `hint` and `field-error` of `src/styles.css`.
+- The tests of `RoomView` and of the shell replace the three parts with test doubles (`src/features/room/testDoubles.tsx`). A change of a part needs no change to those tests.
 
 ## 9. Testing plan
 
