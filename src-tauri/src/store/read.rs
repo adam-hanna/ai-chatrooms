@@ -683,6 +683,14 @@ mod tests {
             .create_room(&room, &[h.clone(), a.clone(), b.clone()])
             .await
             .unwrap();
+        // 1: a `done` delivery of `a` is not in the result.
+        send(&mut writer, &room, &h, &[&a]).await;
+        let done = InputId::from("a-done");
+        writer.claim_deliveries(&a.id, &done).await.unwrap();
+        writer
+            .finish_inputs(&a.id, std::slice::from_ref(&done), None, InputOutcome::Done)
+            .await
+            .unwrap();
         send(&mut writer, &room, &h, &[&a, &b]).await;
         send(&mut writer, &room, &h, &[&b]).await;
         send(&mut writer, &room, &h, &[&a]).await;
@@ -703,7 +711,7 @@ mod tests {
             .iter()
             .map(|(delivery, message)| (delivery.seq, &delivery.recipient, message.seq))
             .collect();
-        assert_eq!(rows, vec![(1, &a.id, 1), (3, &a.id, 3)]);
+        assert_eq!(rows, vec![(2, &a.id, 2), (4, &a.id, 4)]);
         let for_b: Vec<Seq> = store
             .in_turn_deliveries(&b.id)
             .await
@@ -711,7 +719,7 @@ mod tests {
             .iter()
             .map(|(delivery, _)| delivery.seq)
             .collect();
-        assert_eq!(for_b, vec![1, 2]);
+        assert_eq!(for_b, vec![2, 3]);
     }
 
     #[tokio::test]
@@ -730,6 +738,14 @@ mod tests {
             .unwrap();
         writer
             .create_room(&second, &[h2.clone(), c.clone()])
+            .await
+            .unwrap();
+        // A `done` delivery of `a` is not pending.
+        send(&mut writer, &first, &h, &[&a]).await;
+        let done = InputId::from("done");
+        writer.claim_deliveries(&a.id, &done).await.unwrap();
+        writer
+            .finish_inputs(&a.id, std::slice::from_ref(&done), None, InputOutcome::Done)
             .await
             .unwrap();
         for _ in 0..2 {
@@ -927,5 +943,86 @@ mod tests {
             Some("/opt/zzz")
         );
         assert_eq!(store.setting("cli.path.none").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_joined_reads_give_the_attempts_of_the_delivery() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a) = (human(&room), agent(&room, "impl"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        // A depth that differs from each count of attempts below.
+        let mut message = draft(&room, &h, &[&a]);
+        message.depth = 7;
+        writer
+            .append_message(&message, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let first = InputId::from("in-1");
+        writer.claim_deliveries(&a.id, &first).await.unwrap();
+        writer
+            .finish_inputs(
+                &a.id,
+                std::slice::from_ref(&first),
+                None,
+                InputOutcome::Retry {
+                    count_attempt: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in-2"))
+            .await
+            .unwrap();
+        let stored = store.deliveries(&room.id, 1).await.unwrap();
+        assert_eq!(stored[0].attempts, 1);
+        assert_eq!(claimed[0].0, stored[0]);
+        let in_turn = store.in_turn_deliveries(&a.id).await.unwrap();
+        assert_eq!(in_turn[0].0, stored[0]);
+        assert_eq!(in_turn[0].1.depth, 7);
+    }
+
+    #[tokio::test]
+    async fn rows_with_one_sort_key_come_in_the_order_of_insertion() {
+        let (_dir, store, mut writer) = open().await;
+        // Two rooms with one time, written in an order that is not the order
+        // of their names.
+        let (zeta, alpha) = (room("zeta"), room("alpha"));
+        assert_eq!(zeta.created_at, alpha.created_at);
+        // Members with one `joined_seq` (as M1 writes them), written in an
+        // order that is not the order of their names or IDs.
+        let mut members = vec![
+            agent(&zeta, "zed"),
+            agent(&zeta, "amy"),
+            agent(&zeta, "kim"),
+        ];
+        let ids = ["member-c", "member-a", "member-b"];
+        for (member, id) in members.iter_mut().zip(ids) {
+            member.id = MemberId::from(id);
+        }
+        writer.create_room(&zeta, &members).await.unwrap();
+        writer.create_room(&alpha, &[]).await.unwrap();
+
+        let names: Vec<String> = store
+            .rooms()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|room| room.name)
+            .collect();
+        assert_eq!(names, vec!["zeta", "alpha"]);
+        let names: Vec<String> = store
+            .members(&zeta.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(names, vec!["zed", "amy", "kim"]);
     }
 }

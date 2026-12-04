@@ -461,4 +461,28 @@ mod tests {
         log.heartbeat(1_000).await.unwrap();
         assert_eq!(log.last_heartbeat().await.unwrap(), Some(1_000));
     }
+
+    #[tokio::test]
+    async fn open_children_sort_by_the_record_time_and_not_by_the_order_of_insertion() {
+        let (_dir, _store, log) = open().await;
+        let mut ids = Vec::new();
+        for recorded_at in [30, 10, 20] {
+            let id = log.record_spawning("owner", "marker").await.unwrap();
+            sqlx::query("UPDATE child_processes SET recorded_at = ? WHERE id = ?")
+                .bind(recorded_at)
+                .bind(&id)
+                .execute(&log.writer)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let open: Vec<String> = log
+            .open_children()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(open, vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]);
+    }
 }

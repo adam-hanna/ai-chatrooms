@@ -1,0 +1,6 @@
+{"message":{"content":"Call the tool mcp__bus__slow with seconds=25. Then reply with the word done.","role":"user"},"type":"user","uuid":"ca35a09d-bf4d-4825-a4a1-853a49142863"}
+{"message":{"content":"Do not call a tool. Reply with the word pineapple.","role":"user"},"type":"user","uuid":"8c83ccb1-9fc7-4a95-872d-7e62dde1f746"}
+{"request":{"cancel_queued":true,"subtype":"interrupt"},"request_id":"spike5-1","type":"control_request"}
+{"message":{"content":"Call the tool mcp__bus__slow with seconds=25. Then reply with the word done.","role":"user"},"type":"user","uuid":"397b63c9-b50a-44cb-8a97-8257054cb0d6"}
+{"message":{"content":"Do not call a tool. Reply with the word pineapple.","role":"user"},"type":"user","uuid":"68a33ccf-7103-4652-9cc2-fa0864a6aaf4"}
+{"request":{"message_uuid":"68a33ccf-7103-4652-9cc2-fa0864a6aaf4","send_now":true,"subtype":"interrupt"},"request_id":"spike5-2","type":"control_request"}
