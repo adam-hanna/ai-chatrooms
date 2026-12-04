@@ -1,5 +1,524 @@
 //! The routing decision of the hub: rules 1 to 3 and 5 of PRD 7.2, and the
-//! depth of PRD 7.1, as pure functions with no store and no channel.
+//! depth of PRD 7.1, as pure functions with no store and no channel
+//! (`docs/design.md`, section 4.1, steps 2 and 3).
 //!
-//! Stub of wave 0 (#56). Issue #59 writes it. The hub actor (#64) is the only
-//! caller.
+//! The hub actor (#64) is the only caller. It calls
+//! [`super::validate::validate_draft`] first. That function applies rule 1 (a
+//! closed room rejects the send) and resolves the names of `to`, so that
+//! [`route`] gets only a [`CheckedDraft`].
+//!
+//! M1 has no moderator. The parts of rules 2 to 4 that name the moderator are
+//! M2: `all` from the moderator, an empty `to` from the moderator, and a
+//! delivery to the moderator for an empty `to`.
+
+use crate::model::{Member, MemberId, MemberKind, MessageKind, RoutingState};
+use crate::store::NewMessage;
+
+use super::HubError;
+use super::validate::CheckedDraft;
+
+/// The routing of one message: who gets a delivery, and the routing state of
+/// the message row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routing {
+    /// One delivery for each of these members, in this order. Never the
+    /// sender, never the human, no duplicate.
+    pub recipients: Vec<MemberId>,
+    pub routing_state: RoutingState,
+}
+
+/// Applies the routing rules of PRD 7.2 to a checked draft. The first rule
+/// that matches wins.
+///
+/// - Rule 1 (closed room) is a reject of [`super::validate::validate_draft`].
+/// - Rule 2: the kind `fyi` is stored only: no recipient, `stored_only`.
+/// - Rule 3: a `to` with a member gives one recipient for each named member,
+///   and the state `addressed`. The human is a valid name but gets no
+///   delivery: the human reads the room log and has no turn.
+/// - Rule 5: an empty `to` from an agent gives no recipient and the state
+///   `needs_routing`. The human must name a recipient.
+///
+/// `to` is empty also when the sender named only itself, because the sender's
+/// own name is ignored.
+///
+/// # Errors
+///
+/// [`HubError::NoRecipient`]: the human sent a `to` with no member and a kind
+/// that is not `fyi`.
+pub fn route(draft: &CheckedDraft) -> Result<Routing, HubError> {
+    if draft.kind() == MessageKind::Fyi {
+        return Ok(Routing {
+            recipients: Vec::new(),
+            routing_state: RoutingState::StoredOnly,
+        });
+    }
+    let addressees = draft.addressees();
+    if addressees.is_empty() {
+        return match draft.from_kind() {
+            MemberKind::Human => Err(HubError::NoRecipient),
+            MemberKind::Agent | MemberKind::External => Ok(Routing {
+                recipients: Vec::new(),
+                routing_state: RoutingState::NeedsRouting,
+            }),
+        };
+    }
+    Ok(Routing {
+        recipients: addressees
+            .iter()
+            .filter(|member| member.kind != MemberKind::Human && member.id != *draft.from())
+            .map(|member| member.id.clone())
+            .collect(),
+        routing_state: RoutingState::Addressed,
+    })
+}
+
+/// The depth of a new message (PRD 7.1; `docs/design.md`, section 4.1,
+/// step 3).
+///
+/// 0 for the human. For an agent: 1 plus the highest depth of the messages
+/// that are the input of its running turn, and 1 with no input message (for
+/// example its first turn). The result does not overflow: it stays at
+/// `u32::MAX`.
+pub fn depth(sender: &Member, depths_of_input_messages: &[u32]) -> u32 {
+    match sender.kind {
+        MemberKind::Human => 0,
+        MemberKind::Agent | MemberKind::External => depths_of_input_messages
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+    }
+}
+
+impl CheckedDraft {
+    /// The message row to append, from this draft, its routing and its
+    /// depth. M1 has no urgent message and leaves `sent_in_turn` empty
+    /// (`docs/design.md`, section 4.1, step 3).
+    pub fn into_new_message(self, routing: &Routing, depth: u32) -> NewMessage {
+        NewMessage {
+            room_id: self.room().clone(),
+            from: self.from().clone(),
+            to: self.to(),
+            kind: self.kind(),
+            reply_to: self.reply_to(),
+            depth,
+            urgent: false,
+            routing_state: routing.routing_state,
+            sent_in_turn: None,
+            body: self.into_body(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use proptest::prelude::*;
+
+    use super::super::validate::{fixtures::*, validate_draft};
+    use super::*;
+    use crate::model::{ALL_MEMBERS, MessageDraft};
+
+    /// Checks and routes a draft from `sender` in the room of `roster()`.
+    fn send(sender: &str, draft: &MessageDraft) -> Result<(CheckedDraft, Routing), HubError> {
+        let roster = roster();
+        let checked = validate_draft(draft, &room(10), &named(&roster, sender), &roster)?;
+        let routing = route(&checked)?;
+        Ok((checked, routing))
+    }
+
+    fn ids(names: &[&str]) -> Vec<MemberId> {
+        names.iter().map(|name| id(name)).collect()
+    }
+
+    // ----- rule 2 -----
+
+    #[test]
+    fn rule_2_an_fyi_is_stored_only_with_no_recipient() {
+        for sender in ["impl", "human"] {
+            let (checked, routing) = send(
+                sender,
+                &draft_of_kind(&["reviewer", "tester"], MessageKind::Fyi),
+            )
+            .unwrap();
+            assert_eq!(
+                routing,
+                Routing {
+                    recipients: Vec::new(),
+                    routing_state: RoutingState::StoredOnly
+                }
+            );
+            // The message keeps the names that the sender wrote.
+            assert_eq!(checked.to(), ids(&["reviewer", "tester"]));
+        }
+    }
+
+    #[test]
+    fn rule_2_an_fyi_with_an_empty_to_is_stored_only_also_from_the_human() {
+        for sender in ["impl", "human"] {
+            let (_, routing) = send(sender, &draft_of_kind(&[], MessageKind::Fyi)).unwrap();
+            assert_eq!(routing.routing_state, RoutingState::StoredOnly);
+            assert!(routing.recipients.is_empty());
+        }
+    }
+
+    #[test]
+    fn rule_2_an_fyi_to_all_from_the_human_is_stored_only() {
+        let (checked, routing) =
+            send("human", &draft_of_kind(&[ALL_MEMBERS], MessageKind::Fyi)).unwrap();
+        assert_eq!(routing.routing_state, RoutingState::StoredOnly);
+        assert!(routing.recipients.is_empty());
+        assert_eq!(checked.to(), ids(&["impl", "reviewer", "tester"]));
+    }
+
+    // ----- rule 3 -----
+
+    #[test]
+    fn rule_3_one_recipient_for_each_named_member_in_the_state_addressed() {
+        let (checked, routing) = send("impl", &draft(&["tester", "reviewer"], "review")).unwrap();
+        assert_eq!(
+            routing,
+            Routing {
+                recipients: ids(&["tester", "reviewer"]),
+                routing_state: RoutingState::Addressed
+            }
+        );
+        assert_eq!(checked.to(), ids(&["tester", "reviewer"]));
+    }
+
+    #[test]
+    fn rule_3_each_kind_except_fyi_is_addressed() {
+        for kind in [
+            MessageKind::Message,
+            MessageKind::Task,
+            MessageKind::Result,
+            MessageKind::Question,
+        ] {
+            let (_, routing) = send("impl", &draft_of_kind(&["reviewer"], kind)).unwrap();
+            assert_eq!(routing.routing_state, RoutingState::Addressed, "{kind}");
+            assert_eq!(routing.recipients, ids(&["reviewer"]));
+        }
+        // The human can send `system`. It is routed as each other kind.
+        let (_, routing) = send("human", &draft_of_kind(&["impl"], MessageKind::System)).unwrap();
+        assert_eq!(routing.recipients, ids(&["impl"]));
+    }
+
+    #[test]
+    fn rule_3_all_from_the_human_expands_to_each_agent_except_the_sender() {
+        let (checked, routing) = send("human", &draft(&[ALL_MEMBERS], "start")).unwrap();
+        assert_eq!(routing.recipients, ids(&["impl", "reviewer", "tester"]));
+        assert_eq!(routing.routing_state, RoutingState::Addressed);
+        assert_eq!(checked.to(), ids(&["impl", "reviewer", "tester"]));
+    }
+
+    #[test]
+    fn rule_3_all_expands_to_the_active_agents_only() {
+        let mut roster = roster();
+        roster[1].removed_at = Some(3);
+        let checked = validate_draft(
+            &draft(&["@all"], "start"),
+            &room(10),
+            &named(&roster, "human"),
+            &roster,
+        )
+        .unwrap();
+        assert_eq!(
+            route(&checked).unwrap().recipients,
+            ids(&["impl", "tester"])
+        );
+    }
+
+    #[test]
+    fn rule_3_all_from_an_agent_is_rejected() {
+        let error = send("impl", &draft(&[ALL_MEMBERS], "hi")).unwrap_err();
+        assert!(matches!(error, HubError::AllNotAllowed));
+        let error = send("impl", &draft(&["reviewer", "@all"], "hi")).unwrap_err();
+        assert!(matches!(error, HubError::AllNotAllowed));
+    }
+
+    #[test]
+    fn rule_3_all_and_a_name_give_each_agent_one_time() {
+        let (_, routing) = send("human", &draft(&["tester", ALL_MEMBERS, "impl"], "go")).unwrap();
+        assert_eq!(routing.recipients, ids(&["tester", "impl", "reviewer"]));
+    }
+
+    #[test]
+    fn rule_3_a_leading_at_sign_on_a_name_is_ignored() {
+        let (_, routing) = send("impl", &draft(&["@reviewer", "tester"], "hi")).unwrap();
+        assert_eq!(routing.recipients, ids(&["reviewer", "tester"]));
+    }
+
+    #[test]
+    fn rule_3_a_sender_never_receives_its_own_message() {
+        let (checked, routing) = send("impl", &draft(&["impl", "reviewer"], "hi")).unwrap();
+        assert_eq!(routing.recipients, ids(&["reviewer"]));
+        assert_eq!(checked.to(), ids(&["reviewer"]));
+
+        let (_, routing) = send("impl", &draft(&["@impl", "reviewer", "impl"], "hi")).unwrap();
+        assert_eq!(routing.recipients, ids(&["reviewer"]));
+    }
+
+    #[test]
+    fn rule_3_a_name_two_times_gives_one_recipient() {
+        let (checked, routing) =
+            send("impl", &draft(&["reviewer", "@reviewer", "reviewer"], "hi")).unwrap();
+        assert_eq!(routing.recipients, ids(&["reviewer"]));
+        assert_eq!(checked.to(), ids(&["reviewer"]));
+    }
+
+    #[test]
+    fn rule_3_a_removed_member_is_unknown() {
+        let mut roster = roster();
+        roster[2].removed_at = Some(4);
+        let error = validate_draft(
+            &draft(&["reviewer", "tester"], "hi"),
+            &room(10),
+            &named(&roster, "impl"),
+            &roster,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown member \"tester\"; members are: impl, reviewer, human"
+        );
+    }
+
+    #[test]
+    fn rule_3_an_unknown_name_rejects_the_send_and_lists_the_member_names() {
+        let error = send("impl", &draft(&["reviewer", "reviwer"], "hi")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown member \"reviwer\"; members are: impl, reviewer, tester, human"
+        );
+    }
+
+    #[test]
+    fn rule_3_a_message_to_the_human_is_addressed_with_no_delivery() {
+        let (checked, routing) = send("impl", &draft(&["human"], "a question")).unwrap();
+        assert_eq!(routing.routing_state, RoutingState::Addressed);
+        assert!(routing.recipients.is_empty());
+        assert_eq!(checked.to(), ids(&["human"]));
+
+        let (checked, routing) = send("impl", &draft(&["@human", "reviewer"], "hi")).unwrap();
+        assert_eq!(routing.recipients, ids(&["reviewer"]));
+        assert_eq!(checked.to(), ids(&["human", "reviewer"]));
+    }
+
+    // ----- empty `to` (rule 5) -----
+
+    #[test]
+    fn rule_5_an_empty_to_from_an_agent_needs_routing_with_no_recipient() {
+        let (checked, routing) = send("impl", &draft(&[], "who can review this?")).unwrap();
+        assert_eq!(
+            routing,
+            Routing {
+                recipients: Vec::new(),
+                routing_state: RoutingState::NeedsRouting
+            }
+        );
+        assert!(checked.to().is_empty());
+    }
+
+    #[test]
+    fn rule_5_a_to_with_only_the_sender_needs_routing() {
+        let (_, routing) = send("impl", &draft(&["impl", "@impl"], "note to self")).unwrap();
+        assert_eq!(routing.routing_state, RoutingState::NeedsRouting);
+        assert!(routing.recipients.is_empty());
+    }
+
+    #[test]
+    fn an_empty_to_from_the_human_is_rejected_with_no_recipient() {
+        for to in [&[][..], &["human"][..], &["@human", "human"][..]] {
+            let error = send("human", &draft(to, "hello")).unwrap_err();
+            assert!(matches!(error, HubError::NoRecipient), "{to:?}");
+            assert_eq!(error.to_string(), "name at least one recipient");
+        }
+    }
+
+    #[test]
+    fn all_from_the_human_with_no_active_agent_is_rejected_with_no_recipient() {
+        let mut roster = roster();
+        for member in &mut roster {
+            if member.kind == MemberKind::Agent {
+                member.removed_at = Some(1);
+            }
+        }
+        let checked = validate_draft(
+            &draft(&[ALL_MEMBERS], "anyone?"),
+            &room(1),
+            &named(&roster, "human"),
+            &roster,
+        )
+        .unwrap();
+        assert!(matches!(route(&checked), Err(HubError::NoRecipient)));
+    }
+
+    // ----- depth -----
+
+    #[test]
+    fn depth_is_0_for_the_human() {
+        assert_eq!(depth(&human(), &[]), 0);
+        assert_eq!(depth(&human(), &[4, 11]), 0);
+    }
+
+    #[test]
+    fn depth_is_1_for_an_agent_with_no_input_message() {
+        assert_eq!(depth(&agent("impl"), &[]), 1);
+    }
+
+    #[test]
+    fn depth_is_1_plus_the_highest_input_depth_for_an_agent() {
+        assert_eq!(depth(&agent("impl"), &[0]), 1);
+        assert_eq!(depth(&agent("impl"), &[2, 7, 3]), 8);
+    }
+
+    #[test]
+    fn depth_does_not_overflow() {
+        assert_eq!(depth(&agent("impl"), &[u32::MAX]), u32::MAX);
+    }
+
+    // ----- the message row -----
+
+    #[test]
+    fn the_new_message_takes_from_from_the_sender_and_the_state_from_the_routing() {
+        let mut d = draft_of_kind(&["@reviewer", "impl"], MessageKind::Task);
+        d.reply_to = Some(9);
+        let (checked, routing) = send("impl", &d).unwrap();
+        let message = checked.into_new_message(&routing, 3);
+        assert_eq!(
+            message,
+            NewMessage {
+                room_id: crate::model::RoomId::from(ROOM),
+                from: id("impl"),
+                to: ids(&["reviewer"]),
+                kind: MessageKind::Task,
+                body: "hello".into(),
+                reply_to: Some(9),
+                depth: 3,
+                urgent: false,
+                routing_state: RoutingState::Addressed,
+                sent_in_turn: None,
+            }
+        );
+    }
+
+    // ----- properties -----
+
+    /// A name of `to`: a member, `all`, an unknown name, each with or without
+    /// a leading `@`.
+    fn to_name() -> impl Strategy<Value = String> {
+        let base = prop_oneof![
+            Just("impl".to_owned()),
+            Just("reviewer".to_owned()),
+            Just("tester".to_owned()),
+            Just("human".to_owned()),
+            Just(ALL_MEMBERS.to_owned()),
+            "[a-z]{1,8}",
+        ];
+        (base, any::<bool>()).prop_map(|(name, at)| if at { format!("@{name}") } else { name })
+    }
+
+    fn kind() -> impl Strategy<Value = MessageKind> {
+        proptest::sample::select(MessageKind::ALL)
+    }
+
+    proptest! {
+        #[test]
+        fn the_routing_keeps_its_invariants(
+            sender in proptest::sample::select(vec!["impl", "reviewer", "tester", "human"]),
+            to in proptest::collection::vec(to_name(), 0..8),
+            kind in kind(),
+            removed in proptest::collection::vec(any::<bool>(), 3),
+        ) {
+            let mut roster = roster();
+            for (member, removed) in roster.iter_mut().zip(&removed) {
+                if *removed && member.name != sender {
+                    member.removed_at = Some(1);
+                }
+            }
+            let sender_member = named(&roster, sender);
+            let is_human = sender_member.kind == MemberKind::Human;
+            let draft = MessageDraft { kind: Some(kind), ..draft(&to.iter().map(String::as_str).collect::<Vec<_>>(), "x") };
+            let active = |name: &str| roster.iter().any(|m| m.name == name && m.removed_at.is_none());
+            let bare: Vec<&str> = to.iter().map(|n| n.strip_prefix('@').unwrap_or(n)).collect();
+
+            let result = validate_draft(&draft, &room(10), &sender_member, &roster)
+                .and_then(|checked| route(&checked).map(|routing| (checked, routing)));
+
+            // Each reject has its reason in the draft.
+            let first_bad = bare.iter().find(|n| {
+                if **n == ALL_MEMBERS { !is_human } else { !active(n) }
+            });
+            if !is_human && kind == MessageKind::System {
+                prop_assert!(matches!(result, Err(HubError::KindNotAllowed(_))));
+                return Ok(());
+            }
+            match first_bad {
+                Some(&ALL_MEMBERS) => {
+                    prop_assert!(matches!(result, Err(HubError::AllNotAllowed)));
+                    return Ok(());
+                }
+                Some(name) => {
+                    let is_unknown = matches!(&result, Err(HubError::UnknownMember { name: n, .. }) if n == name);
+                    prop_assert!(is_unknown, "{:?}", result);
+                    return Ok(());
+                }
+                None => {}
+            }
+            let expected_to: HashSet<&str> = bare
+                .iter()
+                .flat_map(|n| {
+                    if *n == ALL_MEMBERS {
+                        roster
+                            .iter()
+                            .filter(|m| m.kind == MemberKind::Agent && m.removed_at.is_none())
+                            .map(|m| m.name.as_str())
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![*n]
+                    }
+                })
+                .filter(|n| *n != sender)
+                .collect();
+            if kind != MessageKind::Fyi && expected_to.is_empty() && is_human {
+                prop_assert!(matches!(result, Err(HubError::NoRecipient)));
+                return Ok(());
+            }
+            let (checked, routing) = result.unwrap();
+            let to_ids = checked.to();
+            let to_set: HashSet<MemberId> = to_ids.iter().cloned().collect();
+            prop_assert_eq!(to_set.len(), to_ids.len(), "no duplicate in to");
+            let expected_ids: HashSet<MemberId> = expected_to.iter().map(|n| id(n)).collect();
+            prop_assert_eq!(&to_set, &expected_ids);
+
+            let recipients: HashSet<MemberId> = routing.recipients.iter().cloned().collect();
+            prop_assert_eq!(recipients.len(), routing.recipients.len(), "no duplicate recipient");
+            prop_assert!(!recipients.contains(&sender_member.id), "the sender gets no delivery");
+            prop_assert!(!recipients.contains(&id("human")), "the human gets no delivery");
+            prop_assert!(recipients.is_subset(&to_set));
+            if kind == MessageKind::Fyi {
+                prop_assert_eq!(routing.routing_state, RoutingState::StoredOnly);
+                prop_assert!(recipients.is_empty());
+            } else if to_set.is_empty() {
+                prop_assert_eq!(routing.routing_state, RoutingState::NeedsRouting);
+                prop_assert!(recipients.is_empty());
+            } else {
+                prop_assert_eq!(routing.routing_state, RoutingState::Addressed);
+                let mut agents = to_set.clone();
+                agents.remove(&id("human"));
+                prop_assert_eq!(recipients, agents);
+            }
+        }
+
+        #[test]
+        fn an_agent_message_is_deeper_than_each_input(inputs in proptest::collection::vec(0u32..1000, 0..10)) {
+            let d = depth(&agent("impl"), &inputs);
+            prop_assert!(d >= 1);
+            prop_assert!(inputs.iter().all(|input| d > *input));
+            prop_assert_eq!(d, inputs.iter().max().map_or(1, |max| max + 1));
+            prop_assert_eq!(depth(&human(), &inputs), 0);
+        }
+    }
+}

@@ -563,6 +563,35 @@ The hub task owns the `HubWriter` and a small cache (rooms, members by name, the
 
 Step 4 comes before step 5. This is the rule "a message is committed before any delivery for it is attempted".
 
+Steps 1 to 3 are pure functions (#59). The doc comments in the two files give each rule:
+
+```rust
+// hub/validate.rs
+pub const MAX_ROOM_NAME_CHARS: usize = 80;
+pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Result<(), HubError>;
+pub fn validate_draft(draft: &MessageDraft, room: &Room, sender: &Member, roster: &[Member])
+    -> Result<CheckedDraft, HubError>;
+pub struct CheckedDraft { /* private: only validate_draft makes one */ }
+impl CheckedDraft {   // room(), from(), from_kind(), kind(), body(), reply_to()
+    pub fn to(&self) -> Vec<MemberId>;   // the `to` of the message row
+}
+
+// hub/routing.rs
+pub struct Routing { pub recipients: Vec<MemberId>, pub routing_state: RoutingState }
+pub fn route(draft: &CheckedDraft) -> Result<Routing, HubError>;
+pub fn depth(sender: &Member, depths_of_input_messages: &[u32]) -> u32;
+impl CheckedDraft { pub fn into_new_message(self, routing: &Routing, depth: u32) -> NewMessage; }
+```
+
+Rules that the PRD does not give:
+
+- A name of `to` loses one leading `@`, then must be the exact name of an active member of the room, or `all`. No case folding: a name in another case or with a look-alike character is unknown. The error repeats the name escaped and cut to 48 characters.
+- The sender's own name is ignored before the routing. A `to` with only the sender is thus an empty `to`. A name two times gives one entry. `all` expands to the active agents, in roster order.
+- The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human.
+- A body has no control character except tab, line feed and carriage return (`InvalidArguments`). The body limit counts bytes.
+- A sender that is removed or is not in the room gets `MemberNotFound`. The human can send the kind `system`. Only an agent gets `KindNotAllowed`.
+- A room name has no space at its start or end, no control character, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty.
+
 `FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake`.
 
 ### 4.2 Supervisor (`supervisor/mod.rs`)
@@ -950,6 +979,9 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `AllNotAllowed` | `only the human can send to all; name the members` |
 | `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
+| `InvalidArguments` (control character in the body) | `invalid arguments: the body has the control character U+001B at byte 0; remove it` |
+| `KindNotAllowed` | `an agent cannot send the kind system` |
+| `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
 
 ### 5.4 What each driver passes
