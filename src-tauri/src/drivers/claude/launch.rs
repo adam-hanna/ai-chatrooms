@@ -1,4 +1,264 @@
-//! The argument list, the extra environment and the MCP configuration file of
-//! one Claude Code process (PRD 6.2; `docs/design.md`, section 5.4).
+//! The argument list, the extra environment and the launch files of one
+//! Claude Code process (PRD 6.2, column Claude Code; `docs/design.md`,
+//! section 5.4; `docs/drivers.md`, "Send again on each start and resume").
 //!
-//! Stub of wave 0 (#56). Issue #66 writes it.
+//! [`launch`] is a pure function: it builds the arguments and the extra
+//! environment from a [`LaunchConfig`]. [`write_launch_files`] writes the two
+//! files that the arguments name, in a new private directory.
+//!
+//! The rules:
+//!
+//! - The driver passes the full launch settings on each start and each
+//!   resume: the MCP configuration, the bus tool allowance, the protocol
+//!   card, the permission mode, the model and the effort. The session of the
+//!   CLI does not keep them.
+//! - Never `--bare`: bare mode does not read the subscription login (#32).
+//! - Never the plan mode: it refuses each bus tool call (#4).
+//! - `--strict-mcp-config` on each start: the agent reaches the bus and no
+//!   other MCP server (PRD 12).
+//! - The bus URL holds the member token. It goes only into the MCP
+//!   configuration file (mode 0600), never into an argument or a log. The
+//!   instruction text goes into a file too: it can be long, and it is not for
+//!   the process list.
+//! - The turn input goes on stdin, never into an argument.
+//! - `--mcp-config` and `--allowedTools` are variadic: a different flag
+//!   follows each of them.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::bus_mcp::SERVER_NAME;
+use crate::drivers::{DriverError, DriverResult, LaunchConfig};
+use crate::model::{LaunchEnv, PermissionPreset, SessionId};
+use crate::process::platform;
+
+/// The name of the MCP configuration file in the launch directory.
+pub const MCP_CONFIG_FILE: &str = "mcp.json";
+
+/// The name of the file with the instruction text in the launch directory.
+pub const INSTRUCTIONS_FILE: &str = "instructions.txt";
+
+/// The variable that stops the CLI from deferring the MCP tools behind
+/// `ToolSearch` (`docs/drivers.md`, "MCP tools are deferred behind
+/// `ToolSearch`"; the vendor documentation of `ENABLE_TOOL_SEARCH`: `false`
+/// loads all tools at the start).
+pub const TOOL_SEARCH_VAR: &str = "ENABLE_TOOL_SEARCH";
+
+/// The permission mode of the preset Full auto (PRD 6.4, #7).
+pub const FULL_AUTO_MODE: &str = "bypassPermissions";
+
+/// Each flag that [`launch`] can pass. The provider descriptor lists them as
+/// `required_flags`, so that the flag check of `cli_env` finds a CLI that does
+/// not know one of them (PRD 13). A test compares this list with the
+/// arguments of [`launch`].
+pub const FLAGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "--output-format",
+    "--verbose",
+    "--include-partial-messages",
+    "--session-id",
+    "--resume",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "--allowedTools",
+    "--append-system-prompt-file",
+    "--permission-mode",
+    "--model",
+    "--effort",
+];
+
+/// How the process opens its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionArg<'a> {
+    /// A new session with the ID that the driver made (`--session-id`).
+    New(&'a SessionId),
+    /// An earlier session (`--resume`).
+    Resume(&'a SessionId),
+}
+
+/// The paths of the two launch files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchFiles {
+    /// The MCP configuration with the bus URL. Mode 0600.
+    pub mcp_config: PathBuf,
+    /// The instruction text. Mode 0600.
+    pub instructions: PathBuf,
+}
+
+/// What the driver gives to `ChildSpec`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub args: Vec<OsString>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Launch {
+    /// The arguments hold no secret, but `Debug` prints only their count, as
+    /// `ChildSpec` does.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self
+            .extra_env
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        f.debug_struct("Launch")
+            .field("args", &self.args.len())
+            .field("extra_env", &names)
+            .finish()
+    }
+}
+
+/// The arguments and the extra environment of one process.
+///
+/// # Errors
+///
+/// - `Unsupported` for a permission preset other than Full auto (M1,
+///   `docs/design.md`, section 2.2).
+/// - `InvalidConfig` for a model value that the CLI can read as a flag, or
+///   for a session ID that is not a UUID in a new session.
+/// - `UnknownSession` for a resume of an ID that is not a UUID: the driver
+///   made each Claude session ID, so such an ID is not a session of the CLI.
+pub fn launch(
+    cfg: &LaunchConfig,
+    session: SessionArg<'_>,
+    files: &LaunchFiles,
+) -> DriverResult<Launch> {
+    match cfg.launch_env {
+        LaunchEnv::Native => {}
+    }
+    if cfg.permission_preset != PermissionPreset::FullAuto {
+        return Err(DriverError::Unsupported(
+            "a permission preset other than Full auto (M3)",
+        ));
+    }
+    let mut args: Vec<OsString> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    match session {
+        SessionArg::New(id) => {
+            if !is_uuid(id.as_str()) {
+                return Err(DriverError::InvalidConfig(
+                    "the new session ID is not a UUID".to_owned(),
+                ));
+            }
+            args.push("--session-id".into());
+            args.push(id.as_str().into());
+        }
+        SessionArg::Resume(id) => {
+            if !is_uuid(id.as_str()) {
+                return Err(DriverError::UnknownSession(
+                    crate::drivers::claude::protocol::plain_name(id.as_str()),
+                ));
+            }
+            args.push("--resume".into());
+            args.push(id.as_str().into());
+        }
+    }
+    args.push("--strict-mcp-config".into());
+    args.push("--mcp-config".into());
+    args.push(files.mcp_config.clone().into_os_string());
+    args.push("--allowedTools".into());
+    args.push(format!("mcp__{SERVER_NAME}").into());
+    args.push("--append-system-prompt-file".into());
+    args.push(files.instructions.clone().into_os_string());
+    args.push("--permission-mode".into());
+    args.push(FULL_AUTO_MODE.into());
+    if let Some(model) = &cfg.model {
+        check_model_value(model)?;
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    if let Some(effort) = cfg.effort {
+        args.push("--effort".into());
+        args.push(effort.as_str().into());
+    }
+    Ok(Launch {
+        args,
+        extra_env: vec![(TOOL_SEARCH_VAR.to_owned(), "false".to_owned())],
+    })
+}
+
+/// The content of the MCP configuration file (`docs/design.md`, section 5.4):
+/// `{"mcpServers":{"room":{"type":"http","url":"<bus URL>"}}}`. It holds the
+/// member token: never log it.
+pub fn mcp_config_json(cfg: &LaunchConfig) -> String {
+    serde_json::json!({
+        "mcpServers": {
+            SERVER_NAME: { "type": "http", "url": cfg.bus_url.expose() }
+        }
+    })
+    .to_string()
+}
+
+/// Makes the new directory `dir` with mode 0700, and writes the MCP
+/// configuration file and the instruction file in it, each with mode 0600.
+/// The parent of `dir` must exist and `dir` must not exist. The caller
+/// removes the directory when the process exits.
+pub fn write_launch_files(dir: &Path, cfg: &LaunchConfig) -> io::Result<LaunchFiles> {
+    platform::create_private_dir(dir)?;
+    let files = LaunchFiles {
+        mcp_config: dir.join(MCP_CONFIG_FILE),
+        instructions: dir.join(INSTRUCTIONS_FILE),
+    };
+    platform::write_private_file(&files.mcp_config, mcp_config_json(cfg).as_bytes())?;
+    platform::write_private_file(&files.instructions, cfg.instructions.as_bytes())?;
+    Ok(files)
+}
+
+/// A value for `--model` must not look like a flag and must be one plain
+/// word. `start` also checks it against the model list of the CLI.
+fn check_model_value(model: &str) -> DriverResult<()> {
+    let plain = !model.is_empty()
+        && !model.starts_with('-')
+        && model.len() <= 128
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '[' | ']'));
+    if plain {
+        Ok(())
+    } else {
+        Err(DriverError::InvalidConfig(
+            "the model value is not a plain model name".to_owned(),
+        ))
+    }
+}
+
+/// A UUID in the hyphenated form, for example
+/// `550e8400-e29b-41d4-a716-446655440000`.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36 && uuid::Uuid::try_parse(text).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_value_that_looks_like_a_flag_is_refused() {
+        for bad in ["--bare", "-p", "", "a b", "x\ny", &"m".repeat(129)] {
+            assert!(check_model_value(bad).is_err(), "{bad:?}");
+        }
+        for good in ["haiku", "claude-opus-4-8", "default", "sonnet[1m]"] {
+            assert!(check_model_value(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_hyphenated_uuid_form_is_a_session_id() {
+        assert!(is_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_uuid("550e8400e29b41d4a716446655440000"));
+        assert!(!is_uuid("--bare"));
+        assert!(!is_uuid(""));
+    }
+}
