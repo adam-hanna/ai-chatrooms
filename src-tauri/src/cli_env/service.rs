@@ -23,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
 use super::discover::override_variable;
-use super::probe::{LEADER_POLL, PIPE_GRACE, release_watch, stop_child, watched_command};
+use super::probe::{Isolation, LEADER_POLL, Launcher, PIPE_GRACE, Watched};
 use super::{
     AgentEnv, DiscoverError, Discovered, FoundBy, Probe, ProbeOptions, ProviderError,
     ProviderOptions, ReadyProvider, build_agent_env, discover, missing_flags,
@@ -32,7 +32,7 @@ use super::{
 use crate::drivers::DriverFactory;
 use crate::events::{EventSink, UiEvent};
 use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus};
-use crate::process::platform::{self, IdentityCheck, ProcessIdentity};
+use crate::process::platform;
 use crate::store::Store;
 
 /// The time limit of each run of a CLI (`--version`, `--help`) and of each
@@ -481,35 +481,26 @@ async fn run_cli(
     limit: Duration,
 ) -> Result<Output, String> {
     let deadline = Instant::now() + limit;
-    let mut command = watched_command(path);
-    command
+    let mut launcher = Launcher::new(path, Isolation::Group);
+    launcher
         .args(args)
-        .env_clear()
-        .envs(env.iter())
+        .env_exactly(env.iter())
         .current_dir("/")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    platform::new_process_group(&mut command);
-    let mut child = command
+        .stderr(Stdio::piped());
+    let mut watched = launcher
         .spawn()
+        .await
         .map_err(|error| format!("cannot start {}: {error}", path.display()))?;
-    // The identity holds the start time, so that the stop procedure sends no
-    // signal to a later process with the same pid.
-    let leader = child
-        .id()
-        .and_then(platform::facts)
-        .map(|facts| facts.identity());
-    let (Some(stdout), Some(stderr), Some(watch)) =
-        (child.stdout.take(), child.stderr.take(), child.stdin.take())
+    let (Some(stdout), Some(stderr)) = (watched.child.stdout.take(), watched.child.stderr.take())
     else {
-        stop_child(&mut child, leader, None).await;
+        watched.stop().await;
         return Err(format!("{} has no pipes", path.display()));
     };
     // The first error (too much output) ends the reads at once.
     let reads = async { tokio::try_join!(read_limited(stdout), read_limited(stderr)) };
-    let outcome = match tokio::time::timeout_at(deadline, collect(reads, leader)).await {
-        Ok(Ok(output)) => match tokio::time::timeout_at(deadline, child.wait()).await {
+    let outcome = match tokio::time::timeout_at(deadline, collect(reads, &watched)).await {
+        Ok(Ok(output)) => match tokio::time::timeout_at(deadline, watched.child.wait()).await {
             Ok(Ok(status)) => Ok((status, output)),
             Ok(Err(error)) => Err(format!("cannot wait for {}: {error}", path.display())),
             Err(_) => Err(timeout_text(path, limit)),
@@ -519,7 +510,7 @@ async fn run_cli(
     };
     match outcome {
         Ok((status, (stdout, stderr))) => {
-            release_watch(watch).await;
+            watched.release().await;
             Ok(Output {
                 status,
                 stdout,
@@ -527,7 +518,12 @@ async fn run_cli(
             })
         }
         Err(error) => {
-            stop_child(&mut child, leader, Some(watch)).await;
+            let status = watched.stop().await;
+            tracing::debug!(
+                path = %path.display(),
+                status = ?status,
+                "a CLI run is stopped"
+            );
             Err(error)
         }
     }
@@ -541,26 +537,30 @@ fn timeout_text(path: &Path, limit: Duration) -> String {
     )
 }
 
-/// Waits for the reads of the output. When the leader exits and the reads do
-/// not end in [`PIPE_GRACE`] (a process that the CLI started keeps the
-/// output open), it is an error.
-async fn collect<F>(reads: F, leader: Option<ProcessIdentity>) -> Result<(Vec<u8>, Vec<u8>), String>
+/// Waits for the reads of the output. When the leader stays gone for
+/// [`PIPE_GRACE`] and the reads do not end (a process that the CLI started
+/// keeps the output open), it is an error. A short "gone" (a process inside
+/// `execve`) does not count.
+async fn collect<F>(reads: F, watched: &Watched) -> Result<(Vec<u8>, Vec<u8>), String>
 where
     F: std::future::Future<Output = Result<(Vec<u8>, Vec<u8>), String>>,
 {
     tokio::pin!(reads);
+    let mut gone_since: Option<Instant> = None;
     loop {
         if let Ok(result) = tokio::time::timeout(LEADER_POLL, &mut reads).await {
             return result;
         }
-        if leader.is_some_and(|leader| platform::check(&leader) != IdentityCheck::Same) {
-            return match tokio::time::timeout(PIPE_GRACE, &mut reads).await {
-                Ok(result) => result,
-                Err(_) => Err(
+        if watched.exited() {
+            let since = *gone_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= PIPE_GRACE {
+                return Err(
                     "the CLI exited, and a process that it started keeps its output open"
                         .to_owned(),
-                ),
-            };
+                );
+            }
+        } else {
+            gone_since = None;
         }
     }
 }
@@ -662,6 +662,7 @@ mod tests {
     };
     use crate::events::RecordingSink;
     use crate::model::MemberErrorKind;
+    use crate::process::platform::ProcessIdentity;
     use crate::store::DATABASE_FILE;
 
     const FAKE_HELP: &str =
@@ -1189,6 +1190,21 @@ mod tests {
         let quiet = fixture.path("quiet-shell");
         std::fs::write(&quiet, "#!/bin/sh\nexit 0\n").unwrap();
         platform::set_mode(&quiet, 0o755).unwrap();
+        // A stand-in shell that records each start, for the guard case.
+        let record = fixture.path("started");
+        let recording = fixture.path("recording-shell");
+        std::fs::write(
+            &recording,
+            format!("#!/bin/sh\necho started >> '{}'\n", record.display()),
+        )
+        .unwrap();
+        platform::set_mode(&recording, 0o755).unwrap();
+        let own = || {
+            vec![
+                ("HOME".into(), fixture.path("home").into_os_string()),
+                ("ZDOTDIR".into(), fixture.path("home").into_os_string()),
+            ]
+        };
         // An rc file that exports a value too large for `exec`: `env` cannot
         // run, and the probe must not give an empty environment.
         let big = RcHome::new(concat!(
@@ -1199,17 +1215,18 @@ mod tests {
             ProbeOptions {
                 limit: Duration::from_secs(5),
                 shell_var: Some(fixture.path("no-such-shell").into_os_string()),
-                shell_env: vec![("HOME".into(), fixture.path("home").into_os_string())],
+                shell_env: own(),
             },
             ProbeOptions {
                 limit: Duration::from_secs(5),
                 shell_var: Some(quiet.into_os_string()),
-                shell_env: vec![("HOME".into(), fixture.path("home").into_os_string())],
+                shell_env: own(),
             },
-            // No `HOME` of its own: the guard of a test build refuses it.
+            // No `HOME` of its own: the guard of a test build refuses it, and
+            // the recording shell does not start.
             ProbeOptions {
                 limit: Duration::from_secs(5),
-                shell_var: Some(fixture.path("no-such-shell").into_os_string()),
+                shell_var: Some(recording.into_os_string()),
                 shell_env: Vec::new(),
             },
             big.options(Some(&shells().remove(0)), Duration::from_secs(10)),
@@ -1231,6 +1248,7 @@ mod tests {
             assert!(env.get("SHELL").is_some_and(|shell| !shell.is_empty()));
             assert!(providers_changed(&fixture.events)[0][0].probe_failed);
         }
+        assert!(!record.exists(), "the guard let the recording shell start");
     }
 
     #[tokio::test]
@@ -1383,6 +1401,76 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.contains("did not exit"), "{error}");
         assert!(is_gone(&child).await, "the child of the wrapper is alive");
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_reads_stdin_gets_end_of_file() {
+        let fixture = Fixture::new().await;
+        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
+        let cli = fixture.path("bin/reads");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, "#!/bin/sh\nread line\necho 'reader 1.0'\n").unwrap();
+        platform::set_mode(&cli, 0o755).unwrap();
+        let begin = std::time::Instant::now();
+        let output = run_cli(&cli, &["--version"], &env, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(first_line(&output), "reader 1.0");
+        assert!(
+            begin.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            begin.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn exported_shell_functions_do_not_replace_the_builtins_of_the_launcher() {
+        // bash, which is `/bin/sh` on macOS, imports `BASH_FUNC_<name>%%`. A
+        // `read` that returns at once would end the launcher before `go`.
+        let fixture = Fixture::new().await;
+        let env = AgentEnv::from_vars(fixture.env(
+            &[],
+            &[
+                ("BASH_FUNC_read%%", "() { return 0; }"),
+                ("BASH_FUNC_kill%%", "() { return 0; }"),
+            ],
+        ));
+        let cli = fixture.fake_cli("bin/plain", FAKE_HELP);
+        let output = run_cli(&cli, &["--help"], &env, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains("--print"));
+    }
+
+    #[tokio::test]
+    async fn a_cli_run_that_ends_normally_releases_the_watch() {
+        // The CLI leaves a helper with no output. After a normal end the
+        // watcher exits with no kill, so the helper stays.
+        let fixture = Fixture::new().await;
+        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
+        let pid_file = fixture.path("helper.pid");
+        let cli = fixture.path("bin/helper");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\necho 'helper 1.0'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        platform::set_mode(&cli, 0o755).unwrap();
+        let output = run_cli(&cli, &["--version"], &env, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(first_line(&output), "helper 1.0");
+        let (helper, _started) = record_when_written(&pid_file).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            platform::check(&helper),
+            platform::IdentityCheck::Same,
+            "the watcher killed the group after a normal end"
+        );
     }
 
     #[test]
