@@ -382,6 +382,34 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
 // Issue #68: the pipe of the watchdog and the exit signals. Keep this block
 // together, so that a merge with other additions to this file stays simple.
 
+/// The identity check with three answers and "unknown" (#131). `check` gives
+/// `Gone` for each failure to read the facts. This one gives `Gone` only when
+/// the system says that no process has the pid (`kill` with the signal 0
+/// fails with `ESRCH`; the signal 0 is never delivered). A process that is
+/// alive but cannot be read (or a zombie, which `facts` cannot read on
+/// macOS) gives `None`. The sweep uses it for the core of a row: a core that
+/// it cannot identify counts as alive.
+#[allow(unsafe_code)]
+pub fn check_known(identity: &ProcessIdentity) -> Option<IdentityCheck> {
+    if let Some(live) = facts(identity.pid) {
+        return Some(if live.started_at_us == identity.started_at_us {
+            IdentityCheck::Same
+        } else {
+            IdentityCheck::Reused
+        });
+    }
+    // Never pid 0: `kill(0, ..)` names the group of the caller.
+    let pid = libc::pid_t::try_from(identity.pid)
+        .ok()
+        .filter(|pid| *pid > 0)?;
+    // SAFETY: `kill` with the signal 0 only checks that the pid exists.
+    let exists = unsafe { libc::kill(pid, 0) } == 0;
+    if !exists && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return Some(IdentityCheck::Gone);
+    }
+    None
+}
+
 /// Sets close-on-exec on the descriptor if it is not set, so that no child
 /// that starts later gets a copy. The standard library sets it on each pipe
 /// that it makes. This is a check that does not depend on that.
@@ -598,6 +626,46 @@ mod tests {
         shell.wait().await.unwrap();
         // Reaped: no pid, no signal.
         assert!(!signal_unreaped_group(&shell, Signal::Kill));
+    }
+
+    #[tokio::test]
+    async fn check_known_says_unknown_when_the_system_gives_no_facts() {
+        let me = own_identity();
+        assert_eq!(check_known(&me), Some(IdentityCheck::Same));
+        let other_start = ProcessIdentity {
+            started_at_us: me.started_at_us + 1,
+            ..me
+        };
+        assert_eq!(check_known(&other_start), Some(IdentityCheck::Reused));
+        assert_eq!(
+            check_known(&ProcessIdentity {
+                pid: 0,
+                started_at_us: 1
+            }),
+            None
+        );
+
+        // A zombie: the pid exists, `facts` cannot read it.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let identity = ProcessIdentity {
+            pid,
+            started_at_us: 1,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while facts(pid).is_some() {
+            assert!(std::time::Instant::now() < deadline, "no exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        assert_eq!(check_known(&identity), None);
+        // Reaped: no process has the pid.
+        child.wait().await.unwrap();
+        assert_eq!(check_known(&identity), Some(IdentityCheck::Gone));
     }
 
     #[test]
