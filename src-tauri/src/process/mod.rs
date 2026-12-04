@@ -8,9 +8,11 @@
 //!
 //! The short children of `cli_env` (the login-shell probe and the CLI runs of
 //! a refresh) start through the watched launcher of `launcher.rs`, not through
-//! [`ProcessSpawner`]: they have no record, because the end of a recorded
-//! child stops its descendants and its group (I1), and the probe must keep
-//! each daemon of an rc file. The watcher stops them when the core dies.
+//! [`ProcessSpawner`]: they have no record. The probe stays so (owner
+//! decision, issue #141): the end of a recorded child stops its descendants
+//! and its group (I1), and the probe must keep each daemon of an rc file. The
+//! CLI runs become recorded children in a follow-up of #141. The watcher
+//! stops each launched program when the core dies.
 //!
 //! All platform-specific process code is in `platform.rs`. It is the only file
 //! of the crate with `unsafe` code or a `cfg` on the target OS.
