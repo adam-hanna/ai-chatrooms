@@ -70,6 +70,13 @@ fn setup<R: Runtime>(app: &App<R>) {
     }
 
     let handle = app.handle().clone();
+    // An exit signal (`SIGTERM`, `SIGINT`, `SIGHUP`) ends the app through the
+    // exit events, so that `Core::shutdown` runs: the deliveries of a turn go
+    // back with no counted attempt, and the store closes. The signal thread
+    // ends the process itself if this takes too long (`docs/design.md`,
+    // section 4.5, "The signal handlers").
+    let exit_handle = handle.clone();
+    process::set_exit_request(move |code| exit_handle.exit(code));
     let startup_handle = handle.clone();
     tauri::async_runtime::spawn(state::run_guarded(handle, async move {
         // The entry point of the app is the only code that runs the login

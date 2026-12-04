@@ -40,14 +40,18 @@ use crate::model::MemberId;
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
-use crate::supervisor::{SupervisorDeps, SupervisorHandle, supervisor_channel};
+use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
 
 /// The limit of [`Core::shutdown`] (`docs/design.md`, section 4.4).
-pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+pub const CORE_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// The time of the shutdown that the steps after the supervisor keep: the
 /// stop of the bus, of the hub and of the store.
 const SHUTDOWN_RESERVE: Duration = Duration::from_millis(500);
+
+/// The time of the shutdown that the close of the store keeps: the wait for
+/// the tasks of the core ends this early.
+const STORE_RESERVE: Duration = Duration::from_millis(200);
 
 /// The limit of the wait for the startup scan of the supervisor manager.
 const SUPERVISOR_SCAN_LIMIT: Duration = Duration::from_secs(10);
@@ -55,6 +59,12 @@ const SUPERVISOR_SCAN_LIMIT: Duration = Duration::from_secs(10);
 /// The name of the scratch root in the data directory. Each member gets one
 /// directory in it (`DriverContext.scratch_dir`).
 pub const SCRATCH_DIR: &str = "scratch";
+
+/// The file that marks a scratch root that the app made. The startup empties
+/// a scratch root only when it holds this file: the data directory can be
+/// any folder (`AICHATROOMS_DATA_DIR`), and the app never deletes a folder
+/// that it did not make.
+pub const SCRATCH_MARKER: &str = ".aichatrooms-scratch";
 
 /// The running core: the composition root (`docs/design.md`, section 4.4).
 /// Commands reach each part through its accessor.
@@ -386,7 +396,17 @@ impl Core {
         // 2. The process manager and the sweep, before any agent starts.
         let manager = match &processes {
             ProcessMode::Watchdog { app_executable } => {
-                ProcessManager::start(store.process_log(), app_executable).await?
+                match ProcessManager::start(store.process_log(), app_executable).await {
+                    Ok(manager) => manager,
+                    Err(error) => {
+                        // The error holds the path of the app, which can name
+                        // the account: the UI gets a fixed text.
+                        tracing::error!(%error, "the watchdog did not start");
+                        return Err(Error::Startup(
+                            "the watchdog process did not start; the log has the reason".to_owned(),
+                        ));
+                    }
+                }
             }
             ProcessMode::NoWatchdog => ProcessManager::without_watchdog(store.process_log()),
         };
@@ -460,11 +480,18 @@ impl Core {
         // it handles its first command. The answer to one command thus means
         // that each actor runs (`core://ready` after the actors, step 10).
         let scan = core.supervisors.retry(MemberId::from(""));
-        if tokio::time::timeout(SUPERVISOR_SCAN_LIMIT, scan)
-            .await
-            .is_err()
-        {
-            tracing::warn!("the supervisor did not answer in time; the startup continues");
+        match tokio::time::timeout(SUPERVISOR_SCAN_LIMIT, scan).await {
+            Err(_) => {
+                tracing::warn!("the supervisor did not answer in time; the startup continues");
+            }
+            Ok(Err(SupervisorError::Stopped)) => {
+                // The manager task ended in its scan: no member can start.
+                core.shutdown().await;
+                return Err(Error::Startup(
+                    "the supervisor stopped during the startup".to_owned(),
+                ));
+            }
+            Ok(_) => {}
         }
         Ok(core)
     }
@@ -492,7 +519,7 @@ impl Core {
     }
 
     /// Stops the core on a normal quit (`docs/design.md`, section 4.4), in
-    /// at most [`SHUTDOWN_LIMIT`] in total. It does not wait for a turn.
+    /// at most [`CORE_SHUTDOWN_LIMIT`] in total. It does not wait for a turn.
     ///
     /// 1. The supervisor: each actor returns its `in_turn` deliveries to
     ///    `pending` with no attempt counted, shuts its driver down, and ends
@@ -509,7 +536,7 @@ impl Core {
         if *done {
             return;
         }
-        let deadline = Instant::now() + SHUTDOWN_LIMIT;
+        let deadline = Instant::now() + CORE_SHUTDOWN_LIMIT;
         let reserve = deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline);
         tracing::info!("the core stops");
 
@@ -534,12 +561,15 @@ impl Core {
         }
 
         // 3. The bus, the hub and the store.
+        let tasks_end = deadline.checked_sub(STORE_RESERVE).unwrap_or(deadline);
         if let Some(bus) = &self.bus
-            && tokio::time::timeout_at(deadline, bus.stop()).await.is_err()
+            && tokio::time::timeout_at(tasks_end, bus.stop())
+                .await
+                .is_err()
         {
             tracing::warn!("the bus server did not stop in time");
         }
-        if tokio::time::timeout_at(deadline, self.hub.shutdown())
+        if tokio::time::timeout_at(tasks_end, self.hub.shutdown())
             .await
             .is_err()
         {
@@ -548,10 +578,12 @@ impl Core {
         {
             // The hub task and the manager task end now. A task that ended
             // leaves the list, so that `abort` does not wait for it again.
+            // The wait ends before the deadline: the store keeps its time.
+            let tasks_end = deadline.checked_sub(STORE_RESERVE).unwrap_or(deadline);
             let mut stop = self.stop.lock().await;
             let mut index = 0;
             while index < stop.tasks.len() {
-                if tokio::time::timeout_at(deadline, &mut stop.tasks[index])
+                if tokio::time::timeout_at(tasks_end, &mut stop.tasks[index])
                     .await
                     .is_ok()
                 {
@@ -884,23 +916,70 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
     }
 }
 
-/// Makes the scratch root again: empty, with mode 0700. Each member gets a
-/// directory in it. After a crash of an earlier core it can hold the launch
-/// directories of its agents (an instruction text, a dead member token):
-/// the sweep stopped their processes, so nothing uses them now.
+/// Makes the scratch root again: empty, with mode 0700, with the marker
+/// file. Each member gets a directory in it. After a crash of an earlier core
+/// it can hold the launch directories of its agents (an instruction text, a
+/// dead member token): the sweep stopped their processes, so nothing uses
+/// them now.
+///
+/// It deletes an old root only when the root holds [`SCRATCH_MARKER`]; a
+/// folder with the same name that the app did not make stops the startup,
+/// and the error names it. When a marked root cannot be deleted, it is moved
+/// aside, and the startup continues.
 async fn prepare_scratch_root(root: &Path) -> Result<()> {
+    let shown = shown_path(root);
     match tokio::fs::symlink_metadata(root).await {
-        // A link is removed, never followed.
-        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(root).await?,
-        Ok(_) => tokio::fs::remove_file(root).await?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        // `symlink_metadata`: a link is not a directory, so it is never
+        // followed.
+        Ok(meta) if meta.is_dir() && root.join(SCRATCH_MARKER).is_file() => {
+            if let Err(error) = tokio::fs::remove_dir_all(root).await {
+                let aside =
+                    root.with_file_name(format!("{SCRATCH_DIR}.old-{}", MemberId::new_v7()));
+                tracing::warn!(%error, root = %shown, "cannot empty the scratch root; it is moved aside");
+                tokio::fs::rename(root, &aside).await.map_err(|error| {
+                    Error::Startup(format!(
+                        "cannot empty the scratch root {shown}: {error}. Delete it, then start again"
+                    ))
+                })?;
+            }
+        }
+        Ok(_) => {
+            return Err(Error::Startup(format!(
+                "{shown} exists, and the app did not make it (it has no file {SCRATCH_MARKER}). \
+                 Move it or delete it, then start again"
+            )));
+        }
+        Err(error) => {
+            return Err(Error::Startup(format!(
+                "cannot read the scratch root {shown}: {error}"
+            )));
+        }
     }
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || platform::create_private_dir(&root))
-        .await
-        .map_err(|error| Error::Startup(format!("cannot make the scratch root: {error}")))??;
+    tokio::task::spawn_blocking(move || {
+        platform::create_private_dir(&root)?;
+        platform::write_private_file(&root.join(SCRATCH_MARKER), b"made by AI Chatrooms\n")
+    })
+    .await
+    .map_err(|error| Error::Startup(format!("cannot make the scratch root {shown}: {error}")))?
+    .map_err(|error| Error::Startup(format!("cannot make the scratch root {shown}: {error}")))?;
     Ok(())
+}
+
+/// A path for a text that the UI shows: the home directory is `~`, so that
+/// the text does not name the account.
+fn shown_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home.parent().is_some());
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn fail<R: Runtime>(app: &AppHandle<R>, error: &Error) {

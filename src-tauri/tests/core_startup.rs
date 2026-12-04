@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ai_chatrooms::bus_mcp::tools::hub_error;
 use ai_chatrooms::bus_mcp::{BusServer, MemberRef, ToolError, ToolOutcome};
 use ai_chatrooms::cli_env::{AgentEnv, ProviderOptions};
 use ai_chatrooms::drivers::fake::{
@@ -22,7 +23,7 @@ use ai_chatrooms::drivers::fake::{
 };
 use ai_chatrooms::drivers::{BusUrl, CredentialState, DriverFactory};
 use ai_chatrooms::events::{EventSink, UiEvent};
-use ai_chatrooms::hub::PostOrigin;
+use ai_chatrooms::hub::{HubError, PostOrigin};
 use ai_chatrooms::model::{
     DeliveryState, MemberErrorKind, MemberId, MemberState, MessageDraft, NewAgent, NewRoom,
     ProviderId, Room, RoomId, TurnState,
@@ -30,7 +31,7 @@ use ai_chatrooms::model::{
 use ai_chatrooms::process::platform::{self, IdentityCheck, ProcessIdentity};
 use ai_chatrooms::process::sweep::marker_for;
 use ai_chatrooms::process::{ChildSpec, GracefulSignal, ProcessSpawner};
-use ai_chatrooms::state::{Core, CoreConfig, SCRATCH_DIR, SHUTDOWN_LIMIT};
+use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR, SCRATCH_MARKER};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use async_trait::async_trait;
 use serde_json::json;
@@ -124,7 +125,11 @@ impl Harness {
     }
 
     async fn start(&self) -> Core {
-        let core = Core::start_with(self.config()).await.unwrap();
+        self.start_config(self.config()).await
+    }
+
+    async fn start_config(&self, config: CoreConfig) -> Core {
+        let core = Core::start_with(config).await.unwrap();
         self.fake.hold_core_token(core.weak_token());
         *self.bus.server.lock().unwrap() = core.bus().cloned();
         core
@@ -233,9 +238,12 @@ fn data_dir() -> TempDir {
 /// Shuts the core down within its limit, and checks that the fake left no
 /// task and saw no break of the driver contract.
 async fn shut_down(core: &Core, harness: &Harness) {
-    tokio::time::timeout(SHUTDOWN_LIMIT + Duration::from_secs(1), core.shutdown())
-        .await
-        .expect("shutdown returns in its limit");
+    tokio::time::timeout(
+        CORE_SHUTDOWN_LIMIT + Duration::from_secs(1),
+        core.shutdown(),
+    )
+    .await
+    .expect("shutdown returns in its limit");
     tokio::time::timeout(WAIT, core.abort())
         .await
         .expect("no task of the core is left after the shutdown");
@@ -274,10 +282,11 @@ async fn wait_gone(identity: &ProcessIdentity) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_first_start_makes_the_database_the_bus_and_a_private_empty_scratch_root() {
     let dir = data_dir();
-    // Leftovers of an earlier core in the scratch root.
+    // Leftovers of an earlier core in its marked scratch root.
     let old = dir.path().join(SCRATCH_DIR).join("member-of-an-old-core");
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("instructions.txt"), "old").unwrap();
+    std::fs::write(dir.path().join(SCRATCH_DIR).join(SCRATCH_MARKER), "").unwrap();
     let h = Harness::new(dir.path());
     let core = h.start().await;
     assert!(dir.path().join(DATABASE_FILE).is_file());
@@ -285,11 +294,15 @@ async fn a_first_start_makes_the_database_the_bus_and_a_private_empty_scratch_ro
     let addr = core.bus().unwrap().local_addr();
     assert!(addr.ip().is_loopback(), "{addr}");
     tokio::net::TcpStream::connect(addr).await.unwrap();
-    // The scratch root: mode 0700 and empty.
+    // The scratch root: mode 0700, and empty but for its marker.
     let scratch = dir.path().join(SCRATCH_DIR);
     let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
-    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    let entries: Vec<_> = std::fs::read_dir(&scratch)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [SCRATCH_MARKER]);
     assert_eq!(core.providers().statuses().len(), 1);
     shut_down(&core, &h).await;
 }
@@ -313,26 +326,43 @@ async fn a_relative_data_directory_is_refused() {
     assert!(error.to_string().contains("absolute"), "{error}");
 }
 
+/// `core://ready` comes after the actors run: when `start_with` returns,
+/// the manager has started one actor for each agent of the database. Each
+/// actor holds a clone of the context of the supervisor, with the provider
+/// service, so the count of its clones shows the actors with no command to
+/// the manager (review round 1 of PR #149, P2-1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_actors_run_when_the_start_returns() {
+    const AGENTS: usize = 20;
     let dir = data_dir();
     let repo = repo(dir.path());
     let h = Harness::new(dir.path());
     let core = h.start().await;
-    let (_, ids) = room(&core, &repo, &[("a", FAKE)]).await;
-    let a = ids["a"].clone();
+    let names: Vec<String> = (0..AGENTS).map(|index| format!("agent{index}")).collect();
+    let mut ids = Vec::new();
+    for half in names.chunks(AGENTS / 2) {
+        let agents: Vec<(&str, &str)> = half.iter().map(|name| (name.as_str(), FAKE)).collect();
+        let (_, room_ids) = room(&core, &repo, &agents).await;
+        ids.extend(half.iter().map(|name| room_ids[name].clone()));
+    }
     let store = core.store().clone();
-    h.eventually("a is idle", async || {
-        state_of(&store, &a).await == MemberState::Idle
-    })
-    .await;
+    for id in &ids {
+        h.eventually("idle", async || {
+            state_of(&store, id).await == MemberState::Idle
+        })
+        .await;
+    }
+    drop(store);
     shut_down(&core, &h).await;
 
     let h = Harness::new(dir.path());
     let core = h.start().await;
-    // The manager answers a command only after its startup scan: the actor
-    // of `a` exists now, with no wait (`core://ready` comes after it).
-    assert_eq!(core.supervisors().retry(a.clone()).await, Ok(()));
+    // The core, the context of the manager, and one context for each actor.
+    let clones = Arc::strong_count(core.providers());
+    assert!(
+        clones >= 2 + AGENTS,
+        "{clones} clones: an actor does not run"
+    );
     shut_down(&core, &h).await;
 }
 
@@ -555,7 +585,7 @@ async fn shutdown_in_a_turn_is_quick_returns_the_deliveries_and_the_room_continu
     let started = std::time::Instant::now();
     core.shutdown().await;
     let took = started.elapsed();
-    assert!(took < SHUTDOWN_LIMIT, "the shutdown took {took:?}");
+    assert!(took < CORE_SHUTDOWN_LIMIT, "the shutdown took {took:?}");
     // A second call returns at once.
     core.shutdown().await;
     wait_gone(&child_identity).await;
@@ -609,7 +639,7 @@ async fn shutdown_in_a_turn_is_quick_returns_the_deliveries_and_the_room_continu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_two_times_and_after_abort_does_not_panic() {
+async fn shutdown_two_times_does_not_panic() {
     let dir = data_dir();
     let h = Harness::new(dir.path());
     let core = h.start().await;
@@ -667,7 +697,11 @@ async fn the_hub_refuses_a_send_of_a_removed_member() {
             json!({"to": ["b"], "body": "from a removed member"}),
         )
         .await;
-    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(
+        outcome,
+        Err(hub_error(&HubError::MemberNotFound(a.clone()))),
+        "the hub refuses the sender"
+    );
     let messages = core
         .store()
         .messages(&room.id, Some(0), 100, None)
@@ -675,4 +709,325 @@ async fn the_hub_refuses_a_send_of_a_removed_member() {
         .unwrap();
     assert!(messages.is_empty(), "no message is committed");
     shut_down(&core, &h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Review round 1 of PR #149
+// ---------------------------------------------------------------------------
+
+/// P2-5, P2-3, P3-3: a folder named like the scratch root that the app did
+/// not make stops the startup. The error names it, the folder stays, and the
+/// failed step closes the store (the WAL file is merged).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scratch_folder_that_the_app_did_not_make_is_never_deleted() {
+    let dir = data_dir();
+    let foreign = dir.path().join(SCRATCH_DIR);
+    std::fs::create_dir_all(foreign.join("work")).unwrap();
+    std::fs::write(foreign.join("work").join("notes.txt"), "keep me").unwrap();
+    let h = Harness::new(dir.path());
+    let error = Core::start_with(h.config()).await.unwrap_err().to_string();
+    assert!(error.contains(SCRATCH_MARKER), "{error}");
+    assert!(error.contains(SCRATCH_DIR), "{error}");
+    // The folder and its file stay.
+    assert_eq!(
+        std::fs::read_to_string(foreign.join("work").join("notes.txt")).unwrap(),
+        "keep me"
+    );
+    // The store is closed: the WAL file is merged, and a new store opens and
+    // gives the writer of the hub.
+    let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
+    assert!(
+        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0),
+        "the store is not closed"
+    );
+    let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+    store.take_hub_writer().unwrap();
+    store.close().await;
+}
+
+/// A driver over a fake driver whose `shutdown` never returns.
+struct SlowShutdownFactory {
+    inner: Arc<FakeProvider>,
+}
+
+#[async_trait]
+impl DriverFactory for SlowShutdownFactory {
+    fn descriptor(&self) -> &ai_chatrooms::drivers::ProviderDescriptor {
+        self.inner.descriptor()
+    }
+
+    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
+        self.inner.credential_state(executable, env).await
+    }
+
+    async fn create(
+        &self,
+        ctx: ai_chatrooms::drivers::DriverContext,
+    ) -> ai_chatrooms::drivers::DriverResult<Box<dyn ai_chatrooms::drivers::AgentDriver>> {
+        Ok(Box::new(SlowShutdownDriver {
+            inner: self.inner.create(ctx).await?,
+        }))
+    }
+}
+
+struct SlowShutdownDriver {
+    inner: Box<dyn ai_chatrooms::drivers::AgentDriver>,
+}
+
+mod slow_driver {
+    use super::*;
+    use ai_chatrooms::drivers::{
+        AgentDriver, Capabilities, Decision, DriverResult, LaunchConfig, ModelInfo, SessionSummary,
+        TurnInput,
+    };
+    use ai_chatrooms::model::{Effort, PermissionId, PermissionPreset, SessionId, TurnId};
+
+    #[async_trait]
+    impl AgentDriver for SlowShutdownDriver {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+            self.inner.list_models().await
+        }
+        async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
+            self.inner.start(cfg).await
+        }
+        async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
+            self.inner.resume(cfg, id).await
+        }
+        async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+            self.inner.list_sessions(cwd).await
+        }
+        async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
+            self.inner.prompt(input).await
+        }
+        async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
+            self.inner.steer(input).await
+        }
+        async fn interrupt(&mut self) -> DriverResult<()> {
+            self.inner.interrupt().await
+        }
+        async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
+            self.inner.compact(keep).await
+        }
+        async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
+            self.inner.answer_permission(id, d).await
+        }
+        async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()> {
+            self.inner.set_model(model, effort).await
+        }
+        async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
+            self.inner.set_permission_preset(preset).await
+        }
+        async fn shutdown(&mut self) -> DriverResult<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+}
+
+/// P2-4, P3-1: a driver whose `shutdown` never returns, with supervisor
+/// limits above the budget of the core. The core gives the supervisor its
+/// time less the reserve, and the store still closes in the 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_driver_shutdown_keeps_the_limit_and_the_store_closes() {
+    use ai_chatrooms::supervisor::actor::{Limits, TokioClock};
+    use ai_chatrooms::supervisor::manager::SupervisorOptions;
+    let dir = data_dir();
+    let repo = repo(dir.path());
+    let h = Harness::new(dir.path());
+    h.script("a", waiting_turn());
+    let factory = Arc::new(SlowShutdownFactory {
+        inner: Arc::clone(&h.provider),
+    });
+    let mut config = CoreConfig::new(
+        "test",
+        "0",
+        dir.path(),
+        vec![factory as Arc<dyn DriverFactory>],
+        h.sink.clone() as Arc<dyn EventSink>,
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(FAKE)]),
+    );
+    let limits = Limits {
+        shutdown: Duration::from_secs(20),
+        driver_shutdown: Duration::from_secs(20),
+        ..Limits::default()
+    };
+    config = config.with_supervisor(SupervisorOptions::new(Arc::new(TokioClock::new()), limits));
+    let core = h.start_config(config).await;
+    let (room, ids) = room(&core, &repo, &[("a", FAKE)]).await;
+    let a = ids["a"].clone();
+    let store = core.store().clone();
+    h.eventually("a is idle", async || {
+        state_of(&store, &a).await == MemberState::Idle
+    })
+    .await;
+    let seq = post(&core, &room.id, "a", "work").await;
+    h.eventually("the turn runs", async || {
+        delivery_state(&store, &room.id, seq, &a).await.0 == DeliveryState::InTurn
+    })
+    .await;
+    drop(store);
+    let started = std::time::Instant::now();
+    core.shutdown().await;
+    let took = started.elapsed();
+    assert!(
+        took < CORE_SHUTDOWN_LIMIT + Duration::from_millis(300),
+        "the shutdown took {took:?}"
+    );
+    let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
+    assert!(
+        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0),
+        "the store did not close in the limit"
+    );
+    tokio::time::timeout(WAIT, core.abort()).await.unwrap();
+    drop(core);
+    let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+    assert_eq!(
+        delivery_state(&store, &room.id, seq, &a).await,
+        (DeliveryState::Pending, 0)
+    );
+    store.close().await;
+}
+
+/// Set in the child process of the signal test: the data directory.
+const SIGNAL_CHILD: &str = "AICHATROOMS_CORE_SIGNAL_CHILD";
+
+/// P2-2: `SIGTERM` to an app with an exit request runs `Core::shutdown` (as
+/// the exit events of Tauri do in the app), then the process exits with
+/// `128 + 15`. The deliveries of the turn go back with no counted attempt,
+/// the store closes, and the watchdog ends. The test runs again in a child
+/// process of this binary, with the watchdog and the exit hooks of the app,
+/// and signals only that child.
+#[test]
+fn an_exit_signal_runs_the_shutdown_of_the_core() {
+    if let Some(dir) = std::env::var_os(SIGNAL_CHILD) {
+        signal_child(PathBuf::from(dir));
+        return;
+    }
+    use std::io::BufRead;
+    let dir = data_dir();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_exit_signal_runs_the_shutdown_of_the_core",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(SIGNAL_CHILD, dir.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if lines_tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let ready = loop {
+        let line = lines_rx.recv_timeout(WAIT).expect("the child is ready");
+        // The harness of the child can print its test name on the same line.
+        if let Some((_, rest)) = line.split_once("READY ") {
+            break rest.to_owned();
+        }
+    };
+    let fields: Vec<&str> = ready.split(' ').collect();
+    let (room, seq, member, watchdog) = (
+        RoomId::from(fields[0]),
+        fields[1].parse::<i64>().unwrap(),
+        MemberId::from(fields[2]),
+        fields[3].parse::<u32>().unwrap(),
+    );
+    let watchdog = platform::facts(watchdog).unwrap().identity();
+    let target = platform::facts(child.id()).unwrap().identity();
+    assert!(platform::signal(&target, platform::Signal::Term));
+    let deadline = std::time::Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child did not end"
+        );
+        std::thread::sleep(RECHECK);
+    };
+    assert_eq!(status.code(), Some(128 + 15), "{status:?}");
+    let rest: Vec<String> = lines_rx.try_iter().collect();
+    assert!(
+        rest.iter().any(|line| line.contains("SHUTDOWN DONE")),
+        "{rest:?}"
+    );
+    // The watchdog ends when the core ends.
+    let deadline = std::time::Instant::now() + WAIT;
+    while platform::check(&watchdog) == IdentityCheck::Same {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watchdog is alive"
+        );
+        std::thread::sleep(RECHECK);
+    }
+    let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
+    assert!(
+        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0),
+        "the store is not closed"
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        assert_eq!(
+            delivery_state(&store, &room, seq, &member).await,
+            (DeliveryState::Pending, 0)
+        );
+        store.close().await;
+    });
+}
+
+/// The child of [`an_exit_signal_runs_the_shutdown_of_the_core`]: the core
+/// of the app with the watchdog and the exit hooks, an agent in a turn, and
+/// an exit request that runs `Core::shutdown` as `lib.rs` does.
+fn signal_child(dir: PathBuf) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        ai_chatrooms::process::set_exit_request(move |code| {
+            let _ = exit_tx.send(code);
+        });
+        let repo = repo(&dir);
+        let h = Harness::new(&dir);
+        h.script("a", waiting_turn());
+        let app = PathBuf::from(env!("CARGO_BIN_EXE_ai-chatrooms"));
+        let core = h.start_config(h.config().with_watchdog(app)).await;
+        let (room, ids) = room(&core, &repo, &[("a", FAKE)]).await;
+        let a = ids["a"].clone();
+        let store = core.store().clone();
+        h.eventually("a is idle", async || {
+            state_of(&store, &a).await == MemberState::Idle
+        })
+        .await;
+        let seq = post(&core, &room.id, "a", "work").await;
+        h.eventually("the turn runs", async || {
+            delivery_state(&store, &room.id, seq, &a).await.0 == DeliveryState::InTurn
+        })
+        .await;
+        drop(store);
+        let watchdog = core.processes().unwrap().watchdog_pid().unwrap();
+        println!("READY {} {seq} {a} {watchdog}", room.id);
+        let code = tokio::task::spawn_blocking(move || exit_rx.recv().unwrap())
+            .await
+            .unwrap();
+        core.shutdown().await;
+        println!("SHUTDOWN DONE");
+        std::process::exit(code);
+    });
 }
