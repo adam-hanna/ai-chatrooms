@@ -1797,10 +1797,13 @@ mod tests {
         let url = bus
             .issue(&fixture.member_ref(&fixture.implementer))
             .unwrap();
-        // One keep-alive client: the first request proves its connection.
-        let client = reqwest::Client::new();
-        let response = initialize(&client, url.expose()).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        // One raw keep-alive connection: each request goes on it, and the
+        // first request proves it. (An HTTP client can open a new
+        // connection for a request; a new connection has proved nothing.)
+        let members = tool_request(&bus, &url, "members", json!({}));
+        let mut client = raw(&bus, &members).await;
+        let (head, _) = read_response(&mut client).await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
 
         // Four tasks open silent connections at the same time as the valid
         // requests. Each one keeps its connections open, so that the cap is
@@ -1819,15 +1822,18 @@ mod tests {
             })
             .collect();
         for _ in 0..20 {
-            let response = initialize(&client, url.expose()).send().await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+            use tokio::io::AsyncWriteExt as _;
+            client.write_all(members.as_bytes()).await.unwrap();
+            let (head, body) = read_response(&mut client).await;
+            assert!(head.starts_with("http/1.1 200"), "{head}");
+            assert!(body.contains("reviewer"), "{body}");
         }
         let mut kept = Vec::new();
         for task in flood {
             kept.extend(task.await.unwrap());
         }
-        // The cap held: at most 4 connections of the flood are still open
-        // (one slot is the client's).
+        // The cap held: fewer than 4 connections of the flood are still
+        // open, because one slot is the client's.
         let mut open = 0;
         for stream in &mut kept {
             if read_until_closed(stream, Duration::from_millis(20))
@@ -1837,7 +1843,7 @@ mod tests {
                 open += 1;
             }
         }
-        assert!(open <= limits.connections, "{open} open");
+        assert!(open < limits.connections, "{open} open");
         bus.stop().await;
     }
 
