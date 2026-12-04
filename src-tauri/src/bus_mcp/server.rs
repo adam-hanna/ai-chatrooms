@@ -11,9 +11,9 @@
 //! (HTTP/1.1 only):
 //!
 //! - At most [`MAX_CONNECTIONS`] connections are open. At the cap, a new
-//!   connection replaces a connection with no request in progress: a silent
-//!   one first, then one that sent a part of a head and made no valid
-//!   request, then the connection with a valid request that is idle for the
+//!   connection replaces a connection with no request in progress: the
+//!   oldest one that made no valid request (silent or with a part of a
+//!   head), else the connection with a valid request that is idle for the
 //!   longest time ([`victim`]). Only when each connection has a request in
 //!   progress is the new one closed.
 //! - A new connection must send its first full request head in
@@ -429,8 +429,6 @@ struct Connection {
     busy: AtomicUsize,
     /// `true` after a request with a valid token.
     proven: AtomicBool,
-    /// `true` after the first byte from the client.
-    heard: AtomicBool,
     /// When the connection was accepted, or when its last handler returned.
     idle_since: Mutex<Instant>,
     /// Wakes the connection task when `busy` or `proven` changes.
@@ -442,7 +440,6 @@ impl Connection {
         Self {
             busy: AtomicUsize::new(0),
             proven: AtomicBool::new(false),
-            heard: AtomicBool::new(false),
             idle_since: Mutex::new(Instant::now()),
             changed: Notify::new(),
         }
@@ -454,10 +451,6 @@ impl Connection {
 
     fn is_proven(&self) -> bool {
         self.proven.load(Ordering::SeqCst)
-    }
-
-    fn is_heard(&self) -> bool {
-        self.heard.load(Ordering::SeqCst)
     }
 
     fn prove(&self) {
@@ -603,25 +596,14 @@ impl Pressure {
     }
 }
 
-/// The order in which the cap replaces connections with no request in
-/// progress. A lower class goes first.
-fn victim_class(connection: &Connection) -> u8 {
-    if connection.is_proven() {
-        2
-    } else if connection.is_heard() {
-        1
-    } else {
-        0
-    }
-}
-
 /// The index of the connection to replace at the cap, from the connections
 /// with no request in progress:
 ///
-/// 0. a silent connection (no byte yet), the oldest first;
-/// 1. else a connection that sent a part of a head and never made a request
-///    with a valid token, the oldest first: a new connection of a member is
-///    in this class from its first byte, behind each silent connection;
+/// 1. a connection that never made a request with a valid token, the oldest
+///    accept first, whatever it sent: silent, or a part of a head. A class for
+///    "sent a byte" would protect an attacker more than a member, because one
+///    byte costs nothing and a new connection of a member is silent until its
+///    task reads its head;
 /// 2. else a connection that made a request with a valid token, the one that
 ///    is idle for the longest time first.
 ///
@@ -633,10 +615,10 @@ fn victim(slots: &[Slot]) -> Option<usize> {
         .filter(|(_, slot)| !slot.connection.is_busy())
         .min_by_key(|(index, slot)| {
             let connection = &slot.connection;
-            let class = victim_class(connection);
-            // In classes 0 and 1 the accept order (the index) decides.
-            let idle_since = (class == 2).then(|| connection.idle_since());
-            (class, idle_since, *index)
+            let proven = connection.is_proven();
+            // With no valid request the accept order (the index) decides.
+            let idle_since = proven.then(|| connection.idle_since());
+            (proven, idle_since, *index)
         })
         .map(|(index, _)| index)
 }
@@ -743,10 +725,6 @@ async fn serve_connection(
             }
         })
     };
-    let stream = Watched {
-        stream,
-        connection: Arc::clone(&state),
-    };
     let connection = http1::Builder::new()
         .max_buf_size(READ_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), service);
@@ -779,63 +757,6 @@ async fn serve_connection(
     // connection closes. The serve loop aborts it after `stop_grace`.
     connection.as_mut().graceful_shutdown();
     let _ = connection.await;
-}
-
-/// A client stream that marks its connection as heard at the first byte.
-struct Watched {
-    stream: TcpStream,
-    connection: Arc<Connection>,
-}
-
-impl tokio::io::AsyncRead for Watched {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = std::pin::Pin::new(&mut self.stream).poll_read(cx, buf);
-        if buf.filled().len() > before && !self.connection.is_heard() {
-            self.connection.heard.store(true, Ordering::SeqCst);
-        }
-        polled
-    }
-}
-
-impl tokio::io::AsyncWrite for Watched {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
 }
 
 /// Sleeps until `deadline`, or for ever with no deadline.
@@ -1971,7 +1892,11 @@ mod tests {
                 tokio::spawn(async move {
                     let mut kept = Vec::new();
                     for _ in 0..FLOOD_CONNECTIONS {
-                        kept.push(connect_raw(addr).await);
+                        use tokio::io::AsyncWriteExt as _;
+                        // One byte: a part of a head.
+                        let mut stream = connect_raw(addr).await;
+                        let _ = stream.write_all(b"P").await;
+                        kept.push(stream);
                         tokio::task::yield_now().await;
                     }
                     kept
@@ -2017,10 +1942,13 @@ mod tests {
         // The count goes over the cap and back again ten times: each time
         // one connection replaces the oldest one, and one more replaces the
         // next one and closes at once.
+        // The cycles take longer than the log interval (400 ms), so that an
+        // episode that ends at the first dip below the cap shows a second
+        // start line.
         for _ in 0..10 {
             kept.push(raw(&bus, "").await);
             drop(raw(&bus, "").await);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
         let text = capture.logs.text();
         assert_eq!(text.matches("at its connection cap;").count(), 1, "{text}");
@@ -2043,9 +1971,10 @@ mod tests {
         let text = capture.logs.text();
         assert!(ended, "{text}");
         assert_eq!(text.matches("at its connection cap;").count(), 1, "{text}");
-        assert_eq!(
-            text.matches("still at its connection cap").count(),
-            0,
+        // At most one line each interval while the episode lasts: the
+        // cycles take about 600 ms, the interval is 400 ms.
+        assert!(
+            text.matches("still at its connection cap").count() <= 2,
             "{text}"
         );
         assert_eq!(
@@ -2184,7 +2113,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_connection_that_sent_a_byte_outlives_silent_ones() {
+    async fn a_new_member_connection_goes_after_each_older_connection_with_one_byte() {
         let fixture = Fixture::new().await;
         let limits = Limits {
             connections: 4,
@@ -2194,26 +2123,78 @@ mod tests {
         let url = bus
             .issue(&fixture.member_ref(&fixture.implementer))
             .unwrap();
-        let mut silent = Vec::new();
-        for _ in 0..3 {
-            silent.push(raw(&bus, "").await);
-        }
-        // A member starts its request: the first part of its head.
-        let request = tool_request(&bus, &url, "members", json!({}));
-        let (start, rest) = request.split_at(20);
-        let mut member = raw(&bus, start).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Four new silent connections: each one replaces a silent one.
+        // Four connections with no token that send one byte each.
+        let mut attacker = Vec::new();
         for _ in 0..4 {
-            silent.push(raw(&bus, "").await);
+            attacker.push(raw(&bus, "P").await);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        {
-            use tokio::io::AsyncWriteExt as _;
-            member.write_all(rest.as_bytes()).await.unwrap();
+        // A member connects and has sent nothing yet.
+        let mut member = connect_raw(bus.local_addr()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // One more connection with one byte: it replaces the oldest
+        // connection with no valid request, not the member's.
+        attacker.push(raw(&bus, "P").await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        request_ok(&mut member, &tool_request(&bus, &url, "members", json!({}))).await;
+        bus.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_part_of_a_head_never_replaces_a_proven_connection() {
+        let fixture = Fixture::new().await;
+        let limits = Limits {
+            connections: 4,
+            ..LONG_LIMITS
+        };
+        let bus = quiet_server(&fixture, limits).await;
+        let url = bus
+            .issue(&fixture.member_ref(&fixture.implementer))
+            .unwrap();
+        let members = tool_request(&bus, &url, "members", json!({}));
+        let mut proven = connect_raw(bus.local_addr()).await;
+        request_ok(&mut proven, &members).await;
+        // Eight connections with no token, each with a part of a head.
+        let mut attacker = Vec::new();
+        for _ in 0..8 {
+            attacker.push(raw(&bus, "POST /mcp/").await);
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let (head, _) = read_response(&mut member).await;
-        assert!(head.starts_with("http/1.1 200"), "{head}");
+        request_ok(&mut proven, &members).await;
+        bus.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_head_does_not_extend_the_first_head_limit() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let fixture = Fixture::new().await;
+        let bus = quiet_server(&fixture, TEST_LIMITS).await;
+        let start = tokio::time::Instant::now();
+        let stream = connect_raw(bus.local_addr()).await;
+        let (mut read, mut write) = stream.into_split();
+        // One byte each third of the limit, for three times the limit.
+        let step = TEST_LIMITS.first_head / 3;
+        let writer = tokio::spawn(async move {
+            for byte in b"POST /mcp/xyz HTTP/1.1".iter().take(9) {
+                if write.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(step).await;
+            }
+        });
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read_to_end(&mut read, &mut rest),
+        )
+        .await;
+        let waited = start.elapsed();
+        assert!(closed.is_ok(), "still open");
+        assert!(waited >= TEST_LIMITS.first_head, "{waited:?}");
+        // The time counts from the accept, not from the last byte.
+        assert!(waited < TEST_LIMITS.first_head + step * 2, "{waited:?}");
+        writer.abort();
         bus.stop().await;
     }
 
@@ -2283,6 +2264,44 @@ mod tests {
                 replies.len() == 1 && replies[0].is_closed()
             })
             .await
+        );
+        bus.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_close_ends_the_tool_of_the_request() {
+        let fixture = Fixture::new().await;
+        // The hub keeps each reply and never answers.
+        let (hub, mut rx) = hub();
+        let replies = Arc::new(StdMutex::new(Vec::new()));
+        let kept = Arc::clone(&replies);
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if let HubCommand::Post { reply, .. } = command {
+                    kept.lock().unwrap().push(reply);
+                }
+            }
+        });
+        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS)
+            .await
+            .unwrap();
+        let url = bus
+            .issue(&fixture.member_ref(&fixture.implementer))
+            .unwrap();
+        let stream = raw(&bus, &send_request(&bus, &url)).await;
+        assert!(
+            eventually_within(Duration::from_secs(1), || replies.lock().unwrap().len()
+                == 1)
+            .await,
+            "the hub got the post"
+        );
+        // The client closes the connection while the hub holds the post.
+        drop(stream);
+        assert!(
+            eventually_within(Duration::from_secs(1), || replies.lock().unwrap()[0]
+                .is_closed())
+            .await,
+            "the tool still waits for the hub"
         );
         bus.stop().await;
     }
