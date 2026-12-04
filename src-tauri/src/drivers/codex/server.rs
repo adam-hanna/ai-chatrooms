@@ -15,22 +15,28 @@
 //!   in the queue of its member, so a slow supervisor stops no other member of
 //!   the process.
 //! - **One forwarder task for each member** moves the events of its queue to
-//!   the bounded event channel of the supervisor, and awaits each `send`. No
-//!   event is dropped.
+//!   the bounded event channel of the supervisor, and awaits each `send`.
+//! - **The queue of a member has a budget** (`CodexOptions::queue_bytes` and
+//!   `queue_events`). Lifecycle events always go in. Over the budget, a text
+//!   delta joins the text delta at the end of the queue (up to a cap), only
+//!   the newest `Usage` stays, and each other event is dropped. The first
+//!   overflow of a turn sends `turn/interrupt` for that turn. Before the next
+//!   lifecycle event, one recoverable `Error` tells how many events were
+//!   dropped. A tool input and an error text are cut at the driver boundary.
 //! - **One stderr task** reads stderr, so that the pipe never fills.
 //! - **One handshake task** sends `initialize` and `initialized` one time for
 //!   each process.
 //! - The state (open requests, members, threads) is behind one `std` mutex.
-//!   No code holds it across an `.await`.
+//!   No code holds it across an `.await`. The lock order is the state, then
+//!   the queue of a member, then its `closed` flag.
 //!
 //! When the process exits, each member gets the events of
 //! `ThreadParser::fail_active_turn` (`TurnCompleted { Failed }` for its turn),
-//! and then `Exited`. Each open request fails with
-//! `DriverError::Exited`. The factory starts a new process at the next
-//! `create`.
+//! and then `Exited`. Each open request fails with `DriverError::Exited`. The
+//! factory starts a new process at the next `create`.
 //!
-//! The process stops when the last [`AppServer`] handle is dropped, or with
-//! [`AppServer::stop`]: close stdin, wait, then `ChildControl::stop`.
+//! The process stops when the last [`AppServer`] handle is dropped: close
+//! stdin, wait, then `ChildControl::stop`.
 //!
 //! Logging: method names, request IDs and counts only. A line, a result, a
 //! parameter or a stderr line is never logged above trace level. A line can
@@ -38,17 +44,17 @@
 //! configuration and the account of the user ("Never log" in
 //! `docs/drivers.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::parser::ThreadParser;
@@ -77,6 +83,28 @@ const STDERR_LINE_BYTES: usize = 64 * 1024;
 /// At most this many server names of one thread, from the start status.
 const MAX_STARTED_SERVERS: usize = 64;
 
+/// The most bytes of one `ToolCall.input` and of one `TextDelta` that go to
+/// the supervisor. The Claude driver uses the same limit for a tool input.
+pub const MAX_TOOL_INPUT_BYTES: usize = 1024 * 1024;
+
+/// The most bytes of one `Error.message`. The Claude driver uses the same
+/// limit for the texts that it cuts.
+pub const MAX_TEXT_BYTES: usize = 8 * 1024;
+
+/// The mark at the place of a cut. The Claude driver uses the same text.
+pub const CUT_MARK: &str = "…[cut: larger than the limit of the driver]";
+
+/// The most notifications of threads with no member that the reader keeps
+/// while a `thread/start` is open, and the most bytes of one of them.
+const MAX_EARLY_NOTIFICATIONS: usize = 256;
+const MAX_EARLY_BYTES: usize = 64 * 1024;
+
+/// The most Codex turns that wait for an interrupt after their driver left.
+const MAX_ORPHAN_TURNS: usize = 64;
+
+/// The most `turn/start` requests whose call ended before their result.
+const MAX_LATE_TURNS: usize = 64;
+
 /// The limits of the Codex driver. The defaults are for the app. Tests make
 /// them short.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +122,10 @@ pub struct CodexOptions {
     /// The longest stdout line that the reader keeps. A longer line is
     /// skipped.
     pub max_line_bytes: usize,
+    /// The budget of the event queue of one member, in bytes of events.
+    pub queue_bytes: usize,
+    /// The budget of the event queue of one member, in events.
+    pub queue_events: usize,
 }
 
 impl Default for CodexOptions {
@@ -104,14 +136,23 @@ impl Default for CodexOptions {
             stop_grace: QUIT_GRACE,
             credential_timeout: Duration::from_secs(10),
             max_line_bytes: MAX_LINE_BYTES,
+            queue_bytes: 8 * 1024 * 1024,
+            queue_events: 4096,
         }
     }
 }
 
-/// Counts the tasks that the factory and its servers started. A test reads
-/// it to prove that no task leaks.
+/// Counts the tasks that the factory and its servers started, and keeps the
+/// largest size of a member queue. Tests read them.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TaskCounter(Arc<AtomicUsize>);
+pub(crate) struct TaskCounter(Arc<Counters>);
+
+#[derive(Debug, Default)]
+struct Counters {
+    tasks: AtomicUsize,
+    queue_bytes: AtomicUsize,
+    queue_events: AtomicUsize,
+}
 
 impl TaskCounter {
     /// Spawns `future` on the current runtime. The count goes down when the
@@ -120,7 +161,7 @@ impl TaskCounter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.tasks.fetch_add(1, Ordering::SeqCst);
         let guard = TaskGuard(Arc::clone(&self.0));
         tokio::spawn(async move {
             let _guard = guard;
@@ -130,47 +171,33 @@ impl TaskCounter {
 
     /// The tasks that did not end.
     pub(crate) fn live(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.0.tasks.load(Ordering::SeqCst)
+    }
+
+    /// The largest size of one member queue so far: bytes and events.
+    pub(crate) fn queue_high_water(&self) -> (usize, usize) {
+        (
+            self.0.queue_bytes.load(Ordering::SeqCst),
+            self.0.queue_events.load(Ordering::SeqCst),
+        )
+    }
+
+    fn note_queue(&self, bytes: usize, events: usize) {
+        self.0.queue_bytes.fetch_max(bytes, Ordering::SeqCst);
+        self.0.queue_events.fetch_max(events, Ordering::SeqCst);
     }
 }
 
-struct TaskGuard(Arc<AtomicUsize>);
+struct TaskGuard(Arc<Counters>);
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.tasks.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// The key of one driver on the server.
 pub(crate) type MemberKey = u64;
-
-/// A started turn of a member at the time that its driver stops.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunningTurn {
-    pub thread: SessionId,
-    /// `turn.id` of Codex.
-    pub vendor_turn: String,
-}
-
-/// What a driver holds of its member on the server.
-pub(crate) struct MemberHandle {
-    pub key: MemberKey,
-    forwarder: Option<JoinHandle<()>>,
-    /// `true`: the driver is shut down or dropped. The forwarder checks it and
-    /// sends in one step under this lock (design 2.2).
-    closed: Arc<Mutex<bool>>,
-}
-
-impl MemberHandle {
-    /// No event goes to the supervisor after this returns.
-    pub(crate) fn close(&mut self) -> Option<JoinHandle<()>> {
-        *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        let forwarder = self.forwarder.take()?;
-        forwarder.abort();
-        Some(forwarder)
-    }
-}
 
 /// One item of the queue of a member.
 enum Forward {
@@ -179,9 +206,396 @@ enum Forward {
     Flush(oneshot::Sender<()>),
 }
 
+/// The overflow of one episode: from the first event over the budget to the
+/// next lifecycle event.
+#[derive(Default)]
+struct Overflow {
+    active: bool,
+    dropped: u64,
+    joined: u64,
+    joined_bytes: usize,
+    /// The newest `Usage` of the episode.
+    usage: Option<DriverEvent>,
+}
+
+struct QueueState {
+    items: VecDeque<(Forward, usize)>,
+    /// The bytes of `items` and of the event that the forwarder holds.
+    bytes: usize,
+    in_flight: usize,
+    overflow: Overflow,
+    /// No more items: the forwarder ends when `items` is empty.
+    ended: bool,
+}
+
+/// The event queue of one member, with its budget (design 2.2).
+pub(crate) struct EventQueue {
+    state: Mutex<QueueState>,
+    ready: Notify,
+    /// `true`: the driver is shut down or dropped. The forwarder checks it
+    /// and sends in one step under this lock.
+    closed: Mutex<bool>,
+    budget_bytes: usize,
+    budget_events: usize,
+    counters: TaskCounter,
+}
+
+impl EventQueue {
+    fn new(options: &CodexOptions, counters: TaskCounter) -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                items: VecDeque::new(),
+                bytes: 0,
+                in_flight: 0,
+                overflow: Overflow::default(),
+                ended: false,
+            }),
+            ready: Notify::new(),
+            closed: Mutex::new(false),
+            budget_bytes: options.queue_bytes,
+            budget_events: options.queue_events,
+            counters,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The most text that one overflow episode joins into the queue.
+    fn join_cap(&self) -> usize {
+        self.budget_bytes / 4
+    }
+
+    /// Puts one event in the queue under the budget rule. Returns `true` when
+    /// this event starts an overflow episode.
+    fn push(&self, event: DriverEvent) -> bool {
+        let size = event_size(&event);
+        let mut queue = self.lock();
+        if queue.ended {
+            return false;
+        }
+        if is_lifecycle(&event) {
+            if queue.overflow.active {
+                let overflow = std::mem::take(&mut queue.overflow);
+                let marker = DriverEvent::Error {
+                    message: format!(
+                        "the supervisor read the events too slowly: {} events were dropped \
+                         and {} text parts were joined",
+                        overflow.dropped, overflow.joined
+                    ),
+                    kind: ErrorKind::Other,
+                    recoverable: true,
+                };
+                let marker_size = event_size(&marker);
+                Self::append(&mut queue, Forward::Event(marker), marker_size);
+                if let Some(usage) = overflow.usage {
+                    let usage_size = event_size(&usage);
+                    Self::append(&mut queue, Forward::Event(usage), usage_size);
+                }
+            }
+            Self::append(&mut queue, Forward::Event(event), size);
+            self.after_push(&queue);
+            return false;
+        }
+        let over =
+            queue.bytes + size > self.budget_bytes || queue.items.len() + 1 > self.budget_events;
+        if !over {
+            Self::append(&mut queue, Forward::Event(event), size);
+            self.after_push(&queue);
+            return false;
+        }
+        let first = !queue.overflow.active;
+        queue.overflow.active = true;
+        match event {
+            DriverEvent::TextDelta { text } => {
+                let cap = self.join_cap();
+                let joined_bytes = queue.overflow.joined_bytes;
+                let joined = match queue.items.back_mut() {
+                    Some((Forward::Event(DriverEvent::TextDelta { text: last }), last_size))
+                        if joined_bytes + text.len() <= cap =>
+                    {
+                        last.push_str(&text);
+                        *last_size += text.len();
+                        true
+                    }
+                    _ => false,
+                };
+                if joined {
+                    queue.bytes += text.len();
+                    queue.overflow.joined += 1;
+                    queue.overflow.joined_bytes += text.len();
+                    self.counters.note_queue(queue.bytes, queue.items.len());
+                } else {
+                    queue.overflow.dropped += 1;
+                }
+            }
+            usage @ DriverEvent::Usage { .. } => {
+                if queue.overflow.usage.replace(usage).is_some() {
+                    queue.overflow.dropped += 1;
+                }
+            }
+            _ => queue.overflow.dropped += 1,
+        }
+        first
+    }
+
+    fn append(queue: &mut QueueState, item: Forward, size: usize) {
+        queue.bytes += size;
+        queue.items.push_back((item, size));
+    }
+
+    fn after_push(&self, queue: &QueueState) {
+        self.counters.note_queue(queue.bytes, queue.items.len());
+        self.ready.notify_one();
+    }
+
+    fn push_flush(&self, done: oneshot::Sender<()>) {
+        let mut queue = self.lock();
+        if queue.ended {
+            return;
+        }
+        Self::append(&mut queue, Forward::Flush(done), 0);
+        self.ready.notify_one();
+    }
+
+    /// No more items. With `clear`, the items that wait are dropped too.
+    fn end(&self, clear: bool) {
+        let mut queue = self.lock();
+        queue.ended = true;
+        if clear {
+            queue.items.clear();
+            queue.bytes = queue.in_flight;
+        }
+        drop(queue);
+        self.ready.notify_one();
+    }
+
+    fn set_closed(&self) {
+        *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
+/// What a driver holds of its member on the server.
+pub(crate) struct MemberHandle {
+    pub key: MemberKey,
+    forwarder: Option<JoinHandle<()>>,
+    queue: Arc<EventQueue>,
+}
+
+impl MemberHandle {
+    /// No event goes to the supervisor after this returns. It aborts the
+    /// forwarder, also one that waits for room in a full channel.
+    pub(crate) fn close(&mut self) -> Option<JoinHandle<()>> {
+        self.queue.set_closed();
+        self.queue.end(true);
+        let forwarder = self.forwarder.take()?;
+        forwarder.abort();
+        Some(forwarder)
+    }
+}
+
+/// Moves the events of one member to the event channel of its supervisor.
+/// It reserves the capacity first, with no lock held, and then checks
+/// `closed` and sends in one step under its lock: no event goes out after
+/// [`MemberHandle::close`] returns.
+async fn forward(queue: Arc<EventQueue>, events: mpsc::Sender<DriverEvent>) {
+    let mut open = true;
+    loop {
+        let item = {
+            let mut state = queue.lock();
+            match state.items.pop_front() {
+                Some((item, size)) => {
+                    state.in_flight = size;
+                    Some(item)
+                }
+                None if state.ended => return,
+                None => None,
+            }
+        };
+        let Some(item) = item else {
+            // `notify_one` keeps a permit: a push after the check wakes it.
+            queue.ready.notified().await;
+            continue;
+        };
+        match item {
+            Forward::Event(event) => {
+                if open {
+                    match events.reserve().await {
+                        Ok(permit) => {
+                            let closed =
+                                queue.closed.lock().unwrap_or_else(PoisonError::into_inner);
+                            if *closed {
+                                return;
+                            }
+                            permit.send(event);
+                        }
+                        Err(_) => {
+                            open = false;
+                            tracing::debug!("the supervisor closed the event channel");
+                        }
+                    }
+                }
+            }
+            Forward::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+        let mut state = queue.lock();
+        state.bytes = state.bytes.saturating_sub(state.in_flight);
+        state.in_flight = 0;
+    }
+}
+
+/// The lifecycle events always go in the queue (design 2.2).
+fn is_lifecycle(event: &DriverEvent) -> bool {
+    match event {
+        DriverEvent::SessionReady { .. }
+        | DriverEvent::TurnStarted { .. }
+        | DriverEvent::TurnCompleted { .. }
+        | DriverEvent::Compacted { .. }
+        | DriverEvent::PermissionRequest { .. }
+        | DriverEvent::PermissionClosed { .. }
+        | DriverEvent::Exited { .. } => true,
+        DriverEvent::Error {
+            kind, recoverable, ..
+        } => !recoverable || *kind == ErrorKind::LoginNeeded,
+        DriverEvent::TextDelta { .. }
+        | DriverEvent::ToolCall { .. }
+        | DriverEvent::ToolResult { .. }
+        | DriverEvent::Usage { .. } => false,
+    }
+}
+
+/// An estimate of the memory of one event, for the budget.
+fn event_size(event: &DriverEvent) -> usize {
+    const BASE: usize = 64;
+    BASE + match event {
+        DriverEvent::TextDelta { text } => text.len(),
+        DriverEvent::ToolCall { id, name, input } => id.len() + name.len() + value_size(input),
+        DriverEvent::ToolResult { id, summary, .. } => id.len() + summary.len(),
+        DriverEvent::PermissionRequest { tool, input, .. } => tool.len() + value_size(input),
+        DriverEvent::TurnCompleted { inputs, .. } => inputs.len() * 40,
+        DriverEvent::Error { message, .. } => message.len(),
+        _ => 0,
+    }
+}
+
+/// An estimate of the memory of a JSON value: the bytes of its strings and
+/// keys, and 8 for each other value.
+fn value_size(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 8,
+        Value::Array(items) => 8 + items.iter().map(value_size).sum::<usize>(),
+        Value::Object(members) => {
+            8 + members
+                .iter()
+                .map(|(key, value)| key.len() + value_size(value))
+                .sum::<usize>()
+        }
+        _ => 8,
+    }
+}
+
+/// Cuts `text` to at most `limit` bytes plus [`CUT_MARK`], at a character
+/// boundary.
+pub(crate) fn cut_text(text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = String::with_capacity(end + CUT_MARK.len());
+    cut.push_str(&text[..end]);
+    cut.push_str(CUT_MARK);
+    cut
+}
+
+/// Bounds a JSON value to about `limit` bytes. A string that does not fit is
+/// cut with [`CUT_MARK`]. The members and items after the budget are replaced
+/// by one [`CUT_MARK`].
+pub(crate) fn bound_value(value: Value, limit: usize) -> Value {
+    if value_size(&value) <= limit {
+        return value;
+    }
+    let mut budget = limit;
+    bound(value, &mut budget)
+}
+
+fn bound(value: Value, budget: &mut usize) -> Value {
+    match value {
+        Value::String(text) => {
+            let cost = text.len() + 8;
+            if cost <= *budget {
+                *budget -= cost;
+                Value::String(text)
+            } else {
+                let keep = budget.saturating_sub(8);
+                *budget = 0;
+                Value::String(cut_text(text, keep))
+            }
+        }
+        Value::Array(items) => {
+            *budget = budget.saturating_sub(8);
+            let mut kept = Vec::new();
+            for item in items {
+                if *budget == 0 {
+                    kept.push(Value::from(CUT_MARK));
+                    break;
+                }
+                kept.push(bound(item, budget));
+            }
+            Value::Array(kept)
+        }
+        Value::Object(members) => {
+            *budget = budget.saturating_sub(8);
+            let mut kept = Map::new();
+            for (key, item) in members {
+                if *budget <= key.len() {
+                    kept.insert(CUT_MARK.to_owned(), Value::Bool(true));
+                    break;
+                }
+                *budget -= key.len();
+                kept.insert(key, bound(item, budget));
+            }
+            Value::Object(kept)
+        }
+        other => {
+            *budget = budget.saturating_sub(8);
+            other
+        }
+    }
+}
+
+/// Cuts the large parts of one event at the driver boundary.
+fn bound_event(event: DriverEvent) -> DriverEvent {
+    match event {
+        DriverEvent::ToolCall { id, name, input } => DriverEvent::ToolCall {
+            id,
+            name,
+            input: bound_value(input, MAX_TOOL_INPUT_BYTES),
+        },
+        DriverEvent::Error {
+            message,
+            kind,
+            recoverable,
+        } => DriverEvent::Error {
+            message: cut_text(message, MAX_TEXT_BYTES),
+            kind,
+            recoverable,
+        },
+        DriverEvent::TextDelta { text } => DriverEvent::TextDelta {
+            text: cut_text(text, MAX_TOOL_INPUT_BYTES),
+        },
+        other => other,
+    }
+}
+
 /// One driver on the server.
 struct Member {
-    queue: mpsc::UnboundedSender<Forward>,
+    queue: Arc<EventQueue>,
     thread: Option<SessionId>,
     parser: ThreadParser,
     /// `Some` while the thread opens: the events wait for `SessionReady`.
@@ -189,6 +603,11 @@ struct Member {
     /// From the send of `turn/start` to its result. `ThreadParser::has_turn`
     /// is `false` in that window.
     turn_requested: bool,
+    /// The Codex ID of the last turn that `turn/start` gave, for an interrupt
+    /// of a turn that did not start.
+    last_vendor_turn: Option<String>,
+    /// The Codex turn that got `turn/interrupt` after an overflow.
+    overflow_interrupted: Option<String>,
     /// The last start status of the bus server of the thread.
     bus_startup: Option<McpStartup>,
     /// The names of the other servers that sent a start status.
@@ -196,13 +615,15 @@ struct Member {
 }
 
 impl Member {
-    fn new(queue: mpsc::UnboundedSender<Forward>) -> Self {
+    fn new(queue: Arc<EventQueue>) -> Self {
         Self {
             queue,
             thread: None,
             parser: ThreadParser::new(),
             held: None,
             turn_requested: false,
+            last_vendor_turn: None,
+            overflow_interrupted: None,
             bus_startup: None,
             started_servers: Vec::new(),
         }
@@ -214,24 +635,49 @@ impl Member {
         self.held = None;
         self.parser = ThreadParser::new();
         self.turn_requested = false;
+        self.last_vendor_turn = None;
+        self.overflow_interrupted = None;
         self.bus_startup = None;
         self.started_servers.clear();
     }
 
-    fn deliver(&mut self, event: DriverEvent) {
-        match &mut self.held {
-            Some(held) => held.push(event),
-            None => {
-                // An error: the driver is gone, and nobody reads the events.
-                let _ = self.queue.send(Forward::Event(event));
-            }
+    /// Delivers one event. Returns the Codex turn to interrupt when this
+    /// event starts an overflow episode.
+    fn deliver(&mut self, event: DriverEvent) -> Option<(SessionId, String)> {
+        let event = bound_event(event);
+        if let Some(held) = &mut self.held {
+            held.push(event);
+            return None;
         }
+        if !self.queue.push(event) {
+            return None;
+        }
+        tracing::debug!("a Codex member queue is over its budget");
+        let vendor = self.parser.active_vendor_turn()?.to_owned();
+        if self.overflow_interrupted.as_deref() == Some(vendor.as_str()) {
+            return None;
+        }
+        self.overflow_interrupted = Some(vendor.clone());
+        Some((self.thread.clone()?, vendor))
     }
 
     /// `true`: a turn of the thread did not end. A second `turn/start` would
     /// steer it (#10).
     fn has_turn(&self) -> bool {
         self.turn_requested || self.parser.has_turn()
+    }
+
+    /// The Codex turn of the thread that runs or waits for `turn/started`,
+    /// when the driver leaves.
+    fn open_turn(&self) -> Option<OpenTurn> {
+        let thread = self.thread.clone()?;
+        if let Some(vendor) = self.parser.active_vendor_turn() {
+            return Some(OpenTurn::Started(thread, vendor.to_owned()));
+        }
+        if self.parser.has_turn() {
+            return Some(OpenTurn::Waiting(thread, self.last_vendor_turn.clone()?));
+        }
+        None
     }
 
     /// A start status of a server of the thread (#9). Returns `true` for a
@@ -282,17 +728,27 @@ impl Member {
     }
 }
 
+/// The turn of a driver that leaves.
+enum OpenTurn {
+    Started(SessionId, String),
+    /// The `turn/start` result came, `turn/started` did not: Codex refuses an
+    /// interrupt now (#10).
+    Waiting(SessionId, String),
+}
+
 /// What the client waits for.
 enum PendingKind {
     Call,
-    /// `thread/start` or `thread/resume`: a result binds the thread to the
-    /// member before the reader reads the next line.
+    /// `thread/start` (`start: true`) or `thread/resume`: a result binds the
+    /// thread to the member before the reader reads the next line.
     Open {
         member: MemberKey,
+        start: bool,
     },
     /// `turn/start`: the parser of the member reads the result.
     Turn {
         member: MemberKey,
+        thread: SessionId,
         input: InputId,
     },
 }
@@ -315,23 +771,82 @@ struct Pending {
     reply: oneshot::Sender<Result<Answer, Failure>>,
 }
 
+/// A `turn/start` whose call ended before its result: a time limit, or a
+/// dropped call. Its result still reaches the parser of the member, or makes
+/// an orphan turn when the member left.
+struct LateTurn {
+    member: MemberKey,
+    thread: SessionId,
+    input: InputId,
+    since: tokio::time::Instant,
+}
+
+/// One notification of a thread with no member yet.
+struct Early {
+    thread: SessionId,
+    method: String,
+    params: Value,
+}
+
 struct State {
     pending: PendingRequests<Pending>,
     members: HashMap<MemberKey, Member>,
     threads: HashMap<SessionId, MemberKey>,
     next_member: MemberKey,
     exit: Option<ExitInfo>,
+    /// The open `thread/start` requests.
+    open_starts: usize,
+    /// The notifications of threads with no member, while a start is open.
+    early: VecDeque<Early>,
+    /// Codex turns of drivers that left, that wait for `turn/started` to get
+    /// `turn/interrupt`.
+    orphans: Vec<(SessionId, String)>,
+    /// The `turn/interrupt` requests to send after the lock is free.
+    interrupts: Vec<(SessionId, String)>,
+    /// The `turn/start` requests whose call ended before their result, by
+    /// request ID. Each one stays at most `late_limit`.
+    late_turns: HashMap<u64, LateTurn>,
+    late_limit: Duration,
+    /// A start status of a bus came.
+    bus_status: bool,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(late_limit: Duration) -> Self {
         Self {
             pending: PendingRequests::new(),
             members: HashMap::new(),
             threads: HashMap::new(),
             next_member: 1,
             exit: None,
+            open_starts: 0,
+            early: VecDeque::new(),
+            orphans: Vec::new(),
+            interrupts: Vec::new(),
+            late_turns: HashMap::new(),
+            late_limit,
+            bus_status: false,
         }
+    }
+
+    /// Keeps a `turn/start` whose call ended before its result.
+    fn add_late_turn(&mut self, id: u64, member: MemberKey, thread: SessionId, input: InputId) {
+        let now = tokio::time::Instant::now();
+        let limit = self.late_limit;
+        self.late_turns
+            .retain(|_, late| now.duration_since(late.since) < limit);
+        if self.late_turns.len() >= MAX_LATE_TURNS {
+            return;
+        }
+        self.late_turns.insert(
+            id,
+            LateTurn {
+                member,
+                thread,
+                input,
+                since: now,
+            },
+        );
     }
 
     fn exit_error(&self) -> DriverError {
@@ -340,53 +855,174 @@ impl State {
         }
     }
 
-    /// Binds the thread of a `thread/start` or `thread/resume` result to the
-    /// member. Its events wait until `SessionReady`.
-    fn bind(&mut self, key: MemberKey, result: &Value) -> Result<(), Failure> {
-        // A result with no thread ID: the driver reads it and fails.
-        let Ok(thread) = opened_thread(result) else {
-            return Ok(());
-        };
-        if self
-            .threads
-            .get(&thread.id)
-            .is_some_and(|owner| *owner != key)
-        {
-            return Err(Failure::Protocol(
+    fn open_pending(&mut self, pending: Pending) -> u64 {
+        if matches!(pending.kind, PendingKind::Open { start: true, .. }) {
+            self.open_starts += 1;
+        }
+        self.pending.open(pending)
+    }
+
+    fn close_pending(&mut self, id: u64) -> Option<Pending> {
+        let pending = self.pending.close(id)?;
+        if matches!(pending.kind, PendingKind::Open { start: true, .. }) {
+            self.open_starts = self.open_starts.saturating_sub(1);
+        }
+        Some(pending)
+    }
+
+    /// With no open start, no notification of an unknown thread waits.
+    fn trim_early(&mut self) {
+        if self.open_starts == 0 {
+            self.early.clear();
+        }
+    }
+
+    /// Binds a thread to a member. Its events wait until `SessionReady`.
+    fn bind_thread(&mut self, key: MemberKey, thread: &SessionId) -> Result<(), DriverError> {
+        if self.threads.get(thread).is_some_and(|owner| *owner != key) {
+            return Err(DriverError::Protocol(
                 "the thread is open in another member of the process".into(),
             ));
         }
         let Some(member) = self.members.get_mut(&key) else {
-            return Ok(());
+            return Err(DriverError::Protocol("the driver is shut down".into()));
         };
         if let Some(old) = member.thread.take() {
             self.threads.remove(&old);
         }
         member.reset_thread();
-        member.thread = Some(thread.id.clone());
+        member.thread = Some(thread.clone());
         member.held = Some(Vec::new());
-        self.threads.insert(thread.id, key);
+        self.threads.insert(thread.clone(), key);
+        Ok(())
+    }
+
+    /// The result of `thread/start` or `thread/resume`. A start binds the new
+    /// thread and routes its early notifications. A resume was bound before
+    /// the request.
+    fn opened(&mut self, key: MemberKey, start: bool, result: &Value) -> Result<(), Failure> {
+        // A result with no thread ID: the driver reads it and fails.
+        let Ok(thread) = opened_thread(result) else {
+            return Ok(());
+        };
+        if !start {
+            return Ok(());
+        }
+        if !self.members.contains_key(&key) {
+            return Ok(());
+        }
+        self.bind_thread(key, &thread.id)
+            .map_err(|error| Failure::Protocol(error.to_string()))?;
+        let (early, rest): (VecDeque<Early>, VecDeque<Early>) = std::mem::take(&mut self.early)
+            .into_iter()
+            .partition(|early| early.thread == thread.id);
+        self.early = rest;
+        for early in early {
+            self.route(key, &early.method, &early.params);
+        }
         Ok(())
     }
 
     fn turn_result(
         &mut self,
         key: MemberKey,
+        thread: SessionId,
         input: &InputId,
         result: Result<Value, RpcError>,
     ) -> Result<Answer, Failure> {
+        let vendor = result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("turn"))
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let Some(member) = self.members.get_mut(&key) else {
+            // The driver left while the request ran: interrupt the turn when
+            // it starts.
+            if let Some(vendor) = vendor {
+                self.add_orphan(thread, vendor);
+            }
             return Err(Failure::Protocol("the driver is shut down".into()));
         };
         member.turn_requested = false;
         match result {
             Err(error) => Err(Failure::Rpc(error)),
             // A result that names a turn that already ended is an error.
-            Ok(value) => member
-                .parser
-                .on_turn_start_result(input, &value)
-                .map(Answer::Turn)
-                .map_err(|error| Failure::Protocol(error.to_string())),
+            Ok(value) => {
+                member.last_vendor_turn = vendor;
+                member
+                    .parser
+                    .on_turn_start_result(input, &value)
+                    .map(Answer::Turn)
+                    .map_err(|error| Failure::Protocol(error.to_string()))
+            }
+        }
+    }
+
+    fn add_orphan(&mut self, thread: SessionId, vendor: String) {
+        if self.orphans.len() >= MAX_ORPHAN_TURNS {
+            self.orphans.remove(0);
+        }
+        self.orphans.push((thread, vendor));
+    }
+
+    /// The turn of a driver that leaves: interrupt it now, or when it starts.
+    fn leave_turn(&mut self, turn: OpenTurn) {
+        match turn {
+            OpenTurn::Started(thread, vendor) => self.interrupts.push((thread, vendor)),
+            OpenTurn::Waiting(thread, vendor) => self.add_orphan(thread, vendor),
+        }
+    }
+
+    /// Routes one notification of a bound thread to its member.
+    fn route(&mut self, key: MemberKey, method: &str, params: &Value) {
+        let Some(member) = self.members.get_mut(&key) else {
+            return;
+        };
+        if method == protocol::MCP_STARTUP_STATUS_UPDATED && member.note_server(params) {
+            self.bus_status = true;
+        }
+        let mut interrupts = Vec::new();
+        match member.parser.on_notification(method, params) {
+            Ok(events) => {
+                for event in events {
+                    interrupts.extend(member.deliver(event));
+                }
+            }
+            Err(error) => member.on_parse_error(method, &error),
+        }
+        self.interrupts.extend(interrupts);
+    }
+
+    /// A `turn/started` or `turn/completed` of a turn whose driver left.
+    fn check_orphans(&mut self, thread: &SessionId, method: &str, params: &Value) {
+        if self.orphans.is_empty() {
+            return;
+        }
+        let Some(vendor) = params
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let Some(index) = self
+            .orphans
+            .iter()
+            .position(|(orphan, turn)| orphan == thread && turn == vendor)
+        else {
+            return;
+        };
+        match method {
+            "turn/started" => {
+                let orphan = self.orphans.remove(index);
+                self.interrupts.push(orphan);
+            }
+            "turn/completed" => {
+                self.orphans.remove(index);
+            }
+            _ => {}
         }
     }
 }
@@ -456,7 +1092,7 @@ impl Shared {
             if state.exit.is_some() {
                 return Err(state.exit_error());
             }
-            state.pending.open(Pending { kind, reply })
+            state.open_pending(Pending { kind, reply })
         };
         // Closes the request when the call ends or its future is dropped.
         let _open = OpenRequest { shared: self, id };
@@ -477,7 +1113,49 @@ impl Shared {
         }
     }
 
-    fn handle_line(&self, line: &str) {
+    /// Sends a request and does not wait for its answer. The open request
+    /// closes at the answer, at the request limit, or when the process ends.
+    fn send_detached(self: &Arc<Self>, method: &'static str, params: Value) {
+        let (reply, _answer) = oneshot::channel();
+        let id = {
+            let mut state = self.lock();
+            if state.exit.is_some() {
+                return;
+            }
+            state.open_pending(Pending {
+                kind: PendingKind::Call,
+                reply,
+            })
+        };
+        if !self.write(protocol::request(id, method, params)) {
+            self.lock().close_pending(id);
+            return;
+        }
+        tracing::debug!(method, id, "Codex request sent with no wait");
+        let weak: Weak<Self> = Arc::downgrade(self);
+        let mut exited = self.exited.subscribe();
+        let limit = self.options.request_timeout;
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(limit) => {}
+                _ = exited.wait_for(Option::is_some) => {}
+            }
+            if let Some(shared) = weak.upgrade() {
+                shared.lock().close_pending(id);
+            }
+        });
+    }
+
+    /// Sends each `turn/interrupt` that the state collected.
+    fn send_interrupts(self: &Arc<Self>) {
+        let interrupts = std::mem::take(&mut self.lock().interrupts);
+        for (thread, vendor) in interrupts {
+            let params = json!({ "threadId": thread.as_str(), "turnId": vendor });
+            self.send_detached(TURN_INTERRUPT, params);
+        }
+    }
+
+    fn handle_line(self: &Arc<Self>, line: &str) {
         match protocol::parse_line(line) {
             Ok(Incoming::Response { id, result }) => self.on_response(id, result),
             Ok(Incoming::Notification { method, params }) => {
@@ -488,23 +1166,42 @@ impl Shared {
                 tracing::debug!(%error, "Codex sent a line that is not a message; it is skipped");
             }
         }
+        self.send_interrupts();
     }
 
     fn on_response(&self, id: u64, result: Result<Value, RpcError>) {
         let mut state = self.lock();
-        let Some(Pending { kind, reply }) = state.pending.close(id) else {
+        let Some(Pending { kind, reply }) = state.close_pending(id) else {
+            if let Some(late) = state.late_turns.remove(&id) {
+                // Nobody waits for it, but the turn runs in Codex.
+                let _ = state.turn_result(late.member, late.thread, &late.input, result);
+                drop(state);
+                return;
+            }
             tracing::debug!(id, "a Codex response with no open request");
             return;
         };
         let answer = match kind {
             PendingKind::Call => result.map(Answer::Value).map_err(Failure::Rpc),
-            PendingKind::Open { member } => match result {
-                Ok(value) => state.bind(member, &value).map(|()| Answer::Value(value)),
+            PendingKind::Open { member, start } => match result {
+                Ok(value) => state
+                    .opened(member, start, &value)
+                    .map(|()| Answer::Value(value)),
                 Err(error) => Err(Failure::Rpc(error)),
             },
-            PendingKind::Turn { member, input } => state.turn_result(member, &input, result),
+            PendingKind::Turn {
+                member,
+                thread,
+                input,
+            } => state.turn_result(member, thread, &input, result),
         };
+        state.trim_early();
+        let bus_status = std::mem::take(&mut state.bus_status);
         drop(state);
+        if bus_status {
+            self.startup
+                .send_modify(|count| *count = count.wrapping_add(1));
+        }
         // The caller can be gone: a time limit, or a dropped call.
         let _ = reply.send(answer);
     }
@@ -518,28 +1215,31 @@ impl Shared {
             return;
         };
         let mut state = self.lock();
-        let Some(member) = state
-            .threads
-            .get(&thread)
-            .copied()
-            .and_then(|key| state.members.get_mut(&key))
-        else {
-            tracing::debug!(
-                method = short(method),
-                "a Codex notification of a thread with no member"
-            );
-            return;
-        };
-        let bus_status =
-            method == protocol::MCP_STARTUP_STATUS_UPDATED && member.note_server(params);
-        match member.parser.on_notification(method, params) {
-            Ok(events) => {
-                for event in events {
-                    member.deliver(event);
+        state.check_orphans(&thread, method, params);
+        match state.threads.get(&thread).copied() {
+            Some(key) => state.route(key, method, params),
+            None if state.open_starts > 0 => {
+                // It can belong to the thread of an open `thread/start`.
+                if state.early.len() < MAX_EARLY_NOTIFICATIONS
+                    && value_size(params) <= MAX_EARLY_BYTES
+                {
+                    state.early.push_back(Early {
+                        thread,
+                        method: method.to_owned(),
+                        params: params.clone(),
+                    });
+                } else {
+                    tracing::debug!("too many Codex notifications of unknown threads");
                 }
             }
-            Err(error) => member.on_parse_error(method, &error),
+            None => {
+                tracing::debug!(
+                    method = short(method),
+                    "a Codex notification of a thread with no member"
+                );
+            }
         }
+        let bus_status = std::mem::take(&mut state.bus_status);
         drop(state);
         if bus_status {
             self.startup
@@ -569,6 +1269,11 @@ impl Shared {
         for (_, pending) in state.pending.drain() {
             let _ = pending.reply.send(Err(Failure::Exited(info.code)));
         }
+        state.open_starts = 0;
+        state.early.clear();
+        state.orphans.clear();
+        state.interrupts.clear();
+        state.late_turns.clear();
         let mut members: Vec<(MemberKey, Member)> = state.members.drain().collect();
         state.threads.clear();
         drop(state);
@@ -583,6 +1288,7 @@ impl Shared {
                 member.deliver(event);
             }
             member.deliver(DriverEvent::Exited { code: info.code });
+            member.queue.end(false);
         }
         self.exited.send_replace(Some(info));
     }
@@ -597,7 +1303,19 @@ struct OpenRequest<'a> {
 
 impl Drop for OpenRequest<'_> {
     fn drop(&mut self) {
-        self.shared.lock().pending.close(self.id);
+        let mut state = self.shared.lock();
+        if let Some(pending) = state.close_pending(self.id)
+            && let PendingKind::Turn {
+                member,
+                thread,
+                input,
+            } = pending.kind
+        {
+            // The call ended with no result: a time limit, or a dropped
+            // call. The turn can still start in Codex.
+            state.add_late_turn(self.id, member, thread, input);
+        }
+        state.trim_early();
     }
 }
 
@@ -626,7 +1344,7 @@ impl AppServer {
         let pid = control.pid();
         let (writer, lines) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::new()),
+            state: Mutex::new(State::new(options.request_timeout)),
             writer,
             stop: watch::Sender::new(false),
             exited: watch::Sender::new(None),
@@ -686,7 +1404,10 @@ impl AppServer {
         &self,
         events: mpsc::Sender<DriverEvent>,
     ) -> DriverResult<MemberHandle> {
-        let (queue, receiver) = mpsc::unbounded_channel();
+        let queue = Arc::new(EventQueue::new(
+            &self.shared.options,
+            self.shared.tasks.clone(),
+        ));
         let key = {
             let mut state = self.shared.lock();
             if state.exit.is_some() {
@@ -694,33 +1415,60 @@ impl AppServer {
             }
             let key = state.next_member;
             state.next_member += 1;
-            state.members.insert(key, Member::new(queue));
+            state.members.insert(key, Member::new(Arc::clone(&queue)));
             key
         };
-        let closed = Arc::new(Mutex::new(false));
-        let forwarder = self
-            .shared
-            .tasks
-            .spawn(forward(receiver, events, Arc::clone(&closed)));
+        let forwarder = self.shared.tasks.spawn(forward(Arc::clone(&queue), events));
         Ok(MemberHandle {
             key,
             forwarder: Some(forwarder),
-            closed,
+            queue,
         })
     }
 
-    /// Removes a driver. Its thread gets no more events. Returns its started
-    /// turn, if one runs.
-    pub(crate) fn remove_member(&self, key: MemberKey) -> Option<RunningTurn> {
+    /// Removes a driver. Its thread gets no more events. A turn of the thread
+    /// gets `turn/interrupt`: at once when it runs, at its `turn/started`
+    /// when it waits, and at its `turn/start` result when that result did not
+    /// come. A dropped driver thus leaves no turn running in Codex.
+    pub(crate) fn remove_member(&self, key: MemberKey) {
         let mut state = self.shared.lock();
-        let member = state.members.remove(&key)?;
-        let thread = member.thread?;
-        state.threads.remove(&thread);
-        let vendor_turn = member.parser.active_vendor_turn()?.to_owned();
-        Some(RunningTurn {
-            thread,
-            vendor_turn,
-        })
+        let Some(member) = state.members.remove(&key) else {
+            return;
+        };
+        member.queue.end(true);
+        if let Some(thread) = &member.thread {
+            state.threads.remove(thread);
+        }
+        if let Some(turn) = member.open_turn() {
+            state.leave_turn(turn);
+        }
+        drop(state);
+        self.shared.send_interrupts();
+    }
+
+    /// Forgets the thread of a driver, for example after a failed start
+    /// check. Its events that wait are dropped.
+    pub(crate) fn close_thread(&self, key: MemberKey) {
+        let mut state = self.shared.lock();
+        let thread = state.members.get_mut(&key).and_then(|member| {
+            let thread = member.thread.take();
+            member.reset_thread();
+            thread
+        });
+        if let Some(thread) = thread {
+            state.threads.remove(&thread);
+        }
+    }
+
+    /// The servers other than the bus that sent a start status on the thread
+    /// of a driver.
+    pub(crate) fn started_servers(&self, key: MemberKey) -> Vec<String> {
+        self.shared
+            .lock()
+            .members
+            .get(&key)
+            .map(|member| member.started_servers.clone())
+            .unwrap_or_default()
     }
 
     /// Waits until the bus server of the thread of a driver sent the start
@@ -754,31 +1502,6 @@ impl AppServer {
         }
     }
 
-    /// Forgets the thread of a driver, for example after a failed start
-    /// check. Its events that wait are dropped.
-    pub(crate) fn close_thread(&self, key: MemberKey) {
-        let mut state = self.shared.lock();
-        let thread = state.members.get_mut(&key).and_then(|member| {
-            let thread = member.thread.take();
-            member.reset_thread();
-            thread
-        });
-        if let Some(thread) = thread {
-            state.threads.remove(&thread);
-        }
-    }
-
-    /// The servers other than the bus that sent a start status on the thread
-    /// of a driver.
-    pub(crate) fn started_servers(&self, key: MemberKey) -> Vec<String> {
-        self.shared
-            .lock()
-            .members
-            .get(&key)
-            .map(|member| member.started_servers.clone())
-            .unwrap_or_default()
-    }
-
     /// Sends `ready` (the `SessionReady` event) and then the events of the
     /// thread that waited. The receiver gets its answer when the supervisor
     /// has each of these events.
@@ -796,11 +1519,15 @@ impl AppServer {
         };
         let held = member.held.take().unwrap_or_default();
         member.deliver(ready);
+        let mut interrupts = Vec::new();
         for event in held {
-            member.deliver(event);
+            interrupts.extend(member.deliver(event));
         }
         let (done, flushed) = oneshot::channel();
-        let _ = member.queue.send(Forward::Flush(done));
+        member.queue.push_flush(done);
+        state.interrupts.extend(interrupts);
+        drop(state);
+        self.shared.send_interrupts();
         Ok(flushed)
     }
 
@@ -818,20 +1545,27 @@ impl AppServer {
         )
     }
 
-    /// `thread/start` or `thread/resume`. A result binds the thread to the
-    /// driver `key`.
+    /// `thread/start` (`resume` is `None`) or `thread/resume`. A resume binds
+    /// its thread to the driver before the request, because Codex sends the
+    /// first notifications of the thread before the result (recording
+    /// `app-server-resume`). A start binds at the result and gets the
+    /// notifications that came before it.
     pub(crate) async fn open_thread(
         &self,
         key: MemberKey,
         method: &'static str,
         params: Value,
+        resume: Option<&SessionId>,
         limit: Duration,
     ) -> DriverResult<Result<Value, RpcError>> {
-        plain(
-            self.shared
-                .request(method, params, PendingKind::Open { member: key }, limit)
-                .await?,
-        )
+        if let Some(thread) = resume {
+            self.shared.lock().bind_thread(key, thread)?;
+        }
+        let kind = PendingKind::Open {
+            member: key,
+            start: resume.is_none(),
+        };
+        plain(self.shared.request(method, params, kind, limit).await?)
     }
 
     /// `turn/start` for the driver `key`. Returns `TurnRunning` with no
@@ -844,7 +1578,7 @@ impl AppServer {
         params: Value,
         limit: Duration,
     ) -> DriverResult<Result<TurnId, RpcError>> {
-        {
+        let thread = {
             let mut state = self.shared.lock();
             if state.exit.is_some() {
                 return Err(state.exit_error());
@@ -852,16 +1586,21 @@ impl AppServer {
             let Some(member) = state.members.get_mut(&key) else {
                 return Err(DriverError::Protocol("the driver is shut down".into()));
             };
-            if member.thread.is_none() || member.held.is_some() {
+            let Some(thread) = member.thread.clone() else {
+                return Err(DriverError::NoSession);
+            };
+            if member.held.is_some() {
                 return Err(DriverError::NoSession);
             }
             if member.has_turn() {
                 return Err(DriverError::TurnRunning);
             }
             member.turn_requested = true;
-        }
+            thread
+        };
         let kind = PendingKind::Turn {
             member: key,
+            thread,
             input: input.clone(),
         };
         let result = self
@@ -883,43 +1622,24 @@ impl AppServer {
         }
     }
 
-    /// Sends `turn/interrupt` for a turn and does not wait for the answer.
-    pub(crate) fn interrupt_detached(&self, turn: &RunningTurn) {
-        let (reply, _answer) = oneshot::channel();
-        let id = {
-            let mut state = self.shared.lock();
-            if state.exit.is_some() {
-                return;
-            }
-            state.pending.open(Pending {
-                kind: PendingKind::Call,
-                reply,
-            })
-        };
-        let params = json!({ "threadId": turn.thread.as_str(), "turnId": turn.vendor_turn });
-        if self
-            .shared
-            .write(protocol::request(id, TURN_INTERRUPT, params))
-        {
-            // The answer finds no waiting caller: the reader drops it.
-            tracing::debug!(id, "Codex turn/interrupt sent for a driver that stops");
-        } else {
-            self.shared.lock().pending.close(id);
+    /// Drops this handle. When it was the last handle, the process stops,
+    /// and this call waits until the process ended, at most a limit. Two
+    /// drivers that release at the same time: the one whose drop is the last
+    /// one sees the stop and waits.
+    pub(crate) async fn release(server: Arc<Self>) {
+        let shared = Arc::clone(&server.shared);
+        drop(server);
+        if !*shared.stop.borrow() {
+            return;
         }
-    }
-
-    /// Stops the process: close stdin, wait, then `ChildControl::stop`.
-    /// Returns when the process ended, or after a limit.
-    pub(crate) async fn stop(self) {
-        self.shared.stop.send_replace(true);
-        let mut exited = self.shared.exited.subscribe();
-        let grace = self.shared.options.stop_grace;
+        let mut exited = shared.exited.subscribe();
+        let grace = shared.options.stop_grace;
         let limit = grace * 3 + Duration::from_secs(1);
         if tokio::time::timeout(limit, exited.wait_for(Option::is_some))
             .await
             .is_err()
         {
-            tracing::warn!(pid = self.pid, "the Codex app-server did not stop in time");
+            tracing::warn!("the Codex app-server did not stop in time");
         }
     }
 }
@@ -1077,40 +1797,6 @@ async fn drain_stderr(stderr: ChildStderr) {
     }
 }
 
-/// Moves the events of one member to the event channel of its supervisor.
-/// It reserves the capacity first, with no lock held, and then checks
-/// `closed` and sends in one step under its lock: no event goes out after
-/// [`MemberHandle::close`] returns.
-async fn forward(
-    mut queue: mpsc::UnboundedReceiver<Forward>,
-    events: mpsc::Sender<DriverEvent>,
-    closed: Arc<Mutex<bool>>,
-) {
-    let mut open = true;
-    while let Some(item) = queue.recv().await {
-        match item {
-            Forward::Event(event) => {
-                if !open {
-                    continue;
-                }
-                let Ok(permit) = events.reserve().await else {
-                    open = false;
-                    tracing::debug!("the supervisor closed the event channel");
-                    continue;
-                };
-                let closed = closed.lock().unwrap_or_else(PoisonError::into_inner);
-                if *closed {
-                    return;
-                }
-                permit.send(event);
-            }
-            Forward::Flush(done) => {
-                let _ = done.send(());
-            }
-        }
-    }
-}
-
 /// The result of one [`read_line`].
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
@@ -1179,6 +1865,7 @@ pub(crate) fn short(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drivers::StopReason;
 
     async fn lines(input: &[u8], limit: usize) -> Vec<(Line, Vec<u8>)> {
         let mut reader = BufReader::with_capacity(4, input);
@@ -1223,24 +1910,171 @@ mod tests {
         assert_eq!(short("abc"), "abc");
     }
 
-    fn member() -> (Member, mpsc::UnboundedReceiver<Forward>) {
-        let (queue, receiver) = mpsc::unbounded_channel();
-        (Member::new(queue), receiver)
+    fn queue(bytes: usize, events: usize) -> Arc<EventQueue> {
+        let options = CodexOptions {
+            queue_bytes: bytes,
+            queue_events: events,
+            ..CodexOptions::default()
+        };
+        Arc::new(EventQueue::new(&options, TaskCounter::default()))
     }
 
-    fn events(receiver: &mut mpsc::UnboundedReceiver<Forward>) -> Vec<DriverEvent> {
-        let mut out = Vec::new();
-        while let Ok(item) = receiver.try_recv() {
-            if let Forward::Event(event) = item {
-                out.push(event);
-            }
+    /// Takes each event out of the queue, as the forwarder does.
+    fn take(queue: &EventQueue) -> Vec<DriverEvent> {
+        let mut state = queue.lock();
+        let items: Vec<DriverEvent> = state
+            .items
+            .drain(..)
+            .filter_map(|(item, _)| match item {
+                Forward::Event(event) => Some(event),
+                Forward::Flush(_) => None,
+            })
+            .collect();
+        state.bytes = 0;
+        items
+    }
+
+    fn delta(text: &str) -> DriverEvent {
+        DriverEvent::TextDelta { text: text.into() }
+    }
+
+    fn usage(tokens: u64) -> DriverEvent {
+        DriverEvent::Usage {
+            context_tokens: tokens,
+            context_window: None,
+            input: 0,
+            output: 0,
         }
-        out
+    }
+
+    fn completed() -> DriverEvent {
+        DriverEvent::TurnCompleted {
+            turn_id: TurnId::from("t"),
+            stop: StopReason::Completed,
+            inputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_queue_keeps_its_budget_and_each_lifecycle_event() {
+        let queue = queue(1000, 4);
+        let tool = || DriverEvent::ToolCall {
+            id: "c".into(),
+            name: "commandExecution".into(),
+            input: json!({ "command": "x".repeat(100) }),
+        };
+        assert!(!queue.push(DriverEvent::TurnStarted {
+            turn_id: TurnId::from("t")
+        }));
+        assert!(!queue.push(delta("a")));
+        assert!(!queue.push(tool()));
+        assert!(!queue.push(delta("b")));
+        // The fifth event is over the budget of 4 events: an overflow starts
+        // one time.
+        assert!(queue.push(delta("c")));
+        assert!(!queue.push(tool()));
+        assert!(!queue.push(usage(1)));
+        assert!(!queue.push(usage(2)));
+        assert!(!queue.push(delta("d")));
+        {
+            let state = queue.lock();
+            assert_eq!(state.items.len(), 4);
+            assert!(state.bytes <= 1000 + queue.join_cap());
+        }
+        // A lifecycle event always goes in, after one counted marker and the
+        // newest usage.
+        assert!(!queue.push(completed()));
+        let got = take(&queue);
+        assert_eq!(got.len(), 7, "{got:?}");
+        assert_eq!(got[3], delta("bcd"));
+        let DriverEvent::Error {
+            message,
+            kind: ErrorKind::Other,
+            recoverable: true,
+        } = &got[4]
+        else {
+            panic!("{got:?}");
+        };
+        // One tool call and one older usage were dropped, two deltas joined.
+        assert!(message.contains("2 events were dropped"), "{message}");
+        assert!(message.contains("2 text parts were joined"), "{message}");
+        assert_eq!(got[5], usage(2));
+        assert_eq!(got[6], completed());
+        // The next episode starts again.
+        for _ in 0..4 {
+            queue.push(delta("x"));
+        }
+        assert!(queue.push(delta("y")));
+    }
+
+    #[test]
+    fn the_joined_text_of_an_episode_has_a_cap() {
+        let queue = queue(400, 1000);
+        queue.push(delta(&"a".repeat(200)));
+        let part = "b".repeat(40);
+        for _ in 0..20 {
+            queue.push(delta(&part));
+        }
+        let state = queue.lock();
+        // The budget, plus at most the join cap (a quarter of the budget).
+        assert!(state.bytes <= 400 + 100, "{}", state.bytes);
+        assert!(state.overflow.dropped > 0);
+        drop(state);
+        let (bytes, _) = queue.counters.queue_high_water();
+        assert!(bytes <= 500, "{bytes}");
+    }
+
+    #[test]
+    fn a_large_tool_input_and_error_text_are_cut_with_a_mark() {
+        let big = "x".repeat(3 * MAX_TOOL_INPUT_BYTES);
+        let event = bound_event(DriverEvent::ToolCall {
+            id: "c".into(),
+            name: "fileChange".into(),
+            input: json!({ "changes": [{ "path": "a", "diff": big }, { "path": "b" }] }),
+        });
+        let DriverEvent::ToolCall { input, .. } = &event else {
+            panic!()
+        };
+        let text = input.to_string();
+        assert!(text.len() <= MAX_TOOL_INPUT_BYTES + 256, "{}", text.len());
+        assert!(text.contains(CUT_MARK));
+        // The keys are in order: `diff` takes the budget and is cut, and the
+        // rest of the input is one mark.
+        let diff = input["changes"][0]["diff"].as_str().unwrap();
+        assert!(diff.ends_with(CUT_MARK));
+        assert!(diff.len() < MAX_TOOL_INPUT_BYTES + CUT_MARK.len());
+        assert_eq!(input["changes"][0][CUT_MARK], true);
+        let event = bound_event(DriverEvent::Error {
+            message: "é".repeat(MAX_TEXT_BYTES),
+            kind: ErrorKind::Other,
+            recoverable: false,
+        });
+        let DriverEvent::Error { message, .. } = &event else {
+            panic!()
+        };
+        assert!(message.ends_with(CUT_MARK));
+        assert!(message.len() <= MAX_TEXT_BYTES + CUT_MARK.len());
+        // A small input stays as it is.
+        let small = json!({ "to": ["a"], "body": "b" });
+        assert_eq!(bound_value(small.clone(), MAX_TOOL_INPUT_BYTES), small);
+        // Many keys: the rest is one mark.
+        let mut wide = Map::new();
+        for index in 0..1000 {
+            wide.insert(format!("key-{index}"), json!("v".repeat(100)));
+        }
+        let bounded = bound_value(Value::Object(wide), 1024);
+        assert!(bounded.to_string().len() < 2048);
+        assert_eq!(bounded[CUT_MARK], true);
+    }
+
+    fn member() -> (Member, Arc<EventQueue>) {
+        let queue = queue(8 * 1024 * 1024, 4096);
+        (Member::new(Arc::clone(&queue)), queue)
     }
 
     #[test]
     fn a_blocked_turn_ends_one_time_with_an_error_and_the_next_turn_works() {
-        let (mut member, mut receiver) = member();
+        let (mut member, queue) = member();
         member.thread = Some(SessionId::from("t"));
         let input = InputId::from("in-1");
         member.turn_requested = true;
@@ -1271,7 +2105,7 @@ mod tests {
         if let Err(error) = member.parser.on_notification("turn/completed", &params) {
             member.on_parse_error("turn/completed", &error);
         }
-        let got = events(&mut receiver);
+        let got = take(&queue);
         assert_eq!(got.len(), 3, "{got:?}");
         assert!(matches!(&got[0], DriverEvent::TurnStarted { turn_id } if *turn_id == turn));
         assert!(matches!(
@@ -1286,7 +2120,7 @@ mod tests {
             got[2],
             DriverEvent::TurnCompleted {
                 turn_id: turn,
-                stop: crate::drivers::StopReason::Failed,
+                stop: StopReason::Failed,
                 inputs: vec![input],
             }
         );
@@ -1297,7 +2131,7 @@ mod tests {
             .on_notification("item/agentMessage/delta", &json!({ "threadId": "t" }))
             .unwrap_err();
         member.on_parse_error("item/agentMessage/delta", &error);
-        assert!(events(&mut receiver).is_empty());
+        assert!(take(&queue).is_empty());
         // The next turn works.
         let next = member
             .parser
@@ -1311,10 +2145,10 @@ mod tests {
 
     #[test]
     fn a_held_event_waits_for_ready_and_a_start_status_names_only_other_servers() {
-        let (mut member, mut receiver) = member();
+        let (mut member, queue) = member();
         member.held = Some(Vec::new());
         member.deliver(DriverEvent::Exited { code: None });
-        assert!(events(&mut receiver).is_empty());
+        assert!(take(&queue).is_empty());
         assert!(member.note_server(&json!({ "name": "room", "status": "starting" })));
         assert!(member.note_server(&json!({ "name": "room", "status": "ready" })));
         assert_eq!(
@@ -1326,5 +2160,161 @@ mod tests {
         assert!(!member.note_server(&json!({ "status": "ready" })));
         // Codex sends a start status only for a server that it starts.
         assert_eq!(member.started_servers, ["mail"]);
+    }
+
+    /// The drop rule of design 2.2 on a runtime with 4 workers: after
+    /// `MemberHandle::close` returns, no event goes to the supervisor. The
+    /// check of `closed` under its lock is the part that makes it hold: with
+    /// no check, the review of PR #128 saw late events in 8,785 of 20,000
+    /// rounds.
+    #[test]
+    fn no_event_goes_out_after_close_returns_under_stress() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut violations = 0;
+            let rounds = 5000;
+            for round in 0..rounds {
+                let tasks = TaskCounter::default();
+                let queue = queue(8 * 1024 * 1024, 4096);
+                let (events, mut receiver) = mpsc::channel(256);
+                let forwarder = tasks.spawn(forward(Arc::clone(&queue), events));
+                let mut handle = MemberHandle {
+                    key: 1,
+                    forwarder: Some(forwarder),
+                    queue: Arc::clone(&queue),
+                };
+                let producer = {
+                    let queue = Arc::clone(&queue);
+                    tokio::spawn(async move {
+                        for index in 0..200u32 {
+                            queue.push(delta(&index.to_string()));
+                            if index % 8 == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    })
+                };
+                for _ in 0..(round % 30) {
+                    let _ = receiver.recv().await;
+                }
+                handle.close();
+                let after_close = receiver.len();
+                while tasks.live() > 0 {
+                    tokio::task::yield_now().await;
+                }
+                producer.await.unwrap();
+                if receiver.len() != after_close {
+                    violations += 1;
+                }
+            }
+            assert_eq!(
+                violations, 0,
+                "late events in {violations} of {rounds} rounds"
+            );
+        });
+    }
+
+    fn shared() -> (Arc<Shared>, mpsc::UnboundedReceiver<WriterMessage>) {
+        let (writer, lines) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::new(Duration::from_secs(30))),
+            writer,
+            stop: watch::Sender::new(false),
+            exited: watch::Sender::new(None),
+            ready: watch::Sender::new(None),
+            startup: watch::Sender::new(0),
+            tasks: TaskCounter::default(),
+            options: CodexOptions::default(),
+        });
+        (shared, lines)
+    }
+
+    fn add(shared: &Shared) -> (MemberKey, Arc<EventQueue>) {
+        let queue = queue(8 * 1024 * 1024, 4096);
+        let mut state = shared.lock();
+        let key = state.next_member;
+        state.next_member += 1;
+        state.members.insert(key, Member::new(Arc::clone(&queue)));
+        (key, queue)
+    }
+
+    /// While a `thread/start` is open, the notifications of an unknown thread
+    /// wait, and the result routes those of its thread to the member.
+    #[test]
+    fn a_start_result_gets_the_notifications_of_its_thread_that_came_first() {
+        let (shared, _lines) = shared();
+        let (key, _queue) = add(&shared);
+        let (reply, _answer) = oneshot::channel();
+        let id = shared.lock().open_pending(Pending {
+            kind: PendingKind::Open {
+                member: key,
+                start: true,
+            },
+            reply,
+        });
+        let status = |thread: &str, name: &str| json!({ "threadId": thread, "name": name, "status": "starting" });
+        shared.on_notification("mcpServer/startupStatus/updated", &status("t-1", "mail"));
+        shared.on_notification("mcpServer/startupStatus/updated", &status("t-2", "other"));
+        assert_eq!(shared.lock().early.len(), 2);
+        shared.on_response(id, Ok(json!({ "thread": { "id": "t-1" } })));
+        let state = shared.lock();
+        assert_eq!(state.members[&key].started_servers, ["mail"]);
+        assert_eq!(state.threads.get(&SessionId::from("t-1")), Some(&key));
+        // No start is open now: the rest is dropped.
+        assert!(state.early.is_empty());
+        assert_eq!(state.open_starts, 0);
+        drop(state);
+        // With no open start, a notification of an unknown thread is dropped.
+        shared.on_notification("mcpServer/startupStatus/updated", &status("t-3", "x"));
+        assert!(shared.lock().early.is_empty());
+    }
+
+    /// A resume binds its thread before the request, and the binding refuses
+    /// a thread of another member.
+    #[test]
+    fn a_thread_binds_to_one_member_only() {
+        let (shared, _lines) = shared();
+        let (a, _) = add(&shared);
+        let (b, _) = add(&shared);
+        let thread = SessionId::from("t-1");
+        shared.lock().bind_thread(a, &thread).unwrap();
+        assert!(matches!(
+            shared.lock().bind_thread(b, &thread),
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(shared.lock().threads.get(&thread), Some(&a));
+    }
+
+    /// A forwarder that waits for room in a full channel ends at `close`,
+    /// with no read by the receiver.
+    #[tokio::test]
+    async fn close_ends_a_forwarder_that_waits_for_room() {
+        let tasks = TaskCounter::default();
+        let queue = queue(8 * 1024 * 1024, 4096);
+        let (events, receiver) = mpsc::channel(4);
+        let forwarder = tasks.spawn(forward(Arc::clone(&queue), events));
+        let mut handle = MemberHandle {
+            key: 1,
+            forwarder: Some(forwarder),
+            queue: Arc::clone(&queue),
+        };
+        for index in 0..20 {
+            queue.push(delta(&index.to_string()));
+        }
+        // The channel is full and nobody reads it.
+        while receiver.len() < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks.live(), 1);
+        if let Some(forwarder) = handle.close() {
+            let ended = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
+            assert!(ended.is_ok(), "the forwarder did not end");
+        }
+        assert_eq!(tasks.live(), 0);
+        assert_eq!(receiver.len(), 4);
     }
 }

@@ -7,10 +7,32 @@
 # member. `login status` prints the lines of `docs/drivers.md`, "Codex: login
 # state with no turn". Use printf, not a here-document.
 #
+# The order of the messages is the recorded order. Keep it so: a fake that
+# sends a message later than Codex does hides a bug of the driver.
+#
+# - `initialize`: the result, `remoteControl/status/changed`, then
+#   `account/updated` (with a login). The `account/read` result comes after
+#   `account/updated` (each recording with `account/read`).
+# - `thread/start`: the result, `thread/started`, then the start statuses of
+#   the MCP servers (`app-server-mcp-approval`).
+# - `thread/resume`: `deprecationNotice`, the start status `starting`,
+#   `thread/status/changed`, then the result, `thread/tokenUsage/updated` and
+#   `thread/goal/cleared` (`app-server-resume`). The recordings do not show
+#   where the status `ready` of a required server comes on a resume: the fake
+#   sends it before the result too, the harder case for the driver.
+# - `turn/start`: the result, `thread/status/changed`, `turn/started`; at the
+#   end `thread/status/changed` and `turn/completed` (each recording).
+# - `turn/interrupt` of a started turn: the result `{}`,
+#   `thread/status/changed`, `turn/completed` with `interrupted`. Of a turn
+#   that did not start, or of no turn: `-32600 no active turn to interrupt`
+#   (`app-server-interrupt`, `docs/drivers.md` #10).
+#
 # The test sets the scenario in the environment of the child:
 #
-#   FAKE_CODEX_DIR       A directory. The fake appends its pid to `pids` and
-#                        each line that it reads to `stdin.log`. Necessary.
+#   FAKE_CODEX_DIR       A directory. The fake appends its pid to `pids`, each
+#                        line that it reads to `stdin.log`, and the Codex ID of
+#                        each turn that it interrupted to `interrupted`.
+#                        Necessary.
 #   FAKE_CODEX_LOGIN     `login status`: chatgpt (default), apikey, none, hang,
 #                        other.
 #   FAKE_CODEX_ACCOUNT   `account/read`: chatgpt (default), apikey, none, other.
@@ -23,12 +45,22 @@
 #                        busfail: `thread/start` fails with the bus URL in the
 #                        error text; busstatus: the bus sends the start status
 #                        `failed`, with the bus URL in the error text; ghost:
-#                        the first `thread/start` fails with a removed server.
+#                        the first `thread/start` fails with a removed server;
+#                        pages: the list has two pages, and `mail` is connected
+#                        on the second; endless: each page has a next cursor.
+#   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
+#   FAKE_CODEX_RUNAWAY   The text deltas of a `runaway` turn. Default: 2000.
 #   FAKE_CODEX_SILENT    A method that gets no answer.
+#
+# Each `thread/start` and `thread/resume` writes the bus URL to stderr, plain
+# and in the JSON form, as a Codex log line can.
 #
 # The first word of the text of a turn selects what the turn does: plain
 # (each other word), tool, fail, login, hang, exit, badline, longline,
-# parseerr, request, flood (600 text deltas), pair (the turn waits) and pair2
+# parseerr, request, flood (600 text deltas), runaway (many text deltas of
+# 1 KiB, then the turn runs until an interrupt), late (`turn/started` comes
+# when the next line arrives), slow (the `turn/start` result comes after 1 s,
+# then the turn runs until an interrupt), pair (the turn waits) and pair2
 # (completes the two turns, with their events mixed).
 
 set -u
@@ -76,12 +108,17 @@ servers=${FAKE_CODEX_SERVERS-mail github}
 provider=${FAKE_CODEX_PROVIDER:-openai}
 mcp=${FAKE_CODEX_MCP:-ok}
 silent=${FAKE_CODEX_SILENT:-}
+runaway=${FAKE_CODEX_RUNAWAY:-2000}
 count=0
 ghost_done=
 pair_thread=
 pair_turn=
 wait_thread=
 wait_turn=
+late_thread=
+late_turn=
+# The started turns that wait for an end, as "thread=turn" words.
+running=
 
 send() {
 	printf '%s\n' "$1"
@@ -112,9 +149,6 @@ account_read() {
 		;;
 	esac
 	send "{\"id\":$id,\"result\":{\"account\":$acct,\"requiresOpenaiAuth\":$auth,\"workspaceRouting\":null}}"
-	if [ "$account" = chatgpt ]; then
-		send '{"method":"account/updated","params":{"authMode":"chatgpt","planType":"PLAN"},"emittedAtMs":1}'
-	fi
 }
 
 model_list() {
@@ -142,7 +176,29 @@ server_status() {
 	send "{\"method\":\"mcpServer/startupStatus/updated\",\"params\":{\"threadId\":\"$thread\",\"name\":\"$1\",\"status\":\"$2\",\"error\":${3:-null},\"failureReason\":null},\"emittedAtMs\":1}"
 }
 
+# The start statuses of the servers of one thread.
+server_statuses() {
+	url=$(field "$line" url)
+	server_status room starting
+	if [ "$mcp" = busstatus ]; then
+		server_status room failed "\"handshake with $url failed\""
+	else
+		server_status room ready
+	fi
+	if [ "$mcp" = extrastart ]; then
+		server_status mail starting
+	fi
+}
+
+thread_status() {
+	send "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"$1\",\"status\":{\"type\":\"$2\"}},\"emittedAtMs\":1}"
+}
+
 thread_open() {
+	url=$(field "$line" url)
+	printf 'INFO connecting to the MCP server room at %s\n' "$url" >&2
+	escaped=$(printf '%s' "$url" | sed 's#/#\\/#g')
+	printf 'ERROR {"url":"%s"}\n' "$escaped" >&2
 	if [ "$1" = resume ]; then
 		thread=$(field "$line" threadId)
 		case "$thread" in
@@ -151,13 +207,18 @@ thread_open() {
 			return
 			;;
 		esac
+		if [ -n "${FAKE_CODEX_RESUME_OTHER:-}" ]; then
+			thread="other-$thread"
+		fi
+		send '{"method":"deprecationNotice","params":{"summary":"full history in the thread/resume result is deprecated"},"emittedAtMs":1}'
+		server_statuses
+		thread_status "$thread" idle
 	else
 		count=$((count + 1))
 		thread="thread-$$-$count"
 	fi
 	case "$mcp" in
 	busfail)
-		url=$(field "$line" url)
 		send "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: room: handshake with $url failed\"}}"
 		return
 		;;
@@ -170,28 +231,36 @@ thread_open() {
 		;;
 	esac
 	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
-	send "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"$thread\"}},\"emittedAtMs\":1}"
-	server_status room starting
-	if [ "$mcp" = busstatus ]; then
-		url=$(field "$line" url)
-		server_status room failed "\"handshake with $url failed\""
-	else
-		server_status room ready
-	fi
-	if [ "$mcp" = extrastart ]; then
-		server_status mail starting
-	fi
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
+		send "{\"method\":\"thread/goal/cleared\",\"params\":{\"threadId\":\"$thread\"},\"emittedAtMs\":1}"
+	else
+		send "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"$thread\"}},\"emittedAtMs\":1}"
+		server_statuses
 	fi
 }
 
 mcp_list() {
 	thread=$(field "$line" threadId)
+	cursor=$(field "$line" cursor)
 	bus=connected
 	if [ "$mcp" = nobus ]; then
 		bus=failed
 	fi
+	case "$mcp" in
+	endless)
+		send "{\"id\":$id,\"result\":{\"data\":[],\"nextCursor\":\"page-$count-$id\"}}"
+		return
+		;;
+	pages)
+		if [ -z "$cursor" ]; then
+			send "{\"id\":$id,\"result\":{\"data\":[{\"name\":\"room\",\"runtimeStatus\":\"connected\",\"tools\":{}}],\"nextCursor\":\"2\"}}"
+		else
+			send "{\"id\":$id,\"result\":{\"data\":[{\"name\":\"mail\",\"runtimeStatus\":\"connected\",\"tools\":{}}],\"nextCursor\":null}}"
+		fi
+		return
+		;;
+	esac
 	data="{\"name\":\"room\",\"runtimeStatus\":\"$bus\",\"httpOrigin\":\"http://127.0.0.1:1\",\"tools\":{}}"
 	for name in $servers; do
 		if [ "$name" = room ]; then
@@ -207,6 +276,7 @@ mcp_list() {
 }
 
 started() {
+	thread_status "$1" active
 	send "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"inProgress\",\"error\":null}},\"emittedAtMs\":1}"
 }
 
@@ -223,6 +293,7 @@ error_note() {
 }
 
 completed() {
+	thread_status "$1" idle
 	send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"$3\",\"error\":$4}},\"emittedAtMs\":1}"
 }
 
@@ -234,11 +305,35 @@ plain_turn() {
 	completed "$thread" "$turn" completed null
 }
 
+# A started turn that waits for its end: an interrupt can end it.
+keep_running() {
+	running="$running $1=$2"
+}
+
+turn_interrupt() {
+	target=$(field "$line" turnId)
+	target_thread=$(field "$line" threadId)
+	case " $running " in
+	*" $target_thread=$target "*)
+		running=$(printf '%s\n' "$running" | sed "s# $target_thread=$target##")
+		send "{\"id\":$id,\"result\":{}}"
+		completed "$target_thread" "$target" interrupted null
+		printf '%s\n' "$target" >>"$dir/interrupted"
+		;;
+	*)
+		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}"
+		;;
+	esac
+}
+
 turn_start() {
 	thread=$(field "$line" threadId)
 	text=$(field "$line" text)
 	count=$((count + 1))
 	turn="turn-$$-$count"
+	if [ "${text%% *}" = slow ]; then
+		/bin/sleep 1
+	fi
 	send "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"inProgress\",\"error\":null}}}"
 	case "${text%% *}" in
 	tool)
@@ -262,6 +357,15 @@ turn_start() {
 	hang)
 		started "$thread" "$turn"
 		delta "$thread" "$turn" "working"
+		keep_running "$thread" "$turn"
+		;;
+	slow)
+		started "$thread" "$turn"
+		keep_running "$thread" "$turn"
+		;;
+	late)
+		late_thread=$thread
+		late_turn=$turn
 		;;
 	exit)
 		started "$thread" "$turn"
@@ -299,6 +403,16 @@ turn_start() {
 		done
 		completed "$thread" "$turn" completed null
 		;;
+	runaway)
+		started "$thread" "$turn"
+		chunk=$(printf '%1000s' '' | tr ' ' r)
+		i=0
+		while [ "$i" -lt "$runaway" ]; do
+			delta "$thread" "$turn" "$chunk"
+			i=$((i + 1))
+		done
+		keep_running "$thread" "$turn"
+		;;
 	pair)
 		started "$thread" "$turn"
 		delta "$thread" "$turn" "alpha-1 "
@@ -321,14 +435,26 @@ turn_start() {
 
 while IFS= read -r line; do
 	printf '%s\n' "$line" >>"$dir/stdin.log"
+	id=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),"method".*/\1/p')
+	method=$(printf '%s\n' "$line" | sed -n 's/^{\("id":[0-9][0-9]*,\)\{0,1\}"method":"\([^"]*\)".*/\2/p')
+	# A `late` turn starts when the next line arrives. An interrupt that
+	# arrives first fails, as in Codex (#10).
+	if [ -n "$late_turn" ]; then
+		if [ "$method" = turn/interrupt ] && [ "$(field "$line" turnId)" = "$late_turn" ]; then
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}"
+			method=
+		fi
+		started "$late_thread" "$late_turn"
+		keep_running "$late_thread" "$late_turn"
+		late_thread=
+		late_turn=
+	fi
 	case "$line" in
 	*'"srv-1"'*)
 		completed "$wait_thread" "$wait_turn" completed null
 		continue
 		;;
 	esac
-	id=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),"method".*/\1/p')
-	method=$(printf '%s\n' "$line" | sed -n 's/^{\("id":[0-9][0-9]*,\)\{0,1\}"method":"\([^"]*\)".*/\2/p')
 	if [ -n "$silent" ] && [ "$method" = "$silent" ]; then
 		continue
 	fi
@@ -336,6 +462,9 @@ while IFS= read -r line; do
 	initialize)
 		send "{\"id\":$id,\"result\":{\"userAgent\":\"fake/0.158.0\",\"codexHome\":\"/fake/.codex\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}"
 		send '{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1}'
+		if [ "$account" = chatgpt ]; then
+			send '{"method":"account/updated","params":{"authMode":"chatgpt","planType":"PLAN"},"emittedAtMs":1}'
+		fi
 		;;
 	initialized) ;;
 	account/read) account_read ;;
@@ -345,9 +474,7 @@ while IFS= read -r line; do
 	thread/resume) thread_open resume ;;
 	mcpServerStatus/list) mcp_list ;;
 	turn/start) turn_start ;;
-	turn/interrupt)
-		send "{\"id\":$id,\"result\":{}}"
-		;;
+	turn/interrupt) turn_interrupt ;;
 	"") ;;
 	*)
 		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"unknown method\"}}"

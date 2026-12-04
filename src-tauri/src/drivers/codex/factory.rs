@@ -8,7 +8,7 @@
 //! (`shutdown`, or a drop). When the core stops, `ProcessManager::stop_all`
 //! also stops it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 
@@ -76,6 +76,12 @@ impl CodexFactory {
         self.tasks.live()
     }
 
+    /// The largest size of one member event queue so far: bytes and events.
+    /// Tests compare it with the budget of `CodexOptions`.
+    pub fn queue_high_water(&self) -> (usize, usize) {
+        self.tasks.queue_high_water()
+    }
+
     /// The pid of the process that the next `create` uses, if one runs.
     pub async fn server_pid(&self) -> Option<u32> {
         self.server
@@ -102,7 +108,7 @@ impl CodexFactory {
                         args: vec!["app-server".into()],
                         env: Arc::clone(&ctx.env),
                         extra_env: Vec::new(),
-                        cwd: ctx.scratch_dir.clone(),
+                        cwd: process_dir(&ctx.scratch_dir),
                         // SIGINT is not graceful for `codex app-server` (#18).
                         graceful: GracefulSignal::Term,
                     };
@@ -172,6 +178,19 @@ impl DriverFactory for CodexFactory {
             handle,
             self.options.clone(),
         )))
+    }
+}
+
+/// The working directory of the shared process. It is not the directory of
+/// one member: a member and its scratch directory can go while the process
+/// serves the others. The scratch directories of the members are in one
+/// directory of the app (`SupervisorDeps.scratch_root`, design 4.2), which
+/// lives as long as the core. Each thread gets its own `cwd` in
+/// `thread/start` and `thread/resume`.
+fn process_dir(scratch_dir: &Path) -> PathBuf {
+    match scratch_dir.parent() {
+        Some(parent) if parent.is_absolute() && parent.is_dir() => parent.to_path_buf(),
+        _ => scratch_dir.to_path_buf(),
     }
 }
 

@@ -145,9 +145,16 @@ impl CodexDriver {
                 route: Route::Subscription,
             },
         )?;
-        // `SessionReady` reaches the supervisor before the call returns. An
+        // `SessionReady` reaches the supervisor before the call returns: the
+        // supervisor reads events while a call is pending (design 2.2). The
+        // limit only guards against a supervisor that does not read. An
         // error: the forwarder is gone, and nobody reads the events.
-        let _ = flushed.await;
+        if tokio::time::timeout(self.options.request_timeout, flushed)
+            .await
+            .is_err()
+        {
+            tracing::debug!(member = %self.member, "SessionReady waits in the queue");
+        }
         self.thread = Some(session.clone());
         tracing::info!(
             member = %self.member,
@@ -239,41 +246,32 @@ impl AgentDriver for CodexDriver {
     }
 
     /// Ends the use of the thread. The driver sends no event after this call.
-    /// The driver starts no process of its own: the last driver of the shared
-    /// process stops it here, and waits until it ended. A started turn of a
-    /// driver that is not the last one gets `turn/interrupt`, so that it does
-    /// not run on with no reader.
+    /// The turn of the thread gets `turn/interrupt`: at once when it runs,
+    /// and at its `turn/started` when it did not start yet. The driver starts
+    /// no process of its own: when it holds the last handle of the shared
+    /// process, the process stops here, and the call waits until it ended.
     async fn shutdown(&mut self) -> DriverResult<()> {
         self.in_call = false;
         self.thread = None;
         let Some(server) = self.server.take() else {
             return Ok(());
         };
-        // No event goes out after `close`. The removal drops the queue of the
-        // member, so the forwarder ends also with no abort.
+        // No event goes out after `close`.
         let forwarder = self.handle.close();
-        let running = server.remove_member(self.key);
+        server.remove_member(self.key);
         if let Some(forwarder) = forwarder {
             let _ = forwarder.await;
         }
-        match Arc::try_unwrap(server) {
-            Ok(last) => last.stop().await,
-            Err(server) => {
-                if let Some(turn) = running {
-                    server.interrupt_detached(&turn);
-                }
-                // The drop of this handle stops the process if it is the
-                // last handle now.
-            }
-        }
+        AppServer::release(server).await;
         tracing::debug!(member = %self.member, "the Codex driver is shut down");
         Ok(())
     }
 }
 
 impl Drop for CodexDriver {
-    /// A dropped driver sends no more events. The process stops when this was
-    /// its last handle.
+    /// A dropped driver sends no more events, and its turn gets
+    /// `turn/interrupt` as in `shutdown`. The process stops when this was its
+    /// last handle; the drop does not wait for it.
     fn drop(&mut self) {
         self.handle.close();
         if let Some(server) = self.server.take() {
@@ -354,7 +352,18 @@ fn check_model(cfg: &LaunchConfig, models: &[ModelInfo]) -> DriverResult<()> {
                     ))
                 })?,
         ),
-        None => models.iter().find(|model| model.is_default),
+        None => match models.iter().find(|model| model.is_default) {
+            Some(model) => Some(model),
+            // With no default model, an effort cannot be checked: fail closed.
+            None if cfg.effort.is_some() => {
+                return Err(DriverError::InvalidConfig(
+                    "Codex lists no default model, so the effort level cannot be checked; \
+                     choose a model"
+                        .into(),
+                ));
+            }
+            None => None,
+        },
     };
     if let (Some(effort), Some(model)) = (cfg.effort, model)
         && !model.effort_levels.contains(&effort)
@@ -433,7 +442,7 @@ async fn open_thread(
             ),
         };
         match server
-            .open_thread(key, method, params, options.thread_timeout)
+            .open_thread(key, method, params, resume, options.thread_timeout)
             .await?
         {
             Ok(result) => return Ok(result),
@@ -497,6 +506,7 @@ async fn check_servers(
     }
     let mut list = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut complete = false;
     for _ in 0..MAX_PAGES {
         let mut params = protocol::mcp_server_status_list_params(thread);
         if let Some(cursor) = &cursor {
@@ -518,8 +528,18 @@ async fn check_servers(
         list.extend(protocol::mcp_server_statuses(&result)?);
         match protocol::mcp_server_status_next_cursor(&result)? {
             Some(next) => cursor = Some(next),
-            None => break,
+            None => {
+                complete = true;
+                break;
+            }
         }
+    }
+    // A server on a page after the limit would not be checked: fail closed.
+    if !complete {
+        return Err(DriverError::Protocol(format!(
+            "{} has more than {MAX_PAGES} pages",
+            method::MCP_SERVER_STATUS_LIST
+        )));
     }
     protocol::mcp_start_check(&server.started_servers(key), &list).map_err(|failure| {
         let check = match failure {
@@ -596,6 +616,14 @@ mod tests {
                 Err(DriverError::InvalidConfig(_))
             ));
         }
+        // With no default model, an effort cannot be checked: fail closed.
+        let mut no_default = models.clone();
+        no_default[0].is_default = false;
+        assert!(check_model(&config(None, None), &no_default).is_ok());
+        assert!(matches!(
+            check_model(&config(None, Some(Effort::Low)), &no_default),
+            Err(DriverError::InvalidConfig(_))
+        ));
     }
 
     #[test]
