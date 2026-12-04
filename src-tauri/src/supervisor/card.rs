@@ -1,5 +1,340 @@
 //! The instruction text of an agent: the protocol card of PRD 8.3 from
 //! `templates/protocol_card.txt`, then the room brief, then the prompt of the
-//! agent. Also the first turn text, from `templates/first_turn.txt`.
+//! agent. Also the first turn text, from `templates/first_turn.txt` (PRD 8.2,
+//! step 3).
 //!
-//! Stub of wave 0 (#56). Issue #60 writes it and the two templates.
+//! The card template holds the text of PRD 8.3 as it is, with the
+//! placeholders `{name}`, `{role}`, `{room}`, `{roster with roles}`, `{human}`
+//! and `{cwd}`. One pass fills them, so a value that holds a placeholder text
+//! stays as it is. M1 has no moderator card.
+
+use crate::model::{HUMAN_MEMBER_NAME, Member, MemberKind, Room};
+
+use super::turn_input::one_line;
+
+/// The protocol card of PRD 8.3, with placeholders.
+const CARD_TEMPLATE: &str = include_str!("../../templates/protocol_card.txt");
+
+/// The first turn of a new session (PRD 8.2, step 3).
+const FIRST_TURN: &str = include_str!("../../templates/first_turn.txt");
+
+/// The label before the room brief.
+const BRIEF_LABEL: &str = "Room brief:";
+
+/// The label before the prompt of the agent.
+const PROMPT_LABEL: &str = "Your instructions:";
+
+/// The roster text when the member is the only agent.
+const NO_OTHER_MEMBERS: &str = "none";
+
+/// The working directory text when the member and the room have none.
+const NO_CWD: &str = "your working directory";
+
+/// The instruction text of `member`: the card, the room brief and the prompt of
+/// the agent. `roster` is each member of the room. The text leaves out the
+/// member itself, the human and each removed member from the roster.
+pub fn render_instructions(room: &Room, member: &Member, roster: &[Member]) -> String {
+    let others: Vec<String> = roster
+        .iter()
+        .filter(|other| {
+            other.id != member.id && other.kind != MemberKind::Human && other.removed_at.is_none()
+        })
+        .map(|other| {
+            let role = one_line(&other.role);
+            let role = role.trim();
+            if role.is_empty() {
+                format!("\"{}\"", one_line(&other.name))
+            } else {
+                format!("\"{}\" ({role})", one_line(&other.name))
+            }
+        })
+        .collect();
+    let others = if others.is_empty() {
+        NO_OTHER_MEMBERS.to_owned()
+    } else {
+        others.join(", ")
+    };
+    let human = roster
+        .iter()
+        .find(|other| other.kind == MemberKind::Human)
+        .map_or(HUMAN_MEMBER_NAME, |human| human.name.as_str());
+    let cwd = member
+        .cwd
+        .as_deref()
+        .or(room.repo_path.as_deref())
+        .unwrap_or(NO_CWD);
+
+    let name = one_line(&member.name);
+    let role = one_line(&member.role);
+    let room_name = one_line(&room.name);
+    let human = one_line(human);
+    let cwd = one_line(cwd);
+    let values: [(&str, &str); 6] = [
+        ("name", &name),
+        ("role", &role),
+        ("room", &room_name),
+        ("roster with roles", &others),
+        ("human", &human),
+        ("cwd", &cwd),
+    ];
+    let mut text = fill(CARD_TEMPLATE.trim_end(), &values);
+
+    let brief = room.brief.trim();
+    if !brief.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(BRIEF_LABEL);
+        text.push('\n');
+        text.push_str(brief);
+    }
+    let prompt = member.prompt.trim();
+    if !prompt.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(PROMPT_LABEL);
+        text.push('\n');
+        text.push_str(prompt);
+    }
+    text
+}
+
+/// The text of the first turn of a new session (PRD 8.2, step 3).
+pub fn first_turn_text() -> &'static str {
+    FIRST_TURN.trim_end()
+}
+
+/// Fills each `{key}` of `template` in one pass. A `{` with no known key
+/// stays as it is.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut text = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        text.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let value = after.find('}').and_then(|close| {
+            let key = &after[..close];
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value, close))
+        });
+        match value {
+            Some((value, close)) => {
+                text.push_str(value);
+                rest = &after[close + 1..];
+            }
+            None => {
+                text.push('{');
+                rest = after;
+            }
+        }
+    }
+    text.push_str(rest);
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        LaunchEnv, MemberId, MemberState, MemberStatus, PermissionPreset, ProviderId, RoomId,
+        RoomState,
+    };
+
+    fn room() -> Room {
+        Room {
+            id: RoomId::from("room-1"),
+            name: "billing-refactor".to_owned(),
+            brief: "Refactor the billing module.".to_owned(),
+            repo_path: Some("/work/repo".to_owned()),
+            state: RoomState::Running,
+            next_seq: 1,
+            created_at: 0,
+        }
+    }
+
+    fn member(id: &str, name: &str, kind: MemberKind, role: &str) -> Member {
+        let agent = kind == MemberKind::Agent;
+        Member {
+            id: MemberId::from(id),
+            room_id: RoomId::from("room-1"),
+            name: name.to_owned(),
+            kind,
+            role: role.to_owned(),
+            is_moderator: false,
+            provider: agent.then(|| ProviderId::from("fake")),
+            model: None,
+            effort: None,
+            prompt: if agent {
+                "Review each change.".to_owned()
+            } else {
+                String::new()
+            },
+            permission_preset: agent.then_some(PermissionPreset::FullAuto),
+            launch_env: LaunchEnv::Native,
+            cwd: agent.then(|| "/work/repo".to_owned()),
+            status: MemberStatus::new(MemberState::Starting),
+            joined_seq: 0,
+            removed_at: None,
+        }
+    }
+
+    fn roster() -> Vec<Member> {
+        vec![
+            member("h", "human", MemberKind::Human, ""),
+            member("a", "impl", MemberKind::Agent, "implementer"),
+            member("b", "reviewer", MemberKind::Agent, "reviewer"),
+            member("c", "fixer", MemberKind::Agent, ""),
+        ]
+    }
+
+    /// The card of PRD 8.3, read from the PRD itself.
+    fn prd_card() -> String {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md"
+        );
+        let prd = std::fs::read_to_string(path).unwrap();
+        let section = prd.split("### 8.3 The protocol card").nth(1).unwrap();
+        section.split("```\n").nth(1).unwrap().to_owned()
+    }
+
+    /// Each `{...}` of a text.
+    fn placeholders(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('{') {
+            let after = &rest[open + 1..];
+            match after.find('}') {
+                Some(close) => {
+                    found.push(after[..close].to_owned());
+                    rest = &after[close + 1..];
+                }
+                None => break,
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_template_is_the_card_of_prd_8_3() {
+        assert_eq!(CARD_TEMPLATE, prd_card());
+    }
+
+    #[test]
+    fn the_template_has_only_known_placeholders() {
+        let mut found = placeholders(CARD_TEMPLATE);
+        found.sort();
+        found.dedup();
+        assert_eq!(
+            found,
+            vec!["cwd", "human", "name", "role", "room", "roster with roles"]
+        );
+    }
+
+    #[test]
+    fn the_card_is_filled_in() {
+        let roster = roster();
+        let text = render_instructions(&room(), &roster[2], &roster);
+        let expected_card = "You are \"reviewer\", the reviewer in the room \"billing-refactor\".\n\
+Other members: \"impl\" (implementer), \"fixer\". The human is \"human\".\n\
+You talk to them only through the bus tools:\n\
+- send(to, body, kind, reply_to): \"to\" is a list of member names. Leave it\n  \
+empty only when you do not know who should get it; it will be routed.\n\
+- members(): the current roster.\n\
+- read_log(since_seq, limit): earlier room messages.\n\
+Rules:\n\
+1. Address a specific member whenever you can.\n\
+2. Do not send acknowledgements or thanks. If no reply is needed, end your turn.\n\
+3. Use kind \"fyi\" for status that needs no action.\n\
+4. New messages arrive as your next input. Never poll or wait for them.\n\
+5. Work only inside /work/repo. Commit your work and cite commit hashes.\n\
+6. If you are blocked, send a \"question\" to whoever can unblock you.";
+        assert_eq!(
+            text,
+            format!(
+                "{expected_card}\n\nRoom brief:\nRefactor the billing module.\n\n\
+                 Your instructions:\nReview each change."
+            )
+        );
+        assert!(placeholders(&text).is_empty(), "{text}");
+    }
+
+    #[test]
+    fn the_card_follows_the_template_with_each_value() {
+        let roster = roster();
+        let text = render_instructions(&room(), &roster[1], &roster);
+        let card = prd_card()
+            .replace("{name}", "impl")
+            .replace("{role}", "implementer")
+            .replace("{room}", "billing-refactor")
+            .replace("{roster with roles}", "\"reviewer\" (reviewer), \"fixer\"")
+            .replace("{human}", "human")
+            .replace("{cwd}", "/work/repo");
+        assert!(text.starts_with(card.trim_end()), "{text}");
+    }
+
+    #[test]
+    fn an_only_agent_has_no_other_members() {
+        let roster = vec![
+            member("h", "human", MemberKind::Human, ""),
+            member("a", "impl", MemberKind::Agent, "implementer"),
+        ];
+        let text = render_instructions(&room(), &roster[1], &roster);
+        assert!(text.contains("Other members: none. The human is \"human\"."));
+    }
+
+    #[test]
+    fn a_removed_member_is_not_in_the_roster() {
+        let mut roster = roster();
+        roster[3].removed_at = Some(5);
+        let text = render_instructions(&room(), &roster[1], &roster);
+        assert!(text.contains("Other members: \"reviewer\" (reviewer). The human"));
+    }
+
+    #[test]
+    fn an_empty_brief_and_prompt_are_left_out() {
+        let mut room = room();
+        room.brief = "  ".to_owned();
+        let mut roster = roster();
+        roster[1].prompt = String::new();
+        let text = render_instructions(&room, &roster[1], &roster);
+        assert!(text.ends_with("unblock you."), "{text}");
+        assert!(!text.contains(BRIEF_LABEL));
+        assert!(!text.contains(PROMPT_LABEL));
+    }
+
+    #[test]
+    fn the_cwd_falls_back_to_the_repository_of_the_room() {
+        let mut roster = roster();
+        roster[1].cwd = None;
+        let text = render_instructions(&room(), &roster[1], &roster);
+        assert!(text.contains("5. Work only inside /work/repo."));
+        let mut no_repo = room();
+        no_repo.repo_path = None;
+        let text = render_instructions(&no_repo, &roster[1], &roster);
+        assert!(text.contains("5. Work only inside your working directory."));
+    }
+
+    #[test]
+    fn a_value_with_a_placeholder_is_not_filled_again() {
+        let mut roster = roster();
+        roster[1].role = "role {cwd}\nwith a line".to_owned();
+        let text = render_instructions(&room(), &roster[1], &roster);
+        assert!(text.starts_with(
+            "You are \"impl\", the role {cwd} with a line in the room \"billing-refactor\".\n"
+        ));
+    }
+
+    #[test]
+    fn fill_keeps_unknown_and_open_braces() {
+        assert_eq!(fill("a {x} {name} {", &[("name", "n")]), "a {x} n {");
+    }
+
+    #[test]
+    fn the_first_turn_text_has_no_placeholder_and_one_line() {
+        let text = first_turn_text();
+        assert!(!text.is_empty());
+        assert!(placeholders(text).is_empty());
+        assert!(!text.contains('\n'));
+        assert!(text.contains("New messages arrive as your next input."));
+    }
+}

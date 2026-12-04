@@ -617,6 +617,7 @@ impl Machine {
     pub fn new(open_session: Option<SessionId>, next_input_id: InputIdSource) -> Self;  // `starting`
     pub fn state(&self) -> MemberState;
     pub fn open_session(&self) -> Option<&SessionId>;
+    pub fn status(&self) -> MemberStatus;     // the status of the last `SetStatus`
 }
 
 /// An input holds no channel. For `MemberCommand::Shutdown { reply }` the actor
@@ -648,31 +649,55 @@ pub struct TranscriptItem { pub turn: TurnId, pub event: DriverEvent }
 pub enum SupervisorError { Stopped, UnknownMember(MemberId) }
 ```
 
-The M1 transitions:
+The M1 transitions. Each change of the state, the error or the route gives `SetStatus` with the new status, except the start (`starting` is already stored) and `Shutdown` (the app quits, and the next startup sets `starting`).
 
 | State | Input | Next state | Effects |
 | --- | --- | --- | --- |
-| (new), no open session row | actor starts | `starting` | `Start` |
-| (new), open session row | actor starts | `starting` | `Resume` |
-| `starting` | `SessionReady` after `start` | `starting` | `PromptFirstTurn` |
+| (new), no open session row | `Begin` | `starting` | `Start` |
+| (new), open session row | `Begin` | `starting` | `Resume` |
+| `starting` | `SessionReady` and `Started(Ok)`, in either order | `starting` | `PromptFirstTurn` |
 | `starting` | first `TurnStarted` | `starting` | `OpenSession`, `BeginTurn` |
-| `starting` | `TurnCompleted` of the first turn | `idle` | `EndTurn`, `Claim` |
-| `starting` | `SessionReady` after `resume` | `idle` | `Claim` |
+| `starting` | `TurnCompleted` of the first turn | `idle` | `EndTurn`, `SetStatus`, `Claim` |
+| `starting` | `SessionReady` and `Resumed(Ok)`, in either order | `idle` | `SetStatus`, `Claim` |
 | `idle` | `Wake` | `idle` | `Claim` |
-| `idle` | `Claimed(Some(batch))` | `running` | `Prompt`, then `BeginTurn` on `TurnStarted` |
+| `idle` | `Claimed(Some(batch))` | `running` | `SetStatus`, `Prompt`, then `BeginTurn` on `TurnStarted` |
 | `idle` | `Claimed(None)` | `idle` | none |
-| `running` | `TurnCompleted { Completed or Interrupted }` | `idle` | `EndTurn`, `FinishInputs(Done)`, `Claim` |
-| `running` | `TurnCompleted { Failed }` | `idle`, or `error` after a login error | `EndTurn`, `FinishInputs(Retry, count)` |
+| `running` | `TurnCompleted { Completed or Interrupted }` | `idle` | `EndTurn`, `FinishInputs(Done)`, `SetStatus`, `Claim` |
+| `running` | `TurnCompleted { Failed }` | `idle` | `EndTurn`, `FinishInputs(Retry, count)`, `SetStatus`, `Claim` |
 | `running` | `Wake` | `running` | none. The deliveries wait. |
-| any | `Exited`, first time | `starting` | `FinishInputs(Retry, count)`, `DropDriver`, `Resume` (or `Start` with no session row) |
-| any | `Exited` or a failed `Resume` directly after an automatic resume | `error` | `SetStatus(Error)` |
-| any | `Error { LoginNeeded }` or `DriverError::LoginNeeded` | `error` (`LoginNeeded`) | `FinishInputs(Retry, no count)` |
-| `error` | `Retry` | `starting` | `Resume` or `Start` |
-| any | `Shutdown` | `stopped` | `FinishInputs(Retry, no count)`, driver `shutdown`, reply |
+| any | `Exited`, first time | `starting` | `EndTurn(Failed)`, `FinishInputs(Retry, count)`, `SetStatus`, `DropDriver`, `Resume` (or `Start` with no session row) |
+| any | `Exited` or a failed `Resume` or `Start` directly after an automatic restart | `error` (`ProcessExited`) | `FinishInputs(Retry, count)` for a prompted input, `SetStatus`, `DropDriver` |
+| any | `Error { LoginNeeded }` or `DriverError::LoginNeeded` | `error` (`LoginNeeded`) | `EndTurn(Failed)`, `FinishInputs(Retry, no count)`, `SetStatus`, `DropDriver` |
+| `error` | `Retry` | `starting` | `SetStatus`, `Resume` or `Start` |
+| any | `Shutdown` | `stopped` | `EndTurn(Interrupted)`, `FinishInputs(Retry, no count)`, `ShutdownDriver` |
+| `stopped` | `Shutdown` | `stopped` | `ShutdownDriver` |
 
-One turn at a time: `Claim` and `Prompt` occur only in `idle`, and the member leaves `idle` before `prompt` is called. `needs_approval`, `compacting` and `held` are not reached in M1. A `ToolResult` after `TurnCompleted` is accepted and stored with the turn of its tool call (PRD 6.1).
+`EndTurn` and `FinishInputs` occur only when a turn is open: `EndTurn` when `TurnStarted` arrived for it, `FinishInputs` when its input carries deliveries (not the first turn). Section 7 gives the other failures; each one that leaves a driver gives `DropDriver`.
+
+Rules of `step` (issue #60):
+
+- **One driver call at a time.** A call is pending from its effect (`Start`, `Resume`, `PromptFirstTurn`, `Prompt`) until its result input (`Started`, `Resumed`, `Prompted`, `ProviderFailed`). No driver effect occurs while a call is pending, except `ShutdownDriver`: the actor drops the pending call first (section 2.2).
+- **A new driver for each start.** `Start` and `Resume` make a new driver. When a driver exists, `DropDriver` comes first. `SetStatus` comes before `DropDriver`, because the shutdown of a driver can take its full limit. `DropDriver` with no driver (a failed `create`) does nothing. `ProviderFailed` means that the actor made no driver.
+- **Events and results in any order.** The actor drains events while a call is pending, so `SessionReady` can arrive before or after `Started` or `Resumed`, and `TurnStarted`, `TurnCompleted` or `Exited` can arrive before `Prompted`. The machine waits for both parts. An `Exited` that arrives while a call is pending takes effect at the result of that call. A `TurnCompleted` before `Prompted` makes the member `idle`, and the `Claim` waits for `Prompted`.
+- **"Directly after an automatic restart"** means before the first `TurnStarted` on the new driver. A process that exits again after a turn started on it gets a new automatic restart, and the attempt count of each delivery ends the loop (`failed` at the third attempt). A process that exits before any turn starts on it gives `error`, so an exit loop with no deliveries cannot occur. `Retry` and `Begin` are not automatic.
+- **Login before exit.** A `LoginNeeded` result gives `error` (`LoginNeeded`) also when the process exited or the start was automatic. An `UnknownSession` from `resume` ends the session row, then `Start` follows (an automatic resume stays automatic). `Unsupported` and `InvalidConfig` give `Other` also after an automatic restart.
+- **Each claimed input is finished one time.** A `Claimed(Some)` that cannot run (the member left `idle` while the claim was open, or the input is not the open claim) gives `FinishInputs(Retry, no count)` at once. A `Wake` while a claim is open gives a new `Claim` after an empty answer. An open claim stays open over a restart. `Shutdown` adds the open claim to its `FinishInputs`: the hub handles the claim first, because one channel keeps the order. A login error ends the open turn, so a later `TurnCompleted { Failed }` of that turn counts no attempt.
+- **A stray input is ignored with `Log`:** a result with no matching call, a `TurnStarted` with no prompt that waits, a `TurnCompleted` of a turn ID that the machine does not know, any event in `error`, any input in `stopped` but `Shutdown`. A `TurnCompleted` before its `TurnStarted` ends the turn and finishes its inputs with no `BeginTurn`, `EndTurn` or `OpenSession`.
+- **Transcript.** `TextDelta`, `ToolCall`, `ToolResult`, `Usage` and `Error` of the open turn give `Transcript`. A `ToolResult` goes to the turn of its `ToolCall`, also after `TurnCompleted` or in a later turn (PRD 6.1). A late `Usage` goes to the turn that ended last. `Compacted`, `PermissionRequest` and `PermissionClosed` give only `Log` in M1.
+- **`Log` texts hold no message body and no tool input.** They name events and IDs.
+
+One turn at a time: `Claim` and `Prompt` occur only in `idle`, and the member leaves `idle` before `prompt` is called. `needs_approval`, `compacting` and `held` are not reached in M1. A unit test covers each row, and a property test covers the rules above with random inputs.
 
 The actor builds the turn input from a `TurnBatch` with `supervisor/turn_input.rs`, in the exact shape of PRD 7.4. It builds the instruction text from `templates/protocol_card.txt` with `supervisor/card.rs`. The first turn text is `templates/first_turn.txt`.
+
+Rules of the turn input that PRD 7.4 does not give:
+
+- The header of a message gives the kind only when it is not `message`. The PRD example shows `#43 from fixer, routed ...` with no kind. The routed part is M2.
+- A message of the human has the label `(the human)` after the name: `#12 from human (the human), task:` (PRD 12). An external member has `(external member)`.
+- The roster line follows the first line: `Members now: impl (implementer), human (the human).`
+- A body is untrusted (PRD 12). Each line break of a body (`\r\n`, `\r`, U+2028 and the other Unicode line breaks) becomes `\n`, and the trailing line breaks are removed. A body line that a reader can take for a frame line (`#` and a number, `[room`, `Members now:`, `Reply with the send tool`, also after spaces or invisible characters) gets a `\` before its first visible character. A name field gets no line break. Thus a body cannot add a sender label or a frame line.
+
+The instruction text is the card, then `Room brief:` and the brief, then `Your instructions:` and the prompt of the agent. An empty brief or prompt is left out. `{roster with roles}` lists the other agents as `"name" (role)`, or `none`. The human, the member itself and removed members are not in it. `{cwd}` is the working directory of the member, else the repository of the room. One pass fills the placeholders, so a value cannot add a placeholder.
 
 ### 4.3 Driver events to the store and the UI
 
