@@ -1174,6 +1174,57 @@ describe("older pages (loadOlder)", () => {
     }
   });
 
+  test("a snapshot that keeps nothing ends the range, so a later loadOlder starts a new one (review round 2, P2-1)", async () => {
+    const log = messages(1, 30);
+    const { core, controller } = await started(messages(7, 9), 3);
+    const first = controller.loadOlder();
+    core.resolve("readMessages", messages(4, 6));
+    await first;
+    for (let seq = 10; seq <= 30; seq += 1) {
+      core.emit(appended(message(seq)));
+    }
+    // The page moved past the loaded pages: the snapshot keeps nothing.
+    let resync = controller.resync();
+    expect(await answerResync(core, messages(28, 30), log)).toBe(0);
+    await resync;
+    expect(controller.getState().room?.messages[0]?.seq).toBe(28);
+    // A new page of older messages stays at the next focus, and is read again.
+    const second = controller.loadOlder();
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 24, 3]]);
+    core.resolve("readMessages", messages(25, 27));
+    await second;
+    resync = controller.resync();
+    expect(await answerResync(core, messages(28, 30), log)).toBe(1);
+    await resync;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual(
+      messages(25, 30).map((item) => item.seq),
+    );
+  });
+
+  test("create_room ends the range of the room before it (review round 2, P3-1)", async () => {
+    const { core, controller } = await started(messages(7, 9), 3);
+    const older = controller.loadOlder();
+    core.resolve("readMessages", messages(4, 6));
+    await older;
+    const two = summary({ id: "room-2", name: "Two" });
+    const created = controller.createRoom({ name: "Two", brief: "", repoPath: "/x", agents: [] });
+    core.resolve("createRoom", { room: two, members: [] });
+    await created;
+    const inTwo = (seq: number) => message(seq, { roomId: "room-2" });
+    for (let seq = 1; seq <= 9; seq += 1) {
+      core.emit(appended(inTwo(seq)));
+    }
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary(), two]);
+    core.resolve("getRoom", { room: two, members: [] });
+    core.resolve("readMessages", [inTwo(7), inTwo(8), inTwo(9)]);
+    await resync;
+    // Messages 4 to 6 of room-2 came live: they are not older pages.
+    expect(core.calls("readMessages")).toEqual([]);
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual([7, 8, 9]);
+  });
+
   test("live messages between the loaded pages and the page stay as the bridge until the window passes the pages", async () => {
     // readLimit 3, keepOlderPages 2: the window is the 6 messages before the page.
     const log = messages(1, 17);

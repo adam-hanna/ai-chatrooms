@@ -9,9 +9,13 @@ import { vi } from "vitest";
  * restores them itself: with `vi.useRealTimers()` in an `afterEach` of its
  * `describe` or of its file, or in a `finally`. The hooks of the setup file run
  * after the hooks of the test file, so this check sees the result of them.
+ * Fake timers from a `beforeAll` with a restore in an `afterAll` fail each
+ * test of the block: install them in each test, or in a `beforeEach`.
  */
 export function checkFakeTimers(): void {
-  if (!vi.isFakeTimers()) {
+  // `vi.setSystemTime` with real timers fakes `Date` alone: `isFakeTimers` is
+  // then `false`, but the mocked time is set.
+  if (!vi.isFakeTimers() && vi.getMockedSystemTime() === null) {
     return;
   }
   vi.useRealTimers();

@@ -412,12 +412,14 @@ export function createCoreController(
             // `keepOlderLimit` messages before the page (design 8.3).
             const pageFirst = pageRun(messages, roomId)[0]?.seq;
             const range = loaded;
-            const window =
+            const windowStart =
               range === null || pageFirst === undefined
                 ? null
                 : Math.max(range.from, pageFirst - keepOlderLimit);
             const keepFrom =
-              range !== null && window !== null && window <= range.to ? window : null;
+              range !== null && windowStart !== null && windowStart <= range.to
+                ? windowStart
+                : null;
             if (applySnapshot(snapshot, messages, marks, keepFrom)) {
               const first = state.room?.messages[0]?.seq;
               if (

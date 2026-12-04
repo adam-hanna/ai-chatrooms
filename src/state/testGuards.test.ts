@@ -53,11 +53,26 @@ function joinPath(from: string, spec: string): string {
   return parts.join("/");
 }
 
-/** The files that a file imports with a relative path (also `import type` and `export … from`). */
-function importsOf(path: string, text: string, files: Record<string, string>): string[] {
+/**
+ * The files that a file imports with a relative path: `import … from`,
+ * `export … from`, `import "…"` and `import(…)` (also with a template string
+ * with no `${…}`). With `values`, a type-only import (`import type`,
+ * `export type … from`) does not count: it has no effect at run time.
+ *
+ * Not found: `vi.importActual`, `vi.mock` factories, `import.meta.glob` and
+ * an import path that is computed at run time.
+ */
+function importsOf(
+  path: string,
+  text: string,
+  files: Record<string, string>,
+  values = false,
+): string[] {
   const found: string[] = [];
-  for (const match of text.matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"'?]+)["']/g)) {
-    const base = joinPath(path, match[1] ?? "");
+  const source = values ? text.replace(/^\s*(?:import|export)\s+type\b[^;]*;/gm, "") : text;
+  for (const match of source.matchAll(/(?:from|import)\s*\(?\s*["'`](\.{1,2}\/[^"'`?$]+)["'`]/g)) {
+    // Vite and tsc resolve `./x.js` to `./x.ts` (or `.tsx`).
+    const base = joinPath(path, (match[1] ?? "").replace(/\.jsx?$/, ""));
     const hit = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]
       .map((ending) => base + ending)
       .find((candidate) => candidate in files);
@@ -69,7 +84,7 @@ function importsOf(path: string, text: string, files: Record<string, string>): s
 }
 
 /** Each file that `starts` reach through relative imports, the starts included. */
-function reach(starts: string[], files: Record<string, string>): Set<string> {
+function reach(starts: string[], files: Record<string, string>, values = false): Set<string> {
   const seen = new Set<string>();
   const queue = starts.filter((path) => path in files);
   while (queue.length > 0) {
@@ -78,20 +93,22 @@ function reach(starts: string[], files: Record<string, string>): Set<string> {
       continue;
     }
     seen.add(path);
-    queue.push(...importsOf(path, files[path] ?? "", files));
+    queue.push(...importsOf(path, files[path] ?? "", files, values));
   }
   return seen;
 }
 
 /**
  * The test helpers: each module that a test file or a setup file reaches
- * through relative imports, and that the app does not reach from `main.tsx`.
+ * through relative imports, and that the app does not reach from `main.tsx`,
+ * both at run time (type-only imports do not count on either side). A module that the app also
+ * imports as a value is an app module, and the rules do not read it.
  */
 function testHelpers(files: Record<string, string>, setup: string[]): Set<string> {
-  const app = reach(["/src/main.tsx"], files);
+  const app = reach(["/src/main.tsx"], files, true);
   const roots = [...Object.keys(files).filter(isTest), ...setup];
   const helpers = new Set<string>();
-  for (const path of reach(roots, files)) {
+  for (const path of reach(roots, files, true)) {
     if (!isTest(path) && !app.has(path)) {
       helpers.add(path);
     }
@@ -288,6 +305,18 @@ describe("the rules", () => {
       "/src/zz/setupOnly.ts",
     ]);
     expect(clockWaits(files["/src/zz/pause.ts"] ?? "")).toEqual(["setTimeout("]);
+  });
+
+  test("a .js ending, a template import() and a type-only import of the app (review round 2, P3-2)", () => {
+    const files: Record<string, string> = {
+      "/src/main.tsx": 'import type { Pause } from "./zz/pause";\nimport { App } from "./App";',
+      "/src/App.tsx": "",
+      "/src/zz/pause.ts": "",
+      "/src/zz/later.ts": "",
+      "/src/zz/a.test.ts":
+        'import { pause } from "./pause.js";\nconst later = await import(`./later`);',
+    };
+    expect([...testHelpers(files, [])].sort()).toEqual(["/src/zz/later.ts", "/src/zz/pause.ts"]);
   });
 
   test("the setup files come from vite.config.ts", () => {
