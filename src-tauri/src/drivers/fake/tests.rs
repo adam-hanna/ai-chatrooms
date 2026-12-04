@@ -365,14 +365,63 @@ async fn exit_sends_exited_and_no_turn_completed() {
         nothing_waits(&mut h.events).await,
         "Exited is the last event"
     );
-    // A call after Exited fails, and it is a violation of the supervisor.
+    // A call after the exit fails. The first one is correct: the supervisor
+    // can call before it reads `Exited`. A call after that error is a
+    // violation.
     assert!(matches!(
         h.driver.prompt(input("y")).await,
         Err(DriverError::Exited { code: Some(1) })
     ));
+    assert!(h.control.violations().is_empty());
+    assert!(matches!(
+        h.driver.prompt(input("z")).await,
+        Err(DriverError::Exited { code: Some(1) })
+    ));
     let violations = h.control.violations();
     assert_eq!(violations.len(), 1, "{violations:?}");
-    assert!(violations[0].contains("after Exited"), "{violations:?}");
+    assert!(
+        violations[0].contains("after a call returned Exited"),
+        "{violations:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_before_the_supervisor_can_see_exited_is_no_violation() {
+    // Round 2 review of PR #80, P2-1: an idle member crashes while the actor
+    // has a claim answer, and the actor calls `prompt` before it reads the
+    // `Exited` event. That actor is correct.
+    let mut h = harness(FakeScript::default()).await;
+    started(&mut h).await;
+    assert!(h.control.exit(&member(), Some(1)));
+    assert!(matches!(
+        h.driver.prompt(input("x")).await,
+        Err(DriverError::Exited { code: Some(1) })
+    ));
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::Exited { code: Some(1) }
+    );
+    h.driver.shutdown().await.unwrap();
+    assert!(
+        h.control.violations().is_empty(),
+        "{:?}",
+        h.control.violations()
+    );
+}
+
+#[tokio::test]
+async fn no_event_arrives_after_shutdown_returned() {
+    // Round 2 review of PR #80, P3-1: `exit`, then `shutdown`.
+    let mut h = harness(FakeScript::default()).await;
+    started(&mut h).await;
+    assert!(h.control.exit(&member(), None));
+    h.driver.shutdown().await.unwrap();
+    // What the channel holds now came before the return of `shutdown`.
+    while h.events.try_recv().is_ok() {}
+    drop(h.driver);
+    drop(h.control);
+    drop(h.provider);
+    assert_eq!(drain(h.events).await, Vec::<DriverEvent>::new());
 }
 
 #[tokio::test]
@@ -773,6 +822,50 @@ async fn drain(mut events: mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
         seen.push(event);
     }
     seen
+}
+
+/// Round 2 review of PR #80, P3-2: the events of the steps after `End` all
+/// arrive, also when the turn task ends its turn before `prompt` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_events_after_end_are_never_lost() {
+    let late = |n: u32| {
+        FakeStep::Event(DriverEvent::ToolResult {
+            id: n.to_string(),
+            ok: true,
+            summary: String::new(),
+        })
+    };
+    let steps = vec![
+        FakeStep::End(StopReason::Completed),
+        late(1),
+        late(2),
+        late(3),
+    ];
+    for round in 0..2000_u32 {
+        let (provider, control) = FakeProvider::new("fake");
+        control.default_script(turn(steps.clone()));
+        let (mut driver, events) = driver_for(&provider, member()).await;
+        driver.start(&cfg()).await.unwrap();
+        driver.prompt(input("x")).await.unwrap();
+        // Wait until the task is done, then close the channel.
+        let mut events = events;
+        let mut seen = Vec::new();
+        while seen.len() < 6 {
+            seen.push(next(&mut events).await);
+        }
+        drop(driver);
+        drop(control);
+        drop(provider);
+        seen.extend(drain(events).await);
+        let late_ids: Vec<&str> = seen
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(late_ids, ["1", "2", "3"], "round {round}: {seen:?}");
+    }
 }
 
 /// The ends of a turn and of a driver are final, also on a multi-thread
