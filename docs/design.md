@@ -59,8 +59,8 @@ src/
 Hard rules:
 
 - The strings `claude` and `codex` do not occur in `hub/`, `supervisor/`, `bus_mcp/`, `store/` or `model/`. A provider is a `ProviderId` value that comes from the database or from a `ProviderDescriptor`. The test `tests/architecture.rs` reads the source files and fails on a hit.
-- Platform-specific code is permitted only in `process/platform.rs`: `unsafe` (with `#[allow(unsafe_code)]` on each function), `target_os`, `target_family`, `target_vendor`, a `cfg` with `unix` or `windows`, and the paths `os::unix` and `os::windows`. The crate lint changes from `forbid` to `deny`. `tests/architecture.rs` reads the code with no comment and no string, and fails on a hit.
-- The test seams of `cli_env` (`ProviderOptions::for_fake_providers`, `check_cli: false`) occur in `src/` only in `cli_env/` and in test code. `tests/architecture.rs` checks it, so the app always runs the CLI checks.
+- Platform-specific code is permitted only in `process/platform.rs`: `unsafe` (with `#[allow(unsafe_code)]` on each function), `target_os`, `target_family`, `target_vendor`, a `#[cfg]`, `#![cfg]`, `#[cfg_attr]` or `cfg!` with `unix` or `windows` anywhere up to its closing bracket (also over more than one line; a call of a function named `cfg` is not one), the paths `os::unix`, `os::windows`, `os::fd`, `os::macos`, `os::linux`, `os::darwin` (also in a `{..}` list), `signal::unix`, and `net::Unix..`. The crate lint changes from `forbid` to `deny`. `tests/architecture.rs` reads the code with no comment and no string, and fails on a hit.
+- The test seams of `cli_env` occur in `src/` only in `cli_env/` and in test code: each use of the names `for_fake_providers` and `check_cli`. Test code is a file `tests.rs`, a file in a directory `tests`, a file with `#![cfg(test)]`, the file of a `#[cfg(test)] mod name;`, or an item (a module, a function, a `use`) with `#[cfg(test)]` or `#[cfg(all(test, ..))]`, up to the end of its block. `tests/architecture.rs` checks it, so the app always runs the CLI checks with `ProviderOptions::default()`.
 - No `sqlx::query!` macro. Use `sqlx::query` and `sqlx::query_as` with hand-written row mapping. The build needs no database.
 
 ## 2. Shared types
@@ -271,6 +271,8 @@ Rules of the contract. PRD 6.1 has the rules for each provider. These rules are 
 - **`prompt` returns when the CLI has the input.** It returns `TurnRunning` if a turn runs. The supervisor never causes this error. It is a guard.
 - **`shutdown` is graceful and has a limit.** It calls `ChildControl::stop`, which is the stop procedure of section 4.5. It is safe to call two times.
 - **A dropped call.** The supervisor can drop the future of a call (a time limit, a shutdown). After that, the only valid call is `shutdown`, and `shutdown` must then stop each process that the driver started, also one that the dropped call started.
+- **A dropped driver.** A drop of the driver (its member actor stopped, also by `Core::abort`) closes it at once, and its `Drop` aborts each task that it started. **No event goes out after `drop` returned.** To keep this on a multi-thread runtime, the check of the state and the send must be one step for `Drop`: wait for room first with no lock held (`events.reserve().await`), then take the state lock, check, `permit.send(event)` (it does not wait), and release the lock. `Drop` closes the state under the same lock. A check, a release of the lock and then a send has a window, and a test sees it in about 2 % of the runs. **I/O that is already in progress at the drop** (a request that the driver already wrote, a tool call that already started) is not undone: it stops at the next await of its task, which the abort cancels, and its result gives no event. A driver that keeps a `CoreToken` of the core (section 4.4) gives each of its tasks a clone, so that `Core::abort` also waits for them.
+- **Calls after `Exited`.** Each call on a driver that exited returns `DriverError::Exited`. A call before the supervisor can know of the exit is correct. A call after the supervisor read `Exited`, or after a call returned that error, breaks the rule "drop the driver".
 - **Debug output.** `TurnInput`, `DriverEvent` and `HubCommand` hold message bodies and tool inputs in their `Debug` output. Log such a value only at debug level.
 - **A model that is not in `list_models` is `InvalidConfig`** at `start` and `resume`. A driver sends only values from its list (PRD 6.3).
 - **Logging.** A driver logs CLI output only at debug level, and never the outputs of "Never log" in `docs/drivers.md`. `AgentEnv` and `BusUrl` have no `Debug` output of their values.
@@ -335,7 +337,7 @@ SQLite has one writer at a time. The store makes this structural:
 - `Store` has two pools. The **write pool** has one connection. The **read pool** has four. A write never gets `SQLITE_BUSY`.
 - Each write to `rooms`, `members`, `messages` and `deliveries` is a method of `HubWriter`. `Store::take_hub_writer` returns the value one time. A second call returns `StoreError::HubWriterTaken`. `HubWriter` is not `Clone`, and each method takes `&mut self`. Only the hub task holds it.
 - `SupervisorStore` and `ProcessLog` are `Clone`. They write only their own tables.
-- `tests/architecture.rs` fails if an `INSERT`, `REPLACE`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`. SQL is text, so it reads each string literal as the compiler decodes it (a `\` at the end of a line joins the lines), with SQL comments removed, and it finds a statement at the start of a string, after `;`, or after the `)` of a `WITH` clause. It also finds a quoted table name, a `main.` prefix and an alias before `SET`. Do not build the SQL of a hub write from pieces outside `store/hub.rs`: the check cannot see that.
+- `tests/architecture.rs` fails if an `INSERT`, `REPLACE`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`. SQL is text, so it reads each string literal as the compiler decodes it (a `\` at the end of a line joins the lines), with SQL comments removed, and it finds a statement at the start of a string, after `;`, or after the `)` of a `WITH` clause. It also finds a quoted table name, a `main.` prefix, an alias, `INDEXED BY`, a statement after `BEGIN` (a trigger) or `EXPLAIN`, and `\x` and `\u{..}` escapes. To keep prose out ("delete from messages failed"), it needs the word that SQL puts after the table: `(`, `{`, `VALUES`, `SELECT`, `DEFAULT` or `WITH` after `INSERT INTO t`; `{`, or `SET` and then a name and `=`, `(`, `{`, a quoted name or the end of the string, after `UPDATE t`; the end, `;`, `{`, `WHERE`, `RETURNING`, `ORDER` or `LIMIT` after `DELETE FROM t`. A `{` is a placeholder of `format!`, and the end of the string is the usual start of a `QueryBuilder`. Prose with the form of a statement still gives a hit, for example `.context("delete from messages")`, `"delete from deliveries where the room is gone"`, `"update members set status = idle"`: use other words in such a text. Do not build the SQL of a hub write from pieces outside `store/hub.rs`: the check cannot see that.
 
 ### 3.3 The store API
 
@@ -456,6 +458,15 @@ impl ProcessLog {
 
 `rooms.next_seq` is read and incremented in the transaction that inserts the message. A failed transaction leaves it as it was. This, with the one hub task, gives a `seq` with no gaps.
 
+Rules of the store methods that the signatures do not show:
+
+- **Errors.** A unique constraint gives `Conflict`, and a foreign key gives `NotFound`. Each text names the true cause. `create_room` refuses a member whose `room_id` is not the ID of the room with `Conflict`, and writes nothing. `append_message` refuses a sender or a recipient that is not a member of the room with `NotFound`.
+- **Only the rows that the call changes.** `claim_deliveries` returns only the deliveries that it set to `in_turn`. A second claim with the same input ID does not return the deliveries of the first claim again. `finish_inputs` changes only deliveries of the member in `in_turn`, so a second call for the same inputs, also a second `Done` with another turn ID, changes nothing and returns nothing.
+- **Size limit.** One `claim_deliveries` takes the pending deliveries of the member in `seq` order while the sum of their body bytes (UTF-8) stays at or below `MAX_TURN_INPUT_BYTES` (64 KiB, section 4.2). It always takes the first one, also when that body alone is larger. The rest stays `pending`, and the supervisor claims it with its next claim after the turn. The hub computes the pending count and the depth from the claimed deliveries only, so it needs no change. Until PR #92 adds the constant to `model`, the store has a private copy with a `TODO(#92)`.
+- **The first end stays.** `end_turn`, `end_session` and `ProcessLog::record_ended` change nothing on a row that already ended, and return `Ok`. A turn thus keeps the state and the usage of its first end, and `close_open_turns` does not touch it.
+- **Transactions.** Each write transaction starts with `BEGIN IMMEDIATE`, so a transaction that reads first cannot fail with `SQLITE_BUSY_SNAPSHOT` at its first write, also when a second process opens the file.
+- **Query plans.** `pending_counts` runs for each post, so it starts from the members of the room and reads only their `pending` deliveries through `deliveries_by_recipient`. A test checks its plan. `claim_deliveries`, `finish_inputs` and `in_turn_deliveries` use `deliveries_by_recipient`. `messages`, `deliveries` and `failed_deliveries` use the primary keys. `turns_of` and `turn_events` are reads for tests: `turns_of` scans `turns`. Add an index on `turns(member_id)` with a migration when the UI reads turns.
+
 ## 4. Actors and channels
 
 ```
@@ -530,7 +541,7 @@ pub enum HubError {
     BodyTooLarge { bytes: usize, limit: usize }, AllNotAllowed, UnknownReplyTo(Seq),
     InvalidArguments(String),
     NoRecipient,                 // the human sent an empty `to` (step 2 below)
-    KindNotAllowed(MessageKind), // an agent sent `system` (PRD 9)
+    KindNotAllowed(MessageKind), // an agent or the human sent `system`: only the app makes it (PRD 9)
     InvalidRoom(String),         // a `NewRoom` that is not valid; the text says why
     RoomNotFound(RoomId), MemberNotFound(MemberId),
     Store(StoreError), Stopped,
@@ -554,9 +565,9 @@ pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                  events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
 ```
 
-The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it answers, emits and wakes with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
+The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it emits, wakes and then answers, with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
 
-1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
+1. Check the draft (`hub/validate.rs`): room state, kind, body (the body rule of section 5.3), each recipient name, `reply_to`.
 2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
 3. Compute `depth`: 0 for the human. For an agent: 1 plus the highest depth of the messages that its deliveries in `in_turn` carry. With no such delivery, 1. M1 leaves `sent_in_turn` empty: the hub does not know the turn ID while the turn runs, and nothing in M1 reads the column.
 4. `append_message`: the message and its deliveries, in one transaction.
@@ -575,6 +586,7 @@ pub fn validate_draft(draft: &MessageDraft, room: &Room, sender: &Member, roster
 pub struct CheckedDraft { /* private: only validate_draft makes one */ }
 impl CheckedDraft {   // room(), from(), from_kind(), kind(), body(), reply_to()
     pub fn to(&self) -> Vec<MemberId>;   // the `to` of the message row
+    pub fn to_human(&self) -> bool;      // `to` names the human (section 5.2, `to_human`)
 }
 
 // hub/routing.rs
@@ -588,14 +600,29 @@ Rules that the PRD does not give:
 
 - A name of `to` loses one leading `@`, then must be the exact name of an active member of the room, or `all`. No case folding: a name in another case or with a look-alike character is unknown. The error repeats the name escaped and cut to 48 characters.
 - The sender's own name is ignored before the routing. A `to` with only the sender is thus an empty `to`. A name two times gives one entry. `all` expands to the active agents, in roster order.
-- The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human.
-- A body has no control character except tab, line feed and carriage return (`InvalidArguments`). The body limit counts bytes.
-- A sender that is removed or is not in the room gets `MemberNotFound`. The human can send the kind `system`. Only an agent gets `KindNotAllowed`.
-- A room name has no space at its start or end, no control character, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty.
+- The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human, and `CheckedDraft::to_human()` gives the `to_human` of the `send` result (section 5.2). PRD 7.2, rule 3 says the same.
+- The body rule of section 5.3: the limit counts bytes, then the refused characters (`InvalidArguments`), then a body with no visible character is `EmptyBody`, then a row of more than 8 hidden characters plus 1 for each line feed in the row (`InvalidArguments`).
+- A sender that is removed or is not in the room gets `MemberNotFound`. Only the app makes `system` messages: an agent and the human both get `KindNotAllowed`.
+- A room name has a visible character, no white space at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check compares the key of section 5.3: it ignores the case and each hidden character, and takes each row of blank characters as one space. It does not normalise. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
 
-`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor`.
+`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor` (each recipient whose delivery of that message is `failed`). When one call fails the deliveries of several messages, the hub emits `MessageAppended` for each of them in `seq` order, then one `MemberChanged` with the new pending count.
 
-`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. When the caller of a claim dropped its reply, nobody knows the input, so the hub returns the claimed deliveries to `pending` with no attempt counted. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
+`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. No `await` separates the commit of a claim from its answer, so an error answer always means that the hub claimed nothing. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
+
+**Who returns a claimed input.** A claim sets deliveries to `in_turn` under an `InputId` that the member actor made (`Effect::Claim(id)`). The rule: while the app runs, no delivery stays `in_turn` with no owner. The member actor owns each input from the moment it sends `ClaimDeliveries` until a `FinishInputs` names that input. The hub cannot know what happens to an answer after it sent it, so the duty is the actor's in each case:
+
+| Case | Who returns the deliveries |
+| --- | --- |
+| The turn of the input completes or fails | The actor: `FinishInputs` with the outcome of the turn (section 4.2). |
+| The claim gives an error | Nobody: the hub claimed nothing. Exception: `Stopped`, when the hub task ended. Then the core stops, and the next startup runs `recover`. |
+| The actor drops its claim future before the answer (the hub sees the dropped reply) | The hub at once: `pending` with no attempt counted, `MemberChanged`, then `wake`. The actor also sends `FinishInputs(Retry { count_attempt: false })` for the input, as in the next row, because it cannot know if the hub saw the drop. |
+| The actor drops its claim future after the answer, or it has a `TurnBatch` that it does not prompt (it left `idle`, the input is not its open claim, `Shutdown` before `BeginTurn`) | The actor: `FinishInputs(Retry { count_attempt: false })` for that input ID. The hub cannot see this case. |
+| The actor stops (`Shutdown`) with a claim or a turn open | The actor: its `FinishInputs(Retry { count_attempt: false })` names the open input and the input of the open claim. One channel keeps the order, so the hub handles the claim before the finish. |
+| The actor task ends with no `Shutdown` (a panic) | The manager: it reads `Store::in_turn_deliveries(member)` and sends `FinishInputs(Retry { count_attempt: true })` for each input ID that it finds, before it starts a new actor for the member. The attempt stops a loop of panics at the third time. |
+| `Core::abort`, or a crash or a kill of the core | The next startup: `HubWriter::recover`. |
+| A member is removed (M2) | The command that removes it returns its `in_turn` deliveries. M1 removes no member. |
+
+`FinishInputs` for an input with no `in_turn` delivery changes nothing and sends nothing. Thus an actor that is not sure if it owns an input sends the finish. A failed finish changed nothing (one transaction): the actor sends it again (section 4.2, "Effect results"). After a `Retry` the hub wakes the member when it has a `pending` delivery, so the returned deliveries get a new turn.
 
 ### 4.2 Supervisor (`supervisor/mod.rs`)
 
@@ -626,6 +653,7 @@ pub struct SupervisorDeps {
     pub spawner: Arc<dyn ProcessSpawner>,
     pub events: Arc<dyn EventSink>,
     pub scratch_root: PathBuf,
+    pub core_token: CoreToken,                // NOT YET IN supervisor/mod.rs: see 4.4
 }
 /// Makes the channel first, so that the hub can get the link before the manager runs.
 pub fn supervisor_channel() -> (SupervisorHandle, mpsc::UnboundedReceiver<SupervisorCommand>);
@@ -633,7 +661,7 @@ pub fn spawn_supervisor(rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: Su
     -> JoinHandle<()>;                                                   // supervisor/manager.rs
 ```
 
-The **manager** owns a map from `MemberId` to the inbox of a member actor. It keeps the task of each member actor in a `tokio::task::JoinSet` that is a part of the manager task, so that an abort of the manager task (`Core::abort`) also aborts each actor. No actor task is started with a plain `tokio::spawn` that nobody owns. It starts an actor on `MemberAdded`, and at startup for each agent member of a running room. The command channel is unbounded because each command is a small signal and the hub must never wait for it. The manager sends a `Wake` to a member inbox with `try_send`: a full inbox already holds a wake.
+The **manager** owns a map from `MemberId` to the inbox of a member actor. It keeps the task of each member actor in a `tokio::task::JoinSet` that is a part of the manager task, so that an abort of the manager task (`Core::abort`) also aborts each actor. No actor task is started with a plain `tokio::spawn` that nobody owns. Each actor holds a `CoreToken` of the core (section 4.4) for its whole life, so that `Core::abort` returns only when each actor has stopped: an aborted task stops only at its next poll, and the abort of a `JoinSet` does not wait for that. The manager gets the token from `SupervisorDeps` (a field that the owner adds: see the note of section 4.4). It starts an actor on `MemberAdded`, and at startup for each agent member of a running room. The command channel is unbounded because each command is a small signal and the hub must never wait for it. The manager sends a `Wake` to a member inbox with `try_send`: a full inbox already holds a wake.
 
 A **member actor** owns one `Box<dyn AgentDriver>`, the receiver of its events, and its state machine. It is the only code that calls that driver. Its loop is a `select!` over the inbox and the driver events.
 
@@ -732,12 +760,12 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 7. The driver writes the input to the CLI. `TurnStarted` arrives. The actor writes the `turns` row.
 8. The agent calls the bus tool `send` with `to: ["reviewer"]`. The CLI makes an HTTP request to the bus URL of `impl`.
 9. The bus resolves the token to the member `impl` and sends `HubCommand::Post { origin: Member(impl) }`.
-10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
+10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, emits, wakes `reviewer`, and answers. The bus returns `{"seq": 2, "delivered_to": ["reviewer"], "to_human": false}` to the agent.
 11. The actor of `reviewer` claims and starts its turn. Steps 4 to 7 run for `reviewer`, at the same time as the rest of the turn of `impl`.
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
 
-**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. `Core::start_with(CoreConfig)` takes the data directory, the driver factories and the event sink, so that a test gives fake providers. `Core::from_parts(CoreParts)` builds a core from handles, for tests of the commands: `CoreParts::new(name, version, store, hub, supervisors, providers, events)`, then `with_bus`, `with_processes` and `with_task` (the struct is `non_exhaustive`, so a later part needs a default and breaks no test). `CoreState::set_ready(core)` makes the core of a test the core of the Tauri commands. `Core::abort().await` is the test equivalent of a kill: it aborts each task of `CoreParts::tasks` (#74 gives the hub task and the supervisor manager task with `with_task`), returns when each one has stopped, and then calls `BusServer::stop`. The member actors stop with the manager (section 4.2). Child processes stay: after a real kill the watchdog and the sweep stop them (section 4.5). Thus after `abort` no task of that core runs, and a URL of its bus gets no answer: no connection, as after a real kill. `CoreConfig` carries the `ProviderOptions` of section 6, and a test uses `ProcessManager::without_watchdog`. A step that fails stops the startup, but steps 4 and 5 only set a status.
+**Startup and recovery.** `Core::start` in `state.rs` does these steps in order. `Core::start_with(CoreConfig)` takes the data directory, the driver factories and the event sink, so that a test gives fake providers. `Core::from_parts(CoreParts)` builds a core from handles, for tests of the commands: `CoreParts::new(name, version, store, hub, supervisors, providers, events)`, then `with_bus`, `with_processes` and `with_task` (the struct is `non_exhaustive`, so a later part needs a default and breaks no test). `CoreState::set_ready(core)` makes the core of a test the core of the Tauri commands. `Core::abort().await` is the test equivalent of a kill. It aborts each task of `CoreParts::tasks` (#74 gives the hub task and the supervisor manager task with `with_task`) and waits until each one has stopped. Then it drops the token of the core itself, waits until each other `CoreToken` of the core is dropped, and calls `BusServer::stop`. `CoreParts::token()` gives a token before the core is built. `Core::token()` gives one while the core runs (the core holds its own token until `abort`), and `Core::weak_token()` gives a `WeakCoreToken`: a core from `Core::start_with` thus also gives tokens, for example to `FakeControl::hold_core_token(core.weak_token())`. Each task of the core that is not in `CoreParts::tasks` holds one: each member actor (section 4.2), and through the actor each task of its driver (section 2.2). A token sends nothing: only its drop counts. A `WeakCoreToken` does not keep the core alive and gives a token (`upgrade`) while the core runs. Thus, when `abort` returns, no task of that core that holds a token runs, and a URL of its bus gets no answer: no connection, as after a real kill. Each call of `abort` keeps this: two calls at the same time (the second waits for the first), a call after a call that was cancelled by a time limit (the work stays in the core, and the next call continues it), and a call after the work is done (it returns at once). A token that no aborted task owns makes `abort` wait without end: a leak, which a test with a time limit shows. Do not call `abort` from a task of the core: it aborts its own task and does not complete. `abort` does not stop child processes (after a real kill the watchdog and the sweep stop them, section 4.5), blocking work that a task started (`spawn_blocking`), or a database statement that sqlx already gave to its SQLite thread: these continue to their end, so a commit can land after `abort` returned. Move a `CoreToken` into a `spawn_blocking` closure that `abort` must wait for. Note for the owner: the member actors of #72 get the token through a field `core_token: CoreToken` of `SupervisorDeps` (`supervisor/mod.rs`), which this design adds and the next change of that file must add. `CoreConfig` carries the `ProviderOptions` of section 6, and a test uses `ProcessManager::without_watchdog`. A step that fails stops the startup, but steps 4 and 5 only set a status.
 
 1. Open the store and run the migrations.
 2. `ProcessManager::start`, `install_exit_hooks`, and `sweep`: kill the children that an earlier core left (section 4.5).
@@ -754,7 +782,7 @@ The process of a killed core is gone, so each agent gets a new process, a new me
 
 **Shutdown.** Tauri calls `Core::shutdown` on exit. It has a limit of 5 s.
 
-1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted, calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
+1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted (the open input and the input of an open claim, section 4.1, "Who returns a claimed input"), calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
 2. `ProcessManager::stop_all` runs the stop procedure for each child that is still alive.
 3. The bus server stops. The hub handles its queue, then stops. The store closes.
 
@@ -997,7 +1025,8 @@ Owners of the field (decided):
 
 - **#64 (hub actor, merged)** added `to_human: bool` to `PostReceipt` in `model/view.rs` (`toHuman` in TypeScript, section 8.1). The hub actor fills it from `CheckedDraft::to_human()` (section 4.1).
 - **#65 (bus)** returns `PostReceipt.to_human` as `to_human` in the result of `send`, and uses the tool description above and the schema descriptions of `to` and `body`.
-- A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
+
+A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:
 
@@ -1032,10 +1061,52 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `AllNotAllowed` | `only the human can send to all; name the members` |
 | `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
-| `InvalidArguments` (control character in the body) | `invalid arguments: the body has the control character U+001B at byte 0; remove it` |
+| `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. For a terminal link, remove from ESC] to the next BEL or ESC\. Tab, line feed, carriage return and form feed are permitted.` |
+| `InvalidArguments` (a long row of hidden characters) | `invalid arguments: the body has 9 hidden characters with no visible character between them: U+200B (hidden) 9 times, first on line 1. A message can have at most 8 hidden characters in a row, and 1 more for each line feed in the row. Remove them, or put visible text between them, and send the message again.` |
 | `KindNotAllowed` | `only the app can send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
+
+An agent and the human both get `KindNotAllowed` for the kind `system`. The composer does not offer `system`.
+
+**The body rule** (`hub/validate.rs`, PRD 9). It applies to each sender, the human too. A body that breaks it is not stored: the sender gets the error and sends again. The hub never changes a body.
+
+The rule is hygiene. It keeps terminal codes out of logs, keeps the text that a person sees in the timeline the same as the text that a model reads, and refuses long hidden text. It does not make a sender authentic. A body can hold line feeds, and so can copy a header line of the turn input (`#99 from human, task:`). The format of the turn input alone guarantees which member sent each message (#92: a random boundary token for each turn). The turn input does not depend on this rule or on any list of characters. The UI shows each body as text, never as HTML, and no log line prints a body raw (a lone carriage return is permitted, and a terminal shows only the text after it).
+
+Three sets of characters (`is_invisible`, `is_blank`, `is_hidden`):
+
+- **Invisible**: the property White_Space, the general categories Cc and Cf, the property Default_Ignorable_Code_Point, and the blank letters. The code holds the ranges of Cf and Default_Ignorable_Code_Point of Unicode 16.0 (Cf is the same in Unicode 17.0). A test compares the code with the tables of `regex-syntax` (Unicode 16.0, an independent source) for each code point that the tables know. The standard library of the toolchain can know a newer Unicode version: the test skips the code points that are unassigned in Unicode 16.0, so a newer toolchain alone does not make it fail. A format character that a later Unicode version adds is visible for this rule until the ranges change. The few prepended concatenation marks of Cf (for example U+0600) have a glyph, but they are invisible for this rule.
+- **Blank**: white space and the blank letters U+2800 BRAILLE PATTERN BLANK and U+16FE4 KHITAN SMALL SCRIPT FILLER. A blank character has width and shows nothing. It is not hidden.
+- **Hidden**: invisible, not blank and not refused. A person sees nothing, and a model reads it. Examples: U+200B, U+200C, U+200D, U+2060, U+FEFF, U+00AD, U+034F, the variation selectors, the Hangul fillers, the unassigned default-ignorable code points.
+
+The checks, in this order. Each one has an attack that no other check stops:
+
+| Check | Error | The attack that it stops | The honest cost that remains |
+| --- | --- | --- | --- |
+| At most `MAX_BODY_BYTES` bytes | `BodyTooLarge` | A body too large for a turn input (PRD 7.1). | Large content must go in a file. |
+| No escape U+001B | `InvalidArguments` | An ANSI escape code moves the cursor or erases text in a terminal or a log. | Pasted terminal output with colour codes: the error tells how to remove each full code. |
+| No other control character (Cc), except tab, line feed, carriage return and form feed | `InvalidArguments` | Terminal control, and NUL, which breaks C strings and some tools. | Rare. A vertical tab or a bell in pasted output. |
+| No bidirectional control: Bidi_Control except the marks U+061C, U+200E and U+200F (that is U+202A to U+202E, U+2066 to U+2069) | `InvalidArguments` | "Trojan Source": the order of text that a person sees differs from the order that a model reads. | Text copied from a UI that adds isolates or embeddings, for example a phone number. The error names them, so one retry is sufficient. |
+| No U+2028 and U+2029 (Zl, Zp) | `InvalidArguments` | A renderer shows a line break that the model does not read as one. | Rare. Some text copied from a word processor. |
+| No tag U+E0000 to U+E007F | `InvalidArguments` | "ASCII smuggling": a model reads tags as ASCII, and a person sees nothing. | The three tag flags of Unicode (England, Scotland, Wales). |
+| No interlinear annotation U+FFF9 to U+FFFB | `InvalidArguments` | A renderer can hide the annotated text. | None known. |
+| No deprecated format character U+206A to U+206F | `InvalidArguments` | A renderer that supports them changes the shaping of the text after them, for example the digits that it shows. | None known: deprecated since Unicode 3.0. |
+| At least one visible character | `EmptyBody` | A message with no content that starts a turn for each recipient. | A body of only a prepended concatenation mark (U+0600, U+06DD). |
+| At most `MAX_HIDDEN_RUN` = 8 hidden characters in a row, and 1 more for each line feed in the row | `InvalidArguments` | A long hidden payload after a short visible text, for example 10 000 zero-width characters or variation selectors that hold bytes ("emoji smuggling"). | Hidden text with more than one hidden character on each line and no visible character, for example a byte order mark and a zero-width space on each of many lines. |
+
+A *row* is the text between two visible characters, or between a visible character and the start or the end of the body. Blank characters and line feeds in a row do not end it. Blank characters give no allowance; each line feed gives an allowance of 1. Thus a Braille drawing with rows of blank cells, nine lines that hold only U+200B, and the `cat` of nine files that hold only a byte order mark pass. The longest row in other honest text has about 3 hidden characters, for example U+FE0F U+200D in an emoji sequence. Persian (U+200C), Devanagari and emoji sequences (U+200D), emoji (U+FE0F), CJK ideographic variation sequences (U+E0100 to U+E01EF), Mongolian (U+180B to U+180F) and a byte order mark at the start of a file pass.
+
+The unassigned default-ignorable code points (U+2065, U+FFF0 to U+FFF8, U+E0080 to U+E00FF, U+E01F0 to U+E0FFF) are hidden, not refused. A refusal would stop nothing that the row limit and the variation selectors do not already permit, and it would refuse honest text when a later Unicode version assigns them.
+
+What the rule does not stop:
+
+- A sender can hide up to 8 hidden characters after each visible character, and 1 more on each extra line. For example one variation selector after each letter can hold one byte, which a person does not see and a model can decode when it is told how. The row limit only stops a long hidden payload after a short visible text.
+- Text that a person sees but reads wrongly: look-alike letters of other scripts, combining marks, a long line of spaces. The body is Markdown, and the UI renders it.
+- A copy of a header line of the turn input (see above).
+
+The error text names each different refused character with its kind, its count and the line of its first occurrence. Lines count from 1, at each line feed only. It names at most 5 characters and counts the others, so that a hostile body cannot make a long error, and it repeats no character of the body. An agent can thus remove all of them in one retry. For a long row it gives the number of hidden characters and line feeds of the first long row, its characters, the number of other long rows, and what to do: "Remove them, or put visible text between them". When the row has U+FEFF, it says that U+FEFF is the byte order mark of a pasted file.
+
+**Room names** use the same refused characters, and also refuse each control character (also tab and line feed), white space at the start or the end, and a name with no visible character. An invisible character at the start or the end is permitted: many emoji end with U+FE0F, and a person cannot see or remove it alone. The unique check compares a key (`room_name_key`): lowercase, with no hidden character, and with each row of blank characters and Hangul fillers as one space, with no space at an end. The stored name stays as the human typed it. Thus `billing` with U+200B or U+FE0F, `My Room`, `my` U+00A0 `room`, `my  room` and `my` U+3164 `room` collide with `my room` or `billing`, and `my room` and `myroom` do not. The key does not normalise: `café` in NFC and in NFD, full-width letters and look-alike letters of other scripts can both exist. Two Persian names that differ only by U+200C collide. Follow-up: normalise the key with NFKC. The crate `unicode-normalization` is in `Cargo.lock` but is not a dependency of the core.
 
 ### 5.4 What each driver passes
 
@@ -1141,7 +1212,7 @@ Rules:
 - **Discovery order.** (1) The environment variable `AICHATROOMS_CLI_<EXECUTABLE NAME IN UPPER CASE>`. (2) The setting `cli.path.<provider id>` in `app_meta`. M1 has no UI for it. (3) The `PATH` of the probe. (4) `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A path from (1) or (2) that does not exist is `ConfiguredPathMissing`. It is not a fall-through. A directory and a file that is not executable are not hits. The core starts each CLI by its full path.
 - **Flag check.** Run the CLI with `help_args`. Each flag of `required_flags` must be in the output, except those in `undeclared_flags`. A missing flag makes the provider not usable. A descriptor with no `required_flags` skips the check.
 - **Credential state.** `DriverFactory::credential_state`, with the agent environment. `ready` returns the provider only for `Subscription` (interim rule, section 2.2). `ready` runs the credential check again at each call, so that Retry after a login works with no refresh.
-- **Test seams.** A test never changes the environment of its own process (`std::env::set_var` is `unsafe`). It gives `ProbeOptions` to the probe and `ProviderOptions` to the service. With `check_cli: false` a test runs no child process, so it can use `tokio::time::pause`. Code outside `cli_env/` and outside tests never uses `for_fake_providers` or `check_cli: false` (`tests/architecture.rs`).
+- **Test seams.** A test never changes the environment of its own process (`std::env::set_var` is `unsafe`). It gives `ProbeOptions` to the probe and `ProviderOptions` to the service. With `check_cli: false` a test runs no child process, so it can use `tokio::time::pause`. Code outside `cli_env/` and outside tests never uses the names `for_fake_providers` or `check_cli` (`tests/architecture.rs`).
 - **Never log** a value of the environment. Log the shell, the count and the time.
 - **Working directory.** The app runs in `/` when Finder starts it. Each path in the core is absolute, and each child gets an explicit `cwd`.
 
@@ -1280,10 +1351,12 @@ impl RecordingSink { pub fn new() -> Self; pub fn events(&self) -> Vec<UiEvent>;
 The UI holds no source of truth. It keeps a cache that a pure reducer builds from snapshots and events (`src/state/reducer.ts`, tested with Vitest and no DOM). Nothing goes into `localStorage`.
 
 ```ts
+type ReadName = "providers" | "rooms" | "room" | "messages";
 type UiState = {
   core: { state: "starting" } | { state: "ready"; info: AppInfo } | { state: "failed"; error: CoreError };
   providers: ProviderStatus[];
   rooms: Record<string, RoomSummary>;
+  roomsLoaded: boolean;                      // the first list_rooms result arrived
   activeRoomId: string | null;
   room: null | {
     members: Record<string, MemberView>;
@@ -1291,20 +1364,53 @@ type UiState = {
     activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
     stale: boolean;                          // a gap was seen: read again
   };
+  readErrors: Record<ReadName, CoreError | null>;  // the last error of each read
 };
 type Action =
   | { type: "snapshot"; snapshot: RoomSnapshot; messages: MessageView[] }
   | { type: "event"; event: CoreEvent }      // one of the six events
   | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
-  | { type: "core"; core: UiState["core"] };
+  | { type: "core"; core: UiState["core"] }
+  | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }  // one page of the read after a gap
+  | { type: "reading"; read: ReadName } | { type: "readFailed"; read: ReadName; error: CoreError };
 ```
 
 Rules of the reducer:
 
 - Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
-- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale`. The store hook then calls `read_messages` with `afterSeq` and merges. Thus a lost event costs one read.
+- The controller (`src/state/controller.ts`) keeps the state, runs the reducer and starts the reads. The hook `useCore` (`src/state/useCore.ts`) gives its state to React (`useSyncExternalStore`). The controller checks after each change of the state, and after each read ends, if the state needs a read: no snapshot of the active room and no error (read the room), or `stale` and no error (read the missing messages). It does not use a React render to see a change, so a change that React would merge into one render is not lost. The table at the top of `controller.ts` lists the states and the next step of each.
+- While a read runs, the controller holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
+- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The controller then calls `read_messages` with `afterSeq` and merges each page (`messages`). A full page (200 messages) has `complete: false`, so `stale` stays set until the last page. Thus a lost event costs one read. A lost event of the newest message shows at the next event.
+- A read of the missing messages that fails sets `readErrors.messages` and keeps `stale`. The controller does not read again by itself. "Read again" (`reload`) reads from the last cached `seq`. Each page must move the end of the cache or close the gap. A page that does neither (a page with nothing new while the gap stays, or a full page that does not join the cache) is an error of the same kind ("The messages after #n are missing."). Thus each run of reads has at most one read more than the count of missing messages, and a core that does not agree with itself cannot cause a loop of reads.
 - `member://changed` replaces the member. The UI computes no state of its own.
-- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form.
+- The UI takes the last `seq` from its cached messages, never from `RoomSummary.lastSeq`, which is the value at the time of the read.
+- A snapshot of the active room keeps the older cached messages that join its list with no gap. The list of the snapshot wins for a `seq` that both have.
+- `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room. It holds the events of each part during its read. When a room read already runs, the controller reads the room again after it, because that read can be older than the lost events. The UI calls `resync()` when the core says that it lost state events (`core://resync`, issue #102). An event name that the UI does not know changes nothing and is never held, so a new event of the core does not break the UI build.
+- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
+- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
+
+### 8.4 The room view and its parts
+
+`RoomView` (`src/features/room/RoomView.tsx`) owns the layout of a room (PRD 11). The timeline (#70), the composer (#70) and the members panel (#71) each own one directory and fill one slot. Their props are their whole contract:
+
+```ts
+function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView> }): JSX.Element;
+function Composer(props: { members: MemberView[]; disabled: boolean;
+  onSend: (draft: MessageDraft) => Promise<void> }): JSX.Element;
+function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[];
+  activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
+  onRetry: (memberId: string) => Promise<void> }): JSX.Element;
+```
+
+- `messages` is in `seq` order with no gap. `members` holds each member, also the human, by ID (`Timeline`) or in snapshot order (`Composer`, `MembersPanel`). `Timeline` and `MembersPanel` also get a removed member (`MemberView.removed`, PR #110), so that the timeline can show the name of each sender. `MembersPanel` must not show a removed member as active. `Composer` gets only the members that are not removed. `isRemoved` (`src/state/members.ts`) is the check.
+- `disabled` is `true` when the room state is not `running`. `onSend` and `onRetry` reject with a `CoreError`. The part shows the message near its control.
+- **Timeline slot**: a flex column box with a fixed height that does not scroll. The root element of `Timeline` fills it (`flex: 1 1 auto; min-height: 0`) and scrolls (`overflow-y: auto`). `Timeline` owns its scroll element, for example with a ref to its root, to keep the view at the end or to go to the message of `replyTo`.
+- **Composer slot**: below the timeline, with the height of its content. It does not scroll. `Composer` limits the height of its text box.
+- **Header**: the room name, the state, a Full auto badge and the brief. The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
+- **Members slot**: a box with a fixed height that scrolls. `MembersPanel` needs no scroll code. A failed read of the providers shows above it.
+- The slots keep a fixed height also in a small window (below 720 px wide the members go below the timeline).
+- No part reads a class name or an element of `RoomView`. Each part keeps its styles in a CSS file in its own directory. It can use the tokens on `:root` and the classes `badge`, `badge-warning`, `muted`, `hint` and `field-error` of `src/styles.css`.
+- The tests of `RoomView` and of the shell replace the three parts with test doubles (`src/features/room/testDoubles.tsx`). A change of a part needs no change to those tests.
 
 ## 9. Testing plan
 
@@ -1335,11 +1441,16 @@ impl FakeControl {
     pub fn exit(&self, member: &MemberId, code: Option<i32>) -> bool;
     pub fn members(&self) -> Vec<MemberId>;        // in the order of their first `create`
     /// Each break of the driver contract: a prompt in a running turn, a call
-    /// after a call returned `DriverError::Exited` (a call before the supervisor
-    /// can read `Exited` is correct), a call after `shutdown`, a call other than
-    /// `shutdown` after a dropped
-    /// call future, a script error. A test checks that the list is empty.
+    /// after the supervisor read `Exited` or got `DriverError::Exited` (a call
+    /// before the supervisor can know of the exit is correct), a call after
+    /// `shutdown`, a call other than `shutdown` after a dropped call future, a
+    /// script error. A test checks that the list is empty.
     pub fn violations(&self) -> Vec<String>;
+    /// The tasks of the drivers that run now. A dropped driver aborts its turn task.
+    pub fn live_tasks(&self) -> usize;
+    /// Each task of the drivers holds a token of that core, so that its
+    /// `Core::abort` also waits for them. The control keeps a weak token.
+    pub fn hold_core_token(&self, token: WeakCoreToken);   // core.weak_token()
 }
 pub struct FakeScript {
     pub start: FakeStart,                // Ok { route }, LoginNeeded, StartCheck(..), Hang
@@ -1382,7 +1493,7 @@ A `Send` or `Tool` step sends `ToolCall` (name `mcp__room__<tool>`) and `ToolRes
 
 `FakeDriver` panics when `prompt` is called while a turn runs, and records the violation, so that a test sees it also when the panic is in a task that it does not join. Each test with it thus checks "one turn at a time". It needs no sleep: a `Wait` step and `FakeControl` make each interleaving exact.
 
-No event follows `Exited`, and no event of a turn follows its `TurnCompleted` (except the `Event` steps after `End`, such as a late `ToolResult`). Each event goes out under one lock that also guards the end of a turn, so this holds on a multi-thread runtime. A stress test checks it. No event arrives after `shutdown` returned, also an `Exited` of `FakeControl::exit`. Each `Event` step after `End` arrives: the turn task starts only after `prompt` stored its abort handle. Each event goes out under the one lock, so with a full channel and no reader, `interrupt` and `shutdown` also block: a hang there means that the supervisor does not read its events.
+No event follows `Exited`, and no event of a turn follows its `TurnCompleted` (except the `Event` steps after `End`, such as a late `ToolResult`). Each event goes out under one lock that also guards the end of a turn, so this holds on a multi-thread runtime. A stress test checks it. No event arrives after `shutdown` returned or after the driver was dropped, also an `Exited` of `FakeControl::exit`: each send checks the state and puts the event in the channel in one step under the state lock, as section 2.2 requires, and a stress test on a multi-thread runtime checks it. A drop aborts each task of the driver (the turn tasks, also one that sends the `Event` steps after `End`, and the exit task). A bus call that already started at the drop stops at its next await and gives no `ToolResult`. Each call on an exited driver returns `DriverError::Exited`. Each `Event` step after `End` arrives: the turn task starts only after `prompt` stored its abort handle. Each event goes out under the one lock, so with a full channel and no reader, `interrupt` and `shutdown` also block: a hang there means that the supervisor does not read its events.
 
 With more than 256 `errors_before_ready` or `deltas_before_return`, a supervisor that does not read events while the call is pending blocks: this proves the rule of section 2.2.
 
@@ -1428,7 +1539,7 @@ The same PR corrects the PRD for each item.
 | 7 | 7.4, "`done` on `TurnCompleted`" | A turn that failed did not handle its messages. | `Completed` and `Interrupted` give `done`. `Failed` returns the deliveries to `pending` and counts one attempt. A shutdown of the app and a login error count no attempt. |
 | 8 | 7.1, `depth` | Not defined for an agent message in a turn with no input message, such as the first turn. | The depth is 1. |
 | 9 | 8.1, `starting` | "First turn completes, to `idle`" is not true for a resumed session. It needs no first turn. | A resumed member goes to `idle` at `SessionReady`. |
-| 10 | 9, `send` and `read_log` | The result of `send` does not tell an agent that nobody got a turn. `since_seq` does not say if it is inclusive. The form of "all" in `to` is not defined. | `send` returns `{seq, delivered_to}`. `read_log` returns messages with `seq` greater than `since_seq`. `all` is a reserved name, and a leading `@` is ignored. |
+| 10 | 9, `send` and `read_log` | The result of `send` does not tell an agent that nobody got a turn. `since_seq` does not say if it is inclusive. The form of "all" in `to` is not defined. | `send` returns `{seq, delivered_to, to_human}` (section 5.2). `read_log` returns messages with `seq` greater than `since_seq`. `all` is a reserved name, and a leading `@` is ignored. |
 | 11 | 13, M1 row | No approvals tray exists before M3, but the default preset asks. | The interim rule: each M1 agent runs on Full auto, with the badge. Only the subscription route starts an agent in M1. |
 | 12 | 2 (D12), 5, 8.7, 9, 13 | Old identifiers. | `aichatrooms bus-proxy`, `.aichatrooms/`, the branch prefix `aichatrooms/`, `AICHATROOMS_LIVE_TESTS`. |
 | 13 | 5, layout | The layout has no place for shared types, process code and the environment code. | `model/`, `process/`, `cli_env/` and `state.rs` are added. |

@@ -22,14 +22,9 @@ use crate::model::{
 /// one time.
 #[derive(Debug)]
 pub struct HubWriter {
-    writer: SqlitePool,
-    /// Each method reads in its own transaction on `writer`. The hub reads
+    /// Each method reads in its own transaction on this pool. The hub reads
     /// the rest through [`super::Store`].
-    #[allow(
-        dead_code,
-        reason = "No method of the writer reads outside its transaction."
-    )]
-    reader: SqlitePool,
+    writer: SqlitePool,
 }
 
 /// What a completed or failed turn does to the deliveries of its inputs
@@ -69,6 +64,12 @@ pub struct RecoveryReport {
     pub failed: u32,
 }
 
+/// The most bytes of message bodies that one claim takes (`docs/design.md`,
+/// section 3.3, "Size limit").
+// TODO(#92): use `crate::model::MAX_TURN_INPUT_BYTES` when PR #92 adds it,
+// and delete this constant.
+const MAX_TURN_INPUT_BYTES: usize = 64 * 1024;
+
 /// The columns that the `RETURNING` clause of a delivery update gives. They
 /// are the columns that [`rows::delivery_from_row`] reads.
 macro_rules! returning_delivery {
@@ -78,8 +79,8 @@ macro_rules! returning_delivery {
 }
 
 impl HubWriter {
-    pub(super) fn new(writer: SqlitePool, reader: SqlitePool) -> Self {
-        Self { writer, reader }
+    pub(super) fn new(writer: SqlitePool) -> Self {
+        Self { writer }
     }
 
     /// Startup. Each delivery in `in_turn` goes to `pending` with
@@ -92,7 +93,7 @@ impl HubWriter {
     ///
     /// Returns a [`StoreError`].
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport> {
-        let mut tx = self.writer.begin().await?;
+        let mut tx = rows::begin_write(&self.writer).await?;
         let states: Vec<String> = sqlx::query_scalar(
             "UPDATE deliveries SET \
                state = CASE WHEN attempts + 1 >= ?1 THEN ?2 ELSE ?3 END, \
@@ -138,11 +139,17 @@ impl HubWriter {
     /// # Errors
     ///
     /// Returns [`StoreError::Conflict`] when a room has the same name or ID,
-    /// or when two members have the same name or ID. Returns
-    /// [`StoreError::NotFound`] when a member names a room that does not
-    /// exist.
+    /// when two members have the same name or ID, when two members are the
+    /// moderator, or when the `room_id` of a member is not the ID of the room.
+    /// Then nothing is written.
     pub async fn create_room(&mut self, room: &Room, members: &[Member]) -> StoreResult<()> {
-        let mut tx = self.writer.begin().await?;
+        if let Some(member) = members.iter().find(|member| member.room_id != room.id) {
+            return Err(StoreError::Conflict(format!(
+                "member {:?} ({}) has the room {}, not the new room {}",
+                member.name, member.id, member.room_id, room.id
+            )));
+        }
+        let mut tx = rows::begin_write(&self.writer).await?;
         sqlx::query(
             "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, created_at) \
              VALUES (?, ?, ?, ?, ?, '{}', ?, ?)",
@@ -157,9 +164,11 @@ impl HubWriter {
         .execute(&mut *tx)
         .await
         .map_err(|error| {
-            rows::write_error(error, || {
-                format!("a room with the name {:?} or the ID {} exists", room.name, room.id)
-            })
+            rows::write_error(
+                error,
+                || format!("a room with the name {:?} or the ID {} exists", room.name, room.id),
+                || format!("room {}: a row that it refers to does not exist", room.id),
+            )
         })?;
 
         for member in members {
@@ -170,7 +179,7 @@ impl HubWriter {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(member.id.as_str())
-            .bind(member.room_id.as_str())
+            .bind(room.id.as_str())
             .bind(&member.name)
             .bind(member.kind.as_str())
             .bind(&member.role)
@@ -189,12 +198,16 @@ impl HubWriter {
             .execute(&mut *tx)
             .await
             .map_err(|error| {
-                rows::write_error(error, || {
-                    format!(
-                        "member {:?} ({}) of room {}: the name, the ID or the moderator is not unique, or the room does not exist",
-                        member.name, member.id, member.room_id
-                    )
-                })
+                rows::write_error(
+                    error,
+                    || {
+                        format!(
+                            "member {:?} ({}) of room {}: the name, the ID or the moderator is not unique",
+                            member.name, member.id, room.id
+                        )
+                    },
+                    || format!("member {:?} ({}): room {} does not exist", member.name, member.id, room.id),
+                )
             })?;
         }
 
@@ -216,7 +229,7 @@ impl HubWriter {
         draft: &NewMessage,
         recipients: &[MemberId],
     ) -> StoreResult<Message> {
-        let mut tx = self.writer.begin().await?;
+        let mut tx = rows::begin_write(&self.writer).await?;
         let room = &draft.room_id;
 
         let seq: Option<Seq> = sqlx::query_scalar(
@@ -276,9 +289,11 @@ impl HubWriter {
         .execute(&mut *tx)
         .await
         .map_err(|error| {
-            rows::write_error(error, || {
-                format!("message {seq} of room {room}: the message of reply_to does not exist")
-            })
+            rows::write_error(
+                error,
+                || format!("message {seq} of room {room} exists"),
+                || format!("message {seq} of room {room}: the message of reply_to does not exist"),
+            )
         })?;
 
         for recipient in recipients {
@@ -292,9 +307,19 @@ impl HubWriter {
             .execute(&mut *tx)
             .await
             .map_err(|error| {
-                rows::write_error(error, || {
-                    format!("message {seq} of room {room}: recipient {recipient} occurs two times")
-                })
+                rows::write_error(
+                    error,
+                    || {
+                        format!(
+                            "message {seq} of room {room}: recipient {recipient} occurs two times"
+                        )
+                    },
+                    || {
+                        format!(
+                            "message {seq} of room {room}: recipient {recipient} does not exist"
+                        )
+                    },
+                )
             })?;
         }
 
@@ -304,7 +329,15 @@ impl HubWriter {
 
     /// Sets each `pending` delivery of the member to `in_turn` with this
     /// input. Returns the deliveries with their messages, in `seq` order.
-    /// Returns nothing when the room is not `running`.
+    /// Returns nothing when the room is not `running`. The result holds only
+    /// the deliveries that this call changed: a delivery that is already
+    /// `in_turn`, also with the same input ID, is not in it.
+    ///
+    /// One claim takes at most 64 KiB (`MAX_TURN_INPUT_BYTES`) of message bodies
+    /// (`docs/design.md`, section 3.3, "Size limit"). It takes the pending
+    /// deliveries in `seq` order while the sum of their body bytes stays at
+    /// or below the limit, and always the first one, also when its body alone
+    /// is larger. The other deliveries stay `pending` for the next claim.
     ///
     /// # Errors
     ///
@@ -314,7 +347,7 @@ impl HubWriter {
         member: &MemberId,
         input: &InputId,
     ) -> StoreResult<Vec<(Delivery, Message)>> {
-        let mut tx = self.writer.begin().await?;
+        let mut tx = rows::begin_write(&self.writer).await?;
         let room_state: Option<String> = sqlx::query_scalar(
             "SELECT r.state FROM members m JOIN rooms r ON r.id = m.room_id WHERE m.id = ?",
         )
@@ -329,25 +362,37 @@ impl HubWriter {
             return Ok(Vec::new());
         }
 
-        sqlx::query(
-            "UPDATE deliveries SET state = ?1, input_id = ?2 WHERE recipient = ?3 AND state = ?4",
+        // The pending deliveries in `seq` order, each with the sum of the body
+        // bytes up to it. The claim takes the first one, and each next one
+        // while the sum stays at or below the limit. The sum only grows, so
+        // the claimed deliveries are always the first ones in `seq` order.
+        let changed: Vec<i64> = sqlx::query_scalar(
+            "UPDATE deliveries SET state = ?1, input_id = ?2 WHERE rowid IN ( \
+               SELECT id FROM ( \
+                 SELECT d.rowid AS id, ROW_NUMBER() OVER w AS n, \
+                   SUM(octet_length(m.body)) OVER w AS total \
+                 FROM deliveries d \
+                   JOIN messages m ON m.room_id = d.room_id AND m.seq = d.seq \
+                 WHERE d.recipient = ?3 AND d.state = ?4 \
+                 WINDOW w AS (ORDER BY d.room_id, d.seq ROWS UNBOUNDED PRECEDING)) \
+               WHERE n = 1 OR total <= ?5) \
+             RETURNING rowid",
         )
         .bind(DeliveryState::InTurn.as_str())
         .bind(input.as_str())
         .bind(member.as_str())
         .bind(DeliveryState::Pending.as_str())
-        .execute(&mut *tx)
+        .bind(i64::try_from(MAX_TURN_INPUT_BYTES).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
         .await?;
 
         let claimed = sqlx::query(concat!(
             "SELECT ",
             delivery_message_columns!(),
             " FROM deliveries d JOIN messages m ON m.room_id = d.room_id AND m.seq = d.seq \
-             WHERE d.recipient = ? AND d.input_id = ? AND d.state = ? ORDER BY d.room_id, d.seq"
+             WHERE d.rowid IN (SELECT value FROM json_each(?)) ORDER BY d.room_id, d.seq"
         ))
-        .bind(member.as_str())
-        .bind(input.as_str())
-        .bind(DeliveryState::InTurn.as_str())
+        .bind(rows::to_json(&changed, "rowid")?)
         .fetch_all(&mut *tx)
         .await?
         .iter()
@@ -382,7 +427,7 @@ impl HubWriter {
         // The input IDs go to SQLite as one JSON array, so that the query text
         // is the same for each count of inputs.
         let inputs = rows::to_json(inputs, "input_id")?;
-        let mut tx = self.writer.begin().await?;
+        let mut tx = rows::begin_write(&self.writer).await?;
         // Parameters ?1 to ?3 are the same in each query. ?4 and later are
         // the new values of the outcome.
         let query = match outcome {
@@ -1371,5 +1416,537 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn finish_inputs_done_a_second_time_changes_nothing() {
+        let (_dir, store, mut writer, room, a) = one_agent_with(1).await;
+        let input = InputId::from("in-1");
+        writer.claim_deliveries(&a.id, &input).await.unwrap();
+        let first = TurnId::from("turn-1");
+        let done = writer
+            .finish_inputs(
+                &a.id,
+                std::slice::from_ref(&input),
+                Some(&first),
+                InputOutcome::Done,
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.len(), 1);
+
+        // `Done` keeps the input ID, so only the state filter stops a second
+        // `Done` from a change of the turn ID.
+        let again = writer
+            .finish_inputs(
+                &a.id,
+                std::slice::from_ref(&input),
+                Some(&TurnId::from("turn-2")),
+                InputOutcome::Done,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, vec![]);
+        assert_eq!(store.deliveries(&room.id, 1).await.unwrap(), done);
+    }
+
+    #[tokio::test]
+    async fn create_room_refuses_a_member_of_another_room_and_writes_nothing() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let alpha_human = human(&alpha);
+        writer
+            .create_room(&alpha, std::slice::from_ref(&alpha_human))
+            .await
+            .unwrap();
+
+        let beta = super::testing::room("beta");
+        let stray = agent(&alpha, "stray");
+        let error = writer
+            .create_room(&beta, &[human(&beta), stray.clone()])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+        assert_eq!(store.room(&beta.id).await.unwrap(), None);
+        assert_eq!(store.members(&alpha.id).await.unwrap(), vec![alpha_human]);
+        assert_eq!(store.member(&stray.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn claim_deliveries_with_a_used_input_returns_only_the_new_deliveries() {
+        let (_dir, store, mut writer, room, a) = one_agent_with(1).await;
+        let input = InputId::from("in-1");
+        let first = writer.claim_deliveries(&a.id, &input).await.unwrap();
+        assert_eq!(first.len(), 1);
+        let h = store
+            .members(&room.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.kind == MemberKind::Human)
+            .unwrap();
+        send(&mut writer, &room, &h, &[&a]).await;
+
+        let second = writer.claim_deliveries(&a.id, &input).await.unwrap();
+        let seqs: Vec<Seq> = second.iter().map(|(delivery, _)| delivery.seq).collect();
+        assert_eq!(seqs, vec![2]);
+        assert_eq!(second[0].0.input_id.as_ref(), Some(&input));
+        assert_eq!(second[0].0.state, DeliveryState::InTurn);
+        assert_eq!(store.in_turn_deliveries(&a.id).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn claim_deliveries_returns_each_message_with_its_delivery() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        // Messages with different bodies and senders, so that a wrong join
+        // gives a wrong message.
+        for (n, from) in [&h, &b, &h].into_iter().enumerate() {
+            let mut message = draft(&room, from, &[&a]);
+            message.body = format!("body {n}");
+            writer
+                .append_message(&message, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+        }
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        let stored = store.messages(&room.id, Some(0), 10, None).await.unwrap();
+        let messages: Vec<Message> = claimed.into_iter().map(|(_, message)| message).collect();
+        assert_eq!(messages, stored);
+    }
+
+    #[tokio::test]
+    async fn claim_deliveries_takes_only_the_deliveries_of_the_member() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        send(&mut writer, &room, &h, &[&b]).await;
+        send(&mut writer, &room, &h, &[&a]).await;
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        let recipients: Vec<&MemberId> = claimed.iter().map(|(d, _)| &d.recipient).collect();
+        assert_eq!(recipients, vec![&a.id]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(b.id.clone(), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn append_message_names_the_cause_of_each_refusal() {
+        let (_dir, store, mut writer, room, a) = one_agent_with(0).await;
+        let h = store
+            .members(&room.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.kind == MemberKind::Human)
+            .unwrap();
+        // A row with the next `seq`, which no store method writes, so that
+        // the insert of the message meets the primary key.
+        sqlx::query(
+            "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+               routing_state, created_at) VALUES (?, 1, ?, '[]', 'message', 'x', 0, 'addressed', 0)",
+        )
+        .bind(room.id.as_str())
+        .bind(h.id.as_str())
+        .execute(&store.writer)
+        .await
+        .unwrap();
+        let error = writer
+            .append_message(&draft(&room, &h, &[&a]), std::slice::from_ref(&a.id))
+            .await
+            .unwrap_err();
+        let StoreError::Conflict(text) = error else {
+            panic!("{error:?}");
+        };
+        assert!(text.ends_with("exists"), "{text}");
+        assert!(!text.contains("reply_to"), "{text}");
+
+        // The failed call left `next_seq` at 1, so step it with a stored row.
+        let mut reply = draft(&room, &h, &[&a]);
+        reply.reply_to = Some(99);
+        sqlx::query("UPDATE rooms SET next_seq = 2 WHERE id = ?")
+            .bind(room.id.as_str())
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        let error = writer
+            .append_message(&reply, std::slice::from_ref(&a.id))
+            .await
+            .unwrap_err();
+        let StoreError::NotFound(text) = error else {
+            panic!("{error:?}");
+        };
+        assert!(text.contains("reply_to"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn recover_reports_each_count_on_its_own() {
+        let (_dir, _store, mut writer) = open().await;
+        let room = room("alpha");
+        let h = human(&room);
+        let (one, two, tired) = (
+            agent(&room, "one"),
+            agent(&room, "two"),
+            agent(&room, "tired"),
+        );
+        writer
+            .create_room(&room, &[h.clone(), one.clone(), two.clone(), tired.clone()])
+            .await
+            .unwrap();
+        for member in [&one, &two] {
+            send(&mut writer, &room, &h, &[member]).await;
+            writer
+                .claim_deliveries(&member.id, &InputId::from(format!("in-{}", member.name)))
+                .await
+                .unwrap();
+        }
+        send(&mut writer, &room, &h, &[&tired]).await;
+        for round in 0..3 {
+            let input = InputId::from(format!("t-{round}"));
+            writer.claim_deliveries(&tired.id, &input).await.unwrap();
+            if round < 2 {
+                writer
+                    .finish_inputs(
+                        &tired.id,
+                        &[input],
+                        None,
+                        InputOutcome::Retry {
+                            count_attempt: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            writer.recover().await.unwrap(),
+            RecoveryReport {
+                reset_to_pending: 2,
+                failed: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn create_room_writes_empty_settings() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        writer.create_room(&room, &[]).await.unwrap();
+        let settings: String = sqlx::query_scalar("SELECT settings_json FROM rooms WHERE id = ?")
+            .bind(room.id.as_str())
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(settings, "{}");
+    }
+
+    /// Two rooms, each with a human and an agent, and one message with
+    /// `seq` 1 to the agent in each room. The bodies differ.
+    async fn two_rooms_with_seq_1() -> (tempfile::TempDir, Store, HubWriter, [(Room, Member); 2]) {
+        let (dir, store, mut writer) = open().await;
+        let mut pairs = Vec::new();
+        for name in ["alpha", "beta"] {
+            let room = super::testing::room(name);
+            let (h, a) = (human(&room), agent(&room, "impl"));
+            writer
+                .create_room(&room, &[h.clone(), a.clone()])
+                .await
+                .unwrap();
+            let mut message = draft(&room, &h, &[&a]);
+            message.body = format!("for {name}");
+            writer
+                .append_message(&message, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+            pairs.push((room, a));
+        }
+        let pairs: [(Room, Member); 2] = pairs.try_into().unwrap();
+        (dir, store, writer, pairs)
+    }
+
+    #[tokio::test]
+    async fn claim_deliveries_joins_the_message_of_the_same_room() {
+        let (_dir, store, mut writer, [(alpha, a), (beta, b)]) = two_rooms_with_seq_1().await;
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].1.room_id, alpha.id);
+        assert_eq!(claimed[0].1.body, "for alpha");
+        assert_eq!(
+            store.pending_counts(&beta.id).await.unwrap(),
+            vec![(b.id.clone(), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn each_outcome_changes_only_the_in_turn_deliveries_of_the_member_and_the_inputs() {
+        let outcomes = [
+            InputOutcome::Done,
+            InputOutcome::Retry {
+                count_attempt: true,
+            },
+            InputOutcome::Retry {
+                count_attempt: false,
+            },
+        ];
+        for outcome in outcomes {
+            let (_dir, store, mut writer) = open().await;
+            let room = room("alpha");
+            let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+            writer
+                .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+                .await
+                .unwrap();
+            let (shared, other, old) = (
+                InputId::from("shared"),
+                InputId::from("other"),
+                InputId::from("old"),
+            );
+            // 1: done for `a` with the input `old`, which `Done` keeps.
+            send(&mut writer, &room, &h, &[&a]).await;
+            writer.claim_deliveries(&a.id, &old).await.unwrap();
+            writer
+                .finish_inputs(&a.id, std::slice::from_ref(&old), None, InputOutcome::Done)
+                .await
+                .unwrap();
+            // 2: in_turn for `a` and for `b`, both with the input `shared`.
+            send(&mut writer, &room, &h, &[&a, &b]).await;
+            writer.claim_deliveries(&a.id, &shared).await.unwrap();
+            writer.claim_deliveries(&b.id, &shared).await.unwrap();
+            // 3: in_turn for `a` with the input `other`.
+            send(&mut writer, &room, &h, &[&a]).await;
+            writer.claim_deliveries(&a.id, &other).await.unwrap();
+            let mut before = Vec::new();
+            for seq in 1..=3 {
+                before.push(store.deliveries(&room.id, seq).await.unwrap());
+            }
+
+            let changed = writer
+                .finish_inputs(&a.id, &[shared.clone(), old.clone()], None, outcome)
+                .await
+                .unwrap();
+            let keys: Vec<(Seq, &MemberId)> =
+                changed.iter().map(|d| (d.seq, &d.recipient)).collect();
+            assert_eq!(keys, vec![(2, &a.id)], "{outcome:?}");
+
+            assert_eq!(
+                store.deliveries(&room.id, 1).await.unwrap(),
+                before[0],
+                "{outcome:?}"
+            );
+            assert_eq!(
+                store.deliveries(&room.id, 3).await.unwrap(),
+                before[2],
+                "{outcome:?}"
+            );
+            let second = store.deliveries(&room.id, 2).await.unwrap();
+            assert_eq!(second[1], before[1][1], "{outcome:?}: the delivery of b");
+            assert_ne!(second[0], before[1][0], "{outcome:?}: the delivery of a");
+        }
+    }
+
+    /// A room with a human and one agent, and one message to the agent for
+    /// each body, in order.
+    async fn one_agent_with_bodies(
+        bodies: &[String],
+    ) -> (tempfile::TempDir, Store, HubWriter, Room, Member, Member) {
+        let (dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a) = (human(&room), agent(&room, "impl"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        for body in bodies {
+            let mut message = draft(&room, &h, &[&a]);
+            message.body = body.clone();
+            writer
+                .append_message(&message, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+        }
+        (dir, store, writer, room, h, a)
+    }
+
+    fn seqs_of(claimed: &[(Delivery, Message)]) -> Vec<Seq> {
+        claimed.iter().map(|(delivery, _)| delivery.seq).collect()
+    }
+
+    #[tokio::test]
+    async fn a_claim_takes_a_batch_up_to_the_limit_and_leaves_the_rest_pending() {
+        let half = MAX_TURN_INPUT_BYTES / 2;
+        // 1 and 2 fill the limit exactly. 3 is one byte above it.
+        let bodies = ["a".repeat(half), "b".repeat(half), "c".to_owned()];
+        let (_dir, store, mut writer, room, _h, a) = one_agent_with_bodies(&bodies).await;
+
+        let first = writer
+            .claim_deliveries(&a.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&first), vec![1, 2]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(a.id.clone(), 1)]
+        );
+        assert_eq!(
+            store.deliveries(&room.id, 3).await.unwrap()[0].state,
+            DeliveryState::Pending
+        );
+
+        let second = writer
+            .claim_deliveries(&a.id, &InputId::from("in-2"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&second), vec![3]);
+        assert_eq!(second[0].1.body, "c");
+    }
+
+    #[tokio::test]
+    async fn a_body_above_the_limit_is_claimed_alone() {
+        let bodies = [
+            "x".repeat(MAX_TURN_INPUT_BYTES + 1),
+            "y".to_owned(),
+            "z".to_owned(),
+        ];
+        let (_dir, store, mut writer, room, _h, a) = one_agent_with_bodies(&bodies).await;
+
+        let first = writer
+            .claim_deliveries(&a.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&first), vec![1]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(a.id.clone(), 2)]
+        );
+        // The rest comes with the next claim, in `seq` order.
+        let second = writer
+            .claim_deliveries(&a.id, &InputId::from("in-2"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&second), vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_bytes_and_not_characters() {
+        // Each body has fewer characters than half the limit, but more bytes
+        // than half the limit: "é" is two bytes in UTF-8.
+        let body = "é".repeat(MAX_TURN_INPUT_BYTES / 3);
+        assert!(body.chars().count() * 2 <= MAX_TURN_INPUT_BYTES);
+        assert!(body.len() * 2 > MAX_TURN_INPUT_BYTES);
+        let (_dir, _store, mut writer, _room, _h, a) =
+            one_agent_with_bodies(&[body.clone(), body]).await;
+        let first = writer
+            .claim_deliveries(&a.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&first), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_only_the_pending_deliveries_of_the_member() {
+        let half = MAX_TURN_INPUT_BYTES / 2;
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a, b) = (human(&room), agent(&room, "impl"), agent(&room, "review"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let mut big = draft(&room, &h, &[&a, &b]);
+        big.body = "a".repeat(half);
+        // 1: done for `a`, 2: for `b` only. Neither counts for the claim of `a`.
+        writer
+            .append_message(&big, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let done = InputId::from("done");
+        writer.claim_deliveries(&a.id, &done).await.unwrap();
+        writer
+            .finish_inputs(&a.id, std::slice::from_ref(&done), None, InputOutcome::Done)
+            .await
+            .unwrap();
+        writer
+            .append_message(&big, std::slice::from_ref(&b.id))
+            .await
+            .unwrap();
+        // 3 and 4: together exactly the limit.
+        for _ in 0..2 {
+            writer
+                .append_message(&big, std::slice::from_ref(&a.id))
+                .await
+                .unwrap();
+        }
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&claimed), vec![3, 4]);
+        assert_eq!(
+            store.pending_counts(&room.id).await.unwrap(),
+            vec![(b.id.clone(), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_claim_with_the_same_input_after_the_limit_returns_only_the_rest() {
+        let bodies = ["x".repeat(MAX_TURN_INPUT_BYTES), "y".to_owned()];
+        let (_dir, store, mut writer, _room, _h, a) = one_agent_with_bodies(&bodies).await;
+        let input = InputId::from("in");
+        let first = writer.claim_deliveries(&a.id, &input).await.unwrap();
+        assert_eq!(seqs_of(&first), vec![1]);
+        let second = writer.claim_deliveries(&a.id, &input).await.unwrap();
+        assert_eq!(seqs_of(&second), vec![2]);
+        assert_eq!(store.in_turn_deliveries(&a.id).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_limit_counts_only_the_bodies_of_the_room_of_the_member() {
+        let (_dir, _store, mut writer) = open().await;
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let (h, a) = (human(&alpha), agent(&alpha, "impl"));
+        let (h2, b) = (human(&beta), agent(&beta, "other"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        writer
+            .create_room(&beta, &[h2.clone(), b.clone()])
+            .await
+            .unwrap();
+        // `beta` has a message with `seq` 1 and a body of the full limit.
+        let mut big = draft(&beta, &h2, &[&b]);
+        big.body = "x".repeat(MAX_TURN_INPUT_BYTES);
+        writer
+            .append_message(&big, std::slice::from_ref(&b.id))
+            .await
+            .unwrap();
+        // `alpha` has two small messages, also from `seq` 1.
+        for _ in 0..2 {
+            send(&mut writer, &alpha, &h, &[&a]).await;
+        }
+        let claimed = writer
+            .claim_deliveries(&a.id, &InputId::from("in"))
+            .await
+            .unwrap();
+        assert_eq!(seqs_of(&claimed), vec![1, 2]);
     }
 }
