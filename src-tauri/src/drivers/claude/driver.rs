@@ -1048,14 +1048,6 @@ fn on_stdout_line(shared: &Shared, line: &str) {
                     inputs,
                 });
             }
-            Parsed::Event(DriverEvent::TurnStarted { turn_id }) => {
-                // The CLI starts a turn of its own for a steered input (M3).
-                // Its `system/init` comes after this event.
-                state.init_seen = false;
-                state.turn_error_sent = false;
-                state.line_dropped = false;
-                state.push(DriverEvent::TurnStarted { turn_id });
-            }
             Parsed::Event(event) => {
                 // A later event of the turn shows that the lost line was not
                 // the `result` (review round 2 of PR #125). A
@@ -2443,6 +2435,77 @@ mod tests {
         on_stdout_line(&shared, &result_line());
         assert!(stops.try_recv().is_err());
         assert_eq!(outbox_kinds(&shared), ["text", "end Completed"]);
+    }
+
+    /// Review round 2 of PR #143, P2-1: each turn needs its own readable
+    /// init. Turn 1 has a good init and completes. Turn 2 on the same state
+    /// has a refused init (or none): it ends `Failed`, with one `Error`. The
+    /// init of turn 1 does not count for it (the resets of `init_seen` in
+    /// `begin_turn` and `end_turn`).
+    #[tokio::test(start_paused = true)]
+    async fn a_second_turn_needs_its_own_init() {
+        let long = "s".repeat(300);
+        let refused = format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{long}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":[{{"name":"room","status":"connected"}}]}}"#
+        );
+        for second_init in [Some(refused.as_str()), None] {
+            let (shared, _events, mut stops) = turn_state(64);
+            on_stdout_line(&shared, &delta_line("one"));
+            on_stdout_line(&shared, &result_line());
+            assert_eq!(outbox_kinds(&shared), ["text", "end Completed"]);
+            shared.lock().outbox.clear();
+            {
+                let mut state = shared.lock();
+                let wire = InputId::from("wire-2");
+                state.parser.on_prompt(&wire).unwrap();
+                state.begin_turn(InputId::from("input-2"), wire);
+            }
+            if let Some(init) = second_init {
+                on_stdout_line(&shared, init);
+            }
+            on_stdout_line(&shared, &delta_line("two"));
+            assert!(stops.try_recv().is_err());
+            on_stdout_line(&shared, &result_line());
+            assert!(stops.try_recv().is_ok(), "{second_init:?}");
+            assert_eq!(
+                outbox_kinds(&shared),
+                ["text", "error false", "end Failed"],
+                "{second_init:?}"
+            );
+        }
+    }
+
+    /// A steered input that runs as a turn of its own (M3): the parser gives
+    /// `TurnStarted`, then the new init comes. The new turn needs its own
+    /// init, and the earlier init does not count for it: with an init it
+    /// completes, with none it fails (review round 2 of PR #143, P3-1).
+    #[tokio::test(start_paused = true)]
+    async fn a_steered_turn_with_no_init_fails() {
+        let (shared, _events, mut stops) = turn_state(64);
+        shared
+            .lock()
+            .parser
+            .on_steer(&InputId::from("wire-2"))
+            .unwrap();
+        on_stdout_line(&shared, &result_line());
+        on_stdout_line(
+            &shared,
+            r#"{"type":"command_lifecycle","command_uuid":"wire-2","state":"started"}"#,
+        );
+        on_stdout_line(&shared, &delta_line("steered"));
+        on_stdout_line(&shared, &result_line());
+        assert!(stops.try_recv().is_ok());
+        let kinds = outbox_kinds(&shared);
+        assert_eq!(
+            kinds.iter().filter(|kind| *kind == "end Failed").count(),
+            1,
+            "{kinds:?}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|kind| *kind == "end Completed").count(),
+            1,
+            "{kinds:?}"
+        );
     }
 
     /// A steered input that runs as a turn of its own (M3): the parser gives
