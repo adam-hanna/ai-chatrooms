@@ -228,24 +228,32 @@ export function shortenHome(path: string): string {
   return path;
 }
 
-// The same home directories as `HOME_PREFIXES`, inside a text: at the start
-// or after a space, a quote, a bracket, `=` or `:`.
+// The same home directories as `HOME_PREFIXES`, inside a text. The home
+// directory starts after the start of the text or after a character that
+// cannot be in a path name (so also after `file://`, a bracket, a comma or an
+// angle bracket), and not after a letter, a digit, `.`, `~` or `-`. The
+// account name ends at a character that cannot be in it.
+const NAME = String.raw`[^/\\\s"'\`()[\]{}<>,;:|]+`;
 const HOME_IN_TEXT = [
-  /(^|[\s"'`(=:])\/Users\/[^/\s"'`)]+(?=[/\s"'`)]|$)/g,
-  /(^|[\s"'`(=:])\/home\/[^/\s"'`)]+(?=[/\s"'`)]|$)/g,
-  /(^|[\s"'`(=:])[A-Za-z]:\\Users\\[^\\\s"'`)]+(?=[\\\s"'`)]|$)/g,
+  new RegExp(String.raw`(^|[^\w.~-])\/Users\/(${NAME})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])\/home\/(${NAME})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${NAME})`, "g"),
 ];
 
 /**
  * Replaces each home directory in a text of the core (for example an error
  * that names the configured path of a CLI) with `~`, as `shortenHome` does
- * for a path. The core is meant to send safe texts. This only keeps the name
+ * for a path. A full stop after the account name stays (the end of a
+ * sentence). The core is meant to send safe texts. This only keeps the name
  * of the user account out of a screenshot.
  */
 export function shortenHomePaths(text: string): string {
   let result = text;
   for (const pattern of HOME_IN_TEXT) {
-    result = result.replace(pattern, "$1~");
+    result = result.replace(pattern, (_match, before: string, name: string) => {
+      const stops = /\.+$/.exec(name)?.[0] ?? "";
+      return `${before}~${stops}`;
+    });
   }
   return result;
 }
