@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { StrictMode } from "react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { CoreError } from "../core/errors";
 import { READ_LIMIT } from "./controller";
 import { type CommandName, FakeCore, INFO } from "./fakeCore";
@@ -172,6 +172,45 @@ describe("start", () => {
     expect(core.calls("listProviders")).toHaveLength(1);
     await settle(() => core.emit(appended(message(2))));
     expect(seqs(hook)).toEqual([1, 2]);
+  });
+
+  test("the window back to the front reads each snapshot again", async () => {
+    const core = new FakeCore();
+    await startWithRoom(core);
+    await settle(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(core.calls("listProviders")).toEqual([[false]]);
+    expect(core.calls("listRooms")).toEqual([[]]);
+    expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
+    // A focus event in the same burst asks again: one more read after these.
+    await settle(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(core.calls("getRoom")).toHaveLength(1);
+    await settle(() => {
+      core.resolve("listProviders", []);
+      core.resolve("listRooms", [summary()]);
+      core.resolve("getRoom", snapshot());
+      core.resolve("readMessages", messages(1, 3));
+    });
+    expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
+  });
+
+  test("a hidden window reads nothing, and the unmount stops the listeners of the window", async () => {
+    const core = new FakeCore();
+    const hook = await startWithRoom(core);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await settle(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    visibility.mockRestore();
+    expect(core.calls("getRoom")).toEqual([]);
+    hook.unmount();
+    await settle(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(core.calls("getRoom")).toEqual([]);
   });
 
   test("in StrictMode: one set of reads, one active listener, and each event once", async () => {

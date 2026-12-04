@@ -271,7 +271,7 @@ Rules of the contract. PRD 6.1 has the rules for each provider. These rules are 
 - **`prompt` returns when the CLI has the input.** It returns `TurnRunning` if a turn runs. The supervisor never causes this error. It is a guard.
 - **`shutdown` is graceful and has a limit.** It calls `ChildControl::stop`, which is the stop procedure of section 4.5. It is safe to call two times.
 - **A dropped call.** The supervisor can drop the future of a call (a time limit, a shutdown). After that, the only valid call is `shutdown`, and `shutdown` must then stop each process that the driver started, also one that the dropped call started.
-- **A dropped driver.** A drop of the driver (its member actor stopped, also by `Core::abort`) closes it at once, and its `Drop` aborts each task that it started. **No event goes out after `drop` returned.** To keep this on a multi-thread runtime, the check of the state and the send must be one step for `Drop`: wait for room first with no lock held (`events.reserve().await`), then take the state lock, check, `permit.send(event)` (it does not wait), and release the lock. `Drop` closes the state under the same lock. A check, a release of the lock and then a send has a window, and a test sees it in about 2 % of the runs. **I/O that is already in progress at the drop** (a request that the driver already wrote, a tool call that already started) is not undone: it stops at the next await of its task, which the abort cancels, and its result gives no event. A driver that keeps a `CoreToken` of the core (section 4.4) gives each of its tasks a clone, so that `Core::abort` also waits for them.
+- **A dropped driver.** A drop of the driver (its member actor stopped, also by `Core::abort`) closes it at once, and its `Drop` aborts each task that it started. **The invariant: when `drop` or `shutdown` returns, no task of the driver sends an event or starts an I/O action after that point (a request to the CLI, a tool call), and each task of the driver ends with no help of the receiver of the events.** To keep it on a multi-thread runtime, each "check the state, then act" must be one step for `Drop`. For an event: wait for room first with no lock held (`events.reserve().await`), then take the state lock, check, `permit.send(event)` (it does not wait), and release the lock. For the start of an I/O action: take a start lock, check the state, and make the first poll of the action (its start) before the lock is released. `Drop` and `shutdown` take the same locks to close the driver. A check, a release of the lock and then the act has a window: a test saw an event after the drop in about 2 % of the runs, and a started call in about 1 of 2000. Each task must end with no help of the receiver: `Drop` aborts each task of the driver, also one that started while the drop ran (abort it at once when the driver is already closed), and each await of a task is a point where the abort stops it. An action that started before the close is not undone: it stops at the next await of its task, which the abort cancels, and its result gives no event. A test that reads the effects of a driver after its drop first waits until its tasks have ended (`FakeControl::live_tasks() == 0` for the fake, or `Core::abort` with tokens). A driver that keeps a `CoreToken` of the core (section 4.4) gives each of its tasks a clone, so that `Core::abort` also waits for them.
 - **Calls after `Exited`.** Each call on a driver that exited returns `DriverError::Exited`. A call before the supervisor can know of the exit is correct. A call after the supervisor read `Exited`, or after a call returned that error, breaks the rule "drop the driver".
 - **Debug output.** `TurnInput`, `DriverEvent` and `HubCommand` hold message bodies and tool inputs in their `Debug` output. Log such a value only at debug level.
 - **A model that is not in `list_models` is `InvalidConfig`** at `start` and `resume`. A driver sends only values from its list (PRD 6.3).
@@ -337,7 +337,7 @@ SQLite has one writer at a time. The store makes this structural:
 - `Store` has two pools. The **write pool** has one connection. The **read pool** has four. A write never gets `SQLITE_BUSY`.
 - Each write to `rooms`, `members`, `messages` and `deliveries` is a method of `HubWriter`. `Store::take_hub_writer` returns the value one time. A second call returns `StoreError::HubWriterTaken`. `HubWriter` is not `Clone`, and each method takes `&mut self`. Only the hub task holds it.
 - `SupervisorStore` and `ProcessLog` are `Clone`. They write only their own tables.
-- `tests/architecture.rs` fails if an `INSERT`, `REPLACE`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`. SQL is text, so it reads each string literal as the compiler decodes it (a `\` at the end of a line joins the lines), with SQL comments removed, and it finds a statement at the start of a string, after `;`, or after the `)` of a `WITH` clause. It also finds a quoted table name, a `main.` prefix, an alias, `INDEXED BY`, a statement after `BEGIN` (a trigger) or `EXPLAIN`, and `\x` and `\u{..}` escapes. To keep prose out ("delete from messages failed"), it needs the word that SQL puts after the table: `(`, `{`, `VALUES`, `SELECT`, `DEFAULT` or `WITH` after `INSERT INTO t`; `{`, or `SET` and then a name and `=`, `(`, `{`, a quoted name or the end of the string, after `UPDATE t`; the end, `;`, `{`, `WHERE`, `RETURNING`, `ORDER` or `LIMIT` after `DELETE FROM t`. A `{` is a placeholder of `format!`, and the end of the string is the usual start of a `QueryBuilder`. Prose with the form of a statement still gives a hit, for example `.context("delete from messages")`, `"delete from deliveries where the room is gone"`, `"update members set status = idle"`: use other words in such a text. Do not build the SQL of a hub write from pieces outside `store/hub.rs`: the check cannot see that.
+- `tests/architecture.rs` fails if an `INSERT`, `REPLACE`, `UPDATE` or `DELETE` on a hub table occurs outside `store/hub.rs`. SQL is text, so it reads each string literal as the compiler decodes it (a `\` at the end of a line joins the lines), with SQL comments removed, and it finds a statement at the start of a string, after `;`, or after the `)` of a `WITH` clause. It also finds a quoted table name, a `main.` prefix, an alias, `INDEXED BY`, a statement after `BEGIN` (a trigger) or `EXPLAIN`, and `\x` and `\u{..}` escapes. To keep prose out ("delete from messages failed"), it needs the word that SQL puts after the table: `(`, `{`, `VALUES`, `SELECT`, `DEFAULT` or `WITH` after `INSERT INTO t`; `{`, or `SET` and then a name and `=`, `(`, `{`, a quoted name or the end of the string, after `UPDATE t`; the end, `;`, `{`, `WHERE`, `RETURNING`, `ORDER` or `LIMIT` after `DELETE FROM t`. A `{` is a placeholder of `format!`, and the end of the string is the usual start of a `QueryBuilder`. Prose with the form of a statement still gives a hit, for example `.context("delete from messages")`, `"delete from deliveries where the room is gone"`, `"update members set status = idle"`, and with a placeholder `"insert into rooms {failed}"`, `"update members {member} failed"`, `"delete from rooms {id}: not found"`, also `"update members set"` and `"insert into messages with the same seq"`: use other words in such a text. Do not build the SQL of a hub write from pieces outside `store/hub.rs`: the check cannot see that.
 
 ### 3.3 The store API
 
@@ -360,6 +360,8 @@ impl Store {
                           from: Option<&MemberId>) -> StoreResult<Vec<Message>>;
     pub async fn deliveries(&self, room: &RoomId, seq: Seq) -> StoreResult<Vec<Delivery>>;
     pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>>;
+    /// `room`, `members` and `pending_counts` in one read transaction (`get_room`).
+    pub async fn room_snapshot(&self, id: &RoomId) -> StoreResult<Option<RoomRows>>;
     pub async fn setting(&self, key: &str) -> StoreResult<Option<String>>;
     /// The `in_turn` deliveries of the member with their messages, in seq order.
     /// The hub reads the depths of the open inputs from them after a restart.
@@ -402,6 +404,7 @@ pub struct NewMessage {
     pub routing_state: RoutingState, pub sent_in_turn: Option<TurnId>,
 }
 pub struct RecoveryReport { pub reset_to_pending: u32, pub failed: u32 }
+pub struct RoomRows { pub room: Room, pub members: Vec<Member>, pub pending: Vec<(MemberId, u32)> }
 pub enum StoreError {
     Database(sqlx::Error), NotFound(String), Conflict(String), HubWriterTaken, Corrupt(String),
     NotImplemented,   // the stubs of wave 0 return it; permanent, so that #57 edits only its files
@@ -772,18 +775,18 @@ The M1 transitions. Each change of the state or the error gives `SetStatus` with
 | `FinishInputs` | nothing | `EffectFailed(FinishInputs { .. })` | Send the same `FinishInputs` again. A finish is idempotent. |
 | `SetStatus` | nothing | `EffectFailed(SetStatus(..))` | Send the current status again. |
 | `OpenSession` | nothing | `EffectFailed(OpenSession { .. })` | Send it again while it is the open session of the machine. |
-| `EndSession` | nothing. With no open row it also succeeds. | `EffectFailed(EndSession)` | Send it again. At most one `EndSession` is open at a time, and the row of a new session cannot open before it succeeds (`one_open_session`), so it cannot end a newer row. |
+| `EndSession` | nothing. With no open row it also succeeds. | `EffectFailed(EndSession)` | Send it again. The row of a new session cannot open before the old row ends (`one_open_session`). Limit: when two `EndSession` effects wait at the same time (two `UnknownSession` results in a row, each after failed store writes) and a newer session opens between them, the late one ends the newer row. Then the next startup starts a new session; no delivery is lost. |
 | `BeginTurn`, `EndTurn`, `Transcript` | nothing | `EffectFailed(..)` | `Log` only. No state and no delivery depends on these records. The startup closes a turn row that stays `running`. |
 | `DropDriver`, `ShutdownDriver`, `Log` | nothing | none: the actor drops the driver in each case | |
 
-The actor gives `EffectFailed` only after a backoff delay: 1 s, doubled after each failure in a row of that effect, at most 30 s, and reset after a success. It handles other inputs while it waits. A failed write changed nothing (one transaction). The machine sends the effect again at once, so the delay of the actor is the only delay. After `Shutdown` the machine ignores each input: the next startup recovers what a stopped actor left (`recover` resets each `in_turn` delivery).
+The actor gives `EffectFailed` only after a backoff delay: 1 s, doubled after each failure in a row of that effect, at most 30 s, and reset after a success. It handles other inputs while it waits. A failed write changed nothing (one transaction). The machine sends the effect again at once, so the delay of the actor is the only delay. After `Shutdown` the machine ignores each input, also a failed `FinishInputs` of the shutdown and a finish that waits in the backoff of the actor: the next startup recovers what a stopped actor left (`recover` resets each `in_turn` delivery). Thus `Shutdown` means "the app quits" and nothing else. A later stop of one member while the app runs (M2: remove a member, close a room) must not use `Shutdown` as it is: it needs a state that keeps sending its finishes.
 
 Rules of `step` (issue #60):
 
 - **One driver call at a time.** A call is pending from its effect (`Start`, `Resume`, `PromptFirstTurn`, `Prompt`) until its result input (`Started`, `Resumed`, `Prompted`, `ProviderFailed`). No driver effect occurs while a call is pending, except `ShutdownDriver`: the actor drops the pending call first (section 2.2).
 - **A new driver for each start.** `Start` and `Resume` make a new driver. When a driver exists, `DropDriver` comes first. `SetStatus` comes before `DropDriver`, because the shutdown of a driver can take its full limit. `DropDriver` with no driver (a failed `create`) does nothing. `ProviderFailed` means that the actor made no driver.
 - **Events and results in any order.** The actor drains events while a call is pending, so `SessionReady` can arrive before or after `Started` or `Resumed`, and `TurnStarted`, `TurnCompleted` or `Exited` can arrive before `Prompted`. The machine waits for both parts. An `Exited` that arrives while a call is pending takes effect at the result of that call. A `TurnCompleted` before `Prompted` makes the member `idle`, and the `Claim` waits for `Prompted`. A `TurnCompleted` that arrives before `Prompted` and before `TurnStarted` waits for `Prompted`: with the same turn ID it ends the turn, with another ID it is a stray.
-- **Automatic restarts (PRD 8.6).** Each unexpected exit gets one automatic restart. The restart runs from its `Start` or `Resume` until the member is `idle`. When its call fails, or the process exits again before `idle`, the member goes to `error` (`ProcessExited`). After `MAX_RESTARTS_WITHOUT_TURN` (3) restarts in a row with no completed turn, the next exit also gives `error`, so a restart loop always ends, also with no deliveries and also through `UnknownSession`. A completed turn (any stop reason), `Begin` and `Retry` reset the count. Two exits of an idle member on one day (one shared Codex process) thus give two restarts, not `error`. Each exit in a turn also counts one attempt of its deliveries, so the hub sets them `failed` at the third.
+- **Automatic restarts (PRD 8.6).** Each unexpected exit gets one automatic restart. The restart runs from its `Start` or `Resume` until the member is `idle`. When its call fails, or the process exits again before `idle`, the member goes to `error` (`ProcessExited`). After `MAX_RESTARTS_WITHOUT_TURN` (3) restarts with no progress, the next exit also gives `error`. **Progress** is only a turn with deliveries (from `Prompt`) that ends `Completed` or `Interrupted`; `Begin` and `Retry` also reset the count. A first turn is not progress, also when it completes, and a turn that ends `Failed` is not progress. (Issue #111: with a reset at each completed first turn, the loop first turn, `Exited`, `Resumed(Err(UnknownSession))`, `Start` ran for ever, one model turn on the subscription of the user in each round.) Two exits of an idle member (one shared Codex process) thus give two restarts, not `error`; a fourth with no progress between gives `error`. Each exit in a turn also counts one attempt of its deliveries, so the store sets them `failed` at the third. **Bound:** with no input of the user, each loop of driver calls ends: restarts by this count, failed delivery turns by the attempts of each delivery, first turns because each one needs a restart. A property test (`termination`) runs any driver behaviour against a hub that counts attempts, and checks that the run ends in `error` or at rest with a bounded number of `Start`, `Resume`, `PromptFirstTurn` and `Prompt` effects.
 - **A definite error wins.** `LoginNeeded`, `StartCheck`, `Unsupported` and `InvalidConfig` from `start` or `resume` give their own kind (section 7), also when an `Exited` arrived during the call or the start was an automatic restart. An `UnknownSession` from `resume` ends the session row, then `Start` follows (an automatic restart stays automatic).
 - **The first turn.** A first turn that ends `Failed` still makes the session durable, so the member goes to `idle` (not `error`, as PRD 8.1 says for a failed start): the deliveries can flow, and a later exit resumes. A first turn that completes with no `TurnStarted` opens the session at its `TurnCompleted`, so that the next turn has a session row.
 - **Each claimed input is finished one time.** A `Claimed(Some)` that cannot run (the member left `idle` while the claim was open, or the input is not the open claim) gives `FinishInputs(Retry, no count)` at once. A `Wake` while a claim is open gives a new `Claim` after an empty answer. An open claim stays open over a restart. `Shutdown` adds the open claim to its `FinishInputs`: the hub handles the claim first, because one channel keeps the order. A login error ends the open turn, so a later `TurnCompleted { Failed }` of that turn counts no attempt.
@@ -793,7 +796,7 @@ Rules of `step` (issue #60):
 
 One turn at a time: `Claim` and `Prompt` occur only in `idle`, and the member leaves `idle` before `prompt` is called. `needs_approval`, `compacting` and `held` are not reached in M1. A unit test covers each row. Property tests cover the rules above with random inputs, out-of-order events and effect failures, and check liveness: from each reached state, a driver and a hub that work bring the member back to `idle`.
 
-**The turn input** (PRD 7.4). The actor builds it with `render_turn_input(batch, &TurnMarker::random()?)` for each `Prompt`. A failure of the random source is `Prompted(id, Err(..))`.
+**The turn input** (PRD 7.4). The actor builds it with `render_turn_input(batch, &TurnMarker::random()?)` for each `Prompt`. A failure of the random source is `Prompted(id, Err(..))`. The marker lives only in the prompt: the actor writes `redact_marker(&text)` to `turns.input` and to each log, never the text itself. The card (PRD 8.3) says that a marker of an earlier input is invalid.
 
 ```rust
 pub struct TurnMarker(String);   // 16 random bytes as hex; Debug prints no value
@@ -803,13 +806,17 @@ impl TurnMarker {
     pub fn as_str(&self) -> &str;
 }
 pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String;
+/// The turn input with each occurrence of its marker replaced by `REDACTED_MARKER` ("MARKER").
+/// A text with no marker line (the first turn text) comes back unchanged.
+pub fn redact_marker(turn_input: &str) -> String;
 ```
 
 - A message is between `<<<MARKER #seq from "name" ...>>>` and `<<<MARKER end #seq>>>`. The body is copied with no change. When a text of the batch holds the marker, the renderer makes the marker longer until no text holds it, so each occurrence of the marker is a frame line. The sender of a body cannot know the marker of a later turn input, so it cannot make a header that the agent takes as real. The safety does not depend on a list of hostile forms: invisible and look-alike characters change nothing.
-- The room name, the recipient name, each sender name, each roster name and each role are quoted strings: `"`, `\`, control characters, line breaks and invisible format characters are escaped as `\"`, `\\` and `\u{hex}`.
+- The room name, the recipient name, each sender name, each roster name and each role are quoted strings. PRD 7.4 lists the exact set of characters that are escaped as `\u{hex}`; `"` and `\` are `\"` and `\\`.
+- `Debug` of `Effect`, `Input` and `TranscriptItem` prints no message body, no text of the agent, no tool input or summary and no driver error text: a batch shows its `seq` values, an event its kind and IDs (`RedactedEvent`). Still log effects and inputs only at debug level.
 - The kind is in the header only when it is not `message`. The human has the label `(the human)`, an external member `(external member)`. The roster line is `[members] "impl" ("implementer"), "human" (the human).`
-- A strict parser in the tests reads the format back. A property test checks that for any texts (any Unicode, any line breaks, a copy of a whole earlier turn input with its marker, the marker of this input), the parse gives back exactly the batch.
-- **Size limit (contract change for #64 and #57).** One claim takes the pending deliveries of the member in `seq` order until their bodies hold `MAX_TURN_INPUT_BYTES` (64 KiB, a new constant in `model`), and always at least one. The rest stays `pending`. The hub enforces it in `claim_deliveries`: the store query (#57) stops at the limit, and the hub (#64) owns the constant. The machine needs no change: it claims again after each turn.
+- A strict reference parser in the tests reads the format back. It is written from the text of PRD 7.4 alone and shares no code with the renderer (its own escape set, labels and footer). Property tests check that for any texts (any Unicode, the characters at each edge of the escape set, a copy of a whole earlier turn input with its marker, the marker of this input in a body, a name, a role or the room), the parse gives back exactly the batch, and that the redacted copy holds no marker.
+- **Size limit.** One claim takes the pending deliveries of the member in `seq` order until their bodies hold `model::MAX_TURN_INPUT_BYTES` (64 KiB), and always at least one. The rest stays `pending`. The store enforces it in `HubWriter::claim_deliveries` (#103). The machine needs no change: it claims again after each turn, with no wake. A test runs a limited claim through the real hub actor and the machine.
 
 The first turn text is `templates/first_turn.txt`. The instruction text is the card, then `Room brief:` and the brief, then `Your instructions:` and the prompt of the agent. An empty brief or prompt is left out. The card (PRD 8.3) tells the agent how to read the turn input. `{roster with roles}` lists the other agents as `"name" (role)`, or `none`. The human, the member itself and removed members are not in it. An empty role is `member`. Each value is one line: control characters, line breaks and invisible format characters show as `\u{hex}`. `{cwd}` is the working directory of the member, else the repository of the room. One pass fills the placeholders, so a value cannot add a placeholder.
 
@@ -821,7 +828,7 @@ For each `DriverEvent`, in the order of arrival, the member actor:
 2. Writes the transcript. It joins text deltas into one `text` event and writes it when a different event arrives or the turn ends. `ToolCall`, `ToolResult` and `Error` are one `turn_events` row each. `Usage` goes to the `turns` row at `EndTurn`. The payloads are JSON objects: `{"text"}`, `{"id", "name", "input"}`, `{"id", "ok", "summary"}` and `{"message", "kind", "recoverable"}`. A late `ToolResult` gets the next row of the turn of its `ToolCall`. A `Usage` after `EndTurn` is not stored: the store keeps the first end of a turn, and it has no other write of the usage.
 3. Emits `UiEvent::Activity`. It joins text deltas for at most 50 ms before an emit.
 
-The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview drops nothing in the core, because the UI reads state again with a command when it sees a gap (section 8).
+The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview changes nothing in the core. The UI reads state again with a command when it sees a gap in `seq` or gets `core://resync` (section 8.2).
 
 Order: the hub emits `MessageAppended` in `seq` order, after the commit, from one task. The actor of one member emits the activity of that member in order. No order exists between two members, and none is necessary.
 
@@ -920,6 +927,8 @@ impl ProcessManager {
     pub fn install_exit_hooks(self: &Arc<Self>);
     /// For the panic hook: no async code, no database write.
     pub fn stop_all_blocking(&self, grace: Duration);
+    /// The pid of the watchdog that runs now (#68: tests and live tests).
+    pub fn watchdog_pid(&self) -> Option<u32>;
 }
 
 // process/platform.rs
@@ -939,6 +948,12 @@ pub fn new_session(command: &mut tokio::process::Command);  // setsid in the chi
 pub fn account_shell() -> Option<PathBuf>;                  // getpwuid_r, for cli_env (section 6)
 pub fn new_process_group(command: &mut tokio::process::Command); // a new group, no new session
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32>;
+// Added by #68:
+pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<ProcessIdentity>;
+/// The group of a child that the caller holds and did not reap (the handle is the identity).
+pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool;
+pub fn ensure_close_on_exec(fd: impl AsFd) -> io::Result<()>;
+pub fn exit_signal_pipe() -> io::Result<File>;  // handlers for SIGTERM, SIGINT, SIGHUP
 
 // process/stop.rs: the one stop procedure. Blocking, with no allocation of a runtime.
 pub struct StopTarget {
@@ -962,10 +977,15 @@ pub enum WatchdogEntry {            // one JSON line each, on the stdin of the w
 impl WatchdogLink {
     pub fn start(app_executable: &Path) -> Result<Self, ProcessError>;
     pub fn send(&self, entry: &WatchdogEntry);
+    pub fn pid(&self) -> Option<u32>;   // added by #68
 }
+pub fn read_entries(reader: impl BufRead) -> BTreeMap<String, StopTarget>; // the loop of the watchdog
 
 // process/sweep.rs
-pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
+pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32,
+                         pub alive_core: u32 }   // alive_core: added by #68 (I3)
+pub fn marker_for(core: &ProcessIdentity, random: &str) -> String;   // added by #68
+pub fn core_of_marker(marker: &str) -> Option<ProcessIdentity>;      // added by #68
 ```
 
 **The stop procedure** (`stop_tree`), the same code for each caller:
@@ -987,14 +1007,39 @@ pub struct SweepReport { pub killed: u32, pub gone: u32, pub reused_pid: u32 }
 
 **The watchdog** is the app binary with the hidden argument `--watchdog`. The manager starts it one time, before the first agent, in a session of its own, with a pipe as its stdin. The write end has close-on-exec, so no agent holds a copy. The watchdog keeps the open entries in memory. It does not open the database. When the read returns end of file, the core is dead: the watchdog runs `stop_tree` with `Graceful::No` for each open entry and exits.
 
-**The startup sweep.** For each row with no `ended_at`:
+**The startup sweep.** For each row with no `ended_at` whose core is dead (I3 below; a row of a core that is alive or unknown stays as it is):
 
 1. `check` the recorded pid and start time.
 2. `Reused`: send no signal to the pid and none to the group.
 3. `Same`: `stop_tree` with `Graceful::No`.
-4. `Gone`: kill each live process whose group is the recorded group and whose start time is not after the last heartbeat.
+4. `Gone`: no group signal (I2). A live member of the recorded group that is not a recorded descendant stays alive, and the sweep logs it. (Changed by #68: the first text killed each member that started before the last heartbeat. A group ID alone is not an identity.)
 5. In each case, kill each recorded descendant that passes its own check.
 6. Write `ended_at` with the reason `swept`.
+
+Steps 1 to 5 are one call of `stop_tree` with `Graceful::No`: each of its signals follows an identity check.
+
+**The invariants of the record (#68).** The record of a child has three copies: the live entry of the manager, the entry of the watchdog, and the `child_processes` row. They can differ from the real process tree (a child can end by itself, a future can be cancelled, a write can fail, the core can crash between two steps). Each cleanup path keeps these rules:
+
+- **I1. A recorded descendant is stopped before its record goes, whichever way the leader ended.** `ChildControl::wait` looks for the exit of the leader (each 50 ms) before it reaps it. Then it signals the group through the handle that is not reaped (`signal_unreaped_group`), reaps the child, and sends `SIGKILL` to each recorded descendant after its own check. Only then does it remove the live entry, send `Ended` and queue the end of the row. `stop`, `Drop`, `stop_all` and `stop_all_blocking` run `stop_tree` first. Test: `an_agent_that_exits_by_itself_leaves_no_recorded_descendant`.
+- **I2. No signal goes to a process unless its identity was checked directly before**: pid and start time (`signal`, `signal_group` with a live leader), or a child handle that is not reaped (`signal_unreaped_group`, `kill_on_drop`). A group ID alone is never an identity: the sweep and the watchdog give no group signal for a leader that is gone. The end of a row does not depend on the future of the caller: it goes to a queue with no await between the reap and the queue, and a task of the runtime of the manager writes it; a failed write stays in the queue, and the heartbeat task writes no heartbeat while the queue has an end. `wait` and `stop` are safe to cancel at each await. Tests: `the_heartbeat_is_written_and_the_sweep_kills_only_identified_group_members`, `the_end_is_recorded_when_wait_is_cancelled_or_dropped_without_a_runtime`, `signal_and_signal_group_send_nothing_for_reused_and_gone`, `sweep_sends_no_signal_to_a_reused_pid`.
+- **I3. A sweep never acts on the rows of a core that is alive.** The marker of each row is `<core pid>.<core start time µs>.<32 hex>` (`sweep::marker_for`): the store has no column for the core, so the marker carries it, and the child gets it in `AICHATROOMS_CHILD_MARKER`. The sweep acts on a row only when that core is `Gone` or `Reused`. A row of a core that is `Same` (this core, or a second instance on the same data directory) or that has no core in its marker counts in `alive_core` and stays as it is. This module does not depend on a single-instance guard (#78). Test: `a_sweep_never_touches_the_children_of_a_live_core`.
+
+**Decisions of #68.** These rules complete the contract above:
+
+- **The panic hook and a panic that the core survives.** A panic in a tokio task ends only that task: tokio catches it, and the core continues. A panic on a thread that is not the main thread ends only that thread. Thus the panic hook stops the agents only for a panic that ends the process: a panic on the main thread (the thread with the name `main`, which runs the Tauri event loop), or any panic when the build has `panic = "abort"`. For another panic the hook only calls the earlier hook, which prints the message. The test `a_panic_in_a_tokio_task_does_not_stop_the_agents` shows it. A task that owns a `ChildControl` and panics drops it, and the drop stops that one child (below).
+- **The signal handlers.** `install_exit_hooks` installs a handler for `SIGTERM`, `SIGINT` and `SIGHUP` that writes the signal number to a pipe (`platform::exit_signal_pipe`, made under the spawn lock). A thread of its own reads the pipe, runs `stop_all_blocking(QUIT_GRACE)` for each registered manager and exits with the code `128 + signal`. It needs no async runtime, so it works also when each worker thread is blocked. The ends go to the queue; the process can exit before a task writes them, and then the next sweep closes the rows (reason `swept`) with identity-checked steps only. The hooks are global to the process and are installed one time. Call `install_exit_hooks` after any other code that sets a panic hook. #74 decides if the Tauri core wants a different end after the stop (for example `AppHandle::exit`).
+- **A dropped `ChildControl`.** When the control is dropped before its end is complete, the drop runs `stop_tree` with `Graceful::No` and the group signal through the handle, on the thread of the drop (some milliseconds), and queues the end (reason `exited` when the child had ended by itself, else `stopped`). Tokio then reaps the child. The queue is written by a task of the runtime of the manager, also for a drop on a thread with no runtime. A child whose end is complete gets no signal: `stop` and `wait` then return the same exit status.
+- **The graceful step and the group (P2-4 of the review).** When the leader ends in the graceful step, the group signal of step 3 needs a live leader. `ChildControl::stop` therefore signals the group through the handle after `stop_tree`. `stop_all` and the exit hooks do not hold the handle: a member that starts in the group during their graceful wait, and that the recorder did not see, is stopped only by a task that waits on the child (I1) or by the drop of the control.
+- **Zombies on macOS.** `proc_pidinfo` fails with `ESRCH` for a zombie (tested), so `facts` cannot give the start time of a zombie. A zombie thus counts as gone, and no code uses a zombie as an identity.
+- **The record of descendants.** One read of the process list for each run (`descendants_in`). A recorded descendant stays in the list while it is alive, also when it leaves the tree (its parent died). The list goes to the row and to the watchdog only when it changed.
+- **The start.** A failed start queues the end of its marker row (reason `exited`). When the `started` row cannot be written, `spawn` stops the child and returns `ProcessError::Store`: no agent runs without a record. The watchdog gets `Started` before the `started` row is written.
+- **The pipe of the watchdog.** macOS has no `pipe2`. The standard library makes a pipe and sets close-on-exec in a second call, so a spawn on another thread between the two calls gets a copy of the write end. Each spawn of the manager and of the watchdog holds one lock (`watchdog::spawn_lock`). After the start, `ensure_close_on_exec` checks the write end. The short commands of `cli_env` do not hold the lock: a copy in one of them delays the end of file only until its time limit.
+- **The writer of the link (P2-6 of the review).** `WatchdogLink::send` never blocks on the pipe: it changes the wanted state (the open entries) and wakes a writer thread. The writer writes the difference between what the watchdog has and the wanted state (`Ended`, `Started`, `Descendants`), outside the lock. A watchdog that does not read blocks only the writer. There is no queue that can be full: the memory is one entry for each open child, and changes while the writer waits are joined into one difference. A drop of the link lets the writer write the last difference, then closes the pipe: the watchdog stops each entry that is still open and exits.
+- **A watchdog that dies before the core.** The monitor thread waits for the watchdog. When it exits while the link lives, the thread starts a new one (after 100 ms, doubled after each failure, at most 10 s). The writer then writes the full state to it.
+- **The heartbeat.** The manager writes it each 5 s, after the queued ends. The sweep does not use it any more (I2 replaces the time bound of step 4). This changes the acceptance item "the sweep uses the last heartbeat" of #68.
+- **`StopReport::killed`** counts each live process that got `SIGKILL` in step 3 (each member of the group, counted before `killpg`) or in step 4, one time each.
+- **The tests.** `tests/process_cleanup.rs` has `harness = false`: the binary is also the stand-in agent and the parent core, and it runs the real app binary as the watchdog (`CARGO_BIN_EXE_ai-chatrooms`).
+- **Limits.** A process that the tree starts in the few milliseconds between the read of the tree and the kill of its parent is not found. A process that leaves both the tree and the group (a new session) less than 2 s before its agent ends, before the recorder saw it, is not found. A tool command that starts a daemon leaves the tree. After a crash with no watchdog, a group member that was not recorded stays alive (I2).
 
 The driver gives the graceful step its best chance: the Codex driver closes stdin before `stop`, and each driver sets `ChildSpec.graceful`. Wave 0 ships `ProcessManager` with a plain body (a new process group, `kill_on_drop`, the stop procedure in `stop` and `stop_all`, no record, no watchdog, no exit hooks, an empty sweep). Because `signal_group` needs `facts` and `check`, wave 0 also ports each function of `platform.rs` and a plain `stop_tree` from spike #18. The issue "Process cleanup" replaces the body. The spike did not test these points, so they are acceptance tests of that issue: the panic hook and the signal handlers on a tokio runtime, a Tauri core, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. The Linux code of `platform.rs` must compile. It was never built or run on Linux.
 
@@ -1113,6 +1158,7 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
 | `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. For a terminal link, remove from ESC] to the next BEL or ESC\. Tab, line feed, carriage return and form feed are permitted.` |
 | `InvalidArguments` (a long row of hidden characters) | `invalid arguments: the body has 9 hidden characters with no visible character between them: U+200B (hidden) 9 times, first on line 1. A message can have at most 8 hidden characters in a row, and 1 more for each line feed in the row. Remove them, or put visible text between them, and send the message again.` |
+| `InvalidArguments` (too many hidden characters in total) | `invalid arguments: the body has 67 hidden characters and 2 visible characters: U+200B (hidden) 67 times, first on line 1. A message can have at most 64 more hidden characters than visible characters. Remove the hidden characters, and send the message again.` |
 | `KindNotAllowed` | `only the app can send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
@@ -1143,6 +1189,7 @@ The checks, in this order. Each one has an attack that no other check stops:
 | No deprecated format character U+206A to U+206F | `InvalidArguments` | A renderer that supports them changes the shaping of the text after them, for example the digits that it shows. | None known: deprecated since Unicode 3.0. |
 | At least one visible character | `EmptyBody` | A message with no content that starts a turn for each recipient. | A body of only a prepended concatenation mark (U+0600, U+06DD). |
 | At most `MAX_HIDDEN_RUN` = 8 hidden characters in a row, and 1 more for each line feed in the row | `InvalidArguments` | A long hidden payload after a short visible text, for example 10 000 zero-width characters or variation selectors that hold bytes ("emoji smuggling"). | Hidden text with more than one hidden character on each line and no visible character, for example a byte order mark and a zero-width space on each of many lines. |
+| At most `MAX_EXTRA_HIDDEN` = 64 more hidden characters than visible characters in the body | `InvalidArguments` | A long hidden payload that line feeds carry past the row limit, for example `ok` + 6 000 line feeds + 6 000 variation selectors, or `ok` + 8 000 lines of one U+FE01. A Markdown renderer shows only `ok`. | A body of only emoji sequences with more than 64 more hidden than visible characters, for example 65 or more flag sequences of 2 visible and 3 hidden characters and nothing else. More than 64 separator lines of U+200B or U+FEFF with little text. |
 
 A *row* is the text between two visible characters, or between a visible character and the start or the end of the body. Blank characters and line feeds in a row do not end it. Blank characters give no allowance; each line feed gives an allowance of 1. Thus a Braille drawing with rows of blank cells, nine lines that hold only U+200B, and the `cat` of nine files that hold only a byte order mark pass. The longest row in other honest text has about 3 hidden characters, for example U+FE0F U+200D in an emoji sequence. Persian (U+200C), Devanagari and emoji sequences (U+200D), emoji (U+FE0F), CJK ideographic variation sequences (U+E0100 to U+E01EF), Mongolian (U+180B to U+180F) and a byte order mark at the start of a file pass.
 
@@ -1150,13 +1197,21 @@ The unassigned default-ignorable code points (U+2065, U+FFF0 to U+FFF8, U+E0080 
 
 What the rule does not stop:
 
-- A sender can hide up to 8 hidden characters after each visible character, and 1 more on each extra line. For example one variation selector after each letter can hold one byte, which a person does not see and a model can decode when it is told how. The row limit only stops a long hidden payload after a short visible text.
+- A sender can hide about as many hidden characters as the body has visible characters, plus 64: at most 8 in a row, and 1 more for each line feed in the row. For example one variation selector after each letter can hold one byte, which a person does not see and a model can decode when it is told how. The two limits stop a long hidden payload after a short visible text, also when line feeds carry it.
 - Text that a person sees but reads wrongly: look-alike letters of other scripts, combining marks, a long line of spaces. The body is Markdown, and the UI renders it.
 - A copy of a header line of the turn input (see above).
 
-The error text names each different refused character with its kind, its count and the line of its first occurrence. Lines count from 1, at each line feed only. It names at most 5 characters and counts the others, so that a hostile body cannot make a long error, and it repeats no character of the body. An agent can thus remove all of them in one retry. For a long row it gives the number of hidden characters and line feeds of the first long row, its characters, the number of other long rows, and what to do: "Remove them, or put visible text between them". When the row has U+FEFF, it says that U+FEFF is the byte order mark of a pasted file.
+The error text names each different refused character with its kind, its count and the line of its first occurrence. Lines count from 1, at each line feed only. It names at most 5 characters and counts the others, so that a hostile body cannot make a long error, and it repeats no character of the body. An agent can thus remove all of them in one retry. For a long row it gives the number of hidden characters and line feeds of the first long row, its characters, the number of other long rows, and what to do: "Remove them, or put visible text between them". For too many hidden characters in total, it gives the two counts and each hidden character with its count and first line. When the row or the body has U+FEFF, the text says that U+FEFF is the byte order mark of a pasted file.
 
-**Room names** use the same refused characters, and also refuse each control character (also tab and line feed), white space at the start or the end, and a name with no visible character. An invisible character at the start or the end is permitted: many emoji end with U+FE0F, and a person cannot see or remove it alone. The unique check compares a key (`room_name_key`): lowercase, with no hidden character, and with each row of blank characters and Hangul fillers as one space, with no space at an end. The stored name stays as the human typed it. Thus `billing` with U+200B or U+FE0F, `My Room`, `my` U+00A0 `room`, `my  room` and `my` U+3164 `room` collide with `my room` or `billing`, and `my room` and `myroom` do not. The key does not normalise: `café` in NFC and in NFD, full-width letters and look-alike letters of other scripts can both exist. Two Persian names that differ only by U+200C collide. Follow-up: normalise the key with NFKC. The crate `unicode-normalization` is in `Cargo.lock` but is not a dependency of the core.
+**Room names** use the same refused characters, and also refuse each control character (also tab and line feed), white space at the start or the end, and a name with no visible character. An invisible character at the start or the end is permitted: many emoji end with U+FE0F, and a person cannot see or remove it alone. A room name has at most 8 hidden characters in a row (no line feed allowance) and at most 8 more hidden characters than visible characters (`MAX_EXTRA_HIDDEN_IN_NAME`), so a name of only one flag sequence passes and a name with 78 variation selectors does not.
+
+The unique check compares a key (`room_name_key`): case folded, with no hidden character, and with each row of blank characters and Hangul fillers as one space, with no space at an end. The stored name stays as the human typed it. The case fold (`fold_case`) is the lowercase of the uppercase of the lowercase, from the standard library with no new dependency. It gives the full case folding of Unicode for `ß`, `ẞ` and `SS`, the final sigma, ligatures such as `ﬁ`, the long `ſ` and `İ`; it differs only for the dotless `ı`, which matches `i`. Thus `billing` with U+200B or U+FE0F, `My Room`, `my` U+00A0 `room`, `my  room`, `my` U+3164 `room`, `STRASSE` and `straße`, and `ΟΔΟΣ` and `οδος` collide, and `my room` and `myroom` do not. The error of a collision names the room that exists and shows both names as plain text (only `\` and `"` are escaped): `the name "…" is too much like the room "…": the comparison ignores case, hidden characters and the number of spaces; use a different name`.
+
+What the key does not do, and which honest names it costs:
+
+- It does not normalise: `café` in NFC and in NFD, full-width letters and look-alike letters of other scripts can both exist. Follow-up: normalise the key with NFKC. The crate `unicode-normalization` is in `Cargo.lock` but is not a dependency of the core.
+- Names that differ only by hidden characters collide, also when they look different: an emoji ZWJ sequence and its parts (the man technologist U+1F468 U+200D U+1F4BB and a man and a laptop; a family and its people; the rainbow flag and a white flag and a rainbow), a text heart and an emoji heart (U+2764 with U+FE0E, U+FE0F or none), Persian names that differ by U+200C, Devanagari and other Indic forms that differ by U+200D or U+200C, Mongolian forms that differ by a free variation selector, and CJK forms that differ by an ideographic variation selector. A soft hyphen (`co` U+00AD `op` and `coop`) collides, which is the purpose.
+- The dotless `ı` matches `i`, so `ıstanbul` and `istanbul` collide.
 
 ### 5.4 What each driver passes
 
@@ -1300,9 +1355,9 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 Rules of the commands (`commands/support.rs`):
 
-- A command that arrives while the core starts waits for the startup. After a failed startup it rejects with `startup` and the reason.
+- A command that arrives while the core starts waits for the startup. After a failed startup it rejects with `startup` and the reason, and the log gets a warning. Each command, also `app_info`, uses the same map (`ready`, `core_error`).
 - A database error of a store read (`StoreError::Database`, `StoreError::Corrupt`) rejects with `database` and a fixed text. The SQLite text can name a file, a table or a column, so only the log gets it. `HubError::Store` keeps its general text (section 5.3).
-- After `Store::close` (the exit of the app) a store read rejects with `unavailable`. A stopped hub or supervisor also gives `unavailable`.
+- After `Store::close` (the exit of the app) a store read, `app_info` and a hub command that reaches the closed store reject with `unavailable` and the text "the core is stopping". A stopped hub or supervisor also gives `unavailable`, with the text of its error.
 - The text of a `HubError` and of a `SupervisorError` goes to the UI as it is. A command logs an `invalid` or `not_found` rejection at debug level, and each other rejection as a warning. No log line holds a message body.
 
 ## 8. UI boundary
@@ -1318,7 +1373,8 @@ type MemberView  = { id: string; roomId: string; name: string; kind: MemberKind;
                      provider: string | null; model: string | null; effort: Effort | null;
                      permissionPreset: PermissionPreset | null;
                      state: MemberState; error: MemberError | null; route: Route | null;
-                     pendingDeliveries: number };
+                     pendingDeliveries: number;
+                     removed: boolean };                         // the member left the room; M1 removes none
 type MemberError = { kind: MemberErrorKind; message: string };
 type MessageView = { roomId: string; seq: number; from: string; to: string[];  // member ids
                      kind: MessageKind; body: string; replyTo: number | null; depth: number;
@@ -1365,36 +1421,56 @@ type ProviderStatus = { id: string; displayName: string;
 Each command waits for the core and calls a plain function `<name>_with(core: &Core, ..)` with the same result, for example `create_room_with(&core, spec)`. A test with no Tauri runtime calls that function. Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages: `limit: null` and a limit above 200 give 200.
 
 - `get_room` and `read_messages` reject an unknown room with `not_found` (the text of `HubError::RoomNotFound`). `read_messages` does not return an empty list for it.
-- `get_room` returns each member of the room in the order in which they joined, also a removed member, so that the UI can show the name of each sender.
+- `get_room` returns each member of the room in the order in which they joined, also a removed member (`removed: true`), so that the UI can show the name of each sender. It reads the room, the members and the pending counts in one read transaction (`Store::room_snapshot`), so the snapshot is one point in time.
 - `post_message` sends `PostOrigin::Human { room }`. No argument names the sender.
 - `list_providers` with `refresh: false` returns `ProviderService::statuses` and runs nothing.
 
 | Event | Payload | Sent when |
 | --- | --- | --- |
 | `core://ready` | `AppInfo` | The startup is complete |
+| `core://resync` | `CoreResync` (`{ lost: number }`) | The sink lost one or more state events (see below). It comes after each older event that the sink kept. |
 | `room://changed` | `RoomSummary` | A room is made or its state changes |
 | `member://changed` | `MemberView` | The status or the pending count of a member changes. The payload is the full view. |
 | `message://appended` | `MessageView` | A message is committed, and again when one of its deliveries fails |
 | `member://activity` | `ActivityEvent` | A driver event of a turn |
 | `providers://changed` | `ProviderStatus[]` | A refresh ends |
 
-Each event has a command that returns the same state, except `member://activity`: `room://changed` has `list_rooms` and `get_room`, `member://changed` has `get_room`, `message://appended` has `read_messages`, and `providers://changed` has `list_providers`. `member://activity` is a live view. A lost activity event loses only live text, and `get_room` gives the state of each member. `tests/ipc.rs` checks that a snapshot and the later events give the state that the commands then read.
+Each event has a command that returns the same state, except `member://activity`: `room://changed` has `list_rooms` and `get_room`, `member://changed` has `get_room`, `message://appended` has `read_messages`, and `providers://changed` has `list_providers`. `member://activity` is a live view. A lost activity event loses only live text, and `get_room` gives the state of each member. `RoomSummary.lastSeq` is the value at the time of the read: no event keeps it current, so the UI takes the last `seq` from its messages.
 
-`TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event, so `emit` only puts the event in a bounded queue (1024 events). One thread of the sink sends the events in the order of `emit`, so the events of each room keep their order. A full queue drops the event. A failed or panicked send is logged, and the thread sends the next event. The log holds the event name and never the payload, and repeated failures give a warning only at the counts 1, 2, 4, 8 and so on. The UI recovers a lost event as section 8.3 says.
+The UI keeps these rules, and `tests/ipc.rs` checks them with the real hub:
+
+- Listen first, then read.
+- Hold each event of a part of the state that arrives while a read of that part runs, and apply the held events in order after the snapshot of the read. An event is a full value (a room, a member, a message by `seq`), and the hub sends it after its commit. An event that is older than the snapshot is thus always followed by its newer event, and the state ends on the newest value. An event applied before a read that is older than the event can go back to an old value with no event after it.
+- On `core://resync`, read each snapshot again (`list_providers` with `refresh: false`, `list_rooms`, and `get_room` with `read_messages` of the room on the screen), with the same hold of events. Live activity stays as it is.
+- A read that was in flight when the resync arrived does not count: its snapshot can be older than a lost event. Start a new read of each part after the resync. A read in flight can end first, but the new read decides.
+- On a resync, replace the message cache of the room with the page of `read_messages` (the last 200 messages). Do not merge the page into the cache: a lost `message://appended` can have changed `failedFor` of a message older than the page. Read an older page again when the UI shows it.
+- When the window comes back to the front (`visibilitychange` to `visible`, or focus), read each snapshot again, as on a resync. A resync that the core could not send waits for the next event of the core (see below), and when the room is quiet no event comes.
+
+`TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event. The hub and the member actors must never wait for the webview, so `emit` only puts the event in a queue, and one thread of the sink sends the events in the order of `emit`. The queue has two lanes:
+
+- State events (each event except `member://activity`) wait in a lane of 1024. When the lane is full, the event is lost, and a `core://resync` takes the place of the last lost event in the order. Thus the UI gets each older event first, then the resync, then the newer events. One stall gives one resync with the count of lost events. While losses continue, the marker moves to each new loss, so the UI gets part of the events and the resync only when the lane has sent each event before the last loss. The state then converges.
+- A state event or a resync that Tauri cannot send is a debt. The next pushed event, of any kind, carries one resync for the debt, just before itself. Thus a failed resync gives one new try for each new event and never a loop. When no event comes, the debt waits: the UI reads again when the window comes back to the front (above).
+- `member://activity` waits in a lane of 256. When the lane is full, the oldest activity event is dropped, so the newest live text stays. Activity never pushes out a state event, and gives no resync.
+- The events of each room, and of all rooms, keep the order of `emit`. A lost event is never silent: the UI gets a gap in `seq` or a resync.
+- The log gets one warning when a stall starts and one line with the count when it ends: a full state lane (the UI is slow) ends with the resync, a full activity lane ends when the lane is empty, and failed sends (Tauri cannot send) end at the first send that works. It holds the event name and never the payload.
 
 ```rust
 pub enum UiEvent {
     RoomChanged(RoomSummary), MemberChanged(MemberView), MessageAppended(MessageView),
     Activity(ActivityEvent), ProvidersChanged(Vec<ProviderStatus>),
 }
-impl UiEvent { pub fn name(&self) -> &'static str; }                  // the event name above
+impl UiEvent {
+    pub fn name(&self) -> &'static str;                              // the event name above
+    pub fn is_state(&self) -> bool;                                  // false only for Activity
+}
+pub struct CoreResync { pub lost: u32 }                              // payload of core://resync; only the sink sends it
 pub trait EventSink: Send + Sync { fn emit(&self, event: UiEvent); }   // never waits
 pub struct TauriSink<R: Runtime> { /* AppHandle<R> */ }               // TauriSink::new(app)
 pub struct RecordingSink { /* tests */ }
 impl RecordingSink { pub fn new() -> Self; pub fn events(&self) -> Vec<UiEvent>; pub fn take(&self) -> Vec<UiEvent>; }
 ```
 
-`src/core/events.ts` has one wrapper for each event, and `onCoreEvent(handler)`, which listens to all six and gives `CoreEvent = { name: <event name>; payload: <its payload> }`. The reducer of section 8.3 takes that `CoreEvent`.
+`src/core/events.ts` has one wrapper for each event except `core://resync`, and `onCoreEvent(handler)`, which listens to each event of `EVENTS` (also `core://resync`) and gives `CoreEvent = { name: <event name>; payload: <its payload> }`. The reducer of section 8.3 takes that `CoreEvent`.
 
 ### 8.3 State on the React side
 
@@ -1422,6 +1498,8 @@ type Action =
   | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
   | { type: "core"; core: UiState["core"] }
   | { type: "messages"; roomId: string; messages: MessageView[]; complete: boolean }  // one page of the read after a gap
+  | { type: "older"; roomId: string; messages: MessageView[] }   // a page before the first cached message
+  | { type: "refresh"; roomId: string; messages: MessageView[] } // cached messages read again
   | { type: "reading"; read: ReadName } | { type: "readFailed"; read: ReadName; error: CoreError };
 ```
 
@@ -1430,21 +1508,28 @@ Rules of the reducer:
 - Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
 - The controller (`src/state/controller.ts`) keeps the state, runs the reducer and starts the reads. The hook `useCore` (`src/state/useCore.ts`) gives its state to React (`useSyncExternalStore`). The controller checks after each change of the state, and after each read ends, if the state needs a read: no snapshot of the active room and no error (read the room), or `stale` and no error (read the missing messages). It does not use a React render to see a change, so a change that React would merge into one render is not lost. The table at the top of `controller.ts` lists the states and the next step of each.
 - While a read runs, the controller holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
+- `readPart` keeps one read of each part (providers, rooms, room) at a time (see below). Other reads can overlap it: a re-read of missing messages, an older page, a read again of kept older messages, `create_room`, and a refresh of the providers. Each gate numbers its events, and a read takes the mark (the next number) just before it is sent. When a full snapshot is applied (`list_providers`, `list_rooms`, `get_room` with its page), the controller drops the held events of that part that arrived before its mark: the snapshot already holds their change, and applied after it they could go back to an old value. Live activity is never dropped.
+- `readPart` keeps one read of each part in flight. A read that is asked for while one runs (a resync, `reload`) sets "again": one more read starts when the read in flight ends, because that read can be older than the reason of the new one (design 8.2). Thus a storm of resyncs gives at most two reads of each part, and `resync()` resolves when the last read of each part ends. `create_room` gives a snapshot, so it is a read of the room too: a resync that arrives while it waits reads the room after its snapshot.
+- Each snapshot read (a room read, `create_room`) takes a ticket in the order of its call. A snapshot with an older ticket than the last applied snapshot of its room is dropped. A room read whose room is no longer the active room is dropped.
+- A value of a room summary has a time on the `rooms` gate: the number of its event or the mark of its read. A `list_rooms` result or a snapshot that is older than the summary in the cache does not replace it. A `list_providers` result that arrives after a newer one (a plain read and a refresh) is dropped.
+- A read of messages (a re-read or an older page) that was sent before a snapshot of the room arrived gives a page and an error that are older than the snapshot. The controller drops both.
 - A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The controller then calls `read_messages` with `afterSeq` and merges each page (`messages`). A full page (200 messages) has `complete: false`, so `stale` stays set until the last page. Thus a lost event costs one read. A lost event of the newest message shows at the next event.
 - A read of the missing messages that fails sets `readErrors.messages` and keeps `stale`. The controller does not read again by itself. "Read again" (`reload`) reads from the last cached `seq`. Each page must move the end of the cache or close the gap. A page that does neither (a page with nothing new while the gap stays, or a full page that does not join the cache) is an error of the same kind ("The messages after #n are missing."). Thus each run of reads has at most one read more than the count of missing messages, and a core that does not agree with itself cannot cause a loop of reads.
 - `member://changed` replaces the member. The UI computes no state of its own.
 - The UI takes the last `seq` from its cached messages, never from `RoomSummary.lastSeq`, which is the value at the time of the read.
-- A snapshot of the active room keeps the older cached messages that join its list with no gap. The list of the snapshot wins for a `seq` that both have.
-- `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room. It holds the events of each part during its read. When a room read already runs, the controller reads the room again after it, because that read can be older than the lost events. The UI calls `resync()` when the core says that it lost state events (`core://resync`, issue #102). An event name that the UI does not know changes nothing and is never held, so a new event of the core does not break the UI build.
+- A snapshot of the active room replaces the message cache with its page (design 8.2), with one exception for the older pages that the user loaded (`loadOlder`): the cached messages before the page stay when they join the page with no gap, and the room read then reads them again in pages (`refresh`), so that no kept message keeps a lost change (`failedFor`). The page wins for a `seq` that both have. When the older part does not join the page (many new messages), the snapshot drops it, and `hasOlder` is again `true`: the timeline can load the older pages again. The live activity of the members stays.
+- `resync()` of the controller reads each snapshot again: `list_providers`, `list_rooms`, and `get_room` with `read_messages` for the active room, with the rules above. The controller calls it on `core://resync`, and the hook when the window comes back to the front (`visibilitychange` to `visible`, or `focus`). Before the listeners exist it reads nothing. The switches on the event name have no `default` branch: a new event of the core fails the build until the UI handles it.
+- `loadOlder()` reads the page before the first cached message (`read_messages` with `afterSeq` = first − 1 − limit) and puts the messages that join before it (`older`). It holds the room events during the read. Two calls share one read. A page that does not join, or a failed read, rejects with a `CoreError`: it is an action of the user.
 - M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
-- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
+- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. A failed room or rooms read of a resync, while the room shows, shows above the timeline ("The room could not be read again"), and `reload()` reads that part again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
 
 ### 8.4 The room view and its parts
 
 `RoomView` (`src/features/room/RoomView.tsx`) owns the layout of a room (PRD 11). The timeline (#70), the composer (#70) and the members panel (#71) each own one directory and fill one slot. Their props are their whole contract:
 
 ```ts
-function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView> }): JSX.Element;
+function Timeline(props: { messages: MessageView[]; members: Record<string, MemberView>;
+  onLoadOlder?: () => Promise<void>; hasOlder?: boolean }): JSX.Element;
 function Composer(props: { members: MemberView[]; disabled: boolean;
   onSend: (draft: MessageDraft) => Promise<void> }): JSX.Element;
 function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[];
@@ -1454,9 +1539,10 @@ function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[
 
 - `messages` is in `seq` order with no gap. `members` holds each member, also the human, by ID (`Timeline`) or in snapshot order (`Composer`, `MembersPanel`). `Timeline` and `MembersPanel` also get a removed member (`MemberView.removed`, PR #110), so that the timeline can show the name of each sender. `MembersPanel` must not show a removed member as active. `Composer` gets only the members that are not removed. `isRemoved` (`src/state/members.ts`) is the check.
 - `disabled` is `true` when the room state is not `running`. `onSend` and `onRetry` reject with a `CoreError`. The part shows the message near its control.
+- `onLoadOlder` and `hasOlder` (optional, added by issue #115): `hasOlder` is `true` when the core has messages before the first one in `messages` (its `seq` is above 1). `onLoadOlder` reads the page before it (at most 200 messages); the new messages then arrive in `messages`. It rejects with a `CoreError`. A resync (also each focus of the window) keeps the loaded older pages when they still join the new last page (design 8.3); else it drops them, and `hasOlder` is `true` again. `RoomView` passes both props with a spread, so a `Timeline` that does not declare them still builds.
 - **Timeline slot**: a flex column box with a fixed height that does not scroll. The root element of `Timeline` fills it (`flex: 1 1 auto; min-height: 0`) and scrolls (`overflow-y: auto`). `Timeline` owns its scroll element, for example with a ref to its root, to keep the view at the end or to go to the message of `replyTo`.
 - **Composer slot**: below the timeline, with the height of its content. It does not scroll. `Composer` limits the height of its text box.
-- **Header**: the room name, the state, a Full auto badge and the brief. The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
+- **Header**: the room name, the state, a Full auto badge and the brief. The Full auto badge (`FullAutoBadge`, `src/features/setup/FullAuto.tsx`) has a warning icon, the visible text "Full auto", and the accessible name `FULL_AUTO_NAME`. It never shrinks. It fails closed: it shows when an agent that is not removed has no preset or a preset that the UI does not know (`presetWarning`, `src/state/members.ts`). The brief box shows at most 4 lines and scrolls, so that a long brief cannot take the height of the timeline.
 - **Members slot**: a box with a fixed height that scrolls. `MembersPanel` needs no scroll code. A failed read of the providers shows above it.
 - The slots keep a fixed height also in a small window (below 720 px wide the members go below the timeline).
 - No part reads a class name or an element of `RoomView`. Each part keeps its styles in a CSS file in its own directory. It can use the tokens on `:root` and the classes `badge`, `badge-warning`, `muted`, `hint` and `field-error` of `src/styles.css`.
@@ -1543,7 +1629,7 @@ A `Send` or `Tool` step sends `ToolCall` (name `mcp__room__<tool>`) and `ToolRes
 
 `FakeDriver` panics when `prompt` is called while a turn runs, and records the violation, so that a test sees it also when the panic is in a task that it does not join. Each test with it thus checks "one turn at a time". It needs no sleep: a `Wait` step and `FakeControl` make each interleaving exact.
 
-No event follows `Exited`, and no event of a turn follows its `TurnCompleted` (except the `Event` steps after `End`, such as a late `ToolResult`). Each event goes out under one lock that also guards the end of a turn, so this holds on a multi-thread runtime. A stress test checks it. No event arrives after `shutdown` returned or after the driver was dropped, also an `Exited` of `FakeControl::exit`: each send checks the state and puts the event in the channel in one step under the state lock, as section 2.2 requires, and a stress test on a multi-thread runtime checks it. A drop aborts each task of the driver (the turn tasks, also one that sends the `Event` steps after `End`, and the exit task). A bus call that already started at the drop stops at its next await and gives no `ToolResult`. Each call on an exited driver returns `DriverError::Exited`. Each `Event` step after `End` arrives: the turn task starts only after `prompt` stored its abort handle. Each event goes out under the one lock, so with a full channel and no reader, `interrupt` and `shutdown` also block: a hang there means that the supervisor does not read its events.
+No event follows `Exited`, and no event of a turn follows its `TurnCompleted` (except the `Event` steps after `End`, such as a late `ToolResult`). Each event goes out under one lock that also guards the end of a turn, so this holds on a multi-thread runtime. A stress test checks it. No event arrives after `shutdown` returned or after the driver was dropped, also an `Exited` of `FakeControl::exit`: each send checks the state and puts the event in the channel in one step under the state lock, as section 2.2 requires, and a stress test on a multi-thread runtime checks it. The fake keeps the invariant of section 2.2 for each task that it starts: the turn task (its events, and the start of each bus call: the check of the state and the first poll of `FakeBus::call` are one step under a start lock that `Drop` and `shutdown` also take) and the exit task of `FakeControl::exit` (an exit that races the drop is aborted at once). Thus, when `drop` or `shutdown` returns, no event and no new bus call follows, and each task ends with no help of the receiver. A bus call that started before the close stops at its next await and gives no `ToolResult`. Wait for `live_tasks() == 0` before reading the bus. Two stress tests on a multi-thread runtime check this. A `FakeBus` must not drop the driver in the first poll of its call (the start lock is held then); `FakeControl::exit` and `release` from a bus are safe. Each call on an exited driver returns `DriverError::Exited`. Each `Event` step after `End` arrives: the turn task starts only after `prompt` stored its abort handle. Each event goes out under the one lock, so with a full channel and no reader, `interrupt` and `shutdown` also block: a hang there means that the supervisor does not read its events.
 
 With more than 256 `errors_before_ready` or `deltas_before_return`, a supervisor that does not read events while the call is pending blocks: this proves the rule of section 2.2.
 
