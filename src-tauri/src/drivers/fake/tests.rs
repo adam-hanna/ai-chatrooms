@@ -89,7 +89,15 @@ async fn driver_for(
     provider: &FakeProvider,
     member: MemberId,
 ) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
-    let (tx, rx) = mpsc::channel(crate::drivers::EVENT_CHANNEL_CAPACITY);
+    driver_with_capacity(provider, member, crate::drivers::EVENT_CHANNEL_CAPACITY).await
+}
+
+async fn driver_with_capacity(
+    provider: &FakeProvider,
+    member: MemberId,
+    capacity: usize,
+) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+    let (tx, rx) = mpsc::channel(capacity);
     let driver = provider
         .create(DriverContext {
             member,
@@ -1078,7 +1086,7 @@ async fn core_abort_waits_for_the_turn_tasks_of_a_fake_provider() {
             Arc::clone(&sink),
         );
         let (provider, control) = FakeProvider::new("fake");
-        control.hold_core_token(&parts.token());
+        control.hold_core_token(parts.token().downgrade());
         // The member actor holds a token, as the manager gives one to each.
         let actor_token = parts.token();
         control.default_script(turn(steps.clone()));
@@ -1104,4 +1112,53 @@ async fn core_abort_waits_for_the_turn_tasks_of_a_fake_provider() {
         assert!(control.violations().is_empty());
         drop(provider);
     }
+}
+
+/// Review of PR #96, P1-1: no event arrives after the drop of a driver
+/// returned, also when its turn task runs on another worker at that moment.
+/// Without the close in `Drop` (only the abort), events follow the drop in
+/// about 2 % of the rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_arrives_after_the_drop_returned() {
+    let steps: Vec<FakeStep> = (0..200).map(|i| FakeStep::Text(i.to_string())).collect();
+    for round in 0..5000_u32 {
+        let (provider, control) = FakeProvider::new("fake");
+        control.default_script(turn(steps.clone()));
+        let (mut driver, mut events) = driver_for(&provider, member()).await;
+        driver.start(&cfg()).await.unwrap();
+        driver.prompt(input("x")).await.unwrap();
+        for _ in 0..(round % 30) {
+            next(&mut events).await;
+        }
+        if round % 3 == 0 {
+            // An exit task that has not sent `Exited` yet is closed too.
+            control.exit(&member(), None);
+        }
+        drop(driver);
+        let after_drop = events.len();
+        no_tasks_in_time(&control).await;
+        assert_eq!(
+            events.len(),
+            after_drop,
+            "round {round}: an event arrived after the drop returned"
+        );
+    }
+}
+
+/// Review of PR #96, P3-1: a drop aborts each task of the driver, also the
+/// exit task that waits for room in a full channel while the receiver lives.
+#[tokio::test]
+async fn a_drop_stops_an_exit_task_that_waits_for_room() {
+    let (provider, control) = FakeProvider::new("fake");
+    let (mut driver, events) = driver_with_capacity(&provider, member(), 1).await;
+    // `SessionReady` fills the one place, and nobody reads it.
+    driver.start(&cfg()).await.unwrap();
+    assert!(control.exit(&member(), None));
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(control.live_tasks(), 1, "the exit task waits for room");
+    drop(driver);
+    no_tasks_in_time(&control).await;
+    assert_eq!(events.len(), 1);
 }

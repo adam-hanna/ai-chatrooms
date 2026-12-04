@@ -48,13 +48,13 @@ static HUB_WRITE: LazyLock<Regex> = LazyLock::new(|| {
     let table = r#"(?:(?:main|temp)\s*\.\s*)?["`\[]?(?:rooms|members|messages|deliveries)["`\]]?"#;
     let index = r"(?:\s+indexed\s+by\s+\w+|\s+not\s+indexed)?";
     let insert = format!(
-        r"(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+{table}(?:\s+as\s+\w+)?\s*(?:\(|;|$|\b(?:values|select|default)\b)"
+        r"(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+{table}(?:\s+as\s+\w+)?\s*(?:\(|\{{|;|$|\b(?:values|select|default|with)\b)"
     );
     let update = format!(
-        r"update(?:\s+or\s+\w+)?\s+{table}(?:\s+(?:as\s+)?\w+)?{index}\s+set\s+(?:\w+\s*=|\()"
+        r#"update(?:\s+or\s+\w+)?\s+{table}(?:\s*\{{|(?:\s+(?:as\s+)?\w+)?{index}\s+set\b\s*(?:\w+\s*=|[("`\[{{]|$))"#
     );
     let delete = format!(
-        r"delete\s+from\s+{table}(?:\s+as\s+\w+)?{index}\s*(?:;|$|\b(?:where|returning|order|limit)\b)"
+        r"delete\s+from\s+{table}(?:\s+as\s+\w+)?{index}\s*(?:;|\{{|$|\b(?:where|returning|order|limit)\b)"
     );
     Regex::new(&format!(r"(?is){start}(?:{insert}|{update}|{delete})")).unwrap()
 });
@@ -73,9 +73,19 @@ static PLATFORM_CODE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// The start of a `cfg(..)`, `cfg_attr(..)` or `cfg!(..)`.
+/// The start of a `#[cfg(..)]`, `#![cfg(..)]`, `#[cfg_attr(..)]` or
+/// `cfg!(..)`. A call of a function `cfg(..)` is not one.
 static CFG_START: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bcfg(?:_attr)?\s*!?\s*\(").unwrap());
+    LazyLock::new(|| Regex::new(r"#\s*!?\s*\[\s*cfg(?:_attr)?\s*\(|\bcfg\s*!\s*\(").unwrap());
+
+/// An inner attribute `#![cfg(test)]`: the whole file is test code.
+static INNER_CFG_TEST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap());
+
+/// `#[cfg(test)] mod name;`: a test module in a file of its own.
+static TEST_MODULE_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;").unwrap()
+});
 
 /// `unix` or `windows` as a word.
 static UNIX_OR_WINDOWS: LazyLock<Regex> =
@@ -407,9 +417,23 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
         if !is_test {
             continue;
         }
-        // The item ends at its block, or at `;` when it has no block.
-        let rest = &code[close..];
-        let Some(end) = rest.find(['{', ';']) else {
+        // The item ends at its block, or at `;` when it has no block. Search
+        // at bracket depth 0, so that `[u8; 4]` in a signature does not end
+        // it.
+        let mut depth = 0usize;
+        let found = code[close..].bytes().position(|byte| match byte {
+            b'(' | b'[' => {
+                depth += 1;
+                false
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            b'{' | b';' => depth == 0,
+            _ => false,
+        });
+        let Some(end) = found else {
             continue;
         };
         let end = close + end;
@@ -423,13 +447,40 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
     regions
 }
 
+/// Tells if a whole file is test code: a file `tests.rs`, a file in a
+/// directory `tests`, or a file with `#![cfg(test)]`.
+fn is_test_file(file: &str, code: &str) -> bool {
+    file.split('/')
+        .any(|part| part == "tests" || part == "tests.rs")
+        || INNER_CFG_TEST.is_match(code)
+}
+
+/// The files of the test modules that `#[cfg(test)] mod name;` declares:
+/// `name.rs` or `name/mod.rs` in the module directory of the declaring file.
+fn test_module_files(files: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (file, source) in files {
+        let code = lex(source).code;
+        let dir = match file.rsplit_once('/') {
+            Some((parent, "mod.rs")) => format!("{parent}/"),
+            None if matches!(file.as_str(), "lib.rs" | "main.rs" | "mod.rs") => String::new(),
+            _ => format!("{}/", file.trim_end_matches(".rs")),
+        };
+        for module in TEST_MODULE_FILE.captures_iter(&code) {
+            found.push(format!("{dir}{}.rs", &module[1]));
+            found.push(format!("{dir}{}/mod.rs", &module[1]));
+        }
+    }
+    found
+}
+
 /// Rule 4: each use of a test seam outside test code. `file` is the path
 /// relative to `src/`.
 fn seam_uses(file: &str, source: &str) -> Vec<String> {
-    if file.starts_with(SEAM_DIR) || file == "tests.rs" || file.ends_with("/tests.rs") {
+    let code = lex(source).code;
+    if file.starts_with(SEAM_DIR) || is_test_file(file, &code) {
         return Vec::new();
     }
-    let code = lex(source).code;
     let tests = test_regions(&code);
     TEST_SEAM
         .find_iter(&code)
@@ -516,8 +567,12 @@ fn only_process_platform_rs_has_platform_code() {
 #[test]
 fn the_test_seams_of_cli_env_occur_only_in_test_code() {
     let files = rust_files(&src_dir());
+    let test_modules = test_module_files(&files);
     let mut errors = Vec::new();
     for (file, source) in &files {
+        if test_modules.contains(file) {
+            continue;
+        }
         for hit in seam_uses(file, source) {
             errors.push(format!("{file}: {hit}"));
         }
@@ -590,6 +645,16 @@ fn the_hub_table_check_finds_each_form_of_a_write() {
         "\"UPDATE members SET (state, status_json) = (?, ?)\"",
         "\"DELETE FROM deliveries RETURNING seq\"",
         "\"INSERT INTO rooms AS r (id) VALUES (?)\"",
+        // Review of PR #96, P2-4: forms that `develop` found.
+        "QueryBuilder::new(\"UPDATE members SET \")",
+        "format!(\"UPDATE rooms SET {column} = ?\")",
+        "format!(\"DELETE FROM deliveries {filter}\")",
+        "format!(\"UPDATE members {set_clause} WHERE id = ?\")",
+        "format!(\"INSERT INTO messages {columns} VALUES (?)\")",
+        "\"UPDATE rooms SET \\\"name\\\" = ?\"",
+        "\"UPDATE rooms SET [name] = ?\"",
+        "\"UPDATE rooms SET `name` = ?\"",
+        "\"INSERT INTO rooms WITH x AS (SELECT 1) SELECT * FROM x\"",
     ];
     for hit in hits {
         assert_eq!(hub_table_writes(hit).len(), 1, "{hit}");
@@ -686,6 +751,9 @@ fn the_platform_check_ignores_comments_strings_and_names() {
         "#[cfg(test)] mod windows;",
         "if cfg!(debug_assertions) { for w in v.windows(2) {} }",
         "use tokio::signal::ctrl_c;",
+        // Review of PR #96, P3-9: a function with the name `cfg`.
+        "let config = self.cfg(windows);",
+        "let x = cfg(unix);",
     ];
     for miss in misses {
         assert!(platform_code(miss).is_empty(), "{miss}");
@@ -711,6 +779,10 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         format!("fn run() {{}}\n#[cfg(test)]\nmod tests {{ {app} }}"),
         format!("#[cfg(all(test, feature = \"x\"))]\nmod tests {{ {app} }}"),
         format!("#[cfg(test)]\n#[allow(dead_code)]\nfn helper() {{ {app} }}\nfn run() {{}}"),
+        // Review of PR #96, P3-6: a `;` in the signature.
+        format!("#[cfg(test)]\nfn helper(x: [u8; 4]) {{ {app} }}"),
+        // Review of PR #96, P3-7: an inner attribute.
+        format!("#![cfg(test)]\nfn helper() {{ {app} }}"),
         "// for_fake_providers".to_owned(),
         "\"check_cli: false\"".to_owned(),
     ];
@@ -719,6 +791,8 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
     }
     assert!(seam_uses("cli_env/service.rs", app).is_empty());
     assert!(seam_uses("drivers/fake/tests.rs", app).is_empty());
+    // Review of PR #96, P3-7: a file in a directory `tests`.
+    assert!(seam_uses("supervisor/tests/actor.rs", app).is_empty());
     // Code after a test module is app code again.
     let after = format!("#[cfg(test)]\nmod tests {{}}\nfn run() {{ {app} }}");
     assert_eq!(
@@ -739,5 +813,40 @@ fn the_lexer_keeps_the_lines_and_decodes_the_strings() {
     assert_eq!(
         lexed.strings,
         [(3, "four five".to_owned()), (5, "AB".to_owned())]
+    );
+}
+
+#[test]
+fn a_test_module_in_a_file_of_its_own_is_test_code() {
+    // Review of PR #96, P3-7.
+    let files = vec![
+        (
+            "supervisor/mod.rs".to_owned(),
+            "pub mod actor;\n#[cfg(test)]\nmod actor_tests;\n".to_owned(),
+        ),
+        (
+            "supervisor/actor.rs".to_owned(),
+            "#[cfg(test)]\n#[path = \"x\"]\nmod helpers;\nmod real;\n".to_owned(),
+        ),
+        (
+            "lib.rs".to_owned(),
+            "#[cfg(test)]\nmod test_support;\n".to_owned(),
+        ),
+    ];
+    let found = test_module_files(&files);
+    for expected in [
+        "supervisor/actor_tests.rs",
+        "supervisor/actor/helpers.rs",
+        "test_support.rs",
+    ] {
+        assert!(
+            found.iter().any(|file| file == expected),
+            "{expected}: {found:?}"
+        );
+    }
+    assert!(!found.iter().any(|file| file.contains("real")), "{found:?}");
+    assert!(
+        !found.iter().any(|file| file.ends_with("/actor.rs")),
+        "{found:?}"
     );
 }

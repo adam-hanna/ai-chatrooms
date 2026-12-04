@@ -16,7 +16,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{mpsc, watch};
@@ -45,9 +45,24 @@ pub struct Core {
     events: Arc<dyn EventSink>,
     bus: Option<Arc<BusServer>>,
     processes: Option<Arc<ProcessManager>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Closes when the last [`CoreToken`] of this core is dropped.
-    liveness: Mutex<Option<mpsc::Receiver<()>>>,
+    /// What [`Core::abort`] stops. One lock for the whole call, so that two
+    /// calls do not share the work, and the state stays in the core until the
+    /// work is done, so that a cancelled call loses nothing.
+    stop: tokio::sync::Mutex<StopState>,
+    /// Gives a token while the core runs.
+    weak: WeakCoreToken,
+}
+
+/// The work that `Core::abort` has not done yet.
+struct StopState {
+    /// The tasks that did not stop yet.
+    tasks: Vec<JoinHandle<()>>,
+    /// The token of the core itself, so that `Core::token` works while the
+    /// core runs. `abort` drops it.
+    own: Option<CoreToken>,
+    /// Closes when the last [`CoreToken`] is dropped. `None` when that was
+    /// seen.
+    liveness: Option<mpsc::Receiver<()>>,
 }
 
 /// A liveness token of one core. Each task of the core that is not in
@@ -231,51 +246,78 @@ impl Core {
             events: parts.events,
             bus: parts.bus,
             processes: parts.processes,
-            tasks: Mutex::new(parts.tasks),
-            // `parts.token` is dropped here: only the tasks hold tokens.
-            liveness: Mutex::new(Some(parts.liveness)),
+            weak: parts.token.downgrade(),
+            stop: tokio::sync::Mutex::new(StopState {
+                tasks: parts.tasks,
+                own: Some(parts.token),
+                liveness: Some(parts.liveness),
+            }),
         }
     }
 
+    /// A liveness token of this core, while the core runs (`None` after
+    /// [`Core::abort`]). A test gives it, or [`Core::weak_token`], to code that
+    /// starts tasks of the core, for example
+    /// `FakeControl::hold_core_token`. This works also for a core from
+    /// `Core::start_with`, which shows no `CoreParts`.
+    pub fn token(&self) -> Option<CoreToken> {
+        self.weak.upgrade()
+    }
+
+    /// The weak form of the token of this core. It does not keep the core
+    /// alive.
+    pub fn weak_token(&self) -> WeakCoreToken {
+        self.weak.clone()
+    }
+
     /// Stops the core with no shutdown step: the test equivalent of a kill
-    /// (issue #75). The store stays as the last commit left it.
+    /// (issue #75).
     ///
     /// It aborts each task of [`CoreParts::tasks`], waits until each one has
-    /// stopped, and then waits until each [`CoreToken`] of the core is
-    /// dropped. The tasks that the aborted tasks own (the member actors in the
-    /// `JoinSet` of the manager, and through them their drivers) stop with
-    /// them and drop their tokens. Thus, when `abort` returns, no task of the
-    /// core that holds a token runs. Then it stops the bus server, so that no
-    /// URL of this core gets an answer. It does not stop child processes:
-    /// after a real kill the watchdog and the startup sweep do that
-    /// (`docs/design.md`, section 4.5).
+    /// stopped, drops the token of the core itself, and then waits until each
+    /// other [`CoreToken`] of the core is dropped. The tasks that the aborted
+    /// tasks own (the member actors in the `JoinSet` of the manager, and
+    /// through them their drivers) stop with them and drop their tokens. Thus,
+    /// when `abort` returns, no task of the core that holds a token runs. Then
+    /// it stops the bus server, so that no URL of this core gets an answer.
+    ///
+    /// Each call returns only when that is true, also two calls at the same
+    /// time (the second one waits for the first one). A call that is
+    /// cancelled (a time limit) loses nothing: the next call continues the
+    /// work. A call after the work is done returns at once.
+    ///
+    /// What `abort` does not stop:
+    ///
+    /// - Child processes. After a real kill the watchdog and the startup sweep
+    ///   stop them (`docs/design.md`, section 4.5).
+    /// - Blocking work that a task started (`spawn_blocking`), and a database
+    ///   statement that sqlx already gave to its SQLite thread: they continue
+    ///   to their end. A commit can thus land after `abort` returned. Move a
+    ///   `CoreToken` into a `spawn_blocking` closure that `abort` must wait
+    ///   for.
     ///
     /// A task that holds a token and is not owned by an aborted task makes
     /// `abort` wait without end: that is a leak of the core, and a test with a
-    /// time limit shows it. It is safe to call two times.
+    /// time limit shows it. Do not call `abort` from a task of the core: the
+    /// call aborts its own task and does not complete.
     pub async fn abort(&self) {
-        let tasks: Vec<JoinHandle<()>> = self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-            .collect();
-        for task in &tasks {
+        let mut stop = self.stop.lock().await;
+        for task in &stop.tasks {
             task.abort();
         }
-        for task in tasks {
+        while let Some(task) = stop.tasks.last_mut() {
             // An aborted task gives a cancel error. A task that ended first
-            // gives its own result. Both mean that it has stopped.
+            // gives its own result. Both mean that it has stopped. The handle
+            // leaves the list only after that, in the same poll.
             let _ = task.await;
+            stop.tasks.pop();
         }
-        let liveness = self
-            .liveness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(mut liveness) = liveness {
+        stop.own = None;
+        if let Some(liveness) = stop.liveness.as_mut() {
             // No token sends. `recv` returns `None` when the last one is gone.
+            // It is safe to cancel: the receiver stays for the next call.
             while liveness.recv().await.is_some() {}
+            stop.liveness = None;
         }
         if let Some(bus) = &self.bus {
             bus.stop().await;
@@ -669,33 +711,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_weak_token_does_not_keep_the_core_and_upgrades_while_a_task_lives() {
+    async fn the_core_gives_a_token_while_it_runs_and_none_after_abort() {
         let dir = tempfile::tempdir().unwrap();
         let base = base(dir.path()).await;
         let parts = parts(&base);
-        let task_token = parts.token();
-        let weak = task_token.downgrade();
+        let weak = parts.token().downgrade();
         let core = Core::from_parts(parts);
-        assert!(weak.upgrade().is_some(), "a task holds a token");
-        drop(task_token);
-        assert!(weak.upgrade().is_none());
+        // A core from `Core::start_with` shows no `CoreParts`: it gives the
+        // token itself.
+        let token = core.token().expect("the core runs");
+        drop(token);
+        assert!(weak.upgrade().is_some());
+        assert!(core.weak_token().upgrade().is_some());
         abort_in_time(&core).await;
+        // The weak token does not keep the core: after `abort` it is gone.
+        assert!(weak.upgrade().is_none());
+        assert!(core.token().is_none());
     }
 
+    /// Review of PR #96, P2-2: a cancelled call loses nothing. The next call
+    /// waits for the same token. With the old body (the receiver taken out at
+    /// the start of the call) the next call returns at once.
     #[tokio::test]
-    async fn abort_waits_for_a_token_that_a_task_still_holds() {
+    async fn a_cancelled_abort_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let base = base(dir.path()).await;
         let parts = parts(&base);
         let token = parts.token();
-        let core = Core::from_parts(parts);
-        // A token with no owner that stops is a leak: `abort` waits.
+        let core = Arc::new(Core::from_parts(parts));
+        // A token with an owner that does not stop: `abort` waits.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), core.abort())
                 .await
                 .is_err()
         );
+        let again = tokio::spawn({
+            let core = Arc::clone(&core);
+            async move { core.abort().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !again.is_finished(),
+            "a second call waits for the same token"
+        );
         drop(token);
-        abort_in_time(&core).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), again)
+            .await
+            .expect("abort returns after the token is gone")
+            .unwrap();
+    }
+
+    /// Review of PR #96, P2-1: two calls at the same time each return only
+    /// when no task of the core runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_aborts_at_the_same_time_each_wait_for_each_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        const ACTORS: usize = 50;
+        for round in 0..200 {
+            let running = Running::default();
+            let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let parts = parts(&base);
+            let actors: Vec<_> = (0..ACTORS)
+                .map(|_| (parts.token(), running.busy(), Arc::clone(&started)))
+                .collect();
+            let manager = tokio::spawn(async move {
+                let mut set = tokio::task::JoinSet::new();
+                for (token, actor, started) in actors {
+                    set.spawn(async move {
+                        let _token = token;
+                        started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        actor.await;
+                    });
+                }
+                std::future::pending::<()>().await;
+                drop(set);
+            });
+            let core = Core::from_parts(parts.with_task(manager));
+            while started.load(std::sync::atomic::Ordering::SeqCst) < ACTORS {
+                tokio::task::yield_now().await;
+            }
+            let first = async {
+                abort_in_time(&core).await;
+                running.count()
+            };
+            let second = async {
+                abort_in_time(&core).await;
+                running.count()
+            };
+            let (first, second) = tokio::join!(first, second);
+            assert_eq!(
+                (first, second),
+                (0, 0),
+                "round {round}: a caller returned early"
+            );
+        }
     }
 }
