@@ -28,15 +28,15 @@ use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{HubError, HubHandle, PostOrigin, SupervisorLink, TurnBatch, spawn_hub};
 use ai_chatrooms::model::{
-    ALL_MEMBERS, DeliveryState, HUMAN_MEMBER_NAME, InputId, MAX_DELIVERY_ATTEMPTS, MemberId,
-    MemberKind, MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomId,
-    RoomState, RoutingState, Seq, TurnId,
+    ALL_MEMBERS, Delivery, DeliveryState, HUMAN_MEMBER_NAME, InputId, MAX_DELIVERY_ATTEMPTS,
+    MemberId, MemberKind, Message, MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt,
+    ProviderId, RoomId, RoomState, RoutingState, Seq, TurnId,
 };
 use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, RecoveryReport, Store, StoreError};
 use proptest::collection::vec;
@@ -82,11 +82,6 @@ fn concurrent_config() -> ProptestConfig {
         ..sequential
     }
 }
-
-/// The two tests run one case at a time. Each case writes with
-/// `synchronous = FULL`, and two tests that write at the same time take more
-/// than two times as long.
-static ONE_CASE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// A runtime with 4 worker threads for one case. The hooks of the test call
 /// `block_in_place`, which needs the multi-thread runtime.
@@ -148,6 +143,8 @@ struct Recorder {
     /// task: the test reads this list after each operation.
     problems: Mutex<Vec<String>>,
     arm: Mutex<Option<Arm>>,
+    /// The room of each agent. A member never changes its room.
+    rooms: Mutex<BTreeMap<MemberId, RoomId>>,
 }
 
 impl Recorder {
@@ -191,12 +188,13 @@ impl SupervisorLink for Recorder {
         // that it can prove that the wake of a send came after its commit.
         let mut next_seq = 0;
         if let Some(store) = self.store() {
+            let room = lock(&self.rooms).get(&member).cloned();
             let read = read_now(async {
-                let Some(row) = store.member(&member).await? else {
+                let Some(room) = room else {
                     return Ok::<_, StoreError>(None);
                 };
-                let counts = store.pending_counts(&row.room_id).await?;
-                let room = store.room(&row.room_id).await?;
+                let counts = store.pending_counts(&room).await?;
+                let room = store.room(&room).await?;
                 Ok(Some((
                     counts.iter().any(|(id, count)| *id == member && *count > 0),
                     room.map_or(0, |room| room.next_seq),
@@ -211,7 +209,9 @@ impl SupervisorLink for Recorder {
                         ));
                     }
                 }
-                Ok(None) => self.problem(format!("wake({member}): the member is not in the store")),
+                Ok(None) => self.problem(format!(
+                    "wake({member}): not an agent of a room of the test"
+                )),
                 Err(error) => {
                     self.problem(format!("wake({member}): the store read failed: {error}"))
                 }
@@ -245,7 +245,11 @@ impl EventSink for Recorder {
                         let messages = store
                             .messages(&view.room_id, Some(view.seq - 1), 1, None)
                             .await?;
-                        let deliveries = store.deliveries(&view.room_id, view.seq).await?;
+                        let deliveries = if view.failed_for.is_empty() {
+                            Vec::new()
+                        } else {
+                            store.deliveries(&view.room_id, view.seq).await?
+                        };
                         Ok::<_, StoreError>((messages, deliveries))
                     });
                     match read {
@@ -329,6 +333,26 @@ async fn install_fault_triggers(path: &Path) {
     connection.close().await.unwrap();
 }
 
+/// A database file with the migrations and the fault triggers. Each case
+/// starts from a copy, so that it does not run the migrations again.
+static TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+
+async fn template() -> &'static [u8] {
+    if let Some(bytes) = TEMPLATE.get() {
+        return bytes;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let store = Store::open(&path).await.unwrap();
+    store.close().await;
+    install_fault_triggers(&path).await;
+    // The last connection checkpoints the WAL and deletes it.
+    let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
+    assert!(!wal.exists(), "the template has no WAL file");
+    let bytes = std::fs::read(&path).unwrap();
+    TEMPLATE.get_or_init(|| bytes)
+}
+
 /// Runs `recover`, then starts a hub (design 4.4, startup steps 3 and 6).
 /// Before the start it can set the state of a room: M1 has no hub command
 /// for it (design 3.3, `set_room_state`).
@@ -366,8 +390,8 @@ impl Harness {
     async fn open() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DATABASE_FILE);
+        std::fs::write(&path, template().await).unwrap();
         let store = Store::open(&path).await.unwrap();
-        install_fault_triggers(&path).await;
         let rec = Arc::new(Recorder::default());
         let (hub, task, report) = launch(&store, &rec, None).await;
         assert_eq!(report, RecoveryReport::default());
@@ -423,7 +447,8 @@ impl Harness {
                     .id
                     .clone()
             })
-            .collect();
+            .collect::<Vec<MemberId>>();
+        lock(&self.rec.rooms).extend(ids.iter().map(|id| (id.clone(), room.clone())));
         self.rec.take_seen();
         (room, human, ids)
     }
@@ -1208,10 +1233,10 @@ impl Runner {
     }
 
     /// The deliveries of one message are the deliveries of the model.
-    async fn check_deliveries(&self, seq: Seq) {
+    async fn check_deliveries(&self, seq: Seq) -> Vec<Delivery> {
         let rows = self.h.store().deliveries(&self.room, seq).await.unwrap();
         let mut actual = BTreeMap::new();
-        for row in rows {
+        for row in rows.iter().cloned() {
             let agent = self
                 .agents
                 .iter()
@@ -1256,6 +1281,7 @@ impl Runner {
             "{}: the deliveries of message {seq} (agent index: state)",
             self.step
         );
+        rows
     }
 
     /// The row of one message is the message of the model.
@@ -1267,9 +1293,14 @@ impl Runner {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1, "{}: message {seq} is in the log", self.step);
-        let row = &rows[0];
+        assert_eq!(rows[0].seq, seq, "{}: the seq of the row", self.step);
+        self.check_message_row(&rows[0]);
+    }
+
+    /// One row of the log is the message of the model.
+    fn check_message_row(&self, row: &Message) {
+        let seq = row.seq;
         let model = self.model.message(seq);
-        assert_eq!(row.seq, seq, "{}: the seq of the row", self.step);
         assert_eq!(
             row.from,
             self.id(model.from),
@@ -1304,7 +1335,7 @@ impl Runner {
 
     /// Check 5 for the whole log: each committed message is in the log, once,
     /// at its `seq`, with its body. Check 1: the `seq` values are 1 to n.
-    async fn check_log(&self) {
+    async fn check_log(&self) -> Vec<Message> {
         let rows = self
             .h
             .store()
@@ -1327,6 +1358,7 @@ impl Runner {
                 row.seq
             );
         }
+        rows
     }
 
     // ----- Operations -----
@@ -1677,7 +1709,7 @@ impl Runner {
         self.check_no_effects();
         let agents: Vec<usize> = (0..self.n()).collect();
         self.check_rows(&agents, open_before).await;
-        self.check_log().await;
+        drop(self.check_log().await);
     }
 
     async fn crash_in_wake(&mut self, to: &[usize], pending: &[QueuedCommand]) {
@@ -2090,23 +2122,10 @@ impl Runner {
 
     /// The checks of issue #73 after the drain.
     async fn check_end(&self) {
-        self.check_log().await;
-        let rows = self
-            .h
-            .store()
-            .messages(&self.room, Some(0), u32::MAX, None)
-            .await
-            .unwrap();
+        let rows = self.check_log().await;
         for row in &rows {
-            self.check_message(row.seq).await;
-            self.check_deliveries(row.seq).await;
-            for delivery in self
-                .h
-                .store()
-                .deliveries(&self.room, row.seq)
-                .await
-                .unwrap()
-            {
+            self.check_message_row(row);
+            for delivery in self.check_deliveries(row.seq).await {
                 let at = format!("message {} for {}", row.seq, delivery.recipient);
                 // Check 2.
                 assert!(
@@ -2159,7 +2178,6 @@ proptest! {
     /// `seq` has no gaps, and each delivery ends `done` or `failed`.
     #[test]
     fn interleaved_sends_turns_and_crashes_keep_seq_and_the_deliveries_correct(case in case()) {
-        let _one = lock(&ONE_CASE_AT_A_TIME);
         runtime().block_on(run_case(case));
     }
 }
@@ -2355,7 +2373,6 @@ proptest! {
     fn sends_from_four_tasks_keep_the_seq_order_of_each_room(
         plans in vec(vec(concurrent_send(), 1..=25), 4),
     ) {
-        let _one = lock(&ONE_CASE_AT_A_TIME);
         runtime().block_on(run_concurrent(plans));
     }
 }
