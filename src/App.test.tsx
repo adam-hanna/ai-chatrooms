@@ -188,6 +188,35 @@ describe("no room", () => {
 });
 
 describe("a room", () => {
+  test("core://resync reads again; a failed read shows Read again, which reads again", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    await settle(() => core.emit({ name: EVENTS.coreResync, payload: { lost: 4 } }));
+    expect(core.calls("getRoom")).toHaveLength(1);
+    await settle(() => {
+      core.resolve("listProviders", [provider("a"), provider("b")]);
+      core.resolve("listRooms", [summary()]);
+      core.reject("getRoom", { kind: "unavailable", message: "the hub stopped" });
+      core.resolve("readMessages", messages(1, 2));
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The room could not be read again");
+    // The room stays on the screen.
+    expect(screen.getByRole("heading", { name: "Review loop" })).toBeTruthy();
+    await settle(() => fireEvent.click(within(alert).getByRole("button", { name: "Read again" })));
+    expect(core.calls("getRoom")).toHaveLength(1);
+    await settle(() => {
+      core.resolve(
+        "getRoom",
+        snapshot([HUMAN, member("impl", { state: "running" }), member("rev")]),
+      );
+      core.resolve("readMessages", messages(1, 3));
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(timelineSeqs()).toEqual([1, 2, 3]);
+    expect(seen.members?.members.find((item) => item.id === "impl")?.state).toBe("running");
+  });
+
   test("shows the room with the timeline, the composer and the members", async () => {
     const core = await startApp();
     await showRoom(core);

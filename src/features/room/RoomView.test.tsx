@@ -5,6 +5,7 @@ import { CoreError } from "../../core/errors";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
+import { FULL_AUTO_NAME } from "../setup/FullAuto";
 import { RoomView, type RoomViewProps } from "./RoomView";
 import { resetSeen, seen } from "./testDoubles";
 
@@ -46,6 +47,8 @@ function renderRoom(change: Partial<RoomViewProps> = {}, room: Partial<RoomSumma
     providers: [provider("a")],
     messagesError: null,
     providersError: null,
+    roomError: null,
+    onLoadOlder: vi.fn(() => Promise.resolve()),
     onSend: vi.fn(() => Promise.resolve({ seq: 4, deliveredTo: ["impl"], toHuman: false })),
     onRetry: vi.fn(() => Promise.resolve()),
     onReload: vi.fn(() => Promise.resolve()),
@@ -64,6 +67,19 @@ function roomHeader(): HTMLElement {
 }
 
 describe("the props of the parts", () => {
+  test("Timeline gets the paging props: onLoadOlder, and hasOlder when the first seq is above 1", async () => {
+    const props = renderRoom({ room: cache({ messages: messages(4, 6) }) });
+    expect(seen.timeline?.hasOlder).toBe(true);
+    await seen.timeline?.onLoadOlder?.();
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
+    cleanup();
+    renderRoom({ room: cache({ messages: messages(1, 3) }) });
+    expect(seen.timeline?.hasOlder).toBe(false);
+    cleanup();
+    renderRoom({ room: cache({ messages: [] }) });
+    expect(seen.timeline?.hasOlder).toBe(false);
+  });
+
   test("Timeline gets the messages and the members by ID", () => {
     const props = renderRoom();
     expect(seen.timeline?.messages).toBe(props.room.messages);
@@ -150,6 +166,9 @@ describe("the room header", () => {
   test("shows the Full auto badge when an agent is on Full auto", () => {
     renderRoom();
     expect(within(roomHeader()).getByText("Full auto")).toBeTruthy();
+    // A safety signal: an accessible name that says what it means, and an icon.
+    const badge = within(roomHeader()).getByRole("img", { name: FULL_AUTO_NAME });
+    expect(badge.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   });
 
   test("shows no Full auto badge when no agent is on Full auto", () => {
@@ -163,6 +182,18 @@ describe("the room header", () => {
 });
 
 describe("notices", () => {
+  test("a failed read of the room while it shows (a resync) shows its error and Read again", async () => {
+    const props = renderRoom({ roomError: new CoreError("unavailable", "the hub stopped") });
+    const timeline = screen.getByRole("region", { name: "Timeline" });
+    const alert = within(timeline).getByRole("alert");
+    expect(alert.textContent).toContain("The room could not be read again");
+    expect(alert.textContent).toContain("the hub stopped");
+    await act(async () => {
+      fireEvent.click(within(alert).getByRole("button", { name: "Read again" }));
+    });
+    expect(props.onReload).toHaveBeenCalledTimes(1);
+  });
+
   test("a stale cache shows that the missing messages are read", () => {
     renderRoom({ room: cache({ stale: true }) });
     expect(screen.getByRole("status").textContent).toBe("Reading the missing messages…");

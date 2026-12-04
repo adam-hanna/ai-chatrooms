@@ -7,8 +7,12 @@
 
 import { describe, expect, test } from "vitest";
 import roomsSource from "../../src-tauri/src/commands/rooms.rs?raw";
+import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
-import type { CoreEvent } from "../core/events";
+import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomSummary } from "../bindings/RoomSummary";
+import { CoreError } from "../core/errors";
+import { type CoreEvent, EVENTS } from "../core/events";
 import { type CoreController, createCoreController, READ_LIMIT } from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
 import {
@@ -20,6 +24,7 @@ import {
   member,
   memberChanged,
   message,
+  messages,
   provider,
   ROOM_ID,
   roomChanged,
@@ -33,17 +38,66 @@ const LIMIT = 3;
 // promise callbacks is a full step. No test here waits on a clock.
 const flush = flushPromises;
 
+/** The state of the model core that a read returns. */
+type Model = {
+  messages: MessageView[];
+  members: MemberView[];
+  room: RoomSummary;
+  providers: ProviderStatus[];
+};
+type ReadKind = "readMessages" | "getRoom" | "listRooms" | "listProviders";
+/**
+ * An item of the event queue of the model core: an event, or the resync marker
+ * of a loss, with the value and the version of the lost change.
+ */
+type Queued = { event: CoreEvent } | { resync: true; key: string; version: number };
+
 class Harness {
   readonly core = new FakeCore();
   readonly controller: CoreController;
   /** The true message log of the room. */
   readonly truth: MessageView[] = [];
-  /** Committed messages whose event is not delivered yet, in order. */
-  private inflight: MessageView[] = [];
+  /** The true members, the room and the providers. */
+  readonly members: Record<string, MemberView> = { human: HUMAN, impl: member("impl") };
+  room: RoomSummary = summary();
+  providers: ProviderStatus[] = [provider("a")];
+  /** Events that the core sent and the UI did not get yet, in order. */
+  private inflight: Queued[] = [];
+  /** The model at the time of each waiting call, oldest first, for each read. */
+  private captured: Record<ReadKind, Model[]> = {
+    readMessages: [],
+    getRoom: [],
+    listRooms: [],
+    listProviders: [],
+  };
   private stop: () => void = () => undefined;
 
-  constructor(readLimit = LIMIT) {
-    this.controller = createCoreController(this.core.api, { readLimit });
+  /**
+   * `callTime: true` answers each read with the state of the core at the time
+   * of the call, as the real core does. A held event can then be newer than
+   * the snapshot. `false` answers with the state at the time of the answer.
+   */
+  constructor(
+    readLimit = LIMIT,
+    readonly callTime = false,
+  ) {
+    const api = this.core.api;
+    const capture =
+      <A extends unknown[], R>(kind: ReadKind, call: (...args: A) => Promise<R>) =>
+      (...args: A): Promise<R> => {
+        this.captured[kind].push(this.model());
+        return call(...args);
+      };
+    this.controller = createCoreController(
+      {
+        ...api,
+        readMessages: capture("readMessages", api.readMessages),
+        getRoom: capture("getRoom", api.getRoom),
+        listRooms: capture("listRooms", api.listRooms),
+        listProviders: capture("listProviders", api.listProviders),
+      },
+      { readLimit },
+    );
   }
 
   get state() {
@@ -52,6 +106,21 @@ class Harness {
 
   seqs(): number[] {
     return this.state.room?.messages.map((item) => item.seq) ?? [];
+  }
+
+  model(): Model {
+    return {
+      messages: this.truth.slice(),
+      members: Object.values(this.members),
+      room: this.room,
+      providers: this.providers,
+    };
+  }
+
+  /** The model for the oldest waiting call of a read. */
+  private take(kind: ReadKind): Model {
+    const at = this.captured[kind].shift();
+    return this.callTime && at !== undefined ? at : this.model();
   }
 
   /** Starts the app and shows the room with `count` messages. */
@@ -63,8 +132,8 @@ class Harness {
     this.core.listen();
     await flush();
     this.core.resolve("appInfo", INFO);
-    this.core.resolve("listProviders", [provider("a")]);
-    this.core.resolve("listRooms", [summary()]);
+    this.answerProviders();
+    this.answerRooms();
     await flush();
     this.answerRoom();
     await flush();
@@ -75,24 +144,82 @@ class Harness {
     this.stop();
   }
 
+  /**
+   * The core sends a state event, or loses it. A lost event leaves a resync
+   * marker at its place in the order (design 8.2), unless `marker` is false
+   * (a lost message without a resync: only the next message shows the gap).
+   */
+  private send(event: CoreEvent, lost: boolean, marker = true): void {
+    if (!lost) {
+      this.inflight.push({ event });
+    } else if (marker) {
+      const value = Harness.valueOf(event);
+      this.inflight.push({
+        resync: true,
+        key: value?.[0] ?? "",
+        version: value === null ? 0 : Harness.versionOf(value[1]),
+      });
+    }
+  }
+
   /** The core commits a message. Its event is delivered later, or never with `lost`. */
-  commit(options: { lost?: boolean; deliver?: boolean } = {}): MessageView {
+  commit(options: { lost?: boolean; deliver?: boolean; marker?: boolean } = {}): MessageView {
     const item = message(this.truth.length + 1);
     this.truth.push(item);
-    if (options.lost !== true) {
-      this.inflight.push(item);
-    }
+    this.send(appended(item), options.lost === true, options.marker ?? false);
     if (options.deliver === true) {
       this.deliverAll();
     }
     return item;
   }
 
-  /** Commits `count` messages and loses each event. */
+  /** Commits `count` messages and loses each event, with no resync. */
   lose(count: number): void {
     for (let index = 0; index < count; index += 1) {
       this.commit({ lost: true });
     }
+  }
+
+  /** Each change of a value gets the next version, in the text of the value. */
+  private version = 0;
+
+  /** A delivery of a message fails: the core sends the message again with `failedFor`. */
+  failDelivery(seq: number, lost = false): void {
+    const index = seq - 1;
+    const current = this.truth[index];
+    if (current === undefined) {
+      return;
+    }
+    this.version += 1;
+    const item = {
+      ...current,
+      body: `message ${seq} v${this.version}`,
+      failedFor: current.failedFor.length > 0 ? [] : ["impl"],
+    };
+    this.truth[index] = item;
+    this.send(appended(item), lost);
+  }
+
+  /** The state of the agent changes. */
+  changeMember(lost = false): void {
+    const current = this.members.impl ?? member("impl");
+    this.version += 1;
+    const next = member("impl", {
+      state: current.state === "idle" ? "running" : "idle",
+      role: `implementer v${this.version}`,
+    });
+    this.members.impl = next;
+    this.send(memberChanged(next), lost);
+  }
+
+  /** The state of the room changes. */
+  changeRoom(lost = false): void {
+    this.version += 1;
+    this.room = summary({
+      state: this.room.state === "running" ? "paused" : "running",
+      name: `Review loop v${this.version}`,
+    });
+    this.send(roomChanged(this.room), lost);
   }
 
   deliverNext(): boolean {
@@ -100,13 +227,140 @@ class Harness {
     if (item === undefined) {
       return false;
     }
-    this.core.emit(appended(item));
+    if ("event" in item && this.reading()) {
+      this.heldMaybe.push(item.event);
+    }
+    if (!("event" in item)) {
+      this.repairing.set(item.key, Math.max(this.repairing.get(item.key) ?? 0, item.version));
+    }
+    this.core.emit("event" in item ? item.event : { name: "core://resync", payload: { lost: 1 } });
     return true;
   }
 
   deliverAll(): void {
     while (this.deliverNext()) {
       // Each event in order.
+    }
+  }
+
+  /** The highest version of each value that the UI showed. */
+  private shown = new Map<string, number>();
+
+  /** The key and the version of a value, from its text (" v<n>" at the end). */
+  private static versionOf(text: string): number {
+    return Number(/ v(\d+)$/.exec(text)?.[1] ?? "0");
+  }
+
+  /** The key and the text of the value of an event, or null for another event. */
+  private static valueOf(event: CoreEvent): [string, string] | null {
+    switch (event.name) {
+      case "message://appended":
+        return [`message ${event.payload.seq}`, event.payload.body];
+      case "member://changed":
+        return [`member ${event.payload.id}`, event.payload.role];
+      case "room://changed":
+        return ["room", event.payload.name];
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * The events that the UI got while a read waited, since that read started.
+   * The gate can hold them and apply them after the read.
+   */
+  private heldMaybe: CoreEvent[] = [];
+
+  /**
+   * The highest version of each value in the events that the UI did not get
+   * yet, and in the events that the gate can hold.
+   */
+  private coming(): Map<string, number> {
+    const result = new Map<string, number>();
+    const note = (event: CoreEvent) => {
+      const value = Harness.valueOf(event);
+      if (value !== null) {
+        const [key, text] = value;
+        result.set(key, Math.max(result.get(key) ?? 0, Harness.versionOf(text)));
+      }
+    };
+    for (const event of this.heldMaybe) {
+      note(event);
+    }
+    for (const item of this.inflight) {
+      if (!("event" in item)) {
+        continue;
+      }
+      note(item.event);
+    }
+    return result;
+  }
+
+  /**
+   * The values whose newer change was lost, with the version of that change,
+   * for each resync that arrived and whose reads have not all ended. Until
+   * they end, such a value can show an older version: an old event of it can
+   * come after a newer snapshot, and only the resync read brings the lost
+   * change back (design 8.2).
+   */
+  private repairing = new Map<string, number>();
+
+  /** Asks the controller for a resync, as the window does. No change was lost. */
+  resync(): void {
+    void this.controller.resync();
+  }
+
+  /** `true` while any read waits for its answer. */
+  private reading(): boolean {
+    return (["readMessages", "getRoom", "listRooms", "listProviders"] as const).some(
+      (kind) => this.core.calls(kind).length > 0,
+    );
+  }
+
+  /**
+   * Checks that the UI never goes back to an older version of a value that
+   * it showed, unless a newer event of that value is still on its way. A
+   * snapshot can be newer than an event that the core sent before the read
+   * and that the UI gets after it (design 8.2: the state ends on the newest
+   * value). Any other step back is an error in the order of the gate. This
+   * check sees it at once, also when a later event or resync would repair it.
+   */
+  expectNoStepBack(): void {
+    const room = this.state.room;
+    const values: [string, string][] = (room?.messages ?? []).map((item) => [
+      `message ${item.seq}`,
+      item.body,
+    ]);
+    for (const item of Object.values(room?.members ?? {})) {
+      values.push([`member ${item.id}`, item.role]);
+    }
+    const summaryNow = this.state.rooms[ROOM_ID];
+    if (summaryNow !== undefined) {
+      values.push(["room", summaryNow.name]);
+    }
+    const coming = this.coming();
+    const repair = new Map(this.repairing);
+    for (const item of this.inflight) {
+      if (!("event" in item)) {
+        repair.set(item.key, Math.max(repair.get(item.key) ?? 0, item.version));
+      }
+    }
+    if (!this.reading()) {
+      // No read waits, so the gate holds nothing and each resync read ended.
+      this.heldMaybe = [];
+      this.repairing.clear();
+    }
+    for (const [key, text] of values) {
+      const version = Harness.versionOf(text);
+      const before = this.shown.get(key) ?? 0;
+      if (version < before && (repair.get(key) ?? 0) < before) {
+        expect(
+          coming.get(key) ?? 0,
+          `${key} went back from v${before} to v${version}, and no newer event comes`,
+        ).toBeGreaterThanOrEqual(before);
+        continue;
+      }
+      this.shown.set(key, version);
     }
   }
 
@@ -120,27 +374,76 @@ class Harness {
     if (afterSeq === undefined || limit === undefined) {
       throw new Error("no read waits");
     }
+    const log = this.take("readMessages").messages;
     const max = limit ?? 200;
     const list =
-      afterSeq === null
-        ? this.truth.slice(-max)
-        : this.truth.filter((item) => item.seq > afterSeq).slice(0, max);
+      afterSeq === null ? log.slice(-max) : log.filter((item) => item.seq > afterSeq).slice(0, max);
     this.core.resolve("readMessages", list);
   }
 
   failRead(): void {
+    this.captured.readMessages.shift();
     this.core.reject("readMessages", { kind: "unavailable", message: "the hub stopped" });
   }
 
-  /** Answers `get_room` and its `read_messages`. */
+  /**
+   * Answers `get_room`, then the oldest `read_messages` when one waits. A
+   * random run can have answered the `read_messages` of this room read before.
+   */
   answerRoom(): void {
-    this.core.resolve("getRoom", snapshot());
-    this.answerRead();
+    const at = this.take("getRoom");
+    this.core.resolve("getRoom", { room: at.room, members: at.members });
+    if (this.pendingReads > 0) {
+      this.answerRead();
+    }
   }
 
-  /** Delivers, answers and presses "Read again" until nothing waits. Then checks the cache. */
-  async drain(): Promise<void> {
-    for (let round = 0; round < 100; round += 1) {
+  failRoom(): void {
+    this.captured.getRoom.shift();
+    this.core.reject("getRoom", { kind: "unavailable", message: "the hub stopped" });
+  }
+
+  answerRooms(): void {
+    this.core.resolve("listRooms", [this.take("listRooms").room]);
+  }
+
+  answerProviders(): void {
+    this.core.resolve("listProviders", this.take("listProviders").providers);
+  }
+
+  /** Answers one waiting read, of the kind that `pick` (0 to 1) chooses. */
+  answerAny(pick: number): boolean {
+    const kinds = (["readMessages", "getRoom", "listRooms", "listProviders"] as const).filter(
+      (kind) => this.core.calls(kind).length > 0,
+    );
+    const kind = kinds[Math.floor(pick * kinds.length)];
+    switch (kind) {
+      case undefined:
+        return false;
+      case "readMessages":
+        this.answerRead();
+        return true;
+      case "getRoom":
+        this.answerRoom();
+        return true;
+      case "listRooms":
+        this.answerRooms();
+        return true;
+      case "listProviders":
+        this.answerProviders();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Delivers, answers and presses "Read again" until nothing waits. Then
+   * checks the cache against the true log, and with `model` also the
+   * members, the room and the providers.
+   */
+  async drain(options: { model?: boolean } = {}): Promise<void> {
+    for (let round = 0; round < 200; round += 1) {
       await flush();
       this.deliverAll();
       await flush();
@@ -152,8 +455,16 @@ class Harness {
         this.answerRead();
         continue;
       }
+      if (this.core.calls("listRooms").length > 0) {
+        this.answerRooms();
+        continue;
+      }
+      if (this.core.calls("listProviders").length > 0) {
+        this.answerProviders();
+        continue;
+      }
       const errors = this.state.readErrors;
-      if (errors.room !== null || errors.messages !== null) {
+      if (Object.values(errors).some((error) => error !== null)) {
         void this.controller.reload();
         continue;
       }
@@ -168,6 +479,16 @@ class Harness {
       messages: null,
     });
     expect(this.seqs()).toEqual(this.truth.map((item) => item.seq));
+    expect(this.state.room?.messages).toEqual(this.truth);
+    if (options.model === true) {
+      const members: Record<string, MemberView> = {};
+      for (const item of Object.values(this.members)) {
+        members[item.id] = item;
+      }
+      expect(this.state.room?.members).toEqual(members);
+      expect(this.state.rooms[ROOM_ID]).toEqual(this.room);
+      expect(this.state.providers).toEqual(this.providers);
+    }
   }
 }
 
@@ -303,6 +624,305 @@ test("READ_LIMIT is the limit of read_messages in the core", () => {
   expect(READ_LIMIT).toBe(Number(value));
 });
 
+/** Starts a controller on a fake core with one room and the given messages. Returns both. */
+async function started(list: MessageView[] = [], readLimit = 200) {
+  const core = new FakeCore();
+  const controller = createCoreController(core.api, { readLimit });
+  const stop = controller.start();
+  core.listen();
+  await flush();
+  core.resolve("appInfo", INFO);
+  core.resolve("listProviders", [provider("a")]);
+  core.resolve("listRooms", [summary()]);
+  await flush();
+  core.resolve("getRoom", snapshot());
+  core.resolve("readMessages", list);
+  await flush();
+  return { core, controller, stop };
+}
+
+describe("the resync rules of design 8.2", () => {
+  test("core://resync starts a read of each part (the wiring)", async () => {
+    const { core } = await started([message(1)]);
+    core.emit({ name: EVENTS.coreResync, payload: { lost: 2 } });
+    expect(core.calls("listProviders")).toEqual([[false]]);
+    expect(core.calls("listRooms")).toEqual([[]]);
+    expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, null, null]]);
+  });
+
+  test("a read of providers or rooms in flight does not count: one more read starts after it", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    // The first reads of the start wait. A resync arrives.
+    const resync = controller.resync();
+    expect(core.calls("listProviders")).toHaveLength(1);
+    expect(core.calls("listRooms")).toHaveLength(1);
+    core.resolve("listProviders", [provider("old")]);
+    core.resolve("listRooms", []);
+    await flush();
+    // The answers of the reads in flight are applied, and a new read starts.
+    expect(controller.getState().providers).toEqual([provider("old")]);
+    expect(core.calls("listProviders")).toEqual([[false]]);
+    expect(core.calls("listRooms")).toEqual([[]]);
+    core.resolve("listProviders", [provider("new")]);
+    core.resolve("listRooms", [summary({ state: "paused" })]);
+    await flush();
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await resync;
+    expect(controller.getState().providers).toEqual([provider("new")]);
+    expect(controller.getState().rooms[ROOM_ID]?.state).toBe("paused");
+  });
+
+  test("an older providers answer that arrives late is dropped", async () => {
+    const { core, controller } = await started();
+    const resync = controller.resync();
+    const refresh = controller.refreshProviders();
+    expect(core.calls("listProviders")).toEqual([[false], [true]]);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    // The refresh started later. Its answer comes first, then the older plain read.
+    core.resolveAt("listProviders", 1, [provider("newer")]);
+    await refresh;
+    core.resolve("listProviders", [provider("older")]);
+    await resync;
+    expect(controller.getState().providers).toEqual([provider("newer")]);
+  });
+
+  test("an older list_rooms answer does not replace a newer room summary of a snapshot", async () => {
+    const { core, controller } = await started();
+    // A resync: the list read waits, and the room read fails.
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.reject("getRoom", { kind: "unavailable", message: "busy" });
+    core.resolve("readMessages", []);
+    await flush();
+    // The room changes. The event is held, because the list read waits.
+    core.emit(roomChanged(summary({ state: "paused" })));
+    // Read again: the new room read is sent after the change.
+    const reload = controller.reload();
+    core.resolve("getRoom", { room: summary({ state: "paused" }), members: [HUMAN] });
+    core.resolve("readMessages", []);
+    await reload;
+    expect(controller.getState().rooms[ROOM_ID]?.state).toBe("paused");
+    // The list was made before the change: it is older for this room.
+    core.resolve("listRooms", [summary({ state: "running" })]);
+    await resync;
+    expect(controller.getState().rooms[ROOM_ID]?.state).toBe("paused");
+  });
+
+  test("a storm of resyncs gives at most two reads of each part", async () => {
+    const { core, controller } = await started([message(1)]);
+    const all = Array.from({ length: 50 }, () => controller.resync());
+    expect(core.calls("listProviders")).toHaveLength(1);
+    expect(core.calls("listRooms")).toHaveLength(1);
+    expect(core.calls("getRoom")).toHaveLength(1);
+    for (let round = 0; round < 2; round += 1) {
+      core.resolve("listProviders", [provider("a")]);
+      core.resolve("listRooms", [summary()]);
+      core.resolve("getRoom", snapshot());
+      core.resolve("readMessages", [message(1)]);
+      await flush();
+    }
+    await Promise.all(all);
+    const count = (name: string) => core.log.filter((step) => step === name).length;
+    // One read at the start and two for the storm.
+    expect(count("listProviders")).toBe(3);
+    expect(count("listRooms")).toBe(3);
+    expect(count("getRoom")).toBe(3);
+  });
+
+  test("the promise of resync() resolves after the last read of each part", async () => {
+    const { core, controller } = await started();
+    let done = false;
+    void controller.resync().then(() => {
+      done = true;
+    });
+    void controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await flush();
+    // The second resync asked for one more read of each part.
+    expect(core.calls("getRoom")).toHaveLength(1);
+    expect(done).toBe(false);
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await flush();
+    expect(done).toBe(true);
+  });
+
+  test("a resync before the listeners exist reads nothing", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    await controller.resync();
+    expect(core.log).toEqual([]);
+  });
+
+  test("a failed room read of a resync shows its error, and reload reads the room again", async () => {
+    const { core, controller } = await started([message(1)]);
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.reject("getRoom", { kind: "unavailable", message: "the hub stopped" });
+    core.resolve("readMessages", []);
+    await resync;
+    const state = controller.getState();
+    expect(state.room).not.toBeNull();
+    expect(state.readErrors.room).toEqual(new CoreError("unavailable", "the hub stopped"));
+    // No read starts by itself.
+    expect(core.calls("getRoom")).toHaveLength(0);
+    const reload = controller.reload();
+    expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
+    expect(controller.getState().readErrors.room).toBeNull();
+    core.resolve("getRoom", snapshot([member("impl", { state: "running" })]));
+    core.resolve("readMessages", [message(1)]);
+    await reload;
+    expect(controller.getState().room?.members.impl?.state).toBe("running");
+  });
+
+  test("a failed list_rooms of a resync shows its error, and reload reads the rooms again", async () => {
+    const { core, controller } = await started();
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.reject("listRooms", { kind: "database", message: "locked" });
+    core.resolve("getRoom", snapshot());
+    core.resolve("readMessages", []);
+    await resync;
+    expect(controller.getState().readErrors.rooms?.kind).toBe("database");
+    const reload = controller.reload();
+    expect(core.calls("listRooms")).toEqual([[]]);
+    core.resolve("listRooms", [summary()]);
+    await reload;
+    expect(controller.getState().readErrors.rooms).toBeNull();
+  });
+
+  test("a re-read that fails after a resync snapshot replaced the cache shows no error", async () => {
+    const { core, controller } = await started([message(1)], 3);
+    // A gap starts a re-read, then a resync starts a room read.
+    core.emit(appended(message(3)));
+    await flush();
+    const resync = controller.resync();
+    expect(core.calls("readMessages")).toEqual([
+      [ROOM_ID, 1, 3],
+      [ROOM_ID, null, null],
+    ]);
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    // The page of the room comes first, then the re-read fails.
+    core.resolveAt("readMessages", 1, messages(1, 3));
+    await flush();
+    core.reject("readMessages", { kind: "unavailable", message: "late" });
+    await resync;
+    await flush();
+    const state = controller.getState();
+    expect(state.readErrors.messages).toBeNull();
+    expect(state.room?.stale).toBe(false);
+    expect(state.room?.messages.map((item) => item.seq)).toEqual([1, 2, 3]);
+  });
+
+  test("a page of a re-read that arrives after a resync snapshot is dropped", async () => {
+    const { core, controller } = await started([message(1)], 3);
+    core.emit(appended(message(3)));
+    await flush();
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    // The snapshot comes first with the newer message 2. Then the page of the
+    // re-read, which the core made before, comes with the older message 2.
+    core.resolveAt("readMessages", 1, [
+      message(1),
+      message(2, { failedFor: ["impl"] }),
+      message(3),
+    ]);
+    await flush();
+    core.resolve("readMessages", [message(2), message(3)]);
+    await resync;
+    await flush();
+    expect(controller.getState().room?.messages[1]?.failedFor).toEqual(["impl"]);
+    expect(core.calls("readMessages")).toEqual([]);
+  });
+});
+
+describe("older pages (loadOlder)", () => {
+  test("reads the page before the oldest cached message and puts it first", async () => {
+    const { core, controller } = await started([message(5), message(6), message(7)], 3);
+    const older = controller.loadOlder();
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 1, 3]]);
+    core.resolve("readMessages", [message(2), message(3), message(4)]);
+    await older;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual([
+      2, 3, 4, 5, 6, 7,
+    ]);
+    const last = controller.loadOlder();
+    expect(core.calls("readMessages")).toEqual([[ROOM_ID, 0, 1]]);
+    core.resolve("readMessages", [message(1)]);
+    await last;
+    // The first message is 1: no older page, no read.
+    await controller.loadOlder();
+    expect(core.calls("readMessages")).toEqual([]);
+  });
+
+  test("two calls share one read", async () => {
+    const { core, controller } = await started([message(4)], 3);
+    const first = controller.loadOlder();
+    const second = controller.loadOlder();
+    expect(core.calls("readMessages")).toHaveLength(1);
+    core.resolve("readMessages", [message(1), message(2), message(3)]);
+    await Promise.all([first, second]);
+  });
+
+  test("an event during the read is held and applied after the page", async () => {
+    const { core, controller } = await started([message(4)], 3);
+    const older = controller.loadOlder();
+    core.emit(appended(message(2, { failedFor: ["impl"] })));
+    core.resolve("readMessages", [message(1), message(2), message(3)]);
+    await older;
+    expect(controller.getState().room?.messages[1]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("a failed read and a page that does not join reject with a CoreError", async () => {
+    const { core, controller } = await started([message(5)], 3);
+    const failed = expect(controller.loadOlder()).rejects.toEqual(
+      new CoreError("unavailable", "stopped"),
+    );
+    core.reject("readMessages", { kind: "unavailable", message: "stopped" });
+    await failed;
+    const gap = expect(controller.loadOlder()).rejects.toEqual(
+      new CoreError("internal", "The messages before #5 are missing."),
+    );
+    core.resolve("readMessages", [message(1), message(2)]);
+    await gap;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual([5]);
+  });
+
+  test("a page that arrives after a resync snapshot is dropped", async () => {
+    const { core, controller } = await started([message(4)], 3);
+    const older = controller.loadOlder();
+    const resync = controller.resync();
+    core.resolve("listProviders", []);
+    core.resolve("listRooms", [summary()]);
+    core.resolve("getRoom", snapshot());
+    // The snapshot comes first and replaces the cache. The older page then
+    // comes, made before the snapshot: it is dropped.
+    core.resolveAt("readMessages", 1, [message(4), message(5)]);
+    await resync;
+    core.resolve("readMessages", [message(1), message(2), message(3)]);
+    await older;
+    expect(controller.getState().room?.messages.map((item) => item.seq)).toEqual([4, 5]);
+  });
+});
+
 describe("resync (core://resync, issue #102)", () => {
   test("reads each snapshot again and gets each change whose event was lost", async () => {
     const h = new Harness(200);
@@ -422,18 +1042,19 @@ describe("resync (core://resync, issue #102)", () => {
     expect(controller.getState().room?.members.impl?.state).toBe("running");
   });
 
-  test("a resync keeps the older cached messages that join the new list", async () => {
+  test("a resync replaces the message cache with the page (design 8.2)", async () => {
     const h = new Harness(200);
     await h.startWithRoom(3);
     const resync = h.controller.resync();
     h.core.resolve("listProviders", []);
     h.core.resolve("listRooms", [summary()]);
     h.core.resolve("getRoom", snapshot());
-    // The core returns only the newest messages.
+    // The page holds only the newest message. Message 1 had a lost change:
+    // a merge would keep its old value, so the cache takes only the page.
     h.core.resolve("readMessages", [message(3, { failedFor: ["impl"] })]);
     await resync;
-    expect(h.seqs()).toEqual([1, 2, 3]);
-    expect(h.state.room?.messages[2]?.failedFor).toEqual(["impl"]);
+    expect(h.seqs()).toEqual([3]);
+    expect(h.state.room?.messages[0]?.failedFor).toEqual(["impl"]);
   });
 
   test("with no active room, it reads the providers and the rooms", async () => {
@@ -598,7 +1219,9 @@ const STEPS: Step[] = [
     run: (h) => {
       const last = h.state.room?.messages.at(-1);
       if (last !== undefined) {
-        h.core.emit(appended({ ...last, failedFor: ["impl"] }));
+        // The core sends the message again with `failedFor` (a failed delivery).
+        h.failDelivery(last.seq);
+        h.deliverAll();
       }
     },
   },
@@ -654,45 +1277,182 @@ function random(seed: number): () => number {
   };
 }
 
-/** 150 seeds in 15 groups. Each group takes some milliseconds; the limit has a wide margin. */
+/**
+ * 150 seeds in 15 groups. Each group takes some milliseconds; the limit has a
+ * wide margin. The odd seeds answer each read with the state at the time of
+ * the call, as the real core does, so that a snapshot can be older than an
+ * event that the gate holds. The even seeds answer with the state at the time
+ * of the answer.
+ */
 const SEED_GROUPS = Array.from({ length: 15 }, (_, group) => group * 10 + 1);
 const RANDOM_GROUP_TIMEOUT_MS = 10_000;
 
+/**
+ * A re-read race: a message is lost, the next one shows the gap and starts a
+ * re-read, then the first missing message changes. Its event and the answer
+ * of the re-read come in a random order. Only the gate keeps the newer event
+ * after the older page.
+ */
+async function rereadRace(h: Harness, next: () => number): Promise<void> {
+  h.commit({ lost: true });
+  h.commit({ deliver: true });
+  await flush();
+  const reread = h.core.calls("readMessages").find((call) => call[1] !== null);
+  const first = reread?.[1];
+  if (typeof first !== "number") {
+    return;
+  }
+  h.failDelivery(first + 1);
+  if (next() < 0.5) {
+    h.deliverAll();
+    await flush();
+  }
+  while (h.pendingReads > 0 && next() < 0.8) {
+    h.answerRead();
+    await flush();
+  }
+  h.deliverAll();
+}
+
+/**
+ * Overlapping reads: a resync starts a room read, and a gap starts a re-read
+ * of messages next to it. A member and some messages change. The answers and
+ * the events then come in a random order.
+ */
+async function overlap(h: Harness, next: () => number): Promise<void> {
+  h.resync();
+  await flush();
+  h.commit({ lost: true });
+  h.commit({ deliver: true });
+  await flush();
+  for (let step = 0; step < 6; step += 1) {
+    const pick = next();
+    if (pick < 0.2) {
+      h.changeMember();
+    } else if (pick < 0.4) {
+      const end = h.seqs().at(-1) ?? 1;
+      h.failDelivery(Math.max(1, end - Math.floor(next() * 3) + 1));
+    } else if (pick < 0.6) {
+      h.deliverNext();
+    } else {
+      h.answerAny(next());
+    }
+    await flush();
+    h.expectNoStepBack();
+  }
+}
+
+/**
+ * A lost change and its resync, while other reads hold the gate: a re-read
+ * and a room read wait, a member event arrives and is held, then the next
+ * change of the member is lost and its resync arrives. When every read is
+ * answered, in a random order, the member must equal the model at once: a
+ * held event older than the resync snapshot must not win over it.
+ */
+async function lostChange(h: Harness, next: () => number): Promise<void> {
+  h.commit({ lost: true });
+  h.commit({ deliver: true });
+  await flush();
+  h.resync();
+  await flush();
+  h.changeMember();
+  h.deliverAll();
+  await flush();
+  h.changeMember(true);
+  h.deliverAll();
+  await flush();
+  for (let round = 0; round < 50; round += 1) {
+    if (!h.answerAny(next())) {
+      break;
+    }
+    await flush();
+    h.deliverAll();
+    await flush();
+  }
+  expect(h.state.room?.members.impl).toEqual(h.members.impl);
+}
+
+/** One random run. Returns a trace of the steps for the failure text. */
+async function randomRun(seed: number): Promise<void> {
+  const next = random(seed);
+  const h = new Harness(LIMIT, seed % 2 === 1);
+  await h.startWithRoom(Math.floor(next() * 4));
+  // Steps 0 to 39 lose any kind of event, with or without a resync. From
+  // step 40 no change is lost with a resync: a step back of a value is then
+  // never allowed (see `expectNoStepBack`), and the explicit resyncs and the
+  // re-reads after a lost message give overlapping reads with no excuse.
+  for (let op = 0; op < 120; op += 1) {
+    const strict = op >= 40;
+    const pick = next();
+    const lost = next() < 0.2;
+    // A re-read that waits, and the first message that its page holds.
+    const reread = h.core.calls("readMessages").find((call) => call[1] !== null);
+    if (pick < 0.18) {
+      // A message. A lost one gives a resync in half of the cases (never
+      // when strict); else only the next message shows the gap.
+      h.commit({ lost: lost || (strict && next() < 0.2), marker: !strict && next() < 0.5 });
+    } else if (pick < 0.32) {
+      // A failed delivery: the core sends a message again with a new
+      // `failedFor`. While a re-read waits, mostly the first message of its
+      // page: the page holds the older value, and only the gate keeps the
+      // newer event after the page. Else a message next to the end of the
+      // cache, or any message.
+      const end = h.seqs().at(-1) ?? 0;
+      const first = reread?.[1];
+      const near =
+        typeof first === "number" && next() < 0.7 ? first + 1 : end - 1 + Math.floor(next() * 4);
+      const seq = next() < 0.75 ? near : 1 + Math.floor(next() * h.truth.length);
+      h.failDelivery(seq, lost && !strict);
+      if (reread !== undefined && next() < 0.5) {
+        // The event reaches the UI while the re-read still waits.
+        h.deliverAll();
+      }
+    } else if (pick < 0.4) {
+      h.changeMember(lost && !strict);
+    } else if (pick < 0.43) {
+      h.changeRoom(lost && !strict);
+    } else if (pick < 0.58) {
+      h.deliverNext();
+    } else if (pick < 0.75) {
+      h.answerAny(next());
+    } else if (pick < 0.79) {
+      if (h.pendingReads > 0) {
+        h.failRead();
+      } else if (h.core.calls("getRoom").length > 0) {
+        h.failRoom();
+      }
+    } else if (pick < 0.82) {
+      void h.controller.reload();
+    } else if (pick < 0.86) {
+      h.resync();
+    } else if (pick < 0.9) {
+      if (strict) {
+        const motif = next();
+        await (motif < 0.4
+          ? rereadRace(h, next)
+          : motif < 0.8
+            ? overlap(h, next)
+            : lostChange(h, next));
+      }
+    }
+    // The real `invoke` answers in its own task, so the callbacks of an
+    // answer run before the next event or answer. Drain them before the checks.
+    await flush();
+    expectContiguous(h);
+    h.expectNoStepBack();
+  }
+  // A lost message with no resync shows only when a later message arrives
+  // (design 8.3). The core sends one more message, so that each loss shows.
+  h.commit();
+  await h.drain({ model: true });
+}
+
 test.each(SEED_GROUPS)(
-  "random interleavings of events, lost events, reads, failures and Read again, seeds %i to +9",
+  "random interleavings of events, lost events, resyncs, reads, failures and Read again, seeds %i to +9",
   async (firstSeed) => {
     for (let seed = firstSeed; seed < firstSeed + 10; seed += 1) {
-      const next = random(seed);
-      const h = new Harness();
-      await h.startWithRoom(Math.floor(next() * 4));
-      for (let op = 0; op < 40; op += 1) {
-        const pick = next();
-        if (pick < 0.3) {
-          h.commit();
-        } else if (pick < 0.4) {
-          h.commit({ lost: true });
-        } else if (pick < 0.6) {
-          h.deliverNext();
-        } else if (pick < 0.75) {
-          if (h.pendingReads > 0) {
-            h.answerRead();
-          }
-        } else if (pick < 0.82) {
-          if (h.pendingReads > 0) {
-            h.failRead();
-          }
-        } else if (pick < 0.88) {
-          void h.controller.reload();
-        } else {
-          await flush();
-        }
-        expectContiguous(h);
-      }
-      // A lost event shows only when a later event arrives (design 8.3). The
-      // core sends one more message, so that each loss shows.
-      h.commit();
       try {
-        await h.drain();
+        await randomRun(seed);
       } catch (error) {
         throw new Error(`seed ${seed}: ${String(error)}`);
       }

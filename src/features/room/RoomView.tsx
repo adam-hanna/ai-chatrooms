@@ -17,6 +17,17 @@ const ROOM_STATE_LABELS: Record<RoomState, string> = {
   closed: "Closed",
 };
 
+/**
+ * The paging props of `Timeline` (design 8.4). They are optional: a
+ * `Timeline` that does not read them ignores them.
+ */
+export type TimelinePaging = {
+  /** Reads the page before the oldest message. Rejects with a `CoreError`. */
+  onLoadOlder?: () => Promise<void>;
+  /** `true` when the core has messages older than the first one in `messages`. */
+  hasOlder?: boolean;
+};
+
 export type RoomViewProps = {
   summary: RoomSummary;
   room: RoomCache;
@@ -25,6 +36,13 @@ export type RoomViewProps = {
   messagesError: CoreError | null;
   /** The error of the last read of the providers, or `null`. */
   providersError: CoreError | null;
+  /**
+   * The error of a read of the room or of the list of rooms while the room
+   * shows (a resync), or `null`. Some changes can then be missing.
+   */
+  roomError: CoreError | null;
+  /** Reads the page before the oldest cached message. */
+  onLoadOlder: () => Promise<void>;
   onSend: (draft: MessageDraft) => Promise<unknown>;
   onRetry: (memberId: string) => Promise<void>;
   /** Does each failed read again. */
@@ -63,6 +81,12 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const members = useMemo(() => Object.values(room.members), [room.members]);
   const activeMembers = useMemo(() => members.filter((member) => !isRemoved(member)), [members]);
   const hasFullAuto = activeMembers.some((member) => member.permissionPreset === "full_auto");
+  // The first `seq` is 1 and the log has no gap, so a first cached `seq`
+  // above 1 means that older messages exist.
+  const paging: TimelinePaging = {
+    onLoadOlder: props.onLoadOlder,
+    hasOlder: (room.messages[0]?.seq ?? 1) > 1,
+  };
   const send = useCallback(
     async (draft: MessageDraft) => {
       await onSend(draft);
@@ -96,6 +120,17 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         )}
       </header>
       <section className="room-timeline" aria-label="Timeline">
+        {props.roomError !== null && (
+          <div className="notice notice-error" role="alert">
+            <span>
+              The room could not be read again, so some changes can be missing:{" "}
+              {props.roomError.message}
+            </span>{" "}
+            <button type="button" onClick={() => void props.onReload()}>
+              Read again
+            </button>
+          </div>
+        )}
         {room.stale && props.messagesError === null && (
           <p className="notice" role="status">
             Reading the missing messages…
@@ -110,7 +145,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           </div>
         )}
         <div className="room-timeline-slot">
-          <Timeline messages={room.messages} members={room.members} />
+          <Timeline messages={room.messages} members={room.members} {...paging} />
         </div>
         <div className="room-composer">
           <Composer members={activeMembers} disabled={summary.state !== "running"} onSend={send} />
