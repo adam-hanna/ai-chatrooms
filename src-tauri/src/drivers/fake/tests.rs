@@ -1,0 +1,840 @@
+//! Tests of `FakeDriver`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::*;
+use crate::bus_mcp::ToolError;
+use crate::model::LaunchEnv;
+use crate::process::{ChildSpec, ManagedChild, ProcessError, ProcessSpawner};
+
+/// A spawner that the fake driver never calls.
+struct NoSpawner;
+
+#[async_trait]
+impl ProcessSpawner for NoSpawner {
+    async fn spawn(&self, _spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        Err(ProcessError::Io(std::io::Error::other(
+            "no spawner in this test",
+        )))
+    }
+}
+
+/// A bus that records each call and answers with a fixed `seq`.
+#[derive(Default)]
+struct RecordingBus {
+    calls: Mutex<Vec<(String, String, serde_json::Value)>>,
+}
+
+#[async_trait]
+impl FakeBus for RecordingBus {
+    async fn call(&self, url: &BusUrl, tool: &str, args: serde_json::Value) -> ToolOutcome {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((url.expose().to_owned(), tool.to_owned(), args));
+        if tool == "send" {
+            Ok(json!({ "seq": 1, "delivered_to": ["reviewer"] }))
+        } else {
+            Err(ToolError::new("unknown tool"))
+        }
+    }
+}
+
+const URL: &str = "http://127.0.0.1:1/mcp/token";
+
+fn cfg() -> LaunchConfig {
+    LaunchConfig {
+        launch_env: LaunchEnv::Native,
+        cwd: PathBuf::from("/repo"),
+        model: None,
+        effort: None,
+        instructions: "card".into(),
+        bus_url: BusUrl::new(URL.to_owned()),
+        permission_preset: PermissionPreset::FullAuto,
+    }
+}
+
+fn member() -> MemberId {
+    MemberId::from("impl")
+}
+
+fn input(text: &str) -> TurnInput {
+    TurnInput {
+        id: InputId::new_v7(),
+        text: text.to_owned(),
+    }
+}
+
+struct Harness {
+    provider: Arc<FakeProvider>,
+    control: FakeControl,
+    events: mpsc::Receiver<DriverEvent>,
+    driver: Box<dyn AgentDriver>,
+}
+
+async fn harness(script: FakeScript) -> Harness {
+    let (provider, control) = FakeProvider::new("fake");
+    control.script(&member(), script);
+    let (driver, events) = driver_for(&provider, member()).await;
+    Harness {
+        provider,
+        control,
+        events,
+        driver,
+    }
+}
+
+async fn driver_for(
+    provider: &FakeProvider,
+    member: MemberId,
+) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+    let (tx, rx) = mpsc::channel(crate::drivers::EVENT_CHANNEL_CAPACITY);
+    let driver = provider
+        .create(DriverContext {
+            member,
+            executable: PathBuf::from("/bin/false"),
+            env: Arc::new(AgentEnv::default()),
+            spawner: Arc::new(NoSpawner),
+            scratch_dir: PathBuf::from("/tmp"),
+            events: tx,
+        })
+        .await
+        .unwrap();
+    (driver, rx)
+}
+
+async fn next(events: &mut mpsc::Receiver<DriverEvent>) -> DriverEvent {
+    tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("an event in time")
+        .expect("the channel is open")
+}
+
+/// Receives events until a `TurnCompleted` or `Exited`, and returns them.
+async fn until_end(events: &mut mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
+    let mut seen = Vec::new();
+    loop {
+        let event = next(events).await;
+        let end = matches!(
+            event,
+            DriverEvent::TurnCompleted { .. } | DriverEvent::Exited { .. }
+        );
+        seen.push(event);
+        if end {
+            return seen;
+        }
+    }
+}
+
+/// Lets the turn task run, then tells if no event waits.
+async fn nothing_waits(events: &mut mpsc::Receiver<DriverEvent>) -> bool {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    events.try_recv().is_err()
+}
+
+async fn started(h: &mut Harness) -> SessionId {
+    let session = h.driver.start(&cfg()).await.unwrap();
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::SessionReady {
+            session_id: session.clone(),
+            route: Route::Subscription
+        }
+    );
+    session
+}
+
+fn turn(steps: Vec<FakeStep>) -> FakeScript {
+    FakeScript {
+        first_turn: FakeTurn::new(steps),
+        ..FakeScript::default()
+    }
+}
+
+#[tokio::test]
+async fn a_script_runs_in_order_and_send_calls_the_fake_bus() {
+    let mut h = harness(turn(vec![
+        FakeStep::Text("hel".into()),
+        FakeStep::Text("lo".into()),
+        FakeStep::Send {
+            to: vec!["reviewer".into()],
+            body: "please review".into(),
+            kind: Some(MessageKind::Task),
+        },
+        FakeStep::Error {
+            message: "slow".into(),
+            kind: ErrorKind::Other,
+            recoverable: true,
+        },
+        FakeStep::Usage {
+            context_tokens: 100,
+            context_window: Some(1000),
+            input: 10,
+            output: 5,
+        },
+    ]))
+    .await;
+    let bus = Arc::new(RecordingBus::default());
+    h.control.bus(bus.clone());
+    started(&mut h).await;
+
+    let first = input("first turn");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    let id = format!("{turn}-2");
+    assert_eq!(
+        events,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: turn.clone()
+            },
+            DriverEvent::TextDelta { text: "hel".into() },
+            DriverEvent::TextDelta { text: "lo".into() },
+            DriverEvent::ToolCall {
+                id: id.clone(),
+                name: "mcp__room__send".into(),
+                input: json!({ "to": ["reviewer"], "body": "please review", "kind": "task" }),
+            },
+            DriverEvent::ToolResult {
+                id,
+                ok: true,
+                summary: json!({ "seq": 1, "delivered_to": ["reviewer"] }).to_string(),
+            },
+            DriverEvent::Error {
+                message: "slow".into(),
+                kind: ErrorKind::Other,
+                recoverable: true
+            },
+            DriverEvent::Usage {
+                context_tokens: 100,
+                context_window: Some(1000),
+                input: 10,
+                output: 5
+            },
+            DriverEvent::TurnCompleted {
+                turn_id: turn,
+                stop: StopReason::Completed,
+                inputs: vec![first.id],
+            },
+        ]
+    );
+    let calls = bus.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![(
+            URL.to_owned(),
+            "send".to_owned(),
+            json!({ "to": ["reviewer"], "body": "please review", "kind": "task" })
+        )]
+    );
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn event_steps_after_end_arrive_after_turn_completed() {
+    let call = DriverEvent::ToolCall {
+        id: "t1".into(),
+        name: "shell".into(),
+        input: json!({}),
+    };
+    let late = DriverEvent::ToolResult {
+        id: "t1".into(),
+        ok: true,
+        summary: "done".into(),
+    };
+    let compacted = DriverEvent::Compacted {
+        cause: crate::drivers::CompactionCause::Provider,
+        before_tokens: Some(9),
+    };
+    let mut h = harness(turn(vec![
+        FakeStep::Event(call.clone()),
+        FakeStep::End(StopReason::Interrupted),
+        FakeStep::Event(late.clone()),
+        FakeStep::Event(compacted.clone()),
+        FakeStep::Text("not run".into()),
+    ]))
+    .await;
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert_eq!(events[1], call);
+    assert!(matches!(
+        events[2],
+        DriverEvent::TurnCompleted {
+            stop: StopReason::Interrupted,
+            ..
+        }
+    ));
+    assert_eq!(next(&mut h.events).await, late);
+    assert_eq!(next(&mut h.events).await, compacted);
+    assert!(nothing_waits(&mut h.events).await);
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("script error"), "{violations:?}");
+}
+
+#[tokio::test]
+async fn the_first_turn_then_the_turns_in_order_then_the_rest() {
+    let turn = |text: &str| FakeTurn::new(vec![FakeStep::Text(text.into())]);
+    let script = FakeScript {
+        first_turn: turn("first"),
+        turns: vec![turn("one"), turn("two")],
+        then: turn("then"),
+        ..FakeScript::default()
+    };
+    let mut h = harness(script).await;
+    started(&mut h).await;
+    let mut texts = Vec::new();
+    for _ in 0..5 {
+        h.driver.prompt(input("x")).await.unwrap();
+        for event in until_end(&mut h.events).await {
+            if let DriverEvent::TextDelta { text } = event {
+                texts.push(text);
+            }
+        }
+    }
+    assert_eq!(texts, ["first", "one", "two", "then", "then"]);
+}
+
+#[tokio::test]
+async fn wait_stops_the_turn_until_release() {
+    let mut h = harness(turn(vec![
+        FakeStep::Wait("gate".into()),
+        FakeStep::Text("after".into()),
+    ]))
+    .await;
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    assert!(matches!(
+        next(&mut h.events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    assert!(nothing_waits(&mut h.events).await, "the turn waits");
+    h.control.release("other");
+    assert!(nothing_waits(&mut h.events).await, "the turn still waits");
+
+    h.control.release("gate");
+    let events = until_end(&mut h.events).await;
+    assert_eq!(
+        events[0],
+        DriverEvent::TextDelta {
+            text: "after".into()
+        }
+    );
+    assert!(matches!(
+        events[1],
+        DriverEvent::TurnCompleted {
+            stop: StopReason::Completed,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_release_before_the_wait_is_kept() {
+    let mut h = harness(turn(vec![FakeStep::Wait("gate".into())])).await;
+    h.control.release("gate");
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert!(matches!(
+        events.last(),
+        Some(DriverEvent::TurnCompleted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn exit_sends_exited_and_no_turn_completed() {
+    let mut h = harness(turn(vec![
+        FakeStep::Text("a".into()),
+        FakeStep::Exit(Some(1)),
+        FakeStep::Text("never".into()),
+    ]))
+    .await;
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert!(matches!(events[0], DriverEvent::TurnStarted { .. }));
+    assert_eq!(events[1], DriverEvent::TextDelta { text: "a".into() });
+    assert_eq!(events[2], DriverEvent::Exited { code: Some(1) });
+    assert_eq!(events.len(), 3);
+    assert!(
+        nothing_waits(&mut h.events).await,
+        "Exited is the last event"
+    );
+    // A call after Exited fails, and it is a violation of the supervisor.
+    assert!(matches!(
+        h.driver.prompt(input("y")).await,
+        Err(DriverError::Exited { code: Some(1) })
+    ));
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("after Exited"), "{violations:?}");
+}
+
+#[tokio::test]
+async fn control_exit_stops_a_waiting_turn_with_exited() {
+    let mut h = harness(turn(vec![FakeStep::Wait("never".into())])).await;
+    assert!(!h.control.exit(&MemberId::from("nobody"), None));
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    assert!(matches!(
+        next(&mut h.events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    assert!(h.control.exit(&member(), None));
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::Exited { code: None }
+    );
+    assert!(nothing_waits(&mut h.events).await);
+    // A second exit does nothing, and a release gives no event.
+    assert!(!h.control.exit(&member(), None));
+    h.control.release("never");
+    assert!(nothing_waits(&mut h.events).await);
+}
+
+#[tokio::test]
+#[should_panic(expected = "one turn at a time")]
+async fn prompt_in_a_running_turn_panics() {
+    let mut h = harness(turn(vec![FakeStep::Wait("gate".into())])).await;
+    started(&mut h).await;
+    h.driver.prompt(input("one")).await.unwrap();
+    let _ = h.driver.prompt(input("two")).await;
+}
+
+#[tokio::test]
+async fn a_second_prompt_in_a_task_is_a_violation_that_the_test_can_read() {
+    let mut h = harness(turn(vec![FakeStep::Wait("gate".into())])).await;
+    started(&mut h).await;
+    let mut driver = h.driver;
+    // An actor task panics. A test that does not join it reads the list.
+    let task = tokio::spawn(async move {
+        driver.prompt(input("one")).await.unwrap();
+        let _ = driver.prompt(input("two")).await;
+    });
+    assert!(task.await.is_err());
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(
+        violations[0].contains("one turn at a time"),
+        "{violations:?}"
+    );
+}
+
+#[tokio::test]
+async fn interrupt_ends_the_turn_with_interrupted_and_its_steered_inputs() {
+    let mut h = harness(turn(vec![FakeStep::Wait("gate".into())])).await;
+    started(&mut h).await;
+    let first = input("one");
+    let steered = input("urgent");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    h.driver.steer(steered.clone()).await.unwrap();
+    h.driver.interrupt().await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert_eq!(
+        events.last(),
+        Some(&DriverEvent::TurnCompleted {
+            turn_id: turn,
+            stop: StopReason::Interrupted,
+            inputs: vec![first.id, steered.id],
+        })
+    );
+    h.control.release("gate");
+    assert!(nothing_waits(&mut h.events).await);
+    h.driver.interrupt().await.unwrap();
+    assert!(nothing_waits(&mut h.events).await);
+    h.driver.prompt(input("two")).await.unwrap();
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn calls_lists_each_call_and_launches_each_config() {
+    let mut h = harness(FakeScript::default()).await;
+    assert!(h.control.calls(&member()).is_empty());
+    h.driver.list_models().await.unwrap();
+    let session = started(&mut h).await;
+    h.driver.prompt(input("first turn text")).await.unwrap();
+    until_end(&mut h.events).await;
+    assert!(matches!(
+        h.driver.compact(None).await,
+        Err(DriverError::Unsupported("compact"))
+    ));
+    h.driver.shutdown().await.unwrap();
+    h.driver.shutdown().await.unwrap();
+
+    // A new driver of the same member resumes the session.
+    let (mut driver, mut events) = driver_for(&h.provider, member()).await;
+    driver.resume(&cfg(), &session).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+
+    assert_eq!(
+        h.control.calls(&member()),
+        vec![
+            FakeCall::ListModels,
+            FakeCall::Start,
+            FakeCall::Prompt("first turn text".into()),
+            FakeCall::Compact(None),
+            FakeCall::Shutdown,
+            FakeCall::Shutdown,
+            FakeCall::Resume(session),
+        ]
+    );
+    let launches = h.control.launches(&member());
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].bus_url.expose(), URL);
+    assert_eq!(h.control.members(), [member()]);
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn a_call_after_shutdown_or_after_a_dropped_future_is_a_violation() {
+    let mut h = harness(FakeScript {
+        start: FakeStart::Hang,
+        ..FakeScript::default()
+    })
+    .await;
+    // The supervisor drops a hanging start at its time limit.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), h.driver.start(&cfg()))
+            .await
+            .is_err()
+    );
+    let _ = h.driver.list_models().await;
+    h.driver.shutdown().await.unwrap();
+    let _ = h.driver.list_models().await;
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 2, "{violations:?}");
+    assert!(
+        violations[0].contains("dropped call future"),
+        "{violations:?}"
+    );
+    assert!(violations[1].contains("after shutdown"), "{violations:?}");
+}
+
+#[tokio::test]
+async fn start_and_resume_follow_the_script_and_its_sequences() {
+    let script = FakeScript {
+        starts: vec![
+            FakeStart::LoginNeeded,
+            FakeStart::StartCheck(StartCheck::BusConnection),
+        ],
+        resumes: vec![FakeResume::UnknownSession, FakeResume::Fail],
+        ..FakeScript::default()
+    };
+    let mut h = harness(script).await;
+    assert!(matches!(
+        h.driver.start(&cfg()).await,
+        Err(DriverError::LoginNeeded(_))
+    ));
+    assert!(matches!(
+        h.driver.start(&cfg()).await,
+        Err(DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            ..
+        })
+    ));
+    assert!(nothing_waits(&mut h.events).await, "no SessionReady");
+    let s = SessionId::from("s");
+    assert!(matches!(
+        h.driver.resume(&cfg(), &s).await,
+        Err(DriverError::UnknownSession(id)) if id == "s"
+    ));
+    assert!(matches!(
+        h.driver.resume(&cfg(), &s).await,
+        Err(DriverError::Protocol(_))
+    ));
+    // The sequences are used up: `start` and `resume` apply.
+    started(&mut h).await;
+    h.driver.resume(&cfg(), &s).await.unwrap();
+    assert!(matches!(
+        next(&mut h.events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+}
+
+#[tokio::test]
+async fn resume_that_exits_sends_exited() {
+    let mut h = harness(FakeScript {
+        resume: FakeResume::Exited(Some(2)),
+        ..FakeScript::default()
+    })
+    .await;
+    let result = h.driver.resume(&cfg(), &SessionId::from("s")).await;
+    assert!(matches!(result, Err(DriverError::Exited { code: Some(2) })));
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::Exited { code: Some(2) }
+    );
+    assert!(nothing_waits(&mut h.events).await);
+}
+
+#[tokio::test]
+async fn a_model_not_in_the_list_is_refused() {
+    let mut h = harness(FakeScript::default()).await;
+    let mut other = cfg();
+    other.model = Some("other".into());
+    assert!(matches!(
+        h.driver.start(&other).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    other.model = Some(FAKE_MODEL.into());
+    h.driver.start(&other).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_turn_makes_prompt_fail_with_no_turn() {
+    let mut h = harness(FakeScript {
+        first_turn: FakeTurn::rejected(),
+        ..FakeScript::default()
+    })
+    .await;
+    started(&mut h).await;
+    assert!(matches!(
+        h.driver.prompt(input("x")).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(nothing_waits(&mut h.events).await, "no TurnStarted");
+    // The member can prompt again: no turn runs.
+    h.driver.prompt(input("y")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pending_call_needs_a_reader_of_the_events() {
+    let flood = crate::drivers::EVENT_CHANNEL_CAPACITY + 44;
+    let script = FakeScript {
+        errors_before_ready: flood,
+        first_turn: FakeTurn {
+            deltas_before_return: flood,
+            ..FakeTurn::default()
+        },
+        ..FakeScript::default()
+    };
+    let mut h = harness(script.clone()).await;
+    // With no reader, `start` cannot return.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), h.driver.start(&cfg()))
+            .await
+            .is_err()
+    );
+
+    // A supervisor that reads while the call is pending gets each event.
+    let mut h = harness(script).await;
+    {
+        let launch = cfg();
+        let mut seen = Vec::new();
+        let start = h.driver.start(&launch);
+        tokio::pin!(start);
+        let session = loop {
+            tokio::select! {
+                result = &mut start => break result.unwrap(),
+                Some(event) = h.events.recv() => seen.push(event),
+            }
+        };
+        while let Ok(event) = h.events.try_recv() {
+            seen.push(event);
+        }
+        assert_eq!(seen.len(), flood + 1);
+        assert_eq!(
+            seen.last(),
+            Some(&DriverEvent::SessionReady {
+                session_id: session,
+                route: Route::Subscription
+            })
+        );
+    }
+    let prompt = h.driver.prompt(input("x"));
+    tokio::pin!(prompt);
+    let mut deltas = 0;
+    loop {
+        tokio::select! {
+            result = &mut prompt => { result.unwrap(); break; }
+            Some(event) = h.events.recv() => {
+                if matches!(event, DriverEvent::TextDelta { .. }) { deltas += 1; }
+            }
+        }
+    }
+    let rest = until_end(&mut h.events).await;
+    deltas += rest
+        .iter()
+        .filter(|event| matches!(event, DriverEvent::TextDelta { .. }))
+        .count();
+    assert_eq!(deltas, flood);
+}
+
+#[tokio::test]
+async fn scripts_by_text_by_member_and_by_default() {
+    let (provider, control) = FakeProvider::new("fake");
+    let turn_text = |text: &str| FakeScript {
+        first_turn: FakeTurn::new(vec![FakeStep::Text(text.into())]),
+        ..FakeScript::default()
+    };
+    control.default_script(turn_text("default"));
+    control.script_for_text("PROMPT-REVIEWER", turn_text("reviewer"));
+    control.script(&MemberId::from("c"), turn_text("by id"));
+
+    let mut texts = Vec::new();
+    for (id, instructions) in [
+        ("a", "card PROMPT-REVIEWER"),
+        ("b", "card PROMPT-REVIEWER"),
+        ("c", "card"),
+    ] {
+        let (mut driver, mut events) = driver_for(&provider, MemberId::from(id)).await;
+        let mut launch = cfg();
+        launch.instructions = instructions.into();
+        driver.start(&launch).await.unwrap();
+        driver.prompt(input("x")).await.unwrap();
+        for event in until_end(&mut events).await {
+            if let DriverEvent::TextDelta { text } = event {
+                texts.push(text);
+            }
+        }
+    }
+    // A text script applies to one member only.
+    assert_eq!(texts, ["reviewer", "default", "by id"]);
+    assert_eq!(
+        control.members(),
+        [
+            MemberId::from("a"),
+            MemberId::from("b"),
+            MemberId::from("c")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_default_script_and_the_credential_state_come_from_the_control() {
+    let (provider, control) = FakeProvider::new("fake");
+    assert_eq!(provider.descriptor().id, ProviderId::from("fake"));
+    let env = AgentEnv::default();
+    assert_eq!(
+        provider.credential_state(Path::new("/x"), &env).await,
+        CredentialState::Subscription
+    );
+    control.set_credential_state(CredentialState::LoginNeeded);
+    assert_eq!(
+        provider.credential_state(Path::new("/x"), &env).await,
+        CredentialState::LoginNeeded
+    );
+    control.default_script(FakeScript {
+        start: FakeStart::Ok {
+            route: Route::ApiKey,
+        },
+        ..FakeScript::default()
+    });
+    let (mut driver, mut events) = driver_for(&provider, member()).await;
+    driver.start(&cfg()).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            route: Route::ApiKey,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_driver_moves_into_a_spawned_task() {
+    let (provider, control) = FakeProvider::new("fake");
+    let (mut driver, mut events) = driver_for(&provider, member()).await;
+    // `Box<dyn AgentDriver>` is `Send`, and so is each future of the trait.
+    let task = tokio::spawn(async move {
+        let session = driver.start(&cfg()).await.unwrap();
+        driver.prompt(input("x")).await.unwrap();
+        (driver, session)
+    });
+    let (_driver, session) = task.await.unwrap();
+    assert!(
+        matches!(next(&mut events).await, DriverEvent::SessionReady { session_id, .. } if session_id == session)
+    );
+    let end = until_end(&mut events).await;
+    assert!(matches!(
+        end.last(),
+        Some(DriverEvent::TurnCompleted { .. })
+    ));
+    assert_eq!(control.calls(&member()).len(), 2);
+    let factory: Arc<dyn DriverFactory> = provider;
+    assert_eq!(factory.descriptor().display_name, "Fake");
+}
+
+/// Drains each event until the channel closes.
+async fn drain(mut events: mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
+    let mut seen = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the channel closes in time")
+    {
+        seen.push(event);
+    }
+    seen
+}
+
+/// The ends of a turn and of a driver are final, also on a multi-thread
+/// runtime where the turn task runs on another thread (review of PR #80).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_passes_an_exit_or_an_interrupt_under_stress() {
+    let steps: Vec<FakeStep> = (0..100).map(|i| FakeStep::Text(i.to_string())).collect();
+    for round in 0..3000_u32 {
+        let (provider, control) = FakeProvider::new("fake");
+        control.default_script(turn(steps.clone()));
+        let (mut driver, mut events) = driver_for(&provider, member()).await;
+        driver.start(&cfg()).await.unwrap();
+        assert!(matches!(
+            next(&mut events).await,
+            DriverEvent::SessionReady { .. }
+        ));
+        driver.prompt(input("x")).await.unwrap();
+        // Read a varying count of events first, so that the end hits the
+        // turn at different places.
+        let mut seen = Vec::new();
+        for _ in 0..(round % 30) {
+            seen.push(next(&mut events).await);
+        }
+        let by_exit = round % 2 == 0;
+        if by_exit {
+            control.exit(&member(), Some(9));
+        } else {
+            driver.interrupt().await.unwrap();
+        }
+        // Let the exit task run, then close the channel: drop each holder.
+        tokio::task::yield_now().await;
+        drop(driver);
+        drop(control);
+        drop(provider);
+        seen.extend(drain(events).await);
+
+        let ends: Vec<usize> = seen
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                matches!(
+                    event,
+                    DriverEvent::TurnCompleted { .. } | DriverEvent::Exited { .. }
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let last = seen.len() - 1;
+        if by_exit {
+            assert_eq!(
+                seen[last],
+                DriverEvent::Exited { code: Some(9) },
+                "round {round}: {seen:?}"
+            );
+            // A turn that completed before the exit is the one other end.
+            assert!(ends.len() <= 2, "round {round}");
+        } else {
+            assert_eq!(
+                ends,
+                [last],
+                "round {round}: one TurnCompleted, the last event"
+            );
+        }
+    }
+}

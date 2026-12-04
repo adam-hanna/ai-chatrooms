@@ -12,4 +12,11 @@
 // `COMMANDS` in `src/core/commands.ts` has the same names.
 command_list! {
     app_info,
+    create_room,
+    get_room,
+    list_providers,
+    list_rooms,
+    post_message,
+    read_messages,
+    retry_member,
 }

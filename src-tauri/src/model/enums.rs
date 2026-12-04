@@ -1,0 +1,420 @@
+//! Enums (`docs/design.md`, section 2.1).
+//!
+//! Each enum serializes as snake_case text. `as_str` gives the same text. The
+//! store writes `as_str()`, and the same text goes to the UI. `FromStr` reads
+//! it back. A test checks that `as_str` and serde agree for each value.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+/// A text that is not a value of the enum.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{value:?} is not a value of {kind}")]
+pub struct ParseEnumError {
+    /// The name of the enum.
+    pub kind: &'static str,
+    /// The text that did not match.
+    pub value: String,
+}
+
+/// Adds `ALL`, `as_str`, `Display` and `FromStr` to an enum of unit variants.
+macro_rules! text_enum {
+    ($name:ident { $($variant:ident => $text:literal),* $(,)? }) => {
+        impl $name {
+            /// Each value, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            /// The snake_case text of the value. The store writes it.
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),*
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ParseEnumError;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                match text {
+                    $($text => Ok(Self::$variant),)*
+                    _ => Err(ParseEnumError {
+                        kind: stringify!($name),
+                        value: text.to_owned(),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+/// The state of a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum RoomState {
+    Running,
+    Paused,
+    Closed,
+}
+text_enum!(RoomState { Running => "running", Paused => "paused", Closed => "closed" });
+
+/// The kind of a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    Agent,
+    Human,
+    /// Deferred until after v1 (PRD 6.5). v1 makes no such member.
+    External,
+}
+text_enum!(MemberKind { Agent => "agent", Human => "human", External => "external" });
+
+/// The state of a member (PRD 8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MemberState {
+    Starting,
+    Idle,
+    Running,
+    /// M3.
+    NeedsApproval,
+    /// M2.
+    Compacting,
+    /// M2.
+    Held,
+    Error,
+    Stopped,
+}
+text_enum!(MemberState {
+    Starting => "starting",
+    Idle => "idle",
+    Running => "running",
+    NeedsApproval => "needs_approval",
+    Compacting => "compacting",
+    Held => "held",
+    Error => "error",
+    Stopped => "stopped",
+});
+
+/// The kind of a message (PRD 7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Message,
+    Task,
+    Result,
+    Question,
+    Fyi,
+    /// Only the core sends it. An agent cannot (PRD 9).
+    System,
+}
+text_enum!(MessageKind {
+    Message => "message",
+    Task => "task",
+    Result => "result",
+    Question => "question",
+    Fyi => "fyi",
+    System => "system",
+});
+
+/// The routing state of a message (PRD 7.2, PRD 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingState {
+    Addressed,
+    NeedsRouting,
+    /// M2.
+    Routed,
+    /// M2.
+    Dismissed,
+    StoredOnly,
+}
+text_enum!(RoutingState {
+    Addressed => "addressed",
+    NeedsRouting => "needs_routing",
+    Routed => "routed",
+    Dismissed => "dismissed",
+    StoredOnly => "stored_only",
+});
+
+/// The state of a delivery (PRD 7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Pending,
+    InTurn,
+    Done,
+    Failed,
+}
+text_enum!(DeliveryState {
+    Pending => "pending",
+    InTurn => "in_turn",
+    Done => "done",
+    Failed => "failed",
+});
+
+/// A normalized effort level (PRD 6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+text_enum!(Effort { Low => "low", Medium => "medium", High => "high", Max => "max" });
+
+/// A permission preset (PRD 6.4). M1 runs each agent on `FullAuto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionPreset {
+    Ask,
+    EditWorktree,
+    FullAuto,
+}
+text_enum!(PermissionPreset {
+    Ask => "ask",
+    EditWorktree => "edit_worktree",
+    FullAuto => "full_auto",
+});
+
+/// A launch environment. v1 has only `Native`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchEnv {
+    Native,
+}
+text_enum!(LaunchEnv { Native => "native" });
+
+/// The credential route of a session (PRD 5, "Agent process environment").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    Subscription,
+    ApiKey,
+}
+text_enum!(Route { Subscription => "subscription", ApiKey => "api_key" });
+
+/// How a session row started (PRD 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOrigin {
+    Started,
+    /// M2.
+    Adopted,
+    /// M2.
+    Restarted,
+}
+text_enum!(SessionOrigin {
+    Started => "started",
+    Adopted => "adopted",
+    Restarted => "restarted",
+});
+
+/// The kind of the error of a member in the state `error` (`docs/design.md`,
+/// section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MemberErrorKind {
+    LoginNeeded,
+    ProviderNotFound,
+    StartCheckFailed,
+    ProcessExited,
+    Other,
+}
+text_enum!(MemberErrorKind {
+    LoginNeeded => "login_needed",
+    ProviderNotFound => "provider_not_found",
+    StartCheckFailed => "start_check_failed",
+    ProcessExited => "process_exited",
+    Other => "other",
+});
+
+/// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and
+/// `drivers` re-exports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Completed,
+    Interrupted,
+    Failed,
+}
+text_enum!(StopReason {
+    Completed => "completed",
+    Interrupted => "interrupted",
+    Failed => "failed",
+});
+
+/// The credential state of a provider (PRD 5 (e)). The UI shows it, so it
+/// lives here and `drivers` re-exports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialState {
+    Subscription,
+    LoginNeeded,
+    ApiKey,
+    NoCredential,
+    Unknown,
+}
+text_enum!(CredentialState {
+    Subscription => "subscription",
+    LoginNeeded => "login_needed",
+    ApiKey => "api_key",
+    NoCredential => "no_credential",
+    Unknown => "unknown",
+});
+
+/// What started a turn: the column `turns.trigger` (PRD 10). M1 writes
+/// `Start` and `Delivery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTrigger {
+    Start,
+    Delivery,
+    Compact,
+    Handoff,
+    Human,
+}
+text_enum!(TurnTrigger {
+    Start => "start",
+    Delivery => "delivery",
+    Compact => "compact",
+    Handoff => "handoff",
+    Human => "human",
+});
+
+/// The state of a turn: the column `turns.state` (PRD 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnState {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+text_enum!(TurnState {
+    Running => "running",
+    Completed => "completed",
+    Interrupted => "interrupted",
+    Failed => "failed",
+});
+
+impl From<StopReason> for TurnState {
+    fn from(stop: StopReason) -> Self {
+        match stop {
+            StopReason::Completed => Self::Completed,
+            StopReason::Interrupted => Self::Interrupted,
+            StopReason::Failed => Self::Failed,
+        }
+    }
+}
+
+/// The type of a transcript row: the column `turn_events.type` (PRD 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEventKind {
+    Text,
+    ToolCall,
+    ToolResult,
+    Error,
+}
+text_enum!(TurnEventKind {
+    Text => "text",
+    ToolCall => "tool_call",
+    ToolResult => "tool_result",
+    Error => "error",
+});
+
+/// Why a child process row ended: the column `child_processes.end_reason`
+/// (`docs/design.md`, section 3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// The child exited on its own.
+    Exited,
+    /// The core stopped it.
+    Stopped,
+    /// The startup sweep found it from an earlier run.
+    Swept,
+}
+text_enum!(EndReason { Exited => "exited", Stopped => "stopped", Swept => "swept" });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks one enum: `as_str` equals the serde text, `FromStr` reads it
+    /// back, and an unknown text is an error.
+    fn check<T>(all: &[T])
+    where
+        T: Copy + PartialEq + fmt::Debug + fmt::Display + Serialize + FromStr<Err = ParseEnumError>,
+    {
+        assert!(!all.is_empty());
+        for value in all {
+            let text = value.to_string();
+            assert_eq!(
+                serde_json::to_value(value).unwrap(),
+                serde_json::json!(text)
+            );
+            assert_eq!(text.parse::<T>().unwrap(), *value);
+            assert!(
+                text.chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()),
+                "{text} is snake_case"
+            );
+        }
+        let error = "Not A Value".parse::<T>().unwrap_err();
+        assert_eq!(error.value, "Not A Value");
+    }
+
+    #[test]
+    fn as_str_serde_and_from_str_agree_for_each_enum() {
+        check(RoomState::ALL);
+        check(MemberKind::ALL);
+        check(MemberState::ALL);
+        check(MessageKind::ALL);
+        check(RoutingState::ALL);
+        check(DeliveryState::ALL);
+        check(Effort::ALL);
+        check(PermissionPreset::ALL);
+        check(LaunchEnv::ALL);
+        check(Route::ALL);
+        check(SessionOrigin::ALL);
+        check(MemberErrorKind::ALL);
+        check(StopReason::ALL);
+        check(CredentialState::ALL);
+        check(TurnTrigger::ALL);
+        check(TurnState::ALL);
+        check(TurnEventKind::ALL);
+        check(EndReason::ALL);
+    }
+
+    #[test]
+    fn the_texts_of_the_design_are_kept() {
+        // The schema comments of PRD 10 and the UI use these exact texts.
+        assert_eq!(DeliveryState::InTurn.as_str(), "in_turn");
+        assert_eq!(RoutingState::NeedsRouting.as_str(), "needs_routing");
+        assert_eq!(PermissionPreset::FullAuto.as_str(), "full_auto");
+        assert_eq!(MemberState::NeedsApproval.as_str(), "needs_approval");
+        assert_eq!(CredentialState::LoginNeeded.as_str(), "login_needed");
+    }
+}

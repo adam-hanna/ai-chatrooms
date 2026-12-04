@@ -1,0 +1,32 @@
+//! Shared types: IDs, enums, rows and the payload types of the UI boundary
+//! (`docs/design.md`, sections 2.1 and 8.1).
+//!
+//! This module holds data and no logic. It imports nothing from the crate, so
+//! that each other module can import it. It knows nothing about SQL, Tauri or a
+//! provider.
+
+mod enums;
+mod ids;
+mod rows;
+mod view;
+
+pub use enums::*;
+pub use ids::*;
+pub use rows::*;
+pub use view::*;
+
+/// The largest body of a message, in bytes (PRD 7.1).
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
+
+/// The number of times that a delivery can go back to `pending` before it is
+/// `failed` (PRD 7.4).
+pub const MAX_DELIVERY_ATTEMPTS: u32 = 3;
+
+/// The longest member name. A member name matches `[a-z0-9-]{1,24}`.
+pub const MAX_NAME_LEN: usize = 24;
+
+/// The name of the human member of each room.
+pub const HUMAN_MEMBER_NAME: &str = "human";
+
+/// The reserved name that means each agent of the room (PRD 9).
+pub const ALL_MEMBERS: &str = "all";

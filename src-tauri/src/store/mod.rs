@@ -1,9 +1,27 @@
 //! The store: one SQLite database in the data directory (PRD 5, "Components").
 //! `crate::data_dir` selects the directory.
 //!
-//! The database uses WAL mode, `synchronous = FULL` and foreign keys. The queries
-//! of the hub and of the supervisor will live in this module. The schema of
-//! PRD 10 comes in later migrations.
+//! The database uses WAL mode, `synchronous = FULL` and foreign keys. This
+//! module is the only module that holds SQL. `0002_m1_core.sql` creates the
+//! M1 schema of PRD 10 (`docs/design.md`, section 3.1).
+//!
+//! # The store API
+//!
+//! `docs/design.md`, section 3.3. Each method is one transaction on the write
+//! pool, or one read on the read pool.
+//!
+//! - `read.rs`: the reads of [`Store`]. Any task can call them.
+//! - `hub.rs`: [`HubWriter`], each write to `rooms`, `members`, `messages`
+//!   and `deliveries`. [`Store::take_hub_writer`] gives it one time. Only the
+//!   hub task holds it.
+//! - `supervisor.rs`: [`SupervisorStore`], the writes to `sessions`, `turns`
+//!   and `turn_events`.
+//! - `process.rs`: [`ProcessLog`], the writes to `child_processes` and the
+//!   heartbeat.
+//!
+//! Wave 0 (#56) declares each type and signature. Each body returns
+//! [`StoreError::NotImplemented`]. Issue #57 writes the bodies. The variant
+//! stays, and after #57 no method returns it.
 //!
 //! # Writes and reads
 //!
@@ -44,6 +62,8 @@
 //! The tests in this module check the names and versions of the migration files.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -51,6 +71,44 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::error::Result;
+
+pub mod hub;
+pub mod process;
+mod read;
+pub mod supervisor;
+
+pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
+pub use process::{ChildRow, ProcessLog};
+pub use supervisor::{NewTurn, SessionRow, SupervisorStore, TurnEventRow, TurnRow, TurnUsage};
+
+/// The result of a store method.
+pub type StoreResult<T> = std::result::Result<T, StoreError>;
+
+/// An error of the store (`docs/design.md`, section 7). The caller gets it. A
+/// failed write changes nothing: each method is one transaction.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// SQLite failed.
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+    /// A row that the call needs does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// A unique constraint failed, for example a second room with one name.
+    #[error("conflict: {0}")]
+    Conflict(String),
+    /// [`Store::take_hub_writer`] was already called on this store.
+    #[error("the hub writer is already taken")]
+    HubWriterTaken,
+    /// A row holds a value that the code cannot read.
+    #[error("the database holds a value that is not valid: {0}")]
+    Corrupt(String),
+    /// The body of the method is not written. The stubs of wave 0 (#56)
+    /// return it. The variant is permanent, so that issue #57 finishes in the
+    /// files that it owns: after #57 no method returns it.
+    #[error("the store method is not implemented")]
+    NotImplemented,
+}
 
 /// The name of the database file in the data directory.
 pub const DATABASE_FILE: &str = "ai-chatrooms.db";
@@ -64,11 +122,13 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The maximum number of read-only connections.
 const MAX_READERS: u32 = 4;
 
-/// A handle to the database. Clones share the connection pools.
+/// A handle to the database. Clones share the connection pools and the flag of
+/// the hub writer.
 #[derive(Debug, Clone)]
 pub struct Store {
     writer: SqlitePool,
     reader: SqlitePool,
+    hub_writer_taken: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -109,7 +169,33 @@ impl Store {
             .connect_with(options.read_only(true))
             .await?;
 
-        Ok(Self { writer, reader })
+        Ok(Self {
+            writer,
+            reader,
+            hub_writer_taken: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Returns the one [`HubWriter`] of this store. Only the hub task holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::HubWriterTaken`] on each call after the first.
+    pub fn take_hub_writer(&self) -> StoreResult<HubWriter> {
+        if self.hub_writer_taken.swap(true, Ordering::SeqCst) {
+            return Err(StoreError::HubWriterTaken);
+        }
+        Ok(HubWriter::new(self.writer.clone(), self.reader.clone()))
+    }
+
+    /// Returns the writer of the supervisor tables.
+    pub fn supervisor(&self) -> SupervisorStore {
+        SupervisorStore::new(self.writer.clone(), self.reader.clone())
+    }
+
+    /// Returns the writer of `child_processes` and of the heartbeat.
+    pub fn process_log(&self) -> ProcessLog {
+        ProcessLog::new(self.writer.clone(), self.reader.clone())
     }
 
     /// Returns the version of the last migration that is applied, or 0 when no
@@ -369,6 +455,182 @@ mod tests {
                 migration.version
             );
         }
+    }
+
+    /// The columns of a table, in order.
+    async fn columns(store: &Store, table: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+            .bind(table)
+            .fetch_all(&store.reader)
+            .await
+            .unwrap()
+    }
+
+    /// The M1 tables with each column of PRD 10 and of docs/design.md,
+    /// section 3.1.
+    const M1_SCHEMA: &[(&str, &[&str])] = &[
+        (
+            "rooms",
+            &[
+                "id",
+                "name",
+                "brief",
+                "repo_path",
+                "base_branch",
+                "state",
+                "settings_json",
+                "next_seq",
+                "created_at",
+            ],
+        ),
+        (
+            "members",
+            &[
+                "id",
+                "room_id",
+                "name",
+                "kind",
+                "role",
+                "is_moderator",
+                "provider",
+                "model",
+                "effort",
+                "prompt",
+                "permission_preset",
+                "launch_env",
+                "cwd",
+                "worktree_path",
+                "branch",
+                "context_policy",
+                "compact_threshold",
+                "state",
+                "status_json",
+                "token_hash",
+                "card_reinject_due",
+                "joined_seq",
+                "removed_at",
+            ],
+        ),
+        (
+            "sessions",
+            &[
+                "id",
+                "member_id",
+                "vendor_session_id",
+                "origin",
+                "route",
+                "handoff_note",
+                "started_at",
+                "ended_at",
+            ],
+        ),
+        (
+            "messages",
+            &[
+                "room_id",
+                "seq",
+                "from_member",
+                "to_json",
+                "kind",
+                "body",
+                "reply_to",
+                "depth",
+                "urgent",
+                "routing_state",
+                "sent_in_turn",
+                "created_at",
+            ],
+        ),
+        (
+            "deliveries",
+            &[
+                "room_id",
+                "seq",
+                "recipient",
+                "state",
+                "needs_routing",
+                "routed_by",
+                "route_note",
+                "attempts",
+                "input_id",
+                "turn_id",
+            ],
+        ),
+        (
+            "turns",
+            &[
+                "id",
+                "member_id",
+                "session_id",
+                "trigger",
+                "state",
+                "input",
+                "context_tokens",
+                "context_window",
+                "input_tokens",
+                "output_tokens",
+                "started_at",
+                "ended_at",
+            ],
+        ),
+        ("turn_events", &["turn_id", "idx", "type", "payload_json"]),
+        (
+            "child_processes",
+            &[
+                "id",
+                "owner",
+                "marker",
+                "pid",
+                "pgid",
+                "started_at_us",
+                "executable",
+                "descendants_json",
+                "recorded_at",
+                "ended_at",
+                "end_reason",
+            ],
+        ),
+    ];
+
+    #[tokio::test]
+    async fn the_m1_migration_creates_each_table_and_column_of_the_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        for (table, expected) in M1_SCHEMA {
+            assert!(table_exists(&store, table).await, "table {table} exists");
+            assert_eq!(
+                &columns(&store, table).await,
+                expected,
+                "the columns of {table}"
+            );
+        }
+        // The tables of M2 and M3 wait.
+        for table in ["routing_decisions", "room_events", "templates", "approvals"] {
+            assert!(!table_exists(&store, table).await, "table {table} waits");
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn take_hub_writer_succeeds_one_time_for_all_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let clone = store.clone();
+        assert!(store.take_hub_writer().is_ok());
+        assert!(matches!(
+            store.take_hub_writer(),
+            Err(StoreError::HubWriterTaken)
+        ));
+        assert!(matches!(
+            clone.take_hub_writer(),
+            Err(StoreError::HubWriterTaken)
+        ));
+        // A store that opens the file again has its own writer: the property
+        // test of the hub opens the file again after a simulated crash.
+        let again = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        assert!(again.take_hub_writer().is_ok());
+        again.close().await;
+        store.close().await;
     }
 
     #[test]
