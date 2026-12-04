@@ -554,13 +554,13 @@ pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                  events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
 ```
 
-The hub task owns the `HubWriter` and a small cache (rooms, members by name, the depths of the open inputs of each member). `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
+The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it answers, emits and wakes with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
 
 1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
 2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
 3. Compute `depth`: 0 for the human. For an agent: 1 plus the highest depth of the messages that its deliveries in `in_turn` carry. With no such delivery, 1. M1 leaves `sent_in_turn` empty: the hub does not know the turn ID while the turn runs, and nothing in M1 reads the column.
 4. `append_message`: the message and its deliveries, in one transaction.
-5. Answer the caller. Emit `UiEvent::MessageAppended` and `UiEvent::MemberChanged` for each recipient (the pending count). Call `link.wake` for each recipient.
+5. Emit `UiEvent::MessageAppended` and `UiEvent::MemberChanged` for each recipient (the pending count). Call `link.wake` for each recipient. Then answer the caller. Each command does its effects before its answer, so a caller that has the answer knows that the events and the signals of its command are out.
 
 Step 4 comes before step 5. This is the rule "a message is committed before any delivery for it is attempted".
 
@@ -593,7 +593,9 @@ Rules that the PRD does not give:
 - A sender that is removed or is not in the room gets `MemberNotFound`. The human can send the kind `system`. Only an agent gets `KindNotAllowed`.
 - A room name has no space at its start or end, no control character, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty.
 
-`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake`.
+`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor`.
+
+`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. When the caller of a claim dropped its reply, nobody knows the input, so the hub returns the claimed deliveries to `pending` with no attempt counted. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
 
 ### 4.2 Supervisor (`supervisor/mod.rs`)
 
@@ -723,7 +725,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 
 1. The UI calls `post_message` with `to: ["impl"]`. The command sends `HubCommand::Post { origin: Human }`.
 2. The hub checks, routes (rule 3), and commits message #1 with one `pending` delivery for `impl`.
-3. The hub answers `{seq: 1}`, emits `MessageAppended`, and calls `link.wake(impl)`.
+3. The hub emits `MessageAppended`, calls `link.wake(impl)`, and answers `{seq: 1}`.
 4. The actor of `impl` is `idle`. It makes an `InputId` and sends `ClaimDeliveries`.
 5. The hub sets the delivery to `in_turn` with that input and answers with the `TurnBatch`.
 6. The actor sets the status `running`, builds the turn input and calls `driver.prompt`.
@@ -981,7 +983,7 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
 | `InvalidArguments` (control character in the body) | `invalid arguments: the body has the control character U+001B at byte 0; remove it` |
-| `KindNotAllowed` | `an agent cannot send the kind system` |
+| `KindNotAllowed` | `only the app can send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
 
@@ -1151,7 +1153,8 @@ type NewRoom  = { name: string; brief: string; repoPath: string; agents: NewAgen
 type NewAgent = { name: string; role: string; provider: string;
                   model: string | null; effort: Effort | null; prompt: string };
 type MessageDraft = { to: string[]; body: string; kind: MessageKind | null; replyTo: number | null };
-type PostReceipt  = { seq: number; deliveredTo: string[] };                     // member names
+type PostReceipt  = { seq: number; deliveredTo: string[];                       // member names
+                      toHuman: boolean };                                         // `to` names the human
 
 type ActivityEvent = { roomId: string; memberId: string; turnId: string | null;
                        kind: ActivityKind;   // "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error"
