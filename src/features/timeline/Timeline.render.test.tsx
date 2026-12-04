@@ -3,20 +3,24 @@
 // renders. A new message, or a change of a member, must render only the rows
 // that change.
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import type { JSX } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
 import { HUMAN, member, message } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
-import { PAGE_SIZE, Timeline } from "./Timeline";
+import { PAGE_SIZE, TIMELINE_ERROR_TEXT, Timeline } from "./Timeline";
 
-const counter = vi.hoisted(() => ({ renders: [] as string[] }));
+const counter = vi.hoisted(() => ({ renders: [] as string[], throwFor: null as string | null }));
 
-vi.mock("../markdown/Markdown", () => ({
+vi.mock("../markdown/Markdown", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../markdown/Markdown")>()),
   Markdown: function CountingMarkdown(props: { body: string }): JSX.Element {
     counter.renders.push(props.body);
+    if (props.body === counter.throwFor) {
+      throw new Error("render failed");
+    }
     return <p>{props.body}</p>;
   },
 }));
@@ -25,6 +29,7 @@ failOnConsoleErrors();
 
 beforeEach(() => {
   counter.renders = [];
+  counter.throwFor = null;
 });
 
 afterEach(() => {
@@ -91,4 +96,29 @@ test("a failed delivery renders the row of that message only", () => {
   expect(view.container.querySelector('[data-seq="7"] .timeline-failed')?.textContent).toBe(
     "not delivered to human",
   );
+});
+
+test("an error outside a body costs the timeline view, not the room: the messages show as plain text", () => {
+  counter.throwFor = "message 2";
+  const caught: unknown[] = [];
+  const view = render(
+    <div>
+      <Timeline messages={list(3)} members={byId([HUMAN, IMPL, REVIEWER])} />
+      <p>composer</p>
+    </div>,
+    { onCaughtError: (error) => caught.push(error) },
+  );
+  expect(caught).toHaveLength(1);
+  expect(view.getByRole("alert").textContent).toContain(TIMELINE_ERROR_TEXT);
+  const bodies = [...view.container.querySelectorAll("pre.md-plain")].map(
+    (item) => item.textContent,
+  );
+  expect(bodies).toEqual(["message 1", "message 2", "message 3"]);
+  expect(view.container.querySelectorAll(".timeline-sender")[1]?.textContent).toBe("reviewer");
+  expect(view.getByText("composer")).not.toBeNull();
+  // "Show the timeline again" renders the timeline again.
+  counter.throwFor = null;
+  fireEvent.click(view.getByRole("button", { name: "Show the timeline again" }));
+  expect(view.container.querySelectorAll("article")).toHaveLength(3);
+  expect(view.queryByRole("alert")).toBeNull();
 });

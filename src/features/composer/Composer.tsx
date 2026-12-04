@@ -3,6 +3,7 @@ import {
   type JSX,
   type KeyboardEvent,
   type SyntheticEvent,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -17,7 +18,9 @@ import { isRemoved } from "../../state/members";
 import {
   ALL_MENTION,
   completeMention,
+  likelyMeant,
   type MentionQuery,
+  type Mentions,
   mentionAt,
   parseMentions,
   suggestions,
@@ -42,21 +45,36 @@ function isHumanKind(value: string): value is HumanKind {
   return Object.hasOwn(HUMAN_KIND_LABELS, value);
 }
 
-/** The most unknown names that the error lists. */
+/** The most unknown names that the composer lists. */
 const MAX_LISTED_UNKNOWN = 5;
+
+/**
+ * The time after which a send that has no answer stops to lock the composer.
+ * The human can then change the text or send it again.
+ */
+export const SEND_TIME_LIMIT_MS = 30_000;
+
+export const SEND_TIMEOUT_TEXT =
+  "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline before you send it again.";
 
 /**
  * The composer (PRD 4 F4, PRD 11.3).
  *
  * `members` holds each member of the room that is not removed, also the
  * human, in the order of the snapshot. The human can send to each other
- * member and to `@all`. The recipients are the `@names` in the text. M1 has
- * no moderator, so a message needs a recipient.
+ * member and to `@all`. The recipients are the `@names` in the text that the
+ * timeline shows outside code (`mentions.ts`). The "To" line below the text
+ * box always shows the recipients that a send gives. M1 has no moderator, so
+ * a message needs a recipient. An `fyi` needs none: the hub stores it and
+ * gives it to no agent (PRD 7.2 rule 2). A token that is not a member name
+ * never blocks a send. It shows in the "To" line as not a recipient, with a
+ * warning when it is probably a wrong spelling of a name.
  *
  * `onSend` gets `to` as member names (design 8.1), the kind, and
  * `replyTo: null`. It rejects with a `CoreError`: the message shows below the
  * text box, and the text stays. `disabled` is `true` when the room does not
- * take messages: the human can still write, but cannot send.
+ * take messages: the human can still write, but cannot send. A send with no
+ * answer after `SEND_TIME_LIMIT_MS` stops to lock the composer.
  *
  * Keys: Enter sends, Shift+Enter adds a line. Enter that ends an input method
  * composition does not send. When the list of names is open, the arrow keys
@@ -78,6 +96,8 @@ export function Composer(props: {
     list: `${id}-names`,
     keys: `${id}-keys`,
     names: `${id}-unknown`,
+    to: `${id}-to`,
+    notice: `${id}-notice`,
     hint: `${id}-hint`,
     error: `${id}-error`,
     option: (index: number) => `${id}-name-${index}`,
@@ -88,11 +108,16 @@ export function Composer(props: {
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
   const [active, setActive] = useState(0);
   // The `@` whose list the human closed with Escape.
   const [closedAt, setClosedAt] = useState<number | null>(null);
   const textBox = useRef<HTMLTextAreaElement>(null);
   const inFlight = useRef(false);
+  // The number of the newest send. An answer of an older send changes nothing.
+  const sendNumber = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const textNow = useRef("");
   const composing = useRef(false);
   const nextCaret = useRef<number | null>(null);
 
@@ -120,9 +145,23 @@ export function Composer(props: {
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
 
   const empty = text.trim().length === 0;
+  const stored = kind === "fyi";
   const noRecipient = mentions.recipients.length === 0;
-  const hasUnknown = mentions.unknown.length > 0;
-  const canSend = !disabled && !sending && !empty && !noRecipient && !hasUnknown;
+  const canSend = !disabled && !sending && !empty && (stored || !noRecipient);
+
+  useEffect(() => {
+    textNow.current = text;
+  }, [text]);
+
+  // No timer outlives the composer.
+  useEffect(
+    () => () => {
+      if (timer.current !== null) {
+        clearTimeout(timer.current);
+      }
+    },
+    [],
+  );
 
   // Put the caret after a completed name.
   useLayoutEffect(() => {
@@ -138,6 +177,7 @@ export function Composer(props: {
   }
 
   function onChange(event: ChangeEvent<HTMLTextAreaElement>): void {
+    textNow.current = event.target.value;
     setText(event.target.value);
     setCaret(event.target.selectionStart);
     setActive(0);
@@ -157,23 +197,57 @@ export function Composer(props: {
     if (inFlight.current || !canSend) {
       return;
     }
+    sendNumber.current += 1;
+    const number = sendNumber.current;
+    const current = () => sendNumber.current === number;
     inFlight.current = true;
     setSending(true);
     setError(null);
+    setTimedOut(false);
+    // The recipients are the ones that the "To" line shows now.
     const draft: MessageDraft = { to: mentions.recipients, body: text, kind, replyTo: null };
+    let late = false;
+    timer.current = setTimeout(() => {
+      if (current()) {
+        late = true;
+        inFlight.current = false;
+        setSending(false);
+        setTimedOut(true);
+        textBox.current?.focus();
+      }
+    }, SEND_TIME_LIMIT_MS);
     try {
       await onSend(draft);
-      setText("");
-      setCaret(0);
-      setKind("message");
-      setClosedAt(null);
+      if (current() && textNow.current === draft.body) {
+        // After the time limit, the human can have changed the text. Then
+        // the text stays.
+        textNow.current = "";
+        setText("");
+        setCaret(0);
+        setKind("message");
+        setClosedAt(null);
+      }
+      if (current()) {
+        setTimedOut(false);
+      }
     } catch (reason) {
-      // Show the text of the core. Decide on nothing in it.
-      setError(toCoreError(reason).message);
+      if (current()) {
+        // Show the text of the core. Decide on nothing in it.
+        setError(toCoreError(reason).message);
+        setTimedOut(false);
+      }
     } finally {
-      inFlight.current = false;
-      setSending(false);
-      textBox.current?.focus();
+      if (current()) {
+        if (timer.current !== null) {
+          clearTimeout(timer.current);
+          timer.current = null;
+        }
+        inFlight.current = false;
+        setSending(false);
+        if (!late) {
+          textBox.current?.focus();
+        }
+      }
     }
   }
 
@@ -218,16 +292,15 @@ export function Composer(props: {
     }
   }
 
-  const unknownText = hasUnknown ? unknownNamesText(mentions.unknown) : null;
-  let hint: string | null = null;
-  if (disabled) {
-    hint = "The room is not running. You cannot send messages now.";
-  } else if (noRecipient && !hasUnknown) {
-    hint = "Name at least one agent with @, or use @all. This room has no moderator.";
-  }
+  const route = routeText(mentions, stored);
+  const warning = typoWarning(mentions.unknown, names);
+  const others = otherTokensText(mentions.unknown, names);
+  const hint = disabled ? "The room is not running. You cannot send messages now." : null;
   const describedBy = [
     error === null ? null : ids.error,
-    unknownText === null ? null : ids.names,
+    timedOut ? ids.notice : null,
+    ids.to,
+    warning === null ? null : ids.names,
     hint === null ? null : ids.hint,
     ids.keys,
   ]
@@ -256,7 +329,7 @@ export function Composer(props: {
           readOnly={sending}
           placeholder="Write a message. Name an agent with @."
           aria-describedby={describedBy}
-          aria-invalid={error !== null || hasUnknown}
+          aria-invalid={error !== null}
           aria-autocomplete="list"
           aria-controls={listOpen ? ids.list : undefined}
           aria-activedescendant={listOpen ? ids.option(activeIndex) : undefined}
@@ -312,9 +385,21 @@ export function Composer(props: {
           {error}
         </p>
       )}
-      {unknownText !== null && (
+      {timedOut && (
+        <p id={ids.notice} className="field-error" role="alert">
+          {SEND_TIMEOUT_TEXT}
+        </p>
+      )}
+      <p
+        id={ids.to}
+        className={noRecipient && !stored ? "composer-to composer-to-none" : "composer-to"}
+      >
+        {route}
+        {others !== null && <span className="composer-others"> {others}</span>}
+      </p>
+      {warning !== null && (
         <p id={ids.names} className="field-error">
-          {unknownText}
+          {warning}
         </p>
       )}
       {hint !== null && (
@@ -346,7 +431,13 @@ export function Composer(props: {
         <p id={ids.keys} className="hint composer-keys">
           Enter sends. Shift+Enter adds a line.
         </p>
-        <button type="submit" className="primary" disabled={!canSend} aria-busy={sending}>
+        <button
+          type="submit"
+          className="primary"
+          disabled={!canSend}
+          aria-busy={sending}
+          aria-describedby={ids.to}
+        >
           {sending ? "Sending…" : "Send"}
         </button>
       </div>
@@ -354,13 +445,47 @@ export function Composer(props: {
   );
 }
 
-function unknownNamesText(unknown: readonly string[]): string {
-  const listed = unknown
+/** The "To" line: who gets the message. */
+export function routeText(mentions: Mentions, stored: boolean): string {
+  const { recipients } = mentions;
+  if (stored) {
+    const named = recipients.length === 0 ? "" : ` Named: ${namesText(recipients)}.`;
+    return `To: nobody. An FYI is stored only: no agent gets it.${named}`;
+  }
+  if (recipients.length === 0) {
+    return "To: nobody. Name an agent with @, or use @all. This room has no moderator.";
+  }
+  return `To: ${namesText(recipients)}.`;
+}
+
+function namesText(recipients: readonly string[]): string {
+  return recipients.includes(ALL_MENTION) ? "all agents" : recipients.join(", ");
+}
+
+/** A warning for each unknown token that is probably a wrong spelling of a name. */
+function typoWarning(unknown: readonly string[], names: readonly string[]): string | null {
+  const typos = unknown
+    .map((token) => ({ token, name: likelyMeant(token, names) }))
+    .filter((item): item is { token: string; name: string } => item.name !== null)
+    .slice(0, MAX_LISTED_UNKNOWN);
+  if (typos.length === 0) {
+    return null;
+  }
+  const items = typos.map(({ token, name }) => `@${token} (did you mean @${name}?)`).join(", ");
+  return `Not a member, so not a recipient: ${items}.`;
+}
+
+/** The unknown tokens that are not probably a name: listed only. */
+function otherTokensText(unknown: readonly string[], names: readonly string[]): string | null {
+  const others = unknown.filter((token) => likelyMeant(token, names) === null);
+  if (others.length === 0) {
+    return null;
+  }
+  const listed = others
     .slice(0, MAX_LISTED_UNKNOWN)
-    .map((name) => `@${name}`)
+    .map((token) => `@${token}`)
     .join(", ");
   const more =
-    unknown.length > MAX_LISTED_UNKNOWN ? ` and ${unknown.length - MAX_LISTED_UNKNOWN} more` : "";
-  const subject = unknown.length === 1 ? "is not a member" : "are not members";
-  return `${listed}${more} ${subject} of this room. Name an agent or @all, or put the text in backticks.`;
+    others.length > MAX_LISTED_UNKNOWN ? ` and ${others.length - MAX_LISTED_UNKNOWN} more` : "";
+  return `Not members, so not recipients: ${listed}${more}.`;
 }

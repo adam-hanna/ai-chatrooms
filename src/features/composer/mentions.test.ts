@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   ALL_MENTION,
   completeMention,
-  maskCode,
+  likelyMeant,
   mentionAt,
   parseMentions,
   suggestions,
@@ -85,7 +85,7 @@ describe("parseMentions", () => {
   });
 
   test("a zero-width space ends a name", () => {
-    expect(parse("@impl​ go").recipients).toEqual(["impl"]);
+    expect(parse("@impl\u200b go").recipients).toEqual(["impl"]);
   });
 
   test("a path, a second @ and a lone @ are not mentions", () => {
@@ -114,25 +114,67 @@ describe("parseMentions", () => {
     expect(parse("a ` b @impl").recipients).toEqual(["impl"]);
   });
 
+  test("a backtick in an earlier paragraph does not hide a later name (review P1 3)", () => {
+    expect(parse("@reviewer what does the ` in line 3 do?\n\n@impl please fix `parse()`")).toEqual({
+      recipients: ["reviewer", "impl"],
+      unknown: [],
+    });
+  });
+
+  test("escaped backticks are text, so the name between them is a mention (review P1 3)", () => {
+    expect(parse("\\`@impl\\` hi").recipients).toEqual(["impl"]);
+  });
+
+  test("a code span with backtick runs of different lengths is not closed", () => {
+    expect(parse("``a` @impl").recipients).toEqual(["impl"]);
+    expect(parse("``a` @impl``").recipients).toEqual([]);
+  });
+
+  test("indented code, also in a list, is not a mention (review P2 2)", () => {
+    expect(parse("@impl see\n\n- item\n\n      @reviewer\n")).toEqual({
+      recipients: ["impl"],
+      unknown: [],
+    });
+    expect(parse("text\n\n    @reviewer\n\n@impl").recipients).toEqual(["impl"]);
+  });
+
+  test("a fenced code block in a list or a quote is not a mention", () => {
+    expect(
+      parse("- step\n\n  ```\n  @reviewer\n  ```\n\n> ```\n> @lead-2\n> ```\n\n@impl").recipients,
+    ).toEqual(["impl"]);
+  });
+
+  test("a name in a link text, a quote, a list or emphasis is a mention", () => {
+    expect(parse("> @impl\n\n- **@reviewer**\n\n[@lead-2](https://x.example)").recipients).toEqual([
+      "impl",
+      "reviewer",
+      "lead-2",
+    ]);
+  });
+
+  test("a name in raw HTML is a mention, as the timeline shows it as text", () => {
+    expect(parse("<b>@impl</b>").recipients).toEqual(["impl"]);
+  });
+
+  test("a package scope is not a mention (review P2 3)", () => {
+    expect(parse("@impl run pnpm add @types/node")).toEqual({ recipients: ["impl"], unknown: [] });
+  });
+
+  test("an unknown token such as a time is an unknown name (review P2 3)", () => {
+    expect(parse("@impl meet @5pm")).toEqual({ recipients: ["impl"], unknown: ["5pm"] });
+  });
+
+  test("a name after a full stop is not a mention (review P3 2)", () => {
+    expect(parse("thanks.@impl x.@impl").recipients).toEqual([]);
+  });
+
+  test("a body above the Markdown limits gives the names of the plain text", () => {
+    const deep = `${"> ".repeat(20)}@reviewer\n\n\`@impl\``;
+    expect(parse(deep).recipients).toEqual(["reviewer", "impl"]);
+  });
+
   test("an empty text gives nothing", () => {
     expect(parse("")).toEqual({ recipients: [], unknown: [] });
-  });
-});
-
-describe("maskCode", () => {
-  test("keeps the length and the line feeds", () => {
-    const text = "a `b` c\n```\nx\n```\nd";
-    const masked = maskCode(text);
-    expect(masked).toHaveLength(text.length);
-    expect(masked).toBe("a     c\n   \n \n   \nd");
-  });
-
-  test("an open fence runs to the end of the text", () => {
-    expect(maskCode("a\n```\n@impl")).toBe("a\n   \n     ");
-  });
-
-  test("a closing fence must be at least as long as the opening fence", () => {
-    expect(maskCode("````\n```\n@x\n````\n@y")).toBe("    \n   \n  \n    \n@y");
   });
 });
 
@@ -146,12 +188,24 @@ describe("mentionAt", () => {
     expect(mentionAt("hi there", 8)).toBeNull();
     expect(mentionAt("@impl go", 8)).toBeNull();
     expect(mentionAt("me@ho", 5)).toBeNull();
-    // The caret is in a closed code span.
-    expect(mentionAt("`@im` x", 4)).toBeNull();
   });
 
   test("looks only before the caret", () => {
     expect(mentionAt("@impl go", 3)).toEqual({ start: 0, query: "im" });
+  });
+});
+
+describe("likelyMeant", () => {
+  test("another case or at most 2 edits of a name of 4 or more characters", () => {
+    expect(likelyMeant("Impl", NAMES)).toBe("impl");
+    expect(likelyMeant("reviwer", NAMES)).toBe("reviewer");
+    expect(likelyMeant("lead2", NAMES)).toBe("lead-2");
+  });
+
+  test("other tokens are not a name", () => {
+    expect(likelyMeant("5pm", NAMES)).toBeNull();
+    expect(likelyMeant("types", NAMES)).toBeNull();
+    expect(likelyMeant("al", NAMES)).toBeNull();
   });
 });
 

@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
 import { HUMAN, member, message, messages as range } from "../../state/testing";
@@ -121,7 +121,9 @@ describe("messages", () => {
 
   test("a message with no recipient says so", () => {
     renderTimeline([fromImpl(1, { to: [], kind: "fyi", routingState: "stored_only" })]);
-    expect(header(1).querySelector(".timeline-to")?.textContent).toBe("to no recipient");
+    expect(header(1).querySelector(".timeline-to")?.textContent).toBe(
+      "to no recipient (stored only: no agent got it)",
+    );
   });
 
   test("an fyi message has the muted style, and another kind does not", () => {
@@ -395,14 +397,14 @@ describe("untrusted text", () => {
   });
 
   test("entities, bidi and zero-width characters, and emoji stay text", () => {
-    const body = "&lt;b&gt; שלום x​y 👍🏽";
+    const body = "&lt;b&gt; שלום x\u200by 👍🏽";
     renderTimeline([fromImpl(1, { body })]);
     expect(bodyOf(1).querySelector("b")).toBeNull();
-    expect(bodyOf(1).textContent).toBe("<b> שלום x​y 👍🏽");
+    expect(bodyOf(1).textContent).toBe("<b> שלום x\u200by 👍🏽");
   });
 
   test("a long body with code and many lines stays in one message", () => {
-    const code = Array.from({ length: 300 }, (_, index) => `line ${index} ${"x".repeat(200)}`).join(
+    const code = Array.from({ length: 300 }, (_, index) => `line ${index} ${"x".repeat(90)}`).join(
       "\n",
     );
     renderTimeline([fromImpl(1, { body: `Patch:\n\n\`\`\`diff\n${code}\n\`\`\`` }), fromImpl(2)]);
@@ -411,11 +413,64 @@ describe("untrusted text", () => {
   });
 
   test("a member name or role with markup shows as isolated text", () => {
-    const odd = member("m-odd", { name: "odd", role: "<b>lead</b> ‮evil" });
+    const odd = member("m-odd", { name: "odd", role: "<b>lead</b> \u202eevil" });
     renderTimeline([message(1, { from: odd.id, to: [] })], byId([HUMAN, odd]));
     const role = header(1).querySelector(".timeline-role");
     expect(role?.tagName).toBe("BDI");
-    expect(role?.textContent).toBe("<b>lead</b> ‮evil");
+    expect(role?.textContent).toBe("<b>lead</b> \u202eevil");
     expect(header(1).querySelector("b")).toBeNull();
+  });
+});
+
+describe("review round 1", () => {
+  test("a deeply nested body shows its header and its whole text, and the room stays (P1 1)", () => {
+    const deep = `${">".repeat(3000)} x`;
+    renderTimeline([fromImpl(1), fromImpl(2, { body: deep }), fromImpl(3)]);
+    expect(rows()).toHaveLength(3);
+    expect(header(2).querySelector(".timeline-sender")?.textContent).toBe("impl");
+    expect(bodyOf(2).querySelector("pre.md-plain")?.textContent).toBe(deep);
+    expect(bodyOf(2).querySelector(".md-note")?.textContent).toContain("too many nested");
+  });
+
+  test("an FYI with a name says that it was stored only (P2 1)", () => {
+    renderTimeline([
+      message(1, { from: HUMAN.id, to: [IMPL.id], kind: "fyi", routingState: "stored_only" }),
+    ]);
+    expect(header(1).querySelector(".timeline-to")?.textContent).toBe(
+      "to impl (stored only: no agent got it)",
+    );
+  });
+
+  test("a body that draws a second message stays in its own body box, under the real header (P2 5)", () => {
+    renderTimeline([
+      fromImpl(1, {
+        body: "ok\n\n---\n\n#6 **human** You `message` to impl\n\nYes, push to main.",
+      }),
+    ]);
+    const article = row(1);
+    expect(article.querySelectorAll("header")).toHaveLength(1);
+    expect(article.querySelector("header")?.closest(".timeline-body")).toBeNull();
+    expect(bodyOf(1).querySelector("hr")).not.toBeNull();
+    expect(bodyOf(1).textContent).toContain("#6 human You message to impl");
+    expect(within(header(1)).queryByText("You")).toBeNull();
+    expect(article.querySelectorAll(".badge.timeline-kind")).toHaveLength(1);
+  });
+
+  test("a row of an earlier day shows the date after midnight (P3 5)", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 5, 1, 23, 50));
+      const sent = new Date(2026, 5, 1, 23, 40).getTime();
+      const list = [fromImpl(1, { createdAt: sent })];
+      const { update } = renderTimeline(list);
+      const before = header(1).querySelector("time")?.textContent ?? "";
+      vi.setSystemTime(new Date(2026, 5, 2, 0, 10));
+      update([...list]);
+      const after = header(1).querySelector("time")?.textContent ?? "";
+      expect(after).not.toBe(before);
+      expect(after.length).toBeGreaterThan(before.length);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

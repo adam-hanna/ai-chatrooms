@@ -1,6 +1,7 @@
-import { type JSX, memo, type ReactNode } from "react";
+import { Component, type ErrorInfo, type JSX, memo, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import type { PlainReason } from "./limits";
+import { addressFromText, bodyForm, pipelineOptions, plainText } from "./pipeline";
 import "./markdown.css";
 
 /**
@@ -9,79 +10,90 @@ import "./markdown.css";
  * The body comes from an agent or from the human, and an agent can pass on a
  * hostile text. The rules:
  *
- * - Raw HTML does not become an element. It shows as text, so that the human
- *   sees the same text as the agents (an HTML comment cannot hide words from
- *   the human).
- * - Only the elements in `ALLOWED` are made. An element that is not in the
- *   list gives its content only.
+ * - The human sees each character that the agents read. Raw HTML shows as
+ *   text (an HTML comment cannot hide words). A link reference definition, a
+ *   footnote and the info text of a code fence show as their source text. A
+ *   link and an image show their address and title as text. A character
+ *   that an entity makes and that can hide or reorder text shows as
+ *   `[U+XXXX]` (`visible.ts`).
+ * - Only the elements in `ALLOWED` (`pipeline.ts`) are made. An element that
+ *   is not in the list gives its content only.
  * - Each element gets no attribute from the Markdown: no `id`, no `class`, no
  *   `style`, no `href` and no `src`. The components below make each element
  *   with fixed attributes.
- * - A link does not navigate the window. It shows its text and its address as
- *   text. An image is not loaded. It shows its alternative text and its
- *   address as text.
+ * - A link does not navigate the window. An image is not loaded.
  * - Each block has `dir="auto"`, so that a right-to-left paragraph does not
  *   change the direction of the text around it.
+ * - A body above the limits of `limits.ts` (deep nesting, much markup, too
+ *   long) shows as plain text with a note. The parser is then not used.
+ * - An error boundary keeps a render error in this body: the body then shows
+ *   as plain text, and the rest of the timeline stays.
  *
  * The component is `memo`: it parses a body again only when the body changes.
  */
 export const Markdown = memo(function Markdown(props: { body: string }): JSX.Element {
+  const form = bodyForm(props.body);
   return (
     <div className="md">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        allowedElements={ALLOWED}
-        unwrapDisallowed={true}
-        skipHtml={false}
-        urlTransform={keepAddress}
-        components={COMPONENTS}
-      >
-        {props.body}
-      </ReactMarkdown>
+      {form.kind === "plain" ? (
+        <PlainBody body={props.body} reason={form.reason} />
+      ) : (
+        <BodyBoundary key={props.body} body={props.body}>
+          <ReactMarkdown {...pipelineOptions(props.body)} components={COMPONENTS}>
+            {props.body}
+          </ReactMarkdown>
+        </BodyBoundary>
+      )}
     </div>
   );
 });
 
-const REMARK_PLUGINS = [remarkGfm];
+const PLAIN_NOTES: Record<PlainReason | "error", string> = {
+  size: "Formatting was not applied: the message is too long.",
+  nesting: "Formatting was not applied: the message has too many nested lists or quotes.",
+  markup: "Formatting was not applied: the message has too much markup.",
+  error: "Formatting was not applied: the message could not be formatted.",
+};
 
-/** The elements that the Markdown can make. Each has a component below. */
-const ALLOWED: readonly string[] = [
-  "a",
-  "blockquote",
-  "br",
-  "code",
-  "del",
-  "em",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "hr",
-  "img",
-  "input",
-  "li",
-  "ol",
-  "p",
-  "pre",
-  "strong",
-  "table",
-  "tbody",
-  "td",
-  "th",
-  "thead",
-  "tr",
-  "ul",
-];
+/** A body as plain text, with a note that tells why. Each character shows. */
+export function PlainBody(props: { body: string; reason: PlainReason | "error" }): JSX.Element {
+  return (
+    <>
+      <p className="md-note">{PLAIN_NOTES[props.reason]}</p>
+      <pre className="md-plain" dir="auto">
+        {plainText(props.body)}
+      </pre>
+    </>
+  );
+}
 
 /**
- * Keeps each address as it is written. The components show an address only
- * as text and never put it in an attribute, so no address can run code or
- * load a resource. The text shows the human the real address.
+ * Keeps a render error of one body in that body. The fallback is the plain
+ * text of the body. The `key` of the boundary is the body, so a new body
+ * gets a new try.
  */
-function keepAddress(url: string): string {
-  return url;
+export class BodyBoundary extends Component<
+  { body: string; children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override componentDidCatch(_error: unknown, _info: ErrorInfo): void {
+    // The fallback shows the body. The message text is not logged (AGENTS.md:
+    // message bodies are logged only at debug level).
+  }
+
+  override render(): ReactNode {
+    return this.state.failed ? (
+      <PlainBody body={this.props.body} reason="error" />
+    ) : (
+      this.props.children
+    );
+  }
 }
 
 type Children = { children?: ReactNode };
@@ -128,8 +140,21 @@ function P(props: Children): JSX.Element {
 function Pre(props: Children): JSX.Element {
   return <pre dir="auto">{props.children}</pre>;
 }
+/**
+ * A table scrolls to the side in its own box, so that no cell is out of
+ * view. The box takes the keyboard focus, so that the keyboard can scroll it.
+ */
 function Table(props: Children): JSX.Element {
-  return <table dir="auto">{props.children}</table>;
+  return (
+    <section
+      className="md-table"
+      aria-label="Table"
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus (WCAG 2.1.1).
+      tabIndex={0}
+    >
+      <table dir="auto">{props.children}</table>
+    </section>
+  );
 }
 function Ul(props: Children): JSX.Element {
   return <ul dir="auto">{props.children}</ul>;
@@ -158,40 +183,63 @@ function OrderedList(props: Children & { start?: number | undefined }): JSX.Elem
   );
 }
 
-/** A link: the text, then the address as text. Nothing navigates. */
-function Link(props: Children & { href?: string | undefined }): JSX.Element {
-  const href = props.href ?? "";
-  const sameText = typeof props.children === "string" && props.children === href;
+/**
+ * The address and the title of a link or an image, as text. The address of
+ * a link that the parser made from the text itself (`https://x`, `www.x`,
+ * `a@b.example`) is not shown again.
+ */
+function Address(props: {
+  href: string;
+  title: string | undefined;
+  text: ReactNode;
+}): JSX.Element | null {
+  const { href, text } = props;
+  const title = props.title ?? "";
+  const fromText = addressFromText(href, text);
+  const parts: string[] = [];
+  if (href.length > 0 && !fromText) {
+    parts.push(href);
+  }
+  if (title.length > 0) {
+    parts.push(`"${title}"`);
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  return (
+    <>
+      {" "}
+      <bdi className="md-address" dir="ltr">
+        ({parts.join(" ")})
+      </bdi>
+    </>
+  );
+}
+
+/** A link: the text, then the address and the title as text. Nothing navigates. */
+function Link(
+  props: Children & { href?: string | undefined; title?: string | undefined },
+): JSX.Element {
   return (
     <span className="md-link">
       {props.children}
-      {href.length > 0 && !sameText && (
-        <>
-          {" "}
-          <bdi className="md-address" dir="ltr">
-            ({href})
-          </bdi>
-        </>
-      )}
+      <Address href={props.href ?? ""} title={props.title} text={props.children} />
     </span>
   );
 }
 
-/** An image is not loaded: its alternative text and its address as text. */
-function Image(props: { alt?: string | undefined; src?: string | Blob | undefined }): JSX.Element {
+/** An image is not loaded: its alternative text, its address and its title as text. */
+function Image(props: {
+  alt?: string | undefined;
+  src?: string | Blob | undefined;
+  title?: string | undefined;
+}): JSX.Element {
   const alt = props.alt !== undefined && props.alt.length > 0 ? props.alt : "no description";
   const src = typeof props.src === "string" ? props.src : "";
   return (
     <span className="md-image">
       <bdi>[Image: {alt}]</bdi>
-      {src.length > 0 && (
-        <>
-          {" "}
-          <bdi className="md-address" dir="ltr">
-            ({src})
-          </bdi>
-        </>
-      )}
+      <Address href={src} title={props.title} text={null} />
     </span>
   );
 }

@@ -5,6 +5,15 @@
  * it scrolls. Each text from the core or from an agent is isolated
  * (unicode-bidi: isolate, or a bdi element), so that it cannot change the
  * order of the text around it.
+ *
+ * A body cannot look like a message or leave its message:
+ * - The header of a message comes from the core and is outside the body.
+ * - The body is a separate box in the card: an inset with its own background
+ *   and a side rule over its whole height. A card that a body draws (a rule,
+ *   bold text, a code span) is inside that box, so it has the rule at its
+ *   side and no header of the app.
+ * - The body box scrolls (overflow: auto) when its content is wider or taller
+ *   than the box. Nothing is clipped, and nothing paints over another card.
  */
 
 .timeline {
@@ -136,6 +145,11 @@
 
 .timeline-body {
   min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  background: var(--color-bg);
+  border-inline-start: 3px solid var(--color-border);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  overflow: auto;
 }
 
 .timeline-notice,

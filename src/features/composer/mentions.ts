@@ -1,9 +1,13 @@
 // The `@name` mentions of the composer (PRD 4 F4, PRD 11.3). Pure functions:
 // no React and no DOM.
 //
-// The recipients of a human message are the `@names` in its text. The core
-// checks the names again and is the authority (`HubError::UnknownMember`).
-// These functions only give the user a fast answer in the composer.
+// The recipients of a human message are the `@names` in the text that the
+// timeline shows outside code. The composer reads the draft with the same
+// Markdown pipeline as the timeline (`textOutsideCode`), so the two cannot
+// disagree about where code starts and ends. The core checks the names again
+// and is the authority (`HubError::UnknownMember`).
+
+import { textOutsideCode } from "../markdown/pipeline";
 
 /** The reserved name that means each agent (`ALL_MEMBERS` in the core). */
 export const ALL_MENTION = "all";
@@ -33,53 +37,111 @@ const TOKEN = /@([\p{L}\p{N}\p{M}_-]+)/gu;
 // A character before `@` that makes the `@` part of a word: an e-mail address
 // (`me@host`), a path (`node_modules/@types`) or a second `@`.
 const WORD_BEFORE_AT = /[\p{L}\p{N}\p{M}_.%+\-@/\\]/u;
+// A character after the token that makes it part of a word: a package scope
+// (`@types/node`) or an e-mail address (`@me@host`).
+const WORD_AFTER_TOKEN = /[/@]/;
 
 /**
  * Gives the recipients and the unknown names of `text`.
  *
  * `names` holds the names that the human can send to: the agents and `all`.
- * A mention is `@` and a name token, at the start of the text or after a
- * character that is not part of a word. The token ends at the first character
- * that cannot be in a name, so `@impl,` and `@impl.` name `impl`. A token
- * that ends in `-` and is not known names the known name without the `-`
- * (`@impl-- see below`). Text in Markdown code (a code span or a fenced code
- * block) holds no mention, so code such as a decorator is not a recipient.
+ * A mention is `@` and a name token in the text that the timeline shows
+ * outside code, at the start of a text or after a character that is not part
+ * of a word, and not followed by `/` or `@`. The token ends at the first
+ * character that cannot be in a name, so `@impl,` and `@impl.` name `impl`.
+ * A token that ends in `-` and is not known names the known name without the
+ * `-` (`@impl-- see below`).
  */
 export function parseMentions(text: string, names: readonly string[]): Mentions {
   const known = new Set(names);
   const recipients: string[] = [];
   const unknown: string[] = [];
-  const masked = maskCode(text);
-  for (const match of masked.matchAll(TOKEN)) {
-    const token = match[1];
-    if (token === undefined || !startsMention(masked, match.index)) {
-      continue;
-    }
-    const name = resolve(token, known);
-    const list = name === null ? unknown : recipients;
-    const value = name ?? token;
-    if (!list.includes(value)) {
-      list.push(value);
+  for (const segment of textOutsideCode(text)) {
+    for (const token of tokensOf(segment)) {
+      const name = resolve(token, known);
+      const list = name === null ? unknown : recipients;
+      const value = name ?? token;
+      if (!list.includes(value)) {
+        list.push(value);
+      }
     }
   }
   return { recipients, unknown };
 }
 
+/** The name tokens of the mentions in one text. */
+export function tokensOf(segment: string): string[] {
+  const tokens: string[] = [];
+  for (const match of segment.matchAll(TOKEN)) {
+    const token = match[1];
+    if (token === undefined) {
+      continue;
+    }
+    const after = segment.charAt(match.index + match[0].length);
+    if (startsMention(segment, match.index) && !WORD_AFTER_TOKEN.test(after)) {
+      tokens.push(token);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Tells if an unknown token is probably a wrong spelling of a member name:
+ * the same name in another case, or a name of 4 or more characters at most 2
+ * edits away (`@reviwer`). Such a token gets a warning. Other unknown tokens
+ * (`@5pm`) are only listed as "not a member".
+ */
+export function likelyMeant(token: string, names: readonly string[]): string | null {
+  const lower = token.toLowerCase();
+  for (const name of names) {
+    if (name.toLowerCase() === lower) {
+      return name;
+    }
+  }
+  for (const name of names) {
+    if (
+      name.length >= 4 &&
+      Math.abs(name.length - lower.length) <= 2 &&
+      editDistance(lower, name) <= 2
+    ) {
+      return name;
+    }
+  }
+  return null;
+}
+
+/** The Levenshtein distance of two short texts. */
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a.charAt(i - 1) === b.charAt(j - 1) ? 0 : 1;
+      current.push(
+        Math.min((previous[j] ?? 0) + 1, (current[j - 1] ?? 0) + 1, (previous[j - 1] ?? 0) + cost),
+      );
+    }
+    previous = current;
+  }
+  return previous[b.length] ?? 0;
+}
+
 /**
  * Gives the mention that the caret is in, or `null`. The caret is in a mention
- * when the text from a valid `@` to the caret has only name characters.
+ * when the text from a valid `@` to the caret has only name characters. The
+ * list of names opens also in code: the "To" line of the composer then shows
+ * that the name is not a recipient.
  */
 export function mentionAt(text: string, caret: number): MentionQuery | null {
-  // Mask the whole text: a code span can close after the caret.
-  const masked = maskCode(text).slice(0, caret);
-  let index = masked.length - 1;
-  while (index >= 0 && NAME_CHAR.test(masked.charAt(index))) {
+  const before = text.slice(0, caret);
+  let index = before.length - 1;
+  while (index >= 0 && NAME_CHAR.test(before.charAt(index))) {
     index -= 1;
   }
-  if (index < 0 || masked.charAt(index) !== "@" || !startsMention(masked, index)) {
+  if (index < 0 || before.charAt(index) !== "@" || !startsMention(before, index)) {
     return null;
   }
-  return { start: index, query: masked.slice(index + 1) };
+  return { start: index, query: before.slice(index + 1) };
 }
 
 /** Gives the names that start with `query`, with no difference between cases. */
@@ -122,103 +184,4 @@ function resolve(token: string, known: Set<string>): string | null {
   }
   const trimmed = token.replace(/-+$/, "");
   return trimmed.length > 0 && known.has(trimmed) ? trimmed : null;
-}
-
-/**
- * Gives `text` with each character of Markdown code replaced by a space, so
- * that the indexes stay the same. It knows fenced code blocks (three or more
- * backticks or tildes, at most three spaces of indent) and code spans (a run
- * of backticks closed by a run of the same length). An open fence with no end
- * runs to the end of the text, as in Markdown. It does not know indented code
- * blocks: an indented `@name` is a mention.
- */
-export function maskCode(text: string): string {
-  const lines = text.split("\n");
-  const out: string[] = [];
-  let fence: { char: string; length: number } | null = null;
-  let prose: string[] = [];
-  const flushProse = () => {
-    if (prose.length > 0) {
-      out.push(maskCodeSpans(prose.join("\n")));
-      prose = [];
-    }
-  };
-  for (const line of lines) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence === null) {
-      // A backtick fence cannot have a backtick in its info text.
-      if (marker !== undefined && !(marker[0] === "`" && line.slice(marker.length).includes("`"))) {
-        flushProse();
-        fence = { char: marker.charAt(0), length: marker.length };
-        out.push(blank(line));
-      } else {
-        prose.push(line);
-      }
-    } else {
-      out.push(blank(line));
-      if (
-        marker !== undefined &&
-        marker.charAt(0) === fence.char &&
-        marker.length >= fence.length &&
-        line.trim() === marker
-      ) {
-        fence = null;
-      }
-    }
-  }
-  flushProse();
-  return out.join("\n");
-}
-
-function maskCodeSpans(text: string): string {
-  let result = "";
-  let index = 0;
-  while (index < text.length) {
-    const open = text.indexOf("`", index);
-    if (open < 0) {
-      result += text.slice(index);
-      break;
-    }
-    const run = runLength(text, open);
-    const close = findRun(text, open + run, run);
-    if (close < 0) {
-      // No closing run: the backticks are text.
-      result += text.slice(index, open + run);
-      index = open + run;
-      continue;
-    }
-    result += text.slice(index, open) + blank(text.slice(open, close + run));
-    index = close + run;
-  }
-  return result;
-}
-
-function runLength(text: string, at: number): number {
-  let end = at;
-  while (text.charAt(end) === "`") {
-    end += 1;
-  }
-  return end - at;
-}
-
-/** The index of the next run of exactly `length` backticks from `from`, or -1. */
-function findRun(text: string, from: number, length: number): number {
-  let index = from;
-  while (index < text.length) {
-    const at = text.indexOf("`", index);
-    if (at < 0) {
-      return -1;
-    }
-    const run = runLength(text, at);
-    if (run === length) {
-      return at;
-    }
-    index = at + run;
-  }
-  return -1;
-}
-
-/** Keeps the line feeds, so that the line structure stays. */
-function blank(text: string): string {
-  return text.replace(/[^\n]/g, " ");
 }

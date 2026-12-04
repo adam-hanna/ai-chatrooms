@@ -1,4 +1,5 @@
 import {
+  Component,
   Fragment,
   type JSX,
   memo,
@@ -14,7 +15,7 @@ import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { RoutingState } from "../../bindings/RoutingState";
 import { isRemoved } from "../../state/members";
-import { Markdown } from "../markdown/Markdown";
+import { Markdown, PlainBody } from "../markdown/Markdown";
 import { FullAutoBadge } from "../setup/FullAuto";
 import { announcement, KIND_LABELS, memberName, recipientNames, UNKNOWN_MEMBER } from "./describe";
 import "./timeline.css";
@@ -29,6 +30,75 @@ const BOTTOM_SLACK = 24;
 const JUMP_MARGIN = 8;
 
 export const NEEDS_ROUTING_TEXT = "Nobody was named. No agent got this message.";
+
+/** The header text of a message that the hub stored only (an `fyi`, PRD 7.2 rule 2). */
+export const STORED_ONLY_TEXT = "stored only: no agent got it";
+
+export const TIMELINE_ERROR_TEXT =
+  "The timeline could not be shown. The messages show below as plain text.";
+
+type TimelineProps = {
+  messages: MessageView[];
+  members: Record<string, MemberView>;
+};
+
+/**
+ * The room timeline (PRD 11.2), in an error boundary. Each body has its own
+ * boundary (`Markdown`). This one is the last line: if the timeline itself
+ * fails, the messages show as plain text and the rest of the room stays.
+ */
+export function Timeline(props: TimelineProps): JSX.Element {
+  return <TimelineBoundary {...props} />;
+}
+
+class TimelineBoundary extends Component<TimelineProps, { failed: boolean }> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override render(): JSX.Element {
+    if (!this.state.failed) {
+      return <TimelineView messages={this.props.messages} members={this.props.members} />;
+    }
+    return (
+      <div className="timeline">
+        {/* biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus (WCAG 2.1.1). */}
+        <section className="timeline-scroll" aria-label="Messages" tabIndex={0}>
+          <div className="notice notice-error" role="alert">
+            <span>{TIMELINE_ERROR_TEXT}</span>{" "}
+            <button type="button" onClick={() => this.setState({ failed: false })}>
+              Show the timeline again
+            </button>
+          </div>
+          <ol className="timeline-list">
+            {this.props.messages.slice(-PAGE_SIZE).map((message) => (
+              <li key={message.seq} className="timeline-item" data-seq={message.seq}>
+                <article
+                  className="timeline-message"
+                  aria-label={`Message #${message.seq} from ${memberName(this.props.members, message.from)}`}
+                >
+                  <header className="timeline-header">
+                    <span className="timeline-seq">#{message.seq}</span>
+                    <bdi className="timeline-sender">
+                      {memberName(this.props.members, message.from)}
+                    </bdi>
+                  </header>
+                  <div className="timeline-body">
+                    <div className="md">
+                      <PlainBody body={message.body} reason="error" />
+                    </div>
+                  </div>
+                </article>
+              </li>
+            ))}
+          </ol>
+        </section>
+      </div>
+    );
+  }
+}
 
 /**
  * The room timeline (PRD 11.2).
@@ -48,10 +118,7 @@ export const NEEDS_ROUTING_TEXT = "Nobody was named. No agent got this message."
  * body is parsed again only when the body changes. Thus a new message or a
  * change of a member renders only the rows that change.
  */
-export function Timeline(props: {
-  messages: MessageView[];
-  members: Record<string, MemberView>;
-}): JSX.Element {
+function TimelineView(props: TimelineProps): JSX.Element {
   const { members } = props;
   const messages = useMemo(() => inSeqOrder(props.messages), [props.messages]);
   const scroller = useRef<HTMLElement>(null);
@@ -206,8 +273,14 @@ export function Timeline(props: {
   }, [onScroll]);
 
   const firstSeq = messages[0]?.seq ?? 1;
+  // The day of the render: a row of an earlier day shows its date.
+  const today = new Date().toDateString();
   const rows = shown.map((message) => (
-    <TimelineRow key={message.seq} row={rowOf(message, members, firstSeq, lastSeq)} onJump={jump} />
+    <TimelineRow
+      key={message.seq}
+      row={rowOf(message, members, firstSeq, lastSeq, today)}
+      onJump={jump}
+    />
   ));
 
   return (
@@ -259,6 +332,7 @@ type Row = {
   urgent: boolean;
   recipients: readonly string[];
   createdAt: number;
+  today: string;
   replyTo: number | null;
   replyLoaded: boolean;
   body: string;
@@ -271,6 +345,7 @@ function rowOf(
   members: Record<string, MemberView>,
   firstSeq: number,
   lastSeq: number,
+  today: string,
 ): Row {
   const sender = members[message.from];
   return {
@@ -284,6 +359,7 @@ function rowOf(
     urgent: message.urgent,
     recipients: recipientNames(message, members),
     createdAt: message.createdAt,
+    today,
     replyTo: message.replyTo,
     replyLoaded:
       message.replyTo !== null && message.replyTo >= firstSeq && message.replyTo <= lastSeq,
@@ -310,6 +386,7 @@ function sameRow(a: { row: Row; onJump: unknown }, b: { row: Row; onJump: unknow
     x.urgent === y.urgent &&
     sameList(x.recipients, y.recipients) &&
     x.createdAt === y.createdAt &&
+    x.today === y.today &&
     x.replyTo === y.replyTo &&
     x.replyLoaded === y.replyLoaded &&
     x.body === y.body &&
@@ -365,8 +442,9 @@ const TimelineRow = memo(function TimelineRow(props: {
                     <bdi>{name}</bdi>
                   </Fragment>
                 ))}
+            {row.routingState === "stored_only" && ` (${STORED_ONLY_TEXT})`}
           </span>
-          <Time millis={row.createdAt} />
+          <Time millis={row.createdAt} today={row.today} />
         </header>
         {replyTo !== null && (
           <p className="timeline-reply">
@@ -399,12 +477,12 @@ const TimelineRow = memo(function TimelineRow(props: {
 const TIME = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const DATE_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-function Time(props: { millis: number }): JSX.Element | null {
+function Time(props: { millis: number; today: string }): JSX.Element | null {
   const date = new Date(props.millis);
   if (Number.isNaN(date.getTime())) {
     return null;
   }
-  const today = new Date().toDateString() === date.toDateString();
+  const today = props.today === date.toDateString();
   return (
     <time className="timeline-time" dateTime={date.toISOString()}>
       {(today ? TIME : DATE_TIME).format(date)}

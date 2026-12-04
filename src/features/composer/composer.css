@@ -110,3 +110,18 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* The "To" line: who gets the message. It is always visible. */
+.composer-to {
+  margin: 0;
+  font-size: 0.87rem;
+  overflow-wrap: anywhere;
+}
+
+.composer-to-none {
+  color: var(--color-warning);
+}
+
+.composer-others {
+  color: var(--color-muted);
+}
