@@ -1,0 +1,256 @@
+import { type JSX, memo, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
+import type { MemberView } from "../../bindings/MemberView";
+import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { toCoreError } from "../../core/errors";
+import type { MemberActivity } from "../../state/reducer";
+import {
+  activityLine,
+  ERROR_TEXT_LIMIT,
+  effortLabel,
+  errorHint,
+  firstChars,
+  modelLabel,
+  ROLE_LIMIT,
+  routeLabel,
+  shortenHomePaths,
+  stateLabel,
+  stateTone,
+} from "./memberText";
+import { PresetWarningBadge } from "./PresetWarningBadge";
+import { presetWarning } from "./presetWarning";
+
+export type MemberCardProps = {
+  member: MemberView;
+  /** The status of the provider of the member. `undefined` when the panel has none. */
+  provider: ProviderStatus | undefined;
+  /** The live activity of the member. `undefined` when no event arrived. */
+  activity: MemberActivity | undefined;
+  onRetry: (memberId: string) => Promise<void>;
+};
+
+/**
+ * The card of one agent (PRD 11.4, the parts of M1). It shows the `MemberView`
+ * that the core sent and computes no state.
+ *
+ * The card is `memo`: an activity event changes only the `activity` value of
+ * its own member, so only that card renders again.
+ *
+ * Each text from the core or from an agent is React text, in an element with
+ * `dir="auto"` (the CSS isolates it), so that it cannot change the order of
+ * the text around it.
+ */
+export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.Element {
+  const { member, provider, activity } = props;
+  const id = useId();
+  const card = useRef<HTMLElement>(null);
+  const tone = stateTone(member.state);
+  const route = routeLabel(member.route);
+  const warning = presetWarning(member.permissionPreset, member.kind);
+  const line = member.state === "running" ? activityLine(activity) : null;
+  const providerName = provider?.displayName ?? member.provider ?? "Unknown";
+  const error = member.error;
+
+  return (
+    // The card takes the focus when its Retry button goes away (see
+    // `MemberErrorPart`), so that the keyboard focus is not lost. The flags
+    // describe the card, so a screen reader that lands on it reads them.
+    <article
+      ref={card}
+      className={`member-card member-card-${tone}`}
+      aria-labelledby={`${id}-name`}
+      aria-describedby={`${id}-flags`}
+      tabIndex={-1}
+    >
+      {/* The heading comes first in the DOM, so that a screen reader that
+          moves by heading reads the flags next. The CSS shows the flags
+          above the name, on their own line: a long name or a long activity
+          text cannot push them out of the card. */}
+      <h3 id={`${id}-name`} className="member-name members-untrusted" dir="auto">
+        {member.name}
+      </h3>
+      <div className="member-flags" id={`${id}-flags`}>
+        {warning !== null && <PresetWarningBadge warning={warning} />}
+        <span className={`member-state member-state-${tone}`}>
+          <span className="member-state-mark" aria-hidden="true" />
+          <span className="members-sr-only">State: </span>
+          {stateLabel(member.state)}
+        </span>
+      </div>
+      {member.role.length > 0 && (
+        <p className="member-role members-untrusted" dir="auto">
+          {firstChars(member.role, ROLE_LIMIT)}
+        </p>
+      )}
+      <dl className="member-facts">
+        <div>
+          <dt>Provider</dt>
+          <dd className="members-untrusted" dir="auto">
+            {providerName}
+          </dd>
+        </div>
+        <div>
+          <dt>Model</dt>
+          <dd className="members-untrusted" dir="auto">
+            {modelLabel(member.model)}
+          </dd>
+        </div>
+        <div>
+          <dt>Effort</dt>
+          <dd>{effortLabel(member.effort)}</dd>
+        </div>
+        {route !== null && (
+          <div>
+            <dt>Route</dt>
+            <dd>
+              <span className={route.warning ? "badge badge-warning" : "member-route"}>
+                {route.text}
+              </span>
+            </dd>
+          </div>
+        )}
+        {member.pendingDeliveries > 0 && (
+          <div>
+            <dt>Pending deliveries</dt>
+            <dd>{member.pendingDeliveries}</dd>
+          </div>
+        )}
+      </dl>
+      {line !== null && (
+        <div className="member-activity">
+          <span className="member-activity-label">{line.kind === "tool" ? "Tool:" : "Now:"}</span>
+          {/* The box clips at the top, so the newest text stays in view. */}
+          <div className="member-activity-clip">
+            <span className="member-activity-text members-untrusted" dir="auto">
+              {line.text}
+            </span>
+          </div>
+        </div>
+      )}
+      {member.state === "error" && (
+        <MemberErrorPart
+          // A new error starts a new part: no old "Retry failed" text stays.
+          key={`${error?.kind ?? ""}\u0000${error?.message ?? ""}`}
+          member={member}
+          provider={provider}
+          onRetry={props.onRetry}
+          card={card}
+        />
+      )}
+    </article>
+  );
+});
+
+/**
+ * The error of a member in the state `error`, with Retry (design 7, "What the
+ * UI shows"). The part exists only in that state and has a key for each
+ * error, so its local state (the running Retry and its error) starts again at
+ * each new error.
+ */
+function MemberErrorPart(props: {
+  member: MemberView;
+  provider: ProviderStatus | undefined;
+  onRetry: (memberId: string) => Promise<void>;
+  card: RefObject<HTMLElement | null>;
+}): JSX.Element {
+  const { member, provider, onRetry, card } = props;
+  const id = useId();
+  const root = useRef<HTMLDivElement>(null);
+  // The ref blocks a second call before React renders the busy button.
+  const running = useRef(false);
+  // The member value of the last Retry that did not fail. The reply of
+  // `retry_member` can arrive before `member://changed`, so Retry stays busy
+  // until the core sends a new value of the member.
+  const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const busy = waitingOn === member;
+  const error = member.error;
+  const message =
+    error === null || error.message.trim().length === 0
+      ? "The agent stopped with an error."
+      : firstChars(shortenHomePaths(error.message), ERROR_TEXT_LIMIT);
+  const kind = error?.kind ?? "other";
+  const loginCommand = kind === "login_needed" ? (provider?.loginCommand.trim() ?? "") : "";
+
+  // When the member leaves the state `error`, this part goes away. If the
+  // focus is in it (for example on Retry), move the focus to the card. A layout
+  // effect cleans up before React removes the elements, so the check can see
+  // the focus.
+  useLayoutEffect(() => {
+    const element = root.current;
+    return () => {
+      if (element?.contains(document.activeElement) === true) {
+        card.current?.focus();
+      }
+    };
+  }, [card]);
+
+  async function retry(): Promise<void> {
+    if (running.current || busy) {
+      return;
+    }
+    running.current = true;
+    setWaitingOn(member);
+    setFailure(null);
+    try {
+      await onRetry(member.id);
+    } catch (reason: unknown) {
+      setWaitingOn(null);
+      setFailure(firstChars(shortenHomePaths(toCoreError(reason).message), ERROR_TEXT_LIMIT));
+    } finally {
+      running.current = false;
+    }
+  }
+
+  return (
+    <div className="member-error" ref={root}>
+      {/* The text can be long and scroll, so the box takes the keyboard
+          focus (WCAG 2.1.1), as the brief box of the room does. */}
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus. */}
+      <section className="member-error-message" aria-label={`Error of ${member.name}`} tabIndex={0}>
+        <span className="members-untrusted" dir="auto">
+          {message}
+        </span>
+      </section>
+      {loginCommand.length > 0 && (
+        <div className="member-login">
+          <label htmlFor={`${id}-login`}>Login command</label>
+          <input
+            id={`${id}-login`}
+            className="member-login-command"
+            type="text"
+            readOnly
+            value={loginCommand}
+            dir="auto"
+            spellCheck={false}
+            autoComplete="off"
+            onFocus={(event) => event.currentTarget.select()}
+          />
+        </div>
+      )}
+      <p className="hint" id={`${id}-hint`}>
+        {errorHint(kind)}
+      </p>
+      {/* `aria-disabled` and not `disabled`: a disabled button loses the
+          keyboard focus. The click does nothing while Retry is busy. The
+          name holds the agent name, because each card can have a Retry. */}
+      <button
+        type="button"
+        className="member-retry"
+        aria-label={`${busy ? "Retrying…" : "Retry"} ${member.name}`}
+        aria-disabled={busy}
+        aria-describedby={`${id}-hint`}
+        onClick={() => void retry()}
+      >
+        {busy ? "Retrying…" : "Retry"}
+      </button>
+      {failure !== null && (
+        <p className="field-error" role="alert">
+          Retry failed:{" "}
+          <span className="members-untrusted" dir="auto">
+            {failure}
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}
