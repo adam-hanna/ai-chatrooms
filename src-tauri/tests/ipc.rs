@@ -189,11 +189,16 @@ fn main_capability_grants_no_app_command() {
     // by hand in `main.json` is a second list that can disagree.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/main.json");
     let capability: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // An entry is a string, or an object with an `identifier` and a scope.
     let app_permissions: Vec<&str> = capability["permissions"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|permission| permission.as_str().unwrap())
+        .filter_map(|permission| {
+            permission
+                .as_str()
+                .or_else(|| permission["identifier"].as_str())
+        })
         .filter(|permission| !permission.contains(':'))
         .collect();
     assert!(

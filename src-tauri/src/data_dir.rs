@@ -4,7 +4,7 @@
 //!
 //! 1. The variable `AICHATROOMS_DATA_DIR`, when it is set and not empty. The
 //!    value must be an absolute path.
-//! 2. A debug build (`pnpm tauri dev`, `cargo run`, `pnpm tauri build --debug`):
+//! 2. A debug build (`pnpm dev:app`, `pnpm tauri dev`, `pnpm tauri build --debug`):
 //!    `.dev-data/` at the root of the source tree that the binary was built
 //!    from. git ignores it. Thus each worktree has its own database, and a
 //!    branch with other migrations cannot break the database of another branch.

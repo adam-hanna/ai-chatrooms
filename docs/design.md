@@ -28,6 +28,7 @@ src-tauri/
     cli_env/            Login-shell probe, agent environment, CLI discovery, flag check, provider status.
     process/            Start and stop of child processes. All platform-specific process code.
     commands.rs         Tauri commands. Thin: one call to a handle or to a store read.
+                        One file for each area in commands/, for example commands/app.rs.
     events.rs           UiEvent, EventSink, and the Tauri implementation of the sink.
     state.rs            Core: the composition root. Startup, recovery, shutdown.
     error.rs            Error and CommandError (from the scaffold).
@@ -950,7 +951,7 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 ## 8. UI boundary
 
-**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. Each type has `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`, and `cargo test` writes its file. CI fails when the committed files differ from the Rust types. Run `pnpm bindings` to write the files again (`AGENTS.md`, "Generated files"). Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
+**One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. Each type has `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]` and a name that is unique in the crate. `pnpm --dir <worktree> bindings` writes the files. CI fails when the committed files differ from the Rust types (`AGENTS.md`, "Generated files"). Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
 
 ### 8.1 Payload types (`model/view.rs`)
 

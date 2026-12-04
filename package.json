@@ -13,10 +13,16 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",
+    "fmt:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml",
+    "fmt:rust:check": "cargo fmt --manifest-path src-tauri/Cargo.toml --check",
+    "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "test:rust": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "tauri": "tauri",
     "dev:app": "node scripts/tauri-dev.mjs",
     "bindings": "node scripts/bindings.mjs",
-    "migration:new": "node scripts/new-migration.mjs"
+    "migration:new": "node scripts/new-migration.mjs",
+    "bindings:check": "node scripts/bindings.mjs --check",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm fmt:rust:check && pnpm lint:rust && pnpm test:rust && pnpm bindings"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

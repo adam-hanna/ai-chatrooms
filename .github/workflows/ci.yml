@@ -23,6 +23,9 @@ env:
 # The Rust toolchain comes from rust-toolchain.toml. `rustup toolchain install`
 # with no argument installs the toolchain and the components in that file.
 #
+# Each check runs through its pnpm script, the same command that AGENTS.md
+# gives to developers. pnpm runs a script in the root of the tree.
+#
 # CI does not run the M0 spikes. Some spike tests test the host: the Finder
 # spike (#33) fails on Linux, and the process cleanup spike (#18) fails on the
 # GitHub macOS runner. Run them locally (spikes/README.md).
@@ -57,22 +60,14 @@ jobs:
       - name: Frontend tests (Vitest)
         run: pnpm test
 
-      - name: cargo fmt --check
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - name: cargo clippy
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Remove the TypeScript bindings before the tests write them again
-        run: find src/bindings -name '*.ts' -delete
-      - name: cargo test
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust format check
+        run: pnpm fmt:rust:check
+      - name: Rust lint (clippy)
+        run: pnpm lint:rust
+      - name: Rust tests
+        run: pnpm test:rust
       - name: Check that the committed bindings equal the Rust types
-        run: |
-          if [ -n "$(git status --porcelain --untracked-files=all -- src/bindings)" ]; then
-            git status --short -- src/bindings
-            git diff -- src/bindings
-            echo "::error::src/bindings/ differs from the Rust types. Run 'pnpm bindings' and commit the result."
-            exit 1
-          fi
+        run: pnpm bindings:check
 
       - name: Build the app bundle
         run: pnpm tauri build --debug --bundles app -- --locked
@@ -122,19 +117,11 @@ jobs:
       - name: Frontend build
         run: pnpm build
 
-      - name: cargo clippy
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Remove the TypeScript bindings before the tests write them again
-        run: find src/bindings -name '*.ts' -delete
-      - name: cargo test
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust lint (clippy)
+        run: pnpm lint:rust
+      - name: Rust tests
+        run: pnpm test:rust
       - name: Check that the committed bindings equal the Rust types
-        run: |
-          if [ -n "$(git status --porcelain --untracked-files=all -- src/bindings)" ]; then
-            git status --short -- src/bindings
-            git diff -- src/bindings
-            echo "::error::src/bindings/ differs from the Rust types. Run 'pnpm bindings' and commit the result."
-            exit 1
-          fi
+        run: pnpm bindings:check
       - name: cargo build
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml
