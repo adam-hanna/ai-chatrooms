@@ -4611,6 +4611,12 @@ mod tests {
             must_fail: Vec<Effect>,
             stopped: bool,
             counter: u32,
+            /// An `Exited` came while a `prompt` call was pending. The machine
+            /// handles that exit at the result of the call.
+            exit_in_prompt: bool,
+            /// The machine handles an exit in this step, so the rule of issue
+            /// #150 applies to its `FinishInputs`.
+            exit_step: bool,
         }
 
         impl World {
@@ -4638,6 +4644,8 @@ mod tests {
                     failable: Vec::new(),
                     stopped: false,
                     counter: 0,
+                    exit_in_prompt: false,
+                    exit_step: false,
                 }
             }
 
@@ -4689,6 +4697,22 @@ mod tests {
                     | (Input::Resumed(_), Some(Pending::Launch { resume: true }))
                     | (Input::ProviderFailed(_), Some(Pending::Launch { .. })) => true,
                     (Input::Prompted(id, _), Some(Pending::Prompt(pending))) => id == pending,
+                    _ => false,
+                };
+                // Issue #150: the machine handles an exit at an `Exited` event,
+                // at `Prompted(Err(Exited))`, and at the result of a `prompt`
+                // call during which an `Exited` came.
+                self.exit_step = match &input {
+                    Input::Driver(DriverEvent::Exited { .. }) => {
+                        if matches!(self.pending, Some(Pending::Prompt(_))) {
+                            self.exit_in_prompt = true;
+                        }
+                        true
+                    }
+                    Input::Prompted(..) if ends_call => {
+                        std::mem::take(&mut self.exit_in_prompt) || cause == Cause::PromptExited
+                    }
+                    Input::Prompted(..) => cause == Cause::PromptExited,
                     _ => false,
                 };
                 if ends_call && !self.stopped {
@@ -4784,6 +4808,7 @@ mod tests {
                             assert!(self.prompted.insert(id.clone()));
                         }
                         self.pending = Some(Pending::Prompt(id.clone()));
+                        self.exit_in_prompt = false;
                     }
                     Effect::Claim(id) => {
                         assert!(
@@ -4801,7 +4826,7 @@ mod tests {
                         // Issue #150: at an exit, an attempt counts only
                         // when the turn began.
                         let began = turn.as_ref().is_some_and(|turn| self.begun.contains(turn));
-                        if matches!(cause, Cause::Exited | Cause::PromptExited) {
+                        if self.exit_step {
                             assert_eq!(
                                 *outcome,
                                 InputOutcome::Retry {
