@@ -779,8 +779,14 @@ impl ChildControl {
             while child_runs(child) {
                 tokio::time::sleep(EXIT_POLL).await;
             }
-            // The child is not reaped: its group still has its ID.
-            platform::signal_unreaped_group(child, Signal::Kill);
+            // The child is not reaped: its group still has its ID. Repeat the
+            // signal until the group is empty: a member can fork while the
+            // first signal goes out.
+            let deadline = Instant::now() + GROUP_KILL_LIMIT;
+            while platform::signal_unreaped_group(child, Signal::Kill) && Instant::now() < deadline
+            {
+                tokio::time::sleep(GROUP_KILL_POLL).await;
+            }
             child.wait().await
         };
         let info = exit_info(status);
@@ -876,6 +882,11 @@ fn current_target(inner: &Inner, key: u64, start: &StopTarget) -> StopTarget {
 const DROP_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// The poll interval of the drop cleanup.
 const DROP_POLL: Duration = Duration::from_millis(2);
+/// The longest time for the repeat of the group signal through the handle,
+/// until `killpg` finds no member (`ESRCH`).
+const GROUP_KILL_LIMIT: Duration = Duration::from_millis(200);
+/// The interval of that repeat.
+const GROUP_KILL_POLL: Duration = Duration::from_millis(1);
 
 /// The stop of a dropped [`ChildControl`], on a thread of its own.
 struct DropCleanup {
@@ -903,7 +914,14 @@ impl DropCleanup {
         while child_runs(&self.child) && Instant::now() < deadline {
             std::thread::sleep(DROP_POLL);
         }
-        platform::signal_unreaped_group(&self.child, Signal::Kill);
+        // Repeat until the group is empty: a member can fork while the first
+        // signal goes out.
+        let deadline = Instant::now() + GROUP_KILL_LIMIT;
+        while platform::signal_unreaped_group(&self.child, Signal::Kill)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(GROUP_KILL_POLL);
+        }
         let deadline = Instant::now() + DROP_EXIT_WAIT;
         loop {
             match self.child.try_wait() {
@@ -912,7 +930,10 @@ impl DropCleanup {
                 Ok(_) | Err(_) => break,
             }
         }
-        for descendant in &self.target.recorded_descendants {
+        // The recorder can add a descendant while this thread works: read
+        // the live entry again.
+        let target = current_target(&self.inner, self.key, &self.target);
+        for descendant in &target.recorded_descendants {
             platform::signal(descendant, Signal::Kill);
         }
         let reason = if ended_before && !self.stopping {
@@ -1087,7 +1108,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
         let child = manager
-            .spawn(spec(dir.path(), "trap '' TERM; echo ready; /bin/sleep 30"))
+            .spawn(spec(
+                dir.path(),
+                "trap '' TERM; echo ready; \
+                 i=0; while [ $i -lt 100 ]; do /bin/sleep 2 & i=$((i+1)); done; wait",
+            ))
             .await
             .unwrap();
         let leader = platform::facts(child.control.pid()).unwrap().identity();
@@ -1095,9 +1120,15 @@ mod tests {
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
         drop(child.control);
         // The cleanup thread stops the leader and each member of its group
-        // (also the `sleep`, if the shell forked it during the kill), then
+        // (also a `sleep` that the shell forked during the kill), then
         // removes the live entry.
         let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.live_children().is_empty() {
+            assert!(Instant::now() < deadline, "the cleanup did not end");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Shorter than the 2 s of a `sleep`: a survivor cannot end by itself.
+        let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             let members: Vec<ProcessIdentity> = platform::all_processes()
                 .into_iter()

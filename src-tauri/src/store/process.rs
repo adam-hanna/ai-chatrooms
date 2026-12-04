@@ -183,7 +183,8 @@ impl ProcessLog {
             .filter_map(|row| match child_from_row(row) {
                 Ok(child) => Some(child),
                 Err(error) => {
-                    tracing::warn!(%error, "a child_processes row does not decode: skipped");
+                    let id = rows::get_text(row, "id").unwrap_or_default();
+                    tracing::warn!(%error, row = %id, "a child_processes row does not decode: skipped");
                     None
                 }
             })
