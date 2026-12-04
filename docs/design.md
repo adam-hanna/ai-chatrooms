@@ -554,13 +554,13 @@ pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                  events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
 ```
 
-The hub task owns the `HubWriter` and a small cache (rooms, members by name, the depths of the open inputs of each member). `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
+The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it answers, emits and wakes with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
 
-1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
+1. Check the draft (`hub/validate.rs`): room state, kind, body (the body rule of section 5.3), each recipient name, `reply_to`.
 2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
 3. Compute `depth`: 0 for the human. For an agent: 1 plus the highest depth of the messages that its deliveries in `in_turn` carry. With no such delivery, 1. M1 leaves `sent_in_turn` empty: the hub does not know the turn ID while the turn runs, and nothing in M1 reads the column.
 4. `append_message`: the message and its deliveries, in one transaction.
-5. Answer the caller. Emit `UiEvent::MessageAppended` and `UiEvent::MemberChanged` for each recipient (the pending count). Call `link.wake` for each recipient.
+5. Emit `UiEvent::MessageAppended` and `UiEvent::MemberChanged` for each recipient (the pending count). Call `link.wake` for each recipient. Then answer the caller. Each command does its effects before its answer, so a caller that has the answer knows that the events and the signals of its command are out.
 
 Step 4 comes before step 5. This is the rule "a message is committed before any delivery for it is attempted".
 
@@ -594,7 +594,9 @@ Rules that the PRD does not give:
 - A sender that is removed or is not in the room gets `MemberNotFound`. Only the app makes `system` messages: an agent and the human both get `KindNotAllowed`.
 - A room name has a visible character, no space and no invisible character at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case and each invisible character. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
 
-`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake`.
+`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor`.
+
+`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. When the caller of a claim dropped its reply, nobody knows the input, so the hub returns the claimed deliveries to `pending` with no attempt counted. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
 
 ### 4.2 Supervisor (`supervisor/mod.rs`)
 
@@ -724,14 +726,14 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 
 1. The UI calls `post_message` with `to: ["impl"]`. The command sends `HubCommand::Post { origin: Human }`.
 2. The hub checks, routes (rule 3), and commits message #1 with one `pending` delivery for `impl`.
-3. The hub answers `{seq: 1}`, emits `MessageAppended`, and calls `link.wake(impl)`.
+3. The hub emits `MessageAppended`, calls `link.wake(impl)`, and answers `{seq: 1}`.
 4. The actor of `impl` is `idle`. It makes an `InputId` and sends `ClaimDeliveries`.
 5. The hub sets the delivery to `in_turn` with that input and answers with the `TurnBatch`.
 6. The actor sets the status `running`, builds the turn input and calls `driver.prompt`.
 7. The driver writes the input to the CLI. `TurnStarted` arrives. The actor writes the `turns` row.
 8. The agent calls the bus tool `send` with `to: ["reviewer"]`. The CLI makes an HTTP request to the bus URL of `impl`.
 9. The bus resolves the token to the member `impl` and sends `HubCommand::Post { origin: Member(impl) }`.
-10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"], "to_human": false}` to the agent.
+10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, emits, wakes `reviewer`, and answers. The bus returns `{"seq": 2, "delivered_to": ["reviewer"], "to_human": false}` to the agent.
 11. The actor of `reviewer` claims and starts its turn. Steps 4 to 7 run for `reviewer`, at the same time as the rest of the turn of `impl`.
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
@@ -966,8 +968,8 @@ What `send` returns in each case (the sender is the agent `impl`; `reviewer` is 
 
 Owners of the field (decided):
 
-- **#64 (hub actor)** adds `to_human: bool` to `PostReceipt` in `model/view.rs` (`toHuman` in TypeScript, section 8.1), changes the struct literal in `hub/mod.rs`, writes the binding `src/bindings/PostReceipt.ts` again, and fills the field from `CheckedDraft::to_human()` (section 4.1).
-- **#65 (bus)** returns `to_human` in the result of `send`, and uses the tool description above and the schema descriptions of `to` and `body`. Until #64 is merged, `PostReceipt` has no field: the bus gets the value from one private function that returns `false`. After the merge of #64 the function reads `PostReceipt.to_human`.
+- **#64 (hub actor, merged)** added `to_human: bool` to `PostReceipt` in `model/view.rs` (`toHuman` in TypeScript, section 8.1). The hub actor fills it from `CheckedDraft::to_human()` (section 4.1).
+- **#65 (bus)** returns `PostReceipt.to_human` as `to_human` in the result of `send`, and uses the tool description above and the schema descriptions of `to` and `body`.
 - A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:
@@ -1187,6 +1189,13 @@ What the UI shows: the member card shows the state. In `error` it shows `MemberE
 
 `error.rs` gets these `ErrorKind` values for `CommandError`: `startup`, `database`, `io`, `internal` (scaffold), and `invalid` (a `HubError` that the user can correct), `not_found`, `unavailable` (an actor stopped).
 
+Rules of the commands (`commands/support.rs`):
+
+- A command that arrives while the core starts waits for the startup. After a failed startup it rejects with `startup` and the reason.
+- A database error of a store read (`StoreError::Database`, `StoreError::Corrupt`) rejects with `database` and a fixed text. The SQLite text can name a file, a table or a column, so only the log gets it. `HubError::Store` keeps its general text (section 5.3).
+- After `Store::close` (the exit of the app) a store read rejects with `unavailable`. A stopped hub or supervisor also gives `unavailable`.
+- The text of a `HubError` and of a `SupervisorError` goes to the UI as it is. A command logs an `invalid` or `not_found` rejection at debug level, and each other rejection as a warning. No log line holds a message body.
+
 ## 8. UI boundary
 
 **One source of truth: the Rust types.** `ts-rs` generates each TypeScript type into `src/bindings/`, as the scaffold does. Each type has `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]` and a name that is unique in the crate. `pnpm --dir <worktree> bindings` writes the files. CI fails when the committed files differ from the Rust types (`AGENTS.md`, "Generated files"). Each type below has `#[serde(rename_all = "camelCase")]`. An enum value is snake_case text. An integer is a `number`.
@@ -1244,7 +1253,12 @@ type ProviderStatus = { id: string; displayName: string;
 | `post_message` | `{ roomId: string; draft: MessageDraft }` | `PostReceipt` |
 | `retry_member` | `{ memberId: string }` | `null` |
 
-Each command waits for the core and calls a plain function `<name>_with(core: &Core, ..)` with the same result, for example `create_room_with(&core, spec)`. A test with no Tauri runtime calls that function. Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages.
+Each command waits for the core and calls a plain function `<name>_with(core: &Core, ..)` with the same result, for example `create_room_with(&core, spec)`. A test with no Tauri runtime calls that function. Each command rejects with `CommandError`. `create_room` makes the room in the state `running`, with one human member named `human` and the agents, and the supervisor starts them. In M1 each agent works in `repoPath`: M1 has no worktrees. `read_messages` returns at most 200 messages: `limit: null` and a limit above 200 give 200.
+
+- `get_room` and `read_messages` reject an unknown room with `not_found` (the text of `HubError::RoomNotFound`). `read_messages` does not return an empty list for it.
+- `get_room` returns each member of the room in the order in which they joined, also a removed member, so that the UI can show the name of each sender.
+- `post_message` sends `PostOrigin::Human { room }`. No argument names the sender.
+- `list_providers` with `refresh: false` returns `ProviderService::statuses` and runs nothing.
 
 | Event | Payload | Sent when |
 | --- | --- | --- |
@@ -1254,6 +1268,10 @@ Each command waits for the core and calls a plain function `<name>_with(core: &C
 | `message://appended` | `MessageView` | A message is committed, and again when one of its deliveries fails |
 | `member://activity` | `ActivityEvent` | A driver event of a turn |
 | `providers://changed` | `ProviderStatus[]` | A refresh ends |
+
+Each event has a command that returns the same state, except `member://activity`: `room://changed` has `list_rooms` and `get_room`, `member://changed` has `get_room`, `message://appended` has `read_messages`, and `providers://changed` has `list_providers`. `member://activity` is a live view. A lost activity event loses only live text, and `get_room` gives the state of each member. `tests/ipc.rs` checks that a snapshot and the later events give the state that the commands then read.
+
+`TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event, so `emit` only puts the event in a bounded queue (1024 events). One thread of the sink sends the events in the order of `emit`, so the events of each room keep their order. A full queue drops the event. A failed or panicked send is logged, and the thread sends the next event. The log holds the event name and never the payload, and repeated failures give a warning only at the counts 1, 2, 4, 8 and so on. The UI recovers a lost event as section 8.3 says.
 
 ```rust
 pub enum UiEvent {

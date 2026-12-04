@@ -1,0 +1,20 @@
+[
+  {
+    "id": "room-1",
+    "name": "billing",
+    "brief": "Fix the bill.",
+    "repoPath": "/repo",
+    "state": "running",
+    "lastSeq": 3,
+    "createdAt": 1000
+  },
+  {
+    "id": "room-2",
+    "name": "docs",
+    "brief": "",
+    "repoPath": null,
+    "state": "running",
+    "lastSeq": 0,
+    "createdAt": 2000
+  }
+]

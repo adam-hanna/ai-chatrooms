@@ -319,6 +319,7 @@ mod tests {
                 .send(Ok(PostReceipt {
                     seq: 7,
                     delivered_to: vec!["impl".into()],
+                    to_human: false,
                 }))
                 .unwrap();
         });

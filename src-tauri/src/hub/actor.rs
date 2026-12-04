@@ -1,29 +1,2056 @@
-//! The hub task: it owns the `HubWriter` and handles one `HubCommand` at a
-//! time (`docs/design.md`, section 4.1).
+//! The hub task: it owns the [`HubWriter`] and handles one [`HubCommand`] at a
+//! time (PRD 5, "Rules the implementation must keep", PRD 7.1, 7.2, 7.4;
+//! `docs/design.md`, section 4.1).
 //!
-//! Stub of wave 0 (#56). Issue #64 writes it. Until then `spawn_hub` starts a
-//! task that drops its receiver at once, so each call of the handle returns
-//! `HubError::Stopped`.
+//! The rules of the task:
+//!
+//! - It waits only for the store. [`SupervisorLink`] and [`EventSink`] never
+//!   block, so a slow supervisor or a slow webview cannot stop the hub, and no
+//!   cycle of waits exists.
+//! - It keeps no cache. Each command reads the rows that it needs from the
+//!   store before its write. The hub is the only writer of the hub tables, so
+//!   these reads are current. Thus a failed write leaves no stale state, and a
+//!   new hub on the same database continues from the rows. The depth of an
+//!   agent message comes from the `in_turn` deliveries of the sender in the
+//!   store.
+//! - A command does at most one write, in one transaction. After the commit
+//!   the command does no step that can fail. It emits the UI events, then
+//!   signals the supervisor, then answers the caller, with the values that it
+//!   read before the write and the rows that the write returned. Thus a
+//!   listener or a woken member always finds the committed rows, the events of
+//!   new messages come in `seq` order, and a caller that has its answer knows
+//!   that the events and the signals of its command are out.
+//! - A store error answers the command with [`HubError::Store`]. The write did
+//!   not occur, and the task continues.
+//! - A caller that dropped its reply does not undo a committed post: the
+//!   message stays, and the events and the wakes occur. A claim is different:
+//!   nobody knows its input, so the hub returns its deliveries to `pending`
+//!   with no attempt counted (a second write).
+//! - `Shutdown` closes the queue. The task handles each command that is
+//!   already in the queue, answers each `Shutdown`, and ends. A later call of
+//!   the handle gets [`HubError::Stopped`].
+//!
+//! Message bodies are not logged.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::{HUB_CHANNEL_CAPACITY, HubHandle, SupervisorLink};
-use crate::events::EventSink;
-use crate::store::{HubWriter, Store};
+use super::routing::{depth, route};
+use super::validate::{validate_draft, validate_new_room};
+use super::{
+    HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, Reply, SupervisorLink,
+    TurnBatch, TurnItem,
+};
+use crate::events::{EventSink, UiEvent};
+use crate::model::{
+    DeliveryState, HUMAN_MEMBER_NAME, InputId, LaunchEnv, Member, MemberId, MemberKind,
+    MemberState, MemberStatus, MemberView, MessageDraft, MessageView, NewRoom, PermissionPreset,
+    PostReceipt, Room, RoomId, RoomSnapshot, RoomState, RoomSummary, TurnId, UnixMillis,
+};
+use crate::store::{HubWriter, InputOutcome, Store, StoreError};
 
 /// Starts the hub task. Returns its handle and the task.
+///
+/// Run [`HubWriter::recover`] before this call, at startup: the hub does not
+/// reset the deliveries that an earlier core left `in_turn`.
 pub fn spawn_hub(
-    _writer: HubWriter,
-    _store: Store,
-    _link: Arc<dyn SupervisorLink>,
-    _events: Arc<dyn EventSink>,
+    writer: HubWriter,
+    store: Store,
+    link: Arc<dyn SupervisorLink>,
+    events: Arc<dyn EventSink>,
 ) -> (HubHandle, JoinHandle<()>) {
     let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
+    let hub = Hub {
+        writer,
+        store,
+        link,
+        events,
+    };
     let task = tokio::spawn(async move {
-        tracing::warn!("the hub is not implemented (issue #64); it stops");
-        drop(rx);
+        drop(hub.run(rx).await);
     });
     (handle, task)
+}
+
+/// What a command does after its answer, in this order: the UI events, then
+/// `member_added`, then `wake`.
+#[derive(Default)]
+struct After {
+    events: Vec<UiEvent>,
+    added: Vec<MemberId>,
+    wakes: Vec<MemberId>,
+}
+
+/// The state of the hub task.
+struct Hub {
+    writer: HubWriter,
+    store: Store,
+    link: Arc<dyn SupervisorLink>,
+    events: Arc<dyn EventSink>,
+}
+
+impl Hub {
+    /// Handles the commands until the queue is closed and empty. Returns the
+    /// writer, so that a test can start a new hub on the same database.
+    async fn run(mut self, mut rx: mpsc::Receiver<HubCommand>) -> HubWriter {
+        let mut stops: Vec<oneshot::Sender<()>> = Vec::new();
+        while let Some(command) = rx.recv().await {
+            if let Some(stop) = self.handle(command).await {
+                if stops.is_empty() {
+                    tracing::info!(
+                        queued = rx.len(),
+                        "the hub stops after the commands in its queue"
+                    );
+                }
+                // A closed receiver keeps the commands that are in the queue
+                // and refuses new ones.
+                rx.close();
+                stops.push(stop);
+            }
+        }
+        for stop in stops {
+            // A dropped receiver also means that the hub stopped.
+            let _ = stop.send(());
+        }
+        tracing::info!("the hub stopped");
+        self.writer
+    }
+
+    /// Handles one command. Returns the reply of a `Shutdown`, which `run`
+    /// answers when the queue is empty.
+    async fn handle(&mut self, command: HubCommand) -> Option<oneshot::Sender<()>> {
+        match command {
+            HubCommand::CreateRoom { spec, reply } => {
+                let result = self.create_room(spec).await;
+                self.answer("create_room", reply, result);
+            }
+            HubCommand::Post {
+                origin,
+                draft,
+                reply,
+            } => {
+                let result = self.post(origin, &draft).await;
+                self.answer("post", reply, result);
+            }
+            HubCommand::ClaimDeliveries {
+                member,
+                input,
+                reply,
+            } => self.claim(&member, &input, reply).await,
+            HubCommand::FinishInputs {
+                member,
+                inputs,
+                turn,
+                outcome,
+                reply,
+            } => {
+                let result = self
+                    .finish_inputs(&member, &inputs, turn.as_ref(), outcome)
+                    .await;
+                self.answer("finish_inputs", reply, result);
+            }
+            HubCommand::SetMemberStatus {
+                member,
+                status,
+                reply,
+            } => {
+                let result = self.set_member_status(&member, status).await;
+                self.answer("set_member_status", reply, result);
+            }
+            HubCommand::Shutdown { reply } => return Some(reply),
+        }
+        None
+    }
+
+    /// Does the effects of a command, then answers it. Thus a caller that has
+    /// the answer knows that the events and the signals of its command are
+    /// out.
+    fn answer<T>(
+        &self,
+        command: &'static str,
+        reply: Reply<T>,
+        result: Result<(T, After), HubError>,
+    ) {
+        match result {
+            Ok((value, after)) => {
+                self.apply(after);
+                if reply.send(Ok(value)).is_err() {
+                    tracing::debug!(command, "the caller dropped its reply; the change stays");
+                }
+            }
+            Err(error) => {
+                match &error {
+                    HubError::Store(store) => tracing::error!(
+                        command,
+                        error = %store,
+                        "the store failed; the command changed nothing"
+                    ),
+                    other => tracing::debug!(command, error = %other, "the hub refused a command"),
+                }
+                // The caller can be gone. Nothing was written, so nothing is lost.
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    fn apply(&self, after: After) {
+        for event in after.events {
+            self.events.emit(event);
+        }
+        for member in after.added {
+            self.link.member_added(member);
+        }
+        for member in after.wakes {
+            self.link.wake(member);
+        }
+    }
+
+    // ----- Reads. Each one comes before the write of its command. -----
+
+    async fn member_row(&self, id: &MemberId) -> Result<Member, HubError> {
+        self.store
+            .member(id)
+            .await?
+            .ok_or_else(|| HubError::MemberNotFound(id.clone()))
+    }
+
+    async fn room_row(&self, id: &RoomId) -> Result<Room, HubError> {
+        self.store
+            .room(id)
+            .await?
+            .ok_or_else(|| HubError::RoomNotFound(id.clone()))
+    }
+
+    /// The count of `pending` deliveries of each member of the room.
+    async fn pending_counts(&self, room: &RoomId) -> Result<HashMap<MemberId, u32>, HubError> {
+        Ok(self.store.pending_counts(room).await?.into_iter().collect())
+    }
+
+    async fn pending_of(&self, member: &Member) -> Result<u32, HubError> {
+        Ok(self
+            .pending_counts(&member.room_id)
+            .await?
+            .get(&member.id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    /// The room, the sender and the roster of a post. `from` comes from the
+    /// origin, never from the draft (PRD 7.1).
+    async fn sender_of(&self, origin: PostOrigin) -> Result<(Room, Member, Vec<Member>), HubError> {
+        match origin {
+            PostOrigin::Human { room } => {
+                let room = self.room_row(&room).await?;
+                let roster = self.store.members(&room.id).await?;
+                let human = roster
+                    .iter()
+                    .find(|member| member.kind == MemberKind::Human && member.removed_at.is_none())
+                    .cloned()
+                    .ok_or_else(|| {
+                        HubError::Store(StoreError::Corrupt(format!(
+                            "room {} has no human member",
+                            room.id
+                        )))
+                    })?;
+                Ok((room, human, roster))
+            }
+            PostOrigin::Member(id) => {
+                let sender = self.member_row(&id).await?;
+                let room = self.room_row(&sender.room_id).await?;
+                let roster = self.store.members(&room.id).await?;
+                Ok((room, sender, roster))
+            }
+        }
+    }
+
+    // ----- Commands -----
+
+    /// `CreateRoom`: a running room with the agents and one human member.
+    async fn create_room(&mut self, spec: NewRoom) -> Result<(RoomSnapshot, After), HubError> {
+        // The names of each room, also the closed ones: `rooms.name` is unique.
+        let existing: Vec<String> = self
+            .store
+            .rooms()
+            .await?
+            .into_iter()
+            .map(|room| room.name)
+            .collect();
+        validate_new_room(&spec, &existing)?;
+
+        let room = Room {
+            id: RoomId::new_v7(),
+            name: spec.name,
+            brief: spec.brief,
+            repo_path: Some(spec.repo_path.clone()),
+            state: RoomState::Running,
+            next_seq: 1,
+            created_at: now_millis(),
+        };
+        // The agents first, in the order of the spec, then the human. `all`
+        // expands in this order.
+        let mut members: Vec<Member> = spec
+            .agents
+            .into_iter()
+            .map(|agent| Member {
+                id: MemberId::new_v7(),
+                room_id: room.id.clone(),
+                name: agent.name,
+                kind: MemberKind::Agent,
+                role: agent.role,
+                is_moderator: false,
+                provider: Some(agent.provider),
+                model: agent.model,
+                effort: agent.effort,
+                prompt: agent.prompt,
+                // M1 has no approvals tray: each agent runs on Full auto
+                // (PRD 13, M1; `AGENTS.md`).
+                permission_preset: Some(PermissionPreset::FullAuto),
+                launch_env: LaunchEnv::Native,
+                // M1 has no worktrees: each agent works in the repository.
+                cwd: Some(spec.repo_path.clone()),
+                status: MemberStatus::new(MemberState::Starting),
+                joined_seq: 0,
+                removed_at: None,
+            })
+            .collect();
+        members.push(Member {
+            id: MemberId::new_v7(),
+            room_id: room.id.clone(),
+            name: HUMAN_MEMBER_NAME.to_owned(),
+            kind: MemberKind::Human,
+            role: String::new(),
+            is_moderator: false,
+            provider: None,
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            permission_preset: None,
+            launch_env: LaunchEnv::Native,
+            cwd: None,
+            status: MemberStatus::new(MemberState::Idle),
+            joined_seq: 0,
+            removed_at: None,
+        });
+
+        self.writer.create_room(&room, &members).await?;
+        tracing::info!(room = %room.id, agents = members.len() - 1, "the hub created a room");
+
+        let summary = RoomSummary::from_room(&room);
+        let snapshot = RoomSnapshot {
+            room: summary.clone(),
+            members: members
+                .iter()
+                .map(|member| MemberView::from_member(member, 0))
+                .collect(),
+        };
+        let after = After {
+            events: vec![UiEvent::RoomChanged(summary)],
+            added: members
+                .iter()
+                .filter(|member| member.kind == MemberKind::Agent)
+                .map(|member| member.id.clone())
+                .collect(),
+            wakes: Vec::new(),
+        };
+        Ok((snapshot, after))
+    }
+
+    /// `Post`: the five steps of `docs/design.md`, section 4.1.
+    async fn post(
+        &mut self,
+        origin: PostOrigin,
+        draft: &MessageDraft,
+    ) -> Result<(PostReceipt, After), HubError> {
+        let (room, sender, roster) = self.sender_of(origin).await?;
+        // 1. Check. Rule 1 (closed room) is a reject here.
+        let checked = validate_draft(draft, &room, &sender, &roster)?;
+        // 2. Route: rules 2, 3 and 5.
+        let routing = route(&checked)?;
+        // 3. Depth, from the messages of the open inputs of the sender.
+        let input_depths: Vec<u32> = match sender.kind {
+            MemberKind::Human => Vec::new(),
+            MemberKind::Agent | MemberKind::External => self
+                .store
+                .in_turn_deliveries(&sender.id)
+                .await?
+                .into_iter()
+                .map(|(_, message)| message.depth)
+                .collect(),
+        };
+        let depth = depth(&sender, &input_depths);
+        let recipients = routing
+            .recipients
+            .iter()
+            .map(|id| {
+                roster
+                    .iter()
+                    .find(|member| member.id == *id)
+                    .ok_or_else(|| HubError::MemberNotFound(id.clone()))
+            })
+            .collect::<Result<Vec<&Member>, HubError>>()?;
+        // The human gets no delivery. `to_human` tells the sender that the
+        // human got the message (`docs/design.md`, section 5.2).
+        let to_human = checked.to_human();
+        let mut pending = if recipients.is_empty() {
+            HashMap::new()
+        } else {
+            self.pending_counts(&room.id).await?
+        };
+
+        // 4. Commit the message and its deliveries in one transaction.
+        let message = self
+            .writer
+            .append_message(
+                &checked.into_new_message(&routing, depth),
+                &routing.recipients,
+            )
+            .await?;
+        tracing::debug!(
+            room = %message.room_id,
+            seq = message.seq,
+            from = %message.from,
+            depth,
+            deliveries = recipients.len(),
+            "the hub committed a message"
+        );
+
+        // 5. Emit, wake, then answer (`Self::answer`). Nothing here can fail.
+        let mut after = After::default();
+        after
+            .events
+            .push(UiEvent::MessageAppended(MessageView::from_message(
+                &message,
+                Vec::new(),
+            )));
+        for recipient in &recipients {
+            let count = pending.entry(recipient.id.clone()).or_default();
+            *count = count.saturating_add(1);
+            after
+                .events
+                .push(UiEvent::MemberChanged(MemberView::from_member(
+                    recipient, *count,
+                )));
+            after.wakes.push(recipient.id.clone());
+        }
+        let receipt = PostReceipt {
+            seq: message.seq,
+            delivered_to: recipients
+                .iter()
+                .map(|member| member.name.clone())
+                .collect(),
+            to_human,
+        };
+        Ok((receipt, after))
+    }
+
+    /// `ClaimDeliveries`. A caller that dropped its reply gets nothing, so
+    /// its deliveries go back to `pending`.
+    async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Option<TurnBatch>>) {
+        match self.claim_batch(member, input).await {
+            Ok((Some((batch, undo)), after)) => {
+                self.apply(after);
+                if reply.send(Ok(Some(batch))).is_err() {
+                    self.return_claim(member, input, undo).await;
+                }
+            }
+            Ok((None, after)) => self.answer("claim_deliveries", reply, Ok((None, after))),
+            Err(error) => self.answer("claim_deliveries", reply, Err(error)),
+        }
+    }
+
+    /// Claims the pending deliveries of the member. Returns the batch, with
+    /// the `MemberChanged` event that shows the state before the claim, for
+    /// [`Self::return_claim`].
+    async fn claim_batch(
+        &mut self,
+        member: &MemberId,
+        input: &InputId,
+    ) -> Result<(Option<(TurnBatch, UiEvent)>, After), HubError> {
+        let recipient = self.member_row(member).await?;
+        let room = self.room_row(&recipient.room_id).await?;
+        let roster = self.store.members(&room.id).await?;
+        let pending = self.pending_of(&recipient).await?;
+
+        // The store claims nothing when the room is not `running`.
+        let claimed = self.writer.claim_deliveries(member, input).await?;
+        if claimed.is_empty() {
+            return Ok((None, After::default()));
+        }
+        tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
+
+        let items = claimed
+            .iter()
+            .map(|(_, message)| {
+                // The roster holds each sender: a message names a member of
+                // its room, and a member row is never deleted.
+                let sender = roster.iter().find(|row| row.id == message.from);
+                TurnItem {
+                    seq: message.seq,
+                    from_name: sender
+                        .map_or_else(|| message.from.to_string(), |row| row.name.clone()),
+                    from_kind: sender.map_or(MemberKind::Agent, |row| row.kind),
+                    kind: message.kind,
+                    reply_to: message.reply_to,
+                    body: message.body.clone(),
+                }
+            })
+            .collect();
+        let batch = TurnBatch {
+            room_name: room.name,
+            recipient_name: recipient.name.clone(),
+            items,
+            roster: None,
+        };
+        let claimed_count = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
+        let after = After {
+            events: vec![UiEvent::MemberChanged(MemberView::from_member(
+                &recipient,
+                pending.saturating_sub(claimed_count),
+            ))],
+            ..After::default()
+        };
+        let undo = UiEvent::MemberChanged(MemberView::from_member(&recipient, pending));
+        Ok((Some((batch, undo)), after))
+    }
+
+    /// Returns the deliveries of a claim whose caller is gone to `pending`,
+    /// with no attempt counted. Then emits `undo`: the pending count is again
+    /// the count before the claim.
+    async fn return_claim(&mut self, member: &MemberId, input: &InputId, undo: UiEvent) {
+        tracing::warn!(
+            member = %member,
+            input = %input,
+            "the caller of a claim dropped its reply; the deliveries go back to pending"
+        );
+        let returned = self
+            .writer
+            .finish_inputs(
+                member,
+                std::slice::from_ref(input),
+                None,
+                InputOutcome::Retry {
+                    count_attempt: false,
+                },
+            )
+            .await;
+        match returned {
+            Ok(_) => self.events.emit(undo),
+            // The deliveries stay `in_turn` until the next startup resets
+            // them. The UI already shows the claimed state.
+            Err(error) => tracing::error!(
+                member = %member,
+                %error,
+                "cannot return the deliveries of a dropped claim to pending"
+            ),
+        }
+    }
+
+    /// `FinishInputs`: the mapping of `docs/design.md`, section 4.1.
+    async fn finish_inputs(
+        &mut self,
+        member: &MemberId,
+        inputs: &[InputId],
+        turn: Option<&TurnId>,
+        outcome: InputOutcome,
+    ) -> Result<((), After), HubError> {
+        let row = self.member_row(member).await?;
+        let mut pending = self.pending_of(&row).await?;
+        // The messages of the open inputs, and the recipients that already
+        // failed for them, for the `failedFor` of a new failure.
+        let open = self.store.in_turn_deliveries(member).await?;
+        let counted = outcome
+            == InputOutcome::Retry {
+                count_attempt: true,
+            };
+        let failed_before = match (
+            counted,
+            open.iter().map(|(delivery, _)| delivery.seq).min(),
+            open.iter().map(|(delivery, _)| delivery.seq).max(),
+        ) {
+            (true, Some(first), Some(last)) => {
+                self.store
+                    .failed_deliveries(&row.room_id, first, last)
+                    .await?
+            }
+            _ => Vec::new(),
+        };
+
+        let changed = self
+            .writer
+            .finish_inputs(member, inputs, turn, outcome)
+            .await?;
+        tracing::debug!(member = %member, ?outcome, deliveries = changed.len(), "the hub finished inputs");
+
+        let mut after = After::default();
+        for delivery in &changed {
+            match delivery.state {
+                DeliveryState::Pending => pending = pending.saturating_add(1),
+                DeliveryState::Failed => {
+                    let message = open.iter().find(|(open_delivery, _)| {
+                        open_delivery.room_id == delivery.room_id
+                            && open_delivery.seq == delivery.seq
+                    });
+                    if let Some((_, message)) = message {
+                        let failed_for = failed_before
+                            .iter()
+                            .filter(|(seq, _)| *seq == delivery.seq)
+                            .map(|(_, recipient)| recipient.clone())
+                            .chain(std::iter::once(delivery.recipient.clone()))
+                            .collect();
+                        after
+                            .events
+                            .push(UiEvent::MessageAppended(MessageView::from_message(
+                                message, failed_for,
+                            )));
+                    }
+                    tracing::info!(
+                        room = %delivery.room_id,
+                        seq = delivery.seq,
+                        member = %member,
+                        "a delivery failed"
+                    );
+                }
+                DeliveryState::InTurn | DeliveryState::Done => {}
+            }
+        }
+        if !changed.is_empty() {
+            after
+                .events
+                .push(UiEvent::MemberChanged(MemberView::from_member(
+                    &row, pending,
+                )));
+        }
+        // After a retry the member can have deliveries to claim: the returned
+        // ones, and the ones that came while its turn ran.
+        if matches!(outcome, InputOutcome::Retry { .. }) && pending > 0 {
+            after.wakes.push(member.clone());
+        }
+        Ok(((), after))
+    }
+
+    /// `SetMemberStatus`: write the status, then show it.
+    async fn set_member_status(
+        &mut self,
+        member: &MemberId,
+        status: MemberStatus,
+    ) -> Result<((), After), HubError> {
+        let mut row = self.member_row(member).await?;
+        let pending = self.pending_of(&row).await?;
+        self.writer
+            .set_member_status(member, &status)
+            .await
+            .map_err(|error| match error {
+                StoreError::NotFound(_) => HubError::MemberNotFound(member.clone()),
+                other => HubError::Store(other),
+            })?;
+        row.status = status;
+        let after = After {
+            events: vec![UiEvent::MemberChanged(MemberView::from_member(
+                &row, pending,
+            ))],
+            ..After::default()
+        };
+        Ok(((), after))
+    }
+}
+
+/// The time now, in milliseconds since the Unix epoch.
+fn now_millis() -> UnixMillis {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the hub task with the real store on a temporary database, a
+    //! [`RecordingLink`] and a `RecordingSink`. They run on a multi-thread
+    //! runtime. No test sleeps: the hub emits and signals before it answers,
+    //! so a test that has the answer of a command sees its effects.
+
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use super::*;
+    use crate::events::RecordingSink;
+    use crate::model::{
+        ALL_MEMBERS, Delivery, Effort, MemberError, MemberErrorKind, Message, MessageKind,
+        NewAgent, ProviderId, RoutingState, Seq,
+    };
+    use crate::store::DATABASE_FILE;
+
+    /// A call of the hub to the supervisor.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Signal {
+        Added(MemberId),
+        Wake(MemberId),
+    }
+
+    type WakeCheck = Box<dyn Fn(&MemberId) + Send + Sync>;
+    type EventCheck = Box<dyn Fn(&UiEvent) + Send + Sync>;
+
+    /// A [`SupervisorLink`] that records each call. A test can also give a
+    /// check that runs in `wake`, in the hub task.
+    #[derive(Default)]
+    struct RecordingLink {
+        signals: Mutex<Vec<Signal>>,
+        on_wake: OnceLock<WakeCheck>,
+    }
+
+    impl RecordingLink {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Signal>> {
+            self.signals.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn take(&self) -> Vec<Signal> {
+            std::mem::take(&mut *self.lock())
+        }
+
+        /// The members that got a wake since the last `take`, in order.
+        fn take_wakes(&self) -> Vec<MemberId> {
+            self.take()
+                .into_iter()
+                .filter_map(|signal| match signal {
+                    Signal::Wake(member) => Some(member),
+                    Signal::Added(_) => None,
+                })
+                .collect()
+        }
+    }
+
+    impl SupervisorLink for RecordingLink {
+        fn member_added(&self, member: MemberId) {
+            self.lock().push(Signal::Added(member));
+        }
+
+        fn wake(&self, member: MemberId) {
+            if let Some(check) = self.on_wake.get() {
+                check(&member);
+            }
+            self.lock().push(Signal::Wake(member));
+        }
+    }
+
+    /// Runs a store read in a callback of the hub. The hub task calls the
+    /// callback, so the read sees exactly what the hub committed before it.
+    fn read_now<T>(read: impl std::future::Future<Output = T>) -> T {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(read))
+    }
+
+    /// The real hub on a temporary database. The temporary directory is also
+    /// the repository of each room.
+    struct Harness {
+        dir: tempfile::TempDir,
+        store: Store,
+        link: Arc<RecordingLink>,
+        sink: Arc<RecordingSink>,
+        events: Arc<dyn EventSink>,
+        hub: HubHandle,
+        task: Option<JoinHandle<HubWriter>>,
+    }
+
+    fn start(
+        writer: HubWriter,
+        store: &Store,
+        link: &Arc<RecordingLink>,
+        events: &Arc<dyn EventSink>,
+    ) -> (HubHandle, JoinHandle<HubWriter>) {
+        let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
+        let hub = Hub {
+            writer,
+            store: store.clone(),
+            link: Arc::clone(link) as Arc<dyn SupervisorLink>,
+            events: Arc::clone(events),
+        };
+        (handle, tokio::spawn(hub.run(rx)))
+    }
+
+    impl Harness {
+        async fn new() -> Self {
+            let sink = Arc::new(RecordingSink::new());
+            let events: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
+            Self::with_events(sink, events).await
+        }
+
+        async fn with_events(sink: Arc<RecordingSink>, events: Arc<dyn EventSink>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+            let writer = store.take_hub_writer().unwrap();
+            let link = Arc::new(RecordingLink::default());
+            let (hub, task) = start(writer, &store, &link, &events);
+            Self {
+                dir,
+                store,
+                link,
+                sink,
+                events,
+                hub,
+                task: Some(task),
+            }
+        }
+
+        /// Stops the hub and returns its writer.
+        async fn stop(&mut self) -> HubWriter {
+            self.hub.shutdown().await;
+            let task = self.task.take().expect("the hub runs");
+            task.await.unwrap()
+        }
+
+        /// Starts a new hub on the same database. The new hub knows only the
+        /// rows. `recover` does not run.
+        fn restart_with(&mut self, writer: HubWriter) {
+            let (hub, task) = start(writer, &self.store, &self.link, &self.events);
+            self.hub = hub;
+            assert!(self.task.replace(task).is_none(), "the old hub stopped");
+        }
+
+        async fn restart(&mut self) {
+            let writer = self.stop().await;
+            self.restart_with(writer);
+        }
+
+        fn spec(&self, name: &str, agents: &[&str]) -> NewRoom {
+            NewRoom {
+                name: name.to_owned(),
+                brief: format!("the brief of {name}"),
+                repo_path: self.repo(),
+                agents: agents
+                    .iter()
+                    .map(|agent| NewAgent {
+                        name: (*agent).to_owned(),
+                        role: format!("the role of {agent}"),
+                        provider: ProviderId::from("test-provider"),
+                        model: None,
+                        effort: Some(Effort::Low),
+                        prompt: format!("the prompt of {agent}"),
+                    })
+                    .collect(),
+            }
+        }
+
+        fn repo(&self) -> String {
+            self.dir.path().to_str().unwrap().to_owned()
+        }
+
+        /// Makes a room and forgets its events and signals.
+        async fn room(&self, agents: &[&str]) -> Room {
+            let snapshot = self
+                .hub
+                .create_room(self.spec("billing", agents))
+                .await
+                .unwrap();
+            self.sink.take();
+            self.link.take();
+            self.store.room(&snapshot.room.id).await.unwrap().unwrap()
+        }
+
+        async fn id(&self, room: &Room, name: &str) -> MemberId {
+            self.store
+                .members(&room.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|member| member.name == name)
+                .unwrap()
+                .id
+        }
+
+        async fn name_of(&self, id: &MemberId) -> String {
+            self.store.member(id).await.unwrap().unwrap().name
+        }
+
+        async fn human_post(
+            &self,
+            room: &Room,
+            draft: MessageDraft,
+        ) -> Result<PostReceipt, HubError> {
+            self.hub
+                .post(
+                    PostOrigin::Human {
+                        room: room.id.clone(),
+                    },
+                    draft,
+                )
+                .await
+        }
+
+        async fn agent_post(
+            &self,
+            room: &Room,
+            from: &str,
+            draft: MessageDraft,
+        ) -> Result<PostReceipt, HubError> {
+            let id = self.id(room, from).await;
+            self.hub.post(PostOrigin::Member(id), draft).await
+        }
+
+        async fn claim(&self, room: &Room, name: &str, input: &str) -> Option<TurnBatch> {
+            let id = self.id(room, name).await;
+            self.hub
+                .claim_deliveries(id, InputId::from(input))
+                .await
+                .unwrap()
+        }
+
+        async fn finish(&self, room: &Room, name: &str, input: &str, outcome: InputOutcome) {
+            let id = self.id(room, name).await;
+            self.hub
+                .finish_inputs(
+                    id,
+                    vec![InputId::from(input)],
+                    Some(TurnId::from(format!("turn-{input}"))),
+                    outcome,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn message(&self, room: &Room, seq: Seq) -> Message {
+            let mut messages = self
+                .store
+                .messages(&room.id, Some(seq - 1), 1, None)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 1, "message {seq} is in the store");
+            messages.remove(0)
+        }
+
+        async fn all_messages(&self, room: &Room) -> Vec<Message> {
+            self.store
+                .messages(&room.id, Some(0), 1000, None)
+                .await
+                .unwrap()
+        }
+
+        /// The deliveries of a message by recipient name.
+        async fn deliveries(&self, room: &Room, seq: Seq) -> BTreeMap<String, Delivery> {
+            let mut by_name = BTreeMap::new();
+            for delivery in self.store.deliveries(&room.id, seq).await.unwrap() {
+                by_name.insert(self.name_of(&delivery.recipient).await, delivery);
+            }
+            by_name
+        }
+
+        /// The `MemberChanged` events since the last `take`, as (name,
+        /// pending count).
+        fn take_member_changes(&self) -> Vec<(String, u32)> {
+            self.sink
+                .take()
+                .into_iter()
+                .filter_map(|event| match event {
+                    UiEvent::MemberChanged(view) => Some((view.name, view.pending_deliveries)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn draft(to: &[&str], body: &str) -> MessageDraft {
+        MessageDraft {
+            to: to.iter().map(|name| (*name).to_owned()).collect(),
+            body: body.to_owned(),
+            kind: None,
+            reply_to: None,
+        }
+    }
+
+    fn draft_of_kind(to: &[&str], kind: MessageKind) -> MessageDraft {
+        MessageDraft {
+            kind: Some(kind),
+            ..draft(to, "status")
+        }
+    }
+
+    fn retry(count_attempt: bool) -> InputOutcome {
+        InputOutcome::Retry { count_attempt }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_room_writes_the_room_the_human_and_the_agents() {
+        let h = Harness::new().await;
+        let snapshot = h
+            .hub
+            .create_room(h.spec("billing", &["impl", "reviewer"]))
+            .await
+            .unwrap();
+
+        let room = h.store.room(&snapshot.room.id).await.unwrap().unwrap();
+        assert_eq!(room.name, "billing");
+        assert_eq!(room.brief, "the brief of billing");
+        assert_eq!(room.state, RoomState::Running);
+        assert_eq!(room.next_seq, 1);
+        assert_eq!(room.repo_path, Some(h.repo()));
+        assert_eq!(snapshot.room, RoomSummary::from_room(&room));
+
+        let members = h.store.members(&room.id).await.unwrap();
+        let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
+        assert_eq!(names, ["impl", "reviewer", HUMAN_MEMBER_NAME]);
+        for agent in &members[..2] {
+            assert_eq!(agent.kind, MemberKind::Agent);
+            assert_eq!(agent.room_id, room.id);
+            assert_eq!(agent.provider, Some(ProviderId::from("test-provider")));
+            assert_eq!(agent.permission_preset, Some(PermissionPreset::FullAuto));
+            assert_eq!(agent.launch_env, LaunchEnv::Native);
+            assert_eq!(agent.cwd, Some(h.repo()));
+            assert_eq!(agent.status, MemberStatus::new(MemberState::Starting));
+            assert_eq!(agent.effort, Some(Effort::Low));
+            assert_eq!(agent.prompt, format!("the prompt of {}", agent.name));
+            assert_eq!(agent.role, format!("the role of {}", agent.name));
+            assert!(!agent.is_moderator);
+        }
+        let human = &members[2];
+        assert_eq!(human.kind, MemberKind::Human);
+        assert_eq!(human.provider, None);
+        assert_eq!(human.permission_preset, None);
+        assert_eq!(human.cwd, None);
+
+        let views: Vec<MemberView> = members
+            .iter()
+            .map(|member| MemberView::from_member(member, 0))
+            .collect();
+        assert_eq!(snapshot.members, views);
+        assert_eq!(
+            h.sink.take(),
+            [UiEvent::RoomChanged(RoomSummary::from_room(&room))]
+        );
+        assert_eq!(
+            h.link.take(),
+            [
+                Signal::Added(members[0].id.clone()),
+                Signal::Added(members[1].id.clone())
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_room_refuses_a_spec_that_is_not_valid_and_writes_nothing() {
+        let h = Harness::new().await;
+        h.room(&["impl"]).await;
+        // The unique check ignores the case.
+        let error = h
+            .hub
+            .create_room(h.spec("BILLING", &["impl"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        let error = h
+            .hub
+            .create_room(h.spec("other", &["human"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(h.store.rooms().await.unwrap().len(), 1);
+        assert!(h.sink.take().is_empty());
+        assert!(h.link.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rule_1_a_post_to_a_closed_room_gives_room_closed_and_writes_nothing() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        h.human_post(&room, draft(&["impl"], "first"))
+            .await
+            .unwrap();
+
+        let mut writer = h.stop().await;
+        writer
+            .set_room_state(&room.id, RoomState::Closed)
+            .await
+            .unwrap();
+        h.restart_with(writer);
+        h.sink.take();
+        h.link.take();
+
+        let error = h
+            .human_post(&room, draft(&["impl"], "second"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::RoomClosed), "{error:?}");
+        let error = h
+            .agent_post(&room, "impl", draft(&["reviewer"], "third"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::RoomClosed), "{error:?}");
+
+        assert_eq!(h.all_messages(&room).await.len(), 1);
+        assert_eq!(h.store.room(&room.id).await.unwrap().unwrap().next_seq, 2);
+        // A closed room also gives no turn: the claim answers `None`, and the
+        // delivery stays `pending`.
+        assert_eq!(h.claim(&room, "impl", "i1").await, None);
+        assert_eq!(
+            h.deliveries(&room, 1).await["impl"].state,
+            DeliveryState::Pending
+        );
+        assert!(h.sink.take().is_empty());
+        assert!(h.link.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rule_2_an_fyi_is_stored_only_with_no_delivery_and_no_wake() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        let impl_id = h.id(&room, "impl").await;
+
+        let receipt = h
+            .human_post(&room, draft_of_kind(&["impl"], MessageKind::Fyi))
+            .await
+            .unwrap();
+        assert_eq!(receipt.seq, 1);
+        assert!(receipt.delivered_to.is_empty());
+        let message = h.message(&room, 1).await;
+        assert_eq!(message.routing_state, RoutingState::StoredOnly);
+        assert_eq!(message.kind, MessageKind::Fyi);
+        assert_eq!(message.to, [impl_id]);
+
+        let receipt = h
+            .agent_post(&room, "reviewer", draft_of_kind(&[], MessageKind::Fyi))
+            .await
+            .unwrap();
+        assert_eq!(receipt.seq, 2);
+        assert_eq!(
+            h.message(&room, 2).await.routing_state,
+            RoutingState::StoredOnly
+        );
+
+        assert!(h.deliveries(&room, 1).await.is_empty());
+        assert!(h.deliveries(&room, 2).await.is_empty());
+        assert!(h.link.take().is_empty());
+        let events = h.sink.take();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, UiEvent::MessageAppended(_)))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rule_3_each_named_agent_gets_one_delivery_and_one_wake() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer", "tester"]).await;
+        let id = |name: &'static str| h.id(&room, name);
+        let (impl_id, reviewer, tester) =
+            (id("impl").await, id("reviewer").await, id("tester").await);
+
+        // Two named agents.
+        let receipt = h
+            .human_post(&room, draft(&["impl", "@reviewer"], "review this"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.delivered_to, ["impl", "reviewer"]);
+        assert!(!receipt.to_human);
+        let deliveries = h.deliveries(&room, receipt.seq).await;
+        assert_eq!(deliveries.keys().collect::<Vec<_>>(), ["impl", "reviewer"]);
+        assert!(
+            deliveries
+                .values()
+                .all(|delivery| delivery.state == DeliveryState::Pending && delivery.attempts == 0)
+        );
+        assert_eq!(h.link.take_wakes(), [impl_id.clone(), reviewer.clone()]);
+        assert_eq!(
+            h.message(&room, receipt.seq).await.routing_state,
+            RoutingState::Addressed
+        );
+
+        // `all` from the human expands to each agent, in roster order.
+        let receipt = h
+            .human_post(&room, draft(&[ALL_MEMBERS], "to everyone"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.delivered_to, ["impl", "reviewer", "tester"]);
+        assert!(!receipt.to_human, "all expands to the agents only");
+        assert_eq!(
+            h.message(&room, receipt.seq).await.to,
+            [impl_id.clone(), reviewer.clone(), tester.clone()]
+        );
+        assert_eq!(h.deliveries(&room, receipt.seq).await.len(), 3);
+        assert_eq!(
+            h.link.take_wakes(),
+            [impl_id.clone(), reviewer.clone(), tester.clone()]
+        );
+
+        // The sender gets no delivery of its own message.
+        let receipt = h
+            .agent_post(
+                &room,
+                "impl",
+                draft(&["impl", "reviewer", "tester"], "done"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.delivered_to, ["reviewer", "tester"]);
+        assert_eq!(
+            h.deliveries(&room, receipt.seq)
+                .await
+                .keys()
+                .collect::<Vec<_>>(),
+            ["reviewer", "tester"]
+        );
+        assert_eq!(h.link.take_wakes(), [reviewer, tester]);
+
+        // The human is a valid name, and gets no delivery and no wake.
+        let receipt = h
+            .agent_post(&room, "impl", draft(&[HUMAN_MEMBER_NAME], "a question"))
+            .await
+            .unwrap();
+        assert!(receipt.delivered_to.is_empty());
+        assert!(receipt.to_human);
+        let message = h.message(&room, receipt.seq).await;
+        assert_eq!(message.routing_state, RoutingState::Addressed);
+        assert_eq!(message.to, [h.id(&room, HUMAN_MEMBER_NAME).await]);
+        assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+        assert!(h.link.take().is_empty());
+
+        // The human and an agent: one delivery, and the human got it.
+        let receipt = h
+            .agent_post(
+                &room,
+                "impl",
+                draft(&["reviewer", HUMAN_MEMBER_NAME], "both"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.delivered_to, ["reviewer"]);
+        assert!(receipt.to_human);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_empty_to_needs_routing_from_an_agent_and_is_refused_from_the_human() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+
+        let receipt = h
+            .agent_post(&room, "impl", draft(&[], "who reviews?"))
+            .await
+            .unwrap();
+        assert!(receipt.delivered_to.is_empty());
+        assert_eq!(
+            h.message(&room, receipt.seq).await.routing_state,
+            RoutingState::NeedsRouting
+        );
+        assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+        // A `to` with only the sender is an empty `to`.
+        let receipt = h
+            .agent_post(&room, "impl", draft(&["impl"], "me"))
+            .await
+            .unwrap();
+        assert_eq!(
+            h.message(&room, receipt.seq).await.routing_state,
+            RoutingState::NeedsRouting
+        );
+        assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+        assert!(h.link.take().is_empty());
+
+        let error = h.human_post(&room, draft(&[], "hello")).await.unwrap_err();
+        assert!(matches!(error, HubError::NoRecipient), "{error:?}");
+        assert_eq!(h.all_messages(&room).await.len(), 2);
+        assert_eq!(h.store.room(&room.id).await.unwrap().unwrap().next_seq, 3);
+        assert!(h.link.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_post_writes_nothing_and_the_seq_does_not_move() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        let cases = [
+            draft(&["nobody"], "x"),
+            draft(&["impl"], ""),
+            draft(&["impl"], "a\u{0}b"),
+            MessageDraft {
+                reply_to: Some(1),
+                ..draft(&["impl"], "x")
+            },
+        ];
+        for case in cases {
+            assert!(h.human_post(&room, case).await.is_err());
+        }
+        let error = h
+            .agent_post(&room, "impl", draft(&[ALL_MEMBERS], "x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::AllNotAllowed), "{error:?}");
+        let error = h
+            .hub
+            .post(
+                PostOrigin::Member(MemberId::from("nobody")),
+                draft(&["impl"], "x"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::MemberNotFound(_)), "{error:?}");
+        let error = h
+            .hub
+            .post(
+                PostOrigin::Human {
+                    room: RoomId::from("nowhere"),
+                },
+                draft(&["impl"], "x"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::RoomNotFound(_)), "{error:?}");
+
+        assert!(h.all_messages(&room).await.is_empty());
+        assert!(h.sink.take().is_empty());
+        assert!(h.link.take().is_empty());
+        assert_eq!(
+            h.human_post(&room, draft(&["impl"], "ok"))
+                .await
+                .unwrap()
+                .seq,
+            1
+        );
+    }
+
+    /// An [`EventSink`] that runs a check in `emit`, in the hub task, and
+    /// then records the event.
+    struct CheckingSink {
+        inner: Arc<RecordingSink>,
+        check: OnceLock<EventCheck>,
+    }
+
+    impl EventSink for CheckingSink {
+        fn emit(&self, event: UiEvent) {
+            if let Some(check) = self.check.get() {
+                check(&event);
+            }
+            self.inner.emit(event);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_message_is_committed_before_the_wake_and_before_the_events() {
+        let sink = Arc::new(RecordingSink::new());
+        let checking = Arc::new(CheckingSink {
+            inner: Arc::clone(&sink),
+            check: OnceLock::new(),
+        });
+        let h = Harness::with_events(sink, Arc::clone(&checking) as Arc<dyn EventSink>).await;
+        let room = h.room(&["impl", "reviewer"]).await;
+
+        // Each callback reads the store at the moment of the call.
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        {
+            let (store, seen) = (h.store.clone(), Arc::clone(&seen));
+            let room_id = room.id.clone();
+            let check = move |member: &MemberId| {
+                let last = read_now(store.messages(&room_id, None, 1, None)).unwrap();
+                let last = last.last().map(|message| message.seq).unwrap_or(0);
+                let deliveries = read_now(store.deliveries(&room_id, last)).unwrap();
+                let pending = deliveries.iter().any(|delivery| {
+                    delivery.recipient == *member && delivery.state == DeliveryState::Pending
+                });
+                seen.lock().unwrap().push(format!("wake {last} {pending}"));
+            };
+            assert!(h.link.on_wake.set(Box::new(check)).is_ok());
+        }
+        {
+            let (store, seen) = (h.store.clone(), Arc::clone(&seen));
+            let check = move |event: &UiEvent| match event {
+                UiEvent::MessageAppended(view) => {
+                    let stored =
+                        read_now(store.messages(&view.room_id, Some(view.seq - 1), 1, None))
+                            .unwrap();
+                    let same = stored.len() == 1
+                        && MessageView::from_message(&stored[0], Vec::new()) == *view;
+                    seen.lock()
+                        .unwrap()
+                        .push(format!("appended {} {same}", view.seq));
+                }
+                UiEvent::MemberChanged(view) => {
+                    let counts = read_now(store.pending_counts(&view.room_id)).unwrap();
+                    let stored = counts
+                        .iter()
+                        .find(|(id, _)| *id == view.id)
+                        .map_or(0, |(_, count)| *count);
+                    seen.lock().unwrap().push(format!(
+                        "member {} {}",
+                        view.pending_deliveries,
+                        stored == view.pending_deliveries
+                    ));
+                }
+                _ => {}
+            };
+            assert!(checking.check.set(Box::new(check)).is_ok());
+        }
+
+        h.human_post(&room, draft(&["impl", "reviewer"], "one"))
+            .await
+            .unwrap();
+        h.agent_post(&room, "impl", draft(&["reviewer"], "two"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "appended 1 true",
+                "member 1 true",
+                "member 1 true",
+                "wake 1 true",
+                "wake 1 true",
+                "appended 2 true",
+                "member 2 true",
+                "wake 2 true",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seq_has_no_gap_over_50_posts_from_3_senders_at_the_same_time() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        let senders = [
+            (
+                PostOrigin::Human {
+                    room: room.id.clone(),
+                },
+                "impl",
+                17,
+            ),
+            (
+                PostOrigin::Member(h.id(&room, "impl").await),
+                "reviewer",
+                17,
+            ),
+            (
+                PostOrigin::Member(h.id(&room, "reviewer").await),
+                "impl",
+                16,
+            ),
+        ];
+        let start = Arc::new(tokio::sync::Barrier::new(senders.len()));
+        let tasks: Vec<_> = senders
+            .into_iter()
+            .map(|(origin, to, count)| {
+                let (hub, start) = (h.hub.clone(), Arc::clone(&start));
+                tokio::spawn(async move {
+                    start.wait().await;
+                    let mut seqs = Vec::new();
+                    for n in 0..count {
+                        let receipt = hub
+                            .post(origin.clone(), draft(&[to], &format!("post {n}")))
+                            .await
+                            .unwrap();
+                        seqs.push(receipt.seq);
+                    }
+                    seqs
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for task in tasks {
+            let seqs = task.await.unwrap();
+            // The posts of one sender keep their order.
+            assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+            all.extend(seqs);
+        }
+        all.sort_unstable();
+        let expected: Vec<Seq> = (1..=50).collect();
+        assert_eq!(all, expected);
+
+        let stored: Vec<Seq> = h
+            .all_messages(&room)
+            .await
+            .iter()
+            .map(|message| message.seq)
+            .collect();
+        assert_eq!(stored, expected);
+        assert_eq!(h.store.room(&room.id).await.unwrap().unwrap().next_seq, 51);
+        // The events of new messages come in `seq` order.
+        let appended: Vec<Seq> = h
+            .sink
+            .take()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::MessageAppended(view) => Some(view.seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(appended, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn depth_comes_from_the_open_inputs_of_the_sender_also_after_a_restart() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer", "tester"]).await;
+
+        // A human message has depth 0.
+        let seq = h
+            .human_post(&room, draft(&["reviewer"], "a"))
+            .await
+            .unwrap()
+            .seq;
+        assert_eq!(h.message(&room, seq).await.depth, 0);
+        // A chain makes a message of depth 2 for impl.
+        h.claim(&room, "reviewer", "r1").await.unwrap();
+        let seq = h
+            .agent_post(&room, "reviewer", draft(&["tester"], "b"))
+            .await
+            .unwrap()
+            .seq;
+        assert_eq!(h.message(&room, seq).await.depth, 1);
+        h.claim(&room, "tester", "t1").await.unwrap();
+        let seq = h
+            .agent_post(&room, "tester", draft(&["impl"], "c"))
+            .await
+            .unwrap()
+            .seq;
+        assert_eq!(h.message(&room, seq).await.depth, 2);
+        h.human_post(&room, draft(&["impl"], "d")).await.unwrap();
+
+        // impl takes the inputs with the depths 2 and 0 in one turn.
+        let batch = h.claim(&room, "impl", "i1").await.unwrap();
+        let depths: Vec<u32> = {
+            let mut depths = Vec::new();
+            for item in &batch.items {
+                depths.push(h.message(&room, item.seq).await.depth);
+            }
+            depths
+        };
+        assert_eq!(depths, [2, 0]);
+        let seq = h
+            .agent_post(&room, "impl", draft(&["reviewer"], "e"))
+            .await
+            .unwrap()
+            .seq;
+        assert_eq!(h.message(&room, seq).await.depth, 3);
+
+        // An agent with no input in a turn sends at depth 1.
+        h.finish(&room, "tester", "t1", InputOutcome::Done).await;
+        let seq = h
+            .agent_post(&room, "tester", draft(&["impl"], "f"))
+            .await
+            .unwrap()
+            .seq;
+        assert_eq!(h.message(&room, seq).await.depth, 1);
+
+        // A new hub reads the open inputs from the store.
+        h.restart().await;
+        let impl_id = h.id(&room, "impl").await;
+        let open: Vec<u32> = h
+            .store
+            .in_turn_deliveries(&impl_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, message)| message.depth)
+            .collect();
+        assert_eq!(open, [2, 0]);
+        let seq = h
+            .agent_post(&room, "impl", draft(&["reviewer"], "g"))
+            .await
+            .unwrap()
+            .seq;
+        assert_eq!(h.message(&room, seq).await.depth, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_builds_the_turn_batch_in_seq_order() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        h.human_post(&room, draft(&["impl"], "first"))
+            .await
+            .unwrap();
+        h.agent_post(
+            &room,
+            "reviewer",
+            MessageDraft {
+                kind: Some(MessageKind::Result),
+                reply_to: Some(1),
+                ..draft(&["impl"], "second")
+            },
+        )
+        .await
+        .unwrap();
+        let batch = h.claim(&room, "impl", "i1").await.unwrap();
+        assert_eq!(
+            batch,
+            TurnBatch {
+                room_name: "billing".into(),
+                recipient_name: "impl".into(),
+                items: vec![
+                    TurnItem {
+                        seq: 1,
+                        from_name: HUMAN_MEMBER_NAME.into(),
+                        from_kind: MemberKind::Human,
+                        kind: MessageKind::Message,
+                        reply_to: None,
+                        body: "first".into(),
+                    },
+                    TurnItem {
+                        seq: 2,
+                        from_name: "reviewer".into(),
+                        from_kind: MemberKind::Agent,
+                        kind: MessageKind::Result,
+                        reply_to: Some(1),
+                        body: "second".into(),
+                    },
+                ],
+                roster: None,
+            }
+        );
+        // Nothing more is pending.
+        assert_eq!(h.claim(&room, "impl", "i2").await, None);
+        let error = h
+            .hub
+            .claim_deliveries(MemberId::from("nobody"), InputId::from("i3"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::MemberNotFound(_)), "{error:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_delivery_lifecycle_follows_the_outcome_of_the_turn() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+
+        // Claim, then done.
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        h.claim(&room, "impl", "i1").await.unwrap();
+        let delivery = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::InTurn);
+        assert_eq!(delivery.input_id, Some(InputId::from("i1")));
+        h.link.take();
+        h.finish(&room, "impl", "i1", InputOutcome::Done).await;
+        let delivery = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::Done);
+        assert_eq!(delivery.turn_id, Some(TurnId::from("turn-i1")));
+        assert!(h.link.take().is_empty(), "no wake after done");
+
+        // A counted retry returns the delivery to pending and wakes. The
+        // third one makes it failed.
+        h.human_post(&room, draft(&["impl"], "two")).await.unwrap();
+        for (attempt, input) in [(1, "i2"), (2, "i3")] {
+            h.claim(&room, "impl", input).await.unwrap();
+            h.link.take();
+            h.sink.take();
+            h.finish(&room, "impl", input, retry(true)).await;
+            let delivery = &h.deliveries(&room, 2).await["impl"];
+            assert_eq!(delivery.state, DeliveryState::Pending);
+            assert_eq!(delivery.attempts, attempt);
+            assert_eq!(delivery.input_id, None);
+            assert_eq!(h.link.take_wakes(), std::slice::from_ref(&impl_id));
+            assert!(
+                !h.sink
+                    .take()
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::MessageAppended(_)))
+            );
+        }
+        h.claim(&room, "impl", "i4").await.unwrap();
+        h.link.take();
+        h.sink.take();
+        h.finish(&room, "impl", "i4", retry(true)).await;
+        let delivery = &h.deliveries(&room, 2).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::Failed);
+        assert_eq!(delivery.attempts, 3);
+        assert!(h.link.take().is_empty(), "nothing is pending, so no wake");
+        let appended: Vec<MessageView> = h
+            .sink
+            .take()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::MessageAppended(view) => Some(view),
+                _ => None,
+            })
+            .collect();
+        let message = h.message(&room, 2).await;
+        assert_eq!(
+            appended,
+            [MessageView::from_message(&message, vec![impl_id.clone()])]
+        );
+
+        // An uncounted retry does not change the attempts.
+        h.human_post(&room, draft(&["impl"], "three"))
+            .await
+            .unwrap();
+        h.claim(&room, "impl", "i5").await.unwrap();
+        h.link.take();
+        h.finish(&room, "impl", "i5", retry(false)).await;
+        let delivery = &h.deliveries(&room, 3).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::Pending);
+        assert_eq!(delivery.attempts, 0);
+        assert_eq!(h.link.take_wakes(), [impl_id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_for_keeps_the_earlier_failures_of_the_message() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        h.human_post(&room, draft(&["impl", "reviewer"], "one"))
+            .await
+            .unwrap();
+        for name in ["impl", "reviewer"] {
+            for n in 0..3 {
+                let input = format!("{name}-{n}");
+                h.claim(&room, name, &input).await.unwrap();
+                h.finish(&room, name, &input, retry(true)).await;
+            }
+        }
+        let last = h
+            .sink
+            .take()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::MessageAppended(view) => Some(view),
+                _ => None,
+            })
+            .next_back()
+            .unwrap();
+        let mut failed: Vec<MemberId> = last.failed_for.clone();
+        failed.sort();
+        let mut expected = vec![h.id(&room, "impl").await, h.id(&room, "reviewer").await];
+        expected.sort();
+        assert_eq!(failed, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_of_a_busy_member_takes_only_the_new_deliveries() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        let first = h.claim(&room, "impl", "i1").await.unwrap();
+        assert_eq!(
+            first.items.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            [1]
+        );
+
+        h.human_post(&room, draft(&["impl"], "two")).await.unwrap();
+        let second = h.claim(&room, "impl", "i2").await.unwrap();
+        assert_eq!(
+            second.items.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            [2]
+        );
+
+        let one = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!(
+            (one.state, one.input_id.clone()),
+            (DeliveryState::InTurn, Some(InputId::from("i1")))
+        );
+        let two = &h.deliveries(&room, 2).await["impl"];
+        assert_eq!(
+            (two.state, two.input_id.clone()),
+            (DeliveryState::InTurn, Some(InputId::from("i2")))
+        );
+        assert_eq!(h.claim(&room, "impl", "i3").await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn member_changed_carries_the_pending_count() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+
+        h.human_post(&room, draft(&["impl", "reviewer"], "one"))
+            .await
+            .unwrap();
+        assert_eq!(
+            h.take_member_changes(),
+            [("impl".into(), 1), ("reviewer".into(), 1)]
+        );
+        h.human_post(&room, draft(&["impl"], "two")).await.unwrap();
+        assert_eq!(h.take_member_changes(), [("impl".into(), 2)]);
+
+        h.claim(&room, "impl", "i1").await.unwrap();
+        assert_eq!(h.take_member_changes(), [("impl".into(), 0)]);
+        h.human_post(&room, draft(&["impl"], "three"))
+            .await
+            .unwrap();
+        assert_eq!(h.take_member_changes(), [("impl".into(), 1)]);
+        h.finish(&room, "impl", "i1", retry(true)).await;
+        assert_eq!(h.take_member_changes(), [("impl".into(), 3)]);
+
+        h.claim(&room, "impl", "i2").await.unwrap();
+        assert_eq!(h.take_member_changes(), [("impl".into(), 0)]);
+        h.finish(&room, "impl", "i2", InputOutcome::Done).await;
+        assert_eq!(h.take_member_changes(), [("impl".into(), 0)]);
+        // A finish that changes nothing sends no event.
+        h.finish(&room, "impl", "i2", InputOutcome::Done).await;
+        assert!(h.take_member_changes().is_empty());
+        // The pending count of reviewer did not change.
+        assert_eq!(
+            h.store.pending_counts(&room.id).await.unwrap(),
+            [(h.id(&room, "reviewer").await, 1)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn set_member_status_writes_and_emits_the_full_view() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        h.sink.take();
+
+        let status = MemberStatus {
+            state: MemberState::Error,
+            error: Some(MemberError {
+                kind: MemberErrorKind::LoginNeeded,
+                message: "log in".into(),
+            }),
+            route: None,
+        };
+        h.hub
+            .set_member_status(impl_id.clone(), status.clone())
+            .await
+            .unwrap();
+        let row = h.store.member(&impl_id).await.unwrap().unwrap();
+        assert_eq!(row.status, status);
+        assert_eq!(
+            h.sink.take(),
+            [UiEvent::MemberChanged(MemberView::from_member(&row, 1))]
+        );
+
+        let error = h
+            .hub
+            .set_member_status(MemberId::from("nobody"), status)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::MemberNotFound(_)), "{error:?}");
+        assert!(h.sink.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_handles_the_queue_then_each_call_gives_stopped() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let writer = h.stop().await;
+
+        // Two posts, a shutdown and one more post wait in the queue before
+        // the hub runs. The hub handles the full queue, also the post after
+        // the shutdown.
+        let (hub, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
+        let queue_post = |n: usize| {
+            let (hub, room) = (hub.clone(), room.id.clone());
+            tokio::spawn(async move {
+                hub.post(
+                    PostOrigin::Human { room },
+                    draft(&["impl"], &format!("queued {n}")),
+                )
+                .await
+            })
+        };
+        let mut posts = Vec::new();
+        for n in 0..2 {
+            posts.push(queue_post(n));
+            while rx.len() < n + 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let stopping = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.shutdown().await })
+        };
+        while rx.len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        posts.push(queue_post(2));
+        while rx.len() < 4 {
+            tokio::task::yield_now().await;
+        }
+        let task = tokio::spawn(
+            Hub {
+                writer,
+                store: h.store.clone(),
+                link: Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
+                events: Arc::clone(&h.events),
+            }
+            .run(rx),
+        );
+        // The shutdown returns after each post in the queue is handled.
+        stopping.await.unwrap();
+        let mut seqs = Vec::new();
+        for post in posts {
+            seqs.push(post.await.unwrap().unwrap().seq);
+        }
+        assert_eq!(seqs, [1, 2, 3]);
+        task.await.unwrap();
+
+        let impl_id = h.id(&room, "impl").await;
+        let human = PostOrigin::Human {
+            room: room.id.clone(),
+        };
+        assert!(matches!(
+            hub.create_room(h.spec("other", &["impl"])).await,
+            Err(HubError::Stopped)
+        ));
+        assert!(matches!(
+            hub.post(human, draft(&["impl"], "late")).await,
+            Err(HubError::Stopped)
+        ));
+        assert!(matches!(
+            hub.claim_deliveries(impl_id.clone(), InputId::from("i1"))
+                .await,
+            Err(HubError::Stopped)
+        ));
+        assert!(matches!(
+            hub.finish_inputs(
+                impl_id.clone(),
+                vec![InputId::from("i1")],
+                None,
+                InputOutcome::Done
+            )
+            .await,
+            Err(HubError::Stopped)
+        ));
+        assert!(matches!(
+            hub.set_member_status(impl_id, MemberStatus::new(MemberState::Idle))
+                .await,
+            Err(HubError::Stopped)
+        ));
+        // A shutdown of a stopped hub returns at once.
+        hub.shutdown().await;
+        assert_eq!(h.all_messages(&room).await.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_handle_of_spawn_hub_gives_stopped_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let writer = store.take_hub_writer().unwrap();
+        let link: Arc<dyn SupervisorLink> = Arc::new(RecordingLink::default());
+        let events: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+        let (hub, task) = spawn_hub(writer, store, link, events);
+        hub.shutdown().await;
+        task.await.unwrap();
+        let error = hub
+            .post(
+                PostOrigin::Human {
+                    room: RoomId::from("r"),
+                },
+                draft(&["impl"], "x"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Stopped), "{error:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_error_answers_store_and_the_hub_stays_alive() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        h.sink.take();
+        h.link.take();
+
+        // Each call to the store fails from now on.
+        h.store.close().await;
+        let error = h
+            .human_post(&room, draft(&["impl"], "two"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Store(_)), "{error:?}");
+        let error = h
+            .hub
+            .claim_deliveries(MemberId::from("x"), InputId::from("i1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Store(_)), "{error:?}");
+        let error = h
+            .hub
+            .create_room(h.spec("other", &["impl"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Store(_)), "{error:?}");
+        assert!(h.sink.take().is_empty());
+        assert!(h.link.take().is_empty());
+        drop(h.stop().await);
+
+        // The failed post did not move `seq`: a new store continues at 2.
+        let store = Store::open(&h.dir.path().join(DATABASE_FILE))
+            .await
+            .unwrap();
+        h.store = store;
+        let writer = h.store.take_hub_writer().unwrap();
+        h.restart_with(writer);
+        assert_eq!(
+            h.human_post(&room, draft(&["impl"], "two"))
+                .await
+                .unwrap()
+                .seq,
+            2
+        );
+    }
+
+    /// A hub with no task, for the tests that call `handle` with a reply
+    /// whose receiver is dropped.
+    async fn manual_hub(h: &mut Harness) -> Hub {
+        let writer = h.stop().await;
+        Hub {
+            writer,
+            store: h.store.clone(),
+            link: Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
+            events: Arc::clone(&h.events),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_post_whose_caller_is_gone_stays_committed_and_wakes() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let mut hub = manual_hub(&mut h).await;
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let command = HubCommand::Post {
+            origin: PostOrigin::Human {
+                room: room.id.clone(),
+            },
+            draft: draft(&["impl"], "one"),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        assert_eq!(h.all_messages(&room).await.len(), 1);
+        assert_eq!(h.link.take_wakes(), [h.id(&room, "impl").await]);
+        assert!(
+            h.sink
+                .take()
+                .iter()
+                .any(|event| matches!(event, UiEvent::MessageAppended(view) if view.seq == 1))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_whose_caller_is_gone_returns_its_deliveries_to_pending() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        h.sink.take();
+        let impl_id = h.id(&room, "impl").await;
+        let mut hub = manual_hub(&mut h).await;
+
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let command = HubCommand::ClaimDeliveries {
+            member: impl_id.clone(),
+            input: InputId::from("i1"),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        let delivery = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::Pending);
+        assert_eq!(delivery.attempts, 0);
+        assert_eq!(delivery.input_id, None);
+        // The claim showed 0 pending, the return shows 1 again.
+        assert_eq!(
+            h.take_member_changes(),
+            [("impl".into(), 0), ("impl".into(), 1)]
+        );
+
+        // The next claim gets the message.
+        let (reply, answer) = oneshot::channel();
+        let command = HubCommand::ClaimDeliveries {
+            member: impl_id,
+            input: InputId::from("i2"),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        let batch = answer.await.unwrap().unwrap().unwrap();
+        assert_eq!(batch.items.len(), 1);
+    }
 }
