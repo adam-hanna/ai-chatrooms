@@ -15,9 +15,10 @@ import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { RoutingState } from "../../bindings/RoutingState";
 import { toCoreError } from "../../core/errors";
-import { isRemoved, presetWarning } from "../../state/members";
+import { isRemoved } from "../../state/members";
 import { Markdown, PlainBody } from "../markdown/Markdown";
-import { FullAutoBadge } from "../setup/FullAuto";
+import { PresetWarningBadge } from "../members/PresetWarningBadge";
+import { type PresetWarning, presetWarning } from "../members/presetWarning";
 import { announcement, KIND_LABELS, memberName, recipientNames, UNKNOWN_MEMBER } from "./describe";
 import "./timeline.css";
 
@@ -483,7 +484,8 @@ type Row = {
   senderRole: string;
   own: boolean;
   removed: boolean;
-  fullAuto: boolean;
+  /** The safety badge of the sender (`presetWarning`, design 8.4). */
+  warning: PresetWarning;
   kind: MessageKind;
   urgent: boolean;
   recipients: readonly string[];
@@ -513,9 +515,10 @@ function rowOf(
     senderRole: sender?.role ?? "",
     own: sender?.kind === "human",
     removed: sender !== undefined && isRemoved(sender),
-    // The one rule of the app (`presetWarning`): it fails closed, so an agent
-    // with no preset or an unknown preset also shows the warning.
-    fullAuto: sender !== undefined && presetWarning(sender.permissionPreset, sender.kind) !== null,
+    // The one rule of the app (design 8.4, "The safety badge"): it fails
+    // closed, so an agent with no preset or an unknown preset shows "Safety
+    // unknown". A sender that the members do not hold shows no badge.
+    warning: sender === undefined ? null : presetWarning(sender.permissionPreset, sender.kind),
     kind: message.kind,
     urgent: message.urgent,
     recipients: recipientNames(message, members),
@@ -543,7 +546,7 @@ function sameRow(a: { row: Row; onJump: unknown }, b: { row: Row; onJump: unknow
     x.senderRole === y.senderRole &&
     x.own === y.own &&
     x.removed === y.removed &&
-    x.fullAuto === y.fullAuto &&
+    x.warning === y.warning &&
     x.kind === y.kind &&
     x.urgent === y.urgent &&
     sameList(x.recipients, y.recipients) &&
@@ -621,7 +624,7 @@ function MessageHeader(props: { row: Row }): JSX.Element {
       {row.senderRole.length > 0 && <bdi className="timeline-role">{row.senderRole}</bdi>}
       {row.own && <span className="badge">You</span>}
       {row.removed && <span className="badge">Removed</span>}
-      {row.fullAuto && <FullAutoBadge />}
+      {row.warning !== null && <PresetWarningBadge warning={row.warning} />}
       <span className={`badge timeline-kind timeline-kind-${row.kind}`}>
         {KIND_LABELS[row.kind]}
       </span>

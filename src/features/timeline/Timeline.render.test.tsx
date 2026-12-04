@@ -10,6 +10,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
 import { HUMAN, member, message } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
+import { FULL_AUTO_NAME } from "../members/PresetWarningBadge";
 import { FORMATTED_TAIL, PAGE_SIZE, TIMELINE_ERROR_TEXT, Timeline } from "./Timeline";
 
 const counter = vi.hoisted(() => ({
@@ -127,7 +128,7 @@ test("an error outside a body costs the timeline view, not the room: the message
   const first = view.container.querySelector("article header");
   expect(first?.querySelector(".timeline-kind")?.textContent).toBe("message");
   expect(first?.querySelector(".timeline-to")?.textContent).toBe("to human");
-  expect(first?.textContent).toContain("Full auto");
+  expect(first?.textContent).toContain(FULL_AUTO_NAME);
   expect(view.getByText("composer")).not.toBeNull();
   // "Show the timeline again" renders the timeline again.
   counter.throwFor = null;

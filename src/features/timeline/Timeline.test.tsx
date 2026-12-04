@@ -5,7 +5,11 @@ import type { MessageView } from "../../bindings/MessageView";
 import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member, message, messages as range } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { FULL_AUTO_WARNING } from "../setup/FullAuto";
+import {
+  FULL_AUTO_NAME,
+  FULL_AUTO_WARNING,
+  UNKNOWN_PRESET_NAME,
+} from "../members/PresetWarningBadge";
 import { NEEDS_ROUTING_TEXT, PAGE_SIZE, Timeline } from "./Timeline";
 import { type FakeLayout, installFakeLayout } from "./testLayout";
 
@@ -186,10 +190,11 @@ describe("messages", () => {
       message(2, { from: REVIEWER.id, to: [IMPL.id] }),
       message(3, { from: HUMAN.id, to: [IMPL.id] }),
     ]);
-    const badge = within(header(1)).getByText("Full auto");
-    expect(badge.getAttribute("title")).toBe(FULL_AUTO_WARNING);
-    expect(within(header(2)).queryByText("Full auto")).toBeNull();
-    expect(within(header(3)).queryByText("Full auto")).toBeNull();
+    // The badge, found by the text that a screen reader reads.
+    const name = within(header(1)).getByText(FULL_AUTO_NAME);
+    expect(name.closest(".badge")?.getAttribute("title")).toBe(FULL_AUTO_WARNING);
+    expect(within(header(2)).queryByText(FULL_AUTO_NAME)).toBeNull();
+    expect(within(header(3)).queryByText(FULL_AUTO_NAME)).toBeNull();
   });
 
   test("the human's own message is marked", () => {
@@ -626,9 +631,10 @@ describe("older pages of the core (design 8.4, PR #135)", () => {
 });
 
 describe("the safety badge (design 8.4)", () => {
-  test("an agent with no preset gets the warning: the rule fails closed", () => {
+  test("an agent with no preset gets the Safety unknown badge: the rule fails closed", () => {
     const unknown = member("m-x", { name: "x", permissionPreset: null });
     renderTimeline([message(1, { from: unknown.id, to: [] })], byId([HUMAN, unknown]));
-    expect(within(header(1)).getByRole("img", { name: /Full auto/ })).not.toBeNull();
+    expect(within(header(1)).getByText(UNKNOWN_PRESET_NAME)).not.toBeNull();
+    expect(within(header(1)).queryByText(FULL_AUTO_NAME)).toBeNull();
   });
 });
