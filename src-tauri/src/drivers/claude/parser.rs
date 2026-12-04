@@ -31,7 +31,14 @@
 //!   [`Parsed::Init`] and never sends `SessionReady`: the driver sends it after
 //!   the checks of `start` and `resume`.
 //! - Synthetic and replayed events (for example the summary of a compaction)
-//!   never become text or an event.
+//!   never become text or an event. From `system/status` `"compacting"` to
+//!   the end of the compaction, no text and no `assistant` event become an
+//!   event: no recording shows if the CLI streams the summary request.
+//! - A tool call and a tool result of a subagent (`parent_tool_use_id` set)
+//!   are events: they are work of the agent, for example a bus call. The text
+//!   and the context size of a subagent are not.
+//! - A steered input that waits blocks the next prompt (see
+//!   [`StreamParser::on_prompt`]).
 //! - An unknown line is [`Parsed::Ignore`] with a debug log line that holds no
 //!   content. A known line with an unknown shape is [`Parsed::Invalid`], never
 //!   a guessed value.
@@ -46,8 +53,8 @@ use tracing::debug;
 use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
     Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, ResultBlock, Stream,
-    StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User, UserBlock, parse_line,
-    plain_name,
+    StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User, UserBlock, plain_name,
+    read_line, redact_bus_urls, truncate,
 };
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
@@ -63,7 +70,7 @@ pub const TESTED_VERSIONS: &[&str] = &["2.1.335"];
 pub const MAX_SUMMARY_BYTES: usize = 4096;
 
 /// The longest `Error.message` and bus error text, in bytes.
-pub const MAX_ERROR_BYTES: usize = 1024;
+pub use super::protocol::MAX_ERROR_BYTES;
 
 /// The texts of a `result` that mean "login needed" (PRD 6.1, `Error.kind`).
 const LOGIN_TEXTS: &[&str] = &[
@@ -132,6 +139,10 @@ pub struct StreamParser {
     /// Steered inputs that no turn took yet, in order.
     queued: Vec<InputId>,
     session_id: Option<SessionId>,
+    /// From `system/status` `"compacting"` to the end of the compaction. No
+    /// recording shows if the CLI streams the summary request, and the summary
+    /// holds the home directory. Thus no text and no tool call in this time.
+    compacting: bool,
 }
 
 impl StreamParser {
@@ -157,12 +168,27 @@ impl StreamParser {
     /// Starts a turn for `input` and makes its ID. Call it before the user
     /// message is written. Returns `TurnRunning` when a turn runs: the
     /// supervisor never causes this.
+    ///
+    /// Also returns `TurnRunning` while a steered input waits
+    /// ([`queued_inputs`](Self::queued_inputs) is not empty): the CLI runs that
+    /// input as the next turn, so a new user message would be taken into it,
+    /// and the turns of the parser would not be the turns of the CLI. M1 does
+    /// not steer, so this does not occur in M1. M3: before a prompt, wait for
+    /// the `TurnStarted` of each waiting input, or cancel them with the
+    /// `interrupt` control request (`cancel_queued: true`) and give the
+    /// `cancelled` list of its reply to [`on_cancelled`](Self::on_cancelled).
     pub fn on_prompt(&mut self, input: &InputId) -> DriverResult<TurnId> {
-        if self.turn.is_some() {
+        if self.turn.is_some() || !self.queued.is_empty() {
             return Err(DriverError::TurnRunning);
         }
-        self.queued.retain(|queued| queued != input);
         Ok(self.start_turn(input.clone()))
+    }
+
+    /// Forgets the steered inputs that the CLI cancelled, for example those of
+    /// the `cancelled` list of the reply to `interrupt` with
+    /// `cancel_queued: true`. No turn takes them (M3).
+    pub fn on_cancelled(&mut self, inputs: &[InputId]) {
+        self.queued.retain(|queued| !inputs.contains(queued));
     }
 
     /// Records a steered input: a user message that is written while a turn
@@ -187,13 +213,21 @@ impl StreamParser {
     }
 
     /// Reads one stdout line. A line end at the end is permitted. The result
-    /// is never empty: a line that gives nothing is `[Parsed::Ignore]`.
+    /// is never empty: a line that gives nothing is `[Parsed::Ignore]`. A
+    /// field that degraded (see [`read_line`]) gives a [`Parsed::Invalid`]
+    /// before the results of the line.
     pub fn on_line(&mut self, line: &str) -> Vec<Parsed> {
         let line = line.trim_end_matches(['\n', '\r']);
         let mut out = Vec::new();
         if !line.trim().is_empty() {
-            match parse_line(line) {
-                Ok(inbound) => self.on_inbound(inbound, &mut out),
+            match read_line(line) {
+                Ok((inbound, problems)) => {
+                    for problem in problems {
+                        debug!(%problem, "claude: a field of a line has an unknown shape");
+                        out.push(Parsed::Invalid(problem));
+                    }
+                    self.on_inbound(inbound, &mut out);
+                }
                 Err(error) => self.on_error(error, line.len(), &mut out),
             }
         }
@@ -204,6 +238,7 @@ impl StreamParser {
     }
 
     fn start_turn(&mut self, input: InputId) -> TurnId {
+        self.compacting = false;
         let id = TurnId::new_v7();
         self.turn = Some(Turn {
             id: id.clone(),
@@ -246,17 +281,25 @@ impl StreamParser {
                 trigger,
                 pre_tokens,
             }) => {
+                self.compacting = false;
+                // A compaction that the driver did not request is `Provider`.
+                // M1 requests none, so an unknown trigger is `Provider`.
                 let cause = match trigger {
                     CompactTrigger::Manual => CompactionCause::Requested,
-                    CompactTrigger::Auto => CompactionCause::Provider,
+                    CompactTrigger::Auto | CompactTrigger::Other => CompactionCause::Provider,
                 };
                 out.push(Parsed::Event(DriverEvent::Compacted {
                     cause,
                     before_tokens: pre_tokens,
                 }));
             }
-            Inbound::System(System::Status { .. } | System::Other { .. })
-            | Inbound::RateLimitEvent => {}
+            Inbound::System(System::Status { status, .. }) => match status.as_deref() {
+                Some("compacting") => self.compacting = true,
+                // `null` ends a compaction, good or failed.
+                None => self.compacting = false,
+                Some(_) => {}
+            },
+            Inbound::System(System::Other { .. }) | Inbound::RateLimitEvent => {}
             Inbound::StreamEvent(event) => self.on_stream_event(event, out),
             Inbound::Assistant(assistant) => self.on_assistant(assistant, out),
             Inbound::User(user) => on_user(user, out),
@@ -300,6 +343,10 @@ impl StreamParser {
         if event.parent_tool_use_id.is_some() || text.is_empty() {
             return;
         }
+        if self.compacting {
+            debug!("claude: ignored text during a compaction");
+            return;
+        }
         if self.turn.is_none() {
             debug!("claude: ignored text with no running turn");
             return;
@@ -309,6 +356,10 @@ impl StreamParser {
 
     fn on_assistant(&mut self, assistant: Assistant, out: &mut Vec<Parsed>) {
         if assistant.is_synthetic() {
+            return;
+        }
+        if self.compacting {
+            debug!("claude: ignored an assistant event during a compaction");
             return;
         }
         let Some(turn) = self.turn.as_mut() else {
@@ -476,7 +527,11 @@ fn summary(content: &ToolResultContent) -> String {
 /// interrupt.
 fn error_of_failed_turn(result: &TurnResult) -> DriverEvent {
     let text = result.result.as_deref().unwrap_or_default();
-    let kind = if LOGIN_TEXTS.iter().any(|login| text.contains(login)) {
+    // The texts of the vendor are at the start of `result`.
+    let kind = if LOGIN_TEXTS
+        .iter()
+        .any(|login| text.trim_start().starts_with(login))
+    {
         ErrorKind::LoginNeeded
     } else {
         ErrorKind::Other
@@ -494,20 +549,6 @@ fn error_of_failed_turn(result: &TurnResult) -> DriverEvent {
         kind,
         recoverable: false,
     }
-}
-
-/// `text`, cut at a character boundary to at most `max` bytes. A cut text ends
-/// with `…`.
-fn truncate(text: &str, max: usize) -> String {
-    const MARK: &str = "…";
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let mut end = max.saturating_sub(MARK.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{MARK}", &text[..end])
 }
 
 /// Why `account` does not show the subscription route.
@@ -659,7 +700,9 @@ pub fn bus_status(reply: &Value, server: &str) -> Result<BusStatus, ProtocolErro
             "pending" => ServerState::Pending,
             "needs-auth" => ServerState::NeedsAuth,
             "failed" => ServerState::Failed {
-                error: entry.opt_str("error")?.map(redact_bus_urls),
+                error: entry
+                    .opt_str("error")?
+                    .map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
             },
             other => ServerState::Other(plain_name(other)),
         });
@@ -668,28 +711,6 @@ pub fn bus_status(reply: &Value, server: &str) -> Result<BusStatus, ProtocolErro
         state: state.unwrap_or(ServerState::Missing),
         other_servers,
     })
-}
-
-/// Replaces the part after each `/mcp/` with `<token>`. The path of a bus URL
-/// is `/mcp/<member token>` (`docs/design.md`, section 5.1). Cuts the text to
-/// [`MAX_ERROR_BYTES`].
-fn redact_bus_urls(text: &str) -> String {
-    const PATH: &str = "/mcp/";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(position) = rest.find(PATH) {
-        out.push_str(&rest[..position + PATH.len()]);
-        out.push_str("<token>");
-        rest = &rest[position + PATH.len()..];
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ',')
-            })
-            .unwrap_or(rest.len());
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    truncate(&out, MAX_ERROR_BYTES)
 }
 
 #[cfg(test)]
@@ -703,7 +724,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::protocol::{
-        ControlBody, MAX_LINE_BYTES, SYNTHETIC_MODEL, control_request, user_message,
+        ControlBody, MAX_LINE_BYTES, SYNTHETIC_MODEL, control_request, parse_line, user_message,
     };
     use super::*;
     use crate::bus_mcp::SERVER_NAME;
@@ -2137,7 +2158,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_and_subagent_events_give_no_text_no_call_and_no_context() {
+    fn synthetic_events_give_nothing_and_subagents_give_only_tool_events() {
         let (mut parser, _) = running();
         let usage = |input: u64| json!({"input_tokens": input, "output_tokens": 1});
         let mut out = Vec::new();
@@ -2161,9 +2182,20 @@ mod tests {
         let mut sub = text_delta("subagent text");
         sub["parent_tool_use_id"] = json!("toolu_task");
         out.extend(feed(&mut parser, sub));
-        let mut sub = assistant_line("msg_2", json!([]), Some(usage(999)));
+        // Its tool calls and results are work of the agent: they are events.
+        let mut sub = assistant_line(
+            "msg_2",
+            json!([{"type": "tool_use", "id": "toolu_sub", "name": "mcp__room__send",
+                "input": {"to": ["impl"]}}]),
+            Some(usage(999)),
+        );
         sub["parent_tool_use_id"] = json!("toolu_task");
         out.extend(feed(&mut parser, sub));
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "user", "parent_tool_use_id": "toolu_task", "message": {"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_sub", "content": "sent"}]}}),
+        ));
         // The summary of a compaction and a replayed user message.
         out.extend(feed(
             &mut parser,
@@ -2179,10 +2211,179 @@ mod tests {
         assert_eq!(
             render(&out),
             [
+                "call toolu_sub mcp__room__send",
+                "result toolu_sub ok",
                 "usage context=7 window=None in=14 out=4",
                 "end t1 completed [in-1]"
             ]
         );
+    }
+
+    fn status(status: Option<&str>, compact_result: Option<&str>) -> Value {
+        json!({"type": "system", "subtype": "status", "status": status,
+            "compact_result": compact_result})
+    }
+
+    /// Review P2-1. No recording shows if the CLI streams the summary
+    /// request. If it does, the summary must not become text or an event.
+    #[test]
+    fn nothing_of_a_compaction_becomes_text_or_a_tool_call() {
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        let usage = json!({"input_tokens": 1, "output_tokens": 1});
+        for line in [
+            json!({"type": "system", "subtype": "init", "session_id": "s"}),
+            status(Some("compacting"), None),
+            text_delta("SUMMARY with the home directory"),
+            assistant_line(
+                "sum",
+                json!([{"type": "text", "text": "SUMMARY"},
+                    {"type": "tool_use", "id": "toolu_sum", "name": "Bash", "input": {}}]),
+                Some(json!({"input_tokens": 99999})),
+            ),
+            status(None, Some("success")),
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": "auto", "pre_tokens": 11100}}),
+            text_delta("reply"),
+            assistant_line(
+                "m",
+                json!([{"type": "text", "text": "reply"}]),
+                Some(usage.clone()),
+            ),
+            result_line(json!({})),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        assert_eq!(
+            render(&out),
+            [
+                "init first route-signal-bad",
+                "compacted Provider before=Some(11100)",
+                "text \"reply\"",
+                "usage context=1 window=None in=14 out=4",
+                "end t1 completed [in-1]",
+            ]
+        );
+
+        // A failed compaction ends with `status: null` and no boundary: the
+        // text after it is text again.
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        for line in [
+            status(Some("compacting"), None),
+            status(None, Some("failed")),
+            text_delta("after"),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        assert_eq!(render(&out), ["text \"after\""]);
+
+        // A boundary alone also ends it. Another status value does not.
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        for line in [
+            status(Some("compacting"), None),
+            status(Some("requesting"), None),
+            text_delta("hidden"),
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": "idle"}}),
+            text_delta("shown"),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        // An unknown trigger is a compaction that the driver did not request.
+        assert_eq!(
+            render(&out),
+            ["compacted Provider before=None", "text \"shown\""]
+        );
+
+        // A new turn and an exit also end it, if the CLI sent no end.
+        let mut parser = StreamParser::new();
+        feed(&mut parser, status(Some("compacting"), None));
+        parser.on_prompt(&InputId::from("in-1")).unwrap();
+        assert_eq!(render(&feed(&mut parser, text_delta("a"))), ["text \"a\""]);
+        feed(&mut parser, status(Some("compacting"), None));
+        parser.on_exit(None);
+        parser.on_prompt(&InputId::from("in-2")).unwrap();
+        assert_eq!(render(&feed(&mut parser, text_delta("b"))), ["text \"b\""]);
+    }
+
+    /// Review P2-3. A bad `usage` does not drop the tool call.
+    #[test]
+    fn a_bad_usage_keeps_the_tool_call_and_gives_no_usage() {
+        let (mut parser, _) = running();
+        let call = json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]);
+        let mut out = feed(&mut parser, assistant_line("m", call, Some(json!({}))));
+        out.extend(feed(&mut parser, result_line(json!({}))));
+        assert_eq!(
+            render(&out),
+            [
+                "invalid: an `assistant` line: the field `input_tokens` is missing or has a wrong type or value",
+                "call t Bash",
+                "end t1 completed [in-1]",
+            ]
+        );
+    }
+
+    /// Review P2-4. A prompt while a steered input waits is refused: the CLI
+    /// runs the waiting input as the next turn.
+    #[test]
+    fn a_prompt_while_a_steered_input_waits_is_refused() {
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("b")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1"]})),
+        );
+        assert!(parser.running_turn().is_none());
+        assert_eq!(parser.queued_inputs(), [InputId::from("b")]);
+        assert!(matches!(
+            parser.on_prompt(&InputId::from("c")),
+            Err(DriverError::TurnRunning)
+        ));
+        // The waiting input starts its own turn, which ends normally.
+        let mut out = feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "b", "state": "started"}),
+        );
+        out.extend(feed(&mut parser, text_delta("for b")));
+        out.extend(feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["b"]})),
+        ));
+        assert_eq!(
+            render(&out),
+            ["start t1", "text \"for b\"", "end t1 completed [b]"]
+        );
+        parser.on_prompt(&InputId::from("c")).unwrap();
+
+        // An input that the CLI cancelled no longer blocks a prompt.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("d")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"terminal_reason": "aborted_tools"})),
+        );
+        parser.on_cancelled(&[InputId::from("d")]);
+        assert!(parser.queued_inputs().is_empty());
+        parser.on_prompt(&InputId::from("e")).unwrap();
+    }
+
+    #[test]
+    fn login_needed_only_for_a_result_that_starts_with_a_login_text() {
+        let (mut parser, _) = running();
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "result": "Tool output said: Not logged in"})),
+        );
+        assert!(matches!(
+            events(&parsed)[0],
+            DriverEvent::Error {
+                kind: ErrorKind::Other,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2485,10 +2686,6 @@ mod tests {
     fn the_parser_logs_no_content() {
         const MARK: &str = "SECRET-7Q";
         let logs = crate::logging::capture(tracing::Level::TRACE);
-        // Other tests run on other threads with no subscriber, and a log
-        // call site keeps the interest of the first thread that used it.
-        // Compute the interest again now that the capture exists.
-        tracing::callsite::rebuild_interest_cache();
         for version in TESTED_VERSIONS {
             let root = fixture_dir_in(&fixtures_root(), version).unwrap();
             for file in files_below(&root) {
