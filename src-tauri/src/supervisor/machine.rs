@@ -235,8 +235,8 @@ impl Machine {
     }
 }
 
-/// An input of the state machine.
-#[derive(Debug)]
+/// An input of the state machine. `Debug` prints no message body, no text of
+/// the agent and no tool input (see [`RedactedEvent`]).
 pub enum Input {
     /// The actor starts: the row "(new) | actor starts" of the table.
     Begin,
@@ -267,15 +267,16 @@ pub enum Input {
 
 /// One row of the transcript of a turn: a driver event and the turn that it
 /// belongs to. The actor joins text deltas and writes the `turn_events` row
-/// (`docs/design.md`, section 4.3).
-#[derive(Debug, Clone, PartialEq)]
+/// (`docs/design.md`, section 4.3). `Debug` prints no text of the event.
+#[derive(Clone, PartialEq)]
 pub struct TranscriptItem {
     pub turn: TurnId,
     pub event: DriverEvent,
 }
 
-/// An effect that the actor does.
-#[derive(Debug, Clone, PartialEq)]
+/// An effect that the actor does. `Debug` prints no message body and no text
+/// of the agent: a batch shows its `seq` values, an event its IDs.
+#[derive(Clone, PartialEq)]
 pub enum Effect {
     /// `ProviderService::ready`, a new bus URL, a new driver, then `start`.
     /// The result is [`Input::Started`] or [`Input::ProviderFailed`].
@@ -320,6 +321,186 @@ pub enum Effect {
     /// limit (with no driver, nothing), then answer the `Shutdown` command.
     ShutdownDriver,
     Log(String),
+}
+
+/// A driver event for `Debug`: its kind and IDs, with no text of the agent,
+/// no tool input, no tool summary and no error text.
+pub struct RedactedEvent<'a>(pub &'a DriverEvent);
+
+impl fmt::Debug for RedactedEvent<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            DriverEvent::SessionReady { session_id, route } => f
+                .debug_struct("SessionReady")
+                .field("session_id", session_id)
+                .field("route", route)
+                .finish(),
+            DriverEvent::TurnStarted { turn_id } => f
+                .debug_struct("TurnStarted")
+                .field("turn_id", turn_id)
+                .finish(),
+            DriverEvent::TextDelta { text } => f
+                .debug_struct("TextDelta")
+                .field("bytes", &text.len())
+                .finish(),
+            DriverEvent::ToolCall { id, name, .. } => f
+                .debug_struct("ToolCall")
+                .field("id", id)
+                .field("name", name)
+                .finish_non_exhaustive(),
+            DriverEvent::ToolResult { id, ok, .. } => f
+                .debug_struct("ToolResult")
+                .field("id", id)
+                .field("ok", ok)
+                .finish_non_exhaustive(),
+            DriverEvent::PermissionRequest { id, tool, .. } => f
+                .debug_struct("PermissionRequest")
+                .field("id", id)
+                .field("tool", tool)
+                .finish_non_exhaustive(),
+            DriverEvent::PermissionClosed { id } => {
+                f.debug_struct("PermissionClosed").field("id", id).finish()
+            }
+            DriverEvent::Usage {
+                context_tokens,
+                context_window,
+                input,
+                output,
+            } => f
+                .debug_struct("Usage")
+                .field("context_tokens", context_tokens)
+                .field("context_window", context_window)
+                .field("input", input)
+                .field("output", output)
+                .finish(),
+            DriverEvent::TurnCompleted {
+                turn_id,
+                stop,
+                inputs,
+            } => f
+                .debug_struct("TurnCompleted")
+                .field("turn_id", turn_id)
+                .field("stop", stop)
+                .field("inputs", inputs)
+                .finish(),
+            DriverEvent::Compacted {
+                cause,
+                before_tokens,
+            } => f
+                .debug_struct("Compacted")
+                .field("cause", cause)
+                .field("before_tokens", before_tokens)
+                .finish(),
+            DriverEvent::Error {
+                kind, recoverable, ..
+            } => f
+                .debug_struct("Error")
+                .field("kind", kind)
+                .field("recoverable", recoverable)
+                .finish_non_exhaustive(),
+            DriverEvent::Exited { code } => f.debug_struct("Exited").field("code", code).finish(),
+        }
+    }
+}
+
+/// A batch for `Debug`: the `seq` value of each item, no body and no name.
+struct RedactedBatch<'a>(&'a TurnBatch);
+
+impl fmt::Debug for RedactedBatch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seqs: Vec<_> = self.0.items.iter().map(|item| item.seq).collect();
+        f.debug_struct("TurnBatch")
+            .field("seqs", &seqs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for TranscriptItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptItem")
+            .field("turn", &self.turn)
+            .field("event", &RedactedEvent(&self.event))
+            .finish()
+    }
+}
+
+impl fmt::Debug for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Effect::Start => f.write_str("Start"),
+            Effect::Resume(session) => f.debug_tuple("Resume").field(session).finish(),
+            Effect::PromptFirstTurn(input) => {
+                f.debug_tuple("PromptFirstTurn").field(input).finish()
+            }
+            Effect::Claim(input) => f.debug_tuple("Claim").field(input).finish(),
+            Effect::Prompt(input, batch) => f
+                .debug_tuple("Prompt")
+                .field(input)
+                .field(&RedactedBatch(batch))
+                .finish(),
+            Effect::FinishInputs {
+                inputs,
+                turn,
+                outcome,
+            } => f
+                .debug_struct("FinishInputs")
+                .field("inputs", inputs)
+                .field("turn", turn)
+                .field("outcome", outcome)
+                .finish(),
+            Effect::SetStatus(status) => f.debug_tuple("SetStatus").field(status).finish(),
+            Effect::OpenSession { vendor, route } => f
+                .debug_struct("OpenSession")
+                .field("vendor", vendor)
+                .field("route", route)
+                .finish(),
+            Effect::BeginTurn { turn, input } => f
+                .debug_struct("BeginTurn")
+                .field("turn", turn)
+                .field("input", input)
+                .finish(),
+            Effect::EndTurn { turn, stop } => f
+                .debug_struct("EndTurn")
+                .field("turn", turn)
+                .field("stop", stop)
+                .finish(),
+            Effect::Transcript(item) => f.debug_tuple("Transcript").field(item).finish(),
+            Effect::DropDriver => f.write_str("DropDriver"),
+            Effect::EndSession => f.write_str("EndSession"),
+            Effect::ShutdownDriver => f.write_str("ShutdownDriver"),
+            // A `Log` text holds no body (the rule of this module).
+            Effect::Log(text) => f.debug_tuple("Log").field(text).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Input::Begin => f.write_str("Begin"),
+            Input::Wake => f.write_str("Wake"),
+            Input::Retry => f.write_str("Retry"),
+            Input::Shutdown => f.write_str("Shutdown"),
+            Input::ProviderFailed(error) => f.debug_tuple("ProviderFailed").field(error).finish(),
+            Input::Driver(event) => f
+                .debug_tuple("Driver")
+                .field(&RedactedEvent(event))
+                .finish(),
+            Input::Started(result) => f.debug_tuple("Started").field(result).finish(),
+            Input::Resumed(result) => f.debug_tuple("Resumed").field(result).finish(),
+            Input::Prompted(input, result) => f
+                .debug_tuple("Prompted")
+                .field(input)
+                .field(result)
+                .finish(),
+            Input::Claimed(input, batch) => f
+                .debug_tuple("Claimed")
+                .field(input)
+                .field(&batch.as_ref().map(RedactedBatch))
+                .finish(),
+            Input::EffectFailed(effect) => f.debug_tuple("EffectFailed").field(effect).finish(),
+        }
+    }
 }
 
 /// Gives one input to the machine. Returns the effects, in the order in which
@@ -760,15 +941,10 @@ impl Machine {
                     }
                     early_end = turn.early_end.take();
                 }
+                // `on_turn_completed` ends the turn only when the ID is the
+                // ID of the turn; another ID is a stray and is ignored.
                 if let Some(end) = early_end {
-                    if end.turn == turn_id {
-                        self.on_turn_completed(end.turn, end.stop, &end.inputs, out);
-                    } else {
-                        Self::log(
-                            out,
-                            format!("TurnCompleted for the unknown turn {} is ignored", end.turn),
-                        );
-                    }
+                    self.on_turn_completed(end.turn, end.stop, &end.inputs, out);
                 }
                 if let Some(code) = exit {
                     self.on_exit(code, out);
@@ -886,8 +1062,12 @@ impl Machine {
             }
         }
         self.last_turn = Some(turn_id.clone());
-        // The process works: a later exit gets its automatic restarts again.
-        self.restarts = 0;
+        // Progress: a turn with deliveries that the session handled. Only such
+        // a turn gives the automatic restarts back. A first turn does not: a
+        // loop of first turns and exits must end (design 4.2).
+        if !turn.first && stop != StopReason::Failed {
+            self.restarts = 0;
+        }
         if turn.first {
             // A failed first turn still made the session durable: the member
             // is `idle` (design 4.2).
@@ -2334,6 +2514,160 @@ mod tests {
         assert_eq!(error_status(&effects, 1), MemberErrorKind::ProcessExited);
     }
 
+    #[test]
+    fn a_loop_of_completed_first_turns_and_unknown_sessions_ends() {
+        // P2-1 of review 2: each round completes a first turn (one model
+        // turn), then the process exits and the session is unknown. A first
+        // turn is not progress, so the count of restarts ends the loop.
+        for stop in [StopReason::Completed, StopReason::Failed] {
+            let mut m = Machine::new(None, counter());
+            run(&mut m, Input::Begin);
+            let mut starts = 1;
+            let mut ended_in_error = false;
+            for round in 0..50 {
+                let session_id = format!("s{round}");
+                run(&mut m, Input::Started(Ok(session(&session_id))));
+                let effects = run(&mut m, ready(&session_id));
+                let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+                    panic!("no first turn: {effects:?}");
+                };
+                let turn_id = format!("t{round}");
+                run(&mut m, Input::Prompted(first.clone(), Ok(turn(&turn_id))));
+                run(&mut m, started(&turn_id));
+                let effects = run(&mut m, completed(&turn_id, stop, vec![first]));
+                let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+                    panic!("no claim: {effects:?}");
+                };
+                run(&mut m, Input::Claimed(claim, None));
+                run(&mut m, exited());
+                if m.state() == MemberState::Error {
+                    ended_in_error = true;
+                    break;
+                }
+                let effects = run(
+                    &mut m,
+                    Input::Resumed(Err(DriverError::UnknownSession(session_id))),
+                );
+                assert_eq!(effects.last(), Some(&Effect::Start));
+                starts += 1;
+            }
+            assert!(ended_in_error, "{stop:?}: {m:?}");
+            assert_eq!(starts, 1 + MAX_RESTARTS_WITHOUT_TURN, "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_delivery_turn_is_not_progress() {
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        for round in 0..MAX_RESTARTS_WITHOUT_TURN {
+            let turn_id = format!("t{round}");
+            run_turn(&mut m, claim.clone(), &turn_id);
+            let effects = run(&mut m, completed(&turn_id, StopReason::Failed, vec![claim]));
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            run(&mut m, exited());
+            run(&mut m, Input::Resumed(Ok(())));
+            run(&mut m, ready("s0"));
+            claim = next;
+        }
+        run(&mut m, Input::Claimed(claim, None));
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+    }
+
+    #[test]
+    fn retry_gives_the_restarts_back() {
+        // P3-2 of review 2: a mutation "Retry does not reset the count" lived.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), None));
+        for _ in 0..MAX_RESTARTS_WITHOUT_TURN {
+            run(&mut m, exited());
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            run(&mut m, Input::Claimed(claim, None));
+        }
+        run(&mut m, exited());
+        assert_eq!(m.state(), MemberState::Error);
+        run(&mut m, Input::Retry);
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+            panic!("no claim: {effects:?}");
+        };
+        run(&mut m, Input::Claimed(claim, None));
+        let effects = run(&mut m, exited());
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+    }
+
+    #[test]
+    fn debug_of_effects_and_inputs_holds_no_body() {
+        let secret = "SECRET-BODY-TEXT";
+        let mut hostile = batch();
+        hostile.items[0].body = secret.to_owned();
+        let events = [
+            DriverEvent::TextDelta {
+                text: secret.to_owned(),
+            },
+            DriverEvent::ToolCall {
+                id: "c".to_owned(),
+                name: "Bash".to_owned(),
+                input: serde_json::json!({ "command": secret }),
+            },
+            DriverEvent::ToolResult {
+                id: "c".to_owned(),
+                ok: true,
+                summary: secret.to_owned(),
+            },
+            DriverEvent::Error {
+                message: secret.to_owned(),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            },
+            DriverEvent::PermissionRequest {
+                id: crate::model::PermissionId::from("p"),
+                tool: "Bash".to_owned(),
+                input: serde_json::json!({ "command": secret }),
+            },
+        ];
+        let mut texts = vec![
+            format!("{:?}", Effect::Prompt(input(1), hostile.clone())),
+            format!("{:?}", Input::Claimed(input(1), Some(hostile.clone()))),
+            format!(
+                "{:?}",
+                Input::EffectFailed(Effect::Prompt(input(1), hostile.clone()))
+            ),
+        ];
+        for event in events {
+            texts.push(format!("{:?}", Input::Driver(event.clone())));
+            texts.push(format!(
+                "{:?}",
+                Effect::Transcript(TranscriptItem {
+                    turn: turn("t1"),
+                    event
+                })
+            ));
+        }
+        for text in &texts {
+            assert!(!text.contains(secret), "{text}");
+        }
+        // The IDs stay, so that a log is still useful.
+        assert!(
+            texts[0].contains("in-1") && texts[0].contains("seqs: [1]"),
+            "{}",
+            texts[0]
+        );
+        assert!(
+            texts[4].contains("Transcript") && texts[4].contains("t1"),
+            "{}",
+            texts[4]
+        );
+    }
+
     // ---- effect failures (P1 of review 1) ----
 
     #[test]
@@ -2811,6 +3145,374 @@ mod tests {
 
     // ---- property test ----
 
+    // ---- the machine with the real hub actor (issue #111) ----
+
+    mod with_the_hub {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        use super::*;
+        use crate::events::{EventSink, RecordingSink};
+        use crate::hub::{HubHandle, PostOrigin, SupervisorLink, spawn_hub};
+        use crate::model::{
+            DeliveryState, Effort, MAX_BODY_BYTES, MAX_TURN_INPUT_BYTES, MemberId, MessageDraft,
+            NewAgent, NewRoom, ProviderId, Seq,
+        };
+        use crate::store::{DATABASE_FILE, Store};
+
+        /// Counts the wakes of the hub. The test never gives them to the
+        /// machine.
+        #[derive(Default)]
+        struct Wakes(Mutex<u32>);
+
+        impl SupervisorLink for Wakes {
+            fn member_added(&self, _member: MemberId) {}
+
+            fn wake(&self, _member: MemberId) {
+                *self.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            }
+        }
+
+        /// Does the effects of the machine like the actor: the hub effects
+        /// on the real hub, and a driver whose turns complete at once.
+        /// Returns the `seq` values of each `Prompt`.
+        async fn act(m: &mut Machine, hub: &HubHandle, member: &MemberId) -> Vec<Vec<Seq>> {
+            let mut prompts = Vec::new();
+            let mut inputs = VecDeque::from([Input::Begin]);
+            let mut turns = 0;
+            while let Some(input) = inputs.pop_front() {
+                assert!(
+                    !matches!(input, Input::Wake),
+                    "the test gives no wake to the machine"
+                );
+                for effect in step(m, input) {
+                    match effect {
+                        Effect::Start => {
+                            inputs.push_back(ready("s1"));
+                            inputs.push_back(Input::Started(Ok(session("s1"))));
+                        }
+                        Effect::PromptFirstTurn(id) | Effect::Prompt(id, _) if turns > 10 => {
+                            panic!("too many turns at {id}");
+                        }
+                        Effect::PromptFirstTurn(id) => {
+                            turns += 1;
+                            let t = format!("t{turns}");
+                            inputs.push_back(Input::Prompted(id.clone(), Ok(turn(&t))));
+                            inputs.push_back(started(&t));
+                            inputs.push_back(completed(&t, StopReason::Completed, vec![id]));
+                        }
+                        Effect::Prompt(id, batch) => {
+                            turns += 1;
+                            prompts.push(batch.items.iter().map(|item| item.seq).collect());
+                            let t = format!("t{turns}");
+                            inputs.push_back(Input::Prompted(id.clone(), Ok(turn(&t))));
+                            inputs.push_back(started(&t));
+                            inputs.push_back(completed(&t, StopReason::Completed, vec![id]));
+                        }
+                        Effect::Claim(id) => {
+                            let answer = hub
+                                .claim_deliveries(member.clone(), id.clone())
+                                .await
+                                .unwrap();
+                            inputs.push_back(Input::Claimed(id, answer));
+                        }
+                        Effect::FinishInputs {
+                            inputs: finished,
+                            turn,
+                            outcome,
+                        } => {
+                            hub.finish_inputs(member.clone(), finished, turn, outcome)
+                                .await
+                                .unwrap();
+                        }
+                        Effect::SetStatus(status) => {
+                            hub.set_member_status(member.clone(), status).await.unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            prompts
+        }
+
+        #[tokio::test]
+        async fn a_limited_claim_gets_the_rest_in_the_next_turn_with_no_wake() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+            let writer = store.take_hub_writer().unwrap();
+            let wakes = Arc::new(Wakes::default());
+            let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+            let (hub, task) = spawn_hub(
+                writer,
+                store.clone(),
+                Arc::clone(&wakes) as Arc<dyn SupervisorLink>,
+                sink,
+            );
+            let snapshot = hub
+                .create_room(NewRoom {
+                    name: "limit".to_owned(),
+                    brief: "the brief".to_owned(),
+                    repo_path: dir.path().to_str().unwrap().to_owned(),
+                    agents: vec![NewAgent {
+                        name: "impl".to_owned(),
+                        role: "implementer".to_owned(),
+                        provider: ProviderId::from("test-provider"),
+                        model: None,
+                        effort: Some(Effort::Low),
+                        prompt: "the prompt".to_owned(),
+                    }],
+                })
+                .await
+                .unwrap();
+            let room = snapshot.room.id.clone();
+            let member = store
+                .members(&room)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|member| member.name == "impl")
+                .unwrap()
+                .id;
+
+            // Three bodies of almost 32 KiB: two fill one claim, the third
+            // waits for the next turn.
+            let body_bytes = MAX_BODY_BYTES - 100;
+            assert!(2 * body_bytes <= MAX_TURN_INPUT_BYTES);
+            assert!(3 * body_bytes > MAX_TURN_INPUT_BYTES);
+            for n in 0..3 {
+                hub.post(
+                    PostOrigin::Human { room: room.clone() },
+                    MessageDraft {
+                        to: vec!["impl".to_owned()],
+                        body: format!("{n}").repeat(body_bytes),
+                        kind: None,
+                        reply_to: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let wakes_before = *wakes.0.lock().unwrap();
+
+            let mut m = Machine::new(None, counter());
+            let prompts = act(&mut m, &hub, &member).await;
+
+            assert_eq!(prompts, vec![vec![1, 2], vec![3]]);
+            assert_eq!(m.state(), MemberState::Idle);
+            for seq in 1..=3 {
+                let deliveries = store.deliveries(&room, seq).await.unwrap();
+                assert_eq!(deliveries.len(), 1);
+                assert_eq!(deliveries[0].state, DeliveryState::Done, "message {seq}");
+            }
+            // The machine claimed the rest by itself: no wake came between.
+            assert_eq!(*wakes.0.lock().unwrap(), wakes_before);
+
+            hub.shutdown().await;
+            task.await.unwrap();
+        }
+    }
+
+    /// The bound of each loop (issue #111): with no input of the user, no
+    /// sequence of driver behaviours gives an endless number of `Start`,
+    /// `Resume`, `PromptFirstTurn` or `Prompt` effects. The hub counts the
+    /// attempts of each delivery as `HubWriter::finish_inputs` does.
+    mod termination {
+        use std::collections::{BTreeMap, HashMap};
+
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::model::MAX_DELIVERY_ATTEMPTS;
+
+        struct Hub {
+            /// Delivery number to its attempts, for each `pending` delivery.
+            pending: BTreeMap<i64, u32>,
+            in_turn: HashMap<InputId, Vec<(i64, u32)>>,
+        }
+
+        impl Hub {
+            fn claim(&mut self, input: &InputId) -> Option<TurnBatch> {
+                if self.pending.is_empty() {
+                    return None;
+                }
+                let taken: Vec<(i64, u32)> =
+                    std::mem::take(&mut self.pending).into_iter().collect();
+                let mut batch = batch();
+                batch.items = taken
+                    .iter()
+                    .map(|(seq, _)| {
+                        let mut item = batch.items[0].clone();
+                        item.seq = *seq;
+                        item
+                    })
+                    .collect();
+                self.in_turn.insert(input.clone(), taken);
+                Some(batch)
+            }
+
+            fn finish(&mut self, inputs: &[InputId], outcome: InputOutcome) {
+                for input in inputs {
+                    for (seq, attempts) in self.in_turn.remove(input).unwrap_or_default() {
+                        match outcome {
+                            InputOutcome::Done => {}
+                            InputOutcome::Retry { count_attempt } => {
+                                let attempts = attempts + u32::from(count_attempt);
+                                if attempts < MAX_DELIVERY_ATTEMPTS {
+                                    self.pending.insert(seq, attempts);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        enum Call {
+            Launch { resume: bool },
+            Prompt(InputId),
+        }
+
+        /// Runs the machine with a driver that does what `choices` says, in a
+        /// cycle, and no input of the user. Returns the number of launch and
+        /// prompt effects and whether the run ended.
+        fn run_choices(with_session: bool, deliveries: i64, choices: &[u8]) -> (usize, bool) {
+            let mut m = Machine::new(with_session.then(|| session("s0")), counter());
+            let mut hub = Hub {
+                pending: (1..=deliveries).map(|seq| (seq, 0)).collect(),
+                in_turn: HashMap::new(),
+            };
+            let mut call: Option<Call> = None;
+            let mut claim: Option<InputId> = None;
+            let mut cli_turn: Option<(InputId, TurnId)> = None;
+            let mut inputs: Vec<Input> = vec![Input::Begin];
+            let mut launches = 0;
+            let mut counter = 0;
+            let mut next = 0;
+            for _ in 0..20_000 {
+                if let Some(input) = inputs.pop() {
+                    for effect in step(&mut m, input) {
+                        match effect {
+                            Effect::Start | Effect::Resume(_) => {
+                                launches += 1;
+                                call = Some(Call::Launch {
+                                    resume: matches!(effect, Effect::Resume(_)),
+                                });
+                                cli_turn = None;
+                            }
+                            Effect::PromptFirstTurn(id) | Effect::Prompt(id, _) => {
+                                launches += 1;
+                                call = Some(Call::Prompt(id));
+                            }
+                            Effect::Claim(id) => claim = Some(id),
+                            Effect::FinishInputs {
+                                inputs, outcome, ..
+                            } => hub.finish(&inputs, outcome),
+                            Effect::DropDriver => cli_turn = None,
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if m.state() == MemberState::Error {
+                    return (launches, true);
+                }
+                let choice = choices[next % choices.len()];
+                next += 1;
+                counter += 1;
+                if let Some(pending) = call.take() {
+                    match pending {
+                        Call::Launch { resume } => {
+                            let id = format!("s{counter}");
+                            let result = match choice % 5 {
+                                0 => Err(DriverError::Exited { code: None }),
+                                1 => Err(DriverError::UnknownSession(id.clone())),
+                                _ => Ok(()),
+                            };
+                            // Inputs are popped from the end: push in reverse.
+                            match (resume, result) {
+                                (true, Ok(())) => {
+                                    inputs.push(Input::Resumed(Ok(())));
+                                    let open = m.open_session().cloned().unwrap_or(session(&id));
+                                    inputs.push(Input::Driver(DriverEvent::SessionReady {
+                                        session_id: open,
+                                        route: ROUTE,
+                                    }));
+                                }
+                                (true, Err(error)) => inputs.push(Input::Resumed(Err(error))),
+                                (false, Ok(())) => {
+                                    inputs.push(Input::Started(Ok(session(&id))));
+                                    inputs.push(ready(&id));
+                                }
+                                (false, Err(error)) => inputs.push(Input::Started(Err(error))),
+                            }
+                        }
+                        Call::Prompt(input) => {
+                            if choice.is_multiple_of(4) {
+                                inputs.push(Input::Prompted(
+                                    input,
+                                    Err(DriverError::Exited { code: None }),
+                                ));
+                            } else {
+                                let turn_id = turn(&format!("t{counter}"));
+                                cli_turn = Some((input.clone(), turn_id.clone()));
+                                inputs.push(Input::Prompted(input, Ok(turn_id.clone())));
+                                inputs.push(Input::Driver(DriverEvent::TurnStarted { turn_id }));
+                            }
+                        }
+                    }
+                } else if let Some(id) = claim.take() {
+                    let answer = hub.claim(&id);
+                    inputs.push(Input::Claimed(id, answer));
+                } else if let Some((input, turn_id)) = cli_turn.take() {
+                    inputs.push(match choice % 4 {
+                        0 => exited(),
+                        1 => completed(turn_id.as_str(), StopReason::Failed, vec![input]),
+                        2 => completed(turn_id.as_str(), StopReason::Interrupted, vec![input]),
+                        _ => completed(turn_id.as_str(), StopReason::Completed, vec![input]),
+                    });
+                } else if choice.is_multiple_of(3) {
+                    // The process exits while the member waits.
+                    inputs.push(exited());
+                } else {
+                    // At rest: idle, no call, no claim, no turn.
+                    assert_eq!(m.state(), MemberState::Idle, "{m:?}");
+                    assert!(hub.in_turn.is_empty());
+                    return (launches, true);
+                }
+            }
+            (launches, false)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(3000))]
+
+            #[test]
+            fn driver_failures_alone_end_in_error_or_at_rest(
+                with_session in any::<bool>(),
+                deliveries in 0i64..6,
+                choices in proptest::collection::vec(any::<u8>(), 1..40),
+            ) {
+                let (launches, ended) = run_choices(with_session, deliveries, &choices);
+                prop_assert!(ended, "no end after 20 000 inputs; {} launches", launches);
+                // Each delivery has at most `MAX_DELIVERY_ATTEMPTS` turns,
+                // and each restart at most one launch and one first turn.
+                let per_progress = 2 * (usize::try_from(MAX_RESTARTS_WITHOUT_TURN).unwrap_or(0) + 1);
+                let bound = (usize::try_from(deliveries).unwrap_or(0) + 1)
+                    * (usize::try_from(MAX_DELIVERY_ATTEMPTS).unwrap_or(0) + 1)
+                    * (per_progress + 1);
+                prop_assert!(launches <= bound, "{} launches, bound {}", launches, bound);
+            }
+        }
+
+        #[test]
+        fn a_driver_that_always_exits_at_rest_ends_in_error() {
+            let (launches, ended) = run_choices(true, 2, &[3, 2, 2, 2, 2, 0]);
+            assert!(ended);
+            assert!(launches < 40, "{launches}");
+        }
+    }
+
     mod property {
         use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -2862,6 +3564,13 @@ mod tests {
             turn_event_since_launch: bool,
             /// Hub and store effects that the world can make fail.
             failable: Vec<Effect>,
+            /// The session row in the store. `one_open_session`: an open
+            /// fails while another row is open.
+            store_row: Option<SessionId>,
+            /// The next session writes fail.
+            session_fail: bool,
+            /// Session writes that failed; their failure is not given yet.
+            must_fail: Vec<Effect>,
             stopped: bool,
             counter: u32,
         }
@@ -2871,6 +3580,9 @@ mod tests {
                 let store_session = with_session.then(|| session("s0"));
                 Self {
                     m: Machine::new(store_session.clone(), counter()),
+                    store_row: store_session.clone(),
+                    session_fail: false,
+                    must_fail: Vec::new(),
                     pending: None,
                     driver_live: false,
                     driver_ready: false,
@@ -3095,14 +3807,25 @@ mod tests {
                         }
                     }
                     Effect::OpenSession { vendor, .. } => {
-                        // PRD 6.1: only a session whose first turn ran.
-                        assert!(
-                            self.turn_event_since_launch,
-                            "OpenSession before the first turn ran"
-                        );
-                        assert!(self.store_session.is_none());
-                        assert_eq!(Some(vendor), self.started_session.as_ref());
-                        self.store_session = Some(vendor.clone());
+                        if cause == Cause::Failure {
+                            // The same write again.
+                            assert_eq!(self.store_session.as_ref(), Some(vendor));
+                        } else {
+                            // PRD 6.1: only a session whose first turn ran.
+                            assert!(
+                                self.turn_event_since_launch,
+                                "OpenSession before the first turn ran"
+                            );
+                            assert!(self.store_session.is_none());
+                            assert_eq!(Some(vendor), self.started_session.as_ref());
+                            self.store_session = Some(vendor.clone());
+                        }
+                        let other_row = self.store_row.as_ref().is_some_and(|row| row != vendor);
+                        if self.session_fail || other_row {
+                            self.must_fail.push(effect.clone());
+                        } else {
+                            self.store_row = Some(vendor.clone());
+                        }
                     }
                     Effect::BeginTurn { turn, .. } => {
                         assert!(turn_started);
@@ -3120,7 +3843,14 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::EndSession => {
-                        assert!(self.store_session.take().is_some());
+                        if cause != Cause::Failure {
+                            assert!(self.store_session.take().is_some());
+                        }
+                        if self.session_fail {
+                            self.must_fail.push(effect.clone());
+                        } else {
+                            self.store_row = None;
+                        }
                     }
                     Effect::ShutdownDriver => {
                         assert!(last, "ShutdownDriver is not the last effect");
@@ -3150,7 +3880,15 @@ mod tests {
 
             /// The actor reports that one hub or store effect failed.
             fn fail_effect(&mut self, choice: u8) {
-                if self.stopped || self.failable.is_empty() {
+                if self.stopped {
+                    return;
+                }
+                if !self.must_fail.is_empty() && choice % 2 == 1 {
+                    let effect = self.must_fail.remove(0);
+                    self.give(Input::EffectFailed(effect));
+                    return;
+                }
+                if self.failable.is_empty() {
                     return;
                 }
                 let effect = self
@@ -3178,10 +3916,18 @@ mod tests {
 
             /// Liveness: with a driver and a hub that work, a finite sequence
             /// of inputs brings the member back to `idle`.
-            fn settle(&mut self) {
-                for _ in 0..1000 {
+            fn settle(&mut self, failures: &[u8]) {
+                self.session_fail = false;
+                for round in 0..1000 {
                     if self.stopped {
                         return;
+                    }
+                    // A finite number of failures first.
+                    if let Some(choice) = failures.get(round)
+                        && choice % 4 == 0
+                    {
+                        self.fail_effect(*choice);
+                        continue;
                     }
                     if self.pending.is_some() {
                         // An odd choice: the event comes after the result.
@@ -3204,6 +3950,11 @@ mod tests {
                         self.give(Input::Claimed(id, None));
                         continue;
                     }
+                    if !self.must_fail.is_empty() {
+                        let effect = self.must_fail.remove(0);
+                        self.give(Input::EffectFailed(effect));
+                        continue;
+                    }
                     match self.m.state() {
                         MemberState::Error => self.give(Input::Retry),
                         // An open claim that nobody answers is a stuck member.
@@ -3221,6 +3972,16 @@ mod tests {
                 for id in std::mem::take(&mut self.claims) {
                     self.claimed.insert(id.clone());
                     self.give(Input::Claimed(id, Some(batch())));
+                }
+                // Failures after the shutdown: the stopped machine gives no
+                // effect but `Log` (`give` checks it). The next startup
+                // recovers what they left.
+                let late: Vec<Effect> = std::mem::take(&mut self.failable)
+                    .into_iter()
+                    .chain(std::mem::take(&mut self.must_fail))
+                    .collect();
+                for effect in late {
+                    self.give(Input::EffectFailed(effect));
                 }
             }
 
@@ -3299,6 +4060,7 @@ mod tests {
                     }
                     13 => self.chaos(choice),
                     16 => self.fail_effect(choice),
+                    17 => self.session_fail = !self.session_fail,
                     14 => {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {
@@ -3439,6 +4201,7 @@ mod tests {
             fn a_good_driver_brings_the_member_back_to_idle(
                 with_session in any::<bool>(),
                 actions in proptest::collection::vec((any::<u8>(), any::<u8>()), 0..120),
+                failures in proptest::collection::vec(any::<u8>(), 0..20),
             ) {
                 let mut world = World::new(with_session);
                 world.give(Input::Begin);
@@ -3447,9 +4210,15 @@ mod tests {
                         world.act(action, choice);
                     }
                 }
-                world.settle();
+                world.settle(&failures);
                 prop_assert_eq!(world.m.state(), MemberState::Idle);
                 prop_assert!(world.pending.is_none() && world.claims.is_empty());
+                // The session row is the open session of the machine, or no
+                // row (the recorded limit of design 4.2, "Effect results").
+                prop_assert!(
+                    world.store_row.is_none() || world.store_row.as_ref() == world.m.open_session(),
+                    "store {:?}, machine {:?}", world.store_row, world.m.open_session()
+                );
                 world.finish();
                 for turn in &world.begun {
                     prop_assert!(world.ended.contains(turn), "{} did not end", turn);
