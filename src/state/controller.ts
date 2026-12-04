@@ -20,6 +20,17 @@
 // each read ends. It does not use a React render to see a change, so a
 // change that a render would merge (for example `stale` true, then false,
 // then true in one task) is never lost.
+//
+// Each part (providers, rooms, room) has at most one read in flight. A read
+// that is asked for while one runs (a resync, `reload`) does not start a
+// second read: it sets "again", and one more read starts when the read in
+// flight ends. The read in flight can be older than the reason of the new
+// read, so it does not count (design 8.2). Thus a storm of resyncs gives at
+// most two reads of each part.
+//
+// A snapshot of the room replaces the message cache. A read of messages that
+// was in flight when a snapshot arrived gives a page and an error that are
+// older than the snapshot. The controller drops them (the room epoch).
 
 import type { AppInfo } from "../bindings/AppInfo";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -62,6 +73,12 @@ export type CoreActions = {
   refreshProviders(): Promise<void>;
   /** Does each read again that failed. It never rejects: the state holds the errors. */
   reload(): Promise<void>;
+  /**
+   * Reads the page of messages before the oldest cached message and puts it
+   * before that message. Rejects with a `CoreError`. The timeline shows the
+   * error near its control.
+   */
+  loadOlder(): Promise<void>;
 };
 
 /** The most messages that one `read_messages` call returns (design 8.2). */
@@ -75,15 +92,18 @@ export type CoreController = CoreActions & {
   start(): () => void;
   /**
    * Reads each snapshot again: the providers, the rooms, and the room and the
-   * last messages of the active room. Call it when the core says that it lost
-   * state events (`core://resync`, issue #102). The events that arrive during
-   * the reads are held and applied after them.
+   * last messages of the active room (design 8.2). The controller calls it on
+   * `core://resync`, and the hook when the window comes back to the front. A
+   * read in flight does not count: one more read of that part starts after
+   * it. The events that arrive during the reads are held and applied after
+   * them. The promise resolves when the last read of each part ends. It never
+   * rejects: the state holds the errors.
    */
   resync(): Promise<void>;
 };
 
 export type ControllerOptions = {
-  /** The page size of `read_messages` after a gap. Tests use a small value. */
+  /** The page size of `read_messages` after a gap and for older pages. Tests use a small value. */
   readLimit?: number;
 };
 
@@ -93,6 +113,7 @@ type Domain = "providers" | "rooms" | "room";
 function domainOf(event: CoreEvent): Domain | null {
   switch (event.name) {
     case "core://ready":
+    case "core://resync":
       return null;
     case "providers://changed":
       return "providers";
@@ -102,11 +123,11 @@ function domainOf(event: CoreEvent): Domain | null {
     case "member://activity":
     case "message://appended":
       return "room";
-    default:
-      // An event that this version does not know is never held.
-      return null;
   }
 }
+
+/** One read of a part at a time, and "again" when a new read is asked for meanwhile. */
+type PartRead = { running: Promise<void> | null; again: boolean };
 
 export function createCoreController(
   api: CoreApi,
@@ -122,14 +143,53 @@ export function createCoreController(
     rooms: new EventGate(),
     room: new EventGate(),
   };
+  const reads: Record<Domain, PartRead> = {
+    providers: { running: null, again: false },
+    rooms: { running: null, again: false },
+    room: { running: null, again: false },
+  };
   /** The token of the `start` call whose listeners exist. `null`: no reads start by themselves. */
   let live: object | null = null;
-  let loadingRoom: string | null = null;
-  /** A resync came while a room read ran. That read can be older than the lost events. */
-  let roomAgain = false;
   let readingMessages: string | null = null;
+  let readingOlder: Promise<void> | null = null;
+  /** Goes up at each snapshot of the room. A messages read of an older epoch is dropped. */
+  let roomEpoch = 0;
+  /**
+   * The providers can come from `list_providers(false)` and from a refresh at
+   * the same time. Each read takes a ticket, and an older result that arrives
+   * late is dropped.
+   */
+  let providersTicket = 0;
+  let providersApplied = 0;
+  /**
+   * The summary of a room comes from `list_rooms`, from a snapshot of the
+   * room and from `room://changed`, and two reads can overlap. Each value has
+   * a time on the `rooms` gate: the number of its event, or the mark of its
+   * read. A value that is older than the time of the summary that the UI
+   * has does not replace it.
+   */
+  const roomTimes = new Map<string, number>();
+  /**
+   * Each snapshot read (a room read, `create_room`) takes a ticket in the
+   * order of its call. A snapshot with an older ticket than the last applied
+   * snapshot of its room is dropped: the newer one already holds its values
+   * (for example `create_room` that answers after a room read).
+   */
+  let snapshotTicket = 0;
+  const appliedSnapshot = new Map<string, number>();
+  /** The count of `create_room` calls that wait. */
+  let creating = 0;
+  /** A resync came while `create_room` waited: read the room after its snapshot. */
+  let roomAfterCreate = false;
+
+  function roomIsNewer(roomId: string, time: number): boolean {
+    return (roomTimes.get(roomId) ?? -1) > time;
+  }
 
   function dispatch(action: Action): void {
+    if (action.type === "snapshot") {
+      roomEpoch += 1;
+    }
     const next = reduce(state, action);
     if (next === state) {
       return;
@@ -144,12 +204,17 @@ export function createCoreController(
   /** Starts the read that the state needs now (the table at the top of this file). */
   function followUp(): void {
     const roomId = state.activeRoomId;
-    if (live === null || roomId === null || loadingRoom !== null || readingMessages !== null) {
+    if (
+      live === null ||
+      roomId === null ||
+      reads.room.running !== null ||
+      readingMessages !== null
+    ) {
       return;
     }
     if (state.room === null) {
       if (state.readErrors.room === null) {
-        void loadRoom(roomId);
+        void readPart("room");
       }
       return;
     }
@@ -159,11 +224,27 @@ export function createCoreController(
   }
 
   function onEvent(event: CoreEvent): void {
-    // Issue #102 adds `core://resync` here: `if (event.name === EVENTS.coreResync) { void resync(); return; }`.
-    const domain = domainOf(event);
-    if (domain === null || gates[domain].pass(event)) {
-      dispatch({ type: "event", event });
+    if (event.name === "core://resync") {
+      void resync();
+      return;
     }
+    const domain = domainOf(event);
+    if (domain === null) {
+      dispatch({ type: "event", event });
+      return;
+    }
+    const index = gates[domain].mark();
+    if (gates[domain].pass(event)) {
+      applyEvent(index, event);
+    }
+  }
+
+  /** Applies an event with its number on its gate. */
+  function applyEvent(index: number, event: CoreEvent): void {
+    if (event.name === "room://changed") {
+      roomTimes.set(event.payload.id, index);
+    }
+    dispatch({ type: "event", event });
   }
 
   /**
@@ -178,8 +259,8 @@ export function createCoreController(
       return await read();
     } finally {
       for (const domain of domains) {
-        for (const event of gates[domain].close()) {
-          dispatch({ type: "event", event });
+        for (const { index, event } of gates[domain].closeWithIndex()) {
+          applyEvent(index, event);
         }
       }
     }
@@ -194,50 +275,185 @@ export function createCoreController(
     }
   }
 
-  function loadProviders(): Promise<void> {
-    return track("providers", () =>
-      gated(["providers"], async () => {
-        dispatch({ type: "providers", providers: await api.listProviders(false) });
-      }),
-    );
+  /** Reads the providers. A refresh and a plain read can overlap: the newer one wins. */
+  async function readProviders(refresh: boolean): Promise<void> {
+    const ticket = ++providersTicket;
+    await gated(["providers"], async () => {
+      const mark = gates.providers.mark();
+      const providers = await api.listProviders(refresh);
+      if (ticket > providersApplied) {
+        providersApplied = ticket;
+        dispatch({ type: "providers", providers });
+        gates.providers.drop(mark, () => true);
+      }
+    });
   }
 
-  function loadRooms(): Promise<void> {
-    return track("rooms", () =>
-      gated(["rooms"], async () => {
-        dispatch({ type: "rooms", rooms: await api.listRooms() });
-      }),
-    );
-  }
-
-  async function loadRoom(roomId: string): Promise<void> {
-    if (loadingRoom !== null) {
-      return;
+  /**
+   * Applies a snapshot of the room, then drops the held events that it covers:
+   * each room, member and message event of that room that arrived before the
+   * read was sent. Live activity is not in a snapshot, so it stays held.
+   */
+  /**
+   * Applies a snapshot of a room, unless a newer snapshot of that room was
+   * applied before. Returns `false` when it drops the snapshot.
+   */
+  function applySnapshot(
+    snapshot: RoomSnapshot,
+    messages: MessageView[],
+    marks: { rooms: number; room: number; ticket: number },
+  ): boolean {
+    const roomId = snapshot.room.id;
+    if ((appliedSnapshot.get(roomId) ?? -1) > marks.ticket) {
+      return false;
     }
-    loadingRoom = roomId;
-    try {
-      // The snapshot also writes the summary of the room, so the `rooms`
-      // gate also holds: a newer `room://changed` then wins.
-      await track("room", () =>
-        gated(["rooms", "room"], async () => {
-          const [snapshot, messages] = await Promise.all([
-            api.getRoom(roomId),
-            api.readMessages(roomId, null, null),
-          ]);
-          dispatch({ type: "snapshot", snapshot, messages });
-        }),
-      );
-    } finally {
-      loadingRoom = null;
-      const again = roomAgain;
-      roomAgain = false;
-      const activeRoomId = state.activeRoomId;
-      if (again && activeRoomId !== null) {
-        await loadRoom(activeRoomId);
-      } else {
-        followUp();
+    appliedSnapshot.set(roomId, marks.ticket);
+    // A newer summary of this room (from `list_rooms` or an event) stays.
+    const current = state.rooms[roomId];
+    const fresh =
+      roomIsNewer(roomId, marks.rooms) && current !== undefined
+        ? { ...snapshot, room: current }
+        : snapshot;
+    if (!roomIsNewer(roomId, marks.rooms)) {
+      roomTimes.set(roomId, marks.rooms);
+    }
+    dispatch({ type: "snapshot", snapshot: fresh, messages });
+    gates.rooms.drop(
+      marks.rooms,
+      (event) => event.name === "room://changed" && event.payload.id === roomId,
+    );
+    gates.room.drop(
+      marks.room,
+      (event) =>
+        (event.name === "member://changed" || event.name === "message://appended") &&
+        event.payload.roomId === roomId,
+    );
+    return true;
+  }
+
+  /** The marks and the ticket of a snapshot read. Take them just before the call. */
+  function roomMarks(): { rooms: number; room: number; ticket: number } {
+    snapshotTicket += 1;
+    return { rooms: gates.rooms.mark(), room: gates.room.mark(), ticket: snapshotTicket };
+  }
+
+  /** One read of a part. */
+  function readOnce(part: Domain): Promise<void> {
+    switch (part) {
+      case "providers":
+        return track("providers", () => readProviders(false));
+      case "rooms":
+        return track("rooms", () =>
+          gated(["rooms"], async () => {
+            const mark = gates.rooms.mark();
+            const listed = await api.listRooms();
+            // A newer summary of a room (from a snapshot or an event) stays.
+            const rooms = listed.map((room) => {
+              const current = state.rooms[room.id];
+              if (roomIsNewer(room.id, mark) && current !== undefined) {
+                return current;
+              }
+              roomTimes.set(room.id, mark);
+              return room;
+            });
+            dispatch({ type: "rooms", rooms });
+            gates.rooms.drop(mark, (event) => event.name === "room://changed");
+          }),
+        );
+      case "room": {
+        const roomId = state.activeRoomId;
+        if (roomId === null) {
+          return Promise.resolve();
+        }
+        // The snapshot also writes the summary of the room, so the `rooms`
+        // gate also holds: a newer `room://changed` then wins.
+        return track("room", () =>
+          gated(["rooms", "room"], async () => {
+            const marks = roomMarks();
+            const [snapshot, messages] = await Promise.all([
+              api.getRoom(roomId),
+              api.readMessages(roomId, null, null),
+            ]);
+            if (state.activeRoomId !== roomId) {
+              // The UI shows another room now. This snapshot is not for it.
+              return;
+            }
+            if (applySnapshot(snapshot, messages, marks)) {
+              await refreshKept(roomId, messages[0]?.seq);
+            }
+          }),
+        );
       }
     }
+  }
+
+  /**
+   * After a snapshot that kept older cached messages (they join its page),
+   * reads them again in pages, so that none keeps a lost change. The count of
+   * reads is bounded by the size of the cache. It runs inside the gated room
+   * read, so the held events still come after it.
+   */
+  async function refreshKept(roomId: string, pageFirst: number | undefined): Promise<void> {
+    const first = state.room?.messages[0]?.seq;
+    if (pageFirst === undefined || first === undefined || first >= pageFirst) {
+      return;
+    }
+    const epoch = roomEpoch;
+    let afterSeq = first - 1;
+    while (afterSeq < pageFirst - 1) {
+      const limit = Math.min(readLimit, pageFirst - 1 - afterSeq);
+      const mark = gates.room.mark();
+      const list = await api.readMessages(roomId, afterSeq, limit);
+      if (roomEpoch !== epoch || state.activeRoomId !== roomId) {
+        return;
+      }
+      dispatch({ type: "refresh", roomId, messages: list });
+      // The held events of these messages that arrived before the read are older.
+      const top = afterSeq + limit;
+      const from = afterSeq;
+      gates.room.drop(
+        mark,
+        (event) =>
+          event.name === "message://appended" &&
+          event.payload.roomId === roomId &&
+          event.payload.seq > from &&
+          event.payload.seq <= top,
+      );
+      const last = list.at(-1)?.seq ?? afterSeq;
+      if (last <= afterSeq) {
+        throw new CoreError("internal", `The messages after #${afterSeq} are missing.`);
+      }
+      afterSeq = last;
+    }
+  }
+
+  /**
+   * Reads a part. When a read of that part runs, it sets "again" and gives
+   * the promise of the run, which then reads one more time.
+   */
+  function readPart(part: Domain): Promise<void> {
+    const read = reads[part];
+    if (read.running !== null) {
+      read.again = true;
+      return read.running;
+    }
+    // Mark the part as running before the first step: the first step
+    // dispatches `reading` at once, and `followUp` must then see the read.
+    read.running = Promise.resolve();
+    const run = (async () => {
+      try {
+        do {
+          read.again = false;
+          await readOnce(part);
+        } while (read.again && live !== null);
+      } finally {
+        read.running = null;
+        read.again = false;
+      }
+      followUp();
+    })();
+    read.running = run;
+    return run;
   }
 
   async function readMissing(roomId: string): Promise<void> {
@@ -245,15 +461,29 @@ export function createCoreController(
       return;
     }
     readingMessages = roomId;
+    const epoch = roomEpoch;
     try {
       await track("messages", () =>
         gated(["room"], async () => {
           for (;;) {
-            if (state.activeRoomId !== roomId || state.room === null) {
+            if (state.activeRoomId !== roomId || state.room === null || roomEpoch !== epoch) {
               return;
             }
             const afterSeq = state.room.messages.at(-1)?.seq ?? 0;
-            const list = await api.readMessages(roomId, afterSeq, readLimit);
+            let list: MessageView[];
+            try {
+              list = await api.readMessages(roomId, afterSeq, readLimit);
+            } catch (reason: unknown) {
+              if (roomEpoch !== epoch) {
+                // A snapshot replaced the cache meanwhile: this error is old.
+                return;
+              }
+              throw reason;
+            }
+            if (roomEpoch !== epoch) {
+              // A snapshot replaced the cache meanwhile: this page is old.
+              return;
+            }
             const last = list.at(-1)?.seq ?? afterSeq;
             // A page with fewer items than the limit is the last page. A page
             // that does not go past `afterSeq` is also the last.
@@ -282,16 +512,49 @@ export function createCoreController(
   }
 
   async function resync(): Promise<void> {
-    const reads: Promise<void>[] = [loadProviders(), loadRooms()];
-    const roomId = state.activeRoomId;
-    if (roomId !== null) {
-      if (loadingRoom !== null) {
-        roomAgain = true;
-      } else {
-        reads.push(loadRoom(roomId));
-      }
+    if (live === null) {
+      return;
     }
-    await Promise.all(reads);
+    const all: Promise<void>[] = [readPart("providers"), readPart("rooms")];
+    if (state.activeRoomId !== null) {
+      all.push(readPart("room"));
+    }
+    if (creating > 0) {
+      // `create_room` gives a snapshot, so it is a read of the room that was
+      // in flight when the resync came. It does not count (design 8.2).
+      roomAfterCreate = true;
+    }
+    await Promise.all(all);
+  }
+
+  function loadOlder(): Promise<void> {
+    if (readingOlder !== null) {
+      return readingOlder;
+    }
+    const run = call(async () => {
+      const roomId = state.activeRoomId;
+      const first = state.room?.messages[0]?.seq;
+      if (roomId === null || first === undefined || first <= 1) {
+        return;
+      }
+      const epoch = roomEpoch;
+      const limit = Math.min(readLimit, first - 1);
+      await gated(["room"], async () => {
+        const list = await api.readMessages(roomId, first - 1 - limit, limit);
+        if (roomEpoch !== epoch) {
+          // A snapshot replaced the cache meanwhile. The user can ask again.
+          return;
+        }
+        dispatch({ type: "older", roomId, messages: list });
+        if ((state.room?.messages[0]?.seq ?? first) >= first) {
+          throw new CoreError("internal", `The messages before #${first} are missing.`);
+        }
+      });
+    }).finally(() => {
+      readingOlder = null;
+    });
+    readingOlder = run;
+    return run;
   }
 
   function start(): () => void {
@@ -315,8 +578,8 @@ export function createCoreController(
           (reason: unknown) =>
             dispatch({ type: "core", core: { state: "failed", error: toCoreError(reason) } }),
         );
-        void loadProviders();
-        void loadRooms();
+        void readPart("providers");
+        void readPart("rooms");
       },
       (reason: unknown) => {
         if (!stopped) {
@@ -354,17 +617,31 @@ export function createCoreController(
     },
     start,
     resync,
+    loadOlder,
 
-    createRoom: (spec) =>
-      call(() =>
-        gated(["rooms", "room"], async () => {
-          const snapshot = await api.createRoom(spec);
-          // The events of the new room that arrived during the call are held.
-          // The gate gives them to the reducer after this snapshot.
-          dispatch({ type: "snapshot", snapshot, messages: [] });
-          return snapshot;
-        }),
-      ),
+    createRoom: async (spec) => {
+      creating += 1;
+      try {
+        return await call(() =>
+          gated(["rooms", "room"], async () => {
+            const marks = roomMarks();
+            const snapshot = await api.createRoom(spec);
+            // The events of the new room that arrived during the call are held.
+            // The gate gives them to the reducer after this snapshot.
+            applySnapshot(snapshot, [], marks);
+            return snapshot;
+          }),
+        );
+      } finally {
+        creating -= 1;
+        if (creating === 0 && roomAfterCreate) {
+          roomAfterCreate = false;
+          if (live !== null && state.activeRoomId !== null) {
+            void readPart("room");
+          }
+        }
+      }
+    },
 
     postMessage: (draft) =>
       call(() => {
@@ -377,27 +654,25 @@ export function createCoreController(
 
     retryMember: (memberId) => call(() => api.retryMember(memberId)),
 
-    refreshProviders: () =>
-      call(async () => {
-        dispatch({ type: "providers", providers: await api.listProviders(true) });
-      }),
+    refreshProviders: () => call(() => readProviders(true)),
 
     async reload() {
-      const reads: Promise<void>[] = [];
+      const all: Promise<void>[] = [];
       if (state.readErrors.providers !== null) {
-        reads.push(loadProviders());
+        all.push(readPart("providers"));
       }
       if (state.readErrors.rooms !== null) {
-        reads.push(loadRooms());
+        all.push(readPart("rooms"));
       }
       const roomId = state.activeRoomId;
-      if (roomId !== null && state.room === null && state.readErrors.room !== null) {
-        reads.push(loadRoom(roomId));
+      // A failed room read with a room on the screen comes from a resync.
+      if (roomId !== null && state.readErrors.room !== null) {
+        all.push(readPart("room"));
       }
       if (roomId !== null && state.room !== null && state.readErrors.messages !== null) {
-        reads.push(readMissing(roomId));
+        all.push(readMissing(roomId));
       }
-      await Promise.all(reads);
+      await Promise.all(all);
     },
   };
 }
