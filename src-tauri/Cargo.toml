@@ -10,6 +10,12 @@ publish = false
 # Integration tests use the library. `main.rs` only calls `ai_chatrooms::run`.
 name = "ai_chatrooms"
 
+[[test]]
+# The process cleanup tests (issue #68). The test binary is also the stand-in
+# agent and the parent core of the tests, so it has its own `main`.
+name = "process_cleanup"
+harness = false
+
 [build-dependencies]
 # Keep the Tauri crates and `@tauri-apps/api` in package.json on the same minor
 # version. `~` stops Cargo from moving to the next minor without a review.
