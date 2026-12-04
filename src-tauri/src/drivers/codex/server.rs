@@ -1968,7 +1968,12 @@ impl Shared {
     fn finish(&self, info: ExitInfo) {
         let mut state = self.lock();
         state.exit = Some(info);
+        // The input of each `turn/start` that waits for its result, by member.
+        let mut waiting_inputs: HashMap<MemberKey, InputId> = HashMap::new();
         for (_, pending) in state.pending.drain() {
+            if let PendingKind::Turn { member, input, .. } = &pending.kind {
+                waiting_inputs.insert(*member, input.clone());
+            }
             let _ = pending.reply.send(Err(Failure::Exited(info.code)));
         }
         state.open_starts = 0;
@@ -1980,10 +1985,28 @@ impl Shared {
         state.threads.clear();
         drop(state);
         members.sort_by_key(|(key, _)| *key);
-        for (_, mut member) in members {
+        for (key, mut member) in members {
             // A thread that opens gets no event but `Exited`: its start or
             // resume call fails.
             member.queue.discard_held();
+            // A turn that started before the result of its live `turn/start`
+            // (it waits in `early_turn`): Codex had the input, and the agent
+            // can have acted. It starts and ends for the supervisor before
+            // `Exited` (design 2.2), so the exit counts an attempt.
+            if let Some(_early) = member.early_turn.take()
+                && let Some(input) = waiting_inputs.remove(&key)
+            {
+                let turn_id = TurnId::new_v7();
+                member.queue.prompted(turn_id.clone());
+                member.deliver(DriverEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                });
+                member.deliver(DriverEvent::TurnCompleted {
+                    turn_id,
+                    stop: StopReason::Failed,
+                    inputs: vec![input],
+                });
+            }
             // The turn of the thread ends with the process: `TurnCompleted {
             // Failed }`, and `TurnStarted` first for a turn that did not start.
             for event in member.parser.fail_active_turn() {

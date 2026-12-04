@@ -1565,6 +1565,42 @@ async fn a_late_turn_in_each_order_is_interrupted_and_never_delivered() {
     }
 }
 
+/// From the review of PR #151: the process exits after `turn/started` and
+/// before the `turn/start` result. Codex had the input, so the turn starts
+/// and ends for the supervisor before `Exited`, and the exit counts an
+/// attempt.
+#[tokio::test]
+async fn an_exit_before_the_turn_start_result_still_starts_and_ends_the_turn() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let prompt_input = input("startexit");
+    let input_id = prompt_input.id.clone();
+    assert!(matches!(
+        driver.prompt(prompt_input).await,
+        Err(DriverError::Exited { code: Some(3) })
+    ));
+    let got = until(&mut events, |event| {
+        matches!(event, DriverEvent::Exited { .. })
+    })
+    .await;
+    let [
+        DriverEvent::TurnStarted { turn_id: started },
+        DriverEvent::TurnCompleted {
+            turn_id: ended,
+            stop: StopReason::Failed,
+            inputs,
+        },
+        DriverEvent::Exited { code: Some(3) },
+    ] = got.as_slice()
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!(started, ended);
+    assert_eq!(inputs, &[input_id]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 /// Round 3, P2-2: the guard of `TurnRunning` ends when the late turn ends,
 /// not only at the limit of its record.
 #[tokio::test]

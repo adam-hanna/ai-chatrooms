@@ -75,9 +75,10 @@
 # result comes after FAKE_CODEX_SLOW, then `turn/started`), startfirst
 # (`turn/started` and a delta at once, the result after FAKE_CODEX_SLOW),
 # startlate (after FAKE_CODEX_SLOW, `turn/started` and a delta, then the
-# result), pair (the turn waits) and pair2 (completes the two turns, with
-# their events mixed). Each of slow, startfirst and startlate then runs until
-# an interrupt.
+# result), startexit (`turn/started` and a delta, then the fake exits with
+# code 3 before the result), pair (the turn waits) and pair2 (completes the
+# two turns, with their events mixed). Each of slow, startfirst and startlate
+# then runs until an interrupt.
 
 set -u
 dir=${FAKE_CODEX_DIR:?FAKE_CODEX_DIR is not set}
@@ -376,6 +377,11 @@ turn_start() {
 		/bin/sleep "$slow_seconds"
 		started "$thread" "$turn"
 		delta "$thread" "$turn" "EARLY"
+		;;
+	startexit)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "EARLY"
+		exit 3
 		;;
 	esac
 	send "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"inProgress\",\"error\":null}}}"
