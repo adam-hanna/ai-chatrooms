@@ -1,5 +1,5 @@
 //! The Claude Code driver: one long-lived `claude` process for each agent
-//! (PRD 2, D11; PRD 6.1, 6.2; `docs/design.md`, section 2.2).
+//! (PRD 2, D11; PRD 6.1, 6.2; `docs/design.md`, sections 2.2 and 5.4).
 //!
 //! One [`Session`] is one process with four tasks:
 //!
@@ -9,9 +9,11 @@
 //! - The **stdout reader** reads lines of at most
 //!   [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES), gives each line to
 //!   the [`StreamParser`], hands control replies to the call that waits for
-//!   them, and sends the events. It watches the time limit of a running turn.
-//!   At the end of stdout it waits for the exit status and sends
-//!   `TurnCompleted { Failed }` for a running turn, then `Exited`.
+//!   them, and sends the events. It keeps the two timers of a running turn
+//!   (PRD 8.6). When the process exits, it reads what stays in stdout for a
+//!   short time, then sends `TurnCompleted { Failed }` for a running turn and
+//!   `Exited`. It does not wait for the end of stdout: a process that the CLI
+//!   started can keep a copy of it.
 //! - The **stderr reader** reads each stderr line, logs it at debug level, and
 //!   keeps a short tail and the facts that the driver needs (an unknown
 //!   session, a login error). It never waits for the event channel, so stderr
@@ -28,6 +30,10 @@
 //! keeps the order in which the events were pushed, and the reader flushes
 //! the events of one line before it reads the next line, so the reader stops
 //! when the supervisor is slow, and no event is lost.
+//!
+//! The IDs that go to the CLI are UUIDv4, as in each spike: the session ID
+//! and the `uuid` of each user message. The driver maps the `uuid` of a
+//! message back to the `InputId` of the supervisor.
 //!
 //! No log line of this module holds a stdout line, a turn input, a tool
 //! input, the bus URL or a value of the environment. stderr lines are logged
@@ -88,31 +94,46 @@ const LOGIN_MESSAGE: &str =
 
 /// The longest stderr line that the driver keeps, in bytes. The reader drops
 /// the rest of a longer line.
-const MAX_STDERR_LINE: usize = 8 * 1024;
+pub const MAX_STDERR_LINE: usize = 8 * 1024;
 
 /// The number of stderr lines that the driver keeps.
 const STDERR_TAIL_LINES: usize = 8;
 
+/// The prefix of the name of each launch directory in `scratch_dir`.
+pub const LAUNCH_DIR_PREFIX: &str = "claude-";
+
 /// The time limits of the driver. Each wait for the CLI has one
-/// (`docs/design.md`, section 2.2). The waits use tokio time, so a test with
-/// a paused clock needs no real sleep.
+/// (`docs/design.md`, section 2.2). The waits use tokio time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
+    /// The longest time of a whole `start` or `resume`, the stop after a
+    /// failed check not included. It is shorter than the limit of the
+    /// supervisor (60 s), so that the specific error of a check reaches the
+    /// supervisor. Each step below also gets at most what is left of it.
+    pub open: Duration,
     /// The wait for the reply to one control request (`initialize`,
     /// `mcp_status`). The spikes measured about 0.2 s.
     pub control: Duration,
     /// The wait while the bus server is `pending` in the `mcp_status` reply.
-    /// The default startup limit of an MCP server of the CLI is 30 s.
     pub bus_connect: Duration,
     /// The time between two `mcp_status` requests while the bus is `pending`.
     pub bus_poll: Duration,
     /// The wait for the write of one stdin line.
     pub write: Duration,
-    /// The longest time with no stdout line while a turn runs. Then the
-    /// driver stops the process: a lost `result` line must not keep the turn
-    /// open for ever (PR #91, notes for #66).
-    pub turn_stall: Duration,
-    /// The wait from the end of stdout (or of stderr) to the exit status.
+    /// A running turn with no event for this time gets one warning, an
+    /// `Error { recoverable: true }`. The turn is not stopped (PRD 8.6). A
+    /// turn with an open control request of the CLI (a permission request
+    /// in M3) gets none.
+    pub silence_warning: Duration,
+    /// After the driver could not read a stdout line of a running turn (the
+    /// line can be the lost `result`), a silence of this time ends the turn:
+    /// `Error`, a stop of the process, `TurnCompleted { Failed }` and
+    /// `Exited` (PR #91, notes for #66).
+    pub lost_line: Duration,
+    /// After the exit of the process, the time to read what stays in stdout
+    /// and stderr. A process that the CLI started can keep a copy of them.
+    pub exit_drain: Duration,
+    /// After the end of stdout, the wait for the exit status.
     pub exit_wait: Duration,
     /// The wait after `SIGTERM`, before the stop procedure kills.
     pub stop_grace: Duration,
@@ -123,16 +144,42 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            open: Duration::from_secs(40),
             control: Duration::from_secs(30),
             bus_connect: Duration::from_secs(30),
             bus_poll: Duration::from_millis(200),
             write: Duration::from_secs(10),
-            turn_stall: Duration::from_secs(20 * 60),
+            silence_warning: Duration::from_secs(30 * 60),
+            lost_line: Duration::from_secs(5 * 60),
+            exit_drain: Duration::from_secs(1),
             exit_wait: Duration::from_secs(5),
             stop_grace: Duration::from_secs(3),
-            stop_limit: Duration::from_secs(10),
+            stop_limit: Duration::from_secs(8),
         }
     }
+}
+
+/// A time for a log line or an error text: seconds, or milliseconds below
+/// one second.
+fn show(limit: Duration) -> String {
+    if limit >= Duration::from_secs(1) {
+        format!("{} s", limit.as_secs())
+    } else {
+        format!("{} ms", limit.as_millis())
+    }
+}
+
+/// A new UUIDv4 from the random source of the OS. Each spike passed UUIDv4
+/// to the CLI; UUIDv7 is not tested (#76).
+fn new_v4() -> DriverResult<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        DriverError::Process(ProcessError::Io(io::Error::other(error.to_string())))
+    })?;
+    Ok(uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .hyphenated()
+        .to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -143,7 +190,7 @@ impl Default for Limits {
 struct Shared {
     events: mpsc::Sender<DriverEvent>,
     state: Mutex<State>,
-    /// A turn started: the reader arms the time limit of the turn.
+    /// A turn started: the reader arms the timers of the turn.
     turn_started: Notify,
 }
 
@@ -167,12 +214,27 @@ struct State {
     ready: bool,
     /// The session ID that each `system/init` must have.
     session_id: Option<SessionId>,
-    /// The inputs of the running turn.
+    /// The `uuid` on stdin of each input of the running turn, and the input
+    /// of the supervisor.
+    wire_inputs: HashMap<InputId, InputId>,
+    /// The inputs of the running turn, as the supervisor names them.
     turn_inputs: Vec<InputId>,
-    /// An `Error` event for the running turn went out already.
+    /// An `Error` event that ends the running turn went out already.
     turn_error_sent: bool,
-    /// The time of the last stdout line, or of the last prompt.
-    last_activity: Option<Instant>,
+    /// The time of the last event of the running turn, or of its prompt.
+    last_event: Option<Instant>,
+    /// The silence warning of the running turn went out, and no event came
+    /// after it.
+    silence_warned: bool,
+    /// The time of the last stdout line.
+    last_line: Option<Instant>,
+    /// The driver could not read a stdout line of the running turn.
+    line_dropped: bool,
+    /// The CLI sent a control request in the running turn that is not
+    /// answered (a permission request in M3).
+    cli_request_open: bool,
+    /// A check before `SessionReady` failed: the reason for `start`.
+    fatal: Option<&'static str>,
     /// The process exited: its exit code.
     exited: Option<Option<i32>>,
     stderr: StderrFacts,
@@ -203,8 +265,13 @@ impl StderrFacts {
 }
 
 impl State {
-    /// Puts an event in the outbox and returns its number.
+    /// Puts an event in the outbox and returns its number. An event of a
+    /// running turn ends its silence.
     fn push(&mut self, event: DriverEvent) -> u64 {
+        if self.parser.running_turn().is_some() {
+            self.last_event = Some(Instant::now());
+            self.silence_warned = false;
+        }
         self.pushed += 1;
         self.outbox.push_back((self.pushed, event));
         self.pushed
@@ -227,9 +294,44 @@ impl State {
             let _ = stop.try_send(StopRequest);
         }
     }
+
+    /// The facts of a new turn.
+    fn begin_turn(&mut self, input: InputId, wire: InputId) {
+        self.wire_inputs.clear();
+        self.wire_inputs.insert(wire, input.clone());
+        self.turn_inputs = vec![input];
+        self.turn_error_sent = false;
+        self.last_event = Some(Instant::now());
+        self.silence_warned = false;
+        self.line_dropped = false;
+        self.cli_request_open = false;
+    }
+
+    /// The facts of a turn that ended.
+    fn end_turn(&mut self) {
+        self.wire_inputs.clear();
+        self.turn_inputs.clear();
+        self.turn_error_sent = false;
+        self.silence_warned = false;
+        self.line_dropped = false;
+        self.cli_request_open = false;
+    }
+
+    /// The input of the supervisor for an input ID on stdin.
+    fn input_of(&self, wire: InputId) -> InputId {
+        self.wire_inputs.get(&wire).cloned().unwrap_or(wire)
+    }
 }
 
 impl Shared {
+    fn new(events: mpsc::Sender<DriverEvent>, state: State) -> Self {
+        Self {
+            events,
+            state: Mutex::new(state),
+            turn_started: Notify::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -303,6 +405,27 @@ fn remove_launch_dir(dir: &Path) {
     }
 }
 
+/// Removes each launch directory that an earlier process of this member left
+/// in `scratch_dir`, for example after a crash of the core. Before its first
+/// process, a driver has no launch directory of its own, and the earlier
+/// driver of the member is gone (design 4.2, "A new driver for each start").
+fn remove_old_launch_dirs(scratch_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(scratch_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(LAUNCH_DIR_PREFIX))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            tracing::debug!("claude: removed an old launch directory");
+            remove_launch_dir(&entry.path());
+        }
+    }
+}
+
 /// One `claude` process and its tasks. A drop closes the state, aborts each
 /// task (the abort of the process task drops the `ChildControl`, which stops
 /// the child) and removes the launch files.
@@ -334,6 +457,18 @@ struct SpawnPlan {
     session_id: Option<SessionId>,
 }
 
+/// The end of the wait for one step: the earlier of the step limit and the
+/// deadline of `start`.
+fn step_end(limit: Duration, deadline: Option<Instant>) -> (Instant, Duration) {
+    let own = Instant::now() + limit;
+    match deadline {
+        Some(deadline) if deadline < own => {
+            (deadline, deadline.saturating_duration_since(Instant::now()))
+        }
+        _ => (own, limit),
+    }
+}
+
 impl Session {
     async fn spawn(driver: &ClaudeDriver, plan: SpawnPlan) -> DriverResult<Session> {
         let spec = ChildSpec {
@@ -352,15 +487,14 @@ impl Session {
         let (stop_tx, stop_rx) = mpsc::channel(1);
         let (exit_tx, exit_rx) = watch::channel(None);
         let (write_tx, write_rx) = mpsc::channel(8);
-        let shared = Arc::new(Shared {
-            events: driver.events.clone(),
-            state: Mutex::new(State {
+        let shared = Arc::new(Shared::new(
+            driver.events.clone(),
+            State {
                 session_id: plan.session_id,
                 stop: Some(stop_tx),
                 ..State::default()
-            }),
-            turn_started: Notify::new(),
-        });
+            },
+        ));
         let launch_dir = plan.launch_dir.as_ref().map(|dir| dir.0.clone());
         let (stderr_done_tx, stderr_done_rx) = oneshot::channel();
         let tasks = vec![
@@ -398,8 +532,8 @@ impl Session {
         })
     }
 
-    /// Writes one line to stdin, with the limit `limits.write`.
-    async fn write_line(&self, line: String, limits: &Limits) -> DriverResult<()> {
+    /// Writes one line to stdin, with the limit `limit`.
+    async fn write_line(&self, line: String, limit: Duration) -> DriverResult<()> {
         let (done, result) = oneshot::channel();
         let write = async {
             self.writer
@@ -410,7 +544,7 @@ impl Session {
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
         };
-        match tokio::time::timeout(limits.write, write).await {
+        match tokio::time::timeout(limit, write).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 tracing::debug!(%error, "claude: a stdin write failed");
@@ -418,11 +552,11 @@ impl Session {
             }
             Err(_) => {
                 tracing::warn!(
-                    limit_ms = limits.write.as_millis(),
+                    limit = %show(limit),
                     "claude: the CLI did not read its stdin in time"
                 );
                 self.shared.lock().request_stop();
-                Err(DriverError::Timeout(limits.write))
+                Err(DriverError::Timeout(limit))
             }
         }
     }
@@ -438,12 +572,14 @@ impl Session {
         }
     }
 
-    /// Sends one control request and waits for its reply.
+    /// Sends one control request and waits for its reply, for at most
+    /// `limits.control` and at most to `deadline`.
     async fn control(
         &mut self,
         body: ControlBody,
         name: &'static str,
         limits: &Limits,
+        deadline: Option<Instant>,
         resume: Option<&SessionId>,
     ) -> DriverResult<Value> {
         self.next_request += 1;
@@ -460,8 +596,9 @@ impl Session {
             }
             state.pending.insert(request_id.clone(), reply_tx);
         }
+        let (_, write_limit) = step_end(limits.write, deadline);
         let line = control_request(&request_id, body);
-        if let Err(error) = self.write_line(line, limits).await {
+        if let Err(error) = self.write_line(line, write_limit).await {
             // A process that exits at its start breaks the pipe before the
             // reader knows the cause. The reader drops the waiter at the
             // exit, after it read stderr: wait for that, with a limit.
@@ -477,7 +614,8 @@ impl Session {
             }
             return Err(error);
         }
-        match tokio::time::timeout(limits.control, reply_rx).await {
+        let (end, limit) = step_end(limits.control, deadline);
+        match tokio::time::timeout_at(end, reply_rx).await {
             Ok(Ok(Ok(payload))) => Ok(payload),
             Ok(Ok(Err(failure))) => Err(DriverError::Protocol(format!(
                 "the {name} request failed: {}",
@@ -495,16 +633,17 @@ impl Session {
                 self.shared.lock().pending.remove(&request_id);
                 tracing::warn!(
                     request = name,
-                    limit_ms = limits.control.as_millis(),
+                    limit = %show(limit),
                     "claude: the CLI did not answer a control request in time"
                 );
-                Err(DriverError::Timeout(limits.control))
+                Err(DriverError::Timeout(limit))
             }
         }
     }
 
-    /// The error of a call when the process exited. The stderr facts tell an
-    /// unknown session and a login error apart from other exits.
+    /// The error of a call when the process exited. The stderr facts and a
+    /// failed check tell an unknown session, a login error and a check apart
+    /// from other exits.
     fn exit_error(&self, resume: Option<&SessionId>) -> DriverError {
         let state = self.shared.lock();
         let code = state.exited.unwrap_or(None);
@@ -521,23 +660,27 @@ impl Session {
                 "the CLI reports that the new session ID is in use".to_owned(),
             );
         }
+        if let Some(problem) = state.fatal {
+            return DriverError::Protocol(problem.to_owned());
+        }
         DriverError::Exited { code }
     }
 
     /// Closes the state, stops the process with its limit, and ends each
     /// task. The launch files go when the session is dropped.
     async fn shutdown(mut self, limits: &Limits) {
-        self.shared.lock().close();
-        let stopped = {
-            self.shared.lock().request_stop();
-            let mut exit = self.exit.clone();
-            tokio::time::timeout(limits.stop_limit, exit.wait_for(Option::is_some))
-                .await
-                .is_ok()
-        };
+        {
+            let mut state = self.shared.lock();
+            state.close();
+            state.request_stop();
+        }
+        let mut exit = self.exit.clone();
+        let stopped = tokio::time::timeout(limits.stop_limit, exit.wait_for(Option::is_some))
+            .await
+            .is_ok();
         if !stopped {
             tracing::warn!(
-                limit_ms = limits.stop_limit.as_millis(),
+                limit = %show(limits.stop_limit),
                 "claude: the process did not stop in time; it is killed"
             );
         }
@@ -546,11 +689,9 @@ impl Session {
         for task in &self.tasks {
             task.abort();
         }
+        let end = Instant::now() + Duration::from_secs(1);
         for task in self.tasks.drain(..) {
-            if tokio::time::timeout(Duration::from_secs(1), task)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(end, task).await.is_err() {
                 tracing::warn!("claude: a task of the driver did not end in time");
             }
         }
@@ -562,7 +703,7 @@ impl Session {
 // ---------------------------------------------------------------------------
 
 /// Owns the child. Ends when the child exited, after a stop if one was
-/// requested.
+/// requested. A closed stop channel also stops: the driver is gone.
 async fn watch_process(
     mut control: crate::process::ChildControl,
     mut stop: mpsc::Receiver<StopRequest>,
@@ -609,7 +750,12 @@ async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr, done: oneshot::Se
         };
         let text = String::from_utf8_lossy(&line.bytes);
         let text = truncate(&redact_bus_urls(&text), MAX_ERROR_BYTES);
-        tracing::debug!(line = %text.escape_debug(), cut = line.cut, "claude: stderr");
+        tracing::debug!(
+            line = %text.escape_debug(),
+            cut = line.cut,
+            bytes = line.total,
+            "claude: stderr"
+        );
         let mut state = shared.lock();
         let facts = &mut state.stderr;
         if text.contains(UNKNOWN_SESSION_TEXT) {
@@ -638,34 +784,90 @@ struct Reader {
     member: MemberId,
 }
 
-/// Reads stdout to its end, then ends the session.
+/// The next timer of a running turn, and what it does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    /// PRD 8.6: a warning after a silence, no stop.
+    Silence,
+    /// A line of the turn was lost, and the CLI is silent: end the turn.
+    LostLine,
+}
+
+/// The earliest timer of the running turn.
+fn next_timer(state: &State, limits: &Limits) -> Option<(Instant, Timer)> {
+    if state.closed || !state.ready || state.parser.running_turn().is_none() {
+        return None;
+    }
+    let lost = match (state.line_dropped, state.last_line) {
+        (true, Some(last)) if !state.turn_error_sent => {
+            Some((last + limits.lost_line, Timer::LostLine))
+        }
+        _ => None,
+    };
+    let silence = match state.last_event {
+        Some(last) if !state.silence_warned && !state.cli_request_open => {
+            Some((last + limits.silence_warning, Timer::Silence))
+        }
+        _ => None,
+    };
+    match (lost, silence) {
+        (Some(lost), Some(silence)) => Some(if lost.0 <= silence.0 { lost } else { silence }),
+        (lost, silence) => lost.or(silence),
+    }
+}
+
+/// What woke the stdout reader.
+enum Step {
+    Line(io::Result<Option<Line>>),
+    Timer(Timer),
+    /// The process exited (`true`), or its task is gone (`false`).
+    Exit(bool),
+    DrainEnd,
+    Again,
+}
+
+/// Reads stdout until it ends or the process exits, then ends the session.
 async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reader) {
     let mut lines = LineReader::new(stdout, MAX_LINE_BYTES);
+    // After the exit: the end of the drain of stdout.
+    let mut drain_end: Option<Instant> = None;
     loop {
-        // The limit of a running turn, from the last stdout line.
-        let deadline = {
-            let state = shared.lock();
-            match (state.parser.running_turn(), state.last_activity) {
-                (Some(_), Some(last)) if state.ready && !state.turn_error_sent => {
-                    Some(last + reader.limits.turn_stall)
-                }
-                _ => None,
-            }
+        let timer = match drain_end {
+            Some(end) => Some((end, None)),
+            None => next_timer(&shared.lock(), &reader.limits).map(|(at, timer)| (at, Some(timer))),
         };
-        let stall = async {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
+        let sleep = async {
+            match timer {
+                Some((at, _)) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
         };
-        let line = tokio::select! {
-            line = lines.next() => line,
-            () = stall => {
-                on_stall(&shared, &reader.limits);
+        let exit = &mut reader.exit;
+        let step = tokio::select! {
+            line = lines.next() => Step::Line(line),
+            () = sleep => match timer {
+                Some((_, Some(timer))) => Step::Timer(timer),
+                // The drain after the exit ended.
+                _ => Step::DrainEnd,
+            },
+            exited = async { exit.wait_for(Option::is_some).await.is_ok() },
+                if drain_end.is_none() => Step::Exit(exited),
+            () = shared.turn_started.notified(), if drain_end.is_none() => Step::Again,
+        };
+        let line = match step {
+            Step::Line(line) => line,
+            Step::Timer(timer) => {
+                on_timer(&shared, &reader.limits, timer);
                 shared.flush().await;
                 continue;
             }
-            () = shared.turn_started.notified() => continue,
+            Step::Exit(true) => {
+                drain_end = Some(Instant::now() + reader.limits.exit_drain);
+                continue;
+            }
+            // The process task is gone: no exit status will come.
+            Step::Exit(false) | Step::DrainEnd => break,
+            Step::Again => continue,
         };
         match line {
             Ok(Some(line)) => {
@@ -675,14 +877,18 @@ async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reade
                         limit = MAX_LINE_BYTES,
                         "claude: ignored a stdout line that is too long"
                     );
+                    mark_dropped(&shared);
                     continue;
                 }
                 match std::str::from_utf8(&line.bytes) {
                     Ok(text) => on_stdout_line(&shared, text),
-                    Err(_) => tracing::debug!(
-                        bytes = line.bytes.len(),
-                        "claude: ignored a stdout line that is not UTF-8"
-                    ),
+                    Err(_) => {
+                        tracing::debug!(
+                            bytes = line.bytes.len(),
+                            "claude: ignored a stdout line that is not UTF-8"
+                        );
+                        mark_dropped(&shared);
+                    }
                 }
                 shared.flush().await;
             }
@@ -693,10 +899,13 @@ async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reade
             }
         }
     }
-    // stdout is closed. Wait for the end of stderr (its facts tell the cause
-    // of a failure) and for the exit status, each with a limit.
+    // stdout ended, or the process exited and the drain ended. Wait a short
+    // time for the end of stderr (its facts tell the cause of a failure) and
+    // for the exit status.
     let limits = &reader.limits;
-    let _ = tokio::time::timeout(limits.exit_wait, &mut reader.stderr_done).await;
+    // After the exit, stderr gets the same drain time as stdout.
+    let stderr_end = drain_end.unwrap_or_else(|| Instant::now() + limits.exit_wait);
+    let _ = tokio::time::timeout_at(stderr_end, &mut reader.stderr_done).await;
     let mut info = tokio::time::timeout(limits.exit_wait, reader.exit.wait_for(Option::is_some))
         .await
         .ok()
@@ -718,20 +927,56 @@ async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout, mut reader: Reade
     shared.flush().await;
 }
 
+/// The driver could not read a stdout line. In a running turn the line can
+/// be the `result`, so the timer of a lost line starts.
+fn mark_dropped(shared: &Shared) {
+    let mut state = shared.lock();
+    state.last_line = Some(Instant::now());
+    if state.parser.running_turn().is_some() {
+        state.line_dropped = true;
+    }
+}
+
+/// A line that the parser ignores as a whole: not a JSON object.
+fn is_unreadable(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && (!line.starts_with('{') || serde_json::from_str::<serde::de::IgnoredAny>(line).is_err())
+}
+
 /// One stdout line: parse it, and act on each result under the state lock.
 fn on_stdout_line(shared: &Shared, line: &str) {
     let mut state = shared.lock();
-    state.last_activity = Some(Instant::now());
+    state.last_line = Some(Instant::now());
     if state.closed {
         return;
     }
+    if state.parser.running_turn().is_some() && is_unreadable(line) {
+        tracing::debug!(
+            bytes = line.len(),
+            "claude: a stdout line of the turn is not a JSON object"
+        );
+        state.line_dropped = true;
+    }
     for parsed in state.parser.on_line(line) {
         match parsed {
+            Parsed::Event(DriverEvent::TurnCompleted {
+                turn_id,
+                stop,
+                inputs,
+            }) => {
+                let inputs = inputs
+                    .into_iter()
+                    .map(|wire| state.input_of(wire))
+                    .collect();
+                state.end_turn();
+                state.push(DriverEvent::TurnCompleted {
+                    turn_id,
+                    stop,
+                    inputs,
+                });
+            }
             Parsed::Event(event) => {
-                if matches!(event, DriverEvent::TurnCompleted { .. }) {
-                    state.turn_inputs.clear();
-                    state.turn_error_sent = false;
-                }
                 state.push(event);
             }
             Parsed::Init(info) => check_init(&mut state, &info),
@@ -746,12 +991,17 @@ fn on_stdout_line(shared: &Shared, line: &str) {
             },
             // M1 passes no permission route, so the CLI sends no
             // `can_use_tool` request (`docs/drivers.md`, "With no route: the
-            // CLI denies"). The time limit of the turn covers a request that
-            // nobody answers.
-            Parsed::Request(request) => tracing::warn!(
-                subtype = %request.subtype,
-                "claude: the CLI sent a control request that the driver does not answer"
-            ),
+            // CLI denies"). A request that waits is not a silent turn
+            // (PRD 8.6).
+            Parsed::Request(request) => {
+                tracing::warn!(
+                    subtype = %request.subtype,
+                    "claude: the CLI sent a control request that the driver does not answer"
+                );
+                if state.parser.running_turn().is_some() {
+                    state.cli_request_open = true;
+                }
+            }
             Parsed::Invalid(error) => {
                 tracing::debug!(%error, "claude: a stdout line has an unknown shape");
             }
@@ -790,6 +1040,7 @@ fn check_init(state: &mut State, info: &InitInfo) {
         "claude: a turn failed a check; the process is stopped"
     );
     if !state.ready {
+        state.fatal = Some(problem);
         state.request_stop();
         return;
     }
@@ -804,26 +1055,50 @@ fn check_init(state: &mut State, info: &InitInfo) {
     state.request_stop();
 }
 
-/// The time limit of a running turn ended.
-fn on_stall(shared: &Shared, limits: &Limits) {
+/// A timer of the running turn ended.
+fn on_timer(shared: &Shared, limits: &Limits, timer: Timer) {
     let mut state = shared.lock();
-    if state.closed || state.parser.running_turn().is_none() || state.turn_error_sent {
-        return;
+    // The timer can be late: check it again under the lock.
+    let now = Instant::now();
+    match next_timer(&state, limits) {
+        Some((at, current)) if current == timer && at <= now => {}
+        _ => return,
     }
-    tracing::warn!(
-        limit_s = limits.turn_stall.as_secs(),
-        "claude: the turn gave no output in its time limit; the process is stopped"
-    );
-    state.turn_error_sent = true;
-    state.push(DriverEvent::Error {
-        message: format!(
-            "The CLI gave no output for {} s in a turn. The driver stopped it.",
-            limits.turn_stall.as_secs()
-        ),
-        kind: ErrorKind::Other,
-        recoverable: false,
-    });
-    state.request_stop();
+    match timer {
+        Timer::Silence => {
+            tracing::warn!(
+                limit = %show(limits.silence_warning),
+                "claude: the turn gave no event in its time; it continues"
+            );
+            state.push(DriverEvent::Error {
+                message: format!(
+                    "The turn gave no event for {}. It is not stopped.",
+                    show(limits.silence_warning)
+                ),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            });
+            // After `push`: the warning is not an event that ends the silence.
+            state.silence_warned = true;
+        }
+        Timer::LostLine => {
+            tracing::warn!(
+                limit = %show(limits.lost_line),
+                "claude: a line of the turn was lost and the CLI is silent; the process is stopped"
+            );
+            state.turn_error_sent = true;
+            state.push(DriverEvent::Error {
+                message: format!(
+                    "The driver could not read a line of the turn, and the CLI gave no \
+                     output for {} after it. The driver stopped the CLI.",
+                    show(limits.lost_line)
+                ),
+                kind: ErrorKind::Other,
+                recoverable: false,
+            });
+            state.request_stop();
+        }
+    }
 }
 
 /// The process exited. A running turn ends with `Failed`, then `Exited`
@@ -858,6 +1133,7 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
             stop: StopReason::Failed,
             inputs,
         });
+        state.end_turn();
     } else if code != Some(0) && state.stderr.last_line().is_some() {
         state.push(DriverEvent::Error {
             message,
@@ -970,6 +1246,8 @@ pub struct ClaudeDriver {
     models: Option<Result<Vec<ModelInfo>, String>>,
     /// `start` or `resume` was called.
     opened: bool,
+    /// The old launch directories of the member are removed.
+    scratch_cleared: bool,
     /// `shutdown` ran, or `start` or `resume` failed.
     closed: bool,
     /// A call runs. Still `true` at the next call: its future was dropped.
@@ -1002,6 +1280,7 @@ impl ClaudeDriver {
             session: None,
             models: None,
             opened: false,
+            scratch_cleared: false,
             closed: false,
             in_call: false,
             abandoned: false,
@@ -1048,6 +1327,15 @@ impl ClaudeDriver {
         result
     }
 
+    /// Removes the old launch directories of the member one time, before the
+    /// first process of this driver.
+    fn clear_scratch(&mut self) {
+        if !self.scratch_cleared {
+            self.scratch_cleared = true;
+            remove_old_launch_dirs(&self.scratch_dir);
+        }
+    }
+
     /// `start` and `resume`: the process, then the checks of PRD 6.1, then
     /// `SessionReady`. A failure stops the process and closes the driver.
     async fn open(&mut self, cfg: &LaunchConfig, session: SessionArg<'_>) -> DriverResult<()> {
@@ -1058,7 +1346,8 @@ impl ClaudeDriver {
         }
         self.check_alive()?;
         self.opened = true;
-        let result = self.open_checked(cfg, session).await;
+        let deadline = Instant::now() + self.limits.open;
+        let result = self.open_checked(cfg, session, deadline).await;
         if let Err(error) = &result {
             tracing::warn!(member = %self.member, %error, "claude: the start failed");
             self.closed = true;
@@ -1073,14 +1362,16 @@ impl ClaudeDriver {
         &mut self,
         cfg: &LaunchConfig,
         session: SessionArg<'_>,
+        deadline: Instant,
     ) -> DriverResult<()> {
         let (id, resume) = match session {
             SessionArg::New(id) => (id.clone(), None),
             SessionArg::Resume(id) => (id.clone(), Some(id.clone())),
         };
+        self.clear_scratch();
         let dir = self
             .scratch_dir
-            .join(format!("claude-{}", uuid::Uuid::now_v7()));
+            .join(format!("{LAUNCH_DIR_PREFIX}{}", new_v4()?));
         let files = LaunchFiles {
             mcp_config: dir.join(launch::MCP_CONFIG_FILE),
             instructions: dir.join(launch::INSTRUCTIONS_FILE),
@@ -1112,6 +1403,7 @@ impl ClaudeDriver {
                 ControlBody::Initialize,
                 "initialize",
                 &limits,
+                Some(deadline),
                 resume.as_ref(),
             )
             .await?;
@@ -1121,7 +1413,7 @@ impl ClaudeDriver {
         self.models = Some(models);
 
         // 2. `mcp_status`: the bus is connected, and no other server runs.
-        check_bus(session, &limits, resume.as_ref()).await?;
+        check_bus(session, &limits, deadline, resume.as_ref()).await?;
 
         // 3. `SessionReady`, one time.
         let target = {
@@ -1167,12 +1459,19 @@ impl ClaudeDriver {
             session_id: None,
         };
         let limits = self.limits.clone();
+        let deadline = Instant::now() + limits.open;
         // Kept in `self.session` while it runs, so that `shutdown` after a
         // dropped call stops it.
         self.session = Some(Session::spawn(self, plan).await?);
         let result = match self.session.as_mut() {
             Some(session) => session
-                .control(ControlBody::Initialize, "initialize", &limits, None)
+                .control(
+                    ControlBody::Initialize,
+                    "initialize",
+                    &limits,
+                    Some(deadline),
+                    None,
+                )
                 .await
                 .and_then(|reply| {
                     models_from_initialize(&reply)
@@ -1199,8 +1498,10 @@ impl ClaudeDriver {
                     .to_owned(),
             ));
         }
-        let line = user_message(&input.id, &input.text);
-        let target = {
+        // The `uuid` of the message is a UUIDv4, as in each spike.
+        let wire = InputId::from(new_v4()?);
+        let line = user_message(&wire, &input.text);
+        let (turn_id, target) = {
             let mut state = session.shared.lock();
             if !state.ready || state.closed {
                 return Err(DriverError::NoSession);
@@ -1208,21 +1509,18 @@ impl ClaudeDriver {
             if let Some(code) = state.exited {
                 return Err(DriverError::Exited { code });
             }
-            let turn_id = state.parser.on_prompt(&input.id)?;
-            state.turn_inputs = vec![input.id.clone()];
-            state.turn_error_sent = false;
-            state.last_activity = Some(Instant::now());
+            let turn_id = state.parser.on_prompt(&wire)?;
+            state.begin_turn(input.id.clone(), wire);
             let target = state.push(DriverEvent::TurnStarted {
                 turn_id: turn_id.clone(),
             });
             (turn_id, target)
         };
-        let (turn_id, target) = target;
         session.shared.turn_started.notify_one();
         // `TurnStarted` goes out before the CLI has the input, so it comes
         // before each event of the turn.
         session.shared.flush_to(target).await;
-        session.write_line(line, &self.limits).await?;
+        session.write_line(line, self.limits.write).await?;
         tracing::debug!(member = %self.member, turn = %turn_id, "claude: the turn input is written");
         Ok(turn_id)
     }
@@ -1276,17 +1574,39 @@ fn check_model(models: &Result<Vec<ModelInfo>, String>, cfg: &LaunchConfig) -> D
 
 /// The `mcp_status` checks: no MCP server but the bus, and the bus is
 /// connected. While the bus is `pending`, ask again until
-/// `limits.bus_connect`.
+/// `limits.bus_connect` or the deadline of `start`. A wait that ends while
+/// the bus is `pending` is a failed bus check, not a time limit, so that the
+/// supervisor gets the specific error.
 async fn check_bus(
     session: &mut Session,
     limits: &Limits,
+    deadline: Instant,
     resume: Option<&SessionId>,
 ) -> DriverResult<()> {
-    let deadline = Instant::now() + limits.bus_connect;
+    let bus_deadline = (Instant::now() + limits.bus_connect).min(deadline);
+    let still_pending = || DriverError::StartCheck {
+        check: StartCheck::BusConnection,
+        message: format!(
+            "the bus server still connects after {}",
+            show(limits.bus_connect.min(limits.open))
+        ),
+    };
+    let mut pending = false;
     loop {
-        let reply = session
-            .control(ControlBody::McpStatus, "mcp_status", limits, resume)
-            .await?;
+        let reply = match session
+            .control(
+                ControlBody::McpStatus,
+                "mcp_status",
+                limits,
+                Some(if pending { bus_deadline } else { deadline }),
+                resume,
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(DriverError::Timeout(_)) if pending => return Err(still_pending()),
+            Err(error) => return Err(error),
+        };
         // The reply holds the member token in `config.url`: never log it.
         let status = bus_status(&reply, SERVER_NAME).map_err(|error| {
             DriverError::Protocol(format!("the mcp_status reply cannot be read: {error}"))
@@ -1302,14 +1622,14 @@ async fn check_bus(
         }
         let message = match status.state {
             ServerState::Connected => return Ok(()),
-            ServerState::Pending if Instant::now() < deadline => {
+            ServerState::Pending => {
+                pending = true;
+                if Instant::now() + limits.bus_poll >= bus_deadline {
+                    return Err(still_pending());
+                }
                 tokio::time::sleep(limits.bus_poll).await;
                 continue;
             }
-            ServerState::Pending => format!(
-                "the bus server still connects after {} s",
-                limits.bus_connect.as_secs()
-            ),
             ServerState::Failed { error } => format!(
                 "the bus server failed: {}",
                 error.as_deref().unwrap_or("no reason")
@@ -1359,8 +1679,14 @@ impl AgentDriver for ClaudeDriver {
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
         self.enter()?;
-        let id = SessionId::new_v7();
-        let result = self.open(cfg, SessionArg::New(&id)).await.map(|()| id);
+        // The session ID is a UUIDv4, as in each spike.
+        let result = match new_v4() {
+            Ok(id) => {
+                let id = SessionId::from(id);
+                self.open(cfg, SessionArg::New(&id)).await.map(|()| id)
+            }
+            Err(error) => Err(error),
+        };
         self.leave();
         result
     }
@@ -1465,6 +1791,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_ids_for_the_cli_are_uuid_v4() {
+        let id = new_v4().unwrap();
+        let parsed = uuid::Uuid::parse_str(&id).unwrap();
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(id.len(), 36);
+        assert_ne!(id, new_v4().unwrap());
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_json_object_is_unreadable() {
+        assert!(is_unreadable("not json"));
+        assert!(is_unreadable("[1, 2]"));
+        assert!(is_unreadable(r#"{"type":"result""#));
+        assert!(!is_unreadable(r#"{"type":"result"}"#));
+        assert!(!is_unreadable("   "));
+    }
+
+    #[test]
+    fn show_prints_seconds_or_milliseconds() {
+        assert_eq!(show(Duration::from_secs(1800)), "1800 s");
+        assert_eq!(show(Duration::from_millis(300)), "300 ms");
+    }
+
     fn models() -> Result<Vec<ModelInfo>, String> {
         Ok(vec![
             ModelInfo {
@@ -1517,5 +1867,69 @@ mod tests {
             Err(DriverError::Protocol(_))
         ));
         assert!(check_model(&Err("x".into()), &cfg(None, None)).is_ok());
+    }
+
+    /// The drop rule of design 2.2 for the outbox, with no process: a
+    /// producer pushes and flushes on one worker, a consumer drains on
+    /// another, and the test closes the state as `Drop` and `shutdown` do.
+    /// After `close` returned, the test sends a marker on a clone of the
+    /// sender. No event of the producer may come after the marker. A flush
+    /// that checks the state and sends in two steps fails this test (review
+    /// of PR #125, P2-4).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_event_goes_out_after_close_returned_under_stress() {
+        const MARKER: &str = "marker";
+        let mut late_rounds = Vec::new();
+        for round in 0..20_000_u32 {
+            let (events, mut receiver) = mpsc::channel(4);
+            let shared = Arc::new(Shared::new(events.clone(), State::default()));
+            let producer = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    for index in 0..64 {
+                        shared.lock().push(DriverEvent::TextDelta {
+                            text: index.to_string(),
+                        });
+                        if !shared.flush().await {
+                            return;
+                        }
+                    }
+                }
+            });
+            let consumer = tokio::spawn(async move {
+                let mut seen_marker = false;
+                let mut late = 0_u32;
+                while let Some(event) = receiver.recv().await {
+                    match event {
+                        DriverEvent::TextDelta { text } if text == MARKER => seen_marker = true,
+                        _ if seen_marker => late += 1,
+                        _ => {}
+                    }
+                }
+                late
+            });
+            for _ in 0..(round % 13) {
+                tokio::task::yield_now().await;
+            }
+            shared.lock().close();
+            events
+                .send(DriverEvent::TextDelta {
+                    text: MARKER.to_owned(),
+                })
+                .await
+                .unwrap();
+            drop(events);
+            producer.abort();
+            let _ = producer.await;
+            drop(shared);
+            let late = consumer.await.unwrap();
+            if late > 0 {
+                late_rounds.push(round);
+            }
+        }
+        assert!(
+            late_rounds.is_empty(),
+            "events after close in rounds {late_rounds:?}"
+        );
     }
 }

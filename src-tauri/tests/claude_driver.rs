@@ -541,12 +541,45 @@ fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) -> Vec
     missing
 }
 
-#[test]
-fn the_help_text_of_2_1_335_declares_each_required_flag() {
+/// The reconstructed help text: NOT a recording (`tests/fake_cli/claude/
+/// README.md`). The test proves the check logic and the descriptor lists.
+/// The check against the real `--help` is a live test (#76).
+fn reconstructed_help() -> String {
     let help = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_cli/claude/help-2.1.335.txt"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fake_cli/claude/help-2.1.335.reconstructed.txt"),
     )
     .unwrap();
+    assert!(help.starts_with("NOT A RECORDING."));
+    help
+}
+
+/// A real help text that lacks a required flag makes the provider not
+/// usable, and the status names exactly the missing flag (review of PR
+/// #125, P1-2).
+#[test]
+fn a_help_text_with_no_required_flag_names_exactly_that_flag() {
+    let descriptor = factory::descriptor();
+    let help = reconstructed_help().replace("--strict-mcp-config", "--no-such-option");
+    let missing = missing_flags(
+        &help,
+        descriptor.required_flags,
+        descriptor.undeclared_flags,
+    );
+    assert_eq!(missing, ["--strict-mcp-config"]);
+    let error = ai_chatrooms::cli_env::ProviderError::MissingFlags {
+        provider: descriptor.id.clone(),
+        flags: missing,
+    };
+    assert_eq!(
+        error.to_string(),
+        "the CLI of claude does not have the flags --strict-mcp-config"
+    );
+}
+
+#[test]
+fn the_reconstructed_help_text_declares_each_required_flag() {
+    let help = reconstructed_help();
     let descriptor = factory::descriptor();
     assert_eq!(
         missing_flags(
@@ -660,6 +693,13 @@ async fn credential_state_reads_the_json_of_auth_status() {
 async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
     let rig = Rig::new().await;
     let (mut driver, mut events, id) = started(&rig, "normal").await;
+    // The session ID is a UUIDv4, as in each spike (review of PR #125, P2-5).
+    assert_eq!(
+        uuid::Uuid::parse_str(id.as_str())
+            .unwrap()
+            .get_version_num(),
+        4
+    );
     let lines = rig.stdin_lines();
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[0].contains(r#""subtype":"initialize""#), "{lines:?}");
@@ -696,6 +736,25 @@ async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
     driver.shutdown().await.unwrap();
     assert_gone(child).await;
     assert!(rig.launch_dirs().is_empty());
+}
+
+/// A launch directory that an earlier core left (a crash) goes at the first
+/// start of the member. Other entries of the scratch directory stay.
+#[tokio::test]
+async fn start_removes_old_launch_directories_of_the_member() {
+    let rig = Rig::new().await;
+    let old = rig
+        .scratch()
+        .join("claude-00000000-0000-4000-8000-000000000000");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("mcp.json"), "{}").unwrap();
+    let other = rig.scratch().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (mut driver, _events, _id) = started(&rig, "normal").await;
+    assert!(!old.exists());
+    assert!(other.exists());
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.launch_dirs(), vec![other]);
 }
 
 #[tokio::test]
@@ -899,6 +958,61 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
     assert!(rig.manager.live_children().is_empty());
 }
 
+/// One deadline holds for the whole `start` (review of PR #125, P2-2). When
+/// it ends while the bus is `pending`, the error is the bus check, not a
+/// time limit, so that the supervisor gets the specific error. A silent CLI
+/// gives `Timeout` at the deadline, not after the longer step limit.
+#[tokio::test]
+async fn the_deadline_of_start_keeps_the_specific_error() {
+    // The deadline is far shorter than the step limits (30 s), and long
+    // enough for the first replies of the fake on a loaded machine.
+    let limits = Limits {
+        open: Duration::from_secs(2),
+        bus_poll: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    for (scenario, bus) in [("bus_pending_forever", true), ("silent_init", false)] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) = rig
+            .driver_with(
+                new_factory_with_limits(limits.clone()),
+                scenario,
+                EVENT_CHANNEL_CAPACITY,
+            )
+            .await;
+        let begin = std::time::Instant::now();
+        let error = driver.start(&cfg(&rig.work())).await.unwrap_err();
+        assert!(
+            begin.elapsed() < Duration::from_secs(12),
+            "{scenario}: {:?}",
+            begin.elapsed()
+        );
+        if bus {
+            assert!(
+                matches!(
+                    error,
+                    DriverError::StartCheck {
+                        check: StartCheck::BusConnection,
+                        ..
+                    }
+                ),
+                "{scenario}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, DriverError::Timeout(_)),
+                "{scenario}: {error:?}"
+            );
+        }
+        assert!(rig.manager.live_children().is_empty(), "{scenario}");
+        assert_quiet(&mut events).await;
+    }
+    // The default deadline and the stop after a failed check fit the limit
+    // of 60 s of the supervisor (#72).
+    let limits = Limits::default();
+    assert!(limits.open + limits.stop_limit + Duration::from_secs(1) < Duration::from_secs(55));
+}
+
 #[tokio::test]
 async fn resume_passes_the_id_and_sends_session_ready() {
     let rig = Rig::new().await;
@@ -982,8 +1096,17 @@ async fn prompt_writes_the_exact_line_and_the_turn_events_arrive_in_order() {
             &vec![turn_input.id.clone()]
         )
     );
+    // The `uuid` of the message is a UUIDv4 that the driver made, as in
+    // each spike. The text is the exact text of the input.
     let user_line = rig.stdin_lines().pop().unwrap();
-    assert_eq!(user_line, user_message(&turn_input.id, &turn_input.text));
+    let value: serde_json::Value = serde_json::from_str(&user_line).unwrap();
+    let wire = value["uuid"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(wire).unwrap().get_version_num(), 4);
+    assert_ne!(wire, turn_input.id.as_str());
+    assert_eq!(
+        user_line,
+        user_message(&InputId::from(wire), &turn_input.text)
+    );
 
     // A second turn on the same process.
     let second = driver.prompt(input("i2", "again")).await.unwrap();
@@ -1103,9 +1226,13 @@ async fn the_cli_exits_in_a_turn_the_turn_fails_then_exited_and_nothing_after() 
     driver.shutdown().await.unwrap();
 }
 
+/// A line that is not JSON and a line of more than 32 MiB: the reader drops
+/// them and keeps reading. The debug log shows the bound of the stdout
+/// reader (review of PR #125, P2-3).
 #[tokio::test]
 async fn a_malformed_and_an_over_long_line_do_not_break_the_turn() {
     let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
     let (mut driver, mut events, _id) = started(&rig, "malformed").await;
     driver.prompt(input("i1", "hello")).await.unwrap();
     let got = until(&mut events, is_turn_end).await;
@@ -1120,36 +1247,112 @@ async fn a_malformed_and_an_over_long_line_do_not_break_the_turn() {
         "{got:?}"
     );
     driver.shutdown().await.unwrap();
+    let text = logs.text();
+    assert!(
+        text.contains("claude: ignored a stdout line that is too long"),
+        "the stdout bound is not in the log"
+    );
+    assert!(
+        text.contains("bytes=33554500"),
+        "the length of the cut line"
+    );
 }
 
-/// A lost `result` line: the time limit of the turn stops the process, and
-/// the turn ends. The limit is short and real: the fake answers through real
-/// pipes, so a paused clock would also end the waits of the test.
+/// One stderr line of 100 000 bytes: the stderr reader keeps at most
+/// `MAX_STDERR_LINE` bytes of it (review of PR #125, P2-3).
 #[tokio::test]
-async fn a_lost_result_line_ends_the_turn_at_its_time_limit() {
+async fn a_long_stderr_line_is_cut() {
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
+    let (mut driver, _events, _id) = started(&rig, "stderr_long_line").await;
+    driver.shutdown().await.unwrap();
+    let text = logs.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("claude: stderr") && line.contains("bytes=100000"))
+        .expect("the long stderr line in the log");
+    assert!(
+        line.contains("cut=true"),
+        "{}",
+        &line[..200.min(line.len())]
+    );
+    // The kept text is cut to the error limit: no 100 000 bytes in the log.
+    assert!(line.len() < 2 * 1024, "{}", line.len());
+    const { assert!(ai_chatrooms::drivers::claude::driver::MAX_STDERR_LINE < 100_000) };
+}
+
+/// PRD 8.6: a turn with no event for the silence limit gets one warning, an
+/// `Error { recoverable: true }`, and is not stopped. `lost_result` lost no
+/// line: the CLI gave no `result`, and no line was dropped. `silent_turn`
+/// prints no line at all, so only the prompt arms the timer.
+#[tokio::test]
+async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
+    let limits = Limits {
+        silence_warning: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    for scenario in ["lost_result", "silent_turn"] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) = rig
+            .driver_with(
+                new_factory_with_limits(limits.clone()),
+                scenario,
+                EVENT_CHANNEL_CAPACITY,
+            )
+            .await;
+        driver.start(&cfg(&rig.work())).await.unwrap();
+        next(&mut events).await;
+        let child = rig.live_child();
+        driver.prompt(input("i1", "hello")).await.unwrap();
+        let got = until(&mut events, |e| matches!(e, DriverEvent::Error { .. })).await;
+        assert!(
+            matches!(
+                got.last(),
+                Some(DriverEvent::Error {
+                    recoverable: true,
+                    kind: ErrorKind::Other,
+                    message,
+                }) if message.contains("not stopped")
+            ),
+            "{scenario}: {got:?}"
+        );
+        // One warning only, the turn still runs, and the process lives.
+        let more = tokio::time::timeout(Duration::from_millis(900), events.recv()).await;
+        assert!(more.is_err(), "{scenario}: {more:?}");
+        assert_eq!(platform::check(&child), IdentityCheck::Same, "{scenario}");
+        assert!(matches!(
+            driver.prompt(input("i2", "x")).await,
+            Err(DriverError::TurnRunning)
+        ));
+        driver.shutdown().await.unwrap();
+    }
+}
+
+/// A `result` line that the driver could not read: after a silence of
+/// `lost_line`, the turn ends as failed and the process is stopped (PR #91,
+/// notes for #66). Only a dropped line arms this timer.
+#[tokio::test]
+async fn a_cut_result_line_ends_the_turn_after_the_lost_line_limit() {
     let rig = Rig::new().await;
     let limits = Limits {
-        turn_stall: Duration::from_millis(300),
+        lost_line: Duration::from_millis(300),
         ..Limits::default()
     };
     let (mut driver, mut events) = rig
         .driver_with(
             new_factory_with_limits(limits),
-            "lost_result",
+            "lost_result_cut",
             EVENT_CHANNEL_CAPACITY,
         )
         .await;
     driver.start(&cfg(&rig.work())).await.unwrap();
-    assert!(matches!(
-        next(&mut events).await,
-        DriverEvent::SessionReady { .. }
-    ));
+    next(&mut events).await;
     let child = rig.live_child();
     let turn_id = driver.prompt(input("i1", "hello")).await.unwrap();
     let got = until(&mut events, is_exited).await;
     let n = got.len();
     assert!(
-        matches!(&got[n - 3], DriverEvent::Error { message, .. } if message.contains("no output")),
+        matches!(&got[n - 3], DriverEvent::Error { message, recoverable: false, .. } if message.contains("could not read a line")),
         "{got:?}"
     );
     assert_eq!(
@@ -1161,7 +1364,6 @@ async fn a_lost_result_line_ends_the_turn_at_its_time_limit() {
         }
     );
     assert!(is_exited(&got[n - 1]));
-    // The text of the turn arrived before the limit.
     assert!(
         got.iter()
             .any(|e| matches!(e, DriverEvent::TextDelta { .. })),
@@ -1169,6 +1371,78 @@ async fn a_lost_result_line_ends_the_turn_at_its_time_limit() {
     );
     assert_gone(child).await;
     driver.shutdown().await.unwrap();
+}
+
+/// The checks of each `system/init` (review of PR #125, P2-3): another
+/// session ID, or an MCP server other than the bus, fails the turn and stops
+/// the process.
+#[tokio::test]
+async fn a_system_init_with_another_session_or_server_fails_the_turn() {
+    for (scenario, text) in [
+        ("init_other_session", "session ID"),
+        ("init_other_server", "MCP server other than the bus"),
+    ] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events, _id) = started(&rig, scenario).await;
+        let child = rig.live_child();
+        driver.prompt(input("i1", "hello")).await.unwrap();
+        let got = until(&mut events, is_exited).await;
+        assert!(
+            got.iter().any(|e| matches!(
+                e,
+                DriverEvent::Error { message, recoverable: false, .. } if message.contains(text)
+            )),
+            "{scenario}: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, DriverEvent::TurnCompleted { .. })),
+            "{scenario}: {got:?}"
+        );
+        assert_gone(child).await;
+        driver.shutdown().await.unwrap();
+    }
+}
+
+/// The session ends at the exit of the process, not at the end of stdout: a
+/// process that the CLI started keeps a copy of stdout and stderr (review of
+/// PR #125, P2-1). The orphan sleeps 2 s; the events come well before.
+#[tokio::test]
+async fn the_exit_ends_the_session_also_when_an_orphan_holds_stdout() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "orphan_stdout").await;
+    let turn_id = driver.prompt(input("i1", "hello")).await.unwrap();
+    let begin = std::time::Instant::now();
+    let got = until(&mut events, is_exited).await;
+    assert!(
+        begin.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        begin.elapsed()
+    );
+    let n = got.len();
+    assert_eq!(
+        got[n - 2],
+        DriverEvent::TurnCompleted {
+            turn_id,
+            stop: StopReason::Failed,
+            inputs: vec![InputId::from("i1")]
+        }
+    );
+    assert_eq!(got[n - 1], DriverEvent::Exited { code: Some(1) });
+    assert!(matches!(
+        driver.prompt(input("i2", "x")).await,
+        Err(DriverError::Exited { .. })
+    ));
+    driver.shutdown().await.unwrap();
+    // The orphan is a process of this test: wait until it ends by itself.
+    let orphan: u32 = rig
+        .recorded()
+        .iter()
+        .find_map(|line| line.strip_prefix("ORPHAN ").map(|pid| pid.parse().unwrap()))
+        .unwrap();
+    if let Some(facts) = platform::facts(orphan) {
+        assert_gone(facts.identity()).await;
+    }
 }
 
 #[tokio::test]
@@ -1265,10 +1539,18 @@ async fn shutdown_with_a_turn_running_stops_the_process_and_is_safe_two_times() 
         next(&mut events).await,
         DriverEvent::TurnStarted { .. }
     ));
+    // The fake obeys `SIGTERM`: the graceful step ends it at once, so the
+    // shutdown is short (review of PR #125, P2-3).
+    let begin = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(15), driver.shutdown())
         .await
         .expect("shutdown in its limit")
         .unwrap();
+    assert!(
+        begin.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begin.elapsed()
+    );
     assert_eq!(platform::check(&child), IdentityCheck::Gone);
     assert!(rig.manager.live_children().is_empty());
     assert!(rig.launch_dirs().is_empty());

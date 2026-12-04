@@ -1,3 +1,7 @@
+NOT A RECORDING. This text is reconstructed from docs/drivers.md and the vendor CLI
+reference. It is not the output of claude --help of 2.1.335. The first live test
+(#76) records the real text and replaces this file.
+
 Usage: claude [options] [command] [prompt]
 
 Claude Code - starts an interactive session by default, use -p/--print for

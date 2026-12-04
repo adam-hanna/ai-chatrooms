@@ -51,14 +51,19 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `exit_on_start`, `exit_on_init`, `login_on_init` | The process exits at its start or at `initialize`, with a stderr line. |
 | `unknown_session`, `unknown_session_late` | With `--resume`: the reply of an unknown session ID, at the start or at `initialize`. |
 | `hang_turn`, `ignore_term` | A turn that starts and never ends. `ignore_term` also ignores `SIGTERM`. |
+| `silent_turn` | A turn that prints no line at all. |
+| `lost_result_cut` | A turn whose `result` line is cut to 40 bytes, so it is not JSON. |
+| `init_other_session`, `init_other_server` | The `system/init` of the turn has another session ID, or a second MCP server. |
+| `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background (it keeps a copy of stdout and stderr), writes `ORPHAN <pid>` to the record, and exits with code 1. |
+| `stderr_long_line` | One stderr line of 100 000 bytes at the start. |
 | `exit_mid_turn` | The process exits with code 1 in a turn. |
-| `lost_result` | A turn with no `result` line. |
+| `lost_result` | A turn with no `result` line, and no other lost line. |
 | `failed_turn`, `login_turn` | A turn that fails, or that fails with "Not logged in". |
 | `malformed` | A line that is not JSON and a line of more than 32 MiB before the turn. |
 | `route_change` | The `system/init` of the turn shows an API key. |
 | `many_deltas` | A turn with 600 text deltas. |
 | `stderr_noise` | 3000 stderr lines that hold the bus URL, before the replies. |
 
-## `help-2.1.335.txt`
+## `help-2.1.335.reconstructed.txt`
 
-This file is **not a recording**. No `claude --help` output of 2.1.335 is in the repository, and the tests must not run the real CLI. The text holds the flags of the driver in the form of the `--help` output of Claude Code. Each flag in it is a flag that `docs/drivers.md` says `--help` of 2.1.335 shows, or that the vendor CLI reference lists. A person must replace it with the real output (`claude --help > help-2.1.335.txt`), and the live tests (#76) must run the flag check against the installed CLI.
+This file is **not a recording**. No `claude --help` output of 2.1.335 is in the repository, and the tests must not run the real CLI. The text holds the flags of the driver in the form of the `--help` output of Claude Code. Each flag in it is a flag that `docs/drivers.md` says `--help` of 2.1.335 shows, or that the vendor CLI reference lists. The first line of the file says so. The first live test (#76) records `claude --help`, compares it with `required_flags`, and replaces the file with the recording under its real version.

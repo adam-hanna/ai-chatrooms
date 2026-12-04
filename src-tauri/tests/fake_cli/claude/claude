@@ -36,7 +36,7 @@ case "$1" in
         exit 0
         ;;
     --help)
-        cat "$here/help-2.1.335.txt"
+        cat "$here/help-2.1.335.reconstructed.txt"
         exit 0
         ;;
     auth)
@@ -156,6 +156,10 @@ case "$scenario" in
         printf 'Error: fake start failure\n' >&2
         exit 1
         ;;
+    stderr_long_line)
+        head -c 100000 /dev/zero | tr '\000' 'e' >&2
+        printf '\n' >&2
+        ;;
     stderr_noise)
         i=0
         while [ "$i" -lt 3000 ]; do
@@ -259,8 +263,27 @@ on_user() {
             printf 'Error: fake crash in a turn\n' >&2
             exit 1
             ;;
-        hang_turn|ignore_term|lost_result_hang)
+        hang_turn|ignore_term)
             replay | sed -n '1,5p'
+            ;;
+        silent_turn)
+            ;;
+        lost_result_cut)
+            replay | sed '$d'
+            replay | sed -n '$p' | cut -c1-40
+            ;;
+        init_other_session)
+            replay | sed 's/"session_id":"[^"]*"/"session_id":"00000000-0000-4000-8000-000000000000"/'
+            ;;
+        init_other_server)
+            replay | sed '1s/"mcp_servers":\[\]/"mcp_servers":[{"name":"marker","status":"connected"}]/'
+            ;;
+        orphan_stdout)
+            replay | sed -n '1,5p'
+            /bin/sleep 2 &
+            note "ORPHAN $!"
+            printf 'Error: fake crash with an orphan\n' >&2
+            exit 1
             ;;
         lost_result)
             replay | sed '$d'
