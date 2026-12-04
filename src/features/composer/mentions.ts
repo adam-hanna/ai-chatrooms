@@ -53,10 +53,19 @@ const WORD_AFTER_TOKEN = /[/@]/;
  * `-` (`@impl-- see below`).
  */
 export function parseMentions(text: string, names: readonly string[]): Mentions {
+  return mentionsIn(textOutsideCode(text), names);
+}
+
+/**
+ * The mentions in `texts`: the texts that the timeline shows outside code
+ * (`textsOf` of an outcome of the pipeline). `parseMentions` gives the texts
+ * of a parse on this thread; the composer gives those of the worker.
+ */
+export function mentionsIn(texts: readonly string[], names: readonly string[]): Mentions {
   const known = new Set(names);
   const recipients: string[] = [];
   const unknown: string[] = [];
-  for (const segment of textOutsideCode(text)) {
+  for (const segment of texts) {
     for (const token of tokensOf(segment)) {
       const name = resolve(token, known);
       const list = name === null ? unknown : recipients;

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
 import { isHidden, isRefused } from "./hubCharacters";
 import { lineNesting, MARKDOWN_LIMITS, plainReason } from "./limits";
+import { RENDER_BUDGET } from "./pipeline";
+import { CACHE_SIZE, PARSE_DEADLINE_MS } from "./runner";
 
 function nesting(line: string): number {
   return lineNesting(line, 0);
@@ -37,6 +39,42 @@ describe("lineNesting", () => {
     lines.forEach((line, level) => {
       expect(nesting(line)).toBeGreaterThanOrEqual(level + 1);
     });
+  });
+});
+
+describe("the values of the limits (round 3 P3 1)", () => {
+  test("are the values that the PR states", () => {
+    expect(MARKDOWN_LIMITS).toEqual({
+      maxChars: 32 * 1024,
+      maxNesting: 8,
+      maxRun: 16,
+      maxBacktickLengths: 6,
+      maxCellEstimate: 8000,
+      maxLinkTrail: 32,
+      htmlOpenerWeight: 20,
+      maxMarkup: 2000,
+    });
+  });
+
+  test("the budgets of the tree and the runner are the values that the PR states", () => {
+    expect(RENDER_BUDGET).toEqual({ maxDepth: 32, maxNodes: 2000, maxCells: 600, maxText: 40_000 });
+    expect(PARSE_DEADLINE_MS).toBe(200);
+    expect(CACHE_SIZE).toBe(300);
+  });
+
+  test("an emphasis character weighs 2", () => {
+    expect(plainReason("*a".repeat(999))).toBeNull();
+    expect(plainReason("*a".repeat(1000))).toBe("markup");
+  });
+
+  test("a link trail counts only after a link start on the same line", () => {
+    expect(plainReason(`progress ${".".repeat(200)} done`)).toBeNull();
+    expect(plainReason(`www.x.example/${".".repeat(32)}a`)).toBeNull();
+    expect(plainReason(`www.x.example/${".".repeat(33)}a`)).toBe("markup");
+    expect(
+      plainReason(`see https://x.example
+${".".repeat(200)}`),
+    ).toBeNull();
   });
 });
 
@@ -90,15 +128,29 @@ describe("plainReason", () => {
     expect(plainReason("a".repeat(MARKDOWN_LIMITS.maxChars + 1))).toBe("size");
   });
 
-  test("the check is fast for each kind of 32 KiB text", () => {
+  test("the check reads each kind of 32 KiB text in one pass", () => {
+    // The check has one loop over the characters and no regular expression,
+    // so it is linear by construction. This test runs it on the inputs that
+    // were slow for the parser; it checks the result, not the clock.
     const size = 32 * 1024;
-    for (const unit of ["a", "-", " ", "> ", "- ", "1. ", "*", "[", "`", "\n", "w", "www.", "@"]) {
-      const text = unit.repeat(Math.floor(size / unit.length));
-      const start = performance.now();
-      plainReason(text);
-      // About 1 ms on a quiet machine. The margin is for a loaded machine.
-      expect(performance.now() - start, unit).toBeLessThan(1000);
-    }
+    const results = ["a", "-", " ", "> ", "- ", "1. ", "*", "[", "`", "\n", "w", "www.", "@"].map(
+      (unit) => plainReason(unit.repeat(Math.floor(size / unit.length))),
+    );
+    expect(results).toEqual([
+      null,
+      null,
+      null,
+      "nesting",
+      "nesting",
+      "nesting",
+      "markup",
+      "markup",
+      "markup",
+      "markup",
+      null,
+      "markup",
+      "markup",
+    ]);
   });
 });
 

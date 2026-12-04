@@ -15,6 +15,8 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { MessageKind } from "../../bindings/MessageKind";
 import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
+import { textsOf } from "../markdown/pipeline";
+import { useDraftOutcome } from "../markdown/runner";
 import {
   ALL_MENTION,
   completeMention,
@@ -22,7 +24,7 @@ import {
   type MentionQuery,
   type Mentions,
   mentionAt,
-  parseMentions,
+  mentionsIn,
   suggestions,
 } from "./mentions";
 import "./composer.css";
@@ -137,7 +139,16 @@ export function Composer(props: {
     [recipients],
   );
 
-  const mentions = useMemo(() => parseMentions(text, names), [text, names]);
+  // The parse runs in the worker (`runner.ts`). While the newest text has no
+  // result, the "To" line says so and Send waits: the recipients that a send
+  // gives are always the ones that the "To" line shows.
+  const blank = text.trim().length === 0;
+  const outcome = useDraftOutcome(text, !blank);
+  const checking = !blank && outcome === null;
+  const mentions = useMemo(
+    () => (outcome === null ? NO_MENTIONS : mentionsIn(textsOf(outcome, text), names)),
+    [outcome, text, names],
+  );
   const mention = useMemo(() => mentionAt(text, caret), [text, caret]);
   const options = useMemo(
     () => (mention === null ? [] : suggestions(names, mention.query)),
@@ -149,7 +160,7 @@ export function Composer(props: {
   const empty = text.trim().length === 0;
   const stored = kind === "fyi";
   const noRecipient = mentions.recipients.length === 0;
-  const canSend = !disabled && !sending && !empty && (stored || !noRecipient);
+  const canSend = !disabled && !sending && !empty && !checking && (stored || !noRecipient);
 
   useEffect(() => {
     textNow.current = text;
@@ -302,7 +313,7 @@ export function Composer(props: {
     }
   }
 
-  const route = routeText(mentions, stored);
+  const route = checking ? CHECKING_TEXT : routeText(mentions, stored);
   const warning = typoWarning(mentions.unknown, names);
   const others = otherTokensText(mentions.unknown, names);
   const hint = disabled ? "The room is not running. You cannot send messages now." : null;
@@ -460,6 +471,11 @@ export function Composer(props: {
 }
 
 /** The "To" line: who gets the message. */
+const NO_MENTIONS: Mentions = { recipients: [], unknown: [] };
+
+/** The "To" line while the parse of the newest text runs. */
+export const CHECKING_TEXT = "To: checking the names…";
+
 export function routeText(mentions: Mentions, stored: boolean): string {
   const { recipients } = mentions;
   if (stored) {

@@ -164,6 +164,8 @@ test("a row that comes near the view gets its Markdown (IntersectionObserver)", 
   const observers: FakeObserver[] = [];
   class FakeObserver {
     readonly targets = new Set<Element>();
+    unobserved = 0;
+    disconnected = false;
     constructor(
       readonly callback: (entries: Array<{ isIntersecting: boolean; target: Element }>) => void,
     ) {
@@ -172,8 +174,13 @@ test("a row that comes near the view gets its Markdown (IntersectionObserver)", 
     observe(target: Element): void {
       this.targets.add(target);
     }
+    unobserve(target: Element): void {
+      this.targets.delete(target);
+      this.unobserved += 1;
+    }
     disconnect(): void {
       this.targets.clear();
+      this.disconnected = true;
     }
   }
   vi.stubGlobal("IntersectionObserver", FakeObserver);
@@ -188,6 +195,61 @@ test("a row that comes near the view gets its Markdown (IntersectionObserver)", 
     }
     act(() => observer.callback([{ isIntersecting: true, target }]));
     expect(counter.formatted).toEqual(["message 10"]);
+    // Rows that leave the list (a resync dropped the older part) are no longer watched.
+    view.rerender(
+      <Timeline messages={list(50).slice(20)} members={byId([HUMAN, IMPL, REVIEWER])} />,
+    );
+    expect(observer.unobserved).toBe(20);
+    expect(observer.targets.size).toBe(30);
+    view.unmount();
+    expect(observer.disconnected).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("a burst of new rows parses only the tail (round 3 P2 1)", () => {
+  const members = byId([HUMAN, IMPL, REVIEWER]);
+  const view = render(<Timeline messages={list(6)} members={members} />);
+  counter.formatted = [];
+  view.rerender(<Timeline messages={list(200)} members={members} />);
+  expect(counter.formatted).toEqual(
+    list(200)
+      .slice(-FORMATTED_TAIL)
+      .map((item) => item.body),
+  );
+});
+
+test("a timeline that opened with no message parses only the tail of a burst", () => {
+  const members = byId([HUMAN, IMPL, REVIEWER]);
+  const view = render(<Timeline messages={[]} members={members} />);
+  view.rerender(<Timeline messages={list(200)} members={members} />);
+  expect(counter.formatted).toHaveLength(FORMATTED_TAIL);
+});
+
+test('the rows of "Show older messages" are watched too (round 3 P3 1 g)', () => {
+  const observers: Array<{ targets: Set<Element> }> = [];
+  class FakeObserver {
+    readonly targets = new Set<Element>();
+    constructor() {
+      observers.push(this);
+    }
+    observe(target: Element): void {
+      this.targets.add(target);
+    }
+    unobserve(target: Element): void {
+      this.targets.delete(target);
+    }
+    disconnect(): void {
+      this.targets.clear();
+    }
+  }
+  vi.stubGlobal("IntersectionObserver", FakeObserver);
+  try {
+    const view = render(<Timeline messages={list(250)} members={byId([HUMAN, IMPL, REVIEWER])} />);
+    expect(observers[0]?.targets.size).toBe(PAGE_SIZE);
+    fireEvent.click(view.getByRole("button", { name: /Show older messages/ }));
+    expect(observers[0]?.targets.size).toBe(250);
   } finally {
     vi.unstubAllGlobals();
   }

@@ -4,17 +4,26 @@
 // as many times in the DOM. The app does not import this file.
 //
 // A word is a run of letters and digits. The Markdown syntax (`* _ # > |`
-// and so on) holds no words. The helper takes away from the source the parts
-// that are syntax but have letters or digits: the number of an ordered list
-// item, a task box `[x]`, and an entity (`&amp;`, `&#x202E;`), which shows
-// as its character. The DOM shows an address percent-encoded (`%20`): the
-// helper decodes it before it counts.
-
-import { lineNesting } from "./limits";
-import { normalizeLines } from "./pipeline";
+// and so on) holds no words. The helper takes away from the source only the
+// syntax that has letters or digits and that shows in another form: a task
+// box `[x]` (it shows as a box) and an entity (`&amp;`, `&#x202E;`, which
+// shows as its character). It keeps the numbers of ordered list items: the
+// timeline must show them as the source writes them. The DOM shows an
+// address percent-encoded (`%20`): the helper decodes it before it counts.
+// The note of a plain body (`.md-note`) is the text of the app, not of the
+// body, so it does not count.
+//
+// A word of the source counts at a place in the DOM text where it is a whole
+// word: at each end, a character that is not a letter or a digit, the end of
+// the text, or the edge of a text node (a link can start in the middle of a
+// word, and Markdown takes away brackets, so `a[x](u)` shows as `a` and a
+// link `x` that touch). A word that is only a part of a longer word in one
+// text node does not count.
 
 const WORD = /[\p{L}\p{N}]+/gu;
+const WORD_CHAR = /[\p{L}\p{N}]/u;
 const ENTITY = /&(?:#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g;
+const BLOCK = "p, li, td, th, pre, blockquote, section, article, header, div, ol, ul";
 
 function count(text: string): Map<string, number> {
   const words = new Map<string, number>();
@@ -24,23 +33,12 @@ function count(text: string): Map<string, number> {
   return words;
 }
 
-/** The source without its container markers, task boxes and entities. */
+/** The source without its task boxes and entities, with the line ends of the pipeline. */
 function sourceText(body: string): string {
-  return normalizeLines(body)
-    .split("\n")
-    .map((line) => {
-      let rest = line;
-      // Take away each container marker at the start of the line.
-      while (lineNesting(rest, 0) > 0) {
-        const match = /^[ \t]*(?:>|[-+*]|[0-9]{1,9}[.)])(?=[ \t]|$)/.exec(rest);
-        if (match === null) {
-          break;
-        }
-        rest = rest.slice(match[0].length);
-      }
-      return rest.replace(/^[ \t]*\[[ xX]\](?=[ \t])/, "");
-    })
-    .join("\n")
+  return body
+    .replace(/^\ufeff/, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/^((?:[ \t>]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+)\[[ xX]\](?=[ \t])/gm, "$1")
     .replace(ENTITY, " ");
 }
 
@@ -55,44 +53,58 @@ function decodePercent(text: string): string {
   });
 }
 
-const BLOCK = "p, li, td, th, pre, blockquote, section, article, header, div";
-
 /**
- * The text of each text node under `root`, joined in two ways. `textContent`
- * joins two table cells with no space ("ab"), which makes one word of two.
- * `inBlock` joins the texts of one block with no space, as the human reads
- * them (a link can start in the middle of a word: `xa@b.example`), and the
- * texts of two blocks with a space. `spaced` puts a space between each two
- * texts (two links can touch: `<https://a.example>www.b.example`). A word
- * shows when one of the two has it, or when it is a part of a longer word of
- * `inBlock` (Markdown takes away brackets, so `a[x](u)` shows as `ax`).
+ * The text of the text nodes under `root`, without the note of a plain body,
+ * and the places where a text node starts or ends. Two blocks get a space
+ * between them (`textContent` joins two table cells with no space).
  */
-function domTexts(root: Element): { inBlock: string; spaced: string } {
-  let inBlock = "";
-  let spaced = "";
+function domText(root: Element): { text: string; edges: Set<number> } {
+  let text = "";
+  const edges = new Set<number>();
   let block: Element | null = null;
   const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
-    const here = node.parentElement?.closest(BLOCK) ?? null;
-    const text = node.textContent ?? "";
-    inBlock += (here === block ? "" : " ") + text;
-    spaced += ` ${text}`;
+    const parent = node.parentElement;
+    if (parent === null || parent.closest(".md-note") !== null) {
+      continue;
+    }
+    const here = parent.closest(BLOCK);
+    if (here !== block) {
+      text += " ";
+    }
     block = here;
+    const value = decodePercent(node.textContent ?? "");
+    edges.add(text.length);
+    text += value;
+    edges.add(text.length);
   }
-  return { inBlock, spaced };
+  return { text, edges };
+}
+
+/** The count of places in `text` where `word` is a whole word (see the top of this file). */
+function wholeWordCount(text: string, edges: ReadonlySet<number>, word: string): number {
+  let found = 0;
+  let from = 0;
+  for (let at = text.indexOf(word, from); at >= 0; at = text.indexOf(word, from)) {
+    const end = at + word.length;
+    const before = at === 0 || edges.has(at) || !WORD_CHAR.test(text.charAt(at - 1));
+    const after = end === text.length || edges.has(end) || !WORD_CHAR.test(text.charAt(end));
+    if (before && after) {
+      found += 1;
+      from = end;
+    } else {
+      from = at + 1;
+    }
+  }
+  return found;
 }
 
 /** The words of `body` that the DOM under `root` does not show (each word once). */
 export function missingWords(body: string, root: Element): string[] {
-  const source = count(sourceText(body));
-  const texts = domTexts(root);
-  const blockText = decodePercent(texts.inBlock);
-  const inBlock = count(blockText);
-  const spaced = count(decodePercent(texts.spaced));
+  const { text, edges } = domText(root);
   const missing: string[] = [];
-  for (const [word, times] of source) {
-    const parts = blockText.split(word).length - 1;
-    if (Math.max(inBlock.get(word) ?? 0, spaced.get(word) ?? 0, parts) < times) {
+  for (const [word, times] of count(sourceText(body))) {
+    if (wholeWordCount(text, edges, word) < times) {
       missing.push(word);
     }
   }

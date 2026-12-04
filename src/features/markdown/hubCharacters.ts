@@ -84,6 +84,21 @@ export const MAX_EXTRA_HIDDEN = 64;
 export const MAX_MARKS = 4;
 
 const WHITE_SPACE = /\p{White_Space}/u;
+
+function rangeClass(ranges: readonly CodeRange[]): string {
+  return ranges.map(([low, high]) => `\\u{${low.toString(16)}}-\\u{${high.toString(16)}}`).join("");
+}
+
+/**
+ * Each character that a rule below can change: a refused character (the
+ * control characters other than tab, line feed, form feed and carriage
+ * return, and `REFUSED_RANGES`), an invisible character (`INVISIBLE_RANGES`)
+ * and a combining mark.
+ */
+const AFFECTED = new RegExp(
+  `[\\u{0}-\\u{8}\\u{b}\\u{e}-\\u{1f}\\u{7f}-\\u{9f}${rangeClass(REFUSED_RANGES)}${rangeClass(INVISIBLE_RANGES)}\\p{M}]`,
+  "u",
+);
 const CONTROL = /\p{Cc}/u;
 const MARK = /\p{M}/u;
 
@@ -141,8 +156,10 @@ function codePointText(char: string): string {
  * so that the marks cannot paint over other text.
  */
 export function forDisplay(segments: readonly string[]): string[] {
-  // Most texts are printable ASCII and a line feed: no rule applies to them.
-  if (segments.every((segment) => /^[\x20-\x7e\n\t]*$/.test(segment))) {
+  // A text with no refused, hidden or combining character is shown as it is.
+  // One precompiled class tests that, so that most text (also text that is
+  // not ASCII) skips the loop below.
+  if (!segments.some((segment) => AFFECTED.test(segment))) {
     return [...segments];
   }
   const chars: string[] = [];

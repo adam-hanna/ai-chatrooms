@@ -12,6 +12,7 @@
  *   table is to that side (macOS hides scroll bars until a scroll), and
  *   WebKit shows a scroll bar that does not hide. A cell wraps a long unit,
  *   also one made with no-break spaces.
+ * - An ordered list shows the numbers of the source as text (.md-number).
  * - Each level of a list or a quote adds a small indent. limits.ts allows at
  *   most 8 levels, so the deepest text is at most about 10em from the edge.
  * - A horizontal rule is a short dashed line, so that it cannot look like the
@@ -40,9 +41,40 @@
   margin: 0 0 var(--space-2);
 }
 
-.md ul,
-.md ol {
+.md ul {
   padding-inline-start: 1.25em;
+}
+
+/*
+ * An ordered list shows the number of each item as the source writes it
+ * (render.tsx), as text in the item: no list marker, so that no number is
+ * made again from the first one, and no long number is cut at the left edge.
+ */
+.md ol.md-ordered {
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.md li.md-numbered {
+  display: flex;
+  gap: 0.4em;
+  align-items: baseline;
+}
+
+.md .md-number {
+  flex: none;
+  max-width: 50%;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.md .md-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.md .md-item > :last-child {
+  margin-bottom: 0;
 }
 
 .md blockquote {

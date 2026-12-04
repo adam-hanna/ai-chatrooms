@@ -1523,6 +1523,25 @@ function MembersPanel(props: { members: MemberView[]; providers: ProviderStatus[
 - No part reads a class name or an element of `RoomView`. Each part keeps its styles in a CSS file in its own directory. It can use the tokens on `:root` and the classes `badge`, `badge-warning`, `muted`, `hint` and `field-error` of `src/styles.css`.
 - The tests of `RoomView` and of the shell replace the three parts with test doubles (`src/features/room/testDoubles.tsx`). A change of a part needs no change to those tests.
 
+### 8.5 Message bodies: the Markdown pipeline (#70)
+
+A body is untrusted text, and agents read it raw. The timeline shows it as Markdown (PRD 11.2, PRD 12 "Rendering") with two rules: **the human sees each character that the agents read**, and **no body can block the main thread for more than a small fixed time**. `src/features/markdown/` holds the pipeline. The timeline and the composer use the same one, so that the "To" line of the composer finds `@names` exactly where the timeline shows text outside code.
+
+| Stage | Where | What it does |
+| --- | --- | --- |
+| 1. `normalizeLines` | `pipeline.ts` | Takes away a leading U+FEFF, makes NUL U+FFFD, and makes `\r\n` and a lone `\r` into `\n`: the changes that micromark makes before it parses. Each later stage reads this text, with the same offsets. |
+| 2. `plainReason` | `limits.ts` | One pass over the source, no regular expression. It sends known slow inputs to plain text before the parser: nesting 8, a run of 16 of `* _ ~ [ ]`, 6 backtick run lengths, a table fill estimate of 8000, a run of 32 link trail characters after a link start, a markup count of 2000 (`<!` and `<?` weigh 20), 32 KiB. |
+| 3. The parse | a Web Worker (`parse.worker.ts`, `runner.ts`) | micromark with GFM, through `react-markdown`. One parse runs at a time. At 200 ms the runner terminates the worker, gives the reason `time`, and starts a new worker. With no `Worker` (jsdom), the parse runs on the calling thread. |
+| 4. `finish` | in the worker | A walk of the HTML tree with a stack: depth 32, 2000 nodes, 600 table cells, 40 000 characters of text. Then the display rules of the hub (`hubCharacters.ts`, a copy of `validate.rs` that a test compares) on each text that shows. The tree becomes plain data (`BodyNode`) with only the allowed elements and properties. |
+| 5. The render | main thread (`render.tsx`) | Fixed components: no `id`, `class`, `style`, `href` or `src` from a body. A link shows its address and title as text and does not navigate. No image loads. |
+
+- **What shows as source text** (`visible.ts`): raw HTML, link reference definitions, footnotes, images, tables with more cells than columns, the label of a full reference link, the info text of a code fence, and the number of each ordered list item as the source writes it.
+- **Plain text.** A body that a stage refuses shows as plain text with a note that tells why. Until the worker answers, a body shows as plain text with no note. Each row out of view shows plain text: the timeline parses the last 6 rows, the rows near the view (an `IntersectionObserver`), and the target of a reply link.
+- **The cache** keeps the outcome of the last 300 bodies (by the normalised text), also a `time` outcome, so that a body is parsed once for the timeline and the composer.
+- **The composer** parses the newest draft only, with at most one parse at a time, so typing never waits. While the newest text has no outcome, the "To" line says "checking the names" and Send waits: the recipients of a send are always the ones that the "To" line shows.
+- **Each body has an error boundary**, and the timeline has one as the last line: a failed body shows its header and its plain text, and the rest of the room stays.
+- **Tests** (`src/features/markdown/`): the attack bodies of each review, random Markdown, and a word oracle (`testVisible.ts`, with its own self-test) that compares each word of the source with the DOM.
+
 ## 9. Testing plan
 
 **`FakeDriver` (`drivers/fake.rs`).** A scripted driver with no process. A test gives it a script and reads a log of each call.

@@ -14,7 +14,8 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { RoutingState } from "../../bindings/RoutingState";
-import { isRemoved } from "../../state/members";
+import { toCoreError } from "../../core/errors";
+import { isRemoved, presetWarning } from "../../state/members";
 import { Markdown, PlainBody } from "../markdown/Markdown";
 import { FullAutoBadge } from "../setup/FullAuto";
 import { announcement, KIND_LABELS, memberName, recipientNames, UNKNOWN_MEMBER } from "./describe";
@@ -34,6 +35,9 @@ export const FORMATTED_TAIL = 6;
 /** The view is at the end when less than this many pixels are below it. */
 const BOTTOM_SLACK = 24;
 
+/** The view is at the top when less than this many pixels are above it. */
+const TOP_SLACK = 4;
+
 /** The space above a message that the reply link goes to. */
 const JUMP_MARGIN = 8;
 
@@ -48,6 +52,10 @@ export const TIMELINE_ERROR_TEXT =
 type TimelineProps = {
   messages: MessageView[];
   members: Record<string, MemberView>;
+  /** Reads the page before the first message (design 8.4). Rejects with a `CoreError`. */
+  onLoadOlder?: () => Promise<void>;
+  /** `true` when the core has messages before the first one in `messages`. */
+  hasOlder?: boolean;
 };
 
 /**
@@ -68,7 +76,7 @@ class TimelineBoundary extends Component<TimelineProps, { failed: boolean }> {
 
   override render(): JSX.Element {
     if (!this.state.failed) {
-      return <TimelineView messages={this.props.messages} members={this.props.members} />;
+      return <TimelineView {...this.props} />;
     }
     return (
       <div className="timeline">
@@ -127,7 +135,11 @@ class TimelineBoundary extends Component<TimelineProps, { failed: boolean }> {
  * longer message) keeps the message at the top of the view in its place.
  *
  * Speed: the timeline shows the last `PAGE_SIZE` messages, and "Show older
- * messages" adds `PAGE_SIZE` more. Each row is `memo`, and the Markdown of a
+ * messages" adds `PAGE_SIZE` more. When each cached message shows and the
+ * core has older ones (`hasOlder`), "Load older messages" calls
+ * `onLoadOlder`. After a resync, `messages` can lose its older part: the view
+ * stays on the same message when it is still there, else it goes to the
+ * oldest message that is left. Each row is `memo`, and the Markdown of a
  * body is parsed again only when the body changes. Thus a new message or a
  * change of a member renders only the rows that change.
  */
@@ -161,12 +173,14 @@ function TimelineView(props: TimelineProps): JSX.Element {
   const [atBottom, setAtBottom] = useState(true);
   // The rows that came near the view. They show their body as Markdown.
   const [seen, setSeen] = useState<ReadonlySet<number>>(() => new Set());
-  // The rows of the tail when the timeline opened, and each newer row, show
-  // their Markdown. A row that got its Markdown keeps it.
-  const [formattedFrom] = useState(
-    () => messages.at(-FORMATTED_TAIL)?.seq ?? messages[0]?.seq ?? 0,
-  );
   const observer = useRef<IntersectionObserver | null>(null);
+  const observed = useRef(new Set<Element>());
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  // The load of the older page when the view reaches the top. A ref, so that
+  // the scroll handler reads the newest values. An error stops it until the
+  // human uses the button.
+  const autoLoad = useRef<() => void>(() => undefined);
   const [seenSeq, setSeenSeq] = useState(lastSeq);
   const unseen = atBottom ? 0 : countOwnedByOthersAfter(messages, seenSeq, members);
 
@@ -176,6 +190,10 @@ function TimelineView(props: TimelineProps): JSX.Element {
       return;
     }
     const bottom = isAtBottom(element);
+    // At the top of the cache, read the older page of the core (design 8.4).
+    if (element.scrollTop <= TOP_SLACK) {
+      autoLoad.current();
+    }
     stick.current = bottom;
     anchor.current = findAnchor(element);
     setAtBottom(bottom);
@@ -218,8 +236,10 @@ function TimelineView(props: TimelineProps): JSX.Element {
       targetElement.focus({ preventScroll: true });
     } else if (sentByHuman || (stick.current && !keepAnchor.current)) {
       element.scrollTop = element.scrollHeight;
-    } else if (anchor.current !== null) {
-      restoreAnchor(element, anchor.current);
+    } else if (anchor.current !== null && !restoreAnchor(element, anchor.current)) {
+      // The message of the view left `messages` (a resync dropped the older
+      // part): show the oldest message that is left.
+      element.scrollTop = 0;
     }
     keepAnchor.current = false;
     if (focusList.current) {
@@ -260,6 +280,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
     return () => {
       watch.disconnect();
       observer.current = null;
+      observed.current = new Set();
     };
   }, []);
 
@@ -270,9 +291,29 @@ function TimelineView(props: TimelineProps): JSX.Element {
     if (element === null || watch === null) {
       return;
     }
-    for (const item of items(element)) {
-      watch.observe(item);
+    const now = new Set<Element>(items(element));
+    for (const item of now) {
+      if (!observed.current.has(item)) {
+        watch.observe(item);
+      }
     }
+    // A row that left the list is no longer watched.
+    for (const item of observed.current) {
+      if (!now.has(item)) {
+        watch.unobserve(item);
+      }
+    }
+    observed.current = now;
+  }, [shown]);
+
+  // The rows of the tail keep their Markdown when newer rows push them out of it.
+  useEffect(() => {
+    setSeen((before) =>
+      withSeq(
+        before,
+        shown.slice(-FORMATTED_TAIL).map((message) => message.seq),
+      ),
+    );
   }, [shown]);
 
   // A change of the size of the list (the window, or the composer below)
@@ -314,6 +355,32 @@ function TimelineView(props: TimelineProps): JSX.Element {
     setWindowStart(first.seq);
   }, [firstIndex, messages]);
 
+  const { onLoadOlder } = props;
+  const loadOlder = useCallback(async () => {
+    if (onLoadOlder === undefined) {
+      return;
+    }
+    setLoadingOlder(true);
+    setOlderError(null);
+    try {
+      await onLoadOlder();
+      // Show each cached message, also the new older ones, and keep the view.
+      keepAnchor.current = true;
+      setWindowStart(0);
+    } catch (reason) {
+      setOlderError(toCoreError(reason).message);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [onLoadOlder]);
+
+  const canLoadOlder =
+    firstIndex === 0 && props.hasOlder === true && onLoadOlder !== undefined && !loadingOlder;
+  useLayoutEffect(() => {
+    autoLoad.current =
+      canLoadOlder && olderError === null ? () => void loadOlder() : () => undefined;
+  }, [canLoadOlder, olderError, loadOlder]);
+
   const jump = useCallback((seq: number) => {
     setSeen((before) => withSeq(before, [seq]));
     const element = scroller.current;
@@ -343,7 +410,8 @@ function TimelineView(props: TimelineProps): JSX.Element {
   const firstSeq = messages[0]?.seq ?? 1;
   // The day of the render: a row of an earlier day shows its date.
   const today = new Date().toDateString();
-  const rows = shown.map((message) => (
+  const tailStart = shown.length - FORMATTED_TAIL;
+  const rows = shown.map((message, index) => (
     <TimelineRow
       key={message.seq}
       row={rowOf(
@@ -352,7 +420,8 @@ function TimelineView(props: TimelineProps): JSX.Element {
         firstSeq,
         lastSeq,
         today,
-        message.seq >= formattedFrom || seen.has(message.seq),
+        // A row parses its Markdown in the tail, near the view, or once it had it.
+        index >= tailStart || seen.has(message.seq),
       )}
       onJump={jump}
     />
@@ -373,6 +442,18 @@ function TimelineView(props: TimelineProps): JSX.Element {
             <button type="button" onClick={showOlder}>
               Show older messages ({firstIndex} more)
             </button>
+          </div>
+        )}
+        {firstIndex === 0 && props.hasOlder === true && onLoadOlder !== undefined && (
+          <div className="timeline-older">
+            <button type="button" onClick={() => void loadOlder()} disabled={loadingOlder}>
+              {loadingOlder ? "Loading older messages…" : "Load older messages"}
+            </button>
+            {olderError !== null && (
+              <p className="field-error" role="alert">
+                {olderError}
+              </p>
+            )}
           </div>
         )}
         {messages.length === 0 ? (
@@ -432,7 +513,9 @@ function rowOf(
     senderRole: sender?.role ?? "",
     own: sender?.kind === "human",
     removed: sender !== undefined && isRemoved(sender),
-    fullAuto: sender?.kind === "agent" && sender.permissionPreset === "full_auto",
+    // The one rule of the app (`presetWarning`): it fails closed, so an agent
+    // with no preset or an unknown preset also shows the warning.
+    fullAuto: sender !== undefined && presetWarning(sender.permissionPreset, sender.kind) !== null,
     kind: message.kind,
     urgent: message.urgent,
     recipients: recipientNames(message, members),
@@ -632,13 +715,15 @@ function findAnchor(element: HTMLElement): Anchor | null {
   return { seq, offset: found.getBoundingClientRect().top - top };
 }
 
-function restoreAnchor(element: HTMLElement, anchor: Anchor): void {
+/** Puts the row of the anchor back at its place. `false` when the row is not in the list. */
+function restoreAnchor(element: HTMLElement, anchor: Anchor): boolean {
   const row = element.querySelector<HTMLElement>(`.timeline-item[data-seq="${anchor.seq}"]`);
   if (row === null) {
-    return;
+    return false;
   }
   const offset = row.getBoundingClientRect().top - element.getBoundingClientRect().top;
   element.scrollTop += offset - anchor.offset;
+  return true;
 }
 
 function scrollToMessage(element: HTMLElement, target: HTMLElement): void {

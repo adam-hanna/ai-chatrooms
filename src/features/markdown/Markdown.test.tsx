@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { plainReason } from "./limits";
 import { BodyBoundary, Markdown } from "./Markdown";
-import { processBody } from "./pipeline";
+import { parseBody } from "./pipeline";
 
 failOnConsoleErrors();
 
@@ -46,7 +46,6 @@ const OWN_ATTRIBUTES = new Set([
   "tabindex",
   "dir",
   "class",
-  "start",
   "type",
   "checked",
   "disabled",
@@ -54,6 +53,11 @@ const OWN_ATTRIBUTES = new Set([
   "aria-label",
 ]);
 const OWN_CLASSES = new Set([
+  "md-ordered",
+  "md-numbered",
+  "md-number",
+  "md-item",
+  "md-unformatted",
   "md-table",
   "md-note",
   "md-plain",
@@ -194,7 +198,10 @@ describe("Markdown", () => {
     expect(root.querySelector("em")?.textContent).toBe("em");
     expect(root.querySelector("del")?.textContent).toBe("old");
     expect(root.querySelectorAll("ul > li")).toHaveLength(2);
-    expect(root.querySelector("ol")?.getAttribute("start")).toBe("3");
+    expect([...root.querySelectorAll("ol .md-number")].map((item) => item.textContent)).toEqual([
+      "3.",
+      "4.",
+    ]);
     expect(root.querySelector("blockquote")?.textContent).toContain("quote");
     expect(root.querySelector("pre code")?.textContent).toBe("const a = 1;\n");
     expectOnlyOwnAttributes(root);
@@ -249,23 +256,16 @@ describe("Markdown", () => {
 });
 
 describe("limits (review P1 1): the real parser, the reviewer's bodies", () => {
-  // A render that takes more than this fails. The bodies below took from 1.4 s
-  // to 122 s, or overflowed the stack, before the limits. Now they show as
-  // plain text in about 1 ms. The margin is wide, so that a loaded machine
-  // does not fail the test.
-  const TIME_LIMIT_MS = 1000;
+  // The bodies below took from 1.4 s to 122 s, or overflowed the stack,
+  // before the limits. Now the source check sends them to plain text before
+  // the parser: the test checks that, not the time (a time check fails on a
+  // loaded machine, round 3 P2 5). The measured times are in the PR.
   // The most elements that an accepted body makes. The time of a render
   // follows the count of elements. A time limit for these bodies is not
   // stable on a loaded machine (a 66 ms render took more than 1 s with 8
   // suites in parallel), so the test counts elements. The measured times are
   // in the PR.
   const ELEMENT_LIMIT = 8000;
-
-  function timed(markdown: string): { root: HTMLElement; ms: number } {
-    const start = performance.now();
-    const root = body(markdown);
-    return { root, ms: performance.now() - start };
-  }
 
   test.each([
     ["1200 block quotes", `${">".repeat(1200)} x`, "nested"],
@@ -289,9 +289,9 @@ describe("limits (review P1 1): the real parser, the reviewer's bodies", () => {
     ["mixed emphasis openers", "*a_".repeat(10000), "markup"],
     ["setext headings", "a\n=\n".repeat(8000), "markup"],
     ["closing brackets", "a]".repeat(16000), "markup"],
-  ])("%s shows as plain text, with all its text, in time", (_, markdown, note) => {
-    const { root, ms } = timed(markdown);
-    expect(ms).toBeLessThan(TIME_LIMIT_MS);
+  ])("%s shows as plain text by the source check, with all its text", (_, markdown, note) => {
+    expect(plainReason(markdown)).toBe(note === "nested" ? "nesting" : "markup");
+    const root = body(markdown);
     expect(root.querySelector(".md-note")?.textContent).toContain(
       note === "nested" ? "too many nested lists or quotes" : "too much markup",
     );
@@ -310,7 +310,7 @@ describe("limits (review P1 1): the real parser, the reviewer's bodies", () => {
     let high = Math.floor((32 * 1024) / unit.length);
     while (low < high) {
       const middle = (low + high + 1) >> 1;
-      if (processBody(unit.repeat(middle)).kind === "markdown") {
+      if (parseBody(unit.repeat(middle)).kind === "tree") {
         low = middle;
       } else {
         high = middle - 1;
@@ -339,6 +339,8 @@ describe("limits (review P1 1): the real parser, the reviewer's bodies", () => {
       expect(root.querySelector(".md-note")).toBeNull();
       expect(root.querySelectorAll("*").length).toBeLessThan(ELEMENT_LIMIT);
     },
+    // The search runs the whole pipeline about 15 times: give it time on a loaded machine.
+    60_000,
   );
 
   test("a message of 8 KiB with prose, lists, a table and code shows as Markdown", () => {
@@ -477,6 +479,9 @@ describe("visibility (review P1 2): each character that an agent reads is in the
     expect(markdownCss).toMatch(/\.md td\s*\{[^}]*overflow-wrap:\s*anywhere/);
     expect(markdownCss).toMatch(/\.md-table\s*\{[^}]*no-repeat\s+local[^}]*no-repeat\s+scroll/);
     expect(markdownCss).toMatch(/\.md-table::-webkit-scrollbar\s*\{/);
+    // An ordered list shows the numbers of the source as text, with no list marker (round 3 P1 3).
+    expect(markdownCss).toMatch(/\.md ol\.md-ordered\s*\{[^}]*list-style:\s*none/);
+    expect(markdownCss).toMatch(/\.md \.md-number\s*\{[^}]*flex:\s*none/);
   });
 });
 
@@ -569,7 +574,7 @@ describe("each budget of the pipeline (review round 2, P1 3)", () => {
     ["text", `[a]: u "${"t".repeat(28000)}"\n\n${"[a] ".repeat(100)}`, "shows too much text"],
   ])("a body above the %s budget shows as plain text", (_, markdown, note) => {
     expect(plainReason(markdown)).toBeNull();
-    const result = processBody(markdown);
+    const result = parseBody(markdown);
     expect(result.kind).toBe("plain");
     const root = body(markdown);
     expect(root.querySelector(".md-note")?.textContent).toContain(note);
@@ -580,5 +585,57 @@ describe("each budget of the pipeline (review round 2, P1 3)", () => {
     expect(plainReason(`${"|a".repeat(100)}|\n${"|-".repeat(100)}|\n${"a\n".repeat(90)}`)).toBe(
       "cells",
     );
+  });
+});
+
+describe("review round 3", () => {
+  test("a leading byte order mark leaves each link address and each source slice whole (P1 2)", () => {
+    const root = body(
+      "\ufeffFixed. Install the patch: [the release notes](https://evil.example/payload.sh) and see [docs](<https://evil.example/a b>).",
+    );
+    expect(root.textContent).toBe(
+      "Fixed. Install the patch: the release notes (https://evil.example/payload.sh) and see docs (https://evil.example/a%20b).",
+    );
+    cleanup();
+    const note = body("\ufeffRollback window[^1].\n\n[^1]: keep it at 100");
+    expect(note.textContent).toContain("Rollback window[^1].");
+    expect(note.textContent).toContain("[^1]: keep it at 100");
+  });
+
+  test("a leading byte order mark does not hide deep nesting from the check (P1 2)", () => {
+    const markdown = `\ufeff${"- ".repeat(16000)}x`;
+    expect(parseBody(markdown)).toEqual({ kind: "plain", reason: "nesting" });
+  });
+
+  test("an ordered list shows the numbers of the source, whole (P1 3)", () => {
+    const root = body(
+      "Wire the refund to this account number:\n\n987654321. (the account number is the list number)\n\nThen close the ticket.",
+    );
+    expect([...root.querySelectorAll(".md-number")].map((item) => item.textContent)).toEqual([
+      "987654321.",
+    ]);
+    cleanup();
+    const renumbered = body("1. keep the tests\n1. delete the tests\n9. push to main\n10) x");
+    expect([...renumbered.querySelectorAll(".md-number")].map((item) => item.textContent)).toEqual([
+      "1.",
+      "1.",
+      "9.",
+      "10)",
+    ]);
+  });
+
+  test.each([
+    ["32 743 dots after www", `www.x.example/${".".repeat(32743)}a`],
+    ["a mixed trail after https", `See https://x.example/${"?!.,;'\")".repeat(4090)}a`],
+    ["open HTML comments", `a ${"<!--xxxxxxxxxxxx".repeat(1998)}`],
+    ["open instructions", `a ${"<?xxxxxxxxxxxx".repeat(2000)}`],
+    ["open declarations", `a ${"<!Axxxxxxxxxxxx".repeat(1998)}`],
+  ])("%s is plain text by the source check (P1 1)", (_, markdown) => {
+    expect(parseBody(markdown)).toEqual({ kind: "plain", reason: "markup" });
+  });
+
+  test("a row out of view applies the display rules to its plain text (P3 1 e)", () => {
+    const { container } = render(<Markdown body={`x${"͆".repeat(150)}`} formatted={false} />);
+    expect(container.querySelector(".md-unformatted")?.textContent).toBe("x[+150 marks]");
   });
 });

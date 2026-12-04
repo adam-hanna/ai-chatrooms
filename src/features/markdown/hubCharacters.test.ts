@@ -143,3 +143,62 @@ describe("the total rule", () => {
     expect(textForDisplay(few)).toBe(few);
   });
 });
+
+/** A Rust text without comments, with each run of white space as one space. */
+function normalized(text: string): string {
+  return text
+    .replace(/\/\/.*$/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+describe("the rules of the hub that `forDisplay` copies (round 3 P2 4)", () => {
+  // Each text below is the Rust rule that `hubCharacters.ts` copies by hand.
+  // When the hub changes a rule, this test fails: change `forDisplay` and
+  // `isRefused`, `isHidden` the same way, then the text here.
+  test("refused", () => {
+    expect(normalized(rustFunction("refused"))).toBe(
+      "fn refused(c: char) -> Option<Refused> { match c { '\\t' | '\\n' | '\\r' | '\\u{c}' => None, '\\u{1b}' => Some(Refused::Escape), c if c.is_control() => Some(Refused::Control), '\\u{202a}'..='\\u{202e}' | '\\u{2066}'..='\\u{2069}' => Some(Refused::Bidi), '\\u{2028}' => Some(Refused::LineSeparator), '\\u{2029}' => Some(Refused::ParagraphSeparator), '\\u{e0000}'..='\\u{e007f}' => Some(Refused::Tag), '\\u{fff9}'..='\\u{fffb}' => Some(Refused::Annotation), '\\u{206a}'..='\\u{206f}' => Some(Refused::DeprecatedFormat), _ => None, }",
+    );
+  });
+
+  test("is_invisible has only the white space, control and range parts", () => {
+    const body = normalized(rustFunction("is_invisible"));
+    expect(
+      body.startsWith(
+        "fn is_invisible(c: char) -> bool { c.is_whitespace() || c.is_control() || matches!( c,",
+      ),
+    ).toBe(true);
+    expect(body.endsWith(") || is_blank(c)")).toBe(true);
+    // Between them, only `'\u{X}'` ranges and `|`.
+    const ranges = body.slice(
+      body.indexOf("matches!( c,") + "matches!( c,".length,
+      body.lastIndexOf(") || is_blank(c)"),
+    );
+    expect(
+      ranges.replace(/'\\u\{[0-9a-f]+\}'(?:\.\.='\\u\{[0-9a-f]+\}')?/g, "").replace(/[\s|]/g, ""),
+    ).toBe("");
+  });
+
+  test("is_blank and is_hidden", () => {
+    expect(normalized(rustFunction("is_blank"))).toBe(
+      "fn is_blank(c: char) -> bool { matches!(c, '\\u{2800}' | '\\u{16fe4}')",
+    );
+    expect(normalized(rustFunction("is_hidden"))).toBe(
+      "fn is_hidden(c: char) -> bool { is_invisible(c) && !c.is_whitespace() && !is_blank(c) && refused(c).is_none()",
+    );
+  });
+
+  test("the row rule and the total rule", () => {
+    const source = normalized(validateSource);
+    expect(source).toContain(
+      "let mut end_row = |row: &LongRow| { if row.hidden > MAX_HIDDEN_RUN + row.line_feeds { long_rows.push(*row); } };",
+    );
+    expect(source).toContain(
+      "for (index, c) in body.chars().enumerate() { if is_hidden(c) { row.hidden += 1; } else if c == '\\n' { row.line_feeds += 1; } else if !(c.is_whitespace() || is_blank(c)) { end_row(&row); row = LongRow { start: index + 1, hidden: 0, line_feeds: 0, }; } }",
+    );
+    expect(source).toContain(
+      "let hidden = body.chars().filter(|c| is_hidden(*c)).count(); let visible = body.chars().filter(|c| !is_invisible(*c)).count(); if hidden <= visible + MAX_EXTRA_HIDDEN { return None; }",
+    );
+  });
+});

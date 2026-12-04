@@ -207,12 +207,14 @@ describe("review round 2", () => {
     expect(parse("![@reviewer](u)").recipients).toEqual(["reviewer"]);
   });
 
-  test("a long run of hyphens is fast (P3 2)", () => {
-    const start = performance.now();
-    parseMentions(`@${"-".repeat(32000)}x`, NAMES);
-    parseMentions(`@impl${"-".repeat(32000)}`, NAMES);
-    // About 5 ms on a quiet machine; the quadratic expression took 540 ms.
-    expect(performance.now() - start).toBeLessThan(1000);
+  test("a long run of hyphens resolves with no regular expression (P3 2)", () => {
+    // The trim is a loop from the end (round 2 P3 2); this checks its result.
+    // A check of the time would fail on a loaded machine (round 3 P2 5).
+    expect(parseMentions(`@${"-".repeat(32000)}x`, NAMES)).toEqual({
+      recipients: [],
+      unknown: [`${"-".repeat(32000)}x`],
+    });
+    expect(parseMentions(`@impl${"-".repeat(32000)}`, NAMES).recipients).toEqual(["impl"]);
   });
 });
 

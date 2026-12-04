@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
-import { HUMAN, member, message, messages as range } from "../../state/testing";
-import { failOnConsoleErrors } from "../../state/testingDom";
+import { CoreError } from "../../core/errors";
+import { deferred, HUMAN, member, message, messages as range } from "../../state/testing";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { FULL_AUTO_WARNING } from "../setup/FullAuto";
 import { NEEDS_ROUTING_TEXT, PAGE_SIZE, Timeline } from "./Timeline";
 import { type FakeLayout, installFakeLayout } from "./testLayout";
@@ -305,34 +306,47 @@ describe("scrolling", () => {
 });
 
 describe("long rooms", () => {
-  test("the timeline shows the last page, and Show older adds a page and keeps the view", () => {
-    const total = PAGE_SIZE * 2 + 50;
-    const list = range(1, total).map((item) => fromImpl(item.seq));
-    renderTimeline(list);
-    expect(rows()).toHaveLength(PAGE_SIZE);
-    expect(shownSeqs()[0]).toBe(total - PAGE_SIZE + 1);
-    layout.scrollTo(0);
-    const firstSeq = total - PAGE_SIZE + 1;
-    const before = layout.offsetOf(firstSeq);
-    fireEvent.click(
-      screen.getByRole("button", { name: `Show older messages (${total - PAGE_SIZE} more)` }),
-    );
-    expect(rows()).toHaveLength(PAGE_SIZE * 2);
-    expect(layout.offsetOf(firstSeq)).toBe(before);
-    // The last page: the button goes away, and the focus stays in the list.
-    fireEvent.click(screen.getByRole("button", { name: "Show older messages (50 more)" }));
-    expect(rows()).toHaveLength(total);
-    expect(screen.queryByRole("button", { name: /Show older/ })).toBeNull();
-    expect(document.activeElement).toBe(layout.box());
-  });
+  // These tests render 200 to 450 rows (with the fake layout, which reads the
+  // rows at each scroll step). They take about 0.3 s on a quiet machine; the
+  // limit is for a machine with 8 suites in parallel (review round 3).
+  const LONG = 30_000;
 
-  test("5000 messages render only the last page", () => {
-    const list = range(1, 5000).map((item) => fromImpl(item.seq));
-    renderTimeline(list);
-    expect(rows()).toHaveLength(PAGE_SIZE);
-    expect(shownSeqs().at(-1)).toBe(5000);
-    expect(layout.top()).toBe(layout.maxTop());
-  });
+  test(
+    "the timeline shows the last page, and Show older adds a page and keeps the view",
+    () => {
+      const total = PAGE_SIZE * 2 + 50;
+      const list = range(1, total).map((item) => fromImpl(item.seq));
+      renderTimeline(list);
+      expect(rows()).toHaveLength(PAGE_SIZE);
+      expect(shownSeqs()[0]).toBe(total - PAGE_SIZE + 1);
+      layout.scrollTo(0);
+      const firstSeq = total - PAGE_SIZE + 1;
+      const before = layout.offsetOf(firstSeq);
+      fireEvent.click(
+        screen.getByRole("button", { name: `Show older messages (${total - PAGE_SIZE} more)` }),
+      );
+      expect(rows()).toHaveLength(PAGE_SIZE * 2);
+      expect(layout.offsetOf(firstSeq)).toBe(before);
+      // The last page: the button goes away, and the focus stays in the list.
+      fireEvent.click(screen.getByRole("button", { name: "Show older messages (50 more)" }));
+      expect(rows()).toHaveLength(total);
+      expect(screen.queryByRole("button", { name: /Show older/ })).toBeNull();
+      expect(document.activeElement).toBe(layout.box());
+    },
+    LONG,
+  );
+
+  test(
+    "5000 messages render only the last page",
+    () => {
+      const list = range(1, 5000).map((item) => fromImpl(item.seq));
+      renderTimeline(list);
+      expect(rows()).toHaveLength(PAGE_SIZE);
+      expect(shownSeqs().at(-1)).toBe(5000);
+      expect(layout.top()).toBe(layout.maxTop());
+    },
+    LONG,
+  );
 });
 
 describe("live region", () => {
@@ -511,5 +525,110 @@ describe("review round 2", () => {
     fireEvent.click(within(row(31)).getByRole("button", { name: "In reply to #2" }));
     expect(bodyOf(2).querySelector("strong")?.textContent).toBe("bold 2");
     expect(document.activeElement).toBe(row(2));
+  });
+});
+
+describe("older pages of the core (design 8.4, PR #135)", () => {
+  test("when each cached message shows and the core has older ones, Load older calls onLoadOlder", async () => {
+    const answer = deferred<void>();
+    const onLoadOlder = vi.fn(() => answer.promise);
+    const list = range(201, 210).map((item) => fromImpl(item.seq));
+    const view = render(
+      <Timeline messages={list} members={MEMBERS} hasOlder={true} onLoadOlder={onLoadOlder} />,
+    );
+    const button = screen.getByRole("button", { name: "Load older messages" });
+    fireEvent.click(button);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Loading older messages…" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    // The core puts the older page before the first message, then the call ends.
+    const older = range(1, 200).map((item) => fromImpl(item.seq));
+    view.rerender(
+      <Timeline
+        messages={[...older, ...list]}
+        members={MEMBERS}
+        hasOlder={false}
+        onLoadOlder={onLoadOlder}
+      />,
+    );
+    await settle(() => answer.resolve());
+    expect(shownSeqs()[0]).toBe(1);
+    expect(shownSeqs()).toHaveLength(210);
+    expect(screen.queryByRole("button", { name: /older messages/ })).toBeNull();
+  });
+
+  test("a scroll to the top of the cache loads the older page once, and not again after an error", async () => {
+    const onLoadOlder = vi.fn(() =>
+      Promise.reject(new CoreError("unavailable", "the core stopped")),
+    );
+    const list = range(201, 210).map((item) => fromImpl(item.seq));
+    render(
+      <Timeline messages={list} members={MEMBERS} hasOlder={true} onLoadOlder={onLoadOlder} />,
+    );
+    layout.scrollTo(300);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+    layout.scrollTo(0);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe("the core stopped");
+    layout.scrollTo(100);
+    layout.scrollTo(0);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    // The button tries again.
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    expect(onLoadOlder).toHaveBeenCalledTimes(2);
+    await settle();
+  });
+
+  test("a failed load shows its message near the control", async () => {
+    render(
+      <Timeline
+        messages={[fromImpl(5)]}
+        members={MEMBERS}
+        hasOlder={true}
+        onLoadOlder={() => Promise.reject(new CoreError("unavailable", "the core stopped"))}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe("the core stopped");
+    expect(screen.getByRole("button", { name: "Load older messages" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+
+  test("with no older messages, or no onLoadOlder, there is no control", () => {
+    render(<Timeline messages={[fromImpl(1)]} members={MEMBERS} hasOlder={false} />);
+    expect(screen.queryByRole("button", { name: /older/ })).toBeNull();
+  });
+
+  test("a resync that drops the message of the view shows the oldest message that is left", () => {
+    const list = range(1, 10).map((item) => fromImpl(item.seq));
+    const { update } = renderTimeline(list);
+    layout.scrollTo(150);
+    expect(layout.top()).toBe(150);
+    // The core replaced the cache with a newer page: messages 1 to 4 are gone.
+    update(list.slice(4));
+    expect(layout.top()).toBe(0);
+  });
+
+  test("a resync that keeps the message of the view keeps the view on it", () => {
+    const list = range(1, 10).map((item) => fromImpl(item.seq));
+    const { update } = renderTimeline(list);
+    layout.scrollTo(450);
+    const before = layout.offsetOf(6);
+    update(list.slice(2));
+    expect(layout.offsetOf(6)).toBe(before);
+  });
+});
+
+describe("the safety badge (design 8.4)", () => {
+  test("an agent with no preset gets the warning: the rule fails closed", () => {
+    const unknown = member("m-x", { name: "x", permissionPreset: null });
+    renderTimeline([message(1, { from: unknown.id, to: [] })], byId([HUMAN, unknown]));
+    expect(within(header(1)).getByRole("img", { name: /Full auto/ })).not.toBeNull();
   });
 });

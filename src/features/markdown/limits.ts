@@ -47,6 +47,19 @@ export const MARKDOWN_LIMITS = {
    */
   maxCellEstimate: 8000,
   /**
+   * The longest run of link trail characters (`. , : ; ! ? ' " ) ] * _ ~ &
+   * <`) after a link start (`www.`, `://`) on the same line. GFM checks the
+   * whole run at each such character of a link, so a long run costs its
+   * square (32 000 dots after `www.x.example/` took 20 s).
+   */
+  maxLinkTrail: 32,
+  /**
+   * The weight of `<!` and `<?` in the markup count. The parser reads an
+   * HTML comment, declaration or instruction that does not end to the end of
+   * the paragraph, at each such opener.
+   */
+  htmlOpenerWeight: 20,
+  /**
    * The markup count: for each line, 1 plus its nesting (a list item or a
    * quote makes more elements than a line of text); 2 for each emphasis
    * character (`*`, `_`: the parser matches openers and closers, which costs
@@ -66,6 +79,23 @@ const EMPHASIS = new Set(["*", "_"]);
 const EMPHASIS_WEIGHT = 2;
 const LINK_START = new Set(["@", ":"]);
 const LINK_WEIGHT = 3;
+const LINK_TRAIL = new Set([
+  ".",
+  ",",
+  ":",
+  ";",
+  "!",
+  "?",
+  "'",
+  '"',
+  ")",
+  "]",
+  "*",
+  "_",
+  "~",
+  "&",
+  "<",
+]);
 const RUN = new Set(["*", "_", "~", "[", "]"]);
 
 /**
@@ -101,6 +131,8 @@ export function plainReason(body: string): PlainReason | null {
     }
     markup += 1 + nesting;
     let pipes = 0;
+    let linkOnLine = false;
+    let trail = 0;
     // The rest of the line.
     while (index < body.length && !isLineEnd(body.charAt(index))) {
       const c = body.charAt(index);
@@ -108,6 +140,22 @@ export function plainReason(body: string): PlainReason | null {
         backticks += 1;
       } else if (endBackticks()) {
         return "markup";
+      }
+      if (c === "w" && body.startsWith("ww.", index + 1)) {
+        linkOnLine = true;
+      } else if (c === ":" && body.startsWith("//", index + 1)) {
+        linkOnLine = true;
+      }
+      if (LINK_TRAIL.has(c)) {
+        trail += 1;
+        if (linkOnLine && trail > MARKDOWN_LIMITS.maxLinkTrail) {
+          return "markup";
+        }
+      } else {
+        trail = 0;
+      }
+      if (c === "<" && (body.charAt(index + 1) === "!" || body.charAt(index + 1) === "?")) {
+        markup += MARKDOWN_LIMITS.htmlOpenerWeight;
       }
       if (c === "|") {
         pipes += 1;
