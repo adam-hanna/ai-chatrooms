@@ -3,6 +3,7 @@
 use serde::Serialize;
 use tauri::State;
 
+use super::support::{core_error, ready};
 use crate::error::CommandError;
 use crate::state::CoreState;
 
@@ -27,10 +28,10 @@ pub struct AppInfo {
 /// Returns a [`CommandError`] when the core did not start or the database fails.
 #[tauri::command]
 pub async fn app_info(core: State<'_, CoreState>) -> Result<AppInfo, CommandError> {
-    tracing::debug!("command app_info");
-    let result = async { core.ready().await?.app_info().await }.await;
-    result.map_err(|error| {
-        tracing::warn!(%error, "command app_info failed");
-        CommandError::from(error)
-    })
+    const COMMAND: &str = "app_info";
+    tracing::debug!(command = COMMAND, "command");
+    let core = ready(&core, COMMAND).await?;
+    core.app_info()
+        .await
+        .map_err(|error| core_error(COMMAND, error))
 }

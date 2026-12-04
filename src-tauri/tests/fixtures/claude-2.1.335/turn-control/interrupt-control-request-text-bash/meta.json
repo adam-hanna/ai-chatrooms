@@ -1,0 +1,43 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "recorded": "2026-12-03",
+  "what": "Step `interrupt-control --runs 4 --during text,bash`. Interrupts in streamed text and in a Bash command, then one more turn.",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--strict-mcp-config",
+    "--input-format",
+    "stream-json",
+    "--mcp-config",
+    "/private/tmp/agentrooms-spike5-cfg/mcp.json",
+    "--tools",
+    "Bash",
+    "--allowedTools",
+    "mcp__bus__slow,mcp__bus__echo,Bash(python3 *)",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "exit": "exit status: 0",
+  "stdin_lines": 9,
+  "stdout_lines": 105
+}

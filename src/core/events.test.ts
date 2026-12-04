@@ -29,6 +29,7 @@ const MEMBER: MemberView = {
   error: null,
   route: "subscription",
   pendingDeliveries: 0,
+  removed: false,
 };
 
 beforeEach(() => {

@@ -1,0 +1,1 @@
+Call the echo tool of the room server with the text hello-4. Then reply with the word done.

@@ -787,4 +787,42 @@ mod tests {
         let turns = supervisor.turns_of(&a.id).await.unwrap();
         assert_eq!(turns[0].usage, Some(TurnUsage::default()));
     }
+
+    #[tokio::test]
+    async fn turns_of_sorts_by_the_start_time_and_not_by_the_order_of_insertion() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        for (id, started_at) in [("turn-a", 30), ("turn-b", 10), ("turn-c", 20)] {
+            let turn = NewTurn {
+                id: TurnId::from(id),
+                member: a.id.clone(),
+                session: session.clone(),
+                trigger: TurnTrigger::Delivery,
+                input: String::new(),
+            };
+            supervisor.begin_turn(&turn).await.unwrap();
+            sqlx::query("UPDATE turns SET started_at = ? WHERE id = ?")
+                .bind(started_at)
+                .bind(id)
+                .execute(&supervisor.writer)
+                .await
+                .unwrap();
+        }
+        let ids: Vec<String> = supervisor
+            .turns_of(&a.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|turn| turn.id.0)
+            .collect();
+        assert_eq!(ids, vec!["turn-b", "turn-c", "turn-a"]);
+    }
 }

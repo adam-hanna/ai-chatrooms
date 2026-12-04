@@ -6,9 +6,11 @@
 //! column. The log gets that text. No log line holds a message body.
 
 use std::fmt::Display;
+use std::sync::Arc;
 
-use crate::error::{CommandError, ErrorKind};
+use crate::error::{CommandError, Error, ErrorKind};
 use crate::hub::HubError;
+use crate::state::{Core, CoreState};
 use crate::store::StoreError;
 use crate::supervisor::SupervisorError;
 
@@ -33,6 +35,42 @@ fn log_failure(command: &'static str, error: &CommandError, detail: &dyn Display
             tracing::warn!(command, kind = ?error.kind, %detail, "the command failed");
         }
     }
+}
+
+/// Waits until the startup of the core ends. A failed startup rejects with
+/// `startup` and the reason, and the log gets a warning.
+pub(super) async fn ready(
+    state: &CoreState,
+    command: &'static str,
+) -> Result<Arc<Core>, CommandError> {
+    state
+        .ready()
+        .await
+        .map_err(|error| core_error(command, error))
+}
+
+/// Maps an error of the core. A database error gets the same map as in
+/// [`store_error`].
+pub(super) fn core_error(command: &'static str, error: Error) -> CommandError {
+    let detail = error.to_string();
+    let mapped = match error {
+        Error::Store(store) => return store_error(command, store),
+        Error::Database(sqlx::Error::PoolClosed) => {
+            CommandError::new(ErrorKind::Unavailable, CORE_STOPPING)
+        }
+        Error::Database(_) | Error::Migration(_) => {
+            CommandError::new(ErrorKind::Database, DATABASE_FAILED)
+        }
+        // `Startup` holds the reason that the startup failed: the UI shows it.
+        other @ (Error::Startup(_)
+        | Error::DataDir(_)
+        | Error::Io(_)
+        | Error::Tauri(_)
+        | Error::Process(_)
+        | Error::Bus(_)) => CommandError::from(other),
+    };
+    log_failure(command, &mapped, &detail);
+    mapped
 }
 
 /// Maps an error of a store read.
@@ -65,7 +103,13 @@ pub(super) fn hub_error(command: &'static str, error: HubError) -> CommandError 
         HubError::Store(store) => store.to_string(),
         other => other.to_string(),
     };
-    let mapped = CommandError::from(error);
+    let mapped = match error {
+        // The same kind as a read after `Store::close`.
+        HubError::Store(StoreError::Database(sqlx::Error::PoolClosed)) => {
+            CommandError::new(ErrorKind::Unavailable, CORE_STOPPING)
+        }
+        other => CommandError::from(other),
+    };
     log_failure(command, &mapped, &detail);
     mapped
 }
@@ -160,5 +204,48 @@ mod tests {
             error,
             CommandError::new(ErrorKind::NotFound, "unknown room r9")
         );
+    }
+
+    #[test]
+    fn a_closed_store_is_unavailable_for_a_read_and_for_the_hub() {
+        let closed = || StoreError::Database(sqlx::Error::PoolClosed);
+        let expected = CommandError::new(ErrorKind::Unavailable, CORE_STOPPING);
+        assert_eq!(store_error("test", closed()), expected);
+        assert_eq!(hub_error("test", HubError::Store(closed())), expected);
+        assert_eq!(core_error("test", Error::Store(closed())), expected);
+        assert_eq!(
+            core_error("test", Error::Database(sqlx::Error::PoolClosed)),
+            expected
+        );
+    }
+
+    #[test]
+    fn core_errors_hide_the_database_text_and_keep_the_startup_reason() {
+        let error = core_error(
+            "test",
+            Error::Database(sqlx::Error::Protocol(
+                "no such table: _sqlx_migrations".into(),
+            )),
+        );
+        assert_eq!(
+            error,
+            CommandError::new(ErrorKind::Database, DATABASE_FAILED)
+        );
+        let error = core_error("test", Error::Startup("the disk is full".into()));
+        assert_eq!(error.kind, ErrorKind::Startup);
+        assert!(
+            error.message.contains("the disk is full"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_rejects_a_failed_startup_with_startup() {
+        let state = CoreState::new();
+        state.set_failed("no disk");
+        let error = ready(&state, "test").await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Startup);
+        assert!(error.message.contains("no disk"), "{}", error.message);
     }
 }
