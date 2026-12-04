@@ -1071,7 +1071,7 @@ A change of a default does not change an agent that exists.
 
 The app runs code-writing agents with the user's own permissions, so the requirements here are about containment and about not adding new exposure.
 
-- **Local only.** The bus server binds to loopback on a random port. A request with an unknown token gets a 404. No CORS headers are sent.
+- **Local only.** The bus server binds to loopback on a random port. A request with an unknown token gets a 404. No CORS headers are sent. Loopback and the member token are the boundary: each local process can connect, and only a process with a token can call a tool. A connection with no valid token never takes capacity from a member, but a local process can still use CPU of the core with a flood of connections, and the bus cannot stop it from using the local ports of the machine. Availability against a hostile local process of the same user is not a goal. `docs/design.md`, section 5.1, gives the limits.
 - **Identity.** `from` is always derived from the token. No tool accepts a sender name.
 - **Messages are untrusted input.** An agent that read a hostile web page or file can pass instructions to others through the room. Every message in a turn input is labelled with its sender, and human messages are labelled as the human's. An agent's permission preset is never changed by a message.
 - **Full auto is visible.** An agent on Full auto carries a warning badge in the members panel and the timeline. On this preset nothing stops a write outside the working directory, and Codex runs with no sandbox (section 6.4).

@@ -78,8 +78,18 @@ impl TokenTable {
     /// Returns the error of the OS random source. Then the earlier token of
     /// the member is revoked also, and the member has no token.
     pub fn issue(&self, member: &MemberRef) -> Result<BusUrl, getrandom::Error> {
+        self.issue_with(member, getrandom::fill)
+    }
+
+    /// [`TokenTable::issue`] with a given random source. Tests give a source
+    /// that fails.
+    fn issue_with(
+        &self,
+        member: &MemberRef,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+    ) -> Result<BusUrl, getrandom::Error> {
         let mut bytes = [0_u8; TOKEN_BYTES];
-        if let Err(error) = getrandom::fill(&mut bytes) {
+        if let Err(error) = fill(&mut bytes) {
             self.revoke(&member.member);
             return Err(error);
         }
@@ -283,6 +293,20 @@ mod tests {
                 assert_ne!(to_hex(&entry.hash), token);
             }
         }
+    }
+
+    #[test]
+    fn a_random_source_that_fails_gives_an_error_and_revokes_the_old_token() {
+        let table = table();
+        let old = token(&table.issue(&member("a")).unwrap());
+        let other = token(&table.issue(&member("b")).unwrap());
+        let error = table
+            .issue_with(&member("a"), |_| Err(getrandom::Error::UNSUPPORTED))
+            .unwrap_err();
+        assert_eq!(error, getrandom::Error::UNSUPPORTED);
+        assert_eq!(table.resolve(&old), None, "the old token is revoked");
+        assert_eq!(table.resolve(&other), Some(member("b")));
+        assert_eq!(table.len(), 1);
     }
 
     #[test]
