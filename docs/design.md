@@ -1005,11 +1005,11 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
 | `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. For a terminal link, remove from ESC] to the next BEL or ESC\. Tab, line feed, carriage return and form feed are permitted.` |
 | `InvalidArguments` (a long run of invisible characters) | `invalid arguments: the body has 9 invisible characters in a row: U+200B (invisible) 9 times, first on line 1. A message can have at most 8 invisible characters between two visible characters. Remove them and send the message again.` |
-| `KindNotAllowed` (an agent or the human sent `system`) | `an agent cannot send the kind system` |
+| `KindNotAllowed` | `only the app can send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
 
-The human gets `KindNotAllowed` only from a bug, because the composer does not offer `system`. Its text names an agent. Proposal for the next change of `hub/mod.rs`: `only the app can send the kind system`.
+An agent and the human both get `KindNotAllowed` for the kind `system`. The composer does not offer `system`.
 
 **The body rule** (`hub/validate.rs`, PRD 9). It applies to each sender, the human too. A body that breaks it is not stored: the sender gets the error and sends again. The hub never changes a body.
 
@@ -1213,7 +1213,8 @@ type NewRoom  = { name: string; brief: string; repoPath: string; agents: NewAgen
 type NewAgent = { name: string; role: string; provider: string;
                   model: string | null; effort: Effort | null; prompt: string };
 type MessageDraft = { to: string[]; body: string; kind: MessageKind | null; replyTo: number | null };
-type PostReceipt  = { seq: number; deliveredTo: string[]; toHuman: boolean };    // agent names; section 5.2
+type PostReceipt  = { seq: number; deliveredTo: string[];                       // member names
+                      toHuman: boolean };                                         // `to` names the human
 
 type ActivityEvent = { roomId: string; memberId: string; turnId: string | null;
                        kind: ActivityKind;   // "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error"

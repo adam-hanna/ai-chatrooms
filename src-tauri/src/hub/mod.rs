@@ -139,8 +139,9 @@ pub enum HubError {
     /// section 4.1, step 2).
     #[error("name at least one recipient")]
     NoRecipient,
-    /// An agent sent the kind `system` (PRD 9).
-    #[error("an agent cannot send the kind {0}")]
+    /// An agent or the human sent the kind `system`. Only the app makes it
+    /// (PRD 9).
+    #[error("only the app can send the kind {0}")]
     KindNotAllowed(MessageKind),
     /// A `NewRoom` that is not valid. The text tells what to correct.
     #[error("{0}")]
