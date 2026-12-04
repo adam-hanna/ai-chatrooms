@@ -354,9 +354,9 @@ pub(crate) struct ActorContext {
 /// The one place that issues a bus URL. On `Err` the agent does not start,
 /// and the member goes to `error`.
 fn issue_bus_url(bus: &dyn BusEndpoints, member: &MemberRef) -> Result<BusUrl, DriverError> {
-    // TODO(#98): `issue` returns `Result<BusUrl, BusError>`. Then write:
-    // `bus.issue(member).map_err(|error| DriverError::InvalidConfig(format!("cannot issue a bus URL: {error}")))`.
-    Ok(bus.issue(member))
+    // The text goes to the member error (the UI), never to a log.
+    bus.issue(member)
+        .map_err(|error| DriverError::InvalidConfig(format!("cannot issue a bus URL: {error}")))
 }
 
 // ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ai_chatrooms::bus_mcp::{BusEndpoints, MemberRef, ToolError, ToolOutcome};
+use ai_chatrooms::bus_mcp::{BusEndpoints, BusError, MemberRef, ToolError, ToolOutcome};
 use ai_chatrooms::cli_env::{AgentEnv, ProviderOptions, ProviderService};
 use ai_chatrooms::drivers::fake::{
     FakeBus, FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStart, FakeStep,
@@ -138,6 +138,8 @@ struct TestBus {
     state: Mutex<BusState>,
     /// Bumped at each call of the tool `members`, for the slow store test.
     members_calls: AtomicUsize,
+    /// The count of `issue` calls that fail.
+    fail_issues: AtomicU32,
 }
 
 #[derive(Default)]
@@ -175,7 +177,11 @@ impl TestBus {
 }
 
 impl BusEndpoints for TestBus {
-    fn issue(&self, member: &MemberRef) -> BusUrl {
+    fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError> {
+        if take_one(&self.fail_issues) {
+            self.progress.bump();
+            return Err(BusError::NoRandom("a test fault".to_owned()));
+        }
         let url = {
             let mut state = self.state.lock().unwrap();
             state
@@ -189,7 +195,7 @@ impl BusEndpoints for TestBus {
             url
         };
         self.progress.bump();
-        url
+        Ok(url)
     }
 
     fn revoke(&self, member: &MemberId) {
@@ -692,6 +698,7 @@ impl Harness {
             progress: progress.clone(),
             state: Mutex::new(BusState::default()),
             members_calls: AtomicUsize::new(0),
+            fail_issues: AtomicU32::new(0),
         });
         fake.bus(bus.clone());
         let service = ProviderService::start_with(
@@ -3348,4 +3355,26 @@ async fn count_inserts(conn: &mut sqlx::SqliteConnection) -> i64 {
         .fetch_one(conn)
         .await
         .unwrap()
+}
+
+/// PR #98: a bus URL that cannot be issued starts no driver and gives
+/// `error`; Retry starts the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bus_url_that_cannot_be_issued_gives_other_and_no_driver() {
+    let h = Harness::new().await;
+    h.bus.fail_issues.store(1, Ordering::SeqCst);
+    let (_, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Error).await;
+    let error = h.status(a).await.error.unwrap();
+    assert_eq!(error.kind, MemberErrorKind::Other);
+    assert!(
+        error.message.contains("cannot issue a bus URL"),
+        "{}",
+        error.message
+    );
+    assert!(h.fake.members().is_empty(), "no driver is made");
+    h.supervisor.retry(a.clone()).await.unwrap();
+    h.wait_state(a, MemberState::Idle).await;
+    h.finish().await;
 }
