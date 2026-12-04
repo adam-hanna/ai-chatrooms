@@ -45,6 +45,12 @@ const WAIT: Duration = Duration::from_secs(30);
 const RECHECK: Duration = Duration::from_millis(25);
 const FAKE: &str = "fake";
 
+/// Each start of a core binds a free port for its bus. The abort test holds
+/// the write side while it checks that the port of an aborted bus gets no
+/// connection, so that no other test of this binary takes the free port in
+/// that time.
+static BIND_GUARD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// An event sink that bumps a counter at each event.
 struct Sink {
     events: Mutex<Vec<UiEvent>>,
@@ -129,7 +135,9 @@ impl Harness {
     }
 
     async fn start_config(&self, config: CoreConfig) -> Core {
+        let bind = BIND_GUARD.read().await;
         let core = Core::start_with(config).await.unwrap();
+        drop(bind);
         self.fake.hold_core_token(core.weak_token());
         *self.bus.server.lock().unwrap() = core.bus().cloned();
         core
@@ -655,7 +663,10 @@ async fn after_abort_the_old_bus_url_gets_no_connection() {
     let core = h.start().await;
     let addr = core.bus().unwrap().local_addr();
     tokio::net::TcpStream::connect(addr).await.unwrap();
+    // No other test binds a port until the check is done.
+    let _no_bind = BIND_GUARD.write().await;
     tokio::time::timeout(WAIT, core.abort()).await.unwrap();
+    assert!(!core.bus().unwrap().is_running());
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     core.shutdown().await;
 }
