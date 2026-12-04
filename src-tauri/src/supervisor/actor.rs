@@ -68,17 +68,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::MemberCommand;
 use super::card::{first_turn_text, render_instructions};
-use super::machine::{Effect, Input, Machine, TranscriptItem, step};
-use super::turn_input::{TurnMarker, redact_marker, render_turn_input};
+use super::machine::{Effect, Input, Machine, SafeId, TranscriptItem, driver_error_name, step};
+use super::turn_input::{TurnMarker, redact_marker_with, render_turn_input};
 use crate::bus_mcp::{BusEndpoints, MemberRef};
-use crate::cli_env::{AgentEnv, ProviderError, ProviderService, ReadyProvider};
+use crate::cli_env::{ProviderError, ProviderService};
 use crate::drivers::{
     AgentDriver, BusUrl, DriverContext, DriverError, DriverEvent, EVENT_CHANNEL_CAPACITY,
     ErrorKind, LaunchConfig, TurnInput,
@@ -103,6 +102,9 @@ pub const PROMPT_LIMIT: Duration = Duration::from_secs(30);
 pub const DRIVER_SHUTDOWN_LIMIT: Duration = Duration::from_secs(4);
 /// The time limit of the shutdown of all member actors, in the manager.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_millis(4500);
+/// The time limit of the finishes that an actor sends once more at its
+/// shutdown. With `DRIVER_SHUTDOWN_LIMIT` it fits in `SHUTDOWN_LIMIT`.
+pub const FINISH_FLUSH_LIMIT: Duration = Duration::from_millis(500);
 /// The first backoff delay of a failed hub or store effect.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 /// The longest backoff delay.
@@ -317,6 +319,8 @@ pub struct Limits {
     pub prompt: Duration,
     /// `shutdown` of one driver.
     pub driver_shutdown: Duration,
+    /// The finishes that an actor sends once more at its shutdown.
+    pub finish_flush: Duration,
     /// The shutdown of all member actors, in the manager.
     pub shutdown: Duration,
 }
@@ -327,30 +331,9 @@ impl Default for Limits {
             start: START_LIMIT,
             prompt: PROMPT_LIMIT,
             driver_shutdown: DRIVER_SHUTDOWN_LIMIT,
+            finish_flush: FINISH_FLUSH_LIMIT,
             shutdown: SHUTDOWN_LIMIT,
         }
-    }
-}
-
-/// What the actor needs from the provider service (`docs/design.md`,
-/// section 6). [`ProviderService`] implements it. A test can give its own
-/// implementation over `FakeProvider` values.
-#[async_trait]
-pub trait Providers: Send + Sync {
-    /// Fails unless the provider can start an agent now.
-    async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError>;
-    /// The environment of agent processes.
-    fn env(&self) -> Arc<AgentEnv>;
-}
-
-#[async_trait]
-impl Providers for ProviderService {
-    async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError> {
-        ProviderService::ready(self, provider).await
-    }
-
-    fn env(&self) -> Arc<AgentEnv> {
-        ProviderService::env(self)
     }
 }
 
@@ -359,7 +342,7 @@ impl Providers for ProviderService {
 pub(crate) struct ActorContext {
     pub(crate) store: Store,
     pub(crate) hub: HubHandle,
-    pub(crate) providers: Arc<dyn Providers>,
+    pub(crate) providers: Arc<ProviderService>,
     pub(crate) bus: Arc<dyn BusEndpoints>,
     pub(crate) spawner: Arc<dyn ProcessSpawner>,
     pub(crate) events: Arc<dyn EventSink>,
@@ -374,35 +357,6 @@ fn issue_bus_url(bus: &dyn BusEndpoints, member: &MemberRef) -> Result<BusUrl, D
     // TODO(#98): `issue` returns `Result<BusUrl, BusError>`. Then write:
     // `bus.issue(member).map_err(|error| DriverError::InvalidConfig(format!("cannot issue a bus URL: {error}")))`.
     Ok(bus.issue(member))
-}
-
-/// The turn input with each occurrence of its marker replaced by
-/// `REDACTED_MARKER` (`MARKER`), for `turns.input` and for the logs. A Full
-/// auto agent can read the database file, so the marker must not be readable
-/// from it, and no log holds it at any level.
-// TODO(#130): use `turn_input::redact_marker_with(text, marker)`.
-fn redacted_turn_input(text: &str, _marker: &TurnMarker) -> String {
-    redact_marker(text)
-}
-
-/// The name of the variant of a driver error, for a log. The texts of a
-/// `DriverError` can hold a bus URL with the member token (a CLI error text),
-/// so no log holds them.
-// TODO(#130): use `machine::driver_error_name` or `RedactedDriverError`.
-fn driver_error_name(error: &DriverError) -> &'static str {
-    match error {
-        DriverError::Unsupported(_) => "Unsupported",
-        DriverError::LoginNeeded(_) => "LoginNeeded",
-        DriverError::StartCheck { .. } => "StartCheck",
-        DriverError::InvalidConfig(_) => "InvalidConfig",
-        DriverError::NoSession => "NoSession",
-        DriverError::UnknownSession(_) => "UnknownSession",
-        DriverError::TurnRunning => "TurnRunning",
-        DriverError::Protocol(_) => "Protocol",
-        DriverError::Timeout(_) => "Timeout",
-        DriverError::Exited { .. } => "Exited",
-        DriverError::Process(_) => "Process",
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,6 +557,9 @@ struct Actor {
     pending: Option<Pending>,
     /// A call of the driver was dropped: only `shutdown` is valid on it.
     poisoned: bool,
+    /// The machine gets `Exited` for the poisoned driver when the inputs
+    /// that wait are done ([`Actor::poison_exit`]).
+    poison_exit: bool,
     /// A launch issued a bus token that no revoke has ended.
     bus_issued: bool,
     /// The open session row and its vendor session, when the actor knows
@@ -710,6 +667,7 @@ pub(crate) async fn run_actor(
         bus_issued: false,
         session_row,
         poisoned: false,
+        poison_exit: false,
         last_prompt: None,
         turn_logs: VecDeque::new(),
         text: None,
@@ -754,7 +712,10 @@ impl Actor {
     async fn run(mut self) -> ActorExit {
         self.ready.push_back(Input::Begin);
         loop {
-            while let Some(input) = self.ready.pop_front() {
+            loop {
+                let Some(input) = self.ready.pop_front().or_else(|| self.poison_exit()) else {
+                    break;
+                };
                 self.step(input).await;
                 if self.stopped {
                     tracing::info!(member = %self.id(), "the member actor stopped");
@@ -871,12 +832,14 @@ impl Actor {
                     self.last_prompt = Some(LastPrompt {
                         input: input.clone(),
                         trigger: TurnTrigger::Delivery,
-                        stored: redacted_turn_input(&text, &marker),
+                        // `turns.input` and each log get the copy with no
+                        // marker: a Full auto agent can read the database.
+                        stored: redact_marker_with(&text, &marker),
                     });
                     tracing::debug!(
                         member = %self.id(),
                         input = %input,
-                        text = %redacted_turn_input(&text, &marker),
+                        text = %redact_marker_with(&text, &marker),
                         "the turn input"
                     );
                     self.begin_prompt(input, text).await;
@@ -1103,9 +1066,21 @@ impl Actor {
         if end.dropped && self.driver.is_some() && !self.poisoned {
             tracing::warn!(member = %self.id(), "a driver call did not end in its limit; the driver is dropped");
             self.poisoned = true;
-            self.ready
-                .push_back(Input::Driver(DriverEvent::Exited { code: None }));
+            self.poison_exit = true;
         }
+    }
+
+    /// The `Exited` of a poisoned driver, after the inputs that wait. It goes
+    /// to the machine only while that driver is still the driver of the
+    /// actor: when the process also exited during the dropped call, the
+    /// machine already acted on that exit at the result and dropped the
+    /// driver (`drop_driver` clears `poisoned`), and a second `Exited` would
+    /// stop the launch of the next driver (review round 2 of PR #132, P2-1).
+    fn poison_exit(&mut self) -> Option<Input> {
+        if !std::mem::take(&mut self.poison_exit) || !self.poisoned {
+            return None;
+        }
+        Some(Input::Driver(DriverEvent::Exited { code: None }))
     }
 
     async fn begin_prompt(&mut self, input: InputId, text: String) {
@@ -1251,8 +1226,21 @@ impl Actor {
     }
 
     /// Sends each `FinishInputs` that waits for its backoff once more, with
-    /// no later try: the actor stops.
+    /// no later try: the actor stops. All of them together have
+    /// `Limits::finish_flush`, so that the shutdown of the driver still fits
+    /// in the limit of the manager. The next startup recovers what is left.
     async fn flush_delayed_finishes(&mut self) {
+        let clock = Arc::clone(&self.ctx.clock);
+        let limit = clock.sleep_until(clock.now() + self.ctx.limits.finish_flush);
+        tokio::select! {
+            () = self.send_delayed_finishes() => {}
+            () = limit => {
+                tracing::warn!(member = %self.id(), "the finishes at the shutdown did not end in their limit");
+            }
+        }
+    }
+
+    async fn send_delayed_finishes(&mut self) {
         let delayed = std::mem::take(&mut self.delayed);
         for (deadline, effect) in delayed {
             let Effect::FinishInputs {
@@ -1465,7 +1453,10 @@ impl Actor {
                 let log = self.turn_log(&turn);
                 if log.ended {
                     // The store keeps the first end of a turn.
-                    tracing::debug!(turn = %turn, "a Usage after the end of its turn is not stored");
+                    tracing::debug!(
+                        turn = %SafeId(turn.as_str()),
+                        "a Usage after the end of its turn is not stored"
+                    );
                 } else {
                     log.usage = Some(TurnUsage {
                         context_tokens,
@@ -1772,7 +1763,7 @@ mod tests {
         };
         let text = render_turn_input(&batch, &marker);
         assert!(text.contains(marker.as_str()));
-        let stored = redacted_turn_input(&text, &marker);
+        let stored = redact_marker_with(&text, &marker);
         assert!(!stored.contains(marker.as_str()), "{stored}");
         assert!(stored.starts_with("[marker MARKER]"), "{stored}");
         assert!(stored.contains("<<<MARKER #1 from \"human\""), "{stored}");

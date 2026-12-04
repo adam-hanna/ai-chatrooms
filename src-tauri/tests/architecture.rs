@@ -23,7 +23,7 @@
 //!    `signal::unix` and `net::Unix..`. The check reads only code: no comment
 //!    and no string.
 //! 4. The test seams of `cli_env` (each use of the names `for_fake_providers`
-//!    and `check_cli`), and the seam `with_test_providers` of the supervisor, occur in `src/` only in `cli_env/` and in test code: a
+//!    and `check_cli`) occur in `src/` only in `cli_env/` and in test code: a
 //!    file `tests.rs` or in a directory `tests`, a file that starts with
 //!    `#![cfg(test)]`, the file of a test module (`#[cfg(test)] mod name;` at
 //!    the top level, and each module in such a file), and an item or block
@@ -115,16 +115,9 @@ static UNIX_OR_WINDOWS: LazyLock<Regex> =
 static CFG_TEST_ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#\s*\[\s*cfg\s*\(").unwrap());
 
-/// A use of a test seam of `cli_env`: each use of the names. The supervisor
-/// has one more seam that skips the CLI checks: `with_test_providers` of
-/// `SupervisorOptions` (issue #72, review round 1 of PR #132). Its
-/// definition (`fn with_test_providers`) is not a use.
-static TEST_SEAM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:for_fake_providers|check_cli|with_test_providers)\b").unwrap()
-});
-
-/// The definition of the seam of the supervisor.
-const SEAM_DEFINITION: &str = "fn with_test_providers";
+/// A use of a test seam of `cli_env`: each use of the names.
+static TEST_SEAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:for_fake_providers|check_cli)\b").unwrap());
 
 /// The line number (from 1) of a byte offset of `text`.
 fn line_at(text: &str, offset: usize) -> usize {
@@ -428,13 +421,37 @@ fn platform_code(source: &str) -> Vec<String> {
 }
 
 /// Tells if the condition of a `cfg` holds only in tests: `test`, or
-/// `all(..)` / `any(..)` with `test` and no `not(test)`.
+/// `all(..)` with `test` as one of its arms and no `not(test)`.
 fn is_test_condition(condition: &str) -> bool {
     let condition: String = condition.split_whitespace().collect();
-    condition == "test"
-        || ((condition.starts_with("all(") || condition.starts_with("any("))
-            && condition.contains("test")
-            && !condition.contains("not(test"))
+    if condition == "test" {
+        return true;
+    }
+    // Only `all(..)` with `test` as one of its arms holds in a test build
+    // only. An `any(..)` with `test` can also hold in the app, for example
+    // `any(test, debug_assertions)` (review round 2 of PR #132, P3-2).
+    let Some(inner) = condition
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut arms = Vec::new();
+    for (index, byte) in inner.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                arms.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    arms.push(&inner[start..]);
+    arms.contains(&"test") && !inner.contains("not(test")
 }
 
 /// The brace depth of `code` at a byte offset.
@@ -582,7 +599,6 @@ fn seam_uses(file: &str, source: &str) -> Vec<String> {
     TEST_SEAM
         .find_iter(&code)
         .filter(|hit| !tests.iter().any(|region| region.contains(&hit.start())))
-        .filter(|hit| !code[..hit.end()].ends_with(SEAM_DEFINITION))
         .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
         .collect()
 }
@@ -873,6 +889,11 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         "let check_cli = false; ProviderOptions { check_cli, ..d }".to_owned(),
         format!("#[cfg(test)]\nuse x::Y;\nfn run() {{ {app} }}"),
         format!("#[cfg(not(test))]\nmod real {{ {app} }}"),
+        // Review round 2 of PR #132, P3-2: an `any(..)` can hold in the app.
+        format!("#[cfg(any(test, debug_assertions))]\nfn run() {{ {app} }}"),
+        format!("#[cfg(any(test, panic = \"unwind\"))]\nfn run() {{ {app} }}"),
+        format!("#[cfg(any(not(feature = \"nope\"), test))]\nfn run() {{ {app} }}"),
+        format!("#[cfg(all(any(test, unix), feature = \"x\"))]\nfn run() {{ {app} }}"),
         // Review round 2 of PR #96, P2-1: an inner `#![cfg(test)]` in a
         // module does not make the rest of the file test code.
         format!("fn run() {{ {app} }}\nmod tests {{ #![cfg(test)] fn t() {{}} }}"),
@@ -898,32 +919,6 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
     }
     assert!(seam_uses("cli_env/service.rs", app).is_empty());
     assert!(seam_uses("drivers/fake/tests.rs", app).is_empty());
-    // The seam of the supervisor: a use in app code is a hit, the definition
-    // and a use in test code are not.
-    let supervisor =
-        "spawn_supervisor_with(rx, deps, SupervisorOptions::default().with_test_providers(p));";
-    assert!(!seam_uses("state.rs", supervisor).is_empty());
-    assert!(
-        !seam_uses(
-            "supervisor/manager.rs",
-            &format!("fn run() {{ {supervisor} }}")
-        )
-        .is_empty()
-    );
-    assert!(
-        seam_uses(
-            "supervisor/manager.rs",
-            "pub fn with_test_providers(mut self) -> Self { self }"
-        )
-        .is_empty()
-    );
-    assert!(
-        seam_uses(
-            "state.rs",
-            &format!("#[cfg(test)]\nmod tests {{ {supervisor} }}")
-        )
-        .is_empty()
-    );
     // Review of PR #96, P3-7: a file in a directory `tests`.
     assert!(seam_uses("supervisor/tests/actor.rs", app).is_empty());
     // Code after a test module is app code again.

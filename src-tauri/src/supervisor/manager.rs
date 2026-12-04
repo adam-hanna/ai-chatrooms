@@ -37,8 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
 use super::actor::{
-    ActorContext, ActorExit, Clock, Limits, MemberLink, Providers, TokioClock, backoff_delay,
-    run_actor,
+    ActorContext, ActorExit, Clock, Limits, MemberLink, TokioClock, backoff_delay, run_actor,
 };
 use super::{MEMBER_INBOX_CAPACITY, SupervisorCommand, SupervisorDeps, SupervisorError};
 use crate::model::{
@@ -58,9 +57,6 @@ pub struct SupervisorOptions {
     /// The time source of each limit and delay.
     pub clock: Arc<dyn Clock>,
     pub limits: Limits,
-    /// `None`: the provider service of [`SupervisorDeps`]. Only
-    /// [`SupervisorOptions::with_test_providers`] sets it.
-    providers: Option<Arc<dyn Providers>>,
 }
 
 impl Default for SupervisorOptions {
@@ -70,27 +66,9 @@ impl Default for SupervisorOptions {
 }
 
 impl SupervisorOptions {
-    /// Options with this clock and these limits, and the provider service of
-    /// [`SupervisorDeps`].
+    /// Options with this clock and these limits.
     pub fn new(clock: Arc<dyn Clock>, limits: Limits) -> Self {
-        Self {
-            clock,
-            limits,
-            providers: None,
-        }
-    }
-
-    /// Tests only: the actors use `providers` in place of the provider
-    /// service, so that a test can start `FakeProvider` agents while
-    /// `ProviderService` is the stub of wave 0 (PR #85). It skips the CLI
-    /// checks of the service, so `tests/architecture.rs` (rule 4) permits
-    /// it only in test code, as `for_fake_providers`.
-    // TODO(#85): remove it when `ProviderService::start_with` with
-    // `ProviderOptions::for_fake_providers` starts fake agents.
-    #[must_use]
-    pub fn with_test_providers(mut self, providers: Arc<dyn Providers>) -> Self {
-        self.providers = Some(providers);
-        self
+        Self { clock, limits }
     }
 }
 
@@ -108,14 +86,10 @@ pub fn spawn_supervisor_with(
     deps: SupervisorDeps,
     options: SupervisorOptions,
 ) -> JoinHandle<()> {
-    let providers: Arc<dyn Providers> = match options.providers {
-        Some(providers) => providers,
-        None => deps.providers,
-    };
     let ctx = ActorContext {
         store: deps.store,
         hub: deps.hub,
-        providers,
+        providers: deps.providers,
         bus: deps.bus,
         spawner: deps.spawner,
         events: deps.events,

@@ -9,6 +9,9 @@
 //! of the core (`Harness::eventually`). Each wait has a limit of real time so
 //! that a failure ends the test with a message and does not hang.
 //!
+//! The provider service is the real `ProviderService` over the fake
+//! factory, with `ProviderOptions::for_fake_providers` (no CLI runs).
+//!
 //! The supervisor talks to the real hub through a proxy (`HubProxy`) that can
 //! fail or hold a command on demand. A store failure comes from a SQLite
 //! trigger on a second connection.
@@ -20,9 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ai_chatrooms::bus_mcp::{BusEndpoints, MemberRef, ToolError, ToolOutcome};
-use ai_chatrooms::cli_env::{
-    AgentEnv, ProviderError, ProviderOptions, ProviderService, ReadyProvider,
-};
+use ai_chatrooms::cli_env::{AgentEnv, ProviderOptions, ProviderService};
 use ai_chatrooms::drivers::fake::{
     FakeBus, FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStart, FakeStep,
     FakeTurn,
@@ -43,7 +44,7 @@ use ai_chatrooms::model::{
 use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
 use ai_chatrooms::state::{Core, CoreParts};
 use ai_chatrooms::store::{DATABASE_FILE, Store, StoreError};
-use ai_chatrooms::supervisor::actor::{Clock, Limits, ManualClock, Providers};
+use ai_chatrooms::supervisor::actor::{Clock, Limits, ManualClock};
 use ai_chatrooms::supervisor::card::{first_turn_text, render_instructions};
 use ai_chatrooms::supervisor::manager::{
     ACTOR_FAILED_TEXT, SupervisorOptions, spawn_supervisor_with,
@@ -248,7 +249,7 @@ impl FakeBus for TestBus {
 }
 
 // ---------------------------------------------------------------------------
-// Providers: a gate over the fake factory, with failures on demand.
+// The provider factory: the fake with failures on demand.
 // ---------------------------------------------------------------------------
 
 /// A factory over `FakeProvider` with failures on demand:
@@ -276,6 +277,16 @@ struct DriverKnobs {
     hang_prompts: AtomicU32,
     stall_prompts: AtomicU32,
     flush_on_shutdown: AtomicUsize,
+    /// `shutdown` fails with a text that holds the bus URL (a CLI error
+    /// text can hold it).
+    shutdown_error_with_url: AtomicBool,
+    /// `start` sends `Exited`, waits until the actor took it from the
+    /// channel, sets `exit_taken`, and never returns.
+    exit_in_start: AtomicU32,
+    /// A stalled `prompt` sends `Exited` when the test sets this, waits
+    /// until the actor took it, and sets `exit_taken`.
+    exit_in_stall: AtomicBool,
+    exit_taken: AtomicBool,
     violations: Mutex<Vec<String>>,
 }
 
@@ -310,6 +321,7 @@ impl DriverFactory for TestFactory {
             events,
             knobs: Arc::clone(&self.knobs),
             dropped: Arc::new(AtomicBool::new(false)),
+            bus_url: None,
         }))
     }
 }
@@ -322,6 +334,8 @@ struct TestDriver {
     knobs: Arc<DriverKnobs>,
     /// A call future of this driver was dropped while it waited here.
     dropped: Arc<AtomicBool>,
+    /// The bus URL of the last launch.
+    bus_url: Option<String>,
 }
 
 /// Sets the flag when the future that holds it is dropped before its end.
@@ -344,6 +358,17 @@ impl TestDriver {
     }
 }
 
+/// The process exits during a call that does not return: `Exited`, then a
+/// wait until the actor took it from the channel. The actor gives an event
+/// to the machine before it polls the call again.
+async fn exit_and_wait(events: &tokio::sync::mpsc::Sender<DriverEvent>, knobs: &DriverKnobs) {
+    let _ = events.send(DriverEvent::Exited { code: Some(1) }).await;
+    while events.capacity() < events.max_capacity() {
+        tokio::task::yield_now().await;
+    }
+    knobs.exit_taken.store(true, Ordering::SeqCst);
+}
+
 fn take_one(counter: &AtomicU32) -> bool {
     counter
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -364,6 +389,12 @@ impl AgentDriver for TestDriver {
         cfg: &ai_chatrooms::drivers::LaunchConfig,
     ) -> DriverResult<SessionId> {
         self.check("start");
+        self.bus_url = Some(cfg.bus_url.expose().to_owned());
+        if take_one(&self.knobs.exit_in_start) {
+            let _flag = DropFlag(Arc::clone(&self.dropped));
+            exit_and_wait(&self.events, &self.knobs).await;
+            std::future::pending::<()>().await;
+        }
         self.inner.start(cfg).await
     }
     async fn resume(
@@ -372,6 +403,7 @@ impl AgentDriver for TestDriver {
         id: &SessionId,
     ) -> DriverResult<()> {
         self.check("resume");
+        self.bus_url = Some(cfg.bus_url.expose().to_owned());
         self.inner.resume(cfg, id).await
     }
     async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
@@ -391,6 +423,17 @@ impl AgentDriver for TestDriver {
         let result = self.inner.prompt(input).await;
         if stall {
             let _flag = DropFlag(Arc::clone(&self.dropped));
+            // The test sets `exit_in_stall` before the limit of the call, or
+            // never.
+            let mut waits = 0u32;
+            while waits < 100_000 {
+                if self.knobs.exit_in_stall.swap(false, Ordering::SeqCst) {
+                    exit_and_wait(&self.events, &self.knobs).await;
+                    break;
+                }
+                waits += 1;
+                tokio::task::yield_now().await;
+            }
             std::future::pending::<()>().await;
         }
         result
@@ -431,47 +474,14 @@ impl AgentDriver for TestDriver {
                 break;
             }
         }
-        self.inner.shutdown().await
-    }
-}
-
-/// The readiness check of `ProviderService` (`docs/design.md`, section 6) over
-/// the test factory. `ProviderService` on `develop` is a stub of wave 0 that
-/// refuses each provider (PR #85 writes it), so the tests give this gate.
-struct TestProviders {
-    factory: Arc<TestFactory>,
-    progress: Progress,
-    ready_calls: AtomicUsize,
-}
-
-#[async_trait]
-impl Providers for TestProviders {
-    async fn ready(&self, provider: &ProviderId) -> Result<ReadyProvider, ProviderError> {
-        self.ready_calls.fetch_add(1, Ordering::SeqCst);
-        self.progress.bump();
-        if *provider != self.factory.descriptor().id {
-            return Err(ProviderError::UnknownProvider(provider.clone()));
+        let result = self.inner.shutdown().await;
+        if self.knobs.shutdown_error_with_url.load(Ordering::SeqCst) {
+            let url = self.bus_url.clone().unwrap_or_default();
+            return Err(DriverError::Protocol(format!(
+                "the CLI failed to reach {url}"
+            )));
         }
-        let executable = PathBuf::from("/nonexistent/fake-cli");
-        let env = AgentEnv::default();
-        match self.factory.credential_state(&executable, &env).await {
-            CredentialState::Subscription => Ok(ReadyProvider {
-                factory: Arc::clone(&self.factory) as Arc<dyn DriverFactory>,
-                executable,
-            }),
-            CredentialState::LoginNeeded => Err(ProviderError::LoginNeeded {
-                provider: provider.clone(),
-                login_command: self.factory.descriptor().login_command.to_owned(),
-            }),
-            credential => Err(ProviderError::NoSubscription {
-                provider: provider.clone(),
-                credential,
-            }),
-        }
-    }
-
-    fn env(&self) -> Arc<AgentEnv> {
-        Arc::new(AgentEnv::default())
+        result
     }
 }
 
@@ -600,8 +610,6 @@ struct Config {
     /// Each pair: a text of the agent prompt, and its script.
     scripts: Vec<(String, FakeScript)>,
     default_script: Option<FakeScript>,
-    /// Use the stub `ProviderService` of `develop` in place of the gate.
-    real_provider_service: bool,
     /// Start no manager: the test only makes rooms.
     no_supervisor: bool,
     credential: Option<CredentialState>,
@@ -624,7 +632,7 @@ struct Harness {
     bus: Arc<TestBus>,
     fake: FakeControl,
     factory: Arc<TestFactory>,
-    providers: Arc<TestProviders>,
+    spawner: Arc<ProcessManager>,
     faults: Arc<HubFaults>,
 }
 
@@ -686,11 +694,6 @@ impl Harness {
             members_calls: AtomicUsize::new(0),
         });
         fake.bus(bus.clone());
-        let providers = Arc::new(TestProviders {
-            factory: Arc::clone(&factory),
-            progress: progress.clone(),
-            ready_calls: AtomicUsize::new(0),
-        });
         let service = ProviderService::start_with(
             vec![factory.clone() as Arc<dyn DriverFactory>],
             store.clone(),
@@ -712,6 +715,9 @@ impl Harness {
         let mut parts = parts;
         fake.hold_core_token(token.downgrade());
         let clock = ManualClock::new();
+        // Only the supervisor holds clones of it: its count shows when each
+        // task of the supervisor ended.
+        let spawner = ProcessManager::without_watchdog(store.process_log());
         let manager = if config.no_supervisor {
             None
         } else {
@@ -720,19 +726,15 @@ impl Harness {
                 hub: proxy,
                 providers: service,
                 bus: bus.clone(),
-                spawner: ProcessManager::without_watchdog(store.process_log())
-                    as Arc<dyn ProcessSpawner>,
+                spawner: Arc::clone(&spawner) as Arc<dyn ProcessSpawner>,
                 events: Arc::clone(&events),
                 scratch_root: dir.path().join("scratch"),
                 core_token: token,
             };
-            let mut options = SupervisorOptions::new(
+            let options = SupervisorOptions::new(
                 Arc::new(clock.clone()) as Arc<dyn Clock>,
                 Limits::default(),
             );
-            if !config.real_provider_service {
-                options = options.with_test_providers(providers.clone() as Arc<dyn Providers>);
-            }
             let manager = spawn_supervisor_with(supervisor_rx, deps, options);
             // The core owns the manager task, so that `Core::abort` aborts
             // it. The test learns when it ended by itself.
@@ -761,7 +763,7 @@ impl Harness {
             bus,
             fake,
             factory,
-            providers,
+            spawner,
             faults,
         }
     }
@@ -965,7 +967,7 @@ impl Harness {
             // `Shutdown` answers only after each task of the `JoinSet` ended:
             // only the harness and the manager itself still hold the context.
             assert!(
-                Arc::strong_count(&self.providers) <= 2,
+                Arc::strong_count(&self.spawner) <= 2,
                 "an actor task still runs when Shutdown returns"
             );
             // `Shutdown` answers only after each actor shut its driver down
@@ -988,7 +990,7 @@ impl Harness {
                 assert_eq!(ended, Ok(true), "the manager did not end by itself");
                 // Each actor task ended: no task holds the context.
                 assert_eq!(
-                    Arc::strong_count(&self.providers),
+                    Arc::strong_count(&self.spawner),
                     1,
                     "a task of the supervisor still runs"
                 );
@@ -1639,7 +1641,6 @@ async fn a_provider_that_needs_a_login_makes_no_driver_until_retry() {
         error.message
     );
     assert!(h.fake.members().is_empty(), "no driver is made");
-    assert_eq!(h.providers.ready_calls.load(Ordering::SeqCst), 1);
     let seq = h.post(&room.id, "a", "hello").await;
     h.fake.set_credential_state(CredentialState::Subscription);
     h.supervisor.retry(a.clone()).await.unwrap();
@@ -1649,11 +1650,7 @@ async fn a_provider_that_needs_a_login_makes_no_driver_until_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provider_that_is_not_found_gives_provider_not_found_and_no_driver() {
-    let h = Harness::start(Config {
-        real_provider_service: true,
-        ..Config::default()
-    })
-    .await;
+    let h = Harness::new().await;
     let (_, ids) = h
         .room_with(&["a"], |agent| agent.provider = ProviderId::from("missing"))
         .await;
@@ -2806,8 +2803,15 @@ async fn check_the_logs() {
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
     let marker = marker_of(&h.prompts(a)[1]).as_str().to_owned();
     let url = h.bus.issued(a)[0].expose().to_owned();
+    // The shutdown of the driver fails with a text that holds the bus URL:
+    // the log names the variant only.
+    h.factory
+        .knobs
+        .shutdown_error_with_url
+        .store(true, Ordering::SeqCst);
     h.finish().await;
     let all = logs.text();
+    assert!(all.contains("the shutdown of the driver failed"), "{all}");
     // No level holds the marker or the member token.
     for secret in [marker.as_str(), url.as_str()] {
         assert!(!all.contains(secret), "{secret} is in the log:\n{all}");
@@ -3180,4 +3184,168 @@ async fn a_finish_that_waits_for_its_backoff_is_sent_at_shutdown() {
         (DeliveryState::Done, 0)
     );
     h.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Review round 2 of PR #132
+// ---------------------------------------------------------------------------
+
+/// P2-1: the process exits while `prompt` does not return. At the limit the
+/// machine restarts for the exit; the `Exited` of the poisoned driver must
+/// not reach the next driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_prompt_and_an_exit_restart_once_and_the_member_works() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.factory.knobs.stall_prompts.store(1, Ordering::SeqCst);
+    let first = h.post(&room.id, "a", "one").await;
+    h.wait_delivery(&room.id, first, a, DeliveryState::Done)
+        .await;
+    h.wait_sleep(|left| left == secs(30)).await;
+    // The process exits while `prompt` does not return.
+    h.factory.knobs.exit_in_stall.store(true, Ordering::SeqCst);
+    h.eventually("the actor took the exit", async || {
+        h.factory.knobs.exit_taken.load(Ordering::SeqCst)
+    })
+    .await;
+    h.clock.advance(secs(30));
+    h.eventually("the resume", async || {
+        h.calls(a)
+            .iter()
+            .any(|call| matches!(call, FakeCall::Resume(_)))
+    })
+    .await;
+    h.wait_state(a, MemberState::Idle).await;
+    let second = h.post(&room.id, "a", "two").await;
+    h.wait_delivery(&room.id, second, a, DeliveryState::Done)
+        .await;
+    assert_eq!(h.status(a).await.state, MemberState::Idle);
+    let calls = h.calls(a);
+    let shutdowns = calls
+        .iter()
+        .filter(|call| **call == FakeCall::Shutdown)
+        .count();
+    assert_eq!(shutdowns, 1, "only the old driver is shut down: {calls:?}");
+    h.finish().await;
+}
+
+/// P2-1: the same with a `start` that does not return after its process
+/// exited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_start_and_an_exit_restart_once_and_the_member_works() {
+    let h = Harness::new().await;
+    h.factory.knobs.exit_in_start.store(1, Ordering::SeqCst);
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.eventually("the actor took the exit", async || {
+        h.factory.knobs.exit_taken.load(Ordering::SeqCst)
+    })
+    .await;
+    h.wait_sleep(|left| left == secs(60)).await;
+    h.clock.advance(secs(60));
+    h.wait_state(a, MemberState::Idle).await;
+    // The first driver made no call of the fake: it is shut down, and the
+    // second driver starts once.
+    assert_eq!(
+        h.calls(a)[..3],
+        [
+            FakeCall::Shutdown,
+            FakeCall::Start,
+            FakeCall::Prompt(first_turn_text().to_owned())
+        ]
+    );
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.status(a).await.state, MemberState::Idle);
+    h.finish().await;
+}
+
+/// P2-2: an `OpenSession` of the vendor session of the open row is a
+/// success. A late `EndSession` makes the machine open the current session
+/// again (the reopen rule of PR #130) while the `OpenSession` that failed
+/// also comes again: one of them finds the row of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_session_that_finds_its_own_row_succeeds_and_stops() {
+    let h = Harness::new().await;
+    let (_, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    let old = h
+        .store
+        .supervisor()
+        .open_session_of(&a)
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = h.finish().await;
+    let mut conn = second_connection(dir.path()).await;
+    sql(
+        &mut conn,
+        "CREATE TRIGGER test_fault BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'test fault'); END",
+    )
+    .await;
+    sql(&mut conn, "CREATE TABLE test_inserts (n INTEGER)").await;
+    sql(
+        &mut conn,
+        "CREATE TRIGGER test_count BEFORE INSERT ON sessions BEGIN INSERT INTO test_inserts VALUES (1); END",
+    )
+    .await;
+    let h = Harness::start(Config {
+        dir: Some(dir),
+        scripts: vec![(
+            prompt_of("a"),
+            FakeScript {
+                resumes: vec![FakeResume::UnknownSession],
+                ..FakeScript::default()
+            },
+        )],
+        ..Config::default()
+    })
+    .await;
+    h.wait_state(&a, MemberState::Idle).await;
+    // `EndSession` and `OpenSession` both wait for their backoff.
+    h.wait_sleep(|left| left == secs(1)).await;
+    sql(&mut conn, "DROP TRIGGER test_fault").await;
+    h.clock.advance(secs(1));
+    h.eventually("the new row", async || {
+        h.store
+            .supervisor()
+            .open_session_of(&a)
+            .await
+            .unwrap()
+            .is_some_and(|row| row.vendor != old.vendor)
+    })
+    .await;
+    // The `OpenSession` that comes again finds the row and succeeds: no
+    // backoff waits any more.
+    h.eventually("no backoff", async || {
+        !h.clock.sleeps().iter().any(|left| *left >= secs(1))
+    })
+    .await;
+    let before = count_inserts(&mut conn).await;
+    h.clock.advance(secs(60));
+    h.hub_round_trip().await;
+    assert_eq!(
+        count_inserts(&mut conn).await,
+        before,
+        "OpenSession is sent again"
+    );
+    let row = h
+        .store
+        .supervisor()
+        .open_session_of(&a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(row.vendor, old.vendor);
+    h.finish().await;
+}
+
+async fn count_inserts(conn: &mut sqlx::SqliteConnection) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM test_inserts")
+        .fetch_one(conn)
+        .await
+        .unwrap()
 }
