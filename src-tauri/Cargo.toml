@@ -31,6 +31,11 @@ futures = "0.3.34"
 # 32 random bytes for a member token and for a child marker, from the OS.
 getrandom = "0.4.3"
 http = "1.6.0"
+# The bus serves each HTTP connection itself, so that it can set a header read
+# timeout, cap the count of connections and close each connection at `stop`
+# (issue #65). `axum` already uses these two versions.
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 # Process facts and signals. Only `process/platform.rs` calls it.
 libc = "0.2.191"
 # The bus MCP server: rmcp's Streamable HTTP transport, mounted in axum.

@@ -403,6 +403,57 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
+// File and byte helpers of `cli_env` (issue #58). They hold the only
+// platform-specific file code of the crate.
+
+/// An `OsString` from raw bytes, for example a name or a value of the output
+/// of `env -0`. On Unix each byte sequence is a valid `OsString`.
+pub fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes)
+}
+
+/// Tells if `path` is a file that this user can execute (`access` with
+/// `X_OK`). The check follows symbolic links. A directory is not an
+/// executable file.
+#[allow(unsafe_code)]
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid string that ends with a NUL. `access` only
+    // reads it.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// The session of a process (`getsid`), or `None` when it is gone. Tests
+/// check with it that a child leads its own session.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn session_id(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: `getsid` only reads.
+    let session = unsafe { libc::getsid(pid) };
+    u32::try_from(session).ok()
+}
+
+/// Sets the permission bits of a file. Tests make fake CLIs with it.
+#[cfg(test)]
+pub(crate) fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Makes a symbolic link at `link` to `target`. Tests use it.
+#[cfg(test)]
+pub(crate) fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
 // ---------------------------------------------------------------------------
 // Issue #68: the pipe of the watchdog and the exit signals. Keep this block
 // together, so that a merge with other additions to this file stays simple.

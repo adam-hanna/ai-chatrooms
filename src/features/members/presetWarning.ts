@@ -7,11 +7,14 @@
 // version does not know each give the warning "unknown", which the UI shows
 // as prominently as Full auto.
 //
-// Use it for each place that shows the warning: the member cards, the note of
-// the members panel, and the room header (issue #115).
+// It is the one rule of the app. The member cards use `presetWarning`. The
+// room header and the note of the members panel use `roomWarnings`, which
+// calls it for each member. The badge is `PresetWarningBadge`.
 
 import type { MemberKind } from "../../bindings/MemberKind";
+import type { MemberView } from "../../bindings/MemberView";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
+import { isRemoved } from "../../state/members";
 
 /**
  * `full_auto`: the agent runs with the safety checks of its CLI off.
@@ -19,6 +22,26 @@ import type { PermissionPreset } from "../../bindings/PermissionPreset";
  * `null`: no warning.
  */
 export type PresetWarning = "full_auto" | "unknown" | null;
+
+/** The order in which the header and the panel note show the warnings. */
+const WARNING_ORDER = [
+  "full_auto",
+  "unknown",
+] as const satisfies readonly NonNullable<PresetWarning>[];
+
+/**
+ * The warnings of the members of a room that are not removed, each one time,
+ * in a fixed order. Both can show. An empty list: no warning.
+ */
+export function roomWarnings(members: readonly MemberView[]): NonNullable<PresetWarning>[] {
+  const found = new Set<PresetWarning>();
+  for (const member of members) {
+    if (!isRemoved(member)) {
+      found.add(presetWarning(member.permissionPreset, member.kind));
+    }
+  }
+  return WARNING_ORDER.filter((warning) => found.has(warning));
+}
 
 /**
  * Gives the warning of a member that is not removed. A removed member shows
