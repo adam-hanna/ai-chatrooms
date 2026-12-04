@@ -165,7 +165,7 @@ describe("snapshot", () => {
     expect(state.room?.stale).toBe(false);
   });
 
-  test("a second snapshot of the same room keeps the older messages that join its list", () => {
+  test("a second snapshot keeps the older cached messages that join its page, and its page wins", () => {
     const state = reduce(loaded(messages(1, 5)), {
       type: "snapshot",
       snapshot: snapshot(),
@@ -173,6 +173,29 @@ describe("snapshot", () => {
     });
     expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(state.room?.messages[3]?.failedFor).toEqual(["impl"]);
+  });
+
+  test("a second snapshot whose page does not join the cache drops the older messages", () => {
+    const state = reduce(loaded(messages(1, 3)), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(6, 8),
+    });
+    expect(seqs(state)).toEqual([6, 7, 8]);
+  });
+
+  test("a refresh replaces cached messages with the same seq and adds none", () => {
+    const state = reduce(loaded(messages(1, 3)), {
+      type: "refresh",
+      roomId: ROOM_ID,
+      messages: [message(2, { failedFor: ["impl"] }), message(9)],
+    });
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.messages[1]?.failedFor).toEqual(["impl"]);
+    const same = loaded(messages(1, 2));
+    expect(reduce(same, { type: "refresh", roomId: "room-2", messages: messages(1, 2) })).toBe(
+      same,
+    );
   });
 
   test("a second snapshot after a gap keeps only the new run", () => {
@@ -381,6 +404,53 @@ describe("merge of a read after a gap", () => {
     expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(state.room?.stale).toBe(false);
   });
+});
+
+describe("older messages", () => {
+  test("a page that joins the first cached message goes before it", () => {
+    const state = reduce(loaded(messages(4, 6)), {
+      type: "older",
+      roomId: ROOM_ID,
+      messages: messages(1, 3),
+    });
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  test("only the run that joins goes before the cache; a newer or a cached seq changes nothing", () => {
+    const state = reduce(loaded(messages(5, 6)), {
+      type: "older",
+      roomId: ROOM_ID,
+      messages: [message(1), message(3), message(4), message(5, { body: "old" }), message(9)],
+    });
+    expect(seqs(state)).toEqual([3, 4, 5, 6]);
+    expect(state.room?.messages[2]?.body).toBe("message 5");
+  });
+
+  test("a page that does not join, of another room, or with no cache changes nothing", () => {
+    const before = loaded(messages(5, 6));
+    expect(reduce(before, { type: "older", roomId: ROOM_ID, messages: messages(1, 3) })).toBe(
+      before,
+    );
+    expect(reduce(before, { type: "older", roomId: "room-2", messages: messages(1, 4) })).toBe(
+      before,
+    );
+    const empty = loaded([]);
+    expect(reduce(empty, { type: "older", roomId: ROOM_ID, messages: messages(1, 2) })).toBe(empty);
+  });
+
+  test("an older page does not change stale", () => {
+    const stale = reduce(loaded(messages(4, 6)), { type: "event", event: appended(message(9)) });
+    const state = reduce(stale, { type: "older", roomId: ROOM_ID, messages: messages(1, 3) });
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.room?.stale).toBe(true);
+  });
+});
+
+test("core://resync changes no state: the controller reads again", () => {
+  const before = loaded();
+  expect(
+    reduce(before, { type: "event", event: { name: "core://resync", payload: { lost: 3 } } }),
+  ).toBe(before);
 });
 
 describe("member://changed", () => {

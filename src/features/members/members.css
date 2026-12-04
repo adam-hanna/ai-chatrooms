@@ -1,0 +1,300 @@
+/*
+ * The members panel (issue #71). It uses the tokens on :root and the classes
+ * badge, badge-warning, muted, hint and field-error of src/styles.css. Each
+ * class here starts with "member" or "members", so that it does not collide
+ * with the classes of another part.
+ */
+
+.members-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.members-panel h2 {
+  font-size: 1rem;
+  margin: 0 0 var(--space-2);
+}
+
+/* Text for a screen reader only. */
+.members-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Text from the core or from an agent: it cannot change the order of the text around it. */
+.members-untrusted {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+.members-warning-note {
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  color: var(--color-text);
+  font-size: 0.87rem;
+}
+
+.members-warning-note p:last-child {
+  margin-bottom: 0;
+}
+
+.members-list,
+.members-provider-list,
+.members-provider-reasons {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.members-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.members-row {
+  margin: 0;
+  min-width: 0;
+}
+
+.members-row-name {
+  font-weight: 600;
+}
+
+/* The card of an agent. */
+
+/*
+ * A flex column, so that the flags show above the name (order: -1). In the DOM
+ * the name comes first, for a screen reader that moves by heading.
+ */
+.member-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-left-width: 4px;
+  border-radius: var(--radius);
+}
+
+.member-card-error {
+  border-color: var(--color-error);
+}
+
+.member-card-attention {
+  border-left-color: var(--color-warning-border);
+}
+
+.member-card-busy {
+  border-left-color: var(--color-accent);
+}
+
+/*
+ * The flags: the Full auto badge and the state. They have their own line at
+ * the top of the card, and they do not shrink, so that a long name or a long
+ * activity text cannot push them out of view.
+ */
+.member-flags {
+  order: -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin-bottom: var(--space-1);
+}
+
+.member-warning,
+.member-state {
+  flex: none;
+}
+
+/* The safety badge. "Safety unknown" has the same look as "Full auto". */
+.member-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.member-warning-icon {
+  flex: none;
+}
+
+.member-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: 0.87rem;
+  font-weight: 600;
+}
+
+/* A mark beside the state text. The text always says the state. */
+.member-state-mark {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+}
+
+.member-state-ready .member-state-mark,
+.member-state-busy .member-state-mark,
+.member-state-error .member-state-mark {
+  background: currentColor;
+}
+
+.member-state-busy {
+  color: var(--color-accent);
+}
+
+.member-state-attention {
+  color: var(--color-warning);
+}
+
+.member-state-error {
+  color: var(--color-error);
+}
+
+.member-state-neutral,
+.member-state-ready {
+  color: var(--color-text);
+}
+
+.member-name {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.member-role {
+  margin: 0;
+  color: var(--color-muted);
+}
+
+.member-facts {
+  margin: var(--space-2) 0 0;
+  font-size: 0.87rem;
+}
+
+/* Not "display: contents": WebKit can drop such an element from the accessibility tree. */
+.member-facts > div {
+  display: flex;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.member-facts dt {
+  flex: none;
+  color: var(--color-muted);
+}
+
+.member-facts dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.member-activity {
+  display: flex;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+  font-size: 0.87rem;
+}
+
+.member-activity-label {
+  flex: none;
+  color: var(--color-muted);
+}
+
+/*
+ * At most 3 lines (line-height 1.5). The box is a flex column that ends at
+ * the bottom, so a longer text overflows at the top and the clip hides the
+ * oldest text. The newest text stays in view. The text is also cut to its
+ * last characters (ACTIVITY_LINE_LIMIT).
+ */
+.member-activity-clip {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-width: 0;
+  max-height: 4.5em;
+  overflow: hidden;
+}
+
+.member-activity-text {
+  overflow-wrap: anywhere;
+}
+
+.member-error {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+}
+
+/* The error text of the core: at most 6 lines, then it scrolls. It takes the focus. */
+.member-error-message {
+  margin: 0 0 var(--space-2);
+  max-height: 9em;
+  overflow-y: auto;
+  color: var(--color-error);
+  white-space: pre-wrap;
+}
+
+.member-login {
+  margin-bottom: var(--space-2);
+}
+
+.member-login label {
+  display: block;
+  font-weight: 600;
+  font-size: 0.87rem;
+}
+
+.member-login-command {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.87rem;
+  unicode-bidi: isolate;
+}
+
+.member-retry {
+  margin-top: var(--space-2);
+}
+
+.member-retry[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.55;
+}
+
+/* The providers. */
+
+.members-provider {
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.members-provider:first-child {
+  border-top: 0;
+}
+
+.members-provider-title {
+  margin: 0;
+}
+
+.members-provider-name {
+  font-weight: 600;
+}
+
+.members-provider-reasons {
+  margin-top: var(--space-1);
+  color: var(--color-error);
+  font-size: 0.87rem;
+}
