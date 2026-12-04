@@ -23,9 +23,13 @@
 //! - A store error answers the command with [`HubError::Store`]. The write did
 //!   not occur, and the task continues.
 //! - A caller that dropped its reply does not undo a committed post: the
-//!   message stays, and the events and the wakes occur. A claim is different:
-//!   nobody knows its input, so the hub returns its deliveries to `pending`
-//!   with no attempt counted (a second write).
+//!   message stays, and the events and the wakes occur.
+//! - The supervisor actor owns each input that it claims, until a
+//!   `FinishInputs` names it (`docs/design.md`, section 4.1, "Who returns a
+//!   claimed input"). The hub adds one safety: when it sees that the caller
+//!   of a claim dropped its reply, it returns the deliveries to `pending`
+//!   with no attempt counted (a second write) and wakes the member. When the
+//!   caller drops its reply after the answer, the hub cannot see it.
 //! - `Shutdown` closes the queue. The task handles each command that is
 //!   already in the queue, answers each `Shutdown`, and ends. A later call of
 //!   the handle gets [`HubError::Stopped`].
@@ -76,8 +80,8 @@ pub fn spawn_hub(
     (handle, task)
 }
 
-/// What a command does after its answer, in this order: the UI events, then
-/// `member_added`, then `wake`.
+/// The effects of a command, after its commit and before its answer, in
+/// this order: the UI events, then `member_added`, then `wake`.
 #[derive(Default)]
 struct After {
     events: Vec<UiEvent>,
@@ -451,8 +455,10 @@ impl Hub {
         Ok((receipt, after))
     }
 
-    /// `ClaimDeliveries`. A caller that dropped its reply gets nothing, so
-    /// its deliveries go back to `pending`.
+    /// `ClaimDeliveries`. When the caller dropped its reply before the
+    /// answer, the deliveries go back to `pending` ([`Self::return_claim`]).
+    /// No `await` separates the commit of the claim from the answer, so an
+    /// error answer always means that nothing was claimed.
     async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Option<TurnBatch>>) {
         match self.claim_batch(member, input).await {
             Ok((Some((batch, undo)), after)) => {
@@ -492,6 +498,15 @@ impl Hub {
                 // The roster holds each sender: a message names a member of
                 // its room, and a member row is never deleted.
                 let sender = roster.iter().find(|row| row.id == message.from);
+                if sender.is_none() {
+                    tracing::warn!(
+                        room = %message.room_id,
+                        seq = message.seq,
+                        from = %message.from,
+                        "the sender of a claimed message is not in the roster; \
+                         the turn input names its member ID"
+                    );
+                }
                 TurnItem {
                     seq: message.seq,
                     from_name: sender
@@ -522,8 +537,11 @@ impl Hub {
     }
 
     /// Returns the deliveries of a claim whose caller is gone to `pending`,
-    /// with no attempt counted. Then emits `undo`: the pending count is again
-    /// the count before the claim.
+    /// with no attempt counted. Then emits `undo` (the pending count is again
+    /// the count before the claim) and wakes the member: if its actor still
+    /// runs, it claims them again. If this write fails, the deliveries stay
+    /// `in_turn` with the input of the actor, which must finish that input
+    /// (`docs/design.md`, section 4.1).
     async fn return_claim(&mut self, member: &MemberId, input: &InputId, undo: UiEvent) {
         tracing::warn!(
             member = %member,
@@ -542,9 +560,13 @@ impl Hub {
             )
             .await;
         match returned {
-            Ok(_) => self.events.emit(undo),
-            // The deliveries stay `in_turn` until the next startup resets
-            // them. The UI already shows the claimed state.
+            Ok(returned) => {
+                self.events.emit(undo);
+                if !returned.is_empty() {
+                    self.link.wake(member.clone());
+                }
+            }
+            // The UI already shows the claimed state.
             Err(error) => tracing::error!(
                 member = %member,
                 %error,
@@ -2025,6 +2047,7 @@ mod tests {
         let room = h.room(&["impl"]).await;
         h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
         h.sink.take();
+        h.link.take();
         let impl_id = h.id(&room, "impl").await;
         let mut hub = manual_hub(&mut h).await;
 
@@ -2040,11 +2063,13 @@ mod tests {
         assert_eq!(delivery.state, DeliveryState::Pending);
         assert_eq!(delivery.attempts, 0);
         assert_eq!(delivery.input_id, None);
-        // The claim showed 0 pending, the return shows 1 again.
+        // The claim showed 0 pending, the return shows 1 again, and the
+        // member gets a wake to claim them again.
         assert_eq!(
             h.take_member_changes(),
             [("impl".into(), 0), ("impl".into(), 1)]
         );
+        assert_eq!(h.link.take_wakes(), std::slice::from_ref(&impl_id));
 
         // The next claim gets the message.
         let (reply, answer) = oneshot::channel();
@@ -2056,5 +2081,270 @@ mod tests {
         assert!(hub.handle(command).await.is_none());
         let batch = answer.await.unwrap().unwrap().unwrap();
         assert_eq!(batch.items.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_lost_after_the_answer_is_returned_by_the_finish_of_its_owner() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        let impl_id = h.id(&room, "impl").await;
+        let mut hub = manual_hub(&mut h).await;
+
+        // The hub answers, and the caller drops the answer unread. The hub
+        // cannot see it: the delivery stays `in_turn` with the input.
+        let (reply, answer) = oneshot::channel();
+        let command = HubCommand::ClaimDeliveries {
+            member: impl_id.clone(),
+            input: InputId::from("i1"),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        drop(answer);
+        let delivery = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::InTurn);
+        h.sink.take();
+        h.link.take();
+
+        // The owner of the input finishes it with no attempt counted.
+        let (reply, answer) = oneshot::channel();
+        let command = HubCommand::FinishInputs {
+            member: impl_id.clone(),
+            inputs: vec![InputId::from("i1")],
+            turn: None,
+            outcome: retry(false),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        answer.await.unwrap().unwrap();
+        let delivery = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!(delivery.state, DeliveryState::Pending);
+        assert_eq!(delivery.attempts, 0);
+        assert_eq!(h.take_member_changes(), [("impl".into(), 1)]);
+        assert_eq!(h.link.take_wakes(), std::slice::from_ref(&impl_id));
+
+        // A second finish of the same input changes nothing, so an owner
+        // that is not sure can always send it.
+        let (reply, answer) = oneshot::channel();
+        let command = HubCommand::FinishInputs {
+            member: impl_id.clone(),
+            inputs: vec![InputId::from("i1")],
+            turn: None,
+            outcome: retry(false),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        answer.await.unwrap().unwrap();
+        assert_eq!(h.deliveries(&room, 1).await["impl"].attempts, 0);
+        assert!(h.take_member_changes().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_retry_still_wakes_for_a_delivery_that_came_during_the_turn() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        for input in ["i1", "i2"] {
+            h.claim(&room, "impl", input).await.unwrap();
+            h.finish(&room, "impl", input, retry(true)).await;
+        }
+        h.claim(&room, "impl", "i3").await.unwrap();
+        // Message 2 comes while the turn runs.
+        h.human_post(&room, draft(&["impl"], "two")).await.unwrap();
+        h.link.take();
+
+        // The third counted retry sets message 1 to `failed` and returns
+        // nothing to `pending`. Message 2 waits, so the member gets a wake.
+        h.finish(&room, "impl", "i3", retry(true)).await;
+        assert_eq!(
+            h.deliveries(&room, 1).await["impl"].state,
+            DeliveryState::Failed
+        );
+        assert_eq!(
+            h.deliveries(&room, 2).await["impl"].state,
+            DeliveryState::Pending
+        );
+        assert_eq!(h.link.take_wakes(), [impl_id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_wake_after_done_also_with_a_pending_delivery() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        h.claim(&room, "impl", "i1").await.unwrap();
+        h.human_post(&room, draft(&["impl"], "two")).await.unwrap();
+        h.link.take();
+        // After `Done` the supervisor claims again itself.
+        h.finish(&room, "impl", "i1", InputOutcome::Done).await;
+        assert_eq!(
+            h.deliveries(&room, 2).await["impl"].state,
+            DeliveryState::Pending
+        );
+        assert!(h.link.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deliveries_that_fail_together_emit_each_message_then_the_member() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        let (impl_id, reviewer) = (h.id(&room, "impl").await, h.id(&room, "reviewer").await);
+        // Message 1 also goes to reviewer, whose delivery failed before.
+        h.human_post(&room, draft(&["impl", "reviewer"], "one"))
+            .await
+            .unwrap();
+        for input in ["r1", "r2", "r3"] {
+            h.claim(&room, "reviewer", input).await.unwrap();
+            h.finish(&room, "reviewer", input, retry(true)).await;
+        }
+        h.human_post(&room, draft(&["impl"], "two")).await.unwrap();
+        for input in ["i1", "i2"] {
+            assert_eq!(h.claim(&room, "impl", input).await.unwrap().items.len(), 2);
+            h.finish(&room, "impl", input, retry(true)).await;
+        }
+        h.claim(&room, "impl", "i3").await.unwrap();
+        h.human_post(&room, draft(&["impl"], "three"))
+            .await
+            .unwrap();
+        h.sink.take();
+
+        h.finish(&room, "impl", "i3", retry(true)).await;
+        let one = h.message(&room, 1).await;
+        let two = h.message(&room, 2).await;
+        let impl_row = h.store.member(&impl_id).await.unwrap().unwrap();
+        assert_eq!(
+            h.sink.take(),
+            [
+                UiEvent::MessageAppended(MessageView::from_message(
+                    &one,
+                    vec![reviewer, impl_id.clone()]
+                )),
+                UiEvent::MessageAppended(MessageView::from_message(&two, vec![impl_id])),
+                // Message 3 is still pending.
+                UiEvent::MemberChanged(MemberView::from_member(&impl_row, 1)),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_room_refuses_the_name_of_a_closed_room() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let mut writer = h.stop().await;
+        writer
+            .set_room_state(&room.id, RoomState::Closed)
+            .await
+            .unwrap();
+        h.restart_with(writer);
+        let error = h
+            .hub
+            .create_room(h.spec("Billing", &["impl"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(h.store.rooms().await.unwrap().len(), 1);
+    }
+
+    /// A second connection to the database of the hub, for the tests that
+    /// make a write of the hub fail.
+    async fn second_connection(h: &Harness) -> sqlx::SqliteConnection {
+        use sqlx::ConnectOptions;
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(h.dir.path().join(DATABASE_FILE))
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    /// Makes each write of the hub to `table` fail inside its transaction,
+    /// after the reads of the command. `None` removes the fault.
+    async fn fault(conn: &mut sqlx::SqliteConnection, table: Option<&str>) {
+        let sql = match table {
+            Some("messages") => {
+                "CREATE TRIGGER test_fault BEFORE INSERT ON messages \
+                                 BEGIN SELECT RAISE(ABORT, 'test fault'); END"
+            }
+            Some(_) => {
+                "CREATE TRIGGER test_fault BEFORE UPDATE ON deliveries \
+                        BEGIN SELECT RAISE(ABORT, 'test fault'); END"
+            }
+            None => "DROP TRIGGER test_fault",
+        };
+        sqlx::query(sql).execute(conn).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_error_in_the_write_changes_nothing_and_sends_nothing() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        h.sink.take();
+        h.link.take();
+        let mut conn = second_connection(&h).await;
+
+        // The insert of the message fails after `next_seq` moved in the same
+        // transaction.
+        fault(&mut conn, Some("messages")).await;
+        let error = h
+            .human_post(&room, draft(&["impl"], "two"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Store(_)), "{error:?}");
+        fault(&mut conn, None).await;
+        // The claim fails in its update.
+        fault(&mut conn, Some("deliveries")).await;
+        let error = h
+            .hub
+            .claim_deliveries(h.id(&room, "impl").await, InputId::from("i1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Store(_)), "{error:?}");
+        fault(&mut conn, None).await;
+        assert!(h.sink.take().is_empty());
+        assert!(h.link.take().is_empty());
+        assert_eq!(
+            h.deliveries(&room, 1).await["impl"].state,
+            DeliveryState::Pending
+        );
+
+        // No gap in `seq`, and the counts are correct.
+        assert_eq!(
+            h.human_post(&room, draft(&["impl"], "two"))
+                .await
+                .unwrap()
+                .seq,
+            2
+        );
+        assert_eq!(h.take_member_changes(), [("impl".into(), 2)]);
+        let batch = h.claim(&room, "impl", "i2").await.unwrap();
+        assert_eq!(
+            batch.items.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        // The finish fails in its update: the deliveries stay `in_turn`.
+        fault(&mut conn, Some("deliveries")).await;
+        h.sink.take();
+        h.link.take();
+        let error = h
+            .hub
+            .finish_inputs(
+                h.id(&room, "impl").await,
+                vec![InputId::from("i2")],
+                None,
+                retry(true),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Store(_)), "{error:?}");
+        fault(&mut conn, None).await;
+        assert!(h.sink.take().is_empty());
+        assert!(h.link.take().is_empty());
+        let one = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!((one.state, one.attempts), (DeliveryState::InTurn, 0));
+        h.finish(&room, "impl", "i2", retry(true)).await;
+        let one = &h.deliveries(&room, 1).await["impl"];
+        assert_eq!((one.state, one.attempts), (DeliveryState::Pending, 1));
     }
 }
