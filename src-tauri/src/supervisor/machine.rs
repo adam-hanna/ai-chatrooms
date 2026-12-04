@@ -1209,6 +1209,8 @@ mod tests {
         }
         assert_eq!(run(m, Input::Shutdown), vec![Effect::ShutdownDriver]);
         assert_eq!(m.state(), MemberState::Stopped);
+        // An error is set only in the state `error`.
+        assert_eq!(m.status().error, None);
     }
 
     // ---- one test for each row of the table of design 4.2 ----
