@@ -22,7 +22,10 @@
     "bindings": "node scripts/bindings.mjs",
     "migration:new": "node scripts/new-migration.mjs",
     "bindings:check": "node scripts/bindings.mjs --check",
-    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm fmt:rust:check && pnpm lint:rust && pnpm test:rust && pnpm bindings"
+    "check": "node scripts/check.mjs",
+    "check:ci": "node scripts/check.mjs --ci",
+    "bundle": "tauri build --debug --bundles app -- --locked",
+    "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

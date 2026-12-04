@@ -1122,7 +1122,7 @@ pub trait FakeBus: Send + Sync {
 
 **Live tests.** They run the two real drivers on the subscription login with the cheapest model of `list_models` and low effort: start, one turn with a `send` to the bus, a kill of the process and a resume. One test runs the "done when" scenario of M1 with one agent of each provider.
 
-**CI** runs on each PR, on macOS: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (all sets but the live tests), the TypeScript type check, the linter and Vitest. CI has no CLI and no login.
+**CI** runs `pnpm check:ci` on each PR and each push to `develop`, on macOS and on Linux: the bindings check, the TypeScript type check, the linter, Vitest, the Rust format check, clippy and `cargo test` (all sets but the live tests). Locally, `pnpm --dir <worktree> check` runs the same sequence. `AGENTS.md`, "Commands", gives the details. CI has no CLI and no login.
 
 ## 10. PRD problems found
 

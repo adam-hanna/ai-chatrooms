@@ -32,14 +32,14 @@ The driver process model is decided (PRD 2, D11): one long-lived `codex app-serv
 
 You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`) and the Tauri prerequisites for your OS. On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Rust version is in `rust-toolchain.toml`. rustup installs it, with `rustfmt` and `clippy`, at the first cargo command. The Tauri CLI is a dev dependency.
 
-Run each task through its pnpm script, from any directory: `pnpm --dir <worktree> <script>`, where `<worktree>` is the absolute path of your worktree (`.../.worktrees/<name>`), never the main checkout. pnpm runs each script in the root of the tree, so cargo always gets the toolchain of `rust-toolchain.toml` and the scripts get their paths right. Do not call cargo directly. A direct cargo command from another directory gets the default toolchain of rustup: then the build fails with a message that names the right version.
+Run each task through its pnpm script, from any directory: `pnpm --dir <worktree> <script>`, where `<worktree>` is the absolute path of your worktree (`.../.worktrees/<name>`), never the main checkout. pnpm runs each script in the root of the tree, so cargo always gets the toolchain of `rust-toolchain.toml` and the scripts get their paths right. Do not call cargo directly. A direct cargo command from another directory gets the default toolchain of rustup. When that toolchain has another version, the build fails with a message that names the right version. When it has the same version, the build works. A direct `cargo fmt` runs no build script, so it gets no such check.
 
 | Task | Command |
 | --- | --- |
 | Install | `pnpm --dir <worktree> install` |
 | All checks before a push | `pnpm --dir <worktree> check` |
 | Run the app (dev) | `pnpm --dir <worktree> dev:app` (a free port) |
-| Build the app bundle (macOS) | `pnpm --dir <worktree> tauri build --debug --bundles app` |
+| Build the app bundle (macOS) | `pnpm --dir <worktree> bundle` |
 | Build the frontend | `pnpm --dir <worktree> build` (type check, then `vite build`) |
 | Type check | `pnpm --dir <worktree> typecheck` |
 | Lint and format check (Biome) | `pnpm --dir <worktree> lint` |
@@ -50,9 +50,16 @@ Run each task through its pnpm script, from any directory: `pnpm --dir <worktree
 | Rust lint (clippy) | `pnpm --dir <worktree> lint:rust` |
 | Rust tests | `pnpm --dir <worktree> test:rust` |
 | Write the TypeScript bindings | `pnpm --dir <worktree> bindings` |
+| Build the Rust core | `pnpm --dir <worktree> build:rust` |
 | Make a migration file | `pnpm --dir <worktree> migration:new <name>` |
 
-`check` runs the type check, the lint, the frontend tests, the Rust format check, the Rust lint, the Rust tests and `bindings`, in that order. Run it before each push, then commit each changed file, also in `src/bindings/`. CI (`.github/workflows/ci.yml`) runs the same scripts for each PR and each push to `develop`. The macOS job runs all of them and builds the app bundle. The Linux job runs all of them except the Rust format check, and builds the core and the frontend, but not the bundle. Both jobs run `pnpm bindings:check`, which fails when the bindings differ from the commit. Each cargo command in the scripts and in CI has `--locked`: commit `Cargo.lock` with each change of `Cargo.toml`. CI does not run the spike tests: some of them test the host and fail on the CI runners. The spikes keep their own commands (`spikes/README.md`).
+`check` (`scripts/check.mjs`) runs in this order:
+
+1. Generate: `bindings` writes `src/bindings/`, so that each later step reads the current files.
+2. Verify: `typecheck`, `lint`, `test`, `fmt:rust:check`, `lint:rust`, `test:rust`.
+3. Guard: it fails when a verification step changed a file that git sees.
+
+Run it before each push, then commit each changed file, also in `src/bindings/`. When `check` exits 0, the tree passes CI once you commit it. CI (`.github/workflows/ci.yml`) runs `pnpm check:ci` for each PR and each push to `develop`, on macOS and on Linux. It is the same sequence, but its first step is `bindings:check`, which fails when the bindings differ from the commit, and at the end the tree must be clean. Then the macOS job runs `bundle`, and the Linux job runs `build` and `build:rust`. Each cargo command in the scripts has `--locked`: commit `Cargo.lock` with each change of `Cargo.toml`. CI does not run the spike tests: some of them test the host and fail on the CI runners. The spikes keep their own commands (`spikes/README.md`).
 
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
 
@@ -77,7 +84,7 @@ Many branches add migrations, commands and events at the same time. These rules 
 
 - **Migrations.** Run `pnpm --dir <worktree> migration:new <name>`. It makes `src-tauri/migrations/<YYYYMMDDHHMMSS>_<name>.sql` with the UTC time as the version, so two branches cannot take the same version. Only `0001_app_meta.sql` and `0002_m1_core.sql` have short versions. Do not edit a migration after it is merged into `develop`. Before the merge, you can rename your migration to a new timestamp. The migrator also applies a migration with a version lower than the last applied one, so branches can merge out of timestamp order. A new database applies the migrations in version order: if your migration needs one that is on `develop` with a later version, rename yours to a new timestamp. Tests fail on a duplicate version, a bad file name, or a reversible migration. The other migration rules are in the module documentation of `src-tauri/src/store/mod.rs`.
 - **Commands.** `src-tauri/src/command_list.rs` is the only list of Tauri commands. `build.rs` makes the permission of each command and grants it to the main window in the generated `capabilities/commands.json`. `commands.rs` registers the handler from the same list. Each command lives in the file of its area, `src-tauri/src/commands/<area>.rs`. Follow the steps at the top of `src-tauri/src/commands.rs`. To add a command, edit `command_list.rs`, the area file and `src/core/commands.ts`. For a new area, also add its two lines `mod <area>;` and `pub use <area>::*;` to `commands.rs`. Edit nothing else. A frontend test fails when `COMMANDS` in `src/core/commands.ts` differs from the list, or when the list is not one name on each line in alphabetical order.
-- **Bindings.** Give each payload type `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`, then run `pnpm --dir <worktree> bindings`. Each type has its own file in `src/bindings/`, so two branches do not edit the same file. No central list exists. The name of each exported type must be unique in the crate; use `ts(rename = "...")` if necessary. Do not use `export_to`. A frontend test checks these rules and that `src/bindings/` holds one file for each exported type.
+- **Bindings.** Give each payload type `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`, then run `pnpm --dir <worktree> bindings`. Each type has its own file in `src/bindings/`, so two branches do not edit the same file. No central list exists. The name of each exported type must be unique in the crate. The name is `ts(rename = "...")`, else the type-level `serde(rename = "...")`, else the Rust name. Do not use `export_to`. Put the derive in the form that the header of `src/core/bindings.test.ts` gives. A frontend test checks these rules and that `src/bindings/` holds one file for each exported type.
 - **Tests.** Do not write a value that the next migration, command or event changes as a literal in a test. Derive it from its one source: `store::MIGRATOR`, `commands::COMMAND_NAMES`, the generated bindings.
 - **Events.** A frontend test fails when `EVENTS` in `src/core/events.ts` differs from the constants in `src-tauri/src/events.rs`.
 - **Lists.** In `command_list.rs`, `COMMANDS` and `EVENTS`, keep one entry on each line, in alphabetical order. Then git can merge two additions in most cases.
@@ -88,7 +95,7 @@ Many branches add migrations, commands and events at the same time. These rules 
 - Do not use `unwrap`, `expect` or `panic!` outside tests. Clippy denies them. Return `ai_chatrooms::Error`. A Tauri command returns `CommandError`.
 - Do not use the `sqlx::query!` macros. They need a database at build time. Use `sqlx::query` and `sqlx::query_as`.
 - `src-tauri/capabilities/main.json` holds the permissions that are not app commands. Grant only what the UI uses. A test fails when it grants an app command.
-- The bundle uses a strict content security policy with no inline styles. A dev run uses `devCsp`, which permits inline styles for Vite. A UI library that adds a `<style>` element thus works in a dev run and fails in the bundle. Test each new UI dependency with `pnpm --dir <worktree> tauri build --debug --bundles app`.
+- The bundle uses a strict content security policy with no inline styles. A dev run uses `devCsp`, which permits inline styles for Vite. A UI library that adds a `<style>` element thus works in a dev run and fails in the bundle. Test each new UI dependency with `pnpm --dir <worktree> bundle`.
 - A startup step that waits for something outside the core must have its own time limit. Commands wait until the startup ends.
 - The product name is in one place: `productName` in `src-tauri/tauri.conf.json`. The window title and the UI read it from there.
 

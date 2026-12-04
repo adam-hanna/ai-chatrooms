@@ -1,5 +1,5 @@
 // Writes src/bindings/ from the Rust types: `pnpm --dir <worktree> bindings`.
-// With `--check`, it then fails when the files differ from the git index (CI).
+// With `--check`, it then fails when the files differ from the commit (CI).
 //
 // This script is the only way to write src/bindings/. It does not depend on the
 // current directory or on variables in your shell:
@@ -23,6 +23,10 @@ const check = process.argv.includes("--check");
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { cwd: root, stdio: "inherit", ...options });
+  if (result.error) {
+    // For example, cargo is not on the PATH.
+    console.error(`bindings: cannot run ${command}: ${result.error.message}`);
+  }
   if (result.status !== 0) {
     process.exit(result.status ?? 1);
   }

@@ -23,8 +23,10 @@ env:
 # The Rust toolchain comes from rust-toolchain.toml. `rustup toolchain install`
 # with no argument installs the toolchain and the components in that file.
 #
-# Each check runs through its pnpm script, the same command that AGENTS.md
-# gives to developers. pnpm runs a script in the root of the tree.
+# Both jobs run `pnpm check:ci`: the same sequence as `pnpm check` on a
+# developer machine (scripts/check.mjs). It writes the bindings and compares
+# them with the commit, then runs each verification on that tree, then fails
+# when a step changed the tree. pnpm runs a script in the root of the tree.
 #
 # CI does not run the M0 spikes. Some spike tests test the host: the Finder
 # spike (#33) fails on Linux, and the process cleanup spike (#18) fails on the
@@ -53,27 +55,14 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: TypeScript type check
-        run: pnpm typecheck
-      - name: Lint and format check (Biome)
-        run: pnpm lint
-      - name: Frontend tests (Vitest)
-        run: pnpm test
-
-      - name: Rust format check
-        run: pnpm fmt:rust:check
-      - name: Rust lint (clippy)
-        run: pnpm lint:rust
-      - name: Rust tests
-        run: pnpm test:rust
-      - name: Check that the committed bindings equal the Rust types
-        run: pnpm bindings:check
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
 
       - name: Build the app bundle
-        run: pnpm tauri build --debug --bundles app -- --locked
+        run: pnpm bundle
 
   linux:
-    name: Linux (build, test and frontend checks)
+    name: Linux (all checks and builds)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,20 +97,10 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: TypeScript type check
-        run: pnpm typecheck
-      - name: Lint and format check (Biome)
-        run: pnpm lint
-      - name: Frontend tests (Vitest)
-        run: pnpm test
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
       - name: Frontend build
         run: pnpm build
-
-      - name: Rust lint (clippy)
-        run: pnpm lint:rust
-      - name: Rust tests
-        run: pnpm test:rust
-      - name: Check that the committed bindings equal the Rust types
-        run: pnpm bindings:check
-      - name: cargo build
-        run: cargo build --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust build
+        run: pnpm build:rust
