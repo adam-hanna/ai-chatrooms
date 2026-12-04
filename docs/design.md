@@ -896,8 +896,11 @@ The driver gives the graceful step its best chance: the Codex driver closes stdi
 
 - `axum` with the Streamable HTTP server of `rmcp`, on `127.0.0.1` and a random port. The server name is `room`.
 - The URL of a member is `http://127.0.0.1:<port>/mcp/<token>`. The token is 32 random bytes as 64 hex characters.
-- An axum layer reads the token from the path, resolves it, and puts the `MemberRef` in the request extensions. An unknown token gets `404` with an empty body. No CORS header. No tool has a sender parameter: `from` is always the member of the token.
-- The server answers each call with one JSON response. `send`, `members` and `read_log` do not wait (PRD 9).
+- An axum layer reads the token from the path, resolves it, and puts the `MemberRef` in the request extensions. An unknown or revoked token, and each other path, gets `404` with an empty body. No CORS header. No tool has a sender parameter: `from` is always the member of the token.
+- After the token, the layer refuses a browser with `403` and an empty body: a `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding), or any `Origin` header (each web page sends one; the CLIs send none). The `rmcp` configuration repeats the two checks (`allowed_hosts` with the port, `enforce_origin_validation`).
+- The layer gives `rmcp` a new request with the path `/mcp`, so that `rmcp` and the tools never see the token. The tool handler reads the `MemberRef` from the extensions of the HTTP request (`http::request::Parts`). Issue #65 confirmed this with `rmcp` 3.12.1 (section 10).
+- `rmcp` runs stateless (`legacy_session_mode: false`, `json_response: true`, `NeverSessionManager`): no MCP session, and one JSON response for each call. Thus no session expires while an agent is idle, and no session stays after its token is revoked. A `GET` gets `405`. A body over `MAX_REQUEST_BYTES` (256 KiB) gets `413`.
+- `send`, `members` and `read_log` do not wait (PRD 9). A tool waits at most `ANSWER_LIMIT` (10 s) for the hub or the store, then gives a tool error ("Answers in time" below). The CLIs end a silent call after 60 s.
 
 ```rust
 pub struct MemberRef { pub member: MemberId, pub room: RoomId }
@@ -918,6 +921,11 @@ impl BusServer {
     pub async fn stop(&self);
     /// The tool logic with no HTTP. Tests and FakeDriver use it.
     pub async fn call(&self, member: &MemberRef, tool: &str, args: serde_json::Value) -> ToolOutcome;
+    /// The member of a URL that this server issued and did not revoke. A fake bus finds
+    /// the caller of `call` with it (#75).
+    pub fn resolve(&self, url: &BusUrl) -> Option<MemberRef>;
+    pub fn local_addr(&self) -> SocketAddr;   // always 127.0.0.1
+    pub fn is_running(&self) -> bool;         // false after `stop`
 }
 impl BusEndpoints for BusServer {}
 pub type ToolOutcome = Result<serde_json::Value, ToolError>;
@@ -926,7 +934,17 @@ pub enum BusError { Bind(io::Error), Serve(String), NotImplemented(&'static str)
 pub const SERVER_NAME: &str = "room";
 ```
 
-**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, in a map from hash to `MemberRef`. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+**Tokens live in memory.** The supervisor calls `issue` before each `start` and each `resume`, so each process start has a new token. `TokenTable` keeps only the SHA-256 hash of each token, with its `MemberRef`, one entry for each member. A lookup compares the hash of the request token with each entry in constant time. `Debug` shows only the count. `stop` and a drop of the server revoke each token. A token is thus valid only while the core runs and the member is active. An agent process that outlives a crashed core holds a dead token and gets `404`. `members.token_hash` stays in the schema for the deferred external members (section 10, item 5).
+
+**Answers in time.** These tool errors add to the texts of section 5.3:
+
+| Case | Text for the agent |
+| --- | --- |
+| The hub does not answer `send` in `ANSWER_LIMIT`. The hub can still commit the message. | `the room did not answer in time; call read_log to see if the message is stored before you send it again` |
+| The store does not answer a read in `ANSWER_LIMIT` | `the room did not answer in time; try one more time` |
+| The store refuses a read | `the room cannot read the log now; try one more time` |
+| A caller that is removed, or not in the room of its token, calls `members` or `read_log` | The text of `HubError::MemberNotFound` |
+| A tool name that the server does not have | `unknown tool "route"; the tools are: send, members, read_log` |
 
 ### 5.2 Tools in M1
 
@@ -938,14 +956,20 @@ pub const SERVER_NAME: &str = "room";
 { "type": "object", "required": ["to", "body"], "additionalProperties": false,
   "properties": {
     "to":       { "type": "array", "items": { "type": "string" },
-                  "description": "Member names. An empty list gives nobody a turn." },
-    "body":     { "type": "string", "minLength": 1, "description": "Markdown. At most 32 KB." },
+                  "description": "Member names. An empty list gives nobody a turn. The human reads the room and gets no turn." },
+    "body":     { "type": "string", "minLength": 1,
+                  "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed: remove ANSI colour codes from terminal output." },
     "kind":     { "type": "string", "enum": ["message", "task", "result", "question", "fyi"],
                   "default": "message" },
     "reply_to": { "type": "integer", "minimum": 1, "description": "The seq of the message that this answers." } } }
 ```
 
-Result: `{"seq": 42, "delivered_to": ["reviewer"]}`. `delivered_to` is empty for `fyi` and for an empty `to`. A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
+Result: `{"seq": 42, "delivered_to": ["reviewer"], "to_human": false}`.
+
+- `delivered_to` names the agents that get a turn. It is empty for `fyi`, for an empty `to`, and for a `to` with only the human.
+- `to_human` is `true` when `to` names the human. The human gets no delivery and no turn, and is never in `delivered_to`, but sees the message in the timeline. Thus `{"delivered_to": [], "to_human": true}` means "the human got it". The tool description of `send` says: "`delivered_to` names the agents that get a turn. `to_human` is true when the human got the message: the human reads the room and gets no turn."
+- The hub takes `to_human` from `CheckedDraft::to_human()` (section 4.1). **Contract change for #64 and #65:** `PostReceipt` (`model/view.rs`, section 8.1) gets the field `to_human: bool` (`toHuman` in TypeScript), and the bus returns it as `to_human`. The issue that next edits `model/view.rs` adds the field.
+- A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:
 
@@ -1369,4 +1393,4 @@ The same PR corrects the PRD for each item.
 Not changed, and still open:
 
 - M1 runs all agents of a room in one working directory, because worktrees are M2. Two agents can edit one file at the same time. The M1 scenario is a review and fix loop with addressed messages, so one agent works at a time in practice.
-- The bus design relies on `rmcp` giving the tool handler access to the HTTP request extensions. The bus issue confirms this with the pinned version first. The fallback is one `rmcp` service for each member, mounted by the axum handler.
+- Closed by #65: `rmcp` 3.12.1 gives the tool handler the extensions of the HTTP request (`http::request::Parts`), so one `rmcp` service serves each member. The HTTP tests of `bus_mcp/server.rs` prove it.
