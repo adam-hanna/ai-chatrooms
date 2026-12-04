@@ -1,0 +1,517 @@
+// @vitest-environment node
+// The reducer is pure: these tests need no DOM.
+
+import { describe, expect, test } from "vitest";
+import { CoreError } from "../core/errors";
+import {
+  ACTIVITY_TEXT_LIMIT,
+  type Action,
+  initialState,
+  type ReadName,
+  reduce,
+  type UiState,
+} from "./reducer";
+import {
+  activity,
+  activityEvent,
+  appended,
+  HUMAN,
+  member,
+  memberChanged,
+  message,
+  messages,
+  provider,
+  providersChanged,
+  ROOM_ID,
+  roomChanged,
+  snapshot,
+  summary,
+} from "./testing";
+
+function run(state: UiState, ...actions: Action[]): UiState {
+  return actions.reduce(reduce, state);
+}
+
+/** The state after `list_rooms` and the snapshot of the room with `list` as its messages. */
+function loaded(list = messages(1, 3)): UiState {
+  return run(
+    initialState,
+    { type: "rooms", rooms: [summary()] },
+    { type: "snapshot", snapshot: snapshot(), messages: list },
+  );
+}
+
+function seqs(state: UiState): number[] {
+  return state.room?.messages.map((item) => item.seq) ?? [];
+}
+
+describe("core, providers and rooms", () => {
+  test("the core starts in `starting` and the action `core` sets its state", () => {
+    expect(initialState.core).toEqual({ state: "starting" });
+    const info = { name: "App", version: "1.0.0", schemaVersion: 2 };
+    expect(reduce(initialState, { type: "core", core: { state: "ready", info } }).core).toEqual({
+      state: "ready",
+      info,
+    });
+    const error = new CoreError("startup", "disk full");
+    expect(reduce(initialState, { type: "core", core: { state: "failed", error } }).core).toEqual({
+      state: "failed",
+      error,
+    });
+  });
+
+  test("core://ready sets the core ready", () => {
+    const info = { name: "App", version: "1.0.0", schemaVersion: 2 };
+    const state = reduce(initialState, {
+      type: "event",
+      event: { name: "core://ready", payload: info },
+    });
+    expect(state.core).toEqual({ state: "ready", info });
+  });
+
+  test("the providers come from the read and from providers://changed", () => {
+    const first = reduce(initialState, { type: "providers", providers: [provider("a")] });
+    expect(first.providers).toEqual([provider("a")]);
+    const second = reduce(first, { type: "event", event: providersChanged([provider("b")]) });
+    expect(second.providers).toEqual([provider("b")]);
+  });
+
+  test("list_rooms makes the first room active and marks the rooms loaded", () => {
+    const state = reduce(initialState, {
+      type: "rooms",
+      rooms: [summary(), summary({ id: "room-2" })],
+    });
+    expect(state.roomsLoaded).toBe(true);
+    expect(state.activeRoomId).toBe(ROOM_ID);
+    expect(Object.keys(state.rooms)).toEqual([ROOM_ID, "room-2"]);
+    expect(state.room).toBeNull();
+  });
+
+  test("list_rooms with no room leaves no active room", () => {
+    const state = reduce(initialState, { type: "rooms", rooms: [] });
+    expect(state.roomsLoaded).toBe(true);
+    expect(state.activeRoomId).toBeNull();
+  });
+
+  test("list_rooms again keeps the active room and its cache", () => {
+    const before = loaded();
+    const after = reduce(before, { type: "rooms", rooms: [summary({ id: "room-0" }), summary()] });
+    expect(after.activeRoomId).toBe(ROOM_ID);
+    expect(after.room).toBe(before.room);
+  });
+
+  test("room://changed replaces the summary of the room", () => {
+    const state = reduce(loaded(), {
+      type: "event",
+      event: roomChanged(summary({ state: "paused" })),
+    });
+    expect(state.rooms[ROOM_ID]?.state).toBe("paused");
+    expect(state.activeRoomId).toBe(ROOM_ID);
+  });
+
+  test("room://changed for a new room makes it active when the UI shows no room", () => {
+    const empty = reduce(initialState, { type: "rooms", rooms: [] });
+    const state = reduce(empty, { type: "event", event: roomChanged(summary()) });
+    expect(state.activeRoomId).toBe(ROOM_ID);
+    expect(state.room).toBeNull();
+  });
+
+  test("room://changed before list_rooms does not choose the active room", () => {
+    const state = reduce(initialState, { type: "event", event: roomChanged(summary()) });
+    expect(state.activeRoomId).toBeNull();
+    expect(state.rooms[ROOM_ID]).toEqual(summary());
+  });
+});
+
+describe("snapshot", () => {
+  test("a snapshot sets the room, its members and its messages", () => {
+    const state = loaded(messages(1, 3));
+    expect(state.activeRoomId).toBe(ROOM_ID);
+    expect(state.rooms[ROOM_ID]).toEqual(summary());
+    expect(state.room?.members).toEqual({ human: HUMAN, impl: member("impl") });
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.stale).toBe(false);
+    expect(state.room?.activity).toEqual({});
+  });
+
+  test("a snapshot with no list_rooms before it sets the active room (create_room)", () => {
+    const state = reduce(initialState, { type: "snapshot", snapshot: snapshot(), messages: [] });
+    expect(state.activeRoomId).toBe(ROOM_ID);
+    expect(state.room?.messages).toEqual([]);
+  });
+
+  test("a snapshot sorts the messages and removes duplicates", () => {
+    const state = loaded([message(3), message(1), message(2), message(2, { body: "new" })]);
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.messages[1]?.body).toBe("new");
+  });
+
+  test("a snapshot with a gap keeps the newest run with no gap", () => {
+    const state = loaded([message(1), message(4), message(5)]);
+    expect(seqs(state)).toEqual([4, 5]);
+    expect(state.room?.stale).toBe(false);
+  });
+
+  test("a second snapshot of the same room keeps the activity of its members", () => {
+    let state = reduce(loaded(), {
+      type: "event",
+      event: activityEvent(activity("impl", "text", { text: "hi" })),
+    });
+    state = reduce(state, { type: "snapshot", snapshot: snapshot(), messages: messages(1, 3) });
+    expect(state.room?.activity.impl?.text).toBe("hi");
+  });
+});
+
+describe("message://appended", () => {
+  test("in order, each message is appended", () => {
+    const state = run(
+      loaded(messages(1, 3)),
+      { type: "event", event: appended(message(4)) },
+      { type: "event", event: appended(message(5)) },
+    );
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5]);
+    expect(state.room?.stale).toBe(false);
+  });
+
+  test("the first message of an empty room is appended", () => {
+    const state = reduce(loaded([]), { type: "event", event: appended(message(1)) });
+    expect(seqs(state)).toEqual([1]);
+  });
+
+  test("a message after a gap sets `stale` and is not kept", () => {
+    const state = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(5)) });
+    expect(state.room?.stale).toBe(true);
+    expect(seqs(state)).toEqual([1, 2, 3]);
+  });
+
+  test("a gap in an empty room sets `stale`", () => {
+    const state = reduce(loaded([]), { type: "event", event: appended(message(2)) });
+    expect(state.room?.stale).toBe(true);
+    expect(seqs(state)).toEqual([]);
+  });
+
+  test("an event for a seq that exists replaces that message", () => {
+    const failed = message(2, { failedFor: ["impl"] });
+    const state = reduce(loaded(messages(1, 3)), { type: "event", event: appended(failed) });
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.messages[1]).toEqual(failed);
+  });
+
+  test("a duplicate event changes nothing", () => {
+    const before = loaded(messages(1, 3));
+    const after = run(
+      before,
+      { type: "event", event: appended(message(3)) },
+      { type: "event", event: appended(message(3)) },
+    );
+    expect(after.room?.messages).toEqual(before.room?.messages);
+  });
+
+  test("an event older than the cache is ignored", () => {
+    const before = loaded(messages(5, 6));
+    const after = reduce(before, { type: "event", event: appended(message(2)) });
+    expect(after).toBe(before);
+  });
+
+  test("events out of order: the gap sets `stale`, the later event in order is appended", () => {
+    const state = run(
+      loaded(messages(1, 3)),
+      { type: "event", event: appended(message(5)) },
+      { type: "event", event: appended(message(4)) },
+    );
+    expect(seqs(state)).toEqual([1, 2, 3, 4]);
+    expect(state.room?.stale).toBe(true);
+  });
+
+  test("a message of another room is ignored", () => {
+    const before = loaded();
+    const after = reduce(before, {
+      type: "event",
+      event: appended(message(4, { roomId: "room-2" })),
+    });
+    expect(after).toBe(before);
+  });
+});
+
+describe("merge of a read after a gap", () => {
+  test("the merge clears `stale` and gives a list with no gap and no duplicate", () => {
+    const stale = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(6)) });
+    expect(stale.room?.stale).toBe(true);
+    const state = reduce(stale, { type: "messages", roomId: ROOM_ID, messages: messages(3, 6) });
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.room?.stale).toBe(false);
+  });
+
+  test("the read replaces a cached message with the same seq", () => {
+    const stale = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(5)) });
+    const newer = message(3, { failedFor: ["impl"] });
+    const state = reduce(stale, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: [newer, message(4), message(5)],
+    });
+    expect(state.room?.messages[2]).toEqual(newer);
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  test("a read that still has a gap keeps `stale` and the list with no gap", () => {
+    const stale = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(9)) });
+    const state = reduce(stale, {
+      type: "messages",
+      roomId: ROOM_ID,
+      messages: [message(4), message(5), message(9)],
+    });
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5]);
+    expect(state.room?.stale).toBe(true);
+  });
+
+  test("an empty read clears `stale`", () => {
+    const stale = reduce(loaded(messages(1, 3)), { type: "event", event: appended(message(5)) });
+    const state = reduce(stale, { type: "messages", roomId: ROOM_ID, messages: [] });
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.stale).toBe(false);
+  });
+
+  test("a read into an empty cache", () => {
+    const stale = reduce(loaded([]), { type: "event", event: appended(message(3)) });
+    const state = reduce(stale, { type: "messages", roomId: ROOM_ID, messages: messages(1, 3) });
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.stale).toBe(false);
+  });
+
+  test("a read of another room or with no room changes nothing", () => {
+    const before = loaded();
+    expect(reduce(before, { type: "messages", roomId: "room-2", messages: messages(4, 5) })).toBe(
+      before,
+    );
+    expect(
+      reduce(initialState, { type: "messages", roomId: ROOM_ID, messages: messages(1, 2) }),
+    ).toBe(initialState);
+  });
+
+  test("a held event after the read is merged with no duplicate", () => {
+    const stale = reduce(loaded(messages(1, 2)), { type: "event", event: appended(message(4)) });
+    const state = run(
+      stale,
+      { type: "messages", roomId: ROOM_ID, messages: messages(3, 5) },
+      { type: "event", event: appended(message(4)) },
+      { type: "event", event: appended(message(5)) },
+      { type: "event", event: appended(message(6)) },
+    );
+    expect(seqs(state)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.room?.stale).toBe(false);
+  });
+});
+
+describe("member://changed", () => {
+  test("replaces the member", () => {
+    const changed = member("impl", { state: "running", pendingDeliveries: 2 });
+    const state = reduce(loaded(), { type: "event", event: memberChanged(changed) });
+    expect(state.room?.members.impl).toEqual(changed);
+    expect(state.room?.members.human).toEqual(HUMAN);
+  });
+
+  test("adds a member that the cache does not have, after the others", () => {
+    const state = reduce(loaded(), { type: "event", event: memberChanged(member("rev")) });
+    expect(Object.keys(state.room?.members ?? {})).toEqual(["human", "impl", "rev"]);
+  });
+
+  test("a member of another room is ignored", () => {
+    const before = loaded();
+    const after = reduce(before, {
+      type: "event",
+      event: memberChanged(member("x", { roomId: "room-2" })),
+    });
+    expect(after).toBe(before);
+  });
+});
+
+describe("member://activity", () => {
+  test("text is appended and updates only that member", () => {
+    let state = loaded();
+    state = run(
+      state,
+      { type: "event", event: activityEvent(activity("impl", "turn_started")) },
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "Hello" })) },
+      { type: "event", event: activityEvent(activity("impl", "text", { text: " world" })) },
+    );
+    expect(state.room?.activity).toEqual({
+      impl: { turnId: "turn-1", text: "Hello world", tool: null },
+    });
+    expect(state.room?.members).toEqual(loaded().room?.members);
+  });
+
+  test("turn_started clears the text and the tool of that member only", () => {
+    const state = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "old" })) },
+      { type: "event", event: activityEvent(activity("impl", "tool_call", { tool: "send" })) },
+      {
+        type: "event",
+        event: activityEvent(activity("rev", "text", { text: "other", turnId: "turn-9" })),
+      },
+      {
+        type: "event",
+        event: activityEvent(activity("impl", "turn_started", { turnId: "turn-2" })),
+      },
+    );
+    expect(state.room?.activity.impl).toEqual({ turnId: "turn-2", text: "", tool: null });
+    expect(state.room?.activity.rev).toEqual({ turnId: "turn-9", text: "other", tool: null });
+  });
+
+  test("a tool call sets the tool, and its result and the end of the turn clear it", () => {
+    const called = run(loaded(), {
+      type: "event",
+      event: activityEvent(activity("impl", "tool_call", { tool: "mcp__room__send" })),
+    });
+    expect(called.room?.activity.impl?.tool).toBe("mcp__room__send");
+    const result = reduce(called, {
+      type: "event",
+      event: activityEvent(activity("impl", "tool_result", { tool: "mcp__room__send", ok: true })),
+    });
+    expect(result.room?.activity.impl?.tool).toBeNull();
+    const ended = run(
+      called,
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "done" })) },
+      {
+        type: "event",
+        event: activityEvent(activity("impl", "turn_completed", { stop: "completed" })),
+      },
+    );
+    expect(ended.room?.activity.impl).toEqual({ turnId: "turn-1", text: "done", tool: null });
+  });
+
+  test("an error adds its text on a new line", () => {
+    const state = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "work" })) },
+      { type: "event", event: activityEvent(activity("impl", "error", { text: "rate limit" })) },
+    );
+    expect(state.room?.activity.impl?.text).toBe("work\nrate limit");
+  });
+
+  test("an event of a new turn with no turn_started starts the text again", () => {
+    const state = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "old" })) },
+      {
+        type: "event",
+        event: activityEvent(activity("impl", "text", { text: "new", turnId: "turn-2" })),
+      },
+    );
+    expect(state.room?.activity.impl).toEqual({ turnId: "turn-2", text: "new", tool: null });
+  });
+
+  test("the text keeps only the newest characters", () => {
+    const long = "a".repeat(ACTIVITY_TEXT_LIMIT);
+    const state = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "text", { text: long })) },
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "END" })) },
+    );
+    const text = state.room?.activity.impl?.text ?? "";
+    expect(text.length).toBe(ACTIVITY_TEXT_LIMIT);
+    expect(text.endsWith("END")).toBe(true);
+  });
+
+  test("activity of another room is ignored", () => {
+    const before = loaded();
+    const after = reduce(before, {
+      type: "event",
+      event: activityEvent(activity("impl", "text", { text: "x", roomId: "room-2" })),
+    });
+    expect(after).toBe(before);
+  });
+});
+
+describe("events before the first snapshot (listen first, then read)", () => {
+  test("room events with no snapshot change nothing in the room, and the snapshot then applies", () => {
+    let state = reduce(initialState, { type: "rooms", rooms: [summary()] });
+    const before = state;
+    state = run(
+      state,
+      { type: "event", event: appended(message(1)) },
+      { type: "event", event: memberChanged(member("impl", { state: "running" })) },
+      { type: "event", event: activityEvent(activity("impl", "text", { text: "x" })) },
+    );
+    expect(state).toBe(before);
+    state = reduce(state, { type: "snapshot", snapshot: snapshot(), messages: messages(1, 1) });
+    expect(seqs(state)).toEqual([1]);
+  });
+
+  test("the events held during the read apply after the snapshot and win", () => {
+    const state = run(
+      reduce(initialState, { type: "rooms", rooms: [summary()] }),
+      { type: "snapshot", snapshot: snapshot(), messages: messages(1, 2) },
+      // Held by the hook during the read, given after the snapshot:
+      { type: "event", event: appended(message(2)) },
+      { type: "event", event: appended(message(3)) },
+      { type: "event", event: memberChanged(member("impl", { state: "running" })) },
+    );
+    expect(seqs(state)).toEqual([1, 2, 3]);
+    expect(state.room?.members.impl?.state).toBe("running");
+  });
+
+  test("providers and room events before the first read are kept", () => {
+    const state = run(
+      initialState,
+      { type: "event", event: providersChanged([provider("a")]) },
+      { type: "event", event: roomChanged(summary()) },
+    );
+    expect(state.providers).toEqual([provider("a")]);
+    expect(state.rooms[ROOM_ID]).toEqual(summary());
+  });
+});
+
+describe("errors of the reads", () => {
+  const error = new CoreError("unavailable", "the hub stopped");
+
+  const successes: [ReadName, Action][] = [
+    ["providers", { type: "providers", providers: [] }],
+    ["rooms", { type: "rooms", rooms: [] }],
+    ["room", { type: "snapshot", snapshot: snapshot(), messages: [] }],
+  ];
+  test.each(successes)(
+    "a failed %s read keeps its error until the read succeeds",
+    (read, success) => {
+      const failed = reduce(initialState, { type: "readFailed", read, error });
+      expect(failed.readErrors[read]).toBe(error);
+      expect(reduce(failed, success).readErrors[read]).toBeNull();
+    },
+  );
+
+  test("a failed messages read keeps `stale`, and a merge clears both", () => {
+    const stale = reduce(loaded(messages(1, 2)), { type: "event", event: appended(message(4)) });
+    const failed = reduce(stale, { type: "readFailed", read: "messages", error });
+    expect(failed.readErrors.messages).toBe(error);
+    expect(failed.room?.stale).toBe(true);
+    const merged = reduce(failed, { type: "messages", roomId: ROOM_ID, messages: messages(3, 4) });
+    expect(merged.readErrors.messages).toBeNull();
+    expect(merged.room?.stale).toBe(false);
+  });
+
+  test("a new read clears the last error of that read only", () => {
+    const failed = run(
+      initialState,
+      { type: "readFailed", read: "rooms", error },
+      { type: "readFailed", read: "providers", error },
+    );
+    const reading = reduce(failed, { type: "reading", read: "rooms" });
+    expect(reading.readErrors.rooms).toBeNull();
+    expect(reading.readErrors.providers).toBe(error);
+  });
+});
+
+test("the reducer does not change its input", () => {
+  const before = loaded();
+  const copy = structuredClone(before);
+  run(
+    before,
+    { type: "event", event: appended(message(4)) },
+    { type: "event", event: appended(message(9)) },
+    { type: "event", event: memberChanged(member("impl", { state: "error" })) },
+    { type: "event", event: activityEvent(activity("impl", "text", { text: "x" })) },
+    { type: "messages", roomId: ROOM_ID, messages: messages(1, 9) },
+  );
+  expect(before).toEqual(copy);
+});

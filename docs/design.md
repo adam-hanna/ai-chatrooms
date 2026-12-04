@@ -1175,10 +1175,12 @@ impl RecordingSink { pub fn new() -> Self; pub fn events(&self) -> Vec<UiEvent>;
 The UI holds no source of truth. It keeps a cache that a pure reducer builds from snapshots and events (`src/state/reducer.ts`, tested with Vitest and no DOM). Nothing goes into `localStorage`.
 
 ```ts
+type ReadName = "providers" | "rooms" | "room" | "messages";
 type UiState = {
   core: { state: "starting" } | { state: "ready"; info: AppInfo } | { state: "failed"; error: CoreError };
   providers: ProviderStatus[];
   rooms: Record<string, RoomSummary>;
+  roomsLoaded: boolean;                      // the first list_rooms result arrived
   activeRoomId: string | null;
   room: null | {
     members: Record<string, MemberView>;
@@ -1186,20 +1188,25 @@ type UiState = {
     activity: Record<string, { turnId: string | null; text: string; tool: string | null }>;
     stale: boolean;                          // a gap was seen: read again
   };
+  readErrors: Record<ReadName, CoreError | null>;  // the last error of each read
 };
 type Action =
   | { type: "snapshot"; snapshot: RoomSnapshot; messages: MessageView[] }
   | { type: "event"; event: CoreEvent }      // one of the six events
   | { type: "rooms"; rooms: RoomSummary[] } | { type: "providers"; providers: ProviderStatus[] }
-  | { type: "core"; core: UiState["core"] };
+  | { type: "core"; core: UiState["core"] }
+  | { type: "messages"; roomId: string; messages: MessageView[] }   // the merge of a read after a gap
+  | { type: "reading"; read: ReadName } | { type: "readFailed"; read: ReadName; error: CoreError };
 ```
 
 Rules of the reducer:
 
 - Listen first, then read the snapshot (the scaffold rule). An event for a `seq` that the cache has replaces that message.
-- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale`. The store hook then calls `read_messages` with `afterSeq` and merges. Thus a lost event costs one read.
+- While a read runs, the hook (`src/state/useCore.ts`) holds back the events of the part of the state that the read returns (providers, rooms, or the active room). After the read result, it gives them to the reducer in order. Each event carries a full value, so this order always ends on the newest value. An event for a room part that arrives before the first snapshot changes nothing in the room: the read that follows it returns that change.
+- A `message://appended` with `seq` greater than the last `seq` plus one sets `stale` and is not kept. The store hook then calls `read_messages` with `afterSeq` and merges (`messages`). It reads again while a read returns 200 messages. Thus a lost event costs one read.
 - `member://changed` replaces the member. The UI computes no state of its own.
-- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form.
+- M1 shows one room: the first room of `list_rooms`. With no room it shows the setup form. A `room://changed` for a new room, when the UI shows no room, makes that room active.
+- A read that fails sets its entry in `readErrors`. The UI shows the error with a control that reads again. An action of the user (`create_room`, `post_message`, `retry_member`, `list_providers` with `refresh`) rejects with a `CoreError`, and the control that sent it shows the message.
 
 ## 9. Testing plan
 
