@@ -18,9 +18,11 @@
 //! yet.
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use tracing::subscriber::DefaultGuard;
+use tracing::Dispatch;
+use tracing::dispatcher::DefaultGuard;
+use tracing::subscriber::NoSubscriber;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_FILTER: &str = "info";
@@ -40,6 +42,7 @@ pub fn init() {
 /// The log lines of one test, in memory. Drop it to stop the capture.
 pub struct LogCapture {
     buffer: Arc<Mutex<Vec<u8>>>,
+    dispatch: Dispatch,
     _guard: DefaultGuard,
 }
 
@@ -48,6 +51,16 @@ impl LogCapture {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.buffer.lock().unwrap_or_else(PoisonError::into_inner))
             .into_owned()
+    }
+
+    /// The dispatcher of this capture. Give it to work that runs on other
+    /// threads, for example a future on a multi-thread runtime:
+    /// `future.with_subscriber(logs.dispatch())` (trait
+    /// `tracing::instrument::WithSubscriber`), or
+    /// `tracing::dispatcher::with_default(&logs.dispatch(), || ...)` in a
+    /// thread. The lines go to the same buffer.
+    pub fn dispatch(&self) -> Dispatch {
+        self.dispatch.clone()
     }
 }
 
@@ -68,14 +81,51 @@ impl io::Write for BufferWriter {
     }
 }
 
+/// A dispatcher that lives as long as the process and wants no event. See
+/// [`capture`] for the reason.
+static KEEPER: OnceLock<Dispatch> = OnceLock::new();
+
 /// Captures each log line at `level` or more severe, of the current thread,
 /// until the returned value is dropped. Tests use it to check that no secret
 /// (a token, a bus URL, a value of the environment, a message body) is logged.
 ///
-/// The capture is for the current thread only. Use it in a test on the
-/// current-thread runtime (the default of `#[tokio::test]`), where each
-/// spawned task runs on the same thread.
+/// # Guarantee
+///
+/// While the capture lives, it gets each event at `level` or more severe that
+/// the current thread emits, also when other tests log from the same call
+/// sites on other threads at the same time, with or without a capture of
+/// their own. Thus a test can assert that the capture is not empty, and a
+/// "nothing is logged" test cannot pass because the capture missed the line.
+///
+/// How: `tracing-core` 0.1 caches the interest of each call site. While at
+/// most one dispatcher is registered, it computes the interest of a new call
+/// site from the dispatcher of the thread that reaches the call site first.
+/// That is often a test thread with no subscriber, so the call site becomes
+/// `never` for each thread, and the same path can set the global maximum
+/// level from that thread. The first call of `capture` thus registers one
+/// more dispatcher, [`NoSubscriber`], and keeps it for the life of the
+/// process. With two dispatchers registered, `tracing-core` computes the
+/// interest of each call site from all live dispatchers, under its lock, and
+/// a call site that a capture wants is `sometimes`. `NoSubscriber` gives no
+/// level hint, so the global maximum level stays `TRACE`. Each capture also
+/// computes the interest of each call site again when it starts, which
+/// repairs a call site that was cached as `never` before.
+///
+/// # Limits
+///
+/// - The capture is for the current thread. On the current-thread runtime
+///   (the default of `#[tokio::test]`) each spawned task runs on that thread.
+///   On a multi-thread runtime, or in a new thread, give [`LogCapture::dispatch`]
+///   to the work, or it is not captured. A task that the work spawns needs the
+///   dispatcher too.
+/// - Only the first call of `capture` in a process registers the second
+///   dispatcher. A call site that another thread reaches for the first time
+///   at the same moment as that registration can still be cached as `never`.
+///   The next `capture` repairs it.
+/// - After the first capture, each disabled log call site costs one
+///   `enabled` check. Use `capture` only in tests.
 pub fn capture(level: tracing::Level) -> LogCapture {
+    KEEPER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let writer = Arc::clone(&buffer);
     let subscriber = tracing_subscriber::fmt()
@@ -83,14 +133,27 @@ pub fn capture(level: tracing::Level) -> LogCapture {
         .with_ansi(false)
         .with_writer(move || BufferWriter(Arc::clone(&writer)))
         .finish();
+    // `Dispatch::new` registers the dispatcher, which computes the interest
+    // of each call site again.
+    let dispatch = Dispatch::new(subscriber);
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    // One more time, for a call site that a different thread registered while
+    // the keeper was registered (see "Limits").
+    tracing::callsite::rebuild_interest_cache();
     LogCapture {
         buffer,
-        _guard: tracing::subscriber::set_default(subscriber),
+        dispatch,
+        _guard: guard,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use tracing::instrument::WithSubscriber;
+
     use super::*;
 
     #[tokio::test]
@@ -107,5 +170,110 @@ mod tests {
         assert!(!text.contains("hidden line"), "{text}");
         drop(logs);
         tracing::info!("after the capture");
+    }
+
+    /// Makes one function for each name. Each function has its own `debug!`
+    /// call site, so each round of the hammer test races on a call site that
+    /// no thread used before.
+    macro_rules! call_sites {
+        ($($name:ident),* $(,)?) => {
+            $(fn $name(thread: usize, round: usize) {
+                tracing::debug!(thread, round, "hammer line");
+            })*
+            const SITES: &[fn(usize, usize)] = &[$($name),*];
+        };
+    }
+
+    call_sites!(
+        s00, s01, s02, s03, s04, s05, s06, s07, s08, s09, s10, s11, s12, s13, s14, s15, s16, s17,
+        s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28, s29, s30, s31, s32, s33, s34, s35,
+        s36, s37, s38, s39, s40, s41, s42, s43, s44, s45, s46, s47, s48, s49, s50, s51, s52, s53,
+        s54, s55, s56, s57, s58, s59, s60, s61, s62, s63,
+    );
+
+    /// Many threads reach new call sites at the same moment, one with a
+    /// capture and the others with none. The capture gets each of its lines.
+    /// Without the keeper of `capture`, this test fails.
+    #[test]
+    fn a_capture_misses_no_line_while_other_threads_log_with_no_capture() {
+        const THREADS: usize = 12;
+        const REPEATS: usize = 50;
+        // The first capture of the process registers the keeper. The
+        // guarantee starts after it (see "Limits" of `capture`).
+        drop(capture(tracing::Level::DEBUG));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|thread_index| {
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut misses = Vec::new();
+                    for (round, site) in SITES.iter().enumerate() {
+                        // One thread of each round has a capture: the race
+                        // of `tracing-core` occurs only while one capture is
+                        // the only dispatcher. The thread changes from round
+                        // to round.
+                        let captured = thread_index == round % THREADS;
+                        let logs = captured.then(|| capture(tracing::Level::DEBUG));
+                        barrier.wait();
+                        for _ in 0..REPEATS {
+                            site(thread_index, round);
+                        }
+                        if let Some(logs) = logs {
+                            let lines = logs.text().matches("hammer line").count();
+                            if lines != REPEATS {
+                                misses.push(format!("round {round}: {lines} lines"));
+                            }
+                        }
+                        barrier.wait();
+                    }
+                    misses
+                })
+            })
+            .collect();
+        let misses: Vec<String> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        assert!(misses.is_empty(), "{misses:?}");
+    }
+
+    /// A capture holds only the lines of its own thread.
+    #[test]
+    fn a_capture_holds_no_line_of_another_thread() {
+        let logs = capture(tracing::Level::DEBUG);
+        thread::spawn(|| tracing::debug!("line of another thread"))
+            .join()
+            .unwrap();
+        tracing::debug!("line of this thread");
+        let text = logs.text();
+        assert!(text.contains("line of this thread"), "{text}");
+        assert!(!text.contains("line of another thread"), "{text}");
+    }
+
+    /// On a multi-thread runtime, `dispatch` gives the capture to each future.
+    #[test]
+    fn dispatch_captures_futures_on_a_multi_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+        let logs = capture(tracing::Level::DEBUG);
+        runtime.block_on(async {
+            let tasks: Vec<_> = (0..32)
+                .map(|task| {
+                    tokio::spawn(
+                        async move {
+                            tokio::task::yield_now().await;
+                            tracing::debug!(task, "line of a worker");
+                        }
+                        .with_subscriber(logs.dispatch()),
+                    )
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        assert_eq!(logs.text().matches("line of a worker").count(), 32);
     }
 }
