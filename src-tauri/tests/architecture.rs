@@ -1045,7 +1045,14 @@ fn in_use_line(code: &str, at: usize) -> bool {
 /// `file`.
 fn login_shell_word_permitted(file: &str, word: &str, code: &str, at: usize) -> bool {
     match (file, word) {
-        ("lib.rs", "login_shell") => in_body_of(code, "setup", at),
+        // Only one `fn setup`: a second one (for example in a module) could
+        // give the options to a test.
+        ("lib.rs", "login_shell") => {
+            in_body_of(code, "setup", at) && FN_SETUP.find_iter(code).count() == 1
+        }
+        // The test of the guard (issue #139). Each probe there runs with a
+        // recording stand-in `SHELL`.
+        ("tests/no_login_shell.rs", "probe_login_shell") => true,
         ("cli_env/mod.rs", "login_shell") => defined_at(code, at),
         ("cli_env/mod.rs", "from_app_env") => {
             defined_at(code, at) || in_body_of(code, "login_shell", at)
@@ -1067,7 +1074,9 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for hit in LOGIN_SHELL_ENTRY.find_iter(&code) {
         let word = hit.as_str();
-        if in_test(hit.start()) || !login_shell_word_permitted(file, word, &code, hit.start()) {
+        let permitted = login_shell_word_permitted(file, word, &code, hit.start());
+        let exempt_test = file == GUARD_TEST_FILE;
+        if (in_test(hit.start()) && !exempt_test) || !permitted {
             hits.push(format!("line {}: {word}", line_at(&code, hit.start())));
         }
     }
@@ -1083,7 +1092,10 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
             ));
         }
     }
-    hits.extend(doc_test_uses(source));
+    // Only the library has doctests.
+    if !file.starts_with("tests/") {
+        hits.extend(doc_test_uses(source));
+    }
     hits
 }
 
@@ -1093,9 +1105,10 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
 /// probe function at its definition and in the body of `probe_login_shell`,
 /// each word in a `use`, and `ProbeOptions` as a type (not a literal).
 fn probe_word_permitted(file: &str, word: &str, code: &str, at: usize) -> bool {
-    // A `use` runs nothing: each call is checked where it is.
+    // A `use` runs nothing: each call is checked where it is. A rename
+    // (`as`) would hide the calls, so it is a hit.
     if in_use_line(code, at) {
-        return true;
+        return !RENAMED.is_match(&code[at..]);
     }
     match (file, word) {
         ("cli_env/mod.rs", "LoginShell") => {
@@ -1125,49 +1138,119 @@ fn is_literal(code: &str, at: usize) -> bool {
             .any(|keyword| before.ends_with(keyword))
 }
 
-/// Rule 5 in doc comments: a code block of a doc comment is a doctest, which
-/// builds the library with no `cfg(test)`. Each word of the login shell in
-/// such a block is a hit, in each file.
+/// The one `fn setup` of `lib.rs`.
+static FN_SETUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfn\s+setup\b").unwrap());
+
+/// A word that a `use` renames: `<word> as <name>`.
+static RENAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w+\s+as\b").unwrap());
+
+/// The file of the test of the guard (issue #139).
+const GUARD_TEST_FILE: &str = "tests/no_login_shell.rs";
+
+/// A `#[doc = "..."]` or `#![doc = "..."]` attribute with its text.
+static DOC_ATTRIBUTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"#!?\[\s*doc\s*=\s*"((?:[^"\\]|\\.)*)"\s*\]"#).unwrap());
+
+/// A `/** .. */` or `/*! .. */` doc comment.
+static DOC_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)/\*[*!](?:[^*/].*?)?\*/").unwrap());
+
+/// Rule 5 in documentation: rustdoc runs a code block of a doc comment as a
+/// doctest, which builds the library with no `cfg(test)`. A word of the
+/// login shell is a hit in each code block of a `///` or `//!` comment (a
+/// fence of three backticks or three tildes, or a block indented by four
+/// spaces after an empty line), and in each `/** */` or `/*! */` comment and
+/// each `doc` attribute, where no code block is parsed.
 fn doc_test_uses(source: &str) -> Vec<String> {
     let mut hits = Vec::new();
-    let mut in_block = false;
+    let mut add = |line: usize, text: &str| {
+        for hit in LOGIN_SHELL_ENTRY
+            .find_iter(text)
+            .chain(LOGIN_SHELL_PROBE.find_iter(text))
+        {
+            hits.push(format!("line {line} (doctest): {}", hit.as_str()));
+        }
+    };
+    let mut fence: Option<&str> = None;
+    let mut previous_blank = true;
+    let mut in_indented = false;
     for (index, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();
         let Some(doc) = trimmed
             .strip_prefix("///")
+            .filter(|rest| !rest.starts_with('/'))
             .or_else(|| trimmed.strip_prefix("//!"))
         else {
-            in_block = false;
+            fence = None;
+            previous_blank = true;
+            in_indented = false;
             continue;
         };
-        if doc.trim_start().starts_with("```") {
-            in_block = !in_block;
+        let text = doc.strip_prefix(' ').unwrap_or(doc);
+        let start = text.trim_start();
+        if let Some(open) = fence {
+            if start.starts_with(open) {
+                fence = None;
+            } else {
+                add(index + 1, text);
+            }
+            previous_blank = false;
             continue;
         }
-        if in_block {
-            for hit in LOGIN_SHELL_ENTRY
-                .find_iter(doc)
-                .chain(LOGIN_SHELL_PROBE.find_iter(doc))
-            {
-                hits.push(format!("line {} (doctest): {}", index + 1, hit.as_str()));
-            }
+        if start.starts_with("```") || start.starts_with("~~~") {
+            fence = Some(if start.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            });
+            in_indented = false;
+            continue;
         }
+        let indented = text.starts_with("    ") && !start.is_empty();
+        if indented && (previous_blank || in_indented) {
+            in_indented = true;
+            add(index + 1, text);
+        } else if !start.is_empty() {
+            in_indented = false;
+        }
+        previous_blank = start.is_empty();
+    }
+    for block in DOC_BLOCK.find_iter(source) {
+        add(line_at(source, block.start()), block.as_str());
+    }
+    for attribute in DOC_ATTRIBUTE.captures_iter(source) {
+        let whole = attribute.get(0).map_or(0, |m| m.start());
+        add(line_at(source, whole), &attribute[1]);
     }
     hits
 }
 
-/// Each `.rs` file of `tests/`, as `tests/<name>`.
+/// Each `.rs` file of `tests/` and of its subdirectories (for example a
+/// helper module in `tests/common/`), as `tests/<path>`.
 fn integration_test_files() -> Vec<(String, String)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut files: Vec<(String, String)> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .map(|path| {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            (format!("tests/{name}"), fs::read_to_string(&path).unwrap())
-        })
-        .collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                files.push((
+                    format!("tests/{relative}"),
+                    fs::read_to_string(&path).unwrap(),
+                ));
+            }
+        }
+    }
     files.sort();
     files
 }
@@ -1319,7 +1402,7 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
         ["line 1: probe_login_shell_with"]
     );
     // In a test of `cli_env/`, a probe with options of its own is permitted:
-    // the guard of a test build refuses one with no HOME and ZDOTDIR.
+    // the guard of a test build refuses one that lacks a HOME or a ZDOTDIR.
     let test = format!(
         "#[cfg(test)]\nmod tests {{\n    fn t() {{ {} }}\n}}\n",
         literal.replace('\n', " ")
@@ -1339,5 +1422,90 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
     assert_eq!(
         login_shell_uses("cli_env/mod.rs", doc),
         ["line 4 (doctest): login_shell"]
+    );
+}
+
+#[test]
+fn the_login_shell_check_closes_the_gaps_of_review_round_5() {
+    // (a) A helper module in a subdirectory of `tests/` is scanned.
+    let files = integration_test_files();
+    assert!(
+        files
+            .iter()
+            .any(|(file, _)| file == "tests/no_login_shell.rs"),
+        "the scan reads tests/"
+    );
+    let helper = "pub fn app() -> ProviderOptions { ProviderOptions::login_shell() }\n";
+    assert_eq!(
+        login_shell_uses("tests/common/mod.rs", helper),
+        ["line 1: login_shell"]
+    );
+    // (b) A rename in a `use` of `cli_env/` is a hit.
+    let renamed = "use super::Probe::LoginShell as AppShell;\nuse super::ProbeOptions as AppProbe;\nuse super::probe_login_shell_with as probe_with;\nuse super::{ProbeOptions, probe_login_shell_with};\n";
+    assert_eq!(
+        login_shell_uses("cli_env/service.rs", renamed),
+        [
+            "line 1: LoginShell",
+            "line 2: ProbeOptions",
+            "line 3: probe_login_shell_with"
+        ]
+    );
+    // (c) A second `fn setup` in `lib.rs`.
+    let second = "fn setup(app: &App) {\n    start(ProviderOptions::login_shell());\n}\npub mod entry {\n    pub fn setup() -> ProviderOptions { ProviderOptions::login_shell() }\n}\n";
+    assert_eq!(
+        login_shell_uses("lib.rs", second),
+        ["line 2: login_shell", "line 5: login_shell"]
+    );
+    // (d) Each form of a doctest.
+    let forms = [
+        (
+            "tilde fence",
+            "/// ~~~\n/// let o = ProviderOptions::login_shell();\n/// ~~~\npub fn f() {}\n",
+            2,
+        ),
+        (
+            "indented",
+            "/// Example:\n///\n///     let o = ProviderOptions::login_shell();\npub fn f() {}\n",
+            3,
+        ),
+        (
+            "block comment",
+            "/**\n * ```\n * let o = ProviderOptions::login_shell();\n * ```\n */\npub fn f() {}\n",
+            1,
+        ),
+        (
+            "inner block comment",
+            "/*!\n```\nlet o = ProviderOptions::login_shell();\n```\n*/\n",
+            1,
+        ),
+        (
+            "doc attribute",
+            "#[doc = \"```\\nlet o = ProviderOptions::login_shell();\\n```\"]\npub fn f() {}\n",
+            1,
+        ),
+    ];
+    for (form, source, line) in forms {
+        assert_eq!(
+            login_shell_uses("hub/mod.rs", source),
+            [format!("line {line} (doctest): login_shell")],
+            "{form}"
+        );
+    }
+    // Prose and an indented line in a list are not code of a doctest.
+    let prose = "/// The app gives `ProviderOptions::login_shell()`.\n/// - a list item\n///   that goes on\npub fn f() {}\n";
+    assert!(doc_test_uses(prose).is_empty());
+    // An integration test is not scanned for doctests.
+    let in_test = "/// ~~~\n/// login_shell\n/// ~~~\n";
+    assert!(doc_test_uses(in_test).len() == 1);
+    assert_eq!(
+        login_shell_uses("tests/x.rs", in_test),
+        Vec::<String>::new()
+    );
+    // The test of the guard may call `probe_login_shell`, also in a test.
+    let guard = "#[tokio::test]\nasync fn t() { let r = ai_chatrooms::cli_env::probe_login_shell(LIMIT).await; }\n";
+    assert!(login_shell_uses(GUARD_TEST_FILE, guard).is_empty());
+    assert_eq!(
+        login_shell_uses("tests/other.rs", guard),
+        ["line 2: probe_login_shell"]
     );
 }
