@@ -18,7 +18,8 @@
 //!
 //! **An actor task that ends with no `Shutdown`** (a panic) leaves no owner
 //! for its claimed inputs (`docs/design.md`, section 4.1, "Who returns a
-//! claimed input"). A cleanup task of the manager then reads the `in_turn`
+//! claimed input"). A cleanup task of the manager then revokes the bus token
+//! of the member, reads the `in_turn`
 //! deliveries of the member, sends `FinishInputs(Retry { count_attempt: true
 //! })` for their inputs, and sets the member to `error` (`Other`). It tries
 //! again after a backoff delay until both succeed. No new actor starts by

@@ -962,6 +962,12 @@ impl Harness {
             .await
             .expect("Shutdown of the supervisor did not return");
         if running {
+            // `Shutdown` answers only after each task of the `JoinSet` ended:
+            // only the harness and the manager itself still hold the context.
+            assert!(
+                Arc::strong_count(&self.providers) <= 2,
+                "an actor task still runs when Shutdown returns"
+            );
             // `Shutdown` answers only after each actor shut its driver down
             // (#74 stops the hub after it).
             for member in self.fake.members() {
