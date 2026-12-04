@@ -729,7 +729,7 @@ For each `DriverEvent`, in the order of arrival, the member actor:
 2. Writes the transcript. It joins text deltas into one `text` event and writes it when a different event arrives or the turn ends. `ToolCall`, `ToolResult` and `Error` are one `turn_events` row each. `Usage` goes to the `turns` row at `EndTurn`.
 3. Emits `UiEvent::Activity`. It joins text deltas for at most 50 ms before an emit.
 
-The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview drops nothing in the core, because the UI reads state again with a command when it sees a gap (section 8).
+The store write is awaited, so a slow disk slows the driver reader (section 2.2). `EventSink::emit` never waits: a slow webview changes nothing in the core. The UI reads state again with a command when it sees a gap in `seq` or gets `core://resync` (section 8.2).
 
 Order: the hub emits `MessageAppended` in `seq` order, after the commit, from one task. The actor of one member emits the activity of that member in order. No order exists between two members, and none is necessary.
 
@@ -1230,13 +1230,17 @@ The UI keeps these rules, and `tests/ipc.rs` checks them with the real hub:
 - Listen first, then read.
 - Hold each event of a part of the state that arrives while a read of that part runs, and apply the held events in order after the snapshot of the read. An event is a full value (a room, a member, a message by `seq`), and the hub sends it after its commit. An event that is older than the snapshot is thus always followed by its newer event, and the state ends on the newest value. An event applied before a read that is older than the event can go back to an old value with no event after it.
 - On `core://resync`, read each snapshot again (`list_providers` with `refresh: false`, `list_rooms`, and `get_room` with `read_messages` of the room on the screen), with the same hold of events. Live activity stays as it is.
+- A read that was in flight when the resync arrived does not count: its snapshot can be older than a lost event. Start a new read of each part after the resync. A read in flight can end first, but the new read decides.
+- On a resync, replace the message cache of the room with the page of `read_messages` (the last 200 messages). Do not merge the page into the cache: a lost `message://appended` can have changed `failedFor` of a message older than the page. Read an older page again when the UI shows it.
+- When the window comes back to the front (`visibilitychange` to `visible`, or focus), read each snapshot again, as on a resync. A resync that the core could not send waits for the next event of the core (see below), and when the room is quiet no event comes.
 
 `TauriSink` (`events.rs`): `AppHandle::emit` can wait until the main thread runs the script of the event. The hub and the member actors must never wait for the webview, so `emit` only puts the event in a queue, and one thread of the sink sends the events in the order of `emit`. The queue has two lanes:
 
-- State events (each event except `member://activity`) wait in a lane of 1024. When the lane is full, the event is lost, and a `core://resync` takes the place of the last lost event in the order. Thus the UI gets each older event first, then the resync, then the newer events. One stall gives one resync with the count of lost events. A state event that Tauri cannot send also gives a resync.
+- State events (each event except `member://activity`) wait in a lane of 1024. When the lane is full, the event is lost, and a `core://resync` takes the place of the last lost event in the order. Thus the UI gets each older event first, then the resync, then the newer events. One stall gives one resync with the count of lost events. While losses continue, the marker moves to each new loss, so the UI gets part of the events and the resync only when the lane has sent each event before the last loss. The state then converges.
+- A state event or a resync that Tauri cannot send is a debt. The next pushed event, of any kind, carries one resync for the debt, just before itself. Thus a failed resync gives one new try for each new event and never a loop. When no event comes, the debt waits: the UI reads again when the window comes back to the front (above).
 - `member://activity` waits in a lane of 256. When the lane is full, the oldest activity event is dropped, so the newest live text stays. Activity never pushes out a state event, and gives no resync.
 - The events of each room, and of all rooms, keep the order of `emit`. A lost event is never silent: the UI gets a gap in `seq` or a resync.
-- The log gets one warning when a stall starts and one line with the count when it ends (the resync, the empty activity lane, the first send that works after failures). It holds the event name and never the payload.
+- The log gets one warning when a stall starts and one line with the count when it ends: a full state lane (the UI is slow) ends with the resync, a full activity lane ends when the lane is empty, and failed sends (Tauri cannot send) end at the first send that works. It holds the event name and never the payload.
 
 ```rust
 pub enum UiEvent {

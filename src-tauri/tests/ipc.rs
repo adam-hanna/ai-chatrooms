@@ -1755,6 +1755,16 @@ impl UiCache {
     }
 }
 
+/// The rooms of a cache with no `lastSeq`. `lastSeq` of a room summary is
+/// the value at the time of the read. No event keeps it current (design 8.2).
+fn without_last_seq(cache: &UiCache) -> BTreeMap<String, Value> {
+    let mut rooms = cache.rooms.clone();
+    for room in rooms.values_mut() {
+        room["lastSeq"] = Value::Null;
+    }
+    rooms
+}
+
 fn by_id(list: &Value) -> BTreeMap<String, Value> {
     list.as_array()
         .unwrap()
@@ -2214,15 +2224,6 @@ fn events_during_a_read_applied_after_the_snapshot_give_the_state_of_the_command
             }
         }
         let read = UiCache::read(&harness.window);
-        // `lastSeq` of a room summary is the value at the time of the read. No
-        // event keeps it current (design 8.2).
-        let without_last_seq = |cache: &UiCache| {
-            let mut rooms = cache.rooms.clone();
-            for room in rooms.values_mut() {
-                room["lastSeq"] = Value::Null;
-            }
-            rooms
-        };
         assert_eq!(
             without_last_seq(&cache),
             without_last_seq(&read),
@@ -2239,4 +2240,156 @@ fn events_during_a_read_applied_after_the_snapshot_give_the_state_of_the_command
             .iter()
             .any(|message| message["failedFor"] == json!([IMPL]))
     );
+}
+
+/// The UI of the consistency tests: it applies each event that arrives, and
+/// on `core://resync` it starts a new read of each snapshot (design 8.2).
+fn apply_until_quiet(
+    harness: &Harness,
+    cache: &mut UiCache,
+    events: &mpsc::Receiver<(String, Value)>,
+) -> usize {
+    let mut resyncs = 0;
+    while let Ok((name, payload)) = events.recv_timeout(Duration::from_millis(300)) {
+        if name == CORE_RESYNC {
+            resyncs += 1;
+            *cache = UiCache::read(&harness.window);
+        } else if name == ROOM_CHANGED && payload["id"] == GATE_ROOM {
+            // The event of the gate is not a room of the core.
+        } else {
+            cache.apply(&name, payload);
+        }
+    }
+    resyncs
+}
+
+const STATE_EVENTS: [&str; 5] = [
+    ROOM_CHANGED,
+    MEMBER_CHANGED,
+    MESSAGE_APPENDED,
+    PROVIDERS_CHANGED,
+    CORE_RESYNC,
+];
+
+/// The hub work of one step: the human posts, the supervisor claims and
+/// retries, and the state of the member changes.
+fn hub_step(harness: &Harness, step: usize) {
+    let draft =
+        json!({ "to": ["impl"], "body": format!("Step {step}."), "kind": null, "replyTo": null });
+    harness
+        .invoke("post_message", json!({ "roomId": ROOM, "draft": draft }))
+        .unwrap();
+    let hub = harness.core.hub().clone();
+    let impl_id = MemberId::from(IMPL);
+    harness.block_on(async {
+        let input = InputId::from(format!("input-{step}").as_str());
+        if hub
+            .claim_deliveries(impl_id.clone(), input.clone())
+            .await
+            .unwrap()
+            .is_some()
+        {
+            hub.finish_inputs(
+                impl_id.clone(),
+                vec![input],
+                None,
+                InputOutcome::Retry {
+                    count_attempt: true,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let state = if step.is_multiple_of(2) {
+            MemberState::Running
+        } else {
+            MemberState::Idle
+        };
+        hub.set_member_status(impl_id, MemberStatus::new(state))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn forced_interleavings_of_a_read_and_hub_commits_converge() {
+    // The gate holds the events of the hub until the test opens it. So the
+    // events of commits before and after the read arrive after the snapshot,
+    // as the hold rule of design 8.2 makes them.
+    let harness = Harness::with(HubMode::Real, None);
+    let gate = Gate::install(&harness.app);
+    let events = listen_all(&harness.app, &STATE_EVENTS);
+    let sink = Arc::clone(harness.core.events());
+    let mut step = 0;
+    // Each case: the hub steps before the read, then the hub steps after it.
+    for (before, after) in [(1, 0), (0, 1), (1, 1), (2, 2), (3, 0)] {
+        gate.close(sink.as_ref());
+        for _ in 0..before {
+            hub_step(&harness, step);
+            step += 1;
+        }
+        let mut cache = UiCache::read(&harness.window);
+        for _ in 0..after {
+            hub_step(&harness, step);
+            step += 1;
+        }
+        gate.open();
+        assert_eq!(apply_until_quiet(&harness, &mut cache, &events), 0);
+        let read = UiCache::read(&harness.window);
+        assert_eq!(
+            without_last_seq(&cache),
+            without_last_seq(&read),
+            "before {before}, after {after}"
+        );
+        assert_eq!(
+            cache.members, read.members,
+            "before {before}, after {after}"
+        );
+        assert_eq!(
+            cache.messages, read.messages,
+            "before {before}, after {after}"
+        );
+    }
+}
+
+#[test]
+fn the_real_hub_through_a_stall_a_resync_and_a_new_read_converges() {
+    let harness = Harness::with(HubMode::Real, None);
+    let gate = Gate::install(&harness.app);
+    let events = listen_all(&harness.app, &STATE_EVENTS);
+    let sink = Arc::clone(harness.core.events());
+    let mut cache = UiCache::read(&harness.window);
+
+    // The webview stops. Events of no value fill the state lane, so that the
+    // events of the hub are lost.
+    gate.close(sink.as_ref());
+    let statuses = harness.core.providers().statuses();
+    for _ in 0..2000 {
+        sink.emit(UiEvent::ProvidersChanged(statuses.clone()));
+    }
+    for step in 0..4 {
+        hub_step(&harness, step);
+    }
+    // Without the resync, the cache would stay old.
+    let stale = UiCache::read(&harness.window);
+    assert_ne!(cache.members, stale.members);
+    gate.open();
+
+    assert_eq!(apply_until_quiet(&harness, &mut cache, &events), 1);
+    let read = UiCache::read(&harness.window);
+    assert_eq!(without_last_seq(&cache), without_last_seq(&read));
+    assert_eq!(cache.members, read.members);
+    assert_eq!(cache.messages, read.messages);
+    assert_eq!(cache.providers, read.providers);
+}
+
+#[test]
+fn a_hub_command_after_the_store_closes_is_unavailable() {
+    let harness = Harness::with(HubMode::Real, None);
+    harness.block_on(harness.core.store().close());
+    let error = harness
+        .invoke("post_message", valid_args("post_message"))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "unavailable", "{error}");
+    assert_eq!(error["message"], "the core is stopping");
 }

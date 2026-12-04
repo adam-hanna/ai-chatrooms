@@ -118,8 +118,10 @@ pub trait EventSink: Send + Sync {
 /// - State events wait in a lane of [`CAPACITY`]`.state` events. When the
 ///   lane is full, the event is lost, and a `core://resync` takes the place
 ///   of the last lost event in the order. Thus the UI gets each older event
-///   first, then the resync, and reads each snapshot again. A state event
-///   that Tauri cannot send also gives a resync.
+///   first, then the resync, and reads each snapshot again.
+/// - A state event or a resync that Tauri cannot send is a debt: the next
+///   pushed event carries a resync for it, just before itself. No event, no
+///   new try, so a closed webview does not make a loop.
 /// - Activity events wait in a lane of [`CAPACITY`]`.activity` events. When
 ///   the lane is full, the oldest activity event is dropped. Activity never
 ///   pushes out a state event.
@@ -209,7 +211,6 @@ enum Notice {
 /// The next thing to send, with its place in the order.
 #[derive(Debug)]
 struct Taken {
-    order: u64,
     outgoing: Outgoing,
     notice: Option<Notice>,
 }
@@ -226,6 +227,10 @@ struct Lanes {
     /// The resync that is due: its place in the order (the place of the last
     /// lost state event), and the count of lost state events.
     resync: Option<(u64, u64)>,
+    /// State events that the thread could not send, also those of a resync
+    /// that it could not send. The next pushed event carries a resync for
+    /// them (see [`Lanes::send_failed`]).
+    owed: u64,
     /// The activity events dropped in the current stall.
     activity_dropped: u64,
     /// The sink is dropped. The thread stops when nothing waits.
@@ -240,6 +245,7 @@ impl Lanes {
             state: VecDeque::new(),
             activity: VecDeque::new(),
             resync: None,
+            owed: 0,
             activity_dropped: 0,
             closed: false,
         }
@@ -249,6 +255,13 @@ impl Lanes {
     fn push(&mut self, event: UiEvent) -> Option<Notice> {
         let order = self.next_order;
         self.next_order += 1;
+        if self.owed > 0 {
+            // A send failed earlier. The resync goes just before this event:
+            // after each older event, and one new try for each new event.
+            let owed = std::mem::take(&mut self.owed);
+            let lost = self.resync.map_or(0, |(_, lost)| lost);
+            self.resync = Some((order, lost + owed));
+        }
         if event.is_state() {
             if self.state.len() >= self.capacity.state {
                 return self.lose(order);
@@ -271,12 +284,13 @@ impl Lanes {
         notice
     }
 
-    /// The state event at `order` is lost. The resync moves to its place, so
-    /// that it comes after each older event.
+    /// The new state event at `order` does not fit in its lane. The resync
+    /// moves to its place, so that it comes after each older event. `order`
+    /// is the newest number, so the marker only moves forward.
     fn lose(&mut self, order: u64) -> Option<Notice> {
         match &mut self.resync {
             Some((at, lost)) => {
-                *at = (*at).max(order);
+                *at = order;
                 *lost += 1;
                 None
             }
@@ -287,31 +301,41 @@ impl Lanes {
         }
     }
 
+    /// The thread could not send `taken`. A state event or a resync becomes a
+    /// debt that the next pushed event carries. A failed resync thus gives no
+    /// new try until the core sends something new, so a closed webview does
+    /// not make a loop. A failed activity event is only lost.
+    fn send_failed(&mut self, taken: &Taken) {
+        match &taken.outgoing {
+            Outgoing::Event(event) if event.is_state() => self.owed += 1,
+            Outgoing::Resync(resync) => self.owed += u64::from(resync.lost),
+            Outgoing::Event(_) => {}
+        }
+    }
+
     /// Takes the next thing to send, in the order of `push`. `None` when
-    /// nothing waits.
+    /// nothing waits. A resync with the same number as an event goes first.
     fn take(&mut self) -> Option<Taken> {
         let state = self.state.front().map(|(order, _)| *order);
         let activity = self.activity.front().map(|(order, _)| *order);
         let resync = self.resync.map(|(order, _)| order);
         let first = [state, activity, resync].into_iter().flatten().min()?;
         if resync == Some(first) {
-            let (order, lost) = self.resync.take()?;
+            let (_, lost) = self.resync.take()?;
             let lost = u32::try_from(lost).unwrap_or(u32::MAX);
             return Some(Taken {
-                order,
                 outgoing: Outgoing::Resync(CoreResync { lost }),
                 notice: None,
             });
         }
         if state == Some(first) {
-            let (order, event) = self.state.pop_front()?;
+            let (_, event) = self.state.pop_front()?;
             return Some(Taken {
-                order,
                 outgoing: Outgoing::Event(event),
                 notice: None,
             });
         }
-        let (order, event) = self.activity.pop_front()?;
+        let (_, event) = self.activity.pop_front()?;
         let mut notice = None;
         if self.activity.is_empty() && self.activity_dropped > 0 {
             notice = Some(Notice::ActivityStallEnded {
@@ -320,7 +344,6 @@ impl Lanes {
             self.activity_dropped = 0;
         }
         Some(Taken {
-            order,
             outgoing: Outgoing::Event(event),
             notice,
         })
@@ -444,13 +467,16 @@ where
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        log_notice(taken.notice);
+        log_notice(taken.notice.clone());
         let name = taken.outgoing.name();
         let result = panic::catch_unwind(AssertUnwindSafe(|| send(&taken.outgoing)));
         let error = match result {
             Ok(Ok(())) => {
                 if failures > 0 {
-                    tracing::warn!(failures, "the UI events reach the webview again");
+                    tracing::warn!(
+                        failures,
+                        "sends to the webview work again after failed sends"
+                    );
                     failures = 0;
                 }
                 if let Outgoing::Resync(resync) = &taken.outgoing {
@@ -466,20 +492,16 @@ where
         };
         failures += 1;
         if failures == 1 {
-            tracing::warn!(event = name, %error, "cannot send an event to the webview");
+            tracing::warn!(
+                event = name,
+                %error,
+                "Tauri cannot send events to the webview; a later event carries core://resync"
+            );
         } else {
-            tracing::debug!(event = name, %error, failures, "cannot send an event to the webview");
+            tracing::debug!(event = name, %error, failures, "Tauri cannot send an event to the webview");
         }
-        // A lost state event gives a resync. A lost resync gives no other
-        // resync, so that a closed webview does not make a loop.
-        if let Outgoing::Event(event) = &taken.outgoing
-            && event.is_state()
-        {
-            let notice = shared
-                .lock()
-                .as_mut()
-                .and_then(|lanes| lanes.lose(taken.order));
-            log_notice(notice);
+        if let Some(lanes) = shared.lock().as_mut() {
+            lanes.send_failed(&taken);
         }
     }
 }
@@ -673,14 +695,151 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_send_of_a_state_event_gives_a_resync_next() {
+    fn a_failed_send_is_a_debt_that_the_next_pushed_event_carries() {
         let mut lanes = Lanes::new(SMALL);
         lanes.push(state(1));
         lanes.push(activity(1));
         lanes.push(state(2));
         let first = lanes.take().unwrap();
-        assert_eq!(lanes.lose(first.order), Some(Notice::StateStallStarted));
-        assert_eq!(drain(&mut lanes), ["resync1", "a1", "s2"]);
+        lanes.send_failed(&first);
+        // The events that wait are older than the debt: no resync yet.
+        assert_eq!(drain(&mut lanes), ["a1", "s2"]);
+        // The next pushed event carries the resync, just before itself.
+        lanes.push(state(3));
+        assert_eq!(drain(&mut lanes), ["resync1", "s3"]);
+        // A failed activity send is no debt.
+        lanes.push(activity(2));
+        let taken = lanes.take().unwrap();
+        lanes.send_failed(&taken);
+        lanes.push(state(4));
+        assert_eq!(drain(&mut lanes), ["s4"]);
+    }
+
+    #[test]
+    fn a_failed_resync_is_kept_and_tried_once_for_each_new_event() {
+        let mut lanes = Lanes::new(SMALL);
+        lanes.push(state(1));
+        let taken = lanes.take().unwrap();
+        lanes.send_failed(&taken);
+        lanes.push(state(2));
+        // The resync fails too. Its count stays as a debt, and nothing is
+        // sent again until a new event comes: no loop.
+        let resync = lanes.take().unwrap();
+        assert_eq!(label(&resync.outgoing), "resync1");
+        lanes.send_failed(&resync);
+        let s2 = lanes.take().unwrap();
+        lanes.send_failed(&s2);
+        assert!(lanes.take().is_none());
+        // The next event, also an activity event, carries one resync with
+        // each lost event.
+        lanes.push(activity(1));
+        assert_eq!(drain(&mut lanes), ["resync2", "a1"]);
+        assert!(lanes.take().is_none());
+    }
+
+    #[test]
+    fn a_loss_a_kept_newer_event_and_a_loss_give_the_resync_after_the_kept_event() {
+        let mut lanes = Lanes::new(SMALL);
+        for n in 1..=3 {
+            lanes.push(state(n));
+        }
+        assert_eq!(lanes.push(state(4)), Some(Notice::StateStallStarted));
+        assert_eq!(label(&lanes.take().unwrap().outgoing), "s1");
+        // s5 fits, and it is newer than the lost s4. Then s6 is lost.
+        assert_eq!(lanes.push(state(5)), None);
+        assert_eq!(lanes.push(state(6)), None);
+        assert_eq!(drain(&mut lanes), ["s2", "s3", "s5", "resync2"]);
+    }
+
+    #[test]
+    fn a_debt_and_a_stall_give_one_resync_with_both_counts() {
+        let mut lanes = Lanes::new(SMALL);
+        lanes.push(state(0));
+        let taken = lanes.take().unwrap();
+        lanes.send_failed(&taken);
+        for n in 1..=4 {
+            lanes.push(state(n));
+        }
+        // s1 carries the debt. s4 does not fit: the marker moves to it.
+        assert_eq!(drain(&mut lanes), ["s1", "s2", "s3", "resync2"]);
+    }
+
+    /// A small random source with a seed, so that each run is the same.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % limit
+        }
+    }
+
+    /// A model of the core, the lanes and the UI. The core changes one of a
+    /// few values and pushes a state event with the full value, or pushes
+    /// activity. The thread takes items and its send can fail. The UI applies
+    /// each event that arrives, and on a resync reads each value again (the
+    /// read starts after the resync). At the end each send works and the core
+    /// pushes one more event (the rule of design 8.2: a debt waits for the
+    /// next event). Then the UI must show each value of the core.
+    #[test]
+    fn a_random_model_with_stalls_and_failed_sends_always_ends_in_the_state_of_a_read() {
+        const KEYS: u64 = 4;
+        let mut differ = 0;
+        for seed in 1..=20_000_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut lanes = Lanes::new(SMALL);
+            let mut core = vec![0_i64; KEYS as usize];
+            let mut ui = core.clone();
+            let mut version = 0_i64;
+            let mut push = |lanes: &mut Lanes, core: &mut Vec<i64>, key: u64| {
+                version += 1;
+                core[key as usize] = version;
+                lanes.push(UiEvent::RoomChanged(RoomSummary {
+                    id: RoomId::from(key.to_string().as_str()),
+                    last_seq: version,
+                    ..room()
+                }));
+            };
+            let deliver = |outgoing: &Outgoing, ui: &mut Vec<i64>, core: &[i64]| match outgoing {
+                Outgoing::Event(UiEvent::RoomChanged(room)) => {
+                    ui[room.id.as_str().parse::<usize>().unwrap()] = room.last_seq;
+                }
+                Outgoing::Event(_) => {}
+                Outgoing::Resync(_) => ui.copy_from_slice(core),
+            };
+            for _ in 0..random.below(60) + 1 {
+                match random.below(10) {
+                    0..=3 => {
+                        let key = random.below(KEYS);
+                        push(&mut lanes, &mut core, key);
+                    }
+                    4 => {
+                        lanes.push(activity(0));
+                    }
+                    _ => {
+                        if let Some(taken) = lanes.take() {
+                            // A send fails one time in four.
+                            if random.below(4) == 0 {
+                                lanes.send_failed(&taken);
+                            } else {
+                                deliver(&taken.outgoing, &mut ui, &core);
+                            }
+                        }
+                    }
+                }
+            }
+            let key = random.below(KEYS);
+            push(&mut lanes, &mut core, key);
+            while let Some(taken) = lanes.take() {
+                deliver(&taken.outgoing, &mut ui, &core);
+            }
+            if ui != core {
+                differ += 1;
+            }
+        }
+        assert_eq!(differ, 0, "runs that do not end in the state of a read");
     }
 
     const LIMIT: Duration = Duration::from_secs(10);
@@ -737,12 +896,14 @@ mod tests {
         for event in [state(0), state(1), activity(1), state(2)] {
             queue.push(event);
         }
-        // Each lost state event gives a resync before the next event. The
-        // lost activity gives no resync.
-        let sent: Vec<String> = (0..3)
+        // s0 and s1 are a debt, and s2 is sent. The lost activity is no debt.
+        assert_eq!(sent_rx.recv_timeout(LIMIT).unwrap(), "s2");
+        // The next event carries one resync for both.
+        queue.push(state(3));
+        let sent: Vec<String> = (0..2)
             .map(|_| sent_rx.recv_timeout(LIMIT).unwrap())
             .collect();
-        assert_eq!(sent, ["resync1", "resync1", "s2"]);
+        assert_eq!(sent, ["resync2", "s3"]);
     }
 
     #[test]
