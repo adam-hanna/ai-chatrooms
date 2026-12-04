@@ -180,7 +180,7 @@ describe("the panel in the app", () => {
     );
     const impl = screen.getByRole("article", { name: "impl" });
     const panel = screen.getByRole("region", { name: "Room members" });
-    expect(within(panel).getByRole("status").textContent).toBe("impl: Error.");
+    expect(within(panel).getByRole("status").textContent?.trim()).toBe("impl: Error.");
     const field = within(impl).getByLabelText("Login command");
     expect(field instanceof HTMLInputElement && field.value).toBe("alpha auth login");
     await settle(() => fireEvent.click(within(impl).getByRole("button", { name: "Retry impl" })));

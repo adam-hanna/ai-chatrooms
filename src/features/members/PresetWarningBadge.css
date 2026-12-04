@@ -1,0 +1,34 @@
+/*
+ * The safety badge (PresetWarningBadge.tsx). The component imports this file,
+ * so the rules exist in each place that shows the badge.
+ *
+ * Each selector has two classes. The shared rule .badge of src/styles.css has
+ * one class, so these rules win in each order of the stylesheets (in the
+ * build, the CSS of the components comes before src/styles.css).
+ */
+
+.badge.member-warning {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  border-width: 2px;
+  white-space: nowrap;
+}
+
+.member-warning .member-warning-icon {
+  flex: none;
+}
+
+/* The text for a screen reader only. */
+.member-warning .member-warning-name {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

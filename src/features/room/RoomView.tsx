@@ -4,11 +4,12 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomState } from "../../bindings/RoomState";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { CoreError } from "../../core/errors";
-import { isRemoved, presetWarning } from "../../state/members";
+import { isRemoved } from "../../state/members";
 import type { RoomCache } from "../../state/reducer";
 import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
-import { FullAutoBadge } from "../setup/FullAuto";
+import { PresetWarningBadge } from "../members/PresetWarningBadge";
+import { roomWarnings } from "../members/presetWarning";
 import { Timeline } from "../timeline/Timeline";
 
 const ROOM_STATE_LABELS: Record<RoomState, string> = {
@@ -80,11 +81,10 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // get a message.
   const members = useMemo(() => Object.values(room.members), [room.members]);
   const activeMembers = useMemo(() => members.filter((member) => !isRemoved(member)), [members]);
-  // The badge fails closed: an agent with no preset or an unknown preset
-  // shows it too (`presetWarning`).
-  const hasFullAuto = activeMembers.some(
-    (member) => presetWarning(member.permissionPreset, member.kind) !== null,
-  );
+  // The safety badges of the room. The rule fails closed: an agent with no
+  // preset or an unknown preset shows "Safety unknown" (`roomWarnings`, the
+  // same rule as the member cards).
+  const warnings = useMemo(() => roomWarnings(members), [members]);
   // The first `seq` is 1 and the log has no gap, so a first cached `seq`
   // above 1 means that older messages exist.
   const paging: TimelinePaging = {
@@ -112,7 +112,9 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         <span className={`badge room-state room-state-${summary.state}`}>
           {ROOM_STATE_LABELS[summary.state]}
         </span>
-        {hasFullAuto && <FullAutoBadge />}
+        {warnings.map((warning) => (
+          <PresetWarningBadge key={warning} warning={warning} />
+        ))}
         {summary.brief.length > 0 && (
           // A long brief scrolls in a box of some lines, so that it cannot
           // take the height of the timeline. The box takes the focus, so that

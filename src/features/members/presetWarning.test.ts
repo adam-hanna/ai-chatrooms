@@ -1,7 +1,8 @@
 import { describe, expect, test } from "vitest";
 import type { MemberKind } from "../../bindings/MemberKind";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
-import { type PresetWarning, presetWarning } from "./presetWarning";
+import { member } from "../../state/testing";
+import { type PresetWarning, presetWarning, roomWarnings } from "./presetWarning";
 
 /** A value that the type cannot hold: the core is newer than the UI. */
 function fromNewerCore<T>(value: unknown): T {
@@ -57,5 +58,22 @@ describe("presetWarning fails closed", () => {
     expect(presetWarning("full_auto", kind)).toBe("full_auto");
     expect(presetWarning("ask", kind)).toBeNull();
     expect(presetWarning("edit_worktree", kind)).toBeNull();
+  });
+});
+
+describe("roomWarnings", () => {
+  test("gives each warning of the members that are not removed, one time, in a fixed order", () => {
+    expect(roomWarnings([])).toEqual([]);
+    expect(roomWarnings([member("a", { permissionPreset: "ask" })])).toEqual([]);
+    expect(roomWarnings([member("a"), member("b")])).toEqual(["full_auto"]);
+    expect(
+      roomWarnings([member("a", { permissionPreset: null }), member("b"), member("c")]),
+    ).toEqual(["full_auto", "unknown"]);
+    expect(roomWarnings([member("a", { removed: true }), member("b", { kind: "human" })])).toEqual(
+      [],
+    );
+    expect(
+      roomWarnings([member("a", { kind: fromNewerCore("robot"), permissionPreset: null })]),
+    ).toEqual(["unknown"]);
   });
 });
