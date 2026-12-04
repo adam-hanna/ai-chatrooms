@@ -1,0 +1,27 @@
+# Codex 0.158.0 fixtures
+
+These files are copies of the recordings in `spikes/fixtures/codex-0.158.0/`. Spikes #8, #9, #10 and #11 recorded them on 3 December 2026 with codex-cli 0.158.0 (`codex app-server`) on the subscription login. `spikes/fixtures/codex-0.158.0/README.md` and `SPIKE-9.md` tell what each run did. The tests of `src/drivers/codex/parser.rs` and `src/drivers/codex/protocol.rs` replay them. `spikes/` is throwaway, so the app does not read it.
+
+Each directory holds:
+
+- `stdout.jsonl`: the stdout lines of `codex app-server`, in order.
+- `stdin.txt`: the JSON-RPC lines that the spike wrote to stdin.
+- `meta.json`: the arguments, the names of the removed variables, and the process events.
+
+The spikes scrubbed the files. The copy step scrubbed them again: `planType` is `"PLAN"`, the e-mail is `EMAIL`, the home directory is `/HOME`, and the host name is `HOST`. The event structure is unchanged. A test (`the_fixtures_hold_no_personal_data`) checks each file.
+
+| Directory | What the tests use it for |
+| --- | --- |
+| `app-server/` | Two plain turns: text deltas, usage, completion. `account/read` with a login. |
+| `app-server-tool/` | A `commandExecution` item. |
+| `app-server-mcp-approval/` | An `mcpToolCall` item and a server request (`mcpServer/elicitation/request`). |
+| `app-server-mcp-denied/` | An `mcpToolCall` item that failed. |
+| `app-server-interrupt/` | An interrupted turn, and the `item/completed` of its command after a later turn. |
+| `app-server-auto-compact/` | A compaction that Codex started in the middle of a turn. |
+| `app-server-compact/` | A compaction turn of `thread/compact/start`. |
+| `app-server-logged-out/` | `account/read` with no login, and a turn that fails with HTTP 401. |
+| `app-server-model-list/` | `model/list`. |
+| `app-server-resume/` | `thread/resume`, and the usage notification directly after it. |
+| `app-server-steer/` | `turn/steer`, and a second `turn/start` that steers the active turn. |
+
+A person records fixtures. CI never does. To test a new CLI version, record its runs, scrub them, put them in `codex-<version>/`, and add the version to `TESTED_VERSIONS` in `src/drivers/codex/parser.rs`.
