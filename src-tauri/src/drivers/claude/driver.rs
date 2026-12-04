@@ -265,6 +265,10 @@ struct State {
     stderr: StderrFacts,
     /// Asks the process task to stop the process.
     stop: Option<mpsc::Sender<StopRequest>>,
+    /// The driver asked the process to stop (a failed check, a lost line, a
+    /// broken stdin). The process is going away: `prompt` refuses each new
+    /// input with `Exited` and sends no `TurnStarted` (#153).
+    stop_requested: bool,
 }
 
 /// What the stderr reader found.
@@ -312,7 +316,8 @@ impl State {
     }
 
     /// Asks the process task to stop the process, with no wait.
-    fn request_stop(&self) {
+    fn request_stop(&mut self) {
+        self.stop_requested = true;
         if let Some(stop) = &self.stop {
             // A full or closed channel: a stop runs already, or the process
             // task ended.
@@ -599,13 +604,33 @@ impl Session {
     }
 
     fn write_error(&self, error: io::Error) -> DriverError {
-        let state = self.shared.lock();
+        let mut state = self.shared.lock();
         match state.exited {
             Some(code) => DriverError::Exited { code },
             None => {
                 state.request_stop();
                 DriverError::Process(ProcessError::Io(error))
             }
+        }
+    }
+
+    /// After a broken stdin: waits for the exit of the process, at most for
+    /// `exit_wait` and `stop_limit` (the driver asked for a stop), and gives
+    /// `Exited` with the exit code. With no exit in that time it still gives
+    /// `Exited`: the CLI cannot read its stdin, and the supervisor drops the
+    /// driver, which stops the process.
+    async fn exit_of_broken_stdin(&self, limits: &Limits) -> DriverError {
+        self.shared.lock().request_stop();
+        let mut exit = self.exit.clone();
+        let info = tokio::time::timeout(
+            limits.exit_wait + limits.stop_limit,
+            exit.wait_for(Option::is_some),
+        )
+        .await
+        .ok()
+        .and_then(|info| info.ok().and_then(|info| *info));
+        DriverError::Exited {
+            code: info.and_then(|info| info.code),
         }
     }
 
@@ -1653,6 +1678,14 @@ impl ClaudeDriver {
             if let Some(code) = state.exited {
                 return Err(DriverError::Exited { code });
             }
+            // The driver asked the process to stop, so the process is going
+            // away and no CLI gets this input. `Exited` with no `TurnStarted`
+            // lets the supervisor return the input with no attempt counted
+            // (design 2.2, #150, #153).
+            if state.stop_requested {
+                tracing::debug!(member = %self.member, "claude: a prompt after a stop request is refused");
+                return Err(DriverError::Exited { code: None });
+            }
             let turn_id = state.parser.on_prompt(&wire)?;
             state.begin_turn(input.id.clone(), wire);
             let target = state.push(DriverEvent::TurnStarted {
@@ -1664,7 +1697,18 @@ impl ClaudeDriver {
         // `TurnStarted` goes out before the CLI has the input, so it comes
         // before each event of the turn.
         session.shared.flush_to(target).await;
-        session.write_line(line, self.limits.write).await?;
+        if let Err(error) = session.write_line(line, self.limits.write).await {
+            return Err(match error {
+                // The stdin pipe broke: the process is dying, or it closed
+                // its stdin and the driver asked it to stop. The CLI did not
+                // get a whole line. Wait for the exit as `control` does, and
+                // return `Exited`, so that the member restarts (#153).
+                DriverError::Process(_) | DriverError::Exited { .. } => {
+                    session.exit_of_broken_stdin(&self.limits).await
+                }
+                other => other,
+            });
+        }
         tracing::debug!(member = %self.member, turn = %turn_id, "claude: the turn input is written");
         Ok(turn_id)
     }
@@ -2645,6 +2689,150 @@ mod tests {
         assert_eq!(deltas, 2);
         rig.task.await.unwrap();
         drop((rig.stdout, rig.stderr_done));
+    }
+
+    /// A spawner for the unit tests of the driver: no test here starts a
+    /// process.
+    struct NoSpawner;
+
+    #[async_trait]
+    impl ProcessSpawner for NoSpawner {
+        async fn spawn(
+            &self,
+            _spec: ChildSpec,
+        ) -> Result<crate::process::ManagedChild, ProcessError> {
+            Err(ProcessError::NotImplemented("no process in a unit test"))
+        }
+    }
+
+    /// A driver with a ready session and no process, its events, the stdin
+    /// requests (when `writer_open`) and the exit watch that the test holds.
+    type SessionRig = (
+        ClaudeDriver,
+        mpsc::Receiver<DriverEvent>,
+        Option<mpsc::Receiver<WriteRequest>>,
+        watch::Sender<Option<ExitInfo>>,
+    );
+
+    /// A driver with a ready session and no process: `writer_open` tells if
+    /// stdin takes lines. The test holds the exit watch.
+    fn driver_with_session(writer_open: bool, limits: Limits) -> SessionRig {
+        let (events, receiver) = mpsc::channel(64);
+        let mut driver = ClaudeDriver::new(
+            DriverContext {
+                member: MemberId::from("m"),
+                executable: PathBuf::from("/nonexistent/claude"),
+                env: Arc::new(AgentEnv::default()),
+                spawner: Arc::new(NoSpawner),
+                scratch_dir: PathBuf::from("/nonexistent/scratch"),
+                events: events.clone(),
+            },
+            limits,
+        );
+        let shared = Arc::new(Shared::new(
+            events,
+            State {
+                ready: true,
+                session_id: Some(SessionId::from(SID)),
+                ..State::default()
+            },
+        ));
+        let (writer, requests) = mpsc::channel(1);
+        let requests = if writer_open {
+            Some(requests)
+        } else {
+            drop(requests);
+            None
+        };
+        let (exit_tx, exit) = watch::channel(None);
+        driver.opened = true;
+        driver.session = Some(Session {
+            shared,
+            writer,
+            exit,
+            tasks: Vec::new(),
+            _launch_dir: None,
+            next_request: 0,
+        });
+        (driver, receiver, requests, exit_tx)
+    }
+
+    /// #153: after a stop request, `prompt` gives `Exited` and sends no
+    /// `TurnStarted`; the input does not reach stdin.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_after_a_stop_request_is_refused_with_no_turn() {
+        let (mut driver, mut events, requests, _exit) =
+            driver_with_session(true, Limits::default());
+        let Some(mut requests) = requests else {
+            unreachable!()
+        };
+        if let Some(session) = &driver.session {
+            session.shared.lock().request_stop();
+        }
+        let result = driver
+            .prompt(TurnInput {
+                id: InputId::from("i1"),
+                text: "hello".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::Exited { code: None })),
+            "{result:?}"
+        );
+        assert!(events.try_recv().is_err(), "no TurnStarted");
+        assert!(requests.try_recv().is_err(), "nothing on stdin");
+        if let Some(session) = &driver.session {
+            assert!(session.shared.lock().parser.running_turn().is_none());
+        }
+    }
+
+    /// #153: a broken stdin at a prompt waits for the exit and gives
+    /// `Exited` with its code. With no exit, the wait ends after `exit_wait`
+    /// and `stop_limit`, and the result is still `Exited`.
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_stdin_at_a_prompt_waits_for_the_exit() {
+        let limits = Limits::default();
+        let (mut driver, _events, _requests, exit) = driver_with_session(false, limits.clone());
+        let exiter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            exit.send_replace(Some(ExitInfo {
+                code: Some(3),
+                signal: None,
+            }));
+            exit
+        });
+        let begin = Instant::now();
+        let result = driver
+            .prompt(TurnInput {
+                id: InputId::from("i1"),
+                text: "hello".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::Exited { code: Some(3) })),
+            "{result:?}"
+        );
+        assert_eq!(Instant::now() - begin, Duration::from_secs(2));
+        let _exit = exiter.await.unwrap();
+        // The stop was requested: a later prompt is refused at once.
+        if let Some(session) = &driver.session {
+            assert!(session.shared.lock().stop_requested);
+        }
+
+        // No exit at all: `Exited` after the two limits.
+        let (mut driver, _events, _requests, _exit) = driver_with_session(false, limits.clone());
+        let begin = Instant::now();
+        let result = driver
+            .prompt(TurnInput {
+                id: InputId::from("i1"),
+                text: "hello".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::Exited { code: None })),
+            "{result:?}"
+        );
+        assert_eq!(Instant::now() - begin, limits.exit_wait + limits.stop_limit);
     }
 
     /// #140, R11: after a broken pipe, `control` waits for the cause at most
