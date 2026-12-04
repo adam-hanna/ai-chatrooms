@@ -574,6 +574,7 @@ pub fn validate_draft(draft: &MessageDraft, room: &Room, sender: &Member, roster
 pub struct CheckedDraft { /* private: only validate_draft makes one */ }
 impl CheckedDraft {   // room(), from(), from_kind(), kind(), body(), reply_to()
     pub fn to(&self) -> Vec<MemberId>;   // the `to` of the message row
+    pub fn to_human(&self) -> bool;      // `to` names the human (section 5.2, `to_human`)
 }
 
 // hub/routing.rs
@@ -587,10 +588,10 @@ Rules that the PRD does not give:
 
 - A name of `to` loses one leading `@`, then must be the exact name of an active member of the room, or `all`. No case folding: a name in another case or with a look-alike character is unknown. The error repeats the name escaped and cut to 48 characters.
 - The sender's own name is ignored before the routing. A `to` with only the sender is thus an empty `to`. A name two times gives one entry. `all` expands to the active agents, in roster order.
-- The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human.
-- A body has no control character except tab, line feed and carriage return (`InvalidArguments`). The body limit counts bytes.
-- A sender that is removed or is not in the room gets `MemberNotFound`. The human can send the kind `system`. Only an agent gets `KindNotAllowed`.
-- A room name has no space at its start or end, no control character, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty.
+- The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human, and `CheckedDraft::to_human()` gives the `to_human` of the `send` result (section 5.2). PRD 7.2, rule 3 says the same.
+- The body rule of section 5.3: the limit counts bytes, then the refused characters (`InvalidArguments`), then a body with no visible character is `EmptyBody`.
+- A sender that is removed or is not in the room gets `MemberNotFound`. Only the app makes `system` messages: an agent and the human both get `KindNotAllowed`.
+- A room name has a visible character, no space at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
 
 `FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake`.
 
@@ -937,14 +938,20 @@ pub const SERVER_NAME: &str = "room";
 { "type": "object", "required": ["to", "body"], "additionalProperties": false,
   "properties": {
     "to":       { "type": "array", "items": { "type": "string" },
-                  "description": "Member names. An empty list gives nobody a turn." },
-    "body":     { "type": "string", "minLength": 1, "description": "Markdown. At most 32 KB." },
+                  "description": "Member names. An empty list gives nobody a turn. The human reads the room and gets no turn." },
+    "body":     { "type": "string", "minLength": 1,
+                  "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed: remove ANSI colour codes from terminal output." },
     "kind":     { "type": "string", "enum": ["message", "task", "result", "question", "fyi"],
                   "default": "message" },
     "reply_to": { "type": "integer", "minimum": 1, "description": "The seq of the message that this answers." } } }
 ```
 
-Result: `{"seq": 42, "delivered_to": ["reviewer"]}`. `delivered_to` is empty for `fyi` and for an empty `to`. A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
+Result: `{"seq": 42, "delivered_to": ["reviewer"], "to_human": false}`.
+
+- `delivered_to` names the agents that get a turn. It is empty for `fyi`, for an empty `to`, and for a `to` with only the human.
+- `to_human` is `true` when `to` names the human. The human gets no delivery and no turn, and is never in `delivered_to`, but sees the message in the timeline. Thus `{"delivered_to": [], "to_human": true}` means "the human got it". The tool description of `send` says: "`delivered_to` names the agents that get a turn. `to_human` is true when the human got the message: the human reads the room and gets no turn."
+- The hub takes `to_human` from `CheckedDraft::to_human()` (section 4.1). **Contract change for #64 and #65:** `PostReceipt` (`model/view.rs`, section 8.1) gets the field `to_human: bool` (`toHuman` in TypeScript), and the bus returns it as `to_human`. The issue that next edits `model/view.rs` adds the field.
+- A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:
 
@@ -979,10 +986,34 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `AllNotAllowed` | `only the human can send to all; name the members` |
 | `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
-| `InvalidArguments` (control character in the body) | `invalid arguments: the body has the control character U+001B at byte 0; remove it` |
-| `KindNotAllowed` | `an agent cannot send the kind system` |
+| `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. Tab, line feed, carriage return and form feed are permitted.` |
+| `KindNotAllowed` (an agent or the human sent `system`) | `an agent cannot send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
+
+The human gets `KindNotAllowed` only from a bug, because the composer does not offer `system`. Its text names an agent. Proposal for the next change of `hub/mod.rs`: `only the app can send the kind system`.
+
+**The body rule** (`hub/validate.rs`, PRD 9). It applies to each sender, the human too, and the room name uses the same character classes. A body that breaks it is not stored: the sender gets the error and sends again. The hub never changes a body.
+
+1. At most `MAX_BODY_BYTES` bytes (`BodyTooLarge`).
+2. No refused character (`InvalidArguments`). A refused character can forge, hide or reorder text in a turn input, in the timeline or in a log:
+
+   | Kind | Characters | Why |
+   | --- | --- | --- |
+   | Escape | U+001B | Starts an ANSI escape code: moves the cursor or erases text in a terminal. The error tells how to remove each full code. |
+   | Control | Each other character of the category Cc: U+0000 to U+001F, U+007F, U+0080 to U+009F (also U+0085 and the 8-bit CSI U+009B) | Terminal control, and NUL breaks C strings. |
+   | Bidirectional control | U+202A to U+202E, U+2066 to U+2069 | Reorder the text that a reader sees ("Trojan Source"). |
+   | Line and paragraph separator | U+2028, U+2029 | A renderer can show a line break that is not a line feed, and so forge a line. |
+   | Tag | U+E0000 to U+E007F | A model reads them as ASCII text, and a person sees nothing ("ASCII smuggling"). |
+   | Interlinear annotation | U+FFF9 to U+FFFB | A renderer can hide the annotated text. |
+   | Deprecated format | U+206A to U+206F | Change the shaping of the text after them. |
+
+   Permitted: tab, line feed, carriage return and form feed (plain text, terminal output and source files have them; a form feed renders as white space). The bidirectional marks U+200E, U+200F and U+061C stay permitted: right-to-left text needs them, and they open no run. The cost: the three tag flags of Unicode (England, Scotland, Wales) are refused.
+3. At least one visible character, else `EmptyBody`. White space, the zero-width characters U+200B to U+200F, U+2060 to U+2064, U+FEFF, U+00AD, U+034F, the variation selectors, the Hangul fillers, U+180E, U+2800 and the other characters of `is_invisible` are not visible. A visible body can have them: emoji sequences need U+200D and U+FE0F, and a pasted file can start with U+FEFF.
+
+The error text names each different refused character with its kind, its count and the line of its first occurrence (lines count from 1, at each line feed). It names at most 5 characters and counts the others, so that a hostile body cannot make a long error. An agent can thus remove all of them in one retry.
+
+This rule is not the defence against a forged sender. A line feed is permitted, so a body can copy a header line of the turn input (`#99 from human, task:`). The defence is in the turn input (the supervisor, #60 and #72): it must mark the start and the end of each body, so that only the app writes a header, and the protocol card says that only these headers name a sender. The UI renders each body as text, never as HTML.
 
 ### 5.4 What each driver passes
 

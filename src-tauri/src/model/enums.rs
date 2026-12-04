@@ -117,7 +117,7 @@ pub enum MessageKind {
     Result,
     Question,
     Fyi,
-    /// Only the core sends it. An agent cannot (PRD 9).
+    /// Only the app makes it. An agent and the human cannot send it (PRD 9).
     System,
 }
 text_enum!(MessageKind {
