@@ -554,7 +554,7 @@ pub fn spawn_hub(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                  events: Arc<dyn EventSink>) -> (HubHandle, JoinHandle<()>);   // hub/actor.rs
 ```
 
-The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it answers, emits and wakes with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
+The hub task owns the `HubWriter` and keeps no cache. Each command reads the rows that it needs from the store before its write. The hub is the only writer of the hub tables, so these reads are current, a failed write leaves no stale state, and a new hub on the same database continues from the rows. After the commit a command does no step that can fail: it emits, wakes and then answers, with the values that it read before the write and the rows that the write returned. `HubHandle::channel(capacity)` returns a handle with its receiver, so that a test can answer commands by hand. It handles one command at a time. For `Post` it does these steps in this order:
 
 1. Check the draft (`hub/validate.rs`): room state, body size, each recipient name, `reply_to`.
 2. Decide the routing (`hub/routing.rs`, a pure function): rule 1, 2 or 3 of PRD 7.2. M1 has no moderator, so a draft from an agent with an empty `to` and a kind that is not `fyi` is stored with `needs_routing` and gets no delivery (rule 5). The human's command rejects an empty `to` (`HubError::NoRecipient`).
@@ -593,9 +593,24 @@ Rules that the PRD does not give:
 - A sender that is removed or is not in the room gets `MemberNotFound`. The human can send the kind `system`. Only an agent gets `KindNotAllowed`.
 - A room name has no space at its start or end, no control character, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case. Each agent has a provider ID that is not empty.
 
-`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor`.
+`FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor` (each recipient whose delivery of that message is `failed`). When one call fails the deliveries of several messages, the hub emits `MessageAppended` for each of them in `seq` order, then one `MemberChanged` with the new pending count.
 
-`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. When the caller of a claim dropped its reply, nobody knows the input, so the hub returns the claimed deliveries to `pending` with no attempt counted. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
+`ClaimDeliveries` builds the `TurnBatch` from the claimed rows. No `await` separates the commit of a claim from its answer, so an error answer always means that the hub claimed nothing. `Shutdown` closes the queue: the hub handles each command that is already in it, answers each `Shutdown`, and stops. Then each call of the handle gives `HubError::Stopped`.
+
+**Who returns a claimed input.** A claim sets deliveries to `in_turn` under an `InputId` that the member actor made (`Effect::Claim(id)`). The rule: while the app runs, no delivery stays `in_turn` with no owner. The member actor owns each input from the moment it sends `ClaimDeliveries` until a `FinishInputs` names that input. The hub cannot know what happens to an answer after it sent it, so the duty is the actor's in each case:
+
+| Case | Who returns the deliveries |
+| --- | --- |
+| The turn of the input completes or fails | The actor: `FinishInputs` with the outcome of the turn (section 4.2). |
+| The claim gives an error | Nobody: the hub claimed nothing. Exception: `Stopped`, when the hub task ended. Then the core stops, and the next startup runs `recover`. |
+| The actor drops its claim future before the answer (the hub sees the dropped reply) | The hub at once: `pending` with no attempt counted, `MemberChanged`, then `wake`. The actor also sends `FinishInputs(Retry { count_attempt: false })` for the input, as in the next row, because it cannot know if the hub saw the drop. |
+| The actor drops its claim future after the answer, or it has a `TurnBatch` that it does not prompt (it left `idle`, the input is not its open claim, `Shutdown` before `BeginTurn`) | The actor: `FinishInputs(Retry { count_attempt: false })` for that input ID. The hub cannot see this case. |
+| The actor stops (`Shutdown`) with a claim or a turn open | The actor: its `FinishInputs(Retry { count_attempt: false })` names the open input and the input of the open claim. One channel keeps the order, so the hub handles the claim before the finish. |
+| The actor task ends with no `Shutdown` (a panic) | The manager: it reads `Store::in_turn_deliveries(member)` and sends `FinishInputs(Retry { count_attempt: true })` for each input ID that it finds, before it starts a new actor for the member. The attempt stops a loop of panics at the third time. |
+| `Core::abort`, or a crash or a kill of the core | The next startup: `HubWriter::recover`. |
+| A member is removed (M2) | The command that removes it returns its `in_turn` deliveries. M1 removes no member. |
+
+`FinishInputs` for an input with no `in_turn` delivery changes nothing and sends nothing. Thus an actor that is not sure if it owns an input sends the finish. A failed finish changed nothing (one transaction): the actor sends it again (section 4.2, "Effect results"). After a `Retry` the hub wakes the member when it has a `pending` delivery, so the returned deliveries get a new turn.
 
 ### 4.2 Supervisor (`supervisor/mod.rs`)
 
@@ -732,7 +747,7 @@ Order: the hub emits `MessageAppended` in `seq` order, after the commit, from on
 7. The driver writes the input to the CLI. `TurnStarted` arrives. The actor writes the `turns` row.
 8. The agent calls the bus tool `send` with `to: ["reviewer"]`. The CLI makes an HTTP request to the bus URL of `impl`.
 9. The bus resolves the token to the member `impl` and sends `HubCommand::Post { origin: Member(impl) }`.
-10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, answers, emits, and wakes `reviewer`. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
+10. The hub computes depth 1, commits message #2 with a `pending` delivery for `reviewer`, emits, wakes `reviewer`, and answers. The bus returns `{"seq": 2, "delivered_to": ["reviewer"]}` to the agent.
 11. The actor of `reviewer` claims and starts its turn. Steps 4 to 7 run for `reviewer`, at the same time as the rest of the turn of `impl`.
 12. `TurnCompleted { inputs: [input] }` arrives for `impl`. The actor sends `FinishInputs(Done)`. The hub sets the delivery of message #1 to `done`.
 13. The actor sets the status `idle` and claims again. The answer is `None`.
@@ -754,7 +769,7 @@ The process of a killed core is gone, so each agent gets a new process, a new me
 
 **Shutdown.** Tauri calls `Core::shutdown` on exit. It has a limit of 5 s.
 
-1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted, calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
+1. The supervisor manager sends `Shutdown` to each actor. An actor returns its `in_turn` deliveries to `pending` with no attempt counted (the open input and the input of an open claim, section 4.1, "Who returns a claimed input"), calls `driver.shutdown`, and answers. It does not wait for a turn to finish.
 2. `ProcessManager::stop_all` runs the stop procedure for each child that is still alive.
 3. The bus server stops. The hub handles its queue, then stops. The store closes.
 
