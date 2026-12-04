@@ -114,7 +114,8 @@ pub async fn probe_login_shell_with(
             elapsed_ms = started.elapsed().as_millis(),
             %error,
             pid = diag.pid,
-            exited_before_stop = diag.exited_before_stop,
+            gone_for_ms = diag.gone_for_ms,
+            gone_sample_at_stop = diag.gone_sample_at_stop,
             exit_status = %diag.exit_status,
             bytes_read = diag.bytes_read,
             "the login-shell probe failed"
@@ -129,9 +130,10 @@ pub async fn probe_login_shell_with(
 pub const NO_LOGIN_SHELL_VAR: &str = "AICHATROOMS_NO_LOGIN_SHELL";
 
 /// Tells if the probe must refuse to start: in a test build of the library,
-/// or with [`NO_LOGIN_SHELL_VAR`] set to `1`, a probe that gives the shell no
-/// `HOME` and no `ZDOTDIR` of its own would run the rc files of the user
-/// (zsh reads an inherited `ZDOTDIR` also with another `HOME`).
+/// or with [`NO_LOGIN_SHELL_VAR`] set to `1`, a probe that does not give the
+/// shell both a `HOME` and a `ZDOTDIR` of its own (a missing or empty one is
+/// enough to refuse) would run the rc files of the user (zsh reads an
+/// inherited `ZDOTDIR` also with another `HOME`).
 fn refuses(test_build: bool, variable: Option<&std::ffi::OsStr>, options: &ProbeOptions) -> bool {
     let off = test_build || variable.is_some_and(|value| value == "1");
     let own = |wanted: &str| {
@@ -148,8 +150,12 @@ fn refuses(test_build: bool, variable: Option<&std::ffi::OsStr>, options: &Probe
 #[derive(Debug, Default)]
 struct Diagnostic {
     pid: u32,
-    /// The shell was gone (or a zombie) before the stop procedure.
-    exited_before_stop: bool,
+    /// How long the debounced checks of the read loop found the shell gone
+    /// (or a zombie) before the stop, in ms. -1: the last check found it.
+    gone_for_ms: i64,
+    /// One check directly before the stop. A shell inside `execve` also
+    /// gives `true`.
+    gone_sample_at_stop: bool,
     /// The exit status that the `wait` after the stop gave, for example
     /// `signal 9`.
     exit_status: String,
@@ -202,7 +208,8 @@ async fn run_probe(
     };
 
     let mut scanner = Scanner::new(marker.as_bytes(), MAX_OUTPUT);
-    let outcome = read_environment(&mut stdout, &mut scanner, deadline, &watched).await;
+    let mut gone = GoneSince::default();
+    let outcome = read_environment(&mut stdout, &mut scanner, deadline, &watched, &mut gone).await;
     diag.bytes_read = scanner.bytes_read;
     match outcome {
         Ok(vars) => {
@@ -218,7 +225,10 @@ async fn run_probe(
         Err(error) => {
             // Read the state with no `wait`: a `wait` reaps the shell, and
             // then the stop cannot find its group.
-            diag.exited_before_stop = watched.exited();
+            diag.gone_for_ms = gone.gone_for(Instant::now()).map_or(-1, |gone| {
+                i64::try_from(gone.as_millis()).unwrap_or(i64::MAX)
+            });
+            diag.gone_sample_at_stop = watched.exited();
             diag.exit_status = watched
                 .stop()
                 .await
@@ -469,6 +479,31 @@ impl Watched {
     }
 }
 
+/// The debounce of "the leader is gone". A process inside `execve` has no
+/// facts for a moment, so one check that finds no process is not an exit.
+/// Only a leader that each check finds gone for [`PIPE_GRACE`] counts.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct GoneSince(Option<Instant>);
+
+impl GoneSince {
+    /// Records one check. True when each check since `PIPE_GRACE` ago found
+    /// the leader gone.
+    pub(super) fn exited(&mut self, gone: bool, now: Instant) -> bool {
+        if !gone {
+            self.0 = None;
+            return false;
+        }
+        let since = *self.0.get_or_insert(now);
+        now.duration_since(since) >= PIPE_GRACE
+    }
+
+    /// How long each check found the leader gone, up to `now`. `None` when
+    /// the last check found it.
+    fn gone_for(&self, now: Instant) -> Option<Duration> {
+        self.0.map(|since| now.duration_since(since))
+    }
+}
+
 /// Reads the stdout of the shell until the variables between the markers are
 /// complete, the output ends, or the deadline passes. When the shell stays
 /// gone for [`PIPE_GRACE`] while another process keeps the pipe open, the
@@ -478,27 +513,20 @@ async fn read_environment(
     scanner: &mut Scanner<'_>,
     deadline: Instant,
     watched: &Watched,
+    gone: &mut GoneSince,
 ) -> Result<BTreeMap<OsString, OsString>, ProbeError> {
     let mut chunk = vec![0_u8; CHUNK];
-    let mut gone_since: Option<Instant> = None;
     loop {
         let now = Instant::now();
         // A pipe that is always ready never lets a timer fire.
         if now >= deadline {
             return Err(ProbeError::Timeout);
         }
-        if gone_since.is_some_and(|since| now.duration_since(since) >= PIPE_GRACE) {
-            return Err(ProbeError::NoMarkers);
-        }
         let wake = deadline.min(now + LEADER_POLL);
         let count = match tokio::time::timeout_at(wake, stdout.read(&mut chunk)).await {
             Err(_) => {
-                // A process inside `execve` has no facts for a moment: only
-                // a gone state that lasts counts.
-                if watched.exited() {
-                    gone_since.get_or_insert_with(Instant::now);
-                } else {
-                    gone_since = None;
+                if gone.exited(watched.exited(), Instant::now()) {
+                    return Err(ProbeError::NoMarkers);
                 }
                 continue;
             }
@@ -1239,6 +1267,21 @@ pub(crate) mod tests {
                 probe_err(&home.options(Some(&shell), Duration::from_secs(10))).await;
             assert_eq!(error, ProbeError::NoMarkers, "{shell:?}\n{log}");
         }
+    }
+
+    #[test]
+    fn a_short_gone_state_is_not_an_exit_and_a_long_one_is() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut gone = GoneSince::default();
+        assert!(!gone.exited(true, at(0)));
+        // A check that finds the process again starts the count again.
+        assert!(!gone.exited(false, at(300)));
+        assert_eq!(gone.gone_for(at(300)), None);
+        assert!(!gone.exited(true, at(400)));
+        assert!(!gone.exited(true, at(800)));
+        assert_eq!(gone.gone_for(at(800)), Some(Duration::from_millis(400)));
+        assert!(gone.exited(true, at(900)));
     }
 
     #[test]

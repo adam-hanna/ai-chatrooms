@@ -1015,7 +1015,13 @@ fn defined_at(code: &str, at: usize) -> bool {
 
 /// Tells if `at` is in the block of the function `name` of `code`.
 fn in_body_of(code: &str, name: &str, at: usize) -> bool {
-    let definition = Regex::new(&format!(r"\bfn\s+{name}\b")).unwrap();
+    in_block_of(code, "fn", name, at)
+}
+
+/// Tells if `at` is in the block of the item `<keyword> <name>` of `code`,
+/// for example `enum Probe`.
+fn in_block_of(code: &str, keyword: &str, name: &str, at: usize) -> bool {
+    let definition = Regex::new(&format!(r"\b{keyword}\s+{name}\b")).unwrap();
     definition.find_iter(code).any(|hit| {
         code[hit.end()..].find('{').is_some_and(|open| {
             let open = hit.end() + open;
@@ -1024,18 +1030,22 @@ fn in_body_of(code: &str, name: &str, at: usize) -> bool {
     })
 }
 
-/// Tells if `at` is on a line that starts with `use` or `pub use`.
+/// A `use` statement, also over more than one line.
+static USE_STATEMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s[^;]*;").unwrap());
+
+/// Tells if `at` is in a `use` statement.
 fn in_use_line(code: &str, at: usize) -> bool {
-    let start = code[..at].rfind('\n').map_or(0, |newline| newline + 1);
-    let line = code[start..].trim_start();
-    line.starts_with("use ") || line.starts_with("pub use ")
+    USE_STATEMENT
+        .find_iter(code)
+        .any(|statement| statement.range().contains(&at))
 }
 
 /// Tells if the word at `at` may occur in the code (not the test code) of
 /// `file`.
 fn login_shell_word_permitted(file: &str, word: &str, code: &str, at: usize) -> bool {
     match (file, word) {
-        ("lib.rs", "login_shell") => true,
+        ("lib.rs", "login_shell") => in_body_of(code, "setup", at),
         ("cli_env/mod.rs", "login_shell") => defined_at(code, at),
         ("cli_env/mod.rs", "from_app_env") => {
             defined_at(code, at) || in_body_of(code, "login_shell", at)
@@ -1061,13 +1071,86 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
             hits.push(format!("line {}: {word}", line_at(&code, hit.start())));
         }
     }
-    if !file.starts_with(SEAM_DIR) {
-        for hit in LOGIN_SHELL_PROBE.find_iter(&code) {
+    for hit in LOGIN_SHELL_PROBE.find_iter(&code) {
+        let permitted = file.starts_with(SEAM_DIR)
+            && (in_test(hit.start())
+                || probe_word_permitted(file, hit.as_str(), &code, hit.start()));
+        if !permitted {
             hits.push(format!(
                 "line {}: {}",
                 line_at(&code, hit.start()),
                 hit.as_str()
             ));
+        }
+    }
+    hits.extend(doc_test_uses(source));
+    hits
+}
+
+/// Tells if a word of a probe with options of its own may occur in the code
+/// (not the test code) of `file` in `cli_env/`: the variant in `enum Probe`
+/// and in the body of `login_shell`, the match of `base_environment`, the
+/// probe function at its definition and in the body of `probe_login_shell`,
+/// each word in a `use`, and `ProbeOptions` as a type (not a literal).
+fn probe_word_permitted(file: &str, word: &str, code: &str, at: usize) -> bool {
+    // A `use` runs nothing: each call is checked where it is.
+    if in_use_line(code, at) {
+        return true;
+    }
+    match (file, word) {
+        ("cli_env/mod.rs", "LoginShell") => {
+            in_block_of(code, "enum", "Probe", at) || in_body_of(code, "login_shell", at)
+        }
+        ("cli_env/service.rs", "LoginShell" | "probe_login_shell_with") => {
+            in_body_of(code, "base_environment", at)
+        }
+        ("cli_env/probe.rs", "probe_login_shell_with") => {
+            defined_at(code, at) || in_body_of(code, "probe_login_shell", at)
+        }
+        (_, "ProbeOptions") => !is_literal(code, at),
+        _ => false,
+    }
+}
+
+/// Tells if the type name at `at` starts a struct literal: `{` follows, and
+/// the name is not the head of a `struct`, `impl` or `for` item.
+fn is_literal(code: &str, at: usize) -> bool {
+    let after = code[at..]
+        .trim_start_matches(|c: char| is_ident(c))
+        .trim_start();
+    let before = code[..at].trim_end();
+    after.starts_with('{')
+        && !["struct", "impl", "for"]
+            .iter()
+            .any(|keyword| before.ends_with(keyword))
+}
+
+/// Rule 5 in doc comments: a code block of a doc comment is a doctest, which
+/// builds the library with no `cfg(test)`. Each word of the login shell in
+/// such a block is a hit, in each file.
+fn doc_test_uses(source: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut in_block = false;
+    for (index, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let Some(doc) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//!"))
+        else {
+            in_block = false;
+            continue;
+        };
+        if doc.trim_start().starts_with("```") {
+            in_block = !in_block;
+            continue;
+        }
+        if in_block {
+            for hit in LOGIN_SHELL_ENTRY
+                .find_iter(doc)
+                .chain(LOGIN_SHELL_PROBE.find_iter(doc))
+            {
+                hits.push(format!("line {} (doctest): {}", index + 1, hit.as_str()));
+            }
         }
     }
     hits
@@ -1119,7 +1202,8 @@ fn the_login_shell_check_finds_the_default_of_before_review_round_2() {
         login_shell_uses("cli_env/mod.rs", old_contract),
         [
             "line 1: impl Default for ProviderOptions",
-            "line 3: from_app_env"
+            "line 3: from_app_env",
+            "line 3: LoginShell"
         ]
     );
     let old_service =
@@ -1133,7 +1217,8 @@ fn the_login_shell_check_finds_the_default_of_before_review_round_2() {
 #[test]
 fn the_login_shell_check_permits_the_entry_point_and_the_definitions_only() {
     let entry = "state::start(&handle, cli_env::ProviderOptions::login_shell()).await;";
-    assert!(login_shell_uses("lib.rs", entry).is_empty());
+    let setup = format!("fn setup(app: &App) {{\n    {entry}\n}}\n");
+    assert!(login_shell_uses("lib.rs", &setup).is_empty());
     assert_eq!(login_shell_uses("state.rs", entry), ["line 1: login_shell"]);
     assert_eq!(
         login_shell_uses("tests/ipc.rs", entry),
@@ -1159,7 +1244,8 @@ fn the_login_shell_check_permits_the_entry_point_and_the_definitions_only() {
     // A probe with options of its own: only in `cli_env/`.
     let probe =
         "let p = Probe::LoginShell(ProbeOptions { limit, shell_var: None, shell_env: vec![] });";
-    assert!(login_shell_uses("cli_env/service.rs", probe).is_empty());
+    let in_test = format!("#[cfg(test)]\nmod tests {{\n    {probe}\n}}\n");
+    assert!(login_shell_uses("cli_env/service.rs", &in_test).is_empty());
     assert_eq!(
         login_shell_uses("tests/ipc.rs", probe),
         ["line 1: LoginShell", "line 1: ProbeOptions"]
@@ -1204,9 +1290,54 @@ fn the_login_shell_check_finds_the_evasion_forms_of_review_round_3() {
         "pub fn other() -> Probe { Probe::LoginShell(ProbeOptions::from_app_env(PROBE_LIMIT)) }\n";
     assert_eq!(
         login_shell_uses("cli_env/mod.rs", builder),
-        ["line 1: from_app_env"]
+        ["line 1: from_app_env", "line 1: LoginShell"]
     );
     // The definitions of today pass.
     let contract = "pub use probe::{probe_login_shell, probe_login_shell_with};\nimpl ProbeOptions {\n    pub fn from_app_env(limit: Duration) -> Self { todo() }\n}\nimpl ProviderOptions {\n    pub fn login_shell() -> Self {\n        Self { probe: Probe::LoginShell(ProbeOptions::from_app_env(PROBE_LIMIT)) }\n    }\n}\n";
     assert!(login_shell_uses("cli_env/mod.rs", contract).is_empty());
+}
+
+#[test]
+fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
+    // (a) `lib.rs` may call `login_shell` only in `setup`.
+    let entry = "fn setup(app: &App) {\n    start(ProviderOptions::login_shell());\n}\npub fn app_options() -> ProviderOptions {\n    ProviderOptions::login_shell()\n}\n";
+    assert_eq!(login_shell_uses("lib.rs", entry), ["line 5: login_shell"]);
+    // (b) A new constructor in `cli_env/` with a literal, or a direct probe.
+    let literal = "pub fn other() -> Probe {\n    Probe::LoginShell(ProbeOptions { limit, shell_var: None, shell_env: Vec::new() })\n}\n";
+    assert_eq!(
+        login_shell_uses("cli_env/service.rs", literal),
+        ["line 2: LoginShell", "line 2: ProbeOptions"]
+    );
+    assert_eq!(
+        login_shell_uses("cli_env/mod.rs", literal),
+        ["line 2: LoginShell", "line 2: ProbeOptions"]
+    );
+    let direct =
+        "pub async fn run(options: &ProbeOptions) { probe_login_shell_with(options).await; }\n";
+    assert_eq!(
+        login_shell_uses("cli_env/build.rs", direct),
+        ["line 1: probe_login_shell_with"]
+    );
+    // In a test of `cli_env/`, a probe with options of its own is permitted:
+    // the guard of a test build refuses one with no HOME and ZDOTDIR.
+    let test = format!(
+        "#[cfg(test)]\nmod tests {{\n    fn t() {{ {} }}\n}}\n",
+        literal.replace('\n', " ")
+    );
+    assert!(login_shell_uses("cli_env/service.rs", &test).is_empty());
+    // The places of today pass.
+    let contract = "pub struct ProbeOptions {\n    pub limit: Duration,\n}\nimpl ProbeOptions {\n    pub fn from_app_env(limit: Duration) -> Self { Self { limit } }\n}\npub enum Probe {\n    LoginShell(ProbeOptions),\n}\nimpl ProviderOptions {\n    pub fn login_shell() -> Self {\n        Self { probe: Probe::LoginShell(ProbeOptions::from_app_env(PROBE_LIMIT)) }\n    }\n}\n";
+    assert!(login_shell_uses("cli_env/mod.rs", contract).is_empty());
+    let service = "async fn base_environment(probe: Probe) {\n    match probe {\n        Probe::LoginShell(options) => probe_login_shell_with(&options).await,\n    }\n}\n";
+    assert!(login_shell_uses("cli_env/service.rs", service).is_empty());
+    // (c) A doctest.
+    let doc = "/// Example:\n///\n/// ```\n/// let o = ProviderOptions::login_shell();\n/// ```\n///\n/// The text `login_shell` out of a block is prose.\npub fn f() {}\n";
+    assert_eq!(
+        login_shell_uses("hub/mod.rs", doc),
+        ["line 4 (doctest): login_shell"]
+    );
+    assert_eq!(
+        login_shell_uses("cli_env/mod.rs", doc),
+        ["line 4 (doctest): login_shell"]
+    );
 }

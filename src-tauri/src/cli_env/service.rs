@@ -23,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
 use super::discover::override_variable;
-use super::probe::{Isolation, LEADER_POLL, Launcher, PIPE_GRACE, Watched};
+use super::probe::{GoneSince, Isolation, LEADER_POLL, Launcher, Watched};
 use super::{
     AgentEnv, DiscoverError, Discovered, FoundBy, Probe, ProbeOptions, ProviderError,
     ProviderOptions, ReadyProvider, build_agent_env, discover, missing_flags,
@@ -546,21 +546,15 @@ where
     F: std::future::Future<Output = Result<(Vec<u8>, Vec<u8>), String>>,
 {
     tokio::pin!(reads);
-    let mut gone_since: Option<Instant> = None;
+    let mut gone = GoneSince::default();
     loop {
         if let Ok(result) = tokio::time::timeout(LEADER_POLL, &mut reads).await {
             return result;
         }
-        if watched.exited() {
-            let since = *gone_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= PIPE_GRACE {
-                return Err(
-                    "the CLI exited, and a process that it started keeps its output open"
-                        .to_owned(),
-                );
-            }
-        } else {
-            gone_since = None;
+        if gone.exited(watched.exited(), Instant::now()) {
+            return Err(
+                "the CLI exited, and a process that it started keeps its output open".to_owned(),
+            );
         }
     }
 }

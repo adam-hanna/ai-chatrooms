@@ -194,10 +194,10 @@ pub enum ProbeError {
     NoMarkers,
     #[error("no login shell is known for this account")]
     NoShell,
-    /// A test build, or `AICHATROOMS_NO_LOGIN_SHELL=1`, and the options give
-    /// the probe shell no `HOME` of its own: the probe would run the rc files
-    /// of the user.
-    #[error("the login-shell probe is off in tests unless it gets a HOME of its own")]
+    /// A test build, or `AICHATROOMS_NO_LOGIN_SHELL=1`, and the options do
+    /// not give the probe shell both a `HOME` and a `ZDOTDIR` of its own: the
+    /// probe would run the rc files of the user.
+    #[error("the login-shell probe is off in tests unless it gets a HOME and a ZDOTDIR of its own")]
     Disabled,
 }
 
