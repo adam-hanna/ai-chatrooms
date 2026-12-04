@@ -758,7 +758,7 @@ mod tests {
             error,
             HubError::KindNotAllowed(MessageKind::System)
         ));
-        assert_eq!(error.to_string(), "an agent cannot send the kind system");
+        assert_eq!(error.to_string(), "only the app can send the kind system");
     }
 
     #[test]

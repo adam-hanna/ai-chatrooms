@@ -3,7 +3,9 @@
 //! Each command lives in a file for its area in `src/commands/`, for example
 //! `src/commands/app.rs`. This file only declares the areas and registers the
 //! handler. Keep it thin: a command makes one call to a handle or to a store
-//! read (`docs/design.md`, section 1).
+//! read (`docs/design.md`, section 1). Map each error with the functions of
+//! `src/commands/support.rs`, so that no message for the UI holds the text of
+//! a database error.
 //!
 //! To add a command:
 //!
@@ -38,6 +40,10 @@ mod providers;
 pub use providers::*;
 mod rooms;
 pub use rooms::*;
+
+// The error map and the log of the command bodies. It is not an area and has
+// no command.
+mod support;
 
 /// Makes [`COMMAND_NAMES`] and [`handler`] from the list in `command_list.rs`.
 macro_rules! command_list {
