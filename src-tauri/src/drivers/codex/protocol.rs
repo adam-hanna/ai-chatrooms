@@ -46,9 +46,19 @@ pub mod method {
     pub const THREAD_START: &str = "thread/start";
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const TURN_START: &str = "turn/start";
+    pub const MCP_SERVER_STATUS_LIST: &str = "mcpServerStatus/list";
 }
 
+/// The notification that tells the state of each MCP server that a thread
+/// starts (#9). Read it with [`mcp_startup`].
+pub const MCP_STARTUP_STATUS_UPDATED: &str = "mcpServer/startupStatus/updated";
+
 /// One message from the server.
+///
+/// The derived `Debug` prints the full `params` and `result`. They hold
+/// message bodies, tool inputs, and the results of `config/read` and
+/// `account/read` ("Never log" in `docs/drivers.md`). Log a value of this
+/// type only at debug level, and never for those two results.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     /// The answer to a request of the client.
@@ -248,9 +258,11 @@ pub fn model_list_params(cursor: Option<&str>) -> Value {
 /// again on each start and resume").
 ///
 /// `disabled_servers` holds the names from [`server_names_from_config_read`].
-/// Each one gets `{"enabled": false}`, but the bus name: the bus entry replaces
-/// it. M1 maps only `FullAuto`: a different preset is
-/// `DriverError::Unsupported`.
+/// Each one gets `{"enabled": false}`. When it holds the bus name (`room`),
+/// the result is `DriverError::InvalidConfig`: a thread `config` merges with
+/// the configuration of the user and does not replace it (#9), and the merge
+/// of the bus entry with a user entry of the same name is not tested. M1 maps
+/// only `FullAuto`: a different preset is `DriverError::Unsupported`.
 pub fn thread_start_params(cfg: &LaunchConfig, disabled_servers: &[String]) -> DriverResult<Value> {
     Ok(Value::Object(thread_params(cfg, disabled_servers)?))
 }
@@ -278,9 +290,13 @@ fn thread_params(
     let (approval_policy, sandbox) = preset_settings(cfg.permission_preset)?;
     let mut servers = Map::new();
     for name in disabled_servers {
-        if name != SERVER_NAME {
-            servers.insert(name.clone(), json!({ "enabled": false }));
+        if name == SERVER_NAME {
+            return Err(DriverError::InvalidConfig(format!(
+                "the Codex configuration has an MCP server with the name \"{SERVER_NAME}\", \
+                 which the room bus uses; rename that server in the Codex configuration"
+            )));
         }
+        servers.insert(name.clone(), json!({ "enabled": false }));
     }
     servers.insert(
         SERVER_NAME.to_owned(),
@@ -538,6 +554,155 @@ pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+/// The parameters of `mcpServerStatus/list` for one thread. The call always
+/// names a thread: with no `threadId` it starts each configured server (#9).
+pub fn mcp_server_status_list_params(thread: &SessionId) -> Value {
+    json!({ "threadId": thread.as_str(), "detail": "toolsAndAuthOnly" })
+}
+
+/// One entry of an `mcpServerStatus/list` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    /// `"connected"` for a server that runs, `"disabled"` for a server with
+    /// `enabled: false` (#9).
+    pub runtime_status: String,
+}
+
+/// The `name` and `runtimeStatus` of each entry of an `mcpServerStatus/list`
+/// result. It reads no other member (the entries hold the tools and the
+/// origin of each server).
+pub fn mcp_server_statuses(result: &Value) -> Result<Vec<McpServerStatus>, ProtocolError> {
+    const WHAT: &str = "the mcpServerStatus/list result";
+    let data = result
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(ProtocolError::shape(WHAT, "no `data` array"))?;
+    data.iter()
+        .map(|entry| {
+            let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+            Ok(McpServerStatus {
+                name: text("name").ok_or(ProtocolError::shape(WHAT, "an entry has no `name`"))?,
+                runtime_status: text("runtimeStatus").ok_or(ProtocolError::shape(
+                    WHAT,
+                    "an entry has no `runtimeStatus`",
+                ))?,
+            })
+        })
+        .collect()
+}
+
+/// The cursor of the next `mcpServerStatus/list` page. `None`: this is the
+/// last page.
+pub fn mcp_server_status_next_cursor(result: &Value) -> Result<Option<String>, ProtocolError> {
+    match result.get("nextCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) => Ok(Some(cursor.clone())),
+        Some(_) => Err(ProtocolError::shape(
+            "the mcpServerStatus/list result",
+            "`nextCursor` is not a string",
+        )),
+    }
+}
+
+/// The state in one `mcpServer/startupStatus/updated` notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpStartupState {
+    Starting,
+    Ready,
+    Failed,
+    /// A value that the recordings do not have.
+    Other,
+}
+
+/// One `mcpServer/startupStatus/updated` notification (#9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStartup {
+    /// The name of the server. Codex sends the notification only for a server
+    /// that it starts.
+    pub name: String,
+    pub state: McpStartupState,
+    /// The error text of a failed start, with no bus token.
+    pub failure: Option<String>,
+}
+
+/// Reads the `params` of one `mcpServer/startupStatus/updated` notification.
+pub fn mcp_startup(params: &Value) -> Result<McpStartup, ProtocolError> {
+    const WHAT: &str = "mcpServer/startupStatus/updated";
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(ProtocolError::shape(WHAT, "no `name`"))?;
+    let state = match params.get("status").and_then(Value::as_str) {
+        Some("starting") => McpStartupState::Starting,
+        Some("ready") => McpStartupState::Ready,
+        Some("failed") => McpStartupState::Failed,
+        Some(_) => McpStartupState::Other,
+        None => return Err(ProtocolError::shape(WHAT, "no `status`")),
+    };
+    let error = params.get("error");
+    let failure = error
+        .and_then(Value::as_str)
+        .or_else(|| {
+            error
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| params.get("failureReason").and_then(Value::as_str))
+        .map(redact_bus_url);
+    Ok(McpStartup {
+        name: name.to_owned(),
+        state,
+        failure,
+    })
+}
+
+/// Why the MCP start check failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpCheckFailure {
+    /// `StartCheck::BusConnection`: the bus server is not `connected`.
+    #[error("the bus MCP server is not connected")]
+    BusNotConnected,
+    /// `StartCheck::McpIsolation`: these servers started or are not disabled.
+    #[error("MCP servers other than the bus are active: {}", .0.join(", "))]
+    OtherServers(Vec<String>),
+}
+
+/// The start check of design 5.4 (`docs/drivers.md`, #9, "The mechanism for
+/// `codex app-server`", step 3). `started` holds the names of the
+/// `mcpServer/startupStatus/updated` notifications of the thread, and `list`
+/// the [`mcp_server_statuses`] of the thread. The check passes when no name
+/// other than the bus is in `started`, each other entry of `list` is
+/// `disabled`, and the bus entry is `connected`.
+pub fn mcp_start_check(
+    started: &[String],
+    list: &[McpServerStatus],
+) -> Result<(), McpCheckFailure> {
+    let mut others: Vec<String> = started
+        .iter()
+        .filter(|name| *name != SERVER_NAME)
+        .cloned()
+        .chain(
+            list.iter()
+                .filter(|server| server.name != SERVER_NAME && server.runtime_status != "disabled")
+                .map(|server| server.name.clone()),
+        )
+        .collect();
+    others.sort();
+    others.dedup();
+    if !others.is_empty() {
+        return Err(McpCheckFailure::OtherServers(others));
+    }
+    let connected = list
+        .iter()
+        .any(|server| server.name == SERVER_NAME && server.runtime_status == "connected");
+    if connected {
+        Ok(())
+    } else {
+        Err(McpCheckFailure::BusNotConnected)
+    }
 }
 
 /// The thread of a notification or of a server request: `params.threadId`, or
@@ -1049,12 +1214,28 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_server_with_the_bus_name_is_not_disabled() {
-        let names = vec!["room".to_owned(), "mail".to_owned(), "mail".to_owned()];
+    fn a_configured_server_with_the_bus_name_is_invalid_config() {
+        let names = vec!["mail".to_owned(), SERVER_NAME.to_owned()];
+        let thread = SessionId::from("t");
+        for result in [
+            thread_start_params(&config(), &names),
+            thread_resume_params(&config(), &thread, &names),
+        ] {
+            let Err(DriverError::InvalidConfig(text)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(text.contains("\"room\""), "{text}");
+            assert!(text.contains("rename"), "{text}");
+            assert!(
+                !text.contains(TOKEN) && !text.contains("127.0.0.1"),
+                "{text}"
+            );
+        }
+        // A name twice is one entry.
+        let names = vec!["mail".to_owned(), "mail".to_owned()];
         let params = thread_start_params(&config(), &names).unwrap();
         let servers = params["config"]["mcp_servers"].as_object().unwrap();
         assert_eq!(servers.len(), 2);
-        assert_eq!(servers["room"]["url"], bus_url());
         assert_eq!(servers["mail"], json!({ "enabled": false }));
     }
 
@@ -1404,6 +1585,197 @@ mod tests {
         );
         assert_eq!(thread_id_of(&json!({ "threadId": "" })), None);
         assert_eq!(thread_id_of(&json!({ "threadId": 4 })), None);
+    }
+
+    // The MCP start check (issue #95).
+
+    fn status(name: &str, runtime_status: &str) -> McpServerStatus {
+        McpServerStatus {
+            name: name.into(),
+            runtime_status: runtime_status.into(),
+        }
+    }
+
+    /// The startup notifications of the thread of a recorded run.
+    fn recorded_startups(run: &str) -> Vec<McpStartup> {
+        stdout_lines(&run_dir(run))
+            .iter()
+            .filter_map(|line| match parse_line(line) {
+                Ok(Incoming::Notification { method, params })
+                    if method == MCP_STARTUP_STATUS_UPDATED =>
+                {
+                    Some(mcp_startup(&params).unwrap())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mcp_server_status_list_params_equal_the_recorded_request() {
+        let recorded = recorded_params("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
+        let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
+        assert_eq!(mcp_server_status_list_params(&thread), recorded);
+    }
+
+    #[test]
+    fn mcp_server_statuses_reads_the_name_and_the_runtime_status_of_the_recorded_result() {
+        let result = recorded_result("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
+        // The test server of spike #9 has the name `bus`.
+        assert_eq!(
+            mcp_server_statuses(&result),
+            Ok(vec![status("bus", "connected")])
+        );
+        assert_eq!(mcp_server_status_next_cursor(&result), Ok(None));
+        assert_eq!(
+            mcp_server_status_next_cursor(&json!({ "nextCursor": "2" })),
+            Ok(Some("2".into()))
+        );
+        assert!(mcp_server_status_next_cursor(&json!({ "nextCursor": 2 })).is_err());
+        for bad in [
+            json!({}),
+            json!({ "data": [{ "name": "a" }] }),
+            json!({ "data": [{ "runtimeStatus": "connected" }] }),
+            json!({ "data": [3] }),
+        ] {
+            assert!(mcp_server_statuses(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mcp_startup_reads_the_recorded_notifications() {
+        assert_eq!(
+            recorded_startups("app-server-mcp-approval"),
+            [
+                McpStartup {
+                    name: "bus".into(),
+                    state: McpStartupState::Starting,
+                    failure: None
+                },
+                McpStartup {
+                    name: "bus".into(),
+                    state: McpStartupState::Ready,
+                    failure: None
+                },
+            ]
+        );
+        let startups = recorded_startups("app-server");
+        assert!(!startups.is_empty());
+        assert!(startups.iter().all(|startup| startup.name == "codex_apps"));
+    }
+
+    #[test]
+    fn mcp_startup_reads_a_failure_with_no_bus_token_and_refuses_a_bad_shape() {
+        let failure = format!("handshake with {} failed", bus_url());
+        for params in [
+            json!({ "name": "room", "status": "failed", "error": failure }),
+            json!({ "name": "room", "status": "failed", "error": { "message": failure } }),
+            json!({ "name": "room", "status": "failed", "error": null, "failureReason": failure }),
+        ] {
+            let startup = mcp_startup(&params).unwrap();
+            assert_eq!(startup.state, McpStartupState::Failed);
+            let text = startup.failure.unwrap();
+            assert!(!text.contains(TOKEN), "{text}");
+            assert!(text.contains("/mcp/<redacted>"), "{text}");
+        }
+        assert_eq!(
+            mcp_startup(&json!({ "name": "room", "status": "paused" }))
+                .unwrap()
+                .state,
+            McpStartupState::Other
+        );
+        assert!(mcp_startup(&json!({ "status": "ready" })).is_err());
+        assert!(mcp_startup(&json!({ "name": "room" })).is_err());
+    }
+
+    #[test]
+    fn mcp_start_check_passes_only_for_a_connected_bus_and_no_other_active_server() {
+        let room = SERVER_NAME;
+        assert_eq!(
+            mcp_start_check(&[room.into()], &[status(room, "connected")]),
+            Ok(())
+        );
+        assert_eq!(
+            mcp_start_check(
+                &[room.into(), room.into()],
+                &[status("mail", "disabled"), status(room, "connected")]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            mcp_start_check(
+                &[room.into(), "codex_apps".into()],
+                &[status(room, "connected")]
+            ),
+            Err(McpCheckFailure::OtherServers(vec!["codex_apps".into()]))
+        );
+        assert_eq!(
+            mcp_start_check(
+                &[room.into()],
+                &[
+                    status(room, "connected"),
+                    status("mail", "connected"),
+                    status("b", "starting")
+                ]
+            ),
+            Err(McpCheckFailure::OtherServers(vec![
+                "b".into(),
+                "mail".into()
+            ]))
+        );
+        for list in [
+            vec![],
+            vec![status(room, "failed")],
+            vec![status(room, "disabled"), status("mail", "disabled")],
+        ] {
+            assert_eq!(
+                mcp_start_check(&[room.into()], &list),
+                Err(McpCheckFailure::BusNotConnected),
+                "{list:?}"
+            );
+        }
+        assert_eq!(
+            McpCheckFailure::OtherServers(vec!["a".into(), "b".into()]).to_string(),
+            "MCP servers other than the bus are active: a, b"
+        );
+    }
+
+    #[test]
+    fn mcp_start_check_on_the_recorded_runs() {
+        // The run of spike #9 with the isolation config passes when its test
+        // server takes the bus name.
+        let rename = |name: &str| {
+            if name == "bus" {
+                SERVER_NAME.to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        let started: Vec<String> = recorded_startups("app-server-mcp-approval")
+            .iter()
+            .map(|startup| rename(&startup.name))
+            .collect();
+        let list: Vec<McpServerStatus> = mcp_server_statuses(&recorded_result(
+            "app-server-mcp-approval",
+            method::MCP_SERVER_STATUS_LIST,
+        ))
+        .unwrap()
+        .into_iter()
+        .map(|server| McpServerStatus {
+            name: rename(&server.name),
+            ..server
+        })
+        .collect();
+        assert_eq!(mcp_start_check(&started, &list), Ok(()));
+        // The run of spike #8 had no isolation: `codex_apps` started.
+        let started: Vec<String> = recorded_startups("app-server")
+            .into_iter()
+            .map(|startup| startup.name)
+            .collect();
+        assert_eq!(
+            mcp_start_check(&started, &list),
+            Err(McpCheckFailure::OtherServers(vec!["codex_apps".into()]))
+        );
     }
 
     // redact_bus_url

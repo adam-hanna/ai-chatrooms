@@ -22,10 +22,13 @@
 //!
 //! Fail closed: an unknown notification and an unknown item type give no
 //! event. A known notification with an unknown shape gives a
-//! [`ProtocolError`], and the state of the parser does not change. The parser
-//! logs only method names and item types, at debug level.
+//! [`ProtocolError`], and the turns of the parser do not change. When the
+//! error leaves a turn that no later notification can end, the parser sets
+//! [`ThreadParser::is_blocked`], and the driver ends the turn with
+//! [`ThreadParser::fail_active_turn`]. The parser logs only method names and
+//! item types, at debug level.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Map, Value, json};
 
@@ -49,8 +52,21 @@ pub const SUMMARY_MAX_BYTES: usize = 4096;
 /// forgotten, and its late result gives no event.
 const MAX_OPEN_TOOLS: usize = 1024;
 
+/// The most Codex turn IDs of ended turns that the parser keeps, so that a
+/// late message of an ended turn gives no event and no error.
+const MAX_ENDED_TURNS: usize = 64;
+
 /// The state of one thread: the turn in progress, the inputs of that turn,
 /// and the tool items that wait for their result.
+///
+/// Recovery rule for the driver. An `Err` of [`ThreadParser::on_notification`]
+/// keeps the state, but two cases leave a turn that no later notification can
+/// end: a `turn/completed` of the active turn that the parser cannot read, and
+/// a `turn/started` of another turn while a turn is active. Then
+/// [`ThreadParser::is_blocked`] is true. After each `Err`, the driver checks
+/// it, and if it is true, sends the events of
+/// [`ThreadParser::fail_active_turn`]. The driver also calls
+/// `fail_active_turn` when the process exits or a turn passes its time limit.
 pub struct ThreadParser {
     next_turn_id: TurnIdSource,
     /// A turn that `turn/start` returned and that has no `turn/started` yet.
@@ -64,6 +80,10 @@ pub struct ThreadParser {
     in_compaction: bool,
     /// The last `context_tokens`, for `Compacted.before_tokens`.
     last_context_tokens: Option<u64>,
+    /// The Codex IDs of the last ended turns, oldest first.
+    ended: VecDeque<String>,
+    /// A protocol error left a turn that only `fail_active_turn` ends.
+    blocked: bool,
 }
 
 struct Turn {
@@ -86,7 +106,9 @@ impl std::fmt::Debug for ThreadParser {
         f.debug_struct("ThreadParser")
             .field("active", &self.active.as_ref().map(|turn| &turn.id))
             .field("open_tools", &self.open_tools.len())
+            .field("waiting", &self.expected.as_ref().map(|turn| &turn.id))
             .field("in_compaction", &self.in_compaction)
+            .field("blocked", &self.blocked)
             .finish_non_exhaustive()
     }
 }
@@ -107,12 +129,74 @@ impl ThreadParser {
             tool_seq: 0,
             in_compaction: false,
             last_context_tokens: None,
+            ended: VecDeque::new(),
+            blocked: false,
         }
     }
 
-    /// The turn between `turn/started` and `turn/completed`.
+    /// The turn between `turn/started` and `turn/completed`. It is `None`
+    /// between the `turn/start` result and `turn/started`: use
+    /// [`Self::has_turn`] as the `TurnRunning` guard.
     pub fn active_turn(&self) -> Option<&TurnId> {
         self.active.as_ref().map(|turn| &turn.id)
+    }
+
+    /// The turn between the `turn/start` result and `turn/started`.
+    pub fn waiting_turn(&self) -> Option<&TurnId> {
+        self.expected.as_ref().map(|turn| &turn.id)
+    }
+
+    /// True from the `turn/start` result until the end of the turn: an active
+    /// turn, or a turn that waits for `turn/started`. This is the `TurnRunning`
+    /// guard of `prompt`: a second `turn/start` steers the turn (#10).
+    pub fn has_turn(&self) -> bool {
+        self.active.is_some() || self.expected.is_some()
+    }
+
+    /// True when a protocol error left a turn that only
+    /// [`Self::fail_active_turn`] ends (see the recovery rule of
+    /// [`ThreadParser`]).
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
+    /// Ends the turn of this thread from outside: after a protocol error that
+    /// blocks the thread, when the process exits, or at a time limit.
+    ///
+    /// - An active turn gives `TurnCompleted { stop: Failed, inputs }`.
+    /// - A turn that waits for `turn/started` gives `TurnStarted`, then
+    ///   `TurnCompleted { stop: Failed, inputs }`, so that the turn ID that
+    ///   `prompt` returned starts and ends one time.
+    /// - No turn gives no event.
+    ///
+    /// It clears the active turn, the waiting turn, the compaction flag and
+    /// the blocked flag. A later notification of an ended Codex turn gives no
+    /// event. A late `ToolResult` of a tool item of that turn is still an
+    /// event.
+    pub fn fail_active_turn(&mut self) -> Vec<DriverEvent> {
+        let mut events = Vec::with_capacity(3);
+        if let Some(turn) = self.active.take() {
+            self.remember_ended(&turn.vendor);
+            events.push(DriverEvent::TurnCompleted {
+                turn_id: turn.id,
+                stop: StopReason::Failed,
+                inputs: turn.inputs,
+            });
+        }
+        if let Some(turn) = self.expected.take() {
+            self.remember_ended(&turn.vendor);
+            events.push(DriverEvent::TurnStarted {
+                turn_id: turn.id.clone(),
+            });
+            events.push(DriverEvent::TurnCompleted {
+                turn_id: turn.id,
+                stop: StopReason::Failed,
+                inputs: turn.inputs,
+            });
+        }
+        self.in_compaction = false;
+        self.blocked = false;
+        events
     }
 
     /// The Codex ID of the active turn, for `turn/interrupt` and the
@@ -142,6 +226,12 @@ impl ThreadParser {
                 what: "the turn/start result",
                 reason: "no `turn.id`",
             })?;
+        if self.ended.iter().any(|ended| ended == vendor) {
+            return Err(ProtocolError::Shape {
+                what: "the turn/start result",
+                reason: "the turn already ended",
+            });
+        }
         for turn in [self.active.as_mut(), self.expected.as_mut()]
             .into_iter()
             .flatten()
@@ -191,10 +281,16 @@ impl ThreadParser {
     fn turn_started(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
         const WHAT: &str = "turn/started";
         let vendor = turn_id_member(params, WHAT)?;
+        if self.is_ended(vendor) {
+            return Ok(Vec::new());
+        }
         if let Some(active) = &self.active {
             if active.vendor == vendor {
                 return Ok(Vec::new());
             }
+            // Codex runs another turn. The parser cannot tell how the active
+            // turn ended: only `fail_active_turn` ends it.
+            self.blocked = true;
             return Err(ProtocolError::Shape {
                 what: WHAT,
                 reason: "a turn started while another turn is active",
@@ -221,16 +317,40 @@ impl ThreadParser {
 
     fn turn_completed(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
         const WHAT: &str = "turn/completed";
-        let vendor = turn_id_member(params, WHAT)?;
+        let vendor = match turn_id_member(params, WHAT) {
+            Ok(vendor) => vendor,
+            Err(error) => {
+                // It can be the end of the turn of this thread.
+                self.blocked |= self.has_turn();
+                return Err(error);
+            }
+        };
+        if self.is_ended(vendor) {
+            return Ok(Vec::new());
+        }
+        let ours = self.is_active(vendor)
+            || self
+                .expected
+                .as_ref()
+                .is_some_and(|turn| turn.vendor == vendor);
         let turn = &params["turn"];
         let stop = match turn.get("status").and_then(Value::as_str) {
             Some("completed") => StopReason::Completed,
             Some("interrupted") => StopReason::Interrupted,
             Some("failed") => StopReason::Failed,
-            Some(_) => return Err(ProtocolError::shape(WHAT, "unknown `turn.status`")),
-            None => return Err(ProtocolError::shape(WHAT, "no `turn.status`")),
+            other => {
+                self.blocked |= ours;
+                let reason = if other.is_some() {
+                    "unknown `turn.status`"
+                } else {
+                    "no `turn.status`"
+                };
+                return Err(ProtocolError::shape(WHAT, reason));
+            }
         };
-        if self.active.as_ref().map(|turn| turn.vendor.as_str()) != Some(vendor) {
+        if !self.is_active(vendor) {
+            // The end of the waiting turn, with no `turn/started`.
+            self.blocked |= ours;
             return Err(ProtocolError::shape(
                 WHAT,
                 "the turn is not the active turn",
@@ -239,7 +359,9 @@ impl ThreadParser {
         let Some(active) = self.active.take() else {
             return Err(ProtocolError::shape(WHAT, "no turn is active"));
         };
+        self.remember_ended(&active.vendor);
         self.in_compaction = false;
+        self.blocked = false;
         let mut events = Vec::with_capacity(2);
         // `turn.error` repeats the last `error` notification of a failed turn
         // (#8, #10). Send it only when that notification did not come.
@@ -317,7 +439,11 @@ impl ThreadParser {
                 (format!("mcp__{server}__{tool}"), input)
             }
             "contextCompaction" => {
-                self.in_compaction = true;
+                // Only a compaction in the active turn holds back `Usage`.
+                let turn = params.get("turnId").and_then(Value::as_str);
+                if self.active.is_some() && turn.is_none_or(|turn| self.is_active(turn)) {
+                    self.in_compaction = true;
+                }
                 return Ok(Vec::new());
             }
             other => {
@@ -450,6 +576,17 @@ impl ThreadParser {
             .is_some_and(|turn| turn.vendor == vendor_turn)
     }
 
+    fn is_ended(&self, vendor_turn: &str) -> bool {
+        self.ended.iter().any(|ended| ended == vendor_turn)
+    }
+
+    fn remember_ended(&mut self, vendor_turn: &str) {
+        if self.ended.len() >= MAX_ENDED_TURNS {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(vendor_turn.to_owned());
+    }
+
     fn remember_tool(&mut self, id: &str) {
         if self.open_tools.len() >= MAX_OPEN_TOOLS {
             let oldest = self
@@ -470,7 +607,7 @@ impl ThreadParser {
 /// retry (`willRetry: true`) is `Other`: Codex can still refresh the login,
 /// and the last error of the turn tells.
 fn error_kind(info: Option<&Value>, recoverable: bool) -> ErrorKind {
-    if !recoverable && info.is_some_and(has_status_401) {
+    if !recoverable && info.is_some_and(|info| has_status_401(info) || is_unauthorized(info)) {
         ErrorKind::LoginNeeded
     } else {
         ErrorKind::Other
@@ -485,6 +622,16 @@ fn has_status_401(info: &Value) -> bool {
         || info
             .as_object()
             .is_some_and(|variants| variants.values().any(status))
+}
+
+/// The variant `unauthorized` of `codexErrorInfo`, as a string or as the key
+/// of an object. It is in the schema of 0.158.0 (#8, #32). No recording has
+/// it: an expired login is not tested.
+fn is_unauthorized(info: &Value) -> bool {
+    info.as_str() == Some("unauthorized")
+        || info
+            .as_object()
+            .is_some_and(|variants| variants.contains_key("unauthorized"))
 }
 
 /// `ok` and `summary` of a `commandExecution` item. `ok`: status `completed`
@@ -1053,6 +1200,69 @@ mod tests {
         }
     }
 
+    /// The kind of personal data in a plain text, if any: an e-mail address,
+    /// a home directory or a credential.
+    fn personal_data_in(text: &str) -> Option<&'static str> {
+        static PATTERNS: LazyLock<[(regex::Regex, &str); 3]> = LazyLock::new(|| {
+            [
+                (
+                    regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]{2,}").unwrap(),
+                    "an e-mail address",
+                ),
+                (
+                    regex::Regex::new(r"/(Users|home)/").unwrap(),
+                    "a home directory",
+                ),
+                (
+                    regex::Regex::new(r"(sk-[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]{16,}|Bearer )")
+                        .unwrap(),
+                    "a credential",
+                ),
+            ]
+        });
+        PATTERNS
+            .iter()
+            .find(|(pattern, _)| pattern.is_match(text))
+            .map(|(_, kind)| *kind)
+    }
+
+    /// The `delta` texts of each streamed item of a `stdout.jsonl`, joined by
+    /// `itemId`. The CLI can split a value over two deltas.
+    fn joined_deltas(stdout: &str) -> Vec<(String, String)> {
+        let mut items: Vec<(String, String)> = Vec::new();
+        for line in stdout.lines() {
+            let Ok(Incoming::Notification { method, params }) = parse_line(line) else {
+                continue;
+            };
+            let (Some(item), Some(text)) = (
+                params.get("itemId").and_then(Value::as_str),
+                params.get("delta").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let key = format!("{method} {item}");
+            match items.iter_mut().find(|(id, _)| *id == key) {
+                Some((_, joined)) => joined.push_str(text),
+                None => items.push((key, text.to_owned())),
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn the_scan_finds_a_value_that_is_split_over_text_deltas() {
+        let line = |text: &str| {
+            json!({ "method": "item/agentMessage/delta",
+                "params": { "itemId": "m1", "turnId": "v1", "delta": text } })
+            .to_string()
+        };
+        let stdout = [line("see /Us"), line("ers/someone/x")].join("\n");
+        assert_eq!(personal_data_in(&stdout), None);
+        let joined = joined_deltas(&stdout);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(personal_data_in(&joined[0].1), Some("a home directory"));
+    }
+
     #[test]
     fn the_fixtures_hold_no_personal_data() {
         let email = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]{2,}").unwrap();
@@ -1086,6 +1296,11 @@ mod tests {
                             found[2].chars().all(|c| c == '0' || c == '-'),
                             "{at}: an account or installation ID"
                         );
+                    }
+                    for (item, joined) in joined_deltas(&text) {
+                        if let Some(kind) = personal_data_in(&joined) {
+                            panic!("{at}: {kind} in the joined deltas of {item}");
+                        }
                     }
                 }
             }
@@ -2099,6 +2314,318 @@ mod tests {
         assert!(format!("{parser:?}").starts_with("ThreadParser"));
     }
 
+    // Issue #95: recovery, the turn guard, `unauthorized`.
+
+    fn failed(id: &str, inputs: &[&str]) -> DriverEvent {
+        DriverEvent::TurnCompleted {
+            turn_id: turn(id),
+            stop: StopReason::Failed,
+            inputs: inputs.iter().map(|id| input(id)).collect(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_turn_completed_blocks_and_fail_active_turn_frees_the_thread() {
+        let mut parser = running();
+        assert!(!parser.is_blocked());
+        let result =
+            parser.on_notification("turn/completed", &completed("v1", "cancelled", Value::Null));
+        assert!(result.is_err());
+        assert!(parser.is_blocked());
+        assert_eq!(parser.active_turn(), Some(&turn("turn-1")));
+        assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
+        assert!(!parser.is_blocked() && !parser.has_turn());
+        // A late message of the ended turn gives no event and no error.
+        for (method, params) in [
+            ("turn/completed", completed("v1", "completed", Value::Null)),
+            ("turn/started", started("v1")),
+            ("item/agentMessage/delta", delta("v1", "late")),
+        ] {
+            assert_eq!(
+                parser.on_notification(method, &params),
+                Ok(vec![]),
+                "{method}"
+            );
+        }
+        assert!(
+            parser
+                .on_turn_start_result(&input("late"), &json!({ "turn": { "id": "v1" } }))
+                .is_err()
+        );
+        // The next turn of the thread works.
+        assert_eq!(
+            parser.on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } })),
+            Ok(turn("turn-2"))
+        );
+        assert_eq!(
+            parser.on_notification("turn/started", &started("v2")),
+            Ok(vec![DriverEvent::TurnStarted {
+                turn_id: turn("turn-2")
+            }])
+        );
+        assert_eq!(
+            parser.on_notification("item/agentMessage/delta", &delta("v2", "ok")),
+            Ok(vec![DriverEvent::TextDelta { text: "ok".into() }])
+        );
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v2", "completed", Value::Null)),
+            Ok(vec![DriverEvent::TurnCompleted {
+                turn_id: turn("turn-2"),
+                stop: StopReason::Completed,
+                inputs: vec![input("in-2")],
+            }])
+        );
+    }
+
+    #[test]
+    fn each_error_that_can_leave_a_turn_stuck_blocks_the_thread() {
+        // A turn/completed with no status or no turn ID while a turn runs.
+        for params in [
+            json!({ "turn": { "id": "v1" } }),
+            json!({ "turn": { "status": "completed" } }),
+            json!({}),
+        ] {
+            let mut parser = running();
+            assert!(parser.on_notification("turn/completed", &params).is_err());
+            assert!(parser.is_blocked(), "{params}");
+            assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
+        }
+        // Another turn starts while a turn is active.
+        let mut parser = running();
+        assert!(
+            parser
+                .on_notification("turn/started", &started("v2"))
+                .is_err()
+        );
+        assert!(parser.is_blocked());
+        assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
+        // The waiting turn ends with no turn/started.
+        let mut parser = counter_parser();
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        assert!(
+            parser
+                .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+                .is_err()
+        );
+        assert!(parser.is_blocked());
+        assert_eq!(
+            parser.fail_active_turn(),
+            [
+                DriverEvent::TurnStarted {
+                    turn_id: turn("turn-1")
+                },
+                failed("turn-1", &["in-1"])
+            ]
+        );
+        // An error that leaves no turn stuck does not block.
+        let mut parser = running();
+        for (method, params) in [
+            ("turn/completed", completed("v9", "cancelled", Value::Null)),
+            ("turn/completed", completed("v9", "completed", Value::Null)),
+            ("item/agentMessage/delta", json!({ "delta": 1 })),
+            ("thread/tokenUsage/updated", json!({})),
+            ("error", json!({})),
+            ("turn/started", json!({})),
+        ] {
+            assert!(parser.on_notification(method, &params).is_err(), "{method}");
+            assert!(!parser.is_blocked(), "{method} {params}");
+        }
+        let mut idle = counter_parser();
+        assert!(idle.on_notification("turn/completed", &json!({})).is_err());
+        assert!(!idle.is_blocked());
+    }
+
+    #[test]
+    fn has_turn_covers_the_wait_between_the_turn_start_result_and_turn_started() {
+        let mut parser = counter_parser();
+        assert!(!parser.has_turn());
+        assert_eq!(parser.waiting_turn(), None);
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        assert!(parser.has_turn());
+        assert_eq!(parser.active_turn(), None);
+        assert_eq!(parser.waiting_turn(), Some(&turn("turn-1")));
+        parser
+            .on_notification("turn/started", &started("v1"))
+            .unwrap();
+        assert!(parser.has_turn());
+        assert_eq!(parser.waiting_turn(), None);
+        assert_eq!(parser.active_turn(), Some(&turn("turn-1")));
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        assert!(!parser.has_turn());
+    }
+
+    #[test]
+    fn fail_active_turn_ends_the_waiting_turn_with_a_start_and_no_turn_with_no_event() {
+        let mut parser = counter_parser();
+        assert_eq!(parser.fail_active_turn(), []);
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        parser
+            .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        assert_eq!(
+            parser.fail_active_turn(),
+            [
+                DriverEvent::TurnStarted {
+                    turn_id: turn("turn-1")
+                },
+                failed("turn-1", &["in-1", "in-2"]),
+            ]
+        );
+        assert!(!parser.has_turn());
+        // The turn/started of the ended turn comes late: no event.
+        assert_eq!(
+            parser.on_notification("turn/started", &started("v1")),
+            Ok(vec![])
+        );
+        assert!(!parser.has_turn());
+    }
+
+    #[test]
+    fn fail_active_turn_ends_a_compaction_and_keeps_a_late_tool_result() {
+        let mut parser = running();
+        parser
+            .on_notification("item/started", &command_item("v1", "c1", json!({})))
+            .unwrap();
+        parser
+            .on_notification(
+                "item/started",
+                &json!({ "turnId": "v1",
+                "item": { "type": "contextCompaction", "id": "k" } }),
+            )
+            .unwrap();
+        assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
+        assert_eq!(
+            parser
+                .on_notification("thread/tokenUsage/updated", &usage(9, Value::Null))
+                .unwrap()
+                .len(),
+            1
+        );
+        let done = command_item("v1", "c1", json!({ "status": "failed", "exitCode": 143 }));
+        assert_eq!(
+            parser.on_notification("item/completed", &done),
+            Ok(vec![DriverEvent::ToolResult {
+                id: "c1".into(),
+                ok: false,
+                summary: "exit code 143".into(),
+            }])
+        );
+    }
+
+    #[test]
+    fn a_compaction_item_of_a_turn_that_is_not_active_holds_back_no_usage() {
+        let mut parser = counter_parser();
+        let item = json!({ "turnId": "v0", "item": { "type": "contextCompaction", "id": "k" } });
+        assert_eq!(parser.on_notification("item/started", &item), Ok(vec![]));
+        assert_eq!(
+            parser
+                .on_notification("thread/tokenUsage/updated", &usage(9, Value::Null))
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut parser = running();
+        assert_eq!(parser.on_notification("item/started", &item), Ok(vec![]));
+        assert_eq!(
+            parser
+                .on_notification("thread/tokenUsage/updated", &usage(9, Value::Null))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unauthorized_is_login_needed_when_it_is_final() {
+        for info in [
+            json!("unauthorized"),
+            json!({ "unauthorized": {} }),
+            json!({ "unauthorized": null }),
+        ] {
+            let mut parser = running();
+            let params = |retry: bool| {
+                json!({ "turnId": "v1", "willRetry": retry,
+                "error": { "message": "login refused", "codexErrorInfo": info } })
+            };
+            let kinds: Vec<ErrorKind> = [true, false]
+                .into_iter()
+                .flat_map(|retry| parser.on_notification("error", &params(retry)).unwrap())
+                .map(|event| match event {
+                    DriverEvent::Error { kind, .. } => kind,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(kinds, [ErrorKind::Other, ErrorKind::LoginNeeded], "{info}");
+            // In `turn.error` of a failed turn with no error notification.
+            let mut parser = running();
+            let events = parser
+                .on_notification(
+                    "turn/completed",
+                    &completed(
+                        "v1",
+                        "failed",
+                        json!({ "message": "m", "codexErrorInfo": info }),
+                    ),
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    events[0],
+                    DriverEvent::Error {
+                        kind: ErrorKind::LoginNeeded,
+                        ..
+                    }
+                ),
+                "{events:?}"
+            );
+        }
+        for info in [json!("unauthorizedx"), json!({ "other": "unauthorized" })] {
+            let mut parser = running();
+            let events = parser
+                .on_notification(
+                    "error",
+                    &json!({ "willRetry": false,
+                    "error": { "message": "m", "codexErrorInfo": info } }),
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    events[0],
+                    DriverEvent::Error {
+                        kind: ErrorKind::Other,
+                        ..
+                    }
+                ),
+                "{info}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_server_mcp_denied_gives_the_exact_sequence() {
+        assert_summary(
+            "app-server-mcp-denied",
+            &[
+                "started turn-1",
+                "usage 14268 Some(258400) in=14229 out=39",
+                "call exec-1a5480ac-090c-4120-881e-60918c3f37be mcp__bus__echo",
+                "result exec-1a5480ac-090c-4120-881e-60918c3f37be ok=false",
+                "usage 14397 Some(258400) in=14364 out=33",
+                "text \"MCP tool call requires approval, but approval policy is never\"",
+                "usage 14465 Some(258400) in=14449 out=16",
+                "completed turn-1 Completed [\"input-5\"]",
+            ],
+        );
+    }
+
     // Fuzz tests: no input panics or stops the parser.
 
     static FIXTURE_LINES: LazyLock<Vec<Vec<String>>> = LazyLock::new(|| {
@@ -2339,6 +2866,226 @@ mod tests {
                 }
             }
             assert_each_completion_has_a_start(&events);
+        }
+    }
+
+    // Property of issue #95: the driver can always end a turn and gets its
+    // inputs.
+
+    /// One step of a thread, as the driver of #67 sees it.
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// `prompt`: the driver sends `turn/start` only when `has_turn()` is
+        /// false (the `TurnRunning` guard).
+        Prompt,
+        /// The `turn/start` result arrives, valid or not.
+        Result {
+            vendor: usize,
+            valid: bool,
+        },
+        Started {
+            vendor: usize,
+            valid: bool,
+        },
+        Completed {
+            vendor: usize,
+            status: usize,
+            with_id: bool,
+        },
+        Delta {
+            vendor: usize,
+        },
+        Tool {
+            vendor: usize,
+            item: usize,
+            start: bool,
+        },
+        Compaction {
+            vendor: usize,
+            start: bool,
+        },
+        Usage {
+            valid: bool,
+        },
+        Error {
+            vendor: usize,
+            retry: bool,
+        },
+        Any(&'static str, Value),
+        /// A time limit or a process exit: the driver ends the turn.
+        Fail,
+    }
+
+    const VENDORS: &[&str] = &["v1", "v2", "v3"];
+    const STATUSES: &[&str] = &["completed", "interrupted", "failed", "cancelled", ""];
+
+    fn arb_step() -> impl Strategy<Value = Step> {
+        let vendor = 0..VENDORS.len();
+        prop_oneof![
+            3 => Just(Step::Prompt),
+            3 => (vendor.clone(), prop::bool::weighted(0.9))
+                .prop_map(|(vendor, valid)| Step::Result { vendor, valid }),
+            3 => (vendor.clone(), prop::bool::weighted(0.9))
+                .prop_map(|(vendor, valid)| Step::Started { vendor, valid }),
+            3 => (vendor.clone(), 0..STATUSES.len(), prop::bool::weighted(0.9))
+                .prop_map(|(vendor, status, with_id)| Step::Completed { vendor, status, with_id }),
+            2 => vendor.clone().prop_map(|vendor| Step::Delta { vendor }),
+            2 => (vendor.clone(), 0usize..3, any::<bool>())
+                .prop_map(|(vendor, item, start)| Step::Tool { vendor, item, start }),
+            1 => (vendor.clone(), any::<bool>())
+                .prop_map(|(vendor, start)| Step::Compaction { vendor, start }),
+            1 => any::<bool>().prop_map(|valid| Step::Usage { valid }),
+            1 => (vendor, any::<bool>()).prop_map(|(vendor, retry)| Step::Error { vendor, retry }),
+            1 => (prop::sample::select(METHODS), arb_json())
+                .prop_map(|(method, params)| Step::Any(method, params)),
+            1 => Just(Step::Fail),
+        ]
+    }
+
+    fn notification_of(step: &Step) -> Option<(&'static str, Value)> {
+        let vendor = |index: &usize| VENDORS[*index];
+        Some(match step {
+            Step::Started { vendor: v, valid } => (
+                "turn/started",
+                if *valid {
+                    started(vendor(v))
+                } else {
+                    json!({ "turn": {} })
+                },
+            ),
+            Step::Completed {
+                vendor: v,
+                status,
+                with_id,
+            } => {
+                let mut turn = json!({ "status": STATUSES[*status] });
+                if STATUSES[*status].is_empty() {
+                    turn = json!({});
+                }
+                if *with_id {
+                    turn["id"] = json!(vendor(v));
+                }
+                ("turn/completed", json!({ "threadId": "t", "turn": turn }))
+            }
+            Step::Delta { vendor: v } => ("item/agentMessage/delta", delta(vendor(v), "x")),
+            Step::Tool {
+                vendor: v,
+                item,
+                start,
+            } => (
+                if *start {
+                    "item/started"
+                } else {
+                    "item/completed"
+                },
+                command_item(
+                    vendor(v),
+                    &format!("c{item}"),
+                    json!({ "status": "completed", "exitCode": 0 }),
+                ),
+            ),
+            Step::Compaction { vendor: v, start } => (
+                if *start {
+                    "item/started"
+                } else {
+                    "item/completed"
+                },
+                json!({ "turnId": vendor(v), "item": { "type": "contextCompaction", "id": "k" } }),
+            ),
+            Step::Usage { valid } => (
+                "thread/tokenUsage/updated",
+                if *valid {
+                    usage(5, json!(100))
+                } else {
+                    json!({ "tokenUsage": {} })
+                },
+            ),
+            Step::Error { vendor: v, retry } => (
+                "error",
+                json!({ "turnId": vendor(v), "willRetry": retry,
+                    "error": { "message": "m", "codexErrorInfo": "other" } }),
+            ),
+            Step::Any(method, params) => (method, params.clone()),
+            Step::Prompt | Step::Result { .. } | Step::Fail => return None,
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn after_any_messages_the_driver_can_end_the_turn_and_gets_its_inputs(
+            steps in prop::collection::vec(arb_step(), 0..40),
+        ) {
+            let mut parser = counter_parser();
+            let mut events: Vec<DriverEvent> = Vec::new();
+            // The inputs of each turn ID that `on_turn_start_result` returned.
+            let mut held: HashMap<TurnId, Vec<InputId>> = HashMap::new();
+            let mut prompted: Option<InputId> = None;
+            let mut inputs = 0;
+            for step in &steps {
+                match step {
+                    Step::Prompt => {
+                        if !parser.has_turn() && prompted.is_none() {
+                            inputs += 1;
+                            prompted = Some(InputId::from(format!("in-{inputs}")));
+                        }
+                    }
+                    Step::Result { vendor, valid } => {
+                        if let Some(input) = prompted.take() {
+                            let result = if *valid {
+                                json!({ "turn": { "id": VENDORS[*vendor] } })
+                            } else {
+                                json!({ "turn": {} })
+                            };
+                            // An `Err` fails the `prompt` call: the supervisor
+                            // gets the input back from that error.
+                            if let Ok(turn_id) = parser.on_turn_start_result(&input, &result) {
+                                held.entry(turn_id).or_default().push(input);
+                            }
+                        }
+                    }
+                    Step::Fail => events.extend(parser.fail_active_turn()),
+                    _ => {
+                        let Some((method, params)) = notification_of(step) else { continue };
+                        match parser.on_notification(method, &params) {
+                            Ok(more) => events.extend(more),
+                            // The recovery rule of `ThreadParser`.
+                            Err(_) if parser.is_blocked() => events.extend(parser.fail_active_turn()),
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            // The driver can always end what is left.
+            events.extend(parser.fail_active_turn());
+            prop_assert!(!parser.has_turn());
+            prop_assert!(!parser.is_blocked());
+            prop_assert_eq!(parser.active_turn(), None);
+            prop_assert_eq!(parser.waiting_turn(), None);
+            assert_each_completion_has_a_start(&events);
+            // Each turn that a result named ends one time, with its inputs.
+            let mut ended: HashMap<&TurnId, Vec<InputId>> = HashMap::new();
+            for event in &events {
+                if let DriverEvent::TurnCompleted { turn_id, inputs, .. } = event {
+                    prop_assert!(ended.insert(turn_id, inputs.clone()).is_none());
+                }
+            }
+            for (turn_id, mut expected) in held {
+                let mut got = ended.get(&turn_id).cloned().unwrap_or_else(|| {
+                    panic!("{turn_id} has inputs and never ended: {events:?}")
+                });
+                expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                got.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                prop_assert_eq!(got, expected);
+            }
+            // A turn with no result ended with no input.
+            for (turn_id, inputs) in &ended {
+                if inputs.is_empty() {
+                    continue;
+                }
+                prop_assert!(inputs.iter().all(|input| input.as_str().starts_with("in-")), "{turn_id}");
+            }
         }
     }
 }
