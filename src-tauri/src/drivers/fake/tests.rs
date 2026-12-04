@@ -127,6 +127,18 @@ async fn until_end(events: &mut mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent>
     }
 }
 
+/// Waits until no task of the drivers of `control` runs, or fails.
+async fn no_tasks_in_time(control: &FakeControl) {
+    let wait = async {
+        while control.live_tasks() > 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("each task of the fake driver stops");
+}
+
 /// Lets the turn task run, then tells if no event waits.
 async fn nothing_waits(events: &mut mpsc::Receiver<DriverEvent>) -> bool {
     for _ in 0..50 {
@@ -365,24 +377,70 @@ async fn exit_sends_exited_and_no_turn_completed() {
         nothing_waits(&mut h.events).await,
         "Exited is the last event"
     );
-    // A call after the exit fails. The first one is correct: the supervisor
-    // can call before it reads `Exited`. A call after that error is a
-    // violation.
+    // The test read `Exited` like a supervisor. A call after that fails,
+    // and it is a violation: design 2.2 says "drop the driver".
     assert!(matches!(
         h.driver.prompt(input("y")).await,
         Err(DriverError::Exited { code: Some(1) })
     ));
-    assert!(h.control.violations().is_empty());
-    assert!(matches!(
-        h.driver.prompt(input("z")).await,
-        Err(DriverError::Exited { code: Some(1) })
-    ));
     let violations = h.control.violations();
     assert_eq!(violations.len(), 1, "{violations:?}");
-    assert!(
-        violations[0].contains("after a call returned Exited"),
-        "{violations:?}"
+    assert!(violations[0].contains("knew of Exited"), "{violations:?}");
+}
+
+#[tokio::test]
+async fn a_call_while_exited_is_still_in_the_channel_is_no_violation_but_a_second_one_is() {
+    let mut h = harness(FakeScript::default()).await;
+    started(&mut h).await;
+    assert!(h.control.exit(&member(), Some(1)));
+    // Let the `Exited` event go into the channel, and do not read it.
+    no_tasks_in_time(&h.control).await;
+    assert!(matches!(
+        h.driver.prompt(input("x")).await,
+        Err(DriverError::Exited { code: Some(1) })
+    ));
+    assert!(h.control.violations().is_empty());
+    // Each call on a dead driver gives `Exited`, also one that the fake does
+    // not support. This one comes after an `Exited` error: a violation.
+    assert!(matches!(
+        h.driver.list_models().await,
+        Err(DriverError::Exited { code: Some(1) })
+    ));
+    assert_eq!(
+        h.control.violations().len(),
+        1,
+        "{:?}",
+        h.control.violations()
     );
+}
+
+#[tokio::test]
+async fn each_call_on_a_dead_driver_gives_exited() {
+    let mut h = harness(FakeScript::default()).await;
+    started(&mut h).await;
+    assert!(h.control.exit(&member(), Some(4)));
+    let exited =
+        |result: DriverResult<()>| matches!(result, Err(DriverError::Exited { code: Some(4) }));
+    assert!(exited(h.driver.compact(None).await));
+    assert!(exited(h.driver.set_model(FAKE_MODEL, Effort::Low).await));
+    assert!(exited(
+        h.driver
+            .set_permission_preset(PermissionPreset::FullAuto)
+            .await
+    ));
+    assert!(exited(
+        h.driver
+            .answer_permission(PermissionId::from("p"), Decision::Allow)
+            .await
+    ));
+    assert!(matches!(
+        h.driver.list_sessions(Path::new("/")).await,
+        Err(DriverError::Exited { code: Some(4) })
+    ));
+    assert!(matches!(
+        h.driver.list_models().await,
+        Err(DriverError::Exited { code: Some(4) })
+    ));
 }
 
 #[tokio::test]
@@ -826,6 +884,11 @@ async fn drain(mut events: mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
 
 /// Round 2 review of PR #80, P3-2: the events of the steps after `End` all
 /// arrive, also when the turn task ends its turn before `prompt` returns.
+///
+/// A regression guard, not a proof: it also passes with the start signal of
+/// `prompt` removed, because the race needs a rare schedule. The start signal
+/// makes the race impossible by construction (the task cannot end its turn
+/// before `prompt` stored its abort handle).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_events_after_end_are_never_lost() {
     let late = |n: u32| {
@@ -892,11 +955,12 @@ async fn no_event_passes_an_exit_or_an_interrupt_under_stress() {
         let by_exit = round % 2 == 0;
         if by_exit {
             control.exit(&member(), Some(9));
+            // A drop of the driver closes it, also for an `Exited` that is
+            // not sent yet. Wait until the exit task has sent it.
+            no_tasks_in_time(&control).await;
         } else {
             driver.interrupt().await.unwrap();
         }
-        // Let the exit task run, then close the channel: drop each holder.
-        tokio::task::yield_now().await;
         drop(driver);
         drop(control);
         drop(provider);
@@ -929,5 +993,115 @@ async fn no_event_passes_an_exit_or_an_interrupt_under_stress() {
                 "round {round}: one TurnCompleted, the last event"
             );
         }
+    }
+}
+
+/// Round 1 review of PR #83, P2-1: an abort of the owner of a driver (the
+/// member actor) drops the driver. Its turn task stops, and the turn makes no
+/// bus call after the drop.
+#[tokio::test]
+async fn a_dropped_driver_stops_its_turn_and_calls_no_bus() {
+    let (provider, control) = FakeProvider::new("fake");
+    control.default_script(turn(vec![
+        FakeStep::Wait("gate".into()),
+        FakeStep::Send {
+            to: vec!["reviewer".into()],
+            body: "from a dead core".into(),
+            kind: None,
+        },
+    ]));
+    let bus = Arc::new(RecordingBus::default());
+    control.bus(bus.clone());
+    let (mut driver, mut events) = driver_for(&provider, member()).await;
+    let owner = tokio::spawn(async move {
+        driver.start(&cfg()).await.unwrap();
+        driver.prompt(input("x")).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    // The turn waits at its gate.
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    assert_eq!(control.live_tasks(), 1);
+
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    // The drop aborted the turn task: it stops without a release.
+    no_tasks_in_time(&control).await;
+    control.release("gate");
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(bus.calls.lock().unwrap().is_empty());
+    assert!(nothing_waits(&mut events).await);
+    assert!(control.violations().is_empty());
+}
+
+/// `Core::abort` with the token of the fake: when it returns, no task of the
+/// drivers of the core runs, on a multi-thread runtime too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_abort_waits_for_the_turn_tasks_of_a_fake_provider() {
+    use crate::cli_env::{ProviderOptions, ProviderService};
+    use crate::events::{EventSink, RecordingSink};
+    use crate::hub::HubHandle;
+    use crate::state::{Core, CoreParts};
+    use crate::store::{DATABASE_FILE, Store};
+    use crate::supervisor::supervisor_channel;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let providers = ProviderService::start_with(
+        Vec::new(),
+        store.clone(),
+        Arc::clone(&sink),
+        ProviderOptions::for_fake_providers(Default::default(), &[]),
+    )
+    .await;
+    // A long turn that is never idle: the actor reads its events.
+    let steps: Vec<FakeStep> = (0..20_000).map(|_| FakeStep::Text("x".into())).collect();
+    for round in 0..100 {
+        let (hub, _hub_rx) = HubHandle::channel(1);
+        let (supervisors, _supervisor_rx) = supervisor_channel();
+        let parts = CoreParts::new(
+            "n",
+            "v",
+            store.clone(),
+            hub,
+            supervisors,
+            Arc::clone(&providers),
+            Arc::clone(&sink),
+        );
+        let (provider, control) = FakeProvider::new("fake");
+        control.hold_core_token(&parts.token());
+        // The member actor holds a token, as the manager gives one to each.
+        let actor_token = parts.token();
+        control.default_script(turn(steps.clone()));
+        let (mut driver, mut events) = driver_for(&provider, member()).await;
+        let (running, mut turn_runs) = tokio::sync::mpsc::channel::<()>(1);
+        let actor = tokio::spawn(async move {
+            let _token = actor_token;
+            driver.start(&cfg()).await.unwrap();
+            driver.prompt(input("x")).await.unwrap();
+            let _ = running.send(()).await;
+            while events.recv().await.is_some() {}
+        });
+        let core = Core::from_parts(parts.with_task(actor));
+        turn_runs.recv().await;
+        tokio::time::timeout(Duration::from_secs(10), core.abort())
+            .await
+            .expect("abort returns");
+        assert_eq!(
+            control.live_tasks(),
+            0,
+            "round {round}: a turn task runs after Core::abort"
+        );
+        assert!(control.violations().is_empty());
+        drop(provider);
     }
 }
