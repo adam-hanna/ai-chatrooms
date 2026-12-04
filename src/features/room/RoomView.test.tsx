@@ -5,7 +5,7 @@ import { CoreError } from "../../core/errors";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
-import { FULL_AUTO_NAME } from "../setup/FullAuto";
+import { FULL_AUTO_NAME, UNKNOWN_PRESET_NAME } from "../members/PresetWarningBadge";
 import { RoomView, type RoomViewProps } from "./RoomView";
 import { resetSeen, seen } from "./testDoubles";
 
@@ -104,7 +104,8 @@ describe("the props of the parts", () => {
     });
     expect(seen.members?.members.map((item) => item.id)).toEqual(["human", "gone", "impl"]);
     expect(seen.composer?.members.map((item) => item.id)).toEqual(["human", "impl"]);
-    expect(within(roomHeader()).queryByText("Full auto")).toBeNull();
+    expect(within(roomHeader()).queryByText(FULL_AUTO_NAME)).toBeNull();
+    expect(within(roomHeader()).queryByText(UNKNOWN_PRESET_NAME)).toBeNull();
   });
 
   test("MembersPanel gets the providers, the activity and onRetry", async () => {
@@ -166,21 +167,23 @@ describe("the room header", () => {
   test("shows the Full auto badge when an agent is on Full auto", () => {
     renderRoom();
     expect(within(roomHeader()).getByText("Full auto")).toBeTruthy();
-    // A safety signal: an accessible name that says what it means, and an icon.
-    const badge = within(roomHeader()).getByRole("img", { name: FULL_AUTO_NAME });
-    expect(badge.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    // A safety signal: a text that says what it means, and an icon. The
+    // member cards show the same badge (src/features/members).
+    const badge = within(roomHeader()).getByText(FULL_AUTO_NAME).closest(".member-warning");
+    expect(badge?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   });
 
   test.each([
     ["no preset", null],
     ["an unknown preset", JSON.parse('"turbo"')],
-  ])("shows the Full auto badge for an agent with %s (it fails closed)", (_, preset) => {
+  ])("shows the Safety unknown badge for an agent with %s (it fails closed)", (_, preset) => {
     renderRoom({
       room: cache({
         members: { human: HUMAN, impl: member("impl", { permissionPreset: preset }) },
       }),
     });
-    expect(within(roomHeader()).getByRole("img", { name: FULL_AUTO_NAME })).toBeTruthy();
+    expect(within(roomHeader()).getByText(UNKNOWN_PRESET_NAME)).toBeTruthy();
+    expect(within(roomHeader()).queryByText(FULL_AUTO_NAME)).toBeNull();
   });
 
   test("shows no Full auto badge when no agent is on Full auto", () => {
@@ -189,7 +192,8 @@ describe("the room header", () => {
         members: { human: HUMAN, impl: member("impl", { permissionPreset: "edit_worktree" }) },
       }),
     });
-    expect(within(roomHeader()).queryByText("Full auto")).toBeNull();
+    expect(within(roomHeader()).queryByText(FULL_AUTO_NAME)).toBeNull();
+    expect(within(roomHeader()).queryByText(UNKNOWN_PRESET_NAME)).toBeNull();
   });
 });
 
