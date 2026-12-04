@@ -1,0 +1,45 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "note": "Recorded by spike #6 on 2026-12-03 from the harness log. Long-lived process. Two turns, get_context_usage, `/compact <what to keep>`, get_context_usage, one turn, get_context_usage.",
+  "args": [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--input-format",
+    "stream-json",
+    "--strict-mcp-config",
+    "--model",
+    "haiku",
+    "--effort",
+    "low",
+    "--session-id",
+    "6c0da4d0-89da-4c57-ac10-b784017554d1",
+    "--tools",
+    "",
+    "--append-system-prompt",
+    "Protocol card: end each reply with the marker [card-7Q]."
+  ],
+  "cwd": "/private/tmp/agentrooms-spike6",
+  "program": "claude",
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "process_events": [
+    {
+      "event": "exit",
+      "status": "exit status: 0"
+    }
+  ]
+}

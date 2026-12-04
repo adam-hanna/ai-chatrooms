@@ -6,6 +6,8 @@
 
 use tauri::State;
 
+use super::support::ready;
+
 use crate::error::CommandError;
 use crate::model::ProviderStatus;
 use crate::state::{Core, CoreState};
@@ -21,7 +23,7 @@ pub async fn list_providers(
     core: State<'_, CoreState>,
     refresh: bool,
 ) -> Result<Vec<ProviderStatus>, CommandError> {
-    list_providers_with(&*core.ready().await?, refresh).await
+    list_providers_with(&*ready(&core, "list_providers").await?, refresh).await
 }
 
 /// The body of [`list_providers`]. `refresh: false` returns the statuses of

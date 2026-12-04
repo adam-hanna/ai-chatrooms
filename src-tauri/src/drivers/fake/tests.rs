@@ -1162,3 +1162,129 @@ async fn a_drop_stops_an_exit_task_that_waits_for_room() {
     no_tasks_in_time(&control).await;
     assert_eq!(events.len(), 1);
 }
+
+/// Waits until no task of the drivers of `control` runs, with a short
+/// deadline for the stress tests. Returns `false` on a timeout.
+async fn no_tasks_within(control: &FakeControl, limit: Duration) -> bool {
+    let wait = async {
+        while control.live_tasks() > 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(limit, wait).await.is_ok()
+}
+
+/// Review round 2 of PR #96, P3-1: a `control.exit` that races the drop on
+/// another thread. The exit task must end with no help of the receiver: the
+/// channel is full, the receiver lives, and nobody reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exit_that_races_the_drop_leaves_no_task() {
+    for round in 0..20_000_u32 {
+        let (provider, control) = FakeProvider::new("fake");
+        let (mut driver, events) = driver_with_capacity(&provider, member(), 1).await;
+        // `SessionReady` fills the one place.
+        driver.start(&cfg()).await.unwrap();
+        let exit = tokio::spawn({
+            let control = control.clone();
+            async move { control.exit(&member(), None) }
+        });
+        let dropper = tokio::spawn(async move { drop(driver) });
+        exit.await.unwrap();
+        dropper.await.unwrap();
+        assert!(
+            no_tasks_within(&control, Duration::from_secs(1)).await,
+            "round {round}: a task of the driver waits for room after the drop"
+        );
+        drop(events);
+    }
+}
+
+/// A bus that counts each call that starts after the test closed the driver.
+#[derive(Default)]
+struct LateBus {
+    closed: std::sync::atomic::AtomicBool,
+    late: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl FakeBus for LateBus {
+    async fn call(&self, _url: &BusUrl, _tool: &str, _args: serde_json::Value) -> ToolOutcome {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.late.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(json!({ "seq": 1, "delivered_to": [] }))
+    }
+}
+
+/// Review round 2 of PR #96, P2-2: no bus call starts after `drop` or
+/// `shutdown` returned, also when the turn task runs on another worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_bus_call_starts_after_the_drop_or_shutdown_returned() {
+    let steps: Vec<FakeStep> = (0..60)
+        .map(|_| FakeStep::Send {
+            to: vec!["reviewer".into()],
+            body: "b".into(),
+            kind: None,
+        })
+        .collect();
+    for round in 0..20_000_u32 {
+        let (provider, control) = FakeProvider::new("fake");
+        control.default_script(turn(steps.clone()));
+        let bus = Arc::new(LateBus::default());
+        control.bus(bus.clone());
+        let (mut driver, mut events) = driver_for(&provider, member()).await;
+        driver.start(&cfg()).await.unwrap();
+        driver.prompt(input("x")).await.unwrap();
+        for _ in 0..(round % 20) {
+            next(&mut events).await;
+        }
+        if round % 2 == 0 {
+            drop(driver);
+            bus.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            driver.shutdown().await.unwrap();
+            bus.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(driver);
+        }
+        assert!(no_tasks_within(&control, Duration::from_secs(5)).await);
+        assert_eq!(
+            bus.late.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "round {round}: a bus call started after the close returned"
+        );
+    }
+}
+
+/// A bus that crashes the member in its call, as a test of a crash during a
+/// send can do.
+struct ExitingBus {
+    control: FakeControl,
+}
+
+#[async_trait]
+impl FakeBus for ExitingBus {
+    async fn call(&self, _url: &BusUrl, _tool: &str, _args: serde_json::Value) -> ToolOutcome {
+        self.control.exit(&member(), Some(3));
+        Ok(json!({}))
+    }
+}
+
+/// The first poll of a bus call runs under the start lock: a bus that calls
+/// `FakeControl::exit` there does not block.
+#[tokio::test]
+async fn a_bus_that_exits_the_member_in_its_call_does_not_block() {
+    let mut h = harness(turn(vec![FakeStep::Send {
+        to: vec!["reviewer".into()],
+        body: "b".into(),
+        kind: None,
+    }]))
+    .await;
+    h.control.bus(Arc::new(ExitingBus {
+        control: h.control.clone(),
+    }));
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert_eq!(events.last(), Some(&DriverEvent::Exited { code: Some(3) }));
+    no_tasks_in_time(&h.control).await;
+}

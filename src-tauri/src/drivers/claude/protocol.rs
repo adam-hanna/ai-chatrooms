@@ -1,4 +1,1437 @@
 //! The types of the stream-json protocol of Claude Code, and the builders of
-//! the lines that the driver writes to stdin.
+//! the lines that the driver writes to stdin (PRD 6.2, column Claude Code;
+//! `docs/drivers.md`, "Summary for the drivers").
 //!
-//! Stub of wave 0 (#56). Issue #61 writes it.
+//! [`parse_line`] reads one stdout line of
+//! `claude -p --input-format stream-json --output-format stream-json --verbose
+//! --include-partial-messages`. It keeps only the fields that the driver uses.
+//! It is strict about these fields and ignores all other fields:
+//!
+//! - A line that is not a JSON object, or a JSON object with an unknown
+//!   `type`, is not an error. The CLI can add event types. The parser ignores
+//!   such a line ([`Inbound::Unknown`], or [`ProtocolError::NotJson`] and
+//!   [`ProtocolError::NotObject`] that the parser ignores).
+//! - A line of a known `type` with a missing or wrong field that the driver
+//!   needs is a [`ProtocolError::Shape`]. Such fields are the fields that
+//!   judge or filter a line (for example `is_error`, `terminal_reason`,
+//!   `model`, `isSynthetic`, `parent_tool_use_id`). The parser never guesses
+//!   their value.
+//! - Each other field degrades alone: a wrong `usage` is absent, and a
+//!   content block that cannot be read is left out, but the other blocks of
+//!   the line stay. [`read_line`] lists each such field.
+//! - The lines for stdin hold no character that a line reader can take as a
+//!   line end.
+//!
+//! No error and no log line holds the content of a line. The CLI output can
+//! hold a member token, an e-mail address or a message body
+//! (`docs/drivers.md`, "Never log").
+
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+use crate::model::InputId;
+
+/// The longest stdout line that [`parse_line`] reads. A longer line is
+/// [`ProtocolError::TooLong`]. The reader of the process must also stop
+/// buffering a line at this size.
+pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The longest error text that the driver keeps from the CLI, in bytes.
+pub const MAX_ERROR_BYTES: usize = 1024;
+
+/// The `model` of a message that the CLI made itself, for example the reply
+/// to a slash command, a login error or a replayed message after a
+/// compaction. It is not a model name.
+pub const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+/// The name of the `result` line in [`ProtocolError::Shape`].
+pub const RESULT_LINE: &str = "the `result` line";
+
+/// Why a line or a reply cannot be read. The text holds no content of the
+/// line, so a driver can log it at each level.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("the line has {bytes} bytes, more than the limit of {limit}")]
+    TooLong { bytes: usize, limit: usize },
+    #[error("the line is not valid JSON")]
+    NotJson,
+    #[error("the line is not a JSON object")]
+    NotObject,
+    #[error("{what}: the field `{field}` is missing or has a wrong type or value")]
+    Shape {
+        what: &'static str,
+        field: &'static str,
+    },
+}
+
+/// One stdout line of the CLI, with the fields that the driver uses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inbound {
+    System(System),
+    StreamEvent(StreamEvent),
+    Assistant(Assistant),
+    User(User),
+    Result(TurnResult),
+    ControlResponse(ControlResponse),
+    ControlRequest(ControlRequest),
+    /// `rate_limit_event`. The driver keeps no value of it in M1.
+    RateLimitEvent,
+    CommandLifecycle(CommandLifecycle),
+    /// A JSON object with a `type` that the parser does not know, or with no
+    /// `type`. `kind` is the type name when it is a short plain name.
+    Unknown {
+        kind: Option<String>,
+    },
+}
+
+/// A `system` line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum System {
+    /// `system/init`. It comes at the start of each turn.
+    Init(SystemInit),
+    /// `system/status`. `"compacting"` alone is not a compaction.
+    Status {
+        status: Option<String>,
+        compact_result: Option<String>,
+    },
+    /// `system/compact_boundary`: a compaction is complete.
+    CompactBoundary {
+        trigger: CompactTrigger,
+        pre_tokens: Option<u64>,
+    },
+    /// Each other subtype, for example `thinking_tokens`, `task_started`,
+    /// `permission_denied` or `api_retry`. The name is a short plain name, or
+    /// `<other>`.
+    Other { subtype: String },
+}
+
+/// The fields of `system/init` that the driver uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemInit {
+    pub session_id: String,
+    /// `"none"` when no API key is in use. Not a proof of the subscription
+    /// login (`docs/drivers.md`, "Claude Code: the signals").
+    pub api_key_source: Option<String>,
+    /// `false` when the CLI sends requests to an endpoint that is not the
+    /// endpoint of the vendor.
+    pub served_by_anthropic: Option<bool>,
+    pub mcp_servers: Vec<McpServer>,
+}
+
+/// One entry of `mcp_servers` in `system/init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServer {
+    pub name: String,
+    pub status: String,
+}
+
+/// `compact_metadata.trigger` of `system/compact_boundary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactTrigger {
+    /// The `/compact` command of the driver.
+    Manual,
+    /// The CLI started the compaction.
+    Auto,
+    /// Another value, or no readable value. The idle compaction of the CLI is
+    /// not tested and can have its own value (`docs/drivers.md`, #6).
+    Other,
+}
+
+/// A `stream_event` line (`--include-partial-messages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEvent {
+    /// Set for an event of a subagent.
+    pub parent_tool_use_id: Option<String>,
+    pub event: Stream,
+}
+
+/// The part of a `stream_event` that the driver uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stream {
+    /// `content_block_delta` with `text_delta`.
+    TextDelta { text: String },
+    /// Each other event, for example `message_start` or a `thinking_delta`.
+    Other,
+}
+
+/// An `assistant` line. The CLI sends one for each content block, and the
+/// blocks of one model reply have the same `message.id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assistant {
+    /// The parser does not use it: the blocks of one reply share it.
+    pub message_id: Option<String>,
+    pub model: Option<String>,
+    /// Set for a message of a subagent.
+    pub parent_tool_use_id: Option<String>,
+    pub content: Vec<AssistantBlock>,
+    pub usage: Option<MessageUsage>,
+}
+
+impl Assistant {
+    /// True for a message that the CLI made itself ([`SYNTHETIC_MODEL`]).
+    pub fn is_synthetic(&self) -> bool {
+        self.model.as_deref() == Some(SYNTHETIC_MODEL)
+    }
+}
+
+/// One content block of an `assistant` line. The parser keeps no text: the
+/// text of a reply comes from the deltas.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssistantBlock {
+    Text,
+    Thinking,
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    Other,
+}
+
+/// `message.usage` of an `assistant` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageUsage {
+    pub input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+impl MessageUsage {
+    /// The size of the context of this request (`docs/drivers.md`, "Context
+    /// usage after each turn").
+    pub fn context_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
+    }
+}
+
+/// A `user` line: a tool result, a replay of a user message, or a message
+/// that the CLI made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// `isSynthetic`: for example the summary of a compaction. Never text and
+    /// never an event.
+    pub is_synthetic: bool,
+    /// `isReplay`: a copy of a user message or of a local command output.
+    pub is_replay: bool,
+    pub parent_tool_use_id: Option<String>,
+    pub content: Vec<UserBlock>,
+}
+
+/// One content block of a `user` line. The parser keeps no user text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserBlock {
+    ToolResult {
+        tool_use_id: String,
+        is_error: bool,
+        content: ToolResultContent,
+    },
+    /// A text block, or the plain string content of the message.
+    Text,
+    Other,
+}
+
+/// `content` of a `tool_result` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolResultContent {
+    /// No `content`, or `null`.
+    Empty,
+    /// A string, for example the text of a refused call.
+    Text(String),
+    /// A list of blocks, for example the result of an MCP tool.
+    Blocks(Vec<ResultBlock>),
+}
+
+/// One block of a `tool_result` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultBlock {
+    Text(String),
+    /// The result of `ToolSearch`: the name of the loaded tool.
+    ToolReference(String),
+    /// Each other block type, for example an image. The name is a short plain
+    /// name, or `<other>`.
+    Other(String),
+}
+
+/// A `result` line: the end of a turn, or the reply to a slash command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnResult {
+    pub subtype: Option<String>,
+    pub is_error: bool,
+    pub terminal_reason: Option<String>,
+    pub num_turns: Option<u64>,
+    /// The line has a `local_command` key.
+    pub local_command: bool,
+    /// `result`: the final text, or the error text of a failed turn.
+    pub result: Option<String>,
+    pub usage: Option<ResultUsage>,
+    /// The `uuid` of each user message that the turn took.
+    pub user_message_uuids: Option<Vec<String>>,
+    pub session_id: Option<String>,
+}
+
+impl TurnResult {
+    /// The reply to a slash command: `num_turns: 0` and a `local_command` key.
+    /// It is not a turn (PRD 6.1).
+    pub fn is_local_command(&self) -> bool {
+        self.local_command && self.num_turns == Some(0)
+    }
+}
+
+/// `usage` of a `result` line: the spend of the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+impl ResultUsage {
+    /// Each input token of the turn, also the tokens read from and written to
+    /// the cache.
+    pub fn all_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
+    }
+}
+
+/// The reply to a control request of the driver.
+///
+/// `Debug` does not print the payload: the replies to `initialize` and
+/// `mcp_status` hold the e-mail address and the member token
+/// (`docs/drivers.md`, "Never log").
+#[derive(Clone, PartialEq)]
+pub struct ControlResponse {
+    pub request_id: String,
+    pub outcome: Result<Value, ControlFailure>,
+}
+
+impl fmt::Debug for ControlResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = match &self.outcome {
+            Ok(_) => "success".to_owned(),
+            Err(failure) => format!("{failure:?}"),
+        };
+        f.debug_struct("ControlResponse")
+            .field("request_id", &self.request_id)
+            .field("outcome", &outcome)
+            .finish()
+    }
+}
+
+/// A control reply with `subtype: "error"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlFailure {
+    /// The error text, with each bus URL path replaced by `/mcp/<token>`, and
+    /// cut to [`MAX_ERROR_BYTES`].
+    pub message: String,
+    /// A short plain name, or `<other>`.
+    pub code: Option<String>,
+}
+
+/// A control request from the CLI, for example `can_use_tool` (M3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlRequest {
+    pub request_id: String,
+    /// A short plain name, or `<other>`.
+    pub subtype: String,
+}
+
+/// A `command_lifecycle` line: the state of a user message that has a `uuid`
+/// (`msg_lifecycle_v1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLifecycle {
+    pub command_uuid: String,
+    pub state: LifecycleState,
+}
+
+/// `state` of a `command_lifecycle` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleState {
+    Queued,
+    Started,
+    Completed,
+    Cancelled,
+    Other,
+}
+
+/// The control requests that the driver sends on stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlBody {
+    /// The reply has `account` and `models`.
+    Initialize,
+    /// The reply has the state of each MCP server.
+    McpStatus,
+    /// Stops the running turn. `cancel_queued` also cancels each user message
+    /// that waits (PRD 6.1).
+    Interrupt { cancel_queued: bool },
+}
+
+/// One user message line for stdin, with no line end. The input ID is the
+/// `uuid` of the message, so `command_lifecycle` and `user_message_uuids` name
+/// the input (PRD 6.2, row "Prompt").
+pub fn user_message(input_id: &InputId, text: &str) -> String {
+    format!(
+        r#"{{"type":"user","message":{{"role":"user","content":{}}},"uuid":{}}}"#,
+        json_string(text),
+        json_string(input_id.as_str()),
+    )
+}
+
+/// One control request line for stdin, with no line end (`docs/drivers.md`,
+/// "Control requests on stdin").
+pub fn control_request(request_id: &str, body: ControlBody) -> String {
+    let request = match body {
+        ControlBody::Initialize => r#"{"subtype":"initialize"}"#,
+        ControlBody::McpStatus => r#"{"subtype":"mcp_status"}"#,
+        ControlBody::Interrupt {
+            cancel_queued: true,
+        } => r#"{"subtype":"interrupt","cancel_queued":true}"#,
+        ControlBody::Interrupt {
+            cancel_queued: false,
+        } => r#"{"subtype":"interrupt"}"#,
+    };
+    format!(
+        r#"{{"type":"control_request","request_id":{},"request":{request}}}"#,
+        json_string(request_id),
+    )
+}
+
+/// A JSON string literal that holds no control character and no character
+/// that a line reader can take as a line end. serde_json escapes each control
+/// character below U+0020, with `\n` and `\r`. It writes U+007F, U+0085 (next
+/// line) and the other C1 control characters, U+2028 (line separator) and
+/// U+2029 (paragraph separator) as they are, and some line readers split a
+/// line at U+0085, U+2028 and U+2029. This function writes them as `\uXXXX`:
+/// the JSON value is the same. `Value::to_string` cannot fail.
+fn json_string(text: &str) -> String {
+    let literal = Value::from(text).to_string();
+    if !literal.chars().any(needs_escape) {
+        return literal;
+    }
+    let mut out = String::with_capacity(literal.len() + 16);
+    for c in literal.chars() {
+        if needs_escape(c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A character that serde_json writes as it is, and that is a control
+/// character or a line separator.
+fn needs_escape(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Reads one stdout line of the CLI. See the module documentation for the
+/// rules. A field that the reader cannot read and that the driver can do
+/// without is absent in the result: [`read_line`] also gives the list of these
+/// fields.
+pub fn parse_line(line: &str) -> Result<Inbound, ProtocolError> {
+    read_line(line).map(|(inbound, _)| inbound)
+}
+
+/// [`parse_line`], and a [`ProtocolError::Shape`] for each field that the
+/// reader read as absent because it has a wrong type. The line still gives
+/// its other fields: for example an `assistant` line with an unreadable
+/// `usage` keeps its tool calls.
+pub fn read_line(line: &str) -> Result<(Inbound, Vec<ProtocolError>), ProtocolError> {
+    let mut problems = Vec::new();
+    let inbound = read_inbound(line, &mut problems)?;
+    Ok((inbound, problems))
+}
+
+fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, ProtocolError> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(ProtocolError::TooLong {
+            bytes: line.len(),
+            limit: MAX_LINE_BYTES,
+        });
+    }
+    // serde_json has a recursion limit, so a deep line is an error, not a
+    // stack overflow.
+    let value: Value = serde_json::from_str(line).map_err(|_| ProtocolError::NotJson)?;
+    let Value::Object(map) = value else {
+        return Err(ProtocolError::NotObject);
+    };
+    let Some(kind) = map.get("type").and_then(Value::as_str) else {
+        return Ok(Inbound::Unknown { kind: None });
+    };
+    match kind {
+        "system" => parse_system(&map, problems).map(Inbound::System),
+        "stream_event" => parse_stream_event(&map).map(Inbound::StreamEvent),
+        "assistant" => parse_assistant(&map, problems).map(Inbound::Assistant),
+        "user" => parse_user(&map, problems).map(Inbound::User),
+        "result" => parse_result(&map, problems).map(Inbound::Result),
+        "control_response" => parse_control_response(map, problems).map(Inbound::ControlResponse),
+        "control_request" => parse_control_request(&map).map(Inbound::ControlRequest),
+        "rate_limit_event" => Ok(Inbound::RateLimitEvent),
+        "command_lifecycle" => parse_command_lifecycle(&map).map(Inbound::CommandLifecycle),
+        other => Ok(Inbound::Unknown {
+            kind: Some(plain_name(other)),
+        }),
+    }
+}
+
+/// Returns `name` when it is a short plain name, else `<other>`. Use it for
+/// each name from the CLI that can go into a log line or an error text.
+pub fn plain_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if plain {
+        name.to_owned()
+    } else {
+        "<other>".to_owned()
+    }
+}
+
+/// Typed access to the fields of one JSON object. Each error names the object
+/// and the field, never a value.
+#[derive(Clone, Copy)]
+pub(crate) struct Fields<'a> {
+    map: &'a Map<String, Value>,
+    what: &'static str,
+}
+
+impl<'a> Fields<'a> {
+    pub(crate) fn new(map: &'a Map<String, Value>, what: &'static str) -> Self {
+        Self { map, what }
+    }
+
+    /// Reads `value` as an object.
+    pub(crate) fn of(
+        value: &'a Value,
+        what: &'static str,
+        field: &'static str,
+    ) -> Result<Self, ProtocolError> {
+        match value {
+            Value::Object(map) => Ok(Self { map, what }),
+            _ => Err(ProtocolError::Shape { what, field }),
+        }
+    }
+
+    fn error(&self, field: &'static str) -> ProtocolError {
+        ProtocolError::Shape {
+            what: self.what,
+            field,
+        }
+    }
+
+    /// A field that is absent or `null` is `None`.
+    pub(crate) fn get(&self, field: &str) -> Option<&'a Value> {
+        self.map.get(field).filter(|value| !value.is_null())
+    }
+
+    pub(crate) fn has(&self, field: &str) -> bool {
+        self.get(field).is_some()
+    }
+
+    pub(crate) fn str(&self, field: &'static str) -> Result<&'a str, ProtocolError> {
+        self.opt_str(field)?.ok_or_else(|| self.error(field))
+    }
+
+    pub(crate) fn opt_str(&self, field: &'static str) -> Result<Option<&'a str>, ProtocolError> {
+        match self.get(field) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(self.error(field)),
+        }
+    }
+
+    pub(crate) fn bool(&self, field: &'static str) -> Result<bool, ProtocolError> {
+        self.opt_bool(field)?.ok_or_else(|| self.error(field))
+    }
+
+    pub(crate) fn opt_bool(&self, field: &'static str) -> Result<Option<bool>, ProtocolError> {
+        match self.get(field) {
+            None => Ok(None),
+            Some(Value::Bool(flag)) => Ok(Some(*flag)),
+            Some(_) => Err(self.error(field)),
+        }
+    }
+
+    pub(crate) fn u64(&self, field: &'static str) -> Result<u64, ProtocolError> {
+        self.opt_u64(field)?.ok_or_else(|| self.error(field))
+    }
+
+    pub(crate) fn opt_u64(&self, field: &'static str) -> Result<Option<u64>, ProtocolError> {
+        match self.get(field) {
+            None => Ok(None),
+            Some(value) => value.as_u64().map(Some).ok_or_else(|| self.error(field)),
+        }
+    }
+
+    pub(crate) fn obj(&self, field: &'static str) -> Result<Fields<'a>, ProtocolError> {
+        self.opt_obj(field)?.ok_or_else(|| self.error(field))
+    }
+
+    pub(crate) fn opt_obj(&self, field: &'static str) -> Result<Option<Fields<'a>>, ProtocolError> {
+        match self.get(field) {
+            None => Ok(None),
+            Some(value) => Fields::of(value, self.what, field).map(Some),
+        }
+    }
+
+    pub(crate) fn arr(&self, field: &'static str) -> Result<&'a [Value], ProtocolError> {
+        self.opt_arr(field)?.ok_or_else(|| self.error(field))
+    }
+
+    pub(crate) fn opt_arr(
+        &self,
+        field: &'static str,
+    ) -> Result<Option<&'a [Value]>, ProtocolError> {
+        match self.get(field) {
+            None => Ok(None),
+            Some(Value::Array(items)) => Ok(Some(items)),
+            Some(_) => Err(self.error(field)),
+        }
+    }
+
+    /// A list of strings. Each item must be a string.
+    pub(crate) fn opt_str_list(
+        &self,
+        field: &'static str,
+    ) -> Result<Option<Vec<String>>, ProtocolError> {
+        let Some(items) = self.opt_arr(field)? else {
+            return Ok(None);
+        };
+        items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| self.error(field))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+}
+
+const SYSTEM: &str = "a `system` line";
+const STREAM_EVENT: &str = "a `stream_event` line";
+const ASSISTANT: &str = "an `assistant` line";
+const USER: &str = "a `user` line";
+const CONTROL_RESPONSE: &str = "a `control_response` line";
+const CONTROL_REQUEST: &str = "a `control_request` line";
+const COMMAND_LIFECYCLE: &str = "a `command_lifecycle` line";
+
+/// The fields that a reader read as absent because they had a wrong type.
+type Problems = Vec<ProtocolError>;
+
+/// The value of a field that the driver can do without. A wrong type gives
+/// `None` and a problem.
+fn soft<T>(value: Result<Option<T>, ProtocolError>, problems: &mut Problems) -> Option<T> {
+    value.unwrap_or_else(|error| {
+        problems.push(error);
+        None
+    })
+}
+
+/// Keeps each item that `read` can read. Each other item is a problem.
+fn each<'a, T>(
+    items: &'a [Value],
+    problems: &mut Problems,
+    mut read: impl FnMut(&'a Value, &mut Problems) -> Result<T, ProtocolError>,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match read(item, problems) {
+            Ok(value) => out.push(value),
+            Err(error) => problems.push(error),
+        }
+    }
+    out
+}
+
+// Each reader below keeps a strict field when the parser uses it to judge
+// or to filter a line: a wrong value there must not become a default. Such a
+// field makes the line an error. Each other field degrades alone.
+
+fn parse_system(
+    map: &Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<System, ProtocolError> {
+    let line = Fields::new(map, SYSTEM);
+    match line.str("subtype")? {
+        "init" => {
+            // A list that cannot be read is empty: the bus check of the driver
+            // then fails, which is fail closed.
+            let items = soft(line.opt_arr("mcp_servers"), problems).unwrap_or_default();
+            let mcp_servers = each(items, problems, |item, _| {
+                let server = Fields::of(item, SYSTEM, "mcp_servers")?;
+                Ok(McpServer {
+                    name: server.str("name")?.to_owned(),
+                    status: server.str("status")?.to_owned(),
+                })
+            });
+            Ok(System::Init(SystemInit {
+                session_id: line.str("session_id")?.to_owned(),
+                // An unreadable route field is absent: the route signal is then
+                // not good, which is fail closed.
+                api_key_source: soft(line.opt_str("apiKeySource"), problems).map(str::to_owned),
+                served_by_anthropic: soft(line.opt_bool("served_by_anthropic"), problems),
+                mcp_servers,
+            }))
+        }
+        // `status` is strict: `null` ends a compaction, so an unreadable value
+        // must not become `null`.
+        "status" => Ok(System::Status {
+            status: line.opt_str("status")?.map(str::to_owned),
+            compact_result: soft(line.opt_str("compact_result"), problems).map(str::to_owned),
+        }),
+        // The line itself says that a compaction is complete, so it gives a
+        // compaction also when its metadata cannot be read.
+        "compact_boundary" => {
+            let (trigger, pre_tokens) = match line.obj("compact_metadata") {
+                Ok(metadata) => {
+                    let trigger = match metadata.str("trigger") {
+                        Ok("manual") => CompactTrigger::Manual,
+                        Ok("auto") => CompactTrigger::Auto,
+                        Ok(_) => CompactTrigger::Other,
+                        Err(error) => {
+                            problems.push(error);
+                            CompactTrigger::Other
+                        }
+                    };
+                    (trigger, soft(metadata.opt_u64("pre_tokens"), problems))
+                }
+                Err(error) => {
+                    problems.push(error);
+                    (CompactTrigger::Other, None)
+                }
+            };
+            Ok(System::CompactBoundary {
+                trigger,
+                pre_tokens,
+            })
+        }
+        other => Ok(System::Other {
+            subtype: plain_name(other),
+        }),
+    }
+}
+
+fn parse_stream_event(map: &Map<String, Value>) -> Result<StreamEvent, ProtocolError> {
+    let line = Fields::new(map, STREAM_EVENT);
+    let event = line.obj("event")?;
+    let stream = match event.str("type")? {
+        "content_block_delta" => {
+            let delta = event.obj("delta")?;
+            match delta.str("type")? {
+                "text_delta" => Stream::TextDelta {
+                    text: delta.str("text")?.to_owned(),
+                },
+                _ => Stream::Other,
+            }
+        }
+        _ => Stream::Other,
+    };
+    Ok(StreamEvent {
+        parent_tool_use_id: line.opt_str("parent_tool_use_id")?.map(str::to_owned),
+        event: stream,
+    })
+}
+
+fn parse_assistant(
+    map: &Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<Assistant, ProtocolError> {
+    let line = Fields::new(map, ASSISTANT);
+    let message = line.obj("message")?;
+    // `model` and `parent_tool_use_id` are strict: they tell a replayed or a
+    // subagent message.
+    let model = message.opt_str("model")?.map(str::to_owned);
+    let parent_tool_use_id = line.opt_str("parent_tool_use_id")?.map(str::to_owned);
+    let content = each(message.arr("content")?, problems, read_assistant_block);
+    let usage = soft(message.opt_obj("usage"), problems).and_then(|usage| {
+        let read = || -> Result<MessageUsage, ProtocolError> {
+            Ok(MessageUsage {
+                input_tokens: usage.u64("input_tokens")?,
+                cache_read_input_tokens: usage.opt_u64("cache_read_input_tokens")?.unwrap_or(0),
+                cache_creation_input_tokens: usage
+                    .opt_u64("cache_creation_input_tokens")?
+                    .unwrap_or(0),
+            })
+        };
+        soft(read().map(Some), problems)
+    });
+    Ok(Assistant {
+        message_id: soft(message.opt_str("id"), problems).map(str::to_owned),
+        model,
+        parent_tool_use_id,
+        content,
+        usage,
+    })
+}
+
+fn read_assistant_block(
+    item: &Value,
+    problems: &mut Problems,
+) -> Result<AssistantBlock, ProtocolError> {
+    let block = Fields::of(item, ASSISTANT, "message.content")?;
+    Ok(match block.str("type")? {
+        "text" => AssistantBlock::Text,
+        "thinking" | "redacted_thinking" => AssistantBlock::Thinking,
+        "tool_use" => AssistantBlock::ToolUse {
+            id: block.str("id")?.to_owned(),
+            name: block.str("name")?.to_owned(),
+            input: match block.map.get("input") {
+                Some(input) => input.clone(),
+                None => {
+                    problems.push(ProtocolError::Shape {
+                        what: ASSISTANT,
+                        field: "message.content.input",
+                    });
+                    Value::Null
+                }
+            },
+        },
+        _ => AssistantBlock::Other,
+    })
+}
+
+fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User, ProtocolError> {
+    let line = Fields::new(map, USER);
+    let message = line.obj("message")?;
+    let content = match message.get("content") {
+        Some(Value::String(_)) => vec![UserBlock::Text],
+        Some(Value::Array(items)) => each(items, problems, read_user_block),
+        _ => {
+            return Err(ProtocolError::Shape {
+                what: USER,
+                field: "message.content",
+            });
+        }
+    };
+    // The three flags are strict: they tell a summary, a replay or a subagent.
+    Ok(User {
+        is_synthetic: line.opt_bool("isSynthetic")?.unwrap_or(false),
+        is_replay: line.opt_bool("isReplay")?.unwrap_or(false),
+        parent_tool_use_id: line.opt_str("parent_tool_use_id")?.map(str::to_owned),
+        content,
+    })
+}
+
+fn read_user_block(item: &Value, problems: &mut Problems) -> Result<UserBlock, ProtocolError> {
+    let block = Fields::of(item, USER, "message.content")?;
+    match block.str("type")? {
+        "tool_result" => {
+            let content = match block.get("content") {
+                None => ToolResultContent::Empty,
+                Some(Value::String(text)) => ToolResultContent::Text(text.clone()),
+                Some(Value::Array(items)) => {
+                    ToolResultContent::Blocks(each(items, problems, |item, _| {
+                        let part = Fields::of(item, USER, "tool_result.content")?;
+                        Ok(match part.str("type")? {
+                            "text" => ResultBlock::Text(part.str("text")?.to_owned()),
+                            "tool_reference" => {
+                                ResultBlock::ToolReference(part.str("tool_name")?.to_owned())
+                            }
+                            other => ResultBlock::Other(plain_name(other)),
+                        })
+                    }))
+                }
+                Some(_) => {
+                    problems.push(ProtocolError::Shape {
+                        what: USER,
+                        field: "tool_result.content",
+                    });
+                    ToolResultContent::Empty
+                }
+            };
+            // An unreadable `is_error` is an error result: never a good result
+            // by guess.
+            let is_error = match block.opt_bool("is_error") {
+                Ok(flag) => flag.unwrap_or(false),
+                Err(error) => {
+                    problems.push(error);
+                    true
+                }
+            };
+            Ok(UserBlock::ToolResult {
+                tool_use_id: block.str("tool_use_id")?.to_owned(),
+                is_error,
+                content,
+            })
+        }
+        "text" => Ok(UserBlock::Text),
+        _ => Ok(UserBlock::Other),
+    }
+}
+
+fn parse_result(
+    map: &Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<TurnResult, ProtocolError> {
+    let line = Fields::new(map, RESULT_LINE);
+    let usage = soft(line.opt_obj("usage"), problems).and_then(|usage| {
+        let read = || -> Result<ResultUsage, ProtocolError> {
+            Ok(ResultUsage {
+                input_tokens: usage.u64("input_tokens")?,
+                output_tokens: usage.u64("output_tokens")?,
+                cache_read_input_tokens: usage.opt_u64("cache_read_input_tokens")?.unwrap_or(0),
+                cache_creation_input_tokens: usage
+                    .opt_u64("cache_creation_input_tokens")?
+                    .unwrap_or(0),
+            })
+        };
+        soft(read().map(Some), problems)
+    });
+    Ok(TurnResult {
+        // `is_error` and `terminal_reason` are strict: they judge the turn.
+        is_error: line.bool("is_error")?,
+        terminal_reason: line.opt_str("terminal_reason")?.map(str::to_owned),
+        subtype: soft(line.opt_str("subtype"), problems).map(str::to_owned),
+        num_turns: soft(line.opt_u64("num_turns"), problems),
+        local_command: line.has("local_command"),
+        result: soft(line.opt_str("result"), problems).map(str::to_owned),
+        usage,
+        user_message_uuids: soft(line.opt_str_list("user_message_uuids"), problems),
+        session_id: soft(line.opt_str("session_id"), problems).map(str::to_owned),
+    })
+}
+
+fn parse_control_response(
+    mut map: Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<ControlResponse, ProtocolError> {
+    let error = |field| ProtocolError::Shape {
+        what: CONTROL_RESPONSE,
+        field,
+    };
+    let Some(Value::Object(mut response)) = map.remove("response") else {
+        return Err(error("response"));
+    };
+    let fields = Fields::new(&response, CONTROL_RESPONSE);
+    let request_id = fields.str("request_id")?.to_owned();
+    let outcome = match fields.str("subtype")? {
+        "success" => Ok(response.remove("response").unwrap_or(Value::Null)),
+        "error" => {
+            let message = soft(fields.opt_str("error"), problems).unwrap_or_default();
+            Err(ControlFailure {
+                message: truncate(&redact_bus_urls(message), MAX_ERROR_BYTES),
+                code: soft(fields.opt_str("error_code"), problems).map(plain_name),
+            })
+        }
+        _ => return Err(error("response.subtype")),
+    };
+    Ok(ControlResponse {
+        request_id,
+        outcome,
+    })
+}
+
+/// Replaces the part after each `/mcp/` with `<token>`. The path of a bus URL
+/// is `/mcp/<member token>` (`docs/design.md`, section 5.1).
+pub(crate) fn redact_bus_urls(text: &str) -> String {
+    const PATH: &str = "/mcp/";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find(PATH) {
+        out.push_str(&rest[..position + PATH.len()]);
+        out.push_str("<token>");
+        rest = &rest[position + PATH.len()..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ',')
+            })
+            .unwrap_or(rest.len());
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text`, cut at a character boundary to at most `max` bytes. A cut text ends
+/// with `…`.
+pub(crate) fn truncate(text: &str, max: usize) -> String {
+    const MARK: &str = "…";
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub(MARK.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{MARK}", &text[..end])
+}
+
+fn parse_control_request(map: &Map<String, Value>) -> Result<ControlRequest, ProtocolError> {
+    let line = Fields::new(map, CONTROL_REQUEST);
+    Ok(ControlRequest {
+        request_id: line.str("request_id")?.to_owned(),
+        subtype: plain_name(line.obj("request")?.str("subtype")?),
+    })
+}
+
+fn parse_command_lifecycle(map: &Map<String, Value>) -> Result<CommandLifecycle, ProtocolError> {
+    let line = Fields::new(map, COMMAND_LIFECYCLE);
+    let state = match line.str("state")? {
+        "queued" => LifecycleState::Queued,
+        "started" => LifecycleState::Started,
+        "completed" => LifecycleState::Completed,
+        "cancelled" => LifecycleState::Cancelled,
+        _ => LifecycleState::Other,
+    };
+    Ok(CommandLifecycle {
+        command_uuid: line.str("command_uuid")?.to_owned(),
+        state,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn parse(value: Value) -> Result<Inbound, ProtocolError> {
+        parse_line(&value.to_string())
+    }
+
+    #[test]
+    fn user_message_is_the_line_of_drivers_md() {
+        let line = user_message(&InputId::from("in-1"), "Reply with the word ok.");
+        assert_eq!(
+            line,
+            r#"{"type":"user","message":{"role":"user","content":"Reply with the word ok."},"uuid":"in-1"}"#
+        );
+    }
+
+    #[test]
+    fn user_message_escapes_the_text_and_holds_no_line_end() {
+        let text = "line 1\nline 2\r\n\"quoted\" \\ \u{7}\u{b}\u{c}\u{1c}\u{1e}\u{7f} \
+            \u{85} \u{9f} \u{2028} \u{2029} é 😀 end";
+        let id = InputId::from("in-1\u{2028}x");
+        let line = user_message(&id, text);
+        // Each character that a line reader can take as a line end is
+        // escaped: C0 controls, NEL and the other C1 controls, U+2028, U+2029.
+        for c in line.chars() {
+            assert!(
+                !c.is_control() && c != '\u{2028}' && c != '\u{2029}',
+                "U+{:04X} in {line}",
+                u32::from(c)
+            );
+        }
+        assert!(
+            line.contains("\\u2028") && line.contains("\\u0085"),
+            "{line}"
+        );
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["message"]["content"], text);
+        assert_eq!(value["uuid"], id.as_str());
+        // Text with none of them is the plain serde_json form.
+        assert_eq!(json_string("é 😀"), Value::from("é 😀").to_string());
+        let request = control_request("r\u{2029}", ControlBody::McpStatus);
+        assert!(!request.contains('\u{2029}'), "{request}");
+        let value: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(value["request_id"], "r\u{2029}");
+    }
+
+    #[test]
+    fn control_requests_are_the_lines_of_drivers_md() {
+        assert_eq!(
+            control_request("1", ControlBody::Initialize),
+            r#"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"#
+        );
+        assert_eq!(
+            control_request("mcp-0", ControlBody::McpStatus),
+            r#"{"type":"control_request","request_id":"mcp-0","request":{"subtype":"mcp_status"}}"#
+        );
+        assert_eq!(
+            control_request(
+                "spike5-1",
+                ControlBody::Interrupt {
+                    cancel_queued: true
+                }
+            ),
+            r#"{"type":"control_request","request_id":"spike5-1","request":{"subtype":"interrupt","cancel_queued":true}}"#
+        );
+        assert_eq!(
+            control_request(
+                "spike5-1",
+                ControlBody::Interrupt {
+                    cancel_queued: false
+                }
+            ),
+            r#"{"type":"control_request","request_id":"spike5-1","request":{"subtype":"interrupt"}}"#
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_json_object_is_an_error_with_no_content() {
+        assert_eq!(parse_line("not json SECRET"), Err(ProtocolError::NotJson));
+        assert_eq!(parse_line(""), Err(ProtocolError::NotJson));
+        assert_eq!(
+            parse_line(r#"{"type":"result""#),
+            Err(ProtocolError::NotJson)
+        );
+        assert_eq!(parse_line("[1,2]"), Err(ProtocolError::NotObject));
+        assert_eq!(parse_line("\"text\""), Err(ProtocolError::NotObject));
+        let deep = "[".repeat(10_000);
+        assert_eq!(parse_line(&deep), Err(ProtocolError::NotJson));
+        for error in [ProtocolError::NotJson, ProtocolError::NotObject] {
+            assert!(!error.to_string().contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn an_unknown_type_is_unknown_with_a_plain_name_only() {
+        assert_eq!(
+            parse(json!({"type": "hook_event", "body": "x"})).unwrap(),
+            Inbound::Unknown {
+                kind: Some("hook_event".into())
+            }
+        );
+        assert_eq!(
+            parse(json!({"type": "a name with SECRET spaces"})).unwrap(),
+            Inbound::Unknown {
+                kind: Some("<other>".into())
+            }
+        );
+        assert_eq!(
+            parse(json!({"no_type": 1})).unwrap(),
+            Inbound::Unknown { kind: None }
+        );
+        assert_eq!(
+            parse(json!({"type": 7})).unwrap(),
+            Inbound::Unknown { kind: None }
+        );
+    }
+
+    #[test]
+    fn a_known_type_with_a_bad_field_is_a_shape_error_that_names_the_field() {
+        let cases = [
+            (json!({"type": "result", "subtype": "success"}), "is_error"),
+            (json!({"type": "result", "is_error": "SECRET"}), "is_error"),
+            (
+                json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta"}}}),
+                "text",
+            ),
+            (
+                json!({"type": "assistant", "message": {"id": "m"}}),
+                "content",
+            ),
+            (
+                json!({"type": "assistant", "message": {"id": "m", "model": 7, "content": []}}),
+                "model",
+            ),
+            (
+                json!({"type": "assistant", "message": {"id": "m", "content": []},
+                    "parent_tool_use_id": ["SECRET"]}),
+                "parent_tool_use_id",
+            ),
+            (json!({"type": "user", "message": {}}), "message.content"),
+            (
+                json!({"type": "user", "message": {"content": "x"}, "isSynthetic": "SECRET"}),
+                "isSynthetic",
+            ),
+            (
+                json!({"type": "user", "message": {"content": "x"}, "isReplay": 1}),
+                "isReplay",
+            ),
+            (
+                json!({"type": "result", "is_error": false, "terminal_reason": 3}),
+                "terminal_reason",
+            ),
+            (
+                json!({"type": "system", "subtype": "status", "status": 3}),
+                "status",
+            ),
+            (
+                json!({"type": "system", "subtype": "init", "session_id": 3}),
+                "session_id",
+            ),
+            (json!({"type": "system"}), "subtype"),
+            (
+                json!({"type": "control_response", "response": {"subtype": "maybe", "request_id": "1"}}),
+                "response.subtype",
+            ),
+        ];
+        for (value, field) in cases {
+            let error = parse(value.clone()).unwrap_err();
+            let ProtocolError::Shape { field: got, .. } = error else {
+                panic!("{value}: {error:?}");
+            };
+            assert_eq!(got, field, "{value}");
+            assert!(!error.to_string().contains("SECRET"), "{error}");
+        }
+    }
+
+    /// A field that the driver can do without degrades alone. The line keeps
+    /// its other fields, and `read_line` names the field.
+    #[test]
+    fn a_bad_optional_field_degrades_alone() {
+        let read = |value: Value| read_line(&value.to_string()).unwrap();
+        let fields = |problems: Vec<ProtocolError>| -> Vec<&'static str> {
+            problems
+                .into_iter()
+                .map(|problem| match problem {
+                    ProtocolError::Shape { field, .. } => field,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+
+        // An unreadable usage keeps the tool call (review P2-3).
+        let tool_use = json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}});
+        for usage in [json!({}), json!({"input_tokens": null}), json!("SECRET")] {
+            let (inbound, problems) = read(json!({"type": "assistant",
+                "message": {"id": "m", "content": [tool_use.clone()], "usage": usage}}));
+            let Inbound::Assistant(assistant) = inbound else {
+                panic!("{inbound:?}");
+            };
+            assert_eq!(assistant.usage, None);
+            assert!(matches!(
+                assistant.content[..],
+                [AssistantBlock::ToolUse { .. }]
+            ));
+            assert_eq!(problems.len(), 1, "{problems:?}");
+        }
+
+        // A bad block is left out; the good blocks stay. A tool use with no
+        // input keeps the call with `null` input.
+        let (inbound, problems) = read(json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "no id", "input": {}},
+            "not an object",
+            {"type": "tool_use", "id": "t2", "name": "Bash"},
+            tool_use,
+        ]}}));
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert_eq!(assistant.message_id, None);
+        assert_eq!(
+            assistant.content,
+            vec![
+                AssistantBlock::ToolUse {
+                    id: "t2".into(),
+                    name: "Bash".into(),
+                    input: Value::Null
+                },
+                AssistantBlock::ToolUse {
+                    id: "t".into(),
+                    name: "Bash".into(),
+                    input: json!({})
+                },
+            ]
+        );
+        assert_eq!(
+            fields(problems),
+            ["id", "message.content", "message.content.input"]
+        );
+
+        // In a user line with two results, a bad block does not drop the
+        // good one. An unreadable `is_error` is an error result.
+        let (inbound, problems) = read(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": "no id"},
+            {"type": "tool_result", "tool_use_id": "a", "is_error": "SECRET", "content": [
+                {"type": "text", "text": "kept"}, {"type": "text"}]},
+        ]}}));
+        let Inbound::User(user) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert_eq!(
+            user.content,
+            vec![UserBlock::ToolResult {
+                tool_use_id: "a".into(),
+                is_error: true,
+                content: ToolResultContent::Blocks(vec![ResultBlock::Text("kept".into())]),
+            }]
+        );
+        assert_eq!(fields(problems), ["tool_use_id", "text", "is_error"]);
+
+        // A result keeps its judgement fields and loses only the bad ones.
+        let (inbound, problems) = read(json!({"type": "result", "is_error": false,
+            "terminal_reason": "completed", "usage": {"input_tokens": "x"}, "num_turns": "x",
+            "result": 4, "user_message_uuids": [1], "subtype": [], "session_id": {}}));
+        let Inbound::Result(result) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert!(!result.is_error);
+        assert_eq!(result.terminal_reason.as_deref(), Some("completed"));
+        assert_eq!(
+            (
+                result.usage,
+                result.num_turns,
+                result.result,
+                result.user_message_uuids
+            ),
+            (None, None, None, None)
+        );
+        assert_eq!(problems.len(), 6, "{problems:?}");
+
+        // `system/init` with unreadable route fields and servers: absent, which
+        // makes the route signal and the bus check fail.
+        let (inbound, problems) = read(json!({"type": "system", "subtype": "init",
+            "session_id": "s", "apiKeySource": 1, "served_by_anthropic": "yes",
+            "mcp_servers": [{"name": "room"}, {"name": "room", "status": "connected"}]}));
+        assert_eq!(
+            inbound,
+            Inbound::System(System::Init(SystemInit {
+                session_id: "s".into(),
+                api_key_source: None,
+                served_by_anthropic: None,
+                mcp_servers: vec![McpServer {
+                    name: "room".into(),
+                    status: "connected".into()
+                }],
+            }))
+        );
+        assert_eq!(problems.len(), 3, "{problems:?}");
+
+        // A compaction boundary is a compaction also with bad metadata.
+        for (metadata, trigger, problem_count) in [
+            (
+                json!({"trigger": "idle", "pre_tokens": 5}),
+                CompactTrigger::Other,
+                0,
+            ),
+            (json!({"pre_tokens": "x"}), CompactTrigger::Other, 2),
+            (json!("SECRET"), CompactTrigger::Other, 1),
+        ] {
+            let (inbound, problems) = read(json!({"type": "system",
+                "subtype": "compact_boundary", "compact_metadata": metadata}));
+            let Inbound::System(System::CompactBoundary { trigger: got, .. }) = inbound else {
+                panic!("{inbound:?}");
+            };
+            assert_eq!(got, trigger);
+            assert_eq!(problems.len(), problem_count, "{problems:?}");
+        }
+
+        // A control error keeps its request ID; its text holds no token.
+        let (inbound, _) = read(json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": "r", "error": "no http://h/mcp/SECRET here",
+            "error_code": "a code with SECRET"}}));
+        let Inbound::ControlResponse(reply) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let failure = reply.outcome.clone().unwrap_err();
+        assert_eq!(failure.message, "no http://h/mcp/<token> here");
+        assert_eq!(failure.code.as_deref(), Some("<other>"));
+        assert!(!format!("{reply:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn redact_and_truncate_keep_the_text_safe() {
+        assert_eq!(
+            redact_bus_urls("a http://127.0.0.1:9/mcp/abc (x) /mcp/def\"g"),
+            "a http://127.0.0.1:9/mcp/<token> (x) /mcp/<token>\"g"
+        );
+        assert_eq!(redact_bus_urls("/mcp/"), "/mcp/<token>");
+        assert_eq!(truncate("short", 10), "short");
+        let cut = truncate(&"é".repeat(100), 11);
+        assert!(cut.len() <= 11 && cut.ends_with('…'), "{cut}");
+    }
+
+    #[test]
+    fn a_too_long_line_is_refused_before_parsing() {
+        let line = " ".repeat(MAX_LINE_BYTES + 1);
+        assert_eq!(
+            parse_line(&line),
+            Err(ProtocolError::TooLong {
+                bytes: MAX_LINE_BYTES + 1,
+                limit: MAX_LINE_BYTES
+            })
+        );
+    }
+
+    #[test]
+    fn the_three_forms_of_tool_result_content_parse() {
+        let line = |content: Value| {
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": content}
+            ]}})
+        };
+        let content = |inbound: Inbound| match inbound {
+            Inbound::User(User { content, .. }) => content,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            content(parse(line(json!("refused"))).unwrap()),
+            vec![UserBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                is_error: false,
+                content: ToolResultContent::Text("refused".into())
+            }]
+        );
+        assert_eq!(
+            content(
+                parse(line(
+                    json!([{"type": "text", "text": "a"}, {"type": "image"}])
+                ))
+                .unwrap()
+            ),
+            vec![UserBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                is_error: false,
+                content: ToolResultContent::Blocks(vec![
+                    ResultBlock::Text("a".into()),
+                    ResultBlock::Other("image".into())
+                ])
+            }]
+        );
+        assert_eq!(
+            content(
+                parse(line(
+                    json!([{"type": "tool_reference", "tool_name": "mcp__room__send"}])
+                ))
+                .unwrap()
+            ),
+            vec![UserBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                is_error: false,
+                content: ToolResultContent::Blocks(vec![ResultBlock::ToolReference(
+                    "mcp__room__send".into()
+                )])
+            }]
+        );
+        // Content of a wrong type degrades to no content: the result stays.
+        let (inbound, problems) = read_line(&line(json!(7)).to_string()).unwrap();
+        assert_eq!(
+            content(inbound),
+            vec![UserBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                is_error: false,
+                content: ToolResultContent::Empty
+            }]
+        );
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn the_debug_output_of_a_control_response_holds_no_payload() {
+        let line = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": "r1", "response": {"account": {"email": "SECRET"}}}});
+        let Inbound::ControlResponse(reply) = parse(line).unwrap() else {
+            panic!("not a control response");
+        };
+        assert_eq!(reply.request_id, "r1");
+        assert_eq!(
+            reply.outcome.as_ref().unwrap()["account"]["email"],
+            "SECRET"
+        );
+        let text = format!("{reply:?} {:?}", Inbound::ControlResponse(reply.clone()));
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    #[test]
+    fn plain_name_keeps_only_short_plain_names() {
+        assert_eq!(plain_name("ANTHROPIC_API_KEY"), "ANTHROPIC_API_KEY");
+        assert_eq!(plain_name("claude.ai"), "claude.ai");
+        assert_eq!(plain_name(""), "<other>");
+        assert_eq!(plain_name("a b"), "<other>");
+        assert_eq!(plain_name(&"a".repeat(65)), "<other>");
+        assert_eq!(plain_name("x@y.z"), "<other>");
+    }
+}

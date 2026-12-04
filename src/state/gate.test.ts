@@ -35,3 +35,28 @@ test("a close with no open does nothing", () => {
   expect(gate.close()).toEqual([]);
   expect(gate.pass(1)).toBe(true);
 });
+
+test("mark gives the number of the next event, and drop removes only covered older events", () => {
+  const gate = new EventGate<string>();
+  gate.pass("a"); // 0, not held
+  gate.open();
+  gate.pass("b"); // 1
+  const mark = gate.mark();
+  expect(mark).toBe(2);
+  gate.pass("c"); // 2
+  gate.pass("keep-d"); // 3
+  gate.drop(mark, (event) => !event.startsWith("keep"));
+  expect(gate.closeWithIndex()).toEqual([
+    { index: 2, event: "c" },
+    { index: 3, event: "keep-d" },
+  ]);
+});
+
+test("drop keeps an older event that the predicate does not cover", () => {
+  const gate = new EventGate<string>();
+  gate.open();
+  gate.pass("activity");
+  gate.pass("member");
+  gate.drop(gate.mark(), (event) => event === "member");
+  expect(gate.close()).toEqual(["activity"]);
+});

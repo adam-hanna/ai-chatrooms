@@ -1,5 +1,2845 @@
 //! The parser of one Claude Code session: it turns the stdout lines of the CLI
-//! into `DriverEvent` values and internal signals. No process and no I/O.
+//! into `DriverEvent` values and internal signals. No process and no I/O
+//! (PRD 6.1, PRD 6.2; `docs/drivers.md`, "Observed events to `DriverEvent`").
 //!
-//! Stub of wave 0 (#56). Issue #61 writes it, tested with the fixtures of
-//! `tests/fixtures/claude-<version>/`.
+//! The driver (issue #66) owns one [`StreamParser`] for each process:
+//!
+//! 1. Before it writes a user message, it calls [`StreamParser::on_prompt`]
+//!    and gets the turn ID. It sends `TurnStarted` with that ID before the
+//!    events of the turn: hold the lock of the parser from `on_prompt` until
+//!    the line is written and `TurnStarted` is sent. It writes the line of
+//!    [`user_message`](super::protocol::user_message) with the input ID.
+//! 2. For each stdout line, it calls [`StreamParser::on_line`] and handles
+//!    each [`Parsed`] value in order.
+//! 3. When the process exits, it calls [`StreamParser::on_exit`].
+//!
+//! The rules (PRD 6.1):
+//!
+//! - Text comes only from `stream_event` `content_block_delta` `text_delta`
+//!   of the main agent. The process must have `--include-partial-messages`.
+//!   The `assistant` event repeats the text, so the parser never takes text
+//!   from it.
+//! - One `ToolCall` for each `tool_use` block. The CLI sends one `assistant`
+//!   event for each content block, and the blocks of one reply have the same
+//!   `message.id`. Thus the parser removes duplicates by the ID of the
+//!   `tool_use` block: a filter by `message.id` alone drops each block after
+//!   the first.
+//! - `TurnCompleted` judges the `result` in the order of PRD 6.1:
+//!   `terminal_reason`, then `is_error`, then `terminal_reason: "completed"`.
+//!   Never `subtype` alone. `Error` and `Usage` come before it.
+//! - A `system/init` comes on each turn. The parser gives it as
+//!   [`Parsed::Init`] and never sends `SessionReady`: the driver sends it after
+//!   the checks of `start` and `resume`.
+//! - Synthetic and replayed events (for example the summary of a compaction)
+//!   never become text or an event. From `system/status` `"compacting"` to
+//!   the end of the compaction, no text and no `assistant` event become an
+//!   event: no recording shows if the CLI streams the summary request.
+//! - A tool call and a tool result of a subagent (`parent_tool_use_id` set)
+//!   are events: they are work of the agent, for example a bus call. The text
+//!   and the context size of a subagent are not.
+//! - A steered input that waits blocks the next prompt (see
+//!   [`StreamParser::on_prompt`]).
+//! - An unknown line is [`Parsed::Ignore`] with a debug log line that holds no
+//!   content. A known line with an unknown shape is [`Parsed::Invalid`], never
+//!   a guessed value.
+//!
+//! No log line of this module holds a value of a line.
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+use tracing::debug;
+
+use super::protocol::{
+    Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
+    Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, ResultBlock, Stream,
+    StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User, UserBlock, plain_name,
+    read_line, redact_bus_urls, truncate,
+};
+use crate::drivers::{
+    CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
+};
+use crate::model::{Effort, InputId, Route, SessionId, TurnId};
+
+/// The versions of Claude Code whose recorded output the tests replay. Each
+/// version has a fixture directory `tests/fixtures/claude-<version>/`, and a
+/// test fails when it is missing.
+pub const TESTED_VERSIONS: &[&str] = &["2.1.335"];
+
+/// The longest `ToolResult.summary`, in bytes.
+pub const MAX_SUMMARY_BYTES: usize = 4096;
+
+/// The longest `Error.message` and bus error text, in bytes.
+pub use super::protocol::MAX_ERROR_BYTES;
+
+/// The texts of a `result` that mean "login needed" (PRD 6.1, `Error.kind`).
+const LOGIN_TEXTS: &[&str] = &[
+    "Not logged in",
+    "Login expired",
+    "Login reached its time limit",
+];
+
+/// The `terminal_reason` values of an interrupted turn (PRD 6.1).
+const INTERRUPT_REASONS: &[&str] = &["aborted_tools", "aborted_streaming"];
+
+/// The `value` of the model row that the CLI uses with no `--model` flag. It is
+/// an alias of the CLI, not a model name.
+const DEFAULT_MODEL_VALUE: &str = "default";
+
+/// One result of [`StreamParser::on_line`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Parsed {
+    /// Send this event to the supervisor.
+    Event(DriverEvent),
+    /// A `system/init`. The driver checks the session ID, the route signal
+    /// and the bus with it.
+    Init(InitInfo),
+    /// The reply to a control request of the driver. Do not log its payload.
+    Control(ControlResponse),
+    /// A control request of the CLI, for example `can_use_tool` (M3).
+    Request(ControlRequest),
+    /// A line of a known type with an unknown shape. The text of the error
+    /// holds no content, so the driver can log it.
+    Invalid(ProtocolError),
+    /// The line gives nothing.
+    Ignore,
+}
+
+/// The facts of one `system/init` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitInfo {
+    pub session_id: SessionId,
+    /// True for the first `system/init` of this parser.
+    pub first: bool,
+    /// Signal 2 of `docs/drivers.md`, "Claude Code: the signals":
+    /// `apiKeySource` is `"none"` and `served_by_anthropic` is `true`. It is
+    /// necessary for the subscription route, but not sufficient.
+    pub route_signal_ok: bool,
+    /// The MCP servers and their state.
+    pub mcp_servers: Vec<McpServer>,
+}
+
+/// The turn that runs.
+#[derive(Debug)]
+struct Turn {
+    id: TurnId,
+    /// The inputs that the turn took, in order.
+    inputs: Vec<InputId>,
+    /// The IDs of the `tool_use` blocks that gave a `ToolCall`.
+    tool_uses: HashSet<String>,
+    /// The context size of the last `assistant` event of the main agent.
+    context_tokens: Option<u64>,
+}
+
+/// The state of one Claude Code process: the running turn, the inputs that
+/// wait, and the session ID.
+#[derive(Debug, Default)]
+pub struct StreamParser {
+    turn: Option<Turn>,
+    /// Steered inputs that no turn took yet, in order.
+    queued: Vec<InputId>,
+    session_id: Option<SessionId>,
+    /// From `system/status` `"compacting"` to the end of the compaction. No
+    /// recording shows if the CLI streams the summary request, and the summary
+    /// holds the home directory. Thus no text and no tool call in this time.
+    compacting: bool,
+}
+
+impl StreamParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The session ID of the last `system/init`.
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
+    }
+
+    /// The ID of the turn that runs.
+    pub fn running_turn(&self) -> Option<&TurnId> {
+        self.turn.as_ref().map(|turn| &turn.id)
+    }
+
+    /// The steered inputs that no turn took yet.
+    pub fn queued_inputs(&self) -> &[InputId] {
+        &self.queued
+    }
+
+    /// Starts a turn for `input` and makes its ID. Call it before the user
+    /// message is written. Returns `TurnRunning` when a turn runs: the
+    /// supervisor never causes this.
+    ///
+    /// Also returns `TurnRunning` while a steered input waits
+    /// ([`queued_inputs`](Self::queued_inputs) is not empty): the CLI runs that
+    /// input as the next turn, so a new user message would be taken into it,
+    /// and the turns of the parser would not be the turns of the CLI. M1 does
+    /// not steer, so this does not occur in M1. M3: before a prompt, wait for
+    /// the `TurnStarted` of each waiting input, or cancel them with the
+    /// `interrupt` control request (`cancel_queued: true`) and give the
+    /// `cancelled` list of its reply to [`on_cancelled`](Self::on_cancelled).
+    pub fn on_prompt(&mut self, input: &InputId) -> DriverResult<TurnId> {
+        if self.turn.is_some() || !self.queued.is_empty() {
+            return Err(DriverError::TurnRunning);
+        }
+        Ok(self.start_turn(input.clone()))
+    }
+
+    /// Forgets the steered inputs that the CLI cancelled, for example those of
+    /// the `cancelled` list of the reply to `interrupt` with
+    /// `cancel_queued: true`. No turn takes them (M3).
+    pub fn on_cancelled(&mut self, inputs: &[InputId]) {
+        self.queued.retain(|queued| !inputs.contains(queued));
+    }
+
+    /// Records a steered input: a user message that is written while a turn
+    /// runs. The CLI gives it to the running turn at the next tool boundary,
+    /// or runs it as the next turn (`docs/drivers.md`, "Steer").
+    pub fn on_steer(&mut self, input: &InputId) -> DriverResult<()> {
+        if self.turn.is_none() {
+            return Err(DriverError::Protocol("no turn runs".to_owned()));
+        }
+        if !self.queued.contains(input) {
+            self.queued.push(input.clone());
+        }
+        Ok(())
+    }
+
+    /// The process exited. Forgets the running turn, the inputs that wait and
+    /// the session, and returns the `Exited` event. The turn gets no
+    /// `TurnCompleted`: `Exited` ends it (`docs/design.md`, section 2.2).
+    pub fn on_exit(&mut self, code: Option<i32>) -> DriverEvent {
+        *self = Self::new();
+        DriverEvent::Exited { code }
+    }
+
+    /// Reads one stdout line. A line end at the end is permitted. The result
+    /// is never empty: a line that gives nothing is `[Parsed::Ignore]`. A
+    /// field that degraded (see [`read_line`]) gives a [`Parsed::Invalid`]
+    /// before the results of the line.
+    pub fn on_line(&mut self, line: &str) -> Vec<Parsed> {
+        let line = line.trim_end_matches(['\n', '\r']);
+        let mut out = Vec::new();
+        if !line.trim().is_empty() {
+            match read_line(line) {
+                Ok((inbound, problems)) => {
+                    for problem in problems {
+                        debug!(%problem, "claude: a field of a line has an unknown shape");
+                        out.push(Parsed::Invalid(problem));
+                    }
+                    self.on_inbound(inbound, &mut out);
+                }
+                Err(error) => self.on_error(error, line.len(), &mut out),
+            }
+        }
+        if out.is_empty() {
+            out.push(Parsed::Ignore);
+        }
+        out
+    }
+
+    fn start_turn(&mut self, input: InputId) -> TurnId {
+        self.compacting = false;
+        let id = TurnId::new_v7();
+        self.turn = Some(Turn {
+            id: id.clone(),
+            inputs: vec![input],
+            tool_uses: HashSet::new(),
+            context_tokens: None,
+        });
+        id
+    }
+
+    fn on_error(&mut self, error: ProtocolError, bytes: usize, out: &mut Vec<Parsed>) {
+        match error {
+            ProtocolError::Shape { what, .. } => {
+                debug!(%error, "claude: a known line has an unknown shape");
+                let result_of_turn = what == RESULT_LINE && self.turn.is_some();
+                out.push(Parsed::Invalid(error));
+                if result_of_turn {
+                    // The turn ended, but the parser cannot judge it. Fail
+                    // closed: a failed turn, never a guessed stop reason.
+                    out.push(Parsed::Event(DriverEvent::Error {
+                        message:
+                            "The CLI ended the turn with a result that the driver cannot read."
+                                .to_owned(),
+                        kind: ErrorKind::Other,
+                        recoverable: false,
+                    }));
+                    self.finish_turn(StopReason::Failed, &[], out);
+                }
+            }
+            ProtocolError::TooLong { .. } | ProtocolError::NotJson | ProtocolError::NotObject => {
+                debug!(%error, bytes, "claude: ignored a line that is not an event");
+            }
+        }
+    }
+
+    fn on_inbound(&mut self, inbound: Inbound, out: &mut Vec<Parsed>) {
+        match inbound {
+            Inbound::System(System::Init(init)) => self.on_init(init, out),
+            Inbound::System(System::CompactBoundary {
+                trigger,
+                pre_tokens,
+            }) => {
+                self.compacting = false;
+                // A compaction that the driver did not request is `Provider`.
+                // M1 requests none, so an unknown trigger is `Provider`.
+                let cause = match trigger {
+                    CompactTrigger::Manual => CompactionCause::Requested,
+                    CompactTrigger::Auto | CompactTrigger::Other => CompactionCause::Provider,
+                };
+                out.push(Parsed::Event(DriverEvent::Compacted {
+                    cause,
+                    before_tokens: pre_tokens,
+                }));
+            }
+            Inbound::System(System::Status { status, .. }) => match status.as_deref() {
+                Some("compacting") => self.compacting = true,
+                // `null` ends a compaction, good or failed.
+                None => self.compacting = false,
+                Some(_) => {}
+            },
+            Inbound::System(System::Other { .. }) | Inbound::RateLimitEvent => {}
+            Inbound::StreamEvent(event) => self.on_stream_event(event, out),
+            Inbound::Assistant(assistant) => self.on_assistant(assistant, out),
+            Inbound::User(user) => on_user(user, out),
+            Inbound::Result(result) => self.on_result(result, out),
+            Inbound::ControlResponse(reply) => out.push(Parsed::Control(reply)),
+            Inbound::ControlRequest(request) => out.push(Parsed::Request(request)),
+            Inbound::CommandLifecycle(lifecycle) => self.on_lifecycle(lifecycle, out),
+            Inbound::Unknown { kind } => {
+                debug!(
+                    kind = kind.as_deref().unwrap_or("<none>"),
+                    "claude: ignored a line of an unknown type"
+                );
+            }
+        }
+    }
+
+    fn on_init(&mut self, init: SystemInit, out: &mut Vec<Parsed>) {
+        let first = self.session_id.is_none();
+        let session_id = SessionId::from(init.session_id);
+        self.session_id = Some(session_id.clone());
+        // A CLI with no `command_lifecycle` events: a steered input that waits
+        // starts the next turn.
+        if self.turn.is_none() && !self.queued.is_empty() {
+            let input = self.queued.remove(0);
+            let turn_id = self.start_turn(input);
+            out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+        }
+        out.push(Parsed::Init(InitInfo {
+            session_id,
+            first,
+            route_signal_ok: init.api_key_source.as_deref() == Some("none")
+                && init.served_by_anthropic == Some(true),
+            mcp_servers: init.mcp_servers,
+        }));
+    }
+
+    fn on_stream_event(&mut self, event: StreamEvent, out: &mut Vec<Parsed>) {
+        let Stream::TextDelta { text } = event.event else {
+            return;
+        };
+        if event.parent_tool_use_id.is_some() || text.is_empty() {
+            return;
+        }
+        if self.compacting {
+            debug!("claude: ignored text during a compaction");
+            return;
+        }
+        if self.turn.is_none() {
+            debug!("claude: ignored text with no running turn");
+            return;
+        }
+        out.push(Parsed::Event(DriverEvent::TextDelta { text }));
+    }
+
+    fn on_assistant(&mut self, assistant: Assistant, out: &mut Vec<Parsed>) {
+        if assistant.is_synthetic() {
+            return;
+        }
+        if self.compacting {
+            debug!("claude: ignored an assistant event during a compaction");
+            return;
+        }
+        let Some(turn) = self.turn.as_mut() else {
+            debug!("claude: ignored an assistant event with no running turn");
+            return;
+        };
+        if assistant.parent_tool_use_id.is_none()
+            && let Some(usage) = assistant.usage
+        {
+            turn.context_tokens = Some(usage.context_tokens());
+        }
+        for block in assistant.content {
+            if let AssistantBlock::ToolUse { id, name, input } = block
+                && turn.tool_uses.insert(id.clone())
+            {
+                out.push(Parsed::Event(DriverEvent::ToolCall { id, name, input }));
+            }
+        }
+    }
+
+    fn on_lifecycle(&mut self, lifecycle: CommandLifecycle, out: &mut Vec<Parsed>) {
+        let input = InputId::from(lifecycle.command_uuid);
+        match lifecycle.state {
+            LifecycleState::Started => {
+                let Some(position) = self.queued.iter().position(|queued| *queued == input) else {
+                    return;
+                };
+                let input = self.queued.remove(position);
+                match self.turn.as_mut() {
+                    // The running turn takes the steered input at a tool
+                    // boundary.
+                    Some(turn) => turn.inputs.push(input),
+                    // The steered input waited for the end of the last turn
+                    // and now runs as a turn of its own.
+                    None => {
+                        let turn_id = self.start_turn(input);
+                        out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+                    }
+                }
+            }
+            LifecycleState::Cancelled => self.queued.retain(|queued| *queued != input),
+            LifecycleState::Queued | LifecycleState::Completed | LifecycleState::Other => {}
+        }
+    }
+
+    fn on_result(&mut self, result: TurnResult, out: &mut Vec<Parsed>) {
+        if self.turn.is_none() {
+            debug!("claude: ignored a result with no running turn");
+            return;
+        }
+        if result.is_local_command() {
+            // The reply to a slash command is not a turn (PRD 6.1). The driver
+            // sends no slash command while a turn runs, so the CLI took the
+            // input of the turn as a command, and the turn is over. Fail it:
+            // a turn that stays open blocks the member.
+            out.push(Parsed::Event(DriverEvent::Error {
+                message: "The CLI ran the turn input as a slash command.".to_owned(),
+                kind: ErrorKind::Other,
+                recoverable: false,
+            }));
+            self.finish_turn(StopReason::Failed, &[], out);
+            return;
+        }
+        let reason = result.terminal_reason.as_deref();
+        let stop = if reason.is_some_and(|reason| INTERRUPT_REASONS.contains(&reason)) {
+            StopReason::Interrupted
+        } else if result.is_error {
+            out.push(Parsed::Event(error_of_failed_turn(&result)));
+            StopReason::Failed
+        } else if reason == Some("completed") {
+            StopReason::Completed
+        } else {
+            out.push(Parsed::Event(DriverEvent::Error {
+                message: format!(
+                    "The turn ended with the reason {}.",
+                    plain_name(reason.unwrap_or("none"))
+                ),
+                kind: ErrorKind::Other,
+                recoverable: false,
+            }));
+            StopReason::Failed
+        };
+        if let (Some(turn), Some(usage)) = (self.turn.as_ref(), result.usage)
+            && let Some(context_tokens) = turn.context_tokens
+        {
+            out.push(Parsed::Event(DriverEvent::Usage {
+                context_tokens,
+                // M1 reports no window (`docs/design.md`, section 2.2).
+                context_window: None,
+                input: usage.all_input_tokens(),
+                output: usage.output_tokens,
+            }));
+        }
+        let uuids = result.user_message_uuids.unwrap_or_default();
+        self.finish_turn(stop, &uuids, out);
+    }
+
+    /// Ends the running turn. `uuids` are the `user_message_uuids` of the
+    /// `result`: a steered input that the turn took also when no
+    /// `command_lifecycle` event said so.
+    fn finish_turn(&mut self, stop: StopReason, uuids: &[String], out: &mut Vec<Parsed>) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        let mut inputs = turn.inputs;
+        for uuid in uuids {
+            let input = InputId::from(uuid.as_str());
+            if inputs.contains(&input) {
+                continue;
+            }
+            if let Some(position) = self.queued.iter().position(|queued| *queued == input) {
+                inputs.push(self.queued.remove(position));
+            }
+        }
+        out.push(Parsed::Event(DriverEvent::TurnCompleted {
+            turn_id: turn.id,
+            stop,
+            inputs,
+        }));
+    }
+}
+
+/// `ToolResult` events of a `user` line. A synthetic or replayed line gives
+/// nothing.
+fn on_user(user: User, out: &mut Vec<Parsed>) {
+    if user.is_synthetic || user.is_replay {
+        return;
+    }
+    for block in user.content {
+        if let UserBlock::ToolResult {
+            tool_use_id,
+            is_error,
+            content,
+        } = block
+        {
+            out.push(Parsed::Event(DriverEvent::ToolResult {
+                id: tool_use_id,
+                ok: !is_error,
+                summary: summary(&content),
+            }));
+        }
+    }
+}
+
+/// The text of a tool result for the transcript, at most
+/// [`MAX_SUMMARY_BYTES`].
+fn summary(content: &ToolResultContent) -> String {
+    let text = match content {
+        ToolResultContent::Empty => String::new(),
+        ToolResultContent::Text(text) => text.clone(),
+        ToolResultContent::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| match block {
+                ResultBlock::Text(text) => text.clone(),
+                ResultBlock::ToolReference(name) => name.clone(),
+                ResultBlock::Other(kind) => format!("[{kind}]"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    truncate(&text, MAX_SUMMARY_BYTES)
+}
+
+/// The `Error` event of a `result` with `is_error: true` that is not an
+/// interrupt.
+fn error_of_failed_turn(result: &TurnResult) -> DriverEvent {
+    let text = result.result.as_deref().unwrap_or_default();
+    // The texts of the vendor are at the start of `result`.
+    let kind = if LOGIN_TEXTS
+        .iter()
+        .any(|login| text.trim_start().starts_with(login))
+    {
+        ErrorKind::LoginNeeded
+    } else {
+        ErrorKind::Other
+    };
+    let message = if text.trim().is_empty() {
+        format!(
+            "The turn failed ({}).",
+            plain_name(result.subtype.as_deref().unwrap_or("no subtype"))
+        )
+    } else {
+        truncate(text, MAX_ERROR_BYTES)
+    };
+    DriverEvent::Error {
+        message,
+        kind,
+        recoverable: false,
+    }
+}
+
+/// Why `account` does not show the subscription route.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RouteProblem {
+    #[error("the CLI reported no readable account")]
+    Unreadable,
+    #[error("the CLI uses the API provider {0}, not the subscription login")]
+    OtherProvider(String),
+    #[error("the CLI uses an API key from {0}, not the subscription login")]
+    ApiKey(String),
+    #[error("the CLI uses a token from {0}, not the subscription login")]
+    Token(String),
+    #[error("the CLI has no credential")]
+    NoCredential,
+    #[error("the account shows no subscription")]
+    NoSubscription,
+}
+
+/// The route of a session from `account` in the `initialize` reply (PRD 5 (d);
+/// `docs/drivers.md`, "Claude Code: the signals"). The route is
+/// `Subscription` only when `apiProvider` is `"firstParty"`, `apiKeySource`
+/// and `tokenSource` are absent, and `subscriptionType` is present. The
+/// function reads no value of `subscriptionType` and keeps none.
+pub fn route_from_account(account: &Value) -> Result<Route, RouteProblem> {
+    let Value::Object(map) = account else {
+        return Err(RouteProblem::Unreadable);
+    };
+    let get = |field: &str| map.get(field).filter(|value| !value.is_null());
+    let name = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| "<other>".to_owned(), plain_name)
+    };
+    match get("apiProvider").and_then(Value::as_str) {
+        Some("firstParty") => {}
+        Some(provider) => return Err(RouteProblem::OtherProvider(plain_name(provider))),
+        None => return Err(RouteProblem::Unreadable),
+    }
+    if let Some(source) = get("apiKeySource") {
+        return Err(RouteProblem::ApiKey(name(source)));
+    }
+    if let Some(source) = get("tokenSource") {
+        return Err(match source.as_str() {
+            Some("none") => RouteProblem::NoCredential,
+            _ => RouteProblem::Token(name(source)),
+        });
+    }
+    if get("subscriptionType").is_none() {
+        return Err(RouteProblem::NoSubscription);
+    }
+    Ok(Route::Subscription)
+}
+
+/// The model list from the payload of the `initialize` reply
+/// (`response.response`; `docs/drivers.md`, "The `initialize` control request
+/// and the model list"). The effort levels of a model are the levels of
+/// `supportedEffortLevels` that map to [`Effort`]. `xhigh` has no normalized
+/// level (PRD 6.3). An empty list or a row with no `value` or `displayName`
+/// is an error.
+pub fn models_from_initialize(reply: &Value) -> Result<Vec<ModelInfo>, ProtocolError> {
+    const WHAT: &str = "the `initialize` reply";
+    let reply = Fields::of(reply, WHAT, "response")?;
+    let rows = reply.arr("models")?;
+    if rows.is_empty() {
+        return Err(ProtocolError::Shape {
+            what: WHAT,
+            field: "models",
+        });
+    }
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = Fields::of(row, WHAT, "models")?;
+        let id = row.str("value")?.to_owned();
+        let mut effort_levels = Vec::new();
+        if row.opt_bool("supportsEffort")?.unwrap_or(false) {
+            for level in row
+                .opt_str_list("supportedEffortLevels")?
+                .unwrap_or_default()
+            {
+                if let Ok(effort) = level.parse::<Effort>()
+                    && !effort_levels.contains(&effort)
+                {
+                    effort_levels.push(effort);
+                }
+            }
+        }
+        models.push(ModelInfo {
+            is_default: id == DEFAULT_MODEL_VALUE,
+            display_name: row.str("displayName")?.to_owned(),
+            id,
+            effort_levels,
+        });
+    }
+    Ok(models)
+}
+
+/// The state of the bus MCP server in an `mcp_status` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusStatus {
+    pub state: ServerState,
+    /// The name of each other server. With `--strict-mcp-config` the list is
+    /// empty (PRD 12). A name is cut to 64 bytes.
+    pub other_servers: Vec<String>,
+}
+
+impl BusStatus {
+    /// The bus is connected and no other server is present.
+    pub fn is_ready(&self) -> bool {
+        self.state == ServerState::Connected && self.other_servers.is_empty()
+    }
+}
+
+/// `status` of the bus server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerState {
+    Connected,
+    Pending,
+    NeedsAuth,
+    /// `error` holds no member token: the parser replaces each bus URL path.
+    Failed {
+        error: Option<String>,
+    },
+    /// The reply does not name the server.
+    Missing,
+    /// Another status. A short plain name, or `<other>`.
+    Other(String),
+}
+
+/// The state of the server `server` from the payload of the `mcp_status`
+/// reply (`response.response`; `docs/drivers.md`, "How the stream reports the
+/// state of the server"). The reply holds the member token in `config.url`:
+/// the result holds no URL.
+pub fn bus_status(reply: &Value, server: &str) -> Result<BusStatus, ProtocolError> {
+    const WHAT: &str = "the `mcp_status` reply";
+    let reply = Fields::of(reply, WHAT, "response")?;
+    let mut state = None;
+    let mut other_servers = Vec::new();
+    for entry in reply.arr("mcpServers")? {
+        let entry = Fields::of(entry, WHAT, "mcpServers")?;
+        let name = entry.str("name")?;
+        let status = entry.str("status")?;
+        if name != server || state.is_some() {
+            other_servers.push(truncate(&name.replace(char::is_control, "?"), 64));
+            continue;
+        }
+        state = Some(match status {
+            "connected" => ServerState::Connected,
+            "pending" => ServerState::Pending,
+            "needs-auth" => ServerState::NeedsAuth,
+            "failed" => ServerState::Failed {
+                error: entry
+                    .opt_str("error")?
+                    .map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
+            },
+            other => ServerState::Other(plain_name(other)),
+        });
+    }
+    Ok(BusStatus {
+        state: state.unwrap_or(ServerState::Missing),
+        other_servers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    use super::super::protocol::{
+        ControlBody, MAX_LINE_BYTES, SYNTHETIC_MODEL, control_request, parse_line, user_message,
+    };
+    use super::*;
+    use crate::bus_mcp::SERVER_NAME;
+
+    /// The version of the recorded runs that the exact tests below replay.
+    const VERSION: &str = "2.1.335";
+
+    // ---------------------------------------------------------------------
+    // Fixture access
+    // ---------------------------------------------------------------------
+
+    fn fixtures_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+    }
+
+    /// Each file below `dir`, sorted.
+    fn files_below(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The fixture directory of one CLI version below `root`. An error when
+    /// the directory does not exist or holds no recorded stdout.
+    fn fixture_dir_in(root: &Path, version: &str) -> Result<PathBuf, String> {
+        let dir = root.join(format!("claude-{version}"));
+        if !dir.is_dir() {
+            return Err(format!("no fixture directory {}", dir.display()));
+        }
+        let recorded = files_below(&dir).into_iter().any(|file| {
+            file.file_name().is_some_and(|name| name == "stdout.jsonl")
+                && fs::metadata(&file).is_ok_and(|meta| meta.len() > 0)
+        });
+        if !recorded {
+            return Err(format!("{} holds no stdout.jsonl", dir.display()));
+        }
+        Ok(dir)
+    }
+
+    fn fixture(path: &str) -> PathBuf {
+        fixture_dir_in(&fixtures_root(), VERSION)
+            .unwrap()
+            .join(path)
+    }
+
+    fn read_lines(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn json_lines(path: &Path) -> Vec<Value> {
+        read_lines(path)
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Each recorded stdout line of each tested version.
+    static ALL_LINES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut lines = Vec::new();
+        for version in TESTED_VERSIONS {
+            let dir = fixture_dir_in(&fixtures_root(), version).unwrap();
+            for file in files_below(&dir) {
+                let name = file.file_name().unwrap().to_string_lossy().into_owned();
+                if name == "stdout.jsonl" || name == "responses.jsonl" {
+                    lines.extend(read_lines(&file));
+                }
+            }
+        }
+        lines
+    });
+
+    // ---------------------------------------------------------------------
+    // Replay
+    // ---------------------------------------------------------------------
+
+    /// One line that the spike wrote to stdin.
+    enum Input {
+        /// A user message. A slash command starts no turn.
+        User {
+            id: InputId,
+            slash: bool,
+        },
+        Control {
+            request_id: String,
+        },
+    }
+
+    /// The stdin lines of a fixture. A fixture with no stdin file, or with a
+    /// plain text prompt, has one user message.
+    fn stdin_inputs(dir: &Path) -> Vec<Input> {
+        let plain = |text: &str| {
+            vec![Input::User {
+                id: InputId::from("input-1"),
+                slash: text.starts_with('/'),
+            }]
+        };
+        let path = [dir.join("stdin.jsonl"), dir.join("stdin.txt")]
+            .into_iter()
+            .find(|path| path.exists());
+        let Some(path) = path else {
+            return plain("");
+        };
+        let lines = read_lines(&path);
+        let values: Vec<Value> = lines
+            .iter()
+            .map_while(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(Value::is_object)
+            .collect();
+        if values.len() != lines.len() {
+            return plain(&fs::read_to_string(&path).unwrap());
+        }
+        values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| match value["type"].as_str() {
+                Some("user") => Input::User {
+                    id: InputId::from(
+                        value["uuid"]
+                            .as_str()
+                            .map_or_else(|| format!("input-{}", index + 1), str::to_owned),
+                    ),
+                    slash: value["message"]["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with('/')),
+                },
+                Some("control_request") => Input::Control {
+                    request_id: value["request_id"].as_str().unwrap().to_owned(),
+                },
+                other => panic!("{}: stdin type {other:?}", path.display()),
+            })
+            .collect()
+    }
+
+    /// The parser together with the recorded stdout of one fixture.
+    struct Replay {
+        parser: StreamParser,
+        stdout: Vec<String>,
+        read: Vec<bool>,
+        out: Vec<Parsed>,
+    }
+
+    impl Replay {
+        fn new(stdout: Vec<String>) -> Self {
+            Self {
+                parser: StreamParser::new(),
+                read: vec![false; stdout.len()],
+                stdout,
+                out: Vec::new(),
+            }
+        }
+
+        /// What the driver does when it writes the line to stdin.
+        fn write(&mut self, input: &Input) {
+            if let Input::User { id, slash: false } = input {
+                if self.parser.running_turn().is_some() {
+                    self.parser.on_steer(id).unwrap();
+                } else {
+                    let turn_id = self.parser.on_prompt(id).unwrap();
+                    self.out
+                        .push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+                }
+            }
+        }
+
+        fn read(&mut self, index: usize) {
+            assert!(
+                !self.read[index],
+                "stdout line {} read two times",
+                index + 1
+            );
+            self.read[index] = true;
+            let parsed = self.parser.on_line(&self.stdout[index]);
+            self.out.extend(parsed);
+        }
+
+        /// Reads stdout lines up to and with the first line that `stop`
+        /// accepts.
+        fn read_until(&mut self, stop: impl Fn(&Value) -> bool) {
+            while let Some(index) = self.read.iter().position(|read| !read) {
+                self.read(index);
+                let value: Value = serde_json::from_str(&self.stdout[index]).unwrap();
+                if stop(&value) {
+                    return;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<Parsed> {
+            while let Some(index) = self.read.iter().position(|read| !read) {
+                self.read(index);
+            }
+            self.out
+        }
+    }
+
+    /// Replays one recorded run through the parser, in the recorded order of
+    /// stdin and stdout. With no `timeline.jsonl`, each stdin line waits for
+    /// its answer: a control request for its reply, a user message for a
+    /// `result`.
+    fn replay(path: &str) -> Vec<Parsed> {
+        replay_dir(&fixture(path))
+    }
+
+    fn replay_dir(dir: &Path) -> Vec<Parsed> {
+        let inputs = stdin_inputs(dir);
+        let mut replay = Replay::new(read_lines(&dir.join("stdout.jsonl")));
+        let timeline = dir.join("timeline.jsonl");
+        if timeline.exists() {
+            for entry in json_lines(&timeline) {
+                let index = usize::try_from(entry["line"].as_u64().unwrap() - 1).unwrap();
+                match entry["dir"].as_str().unwrap() {
+                    "in" => replay.write(&inputs[index]),
+                    "out" => replay.read(index),
+                    other => panic!("timeline direction {other}"),
+                }
+            }
+        } else {
+            for input in &inputs {
+                replay.write(input);
+                match input {
+                    Input::Control { request_id } => replay.read_until(|line| {
+                        line["type"] == "control_response"
+                            && line["response"]["request_id"] == request_id.as_str()
+                    }),
+                    Input::User { .. } => replay.read_until(|line| line["type"] == "result"),
+                }
+            }
+        }
+        replay.finish()
+    }
+
+    fn events(parsed: &[Parsed]) -> Vec<DriverEvent> {
+        parsed
+            .iter()
+            .filter_map(|parsed| match parsed {
+                Parsed::Event(event) => Some(event.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A short text form of each result: turn IDs become `t1`, `t2`, ... in
+    /// the order of their first use, and consecutive text deltas are joined.
+    fn render(parsed: &[Parsed]) -> Vec<String> {
+        let mut turns: HashMap<TurnId, usize> = HashMap::new();
+        let mut turn = |id: &TurnId| {
+            let next = turns.len() + 1;
+            format!("t{}", turns.entry(id.clone()).or_insert(next))
+        };
+        let mut out = Vec::new();
+        let mut text: Option<String> = None;
+        for parsed in parsed {
+            match parsed {
+                Parsed::Ignore => continue,
+                Parsed::Event(DriverEvent::TextDelta { text: delta }) => {
+                    text.get_or_insert_default().push_str(delta);
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(text) = text.take() {
+                out.push(format!("text {text:?}"));
+            }
+            let line = match parsed {
+                Parsed::Ignore => continue,
+                Parsed::Init(init) => format!(
+                    "init{}{}",
+                    if init.first { " first" } else { "" },
+                    if init.route_signal_ok {
+                        ""
+                    } else {
+                        " route-signal-bad"
+                    }
+                ),
+                Parsed::Control(reply) => format!(
+                    "control {} {}",
+                    reply.request_id,
+                    if reply.outcome.is_ok() { "ok" } else { "error" }
+                ),
+                Parsed::Request(request) => {
+                    format!("request {} {}", request.request_id, request.subtype)
+                }
+                Parsed::Invalid(error) => format!("invalid: {error}"),
+                Parsed::Event(event) => match event {
+                    DriverEvent::TurnStarted { turn_id } => format!("start {}", turn(turn_id)),
+                    DriverEvent::ToolCall { id, name, .. } => format!("call {id} {name}"),
+                    DriverEvent::ToolResult { id, ok, .. } => {
+                        format!("result {id} {}", if *ok { "ok" } else { "error" })
+                    }
+                    DriverEvent::Usage {
+                        context_tokens,
+                        context_window,
+                        input,
+                        output,
+                    } => format!(
+                        "usage context={context_tokens} window={context_window:?} in={input} out={output}"
+                    ),
+                    DriverEvent::TurnCompleted {
+                        turn_id,
+                        stop,
+                        inputs,
+                    } => format!(
+                        "end {} {} [{}]",
+                        turn(turn_id),
+                        stop.as_str(),
+                        inputs
+                            .iter()
+                            .map(InputId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    DriverEvent::Compacted {
+                        cause,
+                        before_tokens,
+                    } => format!("compacted {cause:?} before={before_tokens:?}"),
+                    DriverEvent::Error {
+                        message,
+                        kind,
+                        recoverable,
+                    } => format!("error {kind:?} recoverable={recoverable}: {message}"),
+                    other => format!("{other:?}"),
+                },
+            };
+            out.push(line);
+        }
+        if let Some(text) = text.take() {
+            out.push(format!("text {text:?}"));
+        }
+        out
+    }
+
+    fn assert_render(path: &str, expected: &[&str]) {
+        assert_eq!(render(&replay(path)), expected, "fixture {path:?}");
+    }
+
+    /// The stdout line of a fixture whose JSON value `pick` accepts.
+    fn stdout_line(path: &str, pick: impl Fn(&Value) -> bool) -> Value {
+        json_lines(&fixture(path).join("stdout.jsonl"))
+            .into_iter()
+            .find(|line| pick(line))
+            .unwrap_or_else(|| panic!("{path}: no such line"))
+    }
+
+    /// The payload of the success reply to `request_id` in a fixture.
+    fn reply_payload(path: &Path, request_id: &str) -> Value {
+        json_lines(path)
+            .into_iter()
+            .find(|line| {
+                line["type"] == "control_response" && line["response"]["request_id"] == request_id
+            })
+            .map(|line| line["response"]["response"].clone())
+            .unwrap_or_else(|| panic!("{}: no reply {request_id}", path.display()))
+    }
+
+    /// A parser with one running turn for the input `in-1`.
+    fn running() -> (StreamParser, TurnId) {
+        let mut parser = StreamParser::new();
+        let turn = parser.on_prompt(&InputId::from("in-1")).unwrap();
+        (parser, turn)
+    }
+
+    fn feed(parser: &mut StreamParser, line: Value) -> Vec<Parsed> {
+        parser.on_line(&line.to_string())
+    }
+
+    fn result_line(fields: Value) -> Value {
+        let mut line = json!({"type": "result", "subtype": "success", "is_error": false,
+            "terminal_reason": "completed", "num_turns": 1, "result": "ok",
+            "usage": {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 5,
+                "cache_creation_input_tokens": 6}});
+        for (key, value) in fields.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        line
+    }
+
+    fn assistant_line(id: &str, blocks: Value, usage: Option<Value>) -> Value {
+        let mut message = json!({"id": id, "model": "m", "content": blocks});
+        if let Some(usage) = usage {
+            message["usage"] = usage;
+        }
+        json!({"type": "assistant", "message": message, "parent_tool_use_id": null})
+    }
+
+    fn text_delta(text: &str) -> Value {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}, "parent_tool_use_id": null})
+    }
+
+    // ---------------------------------------------------------------------
+    // The fixture directory of each tested version
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn each_tested_version_has_a_fixture_directory() {
+        assert!(!TESTED_VERSIONS.is_empty());
+        for version in TESTED_VERSIONS {
+            fixture_dir_in(&fixtures_root(), version).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missing_or_empty_fixture_directory_fails() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(fixture_dir_in(root.path(), "9.9.9").is_err());
+        let dir = root.path().join("claude-9.9.9");
+        fs::create_dir_all(dir.join("bus")).unwrap();
+        assert!(fixture_dir_in(root.path(), "9.9.9").is_err());
+        fs::write(dir.join("bus").join("stdout.jsonl"), "").unwrap();
+        assert!(fixture_dir_in(root.path(), "9.9.9").is_err());
+        fs::write(dir.join("bus").join("stdout.jsonl"), "{}\n").unwrap();
+        assert_eq!(fixture_dir_in(root.path(), "9.9.9").unwrap(), dir);
+    }
+
+    #[test]
+    fn each_recorded_line_is_a_known_type_with_a_known_shape() {
+        assert!(ALL_LINES.len() > 500, "{} lines", ALL_LINES.len());
+        for line in ALL_LINES.iter() {
+            match parse_line(line) {
+                Ok(Inbound::Unknown { kind }) => panic!("unknown type {kind:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("{error}: {}", &line[..line.len().min(200)]),
+            }
+        }
+    }
+
+    /// Each fixture with a recorded stdout replays with no `Invalid` result,
+    /// and each started turn ends one time.
+    #[test]
+    fn each_fixture_replays_and_each_turn_ends_one_time() {
+        let mut replayed = 0;
+        for version in TESTED_VERSIONS {
+            let root = fixture_dir_in(&fixtures_root(), version).unwrap();
+            for file in files_below(&root) {
+                if file.file_name().unwrap() != "stdout.jsonl" {
+                    continue;
+                }
+                let dir = file.parent().unwrap();
+                let parsed = replay_dir(dir);
+                replayed += 1;
+                let mut open: Option<TurnId> = None;
+                for item in &parsed {
+                    match item {
+                        Parsed::Invalid(error) => panic!("{}: {error}", dir.display()),
+                        Parsed::Event(DriverEvent::TurnStarted { turn_id }) => {
+                            assert!(open.is_none(), "{}: two open turns", dir.display());
+                            open = Some(turn_id.clone());
+                        }
+                        Parsed::Event(DriverEvent::TurnCompleted {
+                            turn_id, inputs, ..
+                        }) => {
+                            assert_eq!(open.take().as_ref(), Some(turn_id), "{}", dir.display());
+                            assert!(!inputs.is_empty(), "{}", dir.display());
+                        }
+                        Parsed::Event(
+                            DriverEvent::TextDelta { .. } | DriverEvent::ToolCall { .. },
+                        ) => {
+                            assert!(open.is_some(), "{}: event outside a turn", dir.display());
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(open.is_none(), "{}: a turn did not end", dir.display());
+            }
+        }
+        assert!(replayed >= 13, "{replayed} fixtures");
+    }
+
+    // ---------------------------------------------------------------------
+    // Exact replays
+    // ---------------------------------------------------------------------
+
+    /// A normal turn with `--include-partial-messages`: the text comes from
+    /// the delta only, and the `assistant` event does not send it again.
+    #[test]
+    fn a_normal_turn_gives_start_text_usage_and_completed() {
+        let parsed = replay("");
+        let events = events(&parsed);
+        let DriverEvent::TurnStarted { turn_id } = &events[0] else {
+            panic!("{events:?}");
+        };
+        let reply = stdout_line("", |line| line["type"] == "result")["result"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            events,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: turn_id.clone()
+                },
+                DriverEvent::TextDelta {
+                    text: reply.clone()
+                },
+                DriverEvent::Usage {
+                    context_tokens: 23231,
+                    context_window: None,
+                    input: 23231,
+                    output: 4,
+                },
+                DriverEvent::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    stop: StopReason::Completed,
+                    inputs: vec![InputId::from("input-1")],
+                },
+            ]
+        );
+        assert_eq!(
+            render(&parsed),
+            [
+                "start t1",
+                "init first",
+                "text \"ok\"",
+                "usage context=23231 window=None in=23231 out=4",
+                "end t1 completed [input-1]",
+            ]
+        );
+    }
+
+    /// The bus fixtures have no partial messages, so no text: the parser
+    /// never takes text from an `assistant` event.
+    #[test]
+    fn mcp_echo_gives_one_bus_tool_call_with_a_good_result() {
+        let parsed = replay("bus/mcp-echo");
+        assert_render(
+            "bus/mcp-echo",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_019ppH1vHeHwfPMqC2yVZCEW ToolSearch",
+                "result toolu_019ppH1vHeHwfPMqC2yVZCEW ok",
+                "call toolu_015ZSsrD25FxoDw169tznSJt mcp__room__echo",
+                "result toolu_015ZSsrD25FxoDw169tznSJt ok",
+                "usage context=23585 window=None in=70358 out=117",
+                "end t1 completed [input-1]",
+            ],
+        );
+        let bus_tool = format!("mcp__{SERVER_NAME}__echo");
+        let calls: Vec<_> = events(&parsed)
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::ToolCall { id, name, input } if name == bus_tool => Some((id, input)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, json!({"text": "hello-4"}));
+        let results: Vec<_> = events(&parsed)
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::ToolResult { id, ok, summary } if id == calls[0].0 => {
+                    Some((ok, summary))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, vec![(true, "hello-4".to_owned())]);
+        // The `ToolSearch` result is a list of `tool_reference` blocks.
+        assert!(events(&parsed).contains(&DriverEvent::ToolResult {
+            id: "toolu_019ppH1vHeHwfPMqC2yVZCEW".into(),
+            ok: true,
+            summary: bus_tool.clone(),
+        }));
+    }
+
+    #[test]
+    fn mcp_denied_gives_a_tool_result_that_is_not_ok() {
+        let parsed = replay("bus/mcp-denied");
+        assert_render(
+            "bus/mcp-denied",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_01X1u4hSAJ7kcKwop7EuV18K ToolSearch",
+                "result toolu_01X1u4hSAJ7kcKwop7EuV18K ok",
+                "call toolu_01BQvdyugmC74b6gGiFQYRJE mcp__room__echo",
+                "result toolu_01BQvdyugmC74b6gGiFQYRJE error",
+                "usage context=23617 window=None in=70390 out=356",
+                "end t1 completed [input-1]",
+            ],
+        );
+        let denied = events(&parsed).into_iter().find_map(|event| match event {
+            DriverEvent::ToolResult { id, ok, summary }
+                if id == "toolu_01BQvdyugmC74b6gGiFQYRJE" =>
+            {
+                Some((ok, summary))
+            }
+            _ => None,
+        });
+        let (ok, summary) = denied.unwrap();
+        assert!(!ok);
+        assert!(summary.contains("permissions"), "{summary}");
+    }
+
+    /// The `result` has `is_error: true` and `error_during_execution`, but
+    /// `terminal_reason` comes first.
+    #[test]
+    fn an_interrupt_control_request_gives_interrupted() {
+        let result = stdout_line("turn-control/interrupt-control-request", |line| {
+            line["type"] == "result"
+        });
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["subtype"], "error_during_execution");
+        assert_render(
+            "turn-control/interrupt-control-request",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_01EwYaakXRX37S8svGK2JtFK mcp__bus__slow",
+                "control spike5-1 ok",
+                "result toolu_01EwYaakXRX37S8svGK2JtFK error",
+                "usage context=6417 window=None in=6417 out=55",
+                "end t1 interrupted [input-1]",
+                "start t2",
+                "init",
+                "text \"ok\"",
+                "usage context=6718 window=None in=6718 out=4",
+                "end t2 completed [input-3]",
+            ],
+        );
+        assert!(
+            !events(&replay("turn-control/interrupt-control-request"))
+                .iter()
+                .any(|event| matches!(event, DriverEvent::Error { .. }))
+        );
+    }
+
+    #[test]
+    fn interrupts_in_text_and_in_bash_give_interrupted() {
+        assert_render(
+            "turn-control/interrupt-control-request-text-bash",
+            &[
+                "start t1",
+                "init first",
+                "text \"The Keeper of the Narrow Light\\n\\nFor for\"",
+                "control spike5-1 ok",
+                "usage context=6402 window=None in=0 out=0",
+                "end t1 interrupted [input-1]",
+                "start t2",
+                "init",
+                "call toolu_01QfHQB68FLkWBjk13jvuWzF Bash",
+                "control spike5-2 ok",
+                "result toolu_01QfHQB68FLkWBjk13jvuWzF error",
+                "usage context=6499 window=None in=6499 out=124",
+                "end t2 interrupted [input-3]",
+                "start t3",
+                "init",
+                "text \"**The Keeper of the Narrow Light**\\n\\nEvery ev\"",
+                "control spike5-3 ok",
+                "usage context=6877 window=None in=0 out=0",
+                "end t3 interrupted [input-5]",
+                "start t4",
+                "init",
+                "call toolu_01PNggTXkLwDSBNECLdX6kQ3 Bash",
+                "control spike5-4 ok",
+                "result toolu_01PNggTXkLwDSBNECLdX6kQ3 error",
+                "usage context=7036 window=None in=7036 out=182",
+                "end t4 interrupted [input-7]",
+                "start t5",
+                "init",
+                "text \"ok\"",
+                "usage context=7464 window=None in=7464 out=4",
+                "end t5 completed [input-9]",
+            ],
+        );
+    }
+
+    #[test]
+    fn sigint_gives_interrupted() {
+        assert_render(
+            "turn-control/interrupt-sigint",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_01Nj6bHqTpNc7CHrRW2FDinX mcp__bus__slow",
+                "result toolu_01Nj6bHqTpNc7CHrRW2FDinX error",
+                "usage context=6413 window=None in=6413 out=55",
+                "end t1 interrupted [input-1]",
+            ],
+        );
+    }
+
+    /// The first interrupt cancels the waiting input (`cancel_queued`): no
+    /// turn takes it. The second (`send_now`) lets it run as the next turn.
+    #[test]
+    fn interrupt_queued_gives_the_inputs_of_each_turn() {
+        assert_render(
+            "turn-control/interrupt-queued",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_01HhfC7RMUdEWirW1kG7BUmS mcp__bus__slow",
+                "control spike5-1 ok",
+                "result toolu_01HhfC7RMUdEWirW1kG7BUmS error",
+                "usage context=6409 window=None in=6409 out=55",
+                "end t1 interrupted [ca35a09d-bf4d-4825-a4a1-853a49142863]",
+                "start t2",
+                "init",
+                "call toolu_01MYbnerVMPUsirYjBs4X9G3 mcp__bus__slow",
+                "control spike5-2 ok",
+                "result toolu_01MYbnerVMPUsirYjBs4X9G3 error",
+                "usage context=6723 window=None in=6723 out=109",
+                "end t2 interrupted [397b63c9-b50a-44cb-8a97-8257054cb0d6]",
+                "start t3",
+                "init",
+                "text \"pineapple\"",
+                "usage context=7080 window=None in=7080 out=6",
+                "end t3 completed [68a33ccf-7103-4652-9cc2-fa0864a6aaf4]",
+            ],
+        );
+        // The cancelled input is in no turn.
+        let cancelled = InputId::from("8c83ccb1-9fc7-4a95-872d-7e62dde1f746");
+        assert!(!events(&replay("turn-control/interrupt-queued")).iter().any(
+            |event| matches!(event, DriverEvent::TurnCompleted { inputs, .. } if inputs.contains(&cancelled))
+        ));
+    }
+
+    /// The steered input reaches the running turn at the tool boundary: one
+    /// turn answers both inputs.
+    #[test]
+    fn steer_at_a_tool_boundary_gives_one_turn_with_two_inputs() {
+        assert_render(
+            "turn-control/steer-tool",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_01VMCbNT2h7fGzFmTcUt1kNQ mcp__bus__slow",
+                "result toolu_01VMCbNT2h7fGzFmTcUt1kNQ ok",
+                "call toolu_0133giCkX3rP5FN484ByiiyF mcp__bus__slow",
+                "result toolu_0133giCkX3rP5FN484ByiiyF ok",
+                "text \"done, pineapple\"",
+                "usage context=6760 window=None in=19807 out=166",
+                "end t1 completed [f7da87c2-295c-4dd3-bb27-83eccc7cee48, 23a85fc6-8859-42e4-825a-4d98d065e2eb]",
+            ],
+        );
+    }
+
+    /// The steered input waits for the end of the turn and runs as a new turn,
+    /// which the parser starts.
+    #[test]
+    fn steer_while_text_streams_gives_a_second_turn() {
+        let story =
+            stdout_line("turn-control/steer-text", |line| line["type"] == "result")["result"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let story = format!("text {story:?}");
+        assert_render(
+            "turn-control/steer-text",
+            &[
+                "start t1",
+                "init first",
+                &story,
+                "usage context=6406 window=None in=6406 out=1167",
+                "end t1 completed [ea7eda8c-9a62-40c7-b83d-e17346428c7d]",
+                "start t2",
+                "init",
+                "text \"Understood. Pineapple is now included in my replies.\"",
+                "usage context=7617 window=None in=7617 out=19",
+                "end t2 completed [cff11ad8-c047-46fc-a40b-75759f413570]",
+            ],
+        );
+    }
+
+    /// `"priority":"now"` stops the turn: `aborted_tools` with
+    /// `is_error: false` is also an interrupt.
+    #[test]
+    fn steer_with_priority_now_interrupts_and_starts_a_turn() {
+        assert_render(
+            "turn-control/steer-priority-now",
+            &[
+                "start t1",
+                "init first",
+                "call toolu_01UDx2d693D7mA2Kb7cviKi5 mcp__bus__slow",
+                "result toolu_01UDx2d693D7mA2Kb7cviKi5 error",
+                "usage context=6427 window=None in=6427 out=55",
+                "end t1 interrupted [31f63666-d3e8-4e2d-a097-3057230ce8a9]",
+                "start t2",
+                "init",
+                "text \"The first `slow` call was interrupted before it returned, so I'm retrying it.\"",
+                "call toolu_01EF7Yufp4BZRFBqqmGFdtx9 mcp__bus__slow",
+                "result toolu_01EF7Yufp4BZRFBqqmGFdtx9 ok",
+                "call toolu_01879PKizFi322Fmmbfngxjs mcp__bus__slow",
+                "result toolu_01879PKizFi322Fmmbfngxjs ok",
+                "text \"Done. pineapple\"",
+                "usage context=6862 window=None in=20216 out=213",
+                "end t2 completed [9e641efc-1812-4e4e-a1d3-0852f0646315]",
+            ],
+        );
+    }
+
+    /// The text of the synthetic summary event of a compaction.
+    fn summary_text(path: &str) -> String {
+        let line = stdout_line(path, |line| line["isSynthetic"] == true);
+        let content = &line["message"]["content"];
+        let text = content
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| content[0]["text"].as_str().map(str::to_owned))
+            .unwrap();
+        assert!(text.len() > 100, "{text}");
+        text
+    }
+
+    fn assert_no_event_holds(parsed: &[Parsed], text: &str) {
+        // A part of the summary that is long enough to be unique.
+        let part: String = text.chars().take(60).collect();
+        for item in parsed {
+            let debug = format!("{item:?}");
+            assert!(!debug.contains(&part), "{debug}");
+        }
+    }
+
+    #[test]
+    fn a_provider_compaction_gives_compacted_and_no_summary_text() {
+        let parsed = replay("context/auto-long-lived");
+        assert_eq!(
+            render(&parsed),
+            [
+                "control ctx-1 ok",
+                "start t1",
+                "init first",
+                "usage context=10942 window=None in=10942 out=12",
+                "end t1 completed [input-2]",
+                "control ctx-3 ok",
+                "start t2",
+                "init",
+                "usage context=10993 window=None in=10993 out=60",
+                "end t2 completed [input-4]",
+                "control ctx-5 ok",
+                "start t3",
+                "init",
+                "compacted Provider before=Some(11100)",
+                "usage context=4872 window=None in=4872 out=35",
+                "end t3 completed [input-6]",
+            ]
+        );
+        assert_no_event_holds(&parsed, &summary_text("context/auto-long-lived"));
+    }
+
+    /// The `/compact` step is not a turn: its `result` has `num_turns: 0` and
+    /// `local_command`. The replay writes it with no `on_prompt`, as the
+    /// driver does.
+    #[test]
+    fn a_requested_compaction_gives_compacted_and_no_turn() {
+        let parsed = replay("context/manual-long-lived");
+        assert_eq!(
+            render(&parsed),
+            [
+                "start t1",
+                "init first",
+                "usage context=10942 window=None in=10942 out=12",
+                "end t1 completed [input-1]",
+                "start t2",
+                "init",
+                "usage context=10993 window=None in=10993 out=56",
+                "end t2 completed [input-2]",
+                "control ctx-3 ok",
+                "init",
+                "compacted Requested before=Some(11049)",
+                "control ctx-5 ok",
+                "start t3",
+                "init",
+                "usage context=5014 window=None in=5014 out=35",
+                "end t3 completed [input-6]",
+                "control ctx-7 ok",
+            ]
+        );
+        assert_no_event_holds(&parsed, &summary_text("context/manual-long-lived"));
+    }
+
+    // ---------------------------------------------------------------------
+    // initialize: route and models
+    // ---------------------------------------------------------------------
+
+    fn initialize_payload() -> Value {
+        assert_render(
+            "turn-control/initialize",
+            &["control spike5-1 ok", "control spike5-2 ok"],
+        );
+        reply_payload(
+            &fixture("turn-control/initialize").join("stdout.jsonl"),
+            "spike5-1",
+        )
+    }
+
+    #[test]
+    fn initialize_gives_the_subscription_route() {
+        let payload = initialize_payload();
+        assert_eq!(
+            route_from_account(&payload["account"]),
+            Ok(Route::Subscription)
+        );
+    }
+
+    #[test]
+    fn initialize_gives_models_with_effort_levels() {
+        let payload = initialize_payload();
+        let models = models_from_initialize(&payload).unwrap();
+        let rows = payload["models"].as_array().unwrap();
+        assert_eq!(models.len(), rows.len());
+        assert!(!models.is_empty());
+        for (model, row) in models.iter().zip(rows) {
+            assert_eq!(model.id, row["value"].as_str().unwrap());
+            assert_eq!(model.display_name, row["displayName"].as_str().unwrap());
+            let levels: Vec<&str> = row["supportedEffortLevels"]
+                .as_array()
+                .map(|levels| levels.iter().map(|l| l.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            let expected: Vec<Effort> = levels.iter().filter_map(|l| l.parse().ok()).collect();
+            assert_eq!(model.effort_levels, expected, "{}", model.id);
+            assert!(!model.effort_levels.iter().any(|e| e.as_str() == "xhigh"));
+        }
+        assert_eq!(models.iter().filter(|model| model.is_default).count(), 1);
+        assert!(
+            models
+                .iter()
+                .any(|model| model.effort_levels == Effort::ALL)
+        );
+        // One row of 2.1.335 has no effort setting.
+        assert!(models.iter().any(|model| model.effort_levels.is_empty()));
+    }
+
+    #[test]
+    fn a_bad_model_list_is_an_error() {
+        for reply in [
+            json!({}),
+            json!({"models": []}),
+            json!({"models": "x"}),
+            json!({"models": [{"displayName": "No value"}]}),
+            json!({"models": [{"value": "v"}]}),
+            json!({"models": [{"value": "v", "displayName": "V", "supportsEffort": true,
+                "supportedEffortLevels": [1]}]}),
+            json!([]),
+        ] {
+            assert!(models_from_initialize(&reply).is_err(), "{reply}");
+        }
+        let models = models_from_initialize(&json!({"models": [
+            {"value": "v", "displayName": "V", "supportsEffort": false,
+                "supportedEffortLevels": ["low"]},
+            {"value": "w", "displayName": "W", "supportsEffort": true,
+                "supportedEffortLevels": ["low", "xhigh", "max", "low", "ultra"]},
+        ]}))
+        .unwrap();
+        assert!(models[0].effort_levels.is_empty());
+        assert_eq!(models[1].effort_levels, [Effort::Low, Effort::Max]);
+        assert!(!models[0].is_default && !models[1].is_default);
+    }
+
+    /// Each row of `docs/drivers.md`, "Claude Code: the signals".
+    #[test]
+    fn each_account_row_gives_its_route_problem() {
+        let rows = [
+            (
+                json!({"apiProvider": "firstParty", "email": "<email>", "organization": "<org>",
+                    "subscriptionType": "<plan>"}),
+                Ok(Route::Subscription),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "claude.ai"}),
+                Err(RouteProblem::ApiKey("ANTHROPIC_API_KEY".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "ANTHROPIC_AUTH_TOKEN"}),
+                Err(RouteProblem::Token("ANTHROPIC_AUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"}),
+                Err(RouteProblem::Token("CLAUDE_CODE_OAUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper",
+                    "tokenSource": "apiKeyHelper"}),
+                Err(RouteProblem::ApiKey("apiKeyHelper".into())),
+            ),
+            (
+                json!({"apiProvider": "bedrock"}),
+                Err(RouteProblem::OtherProvider("bedrock".into())),
+            ),
+            (
+                json!({"apiProvider": "vertex"}),
+                Err(RouteProblem::OtherProvider("vertex".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "none"}),
+                Err(RouteProblem::NoCredential),
+            ),
+            // "No credential, `ANTHROPIC_API_KEY` set": the key source wins.
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "none"}),
+                Err(RouteProblem::ApiKey("ANTHROPIC_API_KEY".into())),
+            ),
+            // `ANTHROPIC_BASE_URL`: the same as the subscription login. This
+            // signal cannot show a changed endpoint (`served_by_anthropic`
+            // in `system/init` can).
+            (
+                json!({"apiProvider": "firstParty", "email": "<email>", "organization": "<org>",
+                    "subscriptionType": "<plan>"}),
+                Ok(Route::Subscription),
+            ),
+        ];
+        for (account, expected) in rows {
+            assert_eq!(route_from_account(&account), expected, "{account}");
+        }
+    }
+
+    #[test]
+    fn an_account_with_no_proof_of_the_subscription_is_refused() {
+        let cases = [
+            (json!(null), RouteProblem::Unreadable),
+            (json!("firstParty"), RouteProblem::Unreadable),
+            (
+                json!({"subscriptionType": "<plan>"}),
+                RouteProblem::Unreadable,
+            ),
+            (
+                json!({"apiProvider": "firstParty"}),
+                RouteProblem::NoSubscription,
+            ),
+            (
+                json!({"apiProvider": "firstParty", "subscriptionType": null}),
+                RouteProblem::NoSubscription,
+            ),
+            (
+                json!({"apiProvider": "firstParty", "subscriptionType": "<plan>",
+                    "apiKeySource": "a source with SECRET spaces"}),
+                RouteProblem::ApiKey("<other>".into()),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "subscriptionType": "<plan>",
+                    "tokenSource": 7}),
+                RouteProblem::Token("<other>".into()),
+            ),
+        ];
+        for (account, expected) in cases {
+            let problem = route_from_account(&account).unwrap_err();
+            assert_eq!(problem, expected, "{account}");
+            assert!(!problem.to_string().contains("SECRET"));
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // mcp_status
+    // ---------------------------------------------------------------------
+
+    fn mcp_status_payloads() -> Vec<Value> {
+        let path = fixture("bus/control-mcp-status").join("responses.jsonl");
+        read_lines(&path)
+            .iter()
+            .map(|line| {
+                let Ok(Inbound::ControlResponse(reply)) = parse_line(line) else {
+                    panic!("not a control response");
+                };
+                assert_eq!(reply.request_id, "mcp-0");
+                reply.outcome.unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mcp_status_reports_the_bus_server() {
+        let payloads = mcp_status_payloads();
+        let connected = bus_status(&payloads[0], SERVER_NAME).unwrap();
+        assert_eq!(
+            connected,
+            BusStatus {
+                state: ServerState::Connected,
+                other_servers: vec![],
+            }
+        );
+        assert!(connected.is_ready());
+
+        let not_found = bus_status(&payloads[1], SERVER_NAME).unwrap();
+        let ServerState::Failed { error: Some(error) } = &not_found.state else {
+            panic!("{not_found:?}");
+        };
+        assert!(error.starts_with("MCP endpoint not found"), "{error}");
+        assert!(!not_found.is_ready());
+
+        let refused = bus_status(&payloads[2], SERVER_NAME).unwrap();
+        assert_eq!(
+            refused.state,
+            ServerState::Failed {
+                error: Some(
+                    "TypeError dialing http://127.0.0.1:9/mcp/<token> (ECONNREFUSED)".into()
+                )
+            }
+        );
+
+        assert_eq!(
+            bus_status(&payloads[0], "other").unwrap(),
+            BusStatus {
+                state: ServerState::Missing,
+                other_servers: vec![SERVER_NAME.to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn mcp_status_reports_a_second_server() {
+        let mut payload = mcp_status_payloads().remove(0);
+        payload["mcpServers"].as_array_mut().unwrap().push(
+            json!({"name": "marker", "status": "connected", "scope": "project",
+                "config": {"type": "stdio", "command": "/bin/sh"}}),
+        );
+        let status = bus_status(&payload, SERVER_NAME).unwrap();
+        assert_eq!(status.state, ServerState::Connected);
+        assert_eq!(status.other_servers, ["marker"]);
+        assert!(!status.is_ready());
+    }
+
+    #[test]
+    fn mcp_status_hides_each_token_and_refuses_a_bad_reply() {
+        let reply = json!({"mcpServers": [
+            {"name": SERVER_NAME, "status": "failed",
+                "error": "no answer from http://127.0.0.1:4100/mcp/SECRET123, \"http://x/mcp/SECRET456\""},
+            {"name": "claude.ai Gmail", "status": "needs-auth"},
+        ]});
+        let status = bus_status(&reply, SERVER_NAME).unwrap();
+        let text = format!("{status:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert_eq!(status.other_servers, ["claude.ai Gmail"]);
+        for (state, expected) in [
+            ("pending", ServerState::Pending),
+            ("needs-auth", ServerState::NeedsAuth),
+            ("odd state", ServerState::Other("<other>".into())),
+        ] {
+            let reply = json!({"mcpServers": [{"name": SERVER_NAME, "status": state}]});
+            assert_eq!(bus_status(&reply, SERVER_NAME).unwrap().state, expected);
+        }
+        for reply in [
+            json!({}),
+            json!({"mcpServers": [{"name": SERVER_NAME}]}),
+            json!({"mcpServers": [7]}),
+            json!(null),
+        ] {
+            assert!(bus_status(&reply, SERVER_NAME).is_err(), "{reply}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Hand-made lines
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn not_logged_in_gives_login_needed_and_failed() {
+        for text in [
+            "Not logged in · Please run /login",
+            "Login expired",
+            "Login reached its time limit",
+        ] {
+            let (mut parser, turn) = running();
+            // The CLI makes a synthetic assistant message with zero usage. It
+            // gives no usage: the context size is not known.
+            feed(
+                &mut parser,
+                json!({"type": "assistant", "message": {"id": "x", "model": SYNTHETIC_MODEL,
+                    "content": [{"type": "text", "text": text}],
+                    "usage": {"input_tokens": 0, "output_tokens": 0}}, "error": "authentication_failed"}),
+            );
+            let parsed = feed(
+                &mut parser,
+                result_line(json!({"subtype": "success", "is_error": true,
+                    "terminal_reason": "api_error", "api_error_status": null, "result": text})),
+            );
+            assert_eq!(
+                events(&parsed),
+                vec![
+                    DriverEvent::Error {
+                        message: text.to_owned(),
+                        kind: ErrorKind::LoginNeeded,
+                        recoverable: false,
+                    },
+                    DriverEvent::TurnCompleted {
+                        turn_id: turn,
+                        stop: StopReason::Failed,
+                        inputs: vec![InputId::from("in-1")],
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn another_failed_turn_gives_an_other_error_and_failed() {
+        let (mut parser, _) = running();
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "result": "Invalid API key · Fix external API key"})),
+        );
+        assert_eq!(
+            render(&parsed),
+            [
+                "error Other recoverable=false: Invalid API key · Fix external API key",
+                "end t1 failed [in-1]"
+            ]
+        );
+        // No result text: the subtype names the failure.
+        let (mut parser, _) = running();
+        let mut line = result_line(
+            json!({"subtype": "error_during_execution", "is_error": true,
+            "terminal_reason": null}),
+        );
+        line.as_object_mut().unwrap().remove("result");
+        assert_eq!(
+            render(&feed(&mut parser, line)),
+            [
+                "error Other recoverable=false: The turn failed (error_during_execution).",
+                "end t1 failed [in-1]"
+            ]
+        );
+    }
+
+    /// The order of PRD 6.1: `terminal_reason`, then `is_error`, then
+    /// `completed`. `subtype` alone decides nothing.
+    #[test]
+    fn the_stop_reason_follows_the_order_of_prd_6_1() {
+        let cases = [
+            (
+                json!({"terminal_reason": "aborted_tools", "is_error": true,
+                "subtype": "error_during_execution"}),
+                "interrupted",
+            ),
+            (
+                json!({"terminal_reason": "aborted_streaming", "is_error": true}),
+                "interrupted",
+            ),
+            (
+                json!({"terminal_reason": "aborted_tools", "is_error": false,
+                "subtype": "success", "result": ""}),
+                "interrupted",
+            ),
+            (
+                json!({"terminal_reason": "completed", "is_error": true}),
+                "failed",
+            ),
+            (
+                json!({"terminal_reason": "completed", "is_error": false,
+                "subtype": "error_max_turns"}),
+                "completed",
+            ),
+            (
+                json!({"terminal_reason": "completed", "is_error": false}),
+                "completed",
+            ),
+            (
+                json!({"terminal_reason": "max_turns", "is_error": false}),
+                "failed",
+            ),
+            (
+                json!({"terminal_reason": null, "is_error": false}),
+                "failed",
+            ),
+        ];
+        for (fields, stop) in cases {
+            let (mut parser, _) = running();
+            let parsed = feed(&mut parser, result_line(fields.clone()));
+            let ended = events(&parsed).into_iter().find_map(|event| match event {
+                DriverEvent::TurnCompleted { stop, .. } => Some(stop),
+                _ => None,
+            });
+            assert_eq!(ended.map(|stop| stop.as_str()), Some(stop), "{fields}");
+            assert!(parser.running_turn().is_none());
+        }
+    }
+
+    #[test]
+    fn an_unknown_reason_names_only_a_plain_reason() {
+        let (mut parser, _) = running();
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"terminal_reason": "a reason with SECRET text"})),
+        );
+        assert_eq!(
+            render(&parsed),
+            [
+                "error Other recoverable=false: The turn ended with the reason <other>.",
+                "end t1 failed [in-1]"
+            ]
+        );
+    }
+
+    /// A `result` that the parser cannot read ends the turn as failed. It is
+    /// never read as a good turn, and the member is not left in a turn.
+    #[test]
+    fn an_unreadable_result_fails_the_turn() {
+        let (mut parser, _) = running();
+        let parsed = feed(&mut parser, json!({"type": "result", "subtype": "success"}));
+        assert_eq!(
+            render(&parsed),
+            [
+                "invalid: the `result` line: the field `is_error` is missing or has a wrong type or value",
+                "error Other recoverable=false: The CLI ended the turn with a result that the driver cannot read.",
+                "end t1 failed [in-1]",
+            ]
+        );
+        // With no running turn it is only `Invalid`.
+        let parsed = feed(&mut parser, json!({"type": "result", "is_error": "yes"}));
+        assert!(
+            matches!(parsed.as_slice(), [Parsed::Invalid(_)]),
+            "{parsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_slash_command_reply_is_not_a_turn() {
+        let line = json!({"type": "result", "subtype": "success", "is_error": false,
+            "num_turns": 0, "result": "", "local_command": "compact", "stop_reason": null,
+            "usage": {"input_tokens": 0, "output_tokens": 0}});
+        // With no running turn: nothing.
+        let mut parser = StreamParser::new();
+        assert_eq!(feed(&mut parser, line.clone()), [Parsed::Ignore]);
+        // In a turn: the CLI took the turn input as a command. The turn
+        // fails, so that the member does not wait for ever.
+        let (mut parser, _) = running();
+        assert_eq!(
+            render(&feed(&mut parser, line)),
+            [
+                "error Other recoverable=false: The CLI ran the turn input as a slash command.",
+                "end t1 failed [in-1]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_json_or_of_an_unknown_type_gives_nothing() {
+        let (mut parser, turn) = running();
+        let lines = [
+            "not json".to_owned(),
+            "{\"type\":\"result\",\"is_error\":fal".to_owned(),
+            "\u{0}\u{1}\u{fffd}".to_owned(),
+            "[]".to_owned(),
+            "   ".to_owned(),
+            String::new(),
+            json!({"type": "hook_started", "hook": "x"}).to_string(),
+            json!({"type": "system", "subtype": "new_subtype"}).to_string(),
+            json!({"type": "stream_event", "event": {"type": "new_event"}}).to_string(),
+            json!({"no": "type"}).to_string(),
+        ];
+        for line in &lines {
+            assert_eq!(parser.on_line(line), [Parsed::Ignore], "{line:?}");
+        }
+        // The stream goes on.
+        assert_eq!(parser.running_turn(), Some(&turn));
+        assert_eq!(
+            render(&feed(&mut parser, text_delta("still here"))),
+            ["text \"still here\""]
+        );
+    }
+
+    #[test]
+    fn a_very_long_line_is_read_and_a_too_long_line_is_ignored() {
+        let (mut parser, _) = running();
+        let text = "x".repeat(2 * 1024 * 1024);
+        assert_eq!(
+            events(&feed(&mut parser, text_delta(&text))),
+            [DriverEvent::TextDelta { text: text.clone() }]
+        );
+        let line = format!(
+            "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}}}",
+            "y".repeat(MAX_LINE_BYTES)
+        );
+        assert_eq!(parser.on_line(&line), [Parsed::Ignore]);
+        assert!(parser.running_turn().is_some());
+    }
+
+    #[test]
+    fn a_line_end_is_permitted() {
+        let (mut parser, _) = running();
+        let line = format!("{}\r\n", text_delta("a"));
+        assert_eq!(render(&parser.on_line(&line)), ["text \"a\""]);
+    }
+
+    #[test]
+    fn tool_calls_are_one_for_each_tool_use_block() {
+        let (mut parser, _) = running();
+        let thinking = json!([{"type": "thinking", "thinking": "..."}]);
+        let call = |id: &str| json!([{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "ls"}}]);
+        let usage = json!({"input_tokens": 1, "cache_read_input_tokens": 10,
+            "cache_creation_input_tokens": 100, "output_tokens": 5});
+        let mut out = Vec::new();
+        // One event for each block, with the same message ID.
+        out.extend(feed(
+            &mut parser,
+            assistant_line("msg_1", thinking, Some(usage.clone())),
+        ));
+        out.extend(feed(
+            &mut parser,
+            assistant_line("msg_1", call("toolu_a"), Some(usage.clone())),
+        ));
+        out.extend(feed(
+            &mut parser,
+            assistant_line("msg_1", call("toolu_b"), Some(usage.clone())),
+        ));
+        // A repeat of a block gives no second call.
+        out.extend(feed(
+            &mut parser,
+            assistant_line("msg_1", call("toolu_a"), Some(usage)),
+        ));
+        out.extend(feed(&mut parser, result_line(json!({}))));
+        assert_eq!(
+            render(&out),
+            [
+                "call toolu_a Bash",
+                "call toolu_b Bash",
+                "usage context=111 window=None in=14 out=4",
+                "end t1 completed [in-1]",
+            ]
+        );
+    }
+
+    #[test]
+    fn synthetic_events_give_nothing_and_subagents_give_only_tool_events() {
+        let (mut parser, _) = running();
+        let usage = |input: u64| json!({"input_tokens": input, "output_tokens": 1});
+        let mut out = Vec::new();
+        out.extend(feed(
+            &mut parser,
+            assistant_line(
+                "msg_1",
+                json!([{"type": "text", "text": "real"}]),
+                Some(usage(7)),
+            ),
+        ));
+        // A replayed message after a compaction.
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "assistant", "message": {"id": "s", "model": SYNTHETIC_MODEL,
+                "content": [{"type": "tool_use", "id": "toolu_old", "name": "Bash", "input": {}},
+                    {"type": "text", "text": "old reply"}],
+                "usage": {"input_tokens": 0, "output_tokens": 0}}}),
+        ));
+        // A subagent: its text and its context are not those of the agent.
+        let mut sub = text_delta("subagent text");
+        sub["parent_tool_use_id"] = json!("toolu_task");
+        out.extend(feed(&mut parser, sub));
+        // Its tool calls and results are work of the agent: they are events.
+        let mut sub = assistant_line(
+            "msg_2",
+            json!([{"type": "tool_use", "id": "toolu_sub", "name": "mcp__room__send",
+                "input": {"to": ["impl"]}}]),
+            Some(usage(999)),
+        );
+        sub["parent_tool_use_id"] = json!("toolu_task");
+        out.extend(feed(&mut parser, sub));
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "user", "parent_tool_use_id": "toolu_task", "message": {"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_sub", "content": "sent"}]}}),
+        ));
+        // The summary of a compaction and a replayed user message.
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "user", "isSynthetic": true, "message": {"role": "user",
+                "content": [{"type": "text", "text": "This session is being continued"}]}}),
+        ));
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "user", "isReplay": true, "message": {"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_old", "content": "x"}]}}),
+        ));
+        out.extend(feed(&mut parser, result_line(json!({}))));
+        assert_eq!(
+            render(&out),
+            [
+                "call toolu_sub mcp__room__send",
+                "result toolu_sub ok",
+                "usage context=7 window=None in=14 out=4",
+                "end t1 completed [in-1]"
+            ]
+        );
+    }
+
+    fn status(status: Option<&str>, compact_result: Option<&str>) -> Value {
+        json!({"type": "system", "subtype": "status", "status": status,
+            "compact_result": compact_result})
+    }
+
+    /// Review P2-1. No recording shows if the CLI streams the summary
+    /// request. If it does, the summary must not become text or an event.
+    #[test]
+    fn nothing_of_a_compaction_becomes_text_or_a_tool_call() {
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        let usage = json!({"input_tokens": 1, "output_tokens": 1});
+        for line in [
+            json!({"type": "system", "subtype": "init", "session_id": "s"}),
+            status(Some("compacting"), None),
+            text_delta("SUMMARY with the home directory"),
+            assistant_line(
+                "sum",
+                json!([{"type": "text", "text": "SUMMARY"},
+                    {"type": "tool_use", "id": "toolu_sum", "name": "Bash", "input": {}}]),
+                Some(json!({"input_tokens": 99999})),
+            ),
+            status(None, Some("success")),
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": "auto", "pre_tokens": 11100}}),
+            text_delta("reply"),
+            assistant_line(
+                "m",
+                json!([{"type": "text", "text": "reply"}]),
+                Some(usage.clone()),
+            ),
+            result_line(json!({})),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        assert_eq!(
+            render(&out),
+            [
+                "init first route-signal-bad",
+                "compacted Provider before=Some(11100)",
+                "text \"reply\"",
+                "usage context=1 window=None in=14 out=4",
+                "end t1 completed [in-1]",
+            ]
+        );
+
+        // A failed compaction ends with `status: null` and no boundary: the
+        // text after it is text again.
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        for line in [
+            status(Some("compacting"), None),
+            status(None, Some("failed")),
+            text_delta("after"),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        assert_eq!(render(&out), ["text \"after\""]);
+
+        // A boundary alone also ends it. Another status value does not.
+        let (mut parser, _) = running();
+        let mut out = Vec::new();
+        for line in [
+            status(Some("compacting"), None),
+            status(Some("requesting"), None),
+            text_delta("hidden"),
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": "idle"}}),
+            text_delta("shown"),
+        ] {
+            out.extend(feed(&mut parser, line));
+        }
+        // An unknown trigger is a compaction that the driver did not request.
+        assert_eq!(
+            render(&out),
+            ["compacted Provider before=None", "text \"shown\""]
+        );
+
+        // A new turn and an exit also end it, if the CLI sent no end.
+        let mut parser = StreamParser::new();
+        feed(&mut parser, status(Some("compacting"), None));
+        parser.on_prompt(&InputId::from("in-1")).unwrap();
+        assert_eq!(render(&feed(&mut parser, text_delta("a"))), ["text \"a\""]);
+        feed(&mut parser, status(Some("compacting"), None));
+        parser.on_exit(None);
+        parser.on_prompt(&InputId::from("in-2")).unwrap();
+        assert_eq!(render(&feed(&mut parser, text_delta("b"))), ["text \"b\""]);
+    }
+
+    /// Review P2-3. A bad `usage` does not drop the tool call.
+    #[test]
+    fn a_bad_usage_keeps_the_tool_call_and_gives_no_usage() {
+        let (mut parser, _) = running();
+        let call = json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]);
+        let mut out = feed(&mut parser, assistant_line("m", call, Some(json!({}))));
+        out.extend(feed(&mut parser, result_line(json!({}))));
+        assert_eq!(
+            render(&out),
+            [
+                "invalid: an `assistant` line: the field `input_tokens` is missing or has a wrong type or value",
+                "call t Bash",
+                "end t1 completed [in-1]",
+            ]
+        );
+    }
+
+    /// Review P2-4. A prompt while a steered input waits is refused: the CLI
+    /// runs the waiting input as the next turn.
+    #[test]
+    fn a_prompt_while_a_steered_input_waits_is_refused() {
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("b")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1"]})),
+        );
+        assert!(parser.running_turn().is_none());
+        assert_eq!(parser.queued_inputs(), [InputId::from("b")]);
+        assert!(matches!(
+            parser.on_prompt(&InputId::from("c")),
+            Err(DriverError::TurnRunning)
+        ));
+        // The waiting input starts its own turn, which ends normally.
+        let mut out = feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "b", "state": "started"}),
+        );
+        out.extend(feed(&mut parser, text_delta("for b")));
+        out.extend(feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["b"]})),
+        ));
+        assert_eq!(
+            render(&out),
+            ["start t1", "text \"for b\"", "end t1 completed [b]"]
+        );
+        parser.on_prompt(&InputId::from("c")).unwrap();
+
+        // An input that the CLI cancelled no longer blocks a prompt.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("d")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"terminal_reason": "aborted_tools"})),
+        );
+        parser.on_cancelled(&[InputId::from("d")]);
+        assert!(parser.queued_inputs().is_empty());
+        parser.on_prompt(&InputId::from("e")).unwrap();
+    }
+
+    #[test]
+    fn login_needed_only_for_a_result_that_starts_with_a_login_text() {
+        let (mut parser, _) = running();
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "result": "Tool output said: Not logged in"})),
+        );
+        assert!(matches!(
+            events(&parsed)[0],
+            DriverEvent::Error {
+                kind: ErrorKind::Other,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_turn_with_no_usage_gives_no_usage_event() {
+        let (mut parser, _) = running();
+        let mut line = result_line(json!({}));
+        line.as_object_mut().unwrap().remove("usage");
+        feed(
+            &mut parser,
+            assistant_line("m", json!([]), Some(json!({"input_tokens": 1}))),
+        );
+        assert_eq!(
+            render(&feed(&mut parser, line)),
+            ["end t1 completed [in-1]"]
+        );
+    }
+
+    #[test]
+    fn tool_result_summaries_join_the_blocks_and_are_cut() {
+        let (mut parser, _) = running();
+        let line = |content: Value, is_error: Option<bool>| {
+            let mut block = json!({"type": "tool_result", "tool_use_id": "t", "content": content});
+            if let Some(flag) = is_error {
+                block["is_error"] = json!(flag);
+            }
+            json!({"type": "user", "message": {"role": "user", "content": [block]}})
+        };
+        let summary = |parsed: Vec<Parsed>| match events(&parsed).as_slice() {
+            [DriverEvent::ToolResult { summary, ok, .. }] => (summary.clone(), *ok),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            summary(feed(&mut parser, line(json!("refused"), Some(true)))),
+            ("refused".to_owned(), false)
+        );
+        assert_eq!(
+            summary(feed(
+                &mut parser,
+                line(
+                    json!([{"type": "text", "text": "a"}, {"type": "image", "source": {}},
+                    {"type": "text", "text": "b"}]),
+                    None
+                )
+            )),
+            ("a\n[image]\nb".to_owned(), true)
+        );
+        assert_eq!(
+            summary(feed(&mut parser, line(Value::Null, Some(false)))),
+            (String::new(), true)
+        );
+        let long = "é".repeat(MAX_SUMMARY_BYTES);
+        let (cut, _) = summary(feed(&mut parser, line(json!(long), None)));
+        assert!(cut.len() <= MAX_SUMMARY_BYTES, "{}", cut.len());
+        assert!(cut.ends_with('…'));
+        assert!(long.starts_with(cut.trim_end_matches('…')));
+        // A tool result after the end of the turn is still sent (PRD 6.1).
+        feed(&mut parser, result_line(json!({})));
+        assert_eq!(
+            summary(feed(&mut parser, line(json!("late"), None))),
+            ("late".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn text_and_tool_calls_with_no_running_turn_are_ignored() {
+        let mut parser = StreamParser::new();
+        assert_eq!(feed(&mut parser, text_delta("stray")), [Parsed::Ignore]);
+        let call = json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]);
+        assert_eq!(
+            feed(&mut parser, assistant_line("m", call, None)),
+            [Parsed::Ignore]
+        );
+        assert_eq!(feed(&mut parser, result_line(json!({}))), [Parsed::Ignore]);
+    }
+
+    #[test]
+    fn init_gives_the_session_and_the_route_signal_each_turn() {
+        let init = |source: &str, served: bool| {
+            json!({"type": "system", "subtype": "init", "session_id": "s-1",
+                "apiKeySource": source, "served_by_anthropic": served,
+                "mcp_servers": [{"name": "room", "status": "connected", "source": "dynamic"}]})
+        };
+        let mut parser = StreamParser::new();
+        let parsed = feed(&mut parser, init("none", true));
+        assert_eq!(
+            parsed,
+            [Parsed::Init(InitInfo {
+                session_id: SessionId::from("s-1"),
+                first: true,
+                route_signal_ok: true,
+                mcp_servers: vec![McpServer {
+                    name: "room".into(),
+                    status: "connected".into()
+                }],
+            })]
+        );
+        assert_eq!(parser.session_id(), Some(&SessionId::from("s-1")));
+        // The same event on the next turn is not the first.
+        assert_eq!(render(&feed(&mut parser, init("none", true))), ["init"]);
+        assert_eq!(
+            render(&feed(&mut parser, init("ANTHROPIC_API_KEY", true))),
+            ["init route-signal-bad"]
+        );
+        assert_eq!(
+            render(&feed(&mut parser, init("none", false))),
+            ["init route-signal-bad"]
+        );
+        // No event of `system/init` is `SessionReady`.
+        assert!(events(&feed(&mut parser, init("none", true))).is_empty());
+    }
+
+    #[test]
+    fn prompt_steer_and_exit_keep_the_turn_rules() {
+        let mut parser = StreamParser::new();
+        assert!(matches!(
+            parser.on_steer(&InputId::from("s")),
+            Err(DriverError::Protocol(_))
+        ));
+        let turn = parser.on_prompt(&InputId::from("a")).unwrap();
+        assert_eq!(parser.running_turn(), Some(&turn));
+        assert!(matches!(
+            parser.on_prompt(&InputId::from("b")),
+            Err(DriverError::TurnRunning)
+        ));
+        parser.on_steer(&InputId::from("b")).unwrap();
+        parser.on_steer(&InputId::from("b")).unwrap();
+        assert_eq!(parser.queued_inputs(), [InputId::from("b")]);
+        assert_eq!(
+            parser.on_exit(Some(1)),
+            DriverEvent::Exited { code: Some(1) }
+        );
+        assert!(parser.running_turn().is_none());
+        assert!(parser.queued_inputs().is_empty());
+        assert!(parser.session_id().is_none());
+        // Each turn gets a new ID.
+        let next = parser.on_prompt(&InputId::from("c")).unwrap();
+        assert_ne!(next, turn);
+    }
+
+    /// A CLI with no `command_lifecycle` events: `user_message_uuids` gives
+    /// the steered input to the turn, and a `system/init` starts the turn of
+    /// an input that waits.
+    #[test]
+    fn steered_inputs_work_with_no_lifecycle_events() {
+        let init = json!({"type": "system", "subtype": "init", "session_id": "s"});
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("in-2")).unwrap();
+        parser.on_steer(&InputId::from("in-3")).unwrap();
+        let mut out = Vec::new();
+        out.extend(feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1", "in-2", "unknown"]})),
+        ));
+        out.extend(feed(&mut parser, init.clone()));
+        out.extend(feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-3"]})),
+        ));
+        // No input waits: a `system/init` starts no turn.
+        out.extend(feed(&mut parser, init));
+        assert_eq!(
+            render(&out),
+            [
+                "end t1 completed [in-1, in-2]",
+                "start t2",
+                "init first route-signal-bad",
+                "end t2 completed [in-3]",
+                "init route-signal-bad",
+            ]
+        );
+        // A cancelled input is in no turn.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("in-2")).unwrap();
+        feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "in-2", "state": "cancelled"}),
+        );
+        assert!(parser.queued_inputs().is_empty());
+        assert_eq!(
+            render(&feed(&mut parser, result_line(json!({})))),
+            ["end t1 completed [in-1]"]
+        );
+    }
+
+    #[test]
+    fn a_control_request_of_the_cli_is_given_to_the_driver() {
+        let mut parser = StreamParser::new();
+        let parsed = feed(
+            &mut parser,
+            json!({"type": "control_request", "request_id": "r-1", "request":
+                {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}}),
+        );
+        assert_eq!(render(&parsed), ["request r-1 can_use_tool"]);
+        let parsed = feed(
+            &mut parser,
+            json!({"type": "control_response", "response": {"subtype": "error",
+                "request_id": "r-2", "error": "Model 'x' not found", "error_code": "not_found"}}),
+        );
+        assert_eq!(render(&parsed), ["control r-2 error"]);
+    }
+
+    // ---------------------------------------------------------------------
+    // stdin lines
+    // ---------------------------------------------------------------------
+
+    /// The built lines have the key order of `docs/drivers.md`. The recorded
+    /// stdin lines have sorted keys, so the test compares the JSON values.
+    #[test]
+    fn the_stdin_lines_are_the_recorded_lines() {
+        let stdin = |path: &str, file: &str| json_lines(&fixture(path).join(file));
+        let as_value = |line: String| serde_json::from_str::<Value>(&line).unwrap();
+
+        for recorded in stdin("turn-control/steer-tool", "stdin.jsonl") {
+            let id = InputId::from(recorded["uuid"].as_str().unwrap());
+            let text = recorded["message"]["content"].as_str().unwrap();
+            assert_eq!(as_value(user_message(&id, text)), recorded);
+        }
+        let initialize = &stdin("turn-control/initialize", "stdin.jsonl")[0];
+        assert_eq!(
+            as_value(control_request("spike5-1", ControlBody::Initialize)),
+            *initialize
+        );
+        let requests = stdin("bus/control-mcp-status", "requests.jsonl");
+        assert_eq!(
+            as_value(control_request("init-1", ControlBody::Initialize)),
+            requests[0]
+        );
+        assert_eq!(
+            as_value(control_request("mcp-0", ControlBody::McpStatus)),
+            requests[1]
+        );
+        let queued = &stdin("turn-control/interrupt-queued", "stdin.jsonl")[2];
+        assert_eq!(
+            as_value(control_request(
+                "spike5-1",
+                ControlBody::Interrupt {
+                    cancel_queued: true
+                }
+            )),
+            *queued
+        );
+        let plain = &stdin("turn-control/interrupt-control-request", "stdin.jsonl")[1];
+        assert_eq!(
+            as_value(control_request(
+                "spike5-1",
+                ControlBody::Interrupt {
+                    cancel_queued: false
+                }
+            )),
+            *plain
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Personal data and logs
+    // ---------------------------------------------------------------------
+
+    /// The repository is public. A fixture must hold no e-mail address and no
+    /// home directory.
+    #[test]
+    fn the_fixtures_hold_no_personal_data() {
+        let email =
+            regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+                .unwrap();
+        let home = regex::Regex::new(r"/Users/|/home/[a-z]|C:\\Users").unwrap();
+        let mut checked = 0;
+        for file in files_below(&fixtures_root()) {
+            let text = fs::read_to_string(&file).unwrap();
+            if let Some(found) = email.find(&text) {
+                panic!(
+                    "{}: an e-mail address at byte {}",
+                    file.display(),
+                    found.start()
+                );
+            }
+            if let Some(found) = home.find(&text) {
+                panic!(
+                    "{}: a home directory at byte {}",
+                    file.display(),
+                    found.start()
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 40, "{checked} files");
+    }
+
+    #[test]
+    fn the_privacy_patterns_find_what_they_must_find() {
+        let email =
+            regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+                .unwrap();
+        assert!(email.is_match(r#"{"email":"someone@example.com"}"#));
+        assert!(!email.is_match(r#"{"source":"cc-plugin@builtin"}"#));
+    }
+
+    /// The parser logs no content of a line at any level: not a token, not
+    /// a reply payload, not a message body, not a summary.
+    #[test]
+    fn the_parser_logs_no_content() {
+        const MARK: &str = "SECRET-7Q";
+        let logs = crate::logging::capture(tracing::Level::TRACE);
+        for version in TESTED_VERSIONS {
+            let root = fixture_dir_in(&fixtures_root(), version).unwrap();
+            for file in files_below(&root) {
+                if file.file_name().unwrap() == "stdout.jsonl" {
+                    replay_dir(file.parent().unwrap());
+                }
+            }
+        }
+        let mut parser = StreamParser::new();
+        for line in mcp_status_payloads() {
+            let _ = bus_status(&line, SERVER_NAME);
+        }
+        let lines = [
+            format!("not json {MARK}"),
+            json!({"type": format!("x {MARK}")}).to_string(),
+            json!({"type": "new_type", "body": MARK}).to_string(),
+            json!({"type": "result", "is_error": MARK}).to_string(),
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": MARK}})
+            .to_string(),
+            text_delta(MARK).to_string(),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": "1", "response": {"account": {"email": MARK}}}})
+            .to_string(),
+        ];
+        for line in &lines {
+            parser.on_line(line);
+        }
+        parser.on_prompt(&InputId::from("in")).unwrap();
+        for line in &lines {
+            parser.on_line(line);
+        }
+        let text = logs.text();
+        assert!(text.contains("claude:"), "no log line at all: {text}");
+        for secret in [MARK, "TOKEN", "<email>", "continued from a previous"] {
+            assert!(!text.contains(secret), "{secret} in the logs: {text}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Fuzz
+    // ---------------------------------------------------------------------
+
+    fn fixture_line() -> impl Strategy<Value = &'static str> {
+        (0..ALL_LINES.len()).prop_map(|index| ALL_LINES[index].as_str())
+    }
+
+    /// Feeds `line` to a new parser and to a parser with a running turn.
+    fn feed_both(line: &str) -> Vec<Parsed> {
+        let mut parsed = StreamParser::new().on_line(line);
+        let (mut parser, _) = running();
+        parsed.extend(parser.on_line(line));
+        assert!(!parsed.is_empty());
+        parsed
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            feed_both(&String::from_utf8_lossy(&bytes));
+        }
+
+        #[test]
+        fn json_like_text_never_panics(text in "[{}\\[\\]\":,a-z_0-9 .\\-]{0,300}") {
+            feed_both(&text);
+        }
+
+        /// A truncated line is not valid JSON, so it gives no event.
+        #[test]
+        fn a_truncated_line_gives_no_event(line in fixture_line(), cut in 0.0f64..1.0) {
+            let line = line.trim_end();
+            let mut end = (line.len() as f64 * cut) as usize;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            for parsed in feed_both(&line[..end]) {
+                prop_assert_eq!(parsed, Parsed::Ignore);
+            }
+        }
+
+        #[test]
+        fn a_mutated_line_never_panics(
+            line in fixture_line(),
+            edits in proptest::collection::vec((0.0f64..1.0, any::<u8>(), 0u8..3), 1..8),
+        ) {
+            let mut bytes = line.as_bytes().to_vec();
+            for (at, byte, kind) in edits {
+                if bytes.is_empty() {
+                    break;
+                }
+                let index = ((bytes.len() as f64 * at) as usize).min(bytes.len() - 1);
+                match kind {
+                    0 => bytes[index] = byte,
+                    1 => {
+                        bytes.remove(index);
+                    }
+                    _ => bytes.insert(index, byte),
+                }
+            }
+            feed_both(&String::from_utf8_lossy(&bytes));
+        }
+
+        /// A recorded line with an unknown `type` gives nothing: no event is
+        /// read from it.
+        #[test]
+        fn an_unknown_type_gives_nothing(line in fixture_line(), name in "zz_[a-z]{1,12}") {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            value["type"] = json!(name);
+            for parsed in feed_both(&value.to_string()) {
+                prop_assert_eq!(parsed, Parsed::Ignore);
+            }
+        }
+
+        /// A recorded line with one field removed or changed never panics, and
+        /// an unreadable `result` never completes a turn as good.
+        #[test]
+        fn a_changed_field_never_panics(
+            line in fixture_line(),
+            pick in any::<prop::sample::Index>(),
+            replace in prop_oneof![
+                Just(None),
+                Just(Some(json!(null))),
+                Just(Some(json!("text"))),
+                Just(Some(json!(-1))),
+                Just(Some(json!([]))),
+                Just(Some(json!({}))),
+            ],
+        ) {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            let object = value.as_object_mut().unwrap();
+            let keys: Vec<String> = object.keys().filter(|key| *key != "type").cloned().collect();
+            prop_assume!(!keys.is_empty());
+            let key = pick.get(&keys).clone();
+            match replace {
+                None => {
+                    object.remove(&key);
+                }
+                Some(new) => {
+                    object.insert(key, new);
+                }
+            }
+            for parsed in feed_both(&value.to_string()) {
+                if let Parsed::Event(DriverEvent::TurnCompleted { stop, .. }) = parsed {
+                    // A `result` whose `is_error` or `terminal_reason` changed
+                    // is never read as a good turn.
+                    if value["type"] == "result" {
+                        let completed = value["terminal_reason"] == "completed"
+                            && value["is_error"] == false;
+                        prop_assert!(stop != StopReason::Completed || completed);
+                    }
+                }
+            }
+        }
+    }
+}
