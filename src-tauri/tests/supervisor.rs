@@ -705,6 +705,14 @@ impl Harness {
         }
     }
 
+    /// Waits until a sleep of the clock waits whose time left makes `matches`
+    /// true.
+    async fn wait_sleep(&self, matches: impl Fn(Duration) -> bool) {
+        tokio::time::timeout(WAIT, self.clock.wait_for_sleep(matches))
+            .await
+            .expect("no sleep of the clock with this time left");
+    }
+
     /// Makes a running room with these agents.
     async fn room(&self, agents: &[&str]) -> (Room, HashMap<String, MemberId>) {
         self.room_with(agents, |_| {}).await
@@ -1634,9 +1642,7 @@ async fn a_start_that_does_not_return_in_its_limit_is_dropped_and_gives_other() 
     .await;
     let (_, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
-    h.clock
-        .wait_for_sleep(|left| left == Duration::from_secs(60))
-        .await;
+    h.wait_sleep(|left| left == Duration::from_secs(60)).await;
     h.eventually("the start call", async || h.calls(a) == [FakeCall::Start])
         .await;
     h.clock.advance(Duration::from_secs(59));
@@ -1667,9 +1673,7 @@ async fn a_prompt_that_does_not_return_in_its_limit_gives_other_and_counts_an_at
     h.factory.hang_prompts.store(1, Ordering::SeqCst);
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_state(a, MemberState::Running).await;
-    h.clock
-        .wait_for_sleep(|left| left == Duration::from_secs(30))
-        .await;
+    h.wait_sleep(|left| left == Duration::from_secs(30)).await;
     h.clock.advance(Duration::from_secs(29));
     h.hub_round_trip().await;
     assert_eq!(h.status(a).await.state, MemberState::Running);
@@ -2117,7 +2121,7 @@ async fn a_failed_claim_is_tried_again_after_a_backoff_that_doubles() {
     h.faults.fail("claim", 3);
     let seq = h.post(&room.id, "a", "x").await;
     for delay in [1, 2, 4] {
-        h.clock.wait_for_sleep(|left| left == secs(delay)).await;
+        h.wait_sleep(|left| left == secs(delay)).await;
         assert_eq!(
             h.delivery(&room.id, seq, a).await.state,
             DeliveryState::Pending
@@ -2128,7 +2132,7 @@ async fn a_failed_claim_is_tried_again_after_a_backoff_that_doubles() {
     // A success resets the backoff.
     h.faults.fail("claim", 1);
     let seq = h.post(&room.id, "a", "y").await;
-    h.clock.wait_for_sleep(|left| left == secs(1)).await;
+    h.wait_sleep(|left| left == secs(1)).await;
     h.clock.advance(secs(1));
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
     h.finish().await;
@@ -2142,7 +2146,7 @@ async fn a_failed_finish_is_sent_again_and_the_member_keeps_working() {
     h.wait_state(a, MemberState::Idle).await;
     h.faults.fail("finish", 1);
     let seq = h.post(&room.id, "a", "x").await;
-    h.clock.wait_for_sleep(|left| left == secs(1)).await;
+    h.wait_sleep(|left| left == secs(1)).await;
     h.wait_state(a, MemberState::Idle).await;
     assert_eq!(
         h.delivery(&room.id, seq, a).await.state,
@@ -2160,7 +2164,7 @@ async fn a_failed_status_is_sent_again() {
     h.faults.fail("status", 1);
     let (_, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
-    h.clock.wait_for_sleep(|left| left == secs(1)).await;
+    h.wait_sleep(|left| left == secs(1)).await;
     assert_eq!(h.status(a).await.state, MemberState::Starting);
     h.clock.advance(secs(1));
     h.wait_state(a, MemberState::Idle).await;
@@ -2196,7 +2200,7 @@ async fn a_failed_open_session_is_sent_again() {
     let (room, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
     h.wait_state(a, MemberState::Idle).await;
-    h.clock.wait_for_sleep(|left| left == secs(1)).await;
+    h.wait_sleep(|left| left == secs(1)).await;
     assert_eq!(h.store.supervisor().open_session_of(a).await.unwrap(), None);
     sql(&mut conn, "DROP TRIGGER test_fault").await;
     h.clock.advance(secs(1));
@@ -2250,7 +2254,7 @@ async fn a_failed_end_session_is_sent_again_before_the_new_row_opens() {
     .await;
     h.wait_state(&a, MemberState::Idle).await;
     // The old row stays open, so the new one cannot open yet.
-    h.clock.wait_for_sleep(|left| left == secs(1)).await;
+    h.wait_sleep(|left| left == secs(1)).await;
     assert_eq!(
         h.store
             .supervisor()
@@ -2496,13 +2500,9 @@ async fn the_activity_joins_text_for_at_most_fifty_milliseconds() {
     assert_eq!(texts(&h), ["ab"]);
     // One delta and no other event: it goes out after 50 ms, not before.
     h.fake.release("g1");
-    h.clock
-        .wait_for_sleep(|left| left == Duration::from_millis(50))
-        .await;
+    h.wait_sleep(|left| left == Duration::from_millis(50)).await;
     h.clock.advance(Duration::from_millis(49));
-    h.clock
-        .wait_for_sleep(|left| left == Duration::from_millis(1))
-        .await;
+    h.wait_sleep(|left| left == Duration::from_millis(1)).await;
     h.hub_round_trip().await;
     assert_eq!(texts(&h), ["ab"]);
     h.clock.advance(Duration::from_millis(1));
