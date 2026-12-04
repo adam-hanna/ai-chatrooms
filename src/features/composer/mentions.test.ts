@@ -195,6 +195,27 @@ describe("mentionAt", () => {
   });
 });
 
+describe("review round 2", () => {
+  test("a carriage return ends a line for the mentions too (P1 1)", () => {
+    // After a blank line made of carriage returns, 4 spaces start indented code.
+    expect(parse("text\r\r    @reviewer\r\r@impl").recipients).toEqual(["impl"]);
+    expect(parse("a\r\n```\r\n@reviewer\r\n```\r\n@impl").recipients).toEqual(["impl"]);
+  });
+
+  test("a name in a link title or in an image is a mention, as the timeline shows it (P3 5)", () => {
+    expect(parse('[x](u "@impl")').recipients).toEqual(["impl"]);
+    expect(parse("![@reviewer](u)").recipients).toEqual(["reviewer"]);
+  });
+
+  test("a long run of hyphens is fast (P3 2)", () => {
+    const start = performance.now();
+    parseMentions(`@${"-".repeat(32000)}x`, NAMES);
+    parseMentions(`@impl${"-".repeat(32000)}`, NAMES);
+    // About 5 ms on a quiet machine; the quadratic expression took 540 ms.
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
 describe("likelyMeant", () => {
   test("another case or at most 2 edits of a name of 4 or more characters", () => {
     expect(likelyMeant("Impl", NAMES)).toBe("impl");

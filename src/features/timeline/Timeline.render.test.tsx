@@ -3,21 +3,28 @@
 // renders. A new message, or a change of a member, must render only the rows
 // that change.
 
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import type { JSX } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
 import { HUMAN, member, message } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
-import { PAGE_SIZE, TIMELINE_ERROR_TEXT, Timeline } from "./Timeline";
+import { FORMATTED_TAIL, PAGE_SIZE, TIMELINE_ERROR_TEXT, Timeline } from "./Timeline";
 
-const counter = vi.hoisted(() => ({ renders: [] as string[], throwFor: null as string | null }));
+const counter = vi.hoisted(() => ({
+  renders: [] as string[],
+  formatted: [] as string[],
+  throwFor: null as string | null,
+}));
 
 vi.mock("../markdown/Markdown", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../markdown/Markdown")>()),
-  Markdown: function CountingMarkdown(props: { body: string }): JSX.Element {
+  Markdown: function CountingMarkdown(props: { body: string; formatted?: boolean }): JSX.Element {
     counter.renders.push(props.body);
+    if (props.formatted !== false) {
+      counter.formatted.push(props.body);
+    }
     if (props.body === counter.throwFor) {
       throw new Error("render failed");
     }
@@ -29,6 +36,7 @@ failOnConsoleErrors();
 
 beforeEach(() => {
   counter.renders = [];
+  counter.formatted = [];
   counter.throwFor = null;
 });
 
@@ -115,10 +123,72 @@ test("an error outside a body costs the timeline view, not the room: the message
   );
   expect(bodies).toEqual(["message 1", "message 2", "message 3"]);
   expect(view.container.querySelectorAll(".timeline-sender")[1]?.textContent).toBe("reviewer");
+  // The fallback keeps the header: the kind, the recipients and the Full auto badge (review round 2, P3 4).
+  const first = view.container.querySelector("article header");
+  expect(first?.querySelector(".timeline-kind")?.textContent).toBe("message");
+  expect(first?.querySelector(".timeline-to")?.textContent).toBe("to human");
+  expect(first?.textContent).toContain("Full auto");
   expect(view.getByText("composer")).not.toBeNull();
   // "Show the timeline again" renders the timeline again.
   counter.throwFor = null;
   fireEvent.click(view.getByRole("button", { name: "Show the timeline again" }));
   expect(view.container.querySelectorAll("article")).toHaveLength(3);
   expect(view.queryByRole("alert")).toBeNull();
+});
+
+test("200 messages: only the last rows parse their Markdown, the others show plain text (review round 2, P1 3)", () => {
+  render(<Timeline messages={list(200)} members={byId([HUMAN, IMPL, REVIEWER])} />);
+  expect(counter.formatted).toHaveLength(FORMATTED_TAIL);
+  expect(counter.formatted).toEqual(
+    list(200)
+      .slice(-FORMATTED_TAIL)
+      .map((item) => item.body),
+  );
+  expect(counter.renders).toHaveLength(200);
+});
+
+test("a new message parses its own Markdown, and the older rows keep theirs", () => {
+  const members = byId([HUMAN, IMPL, REVIEWER]);
+  const messages = list(50);
+  const view = render(<Timeline messages={messages} members={members} />);
+  counter.formatted = [];
+  counter.renders = [];
+  view.rerender(
+    <Timeline messages={[...messages, message(51, { from: IMPL.id })]} members={members} />,
+  );
+  expect(counter.renders).toEqual(["message 51"]);
+  expect(counter.formatted).toEqual(["message 51"]);
+});
+
+test("a row that comes near the view gets its Markdown (IntersectionObserver)", () => {
+  const observers: FakeObserver[] = [];
+  class FakeObserver {
+    readonly targets = new Set<Element>();
+    constructor(
+      readonly callback: (entries: Array<{ isIntersecting: boolean; target: Element }>) => void,
+    ) {
+      observers.push(this);
+    }
+    observe(target: Element): void {
+      this.targets.add(target);
+    }
+    disconnect(): void {
+      this.targets.clear();
+    }
+  }
+  vi.stubGlobal("IntersectionObserver", FakeObserver);
+  try {
+    const view = render(<Timeline messages={list(50)} members={byId([HUMAN, IMPL, REVIEWER])} />);
+    const observer = observers[0];
+    expect(observer?.targets.size).toBe(50);
+    counter.formatted = [];
+    const target = view.container.querySelector('[data-seq="10"]');
+    if (observer === undefined || target === null) {
+      throw new Error("no observer or no row 10");
+    }
+    act(() => observer.callback([{ isIntersecting: true, target }]));
+    expect(counter.formatted).toEqual(["message 10"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

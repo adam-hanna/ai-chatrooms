@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
+import { isHidden, isRefused } from "./hubCharacters";
 import { lineNesting, MARKDOWN_LIMITS, plainReason } from "./limits";
-import { isHiddenCharacter, showHidden } from "./visible";
 
 function nesting(line: string): number {
   return lineNesting(line, 0);
@@ -69,6 +69,22 @@ describe("plainReason", () => {
     expect(plainReason("www.a.b ".repeat(MARKDOWN_LIMITS.maxMarkup / 3 + 1))).toBe("markup");
   });
 
+  test("a carriage return ends a line, as for the parser (review round 2, P1 1)", () => {
+    expect(plainReason(`x\r${">".repeat(1200)} x`)).toBe("nesting");
+    expect(plainReason(`x\r\n${"- ".repeat(800)}x`)).toBe("nesting");
+  });
+
+  test("backtick runs of many different lengths are plain text (review round 2, P1 3)", () => {
+    const limit = MARKDOWN_LIMITS.maxBacktickLengths;
+    const runs = (count: number) =>
+      Array.from({ length: count }, (_, index) => `${"`".repeat(index + 1)}a `).join("");
+    expect(plainReason(runs(limit))).toBeNull();
+    expect(plainReason(runs(limit + 1))).toBe("markup");
+    expect(plainReason(`${runs(62)}${"b ".repeat(15000)}`)).toBe("markup");
+    // The same length many times is fine.
+    expect(plainReason("`a` ".repeat(300))).toBeNull();
+  });
+
   test("a text over the size limit is plain text", () => {
     expect(plainReason("a".repeat(MARKDOWN_LIMITS.maxChars))).toBeNull();
     expect(plainReason("a".repeat(MARKDOWN_LIMITS.maxChars + 1))).toBe("size");
@@ -86,27 +102,6 @@ describe("plainReason", () => {
   });
 });
 
-describe("showHidden", () => {
-  test("shows each hidden character as its code point", () => {
-    expect(showHidden("a\u202eb\u2066c\u2028d\u{e0041}e\u001bf\u0085g")).toBe(
-      "a[U+202E]b[U+2066]c[U+2028]d[U+E0041]e[U+001B]f[U+0085]g",
-    );
-  });
-
-  test("keeps tab, line feed, carriage return, form feed, joiners, marks and emoji", () => {
-    const marks = String.fromCodePoint(0x200d, 0x20, 0x200c, 0x20, 0x200e, 0x20, 0x200f);
-    const text = `a\tb\nc\rd\fe ${marks} 👩${String.fromCodePoint(0x200d)}💻 שלום`;
-    expect(showHidden(text)).toBe(text);
-  });
-
-  test("knows the ranges", () => {
-    expect([0x09, 0x0a, 0x0c, 0x0d, 0x20, 0x200d].some(isHiddenCharacter)).toBe(false);
-    expect(
-      [0x00, 0x1f, 0x7f, 0x9f, 0x202a, 0x2069, 0xe0000, 0xe007f].every(isHiddenCharacter),
-    ).toBe(true);
-  });
-});
-
 describe("the sources of the timeline, the composer and the Markdown", () => {
   test("hold no hidden character (write it as an escape such as \\u202e)", () => {
     const sources = import.meta.glob<string>(
@@ -115,10 +110,9 @@ describe("the sources of the timeline, the composer and the Markdown", () => {
     );
     expect(Object.keys(sources).length).toBeGreaterThan(10);
     for (const [path, text] of Object.entries(sources)) {
-      const hidden = [...text].filter((char) => {
-        const code = char.codePointAt(0) ?? 0;
-        return isHiddenCharacter(code) || (code >= 0x200b && code <= 0x200f) || code === 0xfeff;
-      });
+      const hidden = [...text].filter(
+        (char) => (isRefused(char) || isHidden(char)) && char !== "\n" && char !== "\t",
+      );
       expect(hidden, path).toEqual([]);
     }
   });

@@ -1,7 +1,6 @@
 import { Component, type ErrorInfo, type JSX, memo, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import type { PlainReason } from "./limits";
-import { addressFromText, bodyForm, pipelineOptions, plainText } from "./pipeline";
+import type { Components } from "react-markdown";
+import { type PlainReason, plainText, processBody } from "./pipeline";
 import "./markdown.css";
 
 /**
@@ -12,51 +11,71 @@ import "./markdown.css";
  *
  * - The human sees each character that the agents read. Raw HTML shows as
  *   text (an HTML comment cannot hide words). A link reference definition, a
- *   footnote and the info text of a code fence show as their source text. A
- *   link and an image show their address and title as text. A character
- *   that an entity makes and that can hide or reorder text shows as
- *   `[U+XXXX]` (`visible.ts`).
+ *   footnote, an image, a table with extra cells and the info text of a code
+ *   fence show as their source text. A link shows its address and title as
+ *   text. A character that the hub refuses, or a long row of hidden
+ *   characters, shows as `[U+XXXX]` (`hubCharacters.ts`).
  * - Only the elements in `ALLOWED` (`pipeline.ts`) are made. An element that
  *   is not in the list gives its content only.
  * - Each element gets no attribute from the Markdown: no `id`, no `class`, no
  *   `style`, no `href` and no `src`. The components below make each element
  *   with fixed attributes.
- * - A link does not navigate the window. An image is not loaded.
+ * - A link does not navigate the window. No image is loaded.
  * - Each block has `dir="auto"`, so that a right-to-left paragraph does not
  *   change the direction of the text around it.
- * - A body above the limits of `limits.ts` (deep nesting, much markup, too
- *   long) shows as plain text with a note. The parser is then not used.
+ * - Each stage of `pipeline.ts` has a budget. A body above one shows as plain
+ *   text with a note.
  * - An error boundary keeps a render error in this body: the body then shows
  *   as plain text, and the rest of the timeline stays.
+ * - `formatted: false` shows the plain text with no parse (a row out of view).
  *
  * The component is `memo`: it parses a body again only when the body changes.
  */
-export const Markdown = memo(function Markdown(props: { body: string }): JSX.Element {
-  const form = bodyForm(props.body);
+export const Markdown = memo(function Markdown(props: {
+  body: string;
+  formatted?: boolean;
+}): JSX.Element {
+  if (props.formatted === false) {
+    return (
+      <div className="md">
+        <pre className="md-plain md-unformatted" dir="auto">
+          {plainText(props.body)}
+        </pre>
+      </div>
+    );
+  }
   return (
     <div className="md">
-      {form.kind === "plain" ? (
-        <PlainBody body={props.body} reason={form.reason} />
-      ) : (
-        <BodyBoundary key={props.body} body={props.body}>
-          <ReactMarkdown {...pipelineOptions(props.body)} components={COMPONENTS}>
-            {props.body}
-          </ReactMarkdown>
-        </BodyBoundary>
-      )}
+      <BodyBoundary key={props.body} body={props.body}>
+        <FormattedBody body={props.body} />
+      </BodyBoundary>
     </div>
   );
 });
 
-const PLAIN_NOTES: Record<PlainReason | "error", string> = {
+/** Runs the pipeline. An error goes to the `BodyBoundary` around it. */
+function FormattedBody(props: { body: string }): ReactNode {
+  const result = processBody(props.body, COMPONENTS);
+  return result.kind === "plain" ? (
+    <PlainBody body={props.body} reason={result.reason} />
+  ) : (
+    result.element
+  );
+}
+
+const PLAIN_NOTES: Record<PlainReason, string> = {
   size: "Formatting was not applied: the message is too long.",
   nesting: "Formatting was not applied: the message has too many nested lists or quotes.",
   markup: "Formatting was not applied: the message has too much markup.",
+  depth: "Formatting was not applied: the message has too many nested parts.",
+  nodes: "Formatting was not applied: the message has too many parts.",
+  cells: "Formatting was not applied: the message has too many table cells.",
+  text: "Formatting was not applied: the message shows too much text.",
   error: "Formatting was not applied: the message could not be formatted.",
 };
 
 /** A body as plain text, with a note that tells why. Each character shows. */
-export function PlainBody(props: { body: string; reason: PlainReason | "error" }): JSX.Element {
+export function PlainBody(props: { body: string; reason: PlainReason }): JSX.Element {
   return (
     <>
       <p className="md-note">{PLAIN_NOTES[props.reason]}</p>
@@ -183,25 +202,14 @@ function OrderedList(props: Children & { start?: number | undefined }): JSX.Elem
   );
 }
 
-/**
- * The address and the title of a link or an image, as text. The address of
- * a link that the parser made from the text itself (`https://x`, `www.x`,
- * `a@b.example`) is not shown again.
- */
-function Address(props: {
-  href: string;
-  title: string | undefined;
-  text: ReactNode;
-}): JSX.Element | null {
-  const { href, text } = props;
-  const title = props.title ?? "";
-  const fromText = addressFromText(href, text);
+/** The address and the title of a link, as text. */
+function Address(props: { href: string; title: string | undefined }): JSX.Element | null {
   const parts: string[] = [];
-  if (href.length > 0 && !fromText) {
-    parts.push(href);
+  if (props.href.length > 0) {
+    parts.push(props.href);
   }
-  if (title.length > 0) {
-    parts.push(`"${title}"`);
+  if (props.title !== undefined && props.title.length > 0) {
+    parts.push(`"${props.title}"`);
   }
   if (parts.length === 0) {
     return null;
@@ -216,30 +224,23 @@ function Address(props: {
   );
 }
 
-/** A link: the text, then the address and the title as text. Nothing navigates. */
+/**
+ * A link: the text, then the address and the title as text. Nothing
+ * navigates. A link that the parser made from the text (`dataAutolink`,
+ * `visible.ts`) shows its address once, as its text.
+ */
 function Link(
-  props: Children & { href?: string | undefined; title?: string | undefined },
+  props: Children & {
+    href?: string | undefined;
+    title?: string | undefined;
+    node?: { properties?: Record<string, unknown> } | undefined;
+  },
 ): JSX.Element {
+  const autolink = props.node?.properties?.dataAutolink === true;
   return (
     <span className="md-link">
       {props.children}
-      <Address href={props.href ?? ""} title={props.title} text={props.children} />
-    </span>
-  );
-}
-
-/** An image is not loaded: its alternative text, its address and its title as text. */
-function Image(props: {
-  alt?: string | undefined;
-  src?: string | Blob | undefined;
-  title?: string | undefined;
-}): JSX.Element {
-  const alt = props.alt !== undefined && props.alt.length > 0 ? props.alt : "no description";
-  const src = typeof props.src === "string" ? props.src : "";
-  return (
-    <span className="md-image">
-      <bdi>[Image: {alt}]</bdi>
-      <Address href={src} title={props.title} text={null} />
+      <Address href={autolink ? "" : (props.href ?? "")} title={props.title} />
     </span>
   );
 }
@@ -300,7 +301,6 @@ const COMPONENTS: Components = {
   h5: Heading,
   h6: Heading,
   hr: Hr,
-  img: Image,
   input: TaskBox,
   li: Li,
   ol: OrderedList,

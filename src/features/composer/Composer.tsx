@@ -55,7 +55,7 @@ const MAX_LISTED_UNKNOWN = 5;
 export const SEND_TIME_LIMIT_MS = 30_000;
 
 export const SEND_TIMEOUT_TEXT =
-  "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline before you send it again.";
+  "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline. To send the same text again, click Send again.";
 
 /**
  * The composer (PRD 4 F4, PRD 11.3).
@@ -118,6 +118,8 @@ export function Composer(props: {
   const sendNumber = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textNow = useRef("");
+  // The body of the send that had no answer. Enter does not send it again.
+  const [unanswered, setUnanswered] = useState<string | null>(null);
   const composing = useRef(false);
   const nextCaret = useRef<number | null>(null);
 
@@ -213,6 +215,7 @@ export function Composer(props: {
         inFlight.current = false;
         setSending(false);
         setTimedOut(true);
+        setUnanswered(draft.body);
         textBox.current?.focus();
       }
     }, SEND_TIME_LIMIT_MS);
@@ -229,12 +232,14 @@ export function Composer(props: {
       }
       if (current()) {
         setTimedOut(false);
+        setUnanswered(null);
       }
     } catch (reason) {
       if (current()) {
         // Show the text of the core. Decide on nothing in it.
         setError(toCoreError(reason).message);
         setTimedOut(false);
+        setUnanswered(null);
       }
     } finally {
       if (current()) {
@@ -288,6 +293,11 @@ export function Composer(props: {
     ) {
       // Enter never adds a line. Shift+Enter does.
       event.preventDefault();
+      // The same text after a send with no answer: only a click on "Send
+      // again" sends it, so that one Enter cannot send it two times.
+      if (unanswered !== null && unanswered === text) {
+        return;
+      }
       void send();
     }
   }
@@ -438,7 +448,11 @@ export function Composer(props: {
           aria-busy={sending}
           aria-describedby={ids.to}
         >
-          {sending ? "Sending…" : "Send"}
+          {sending
+            ? "Sending…"
+            : unanswered !== null && unanswered === text
+              ? "Send again"
+              : "Send"}
         </button>
       </div>
     </form>

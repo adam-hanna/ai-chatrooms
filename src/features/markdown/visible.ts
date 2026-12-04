@@ -1,11 +1,10 @@
 // The rule "the human sees each character that the agents read" (PRD 12
-// "Rendering"). Agents read the raw body. Markdown hides some of its text:
-// a link reference definition, a footnote, the info text of a code fence,
-// and a character that an entity makes (`&#x202E;`). The two plugins below
-// keep that text visible. Pure functions on the syntax trees. They need no
-// type package: each node is checked at run time.
+// "Rendering"). Agents read the raw body. Markdown hides some of its text.
+// The remark plugin below keeps that text visible. It walks the tree with a
+// stack, not with recursion, so that a deep tree cannot overflow the stack.
+// It needs no type package: each node is checked at run time.
 
-/** A node of an mdast or hast tree, as far as these plugins read it. */
+/** A node of an mdast tree, as far as this plugin reads it. */
 type TreeNode = {
   type: string;
   children?: unknown;
@@ -13,11 +12,13 @@ type TreeNode = {
   lang?: unknown;
   meta?: unknown;
   position?: unknown;
-  properties?: unknown;
-  tagName?: unknown;
+  align?: unknown;
+  data?: unknown;
+  referenceType?: unknown;
+  label?: unknown;
 };
 
-function isNode(value: unknown): value is TreeNode {
+export function isNode(value: unknown): value is TreeNode {
   return (
     typeof value === "object" && value !== null && "type" in value && typeof value.type === "string"
   );
@@ -43,132 +44,121 @@ function offsets(node: TreeNode): { start: number; end: number } | null {
     : null;
 }
 
+function sourceOf(node: TreeNode, source: string): string {
+  const range = offsets(node);
+  return range === null ? "" : source.slice(range.start, range.end);
+}
+
+/** A paragraph that shows `text` with its line breaks. */
+function linesParagraph(text: string): TreeNode {
+  const children: TreeNode[] = [];
+  text.split("\n").forEach((line, index) => {
+    if (index > 0) {
+      children.push({ type: "break" });
+    }
+    children.push({ type: "text", value: line });
+  });
+  return { type: "paragraph", children };
+}
+
+/** True when a row of the table has more cells than the table has columns. */
+function hasExtraCells(table: TreeNode): boolean {
+  const columns = Array.isArray(table.align) ? table.align.length : 0;
+  return (childrenOf(table) ?? []).some((row) => {
+    const cells = isNode(row) ? childrenOf(row) : null;
+    return cells !== null && cells.length > columns;
+  });
+}
+
 /**
- * A remark plugin. Each node that Markdown does not show also shows as its
- * source text: a link reference definition (`[a]: url "title"`; the
- * definition stays, so that a reference to it works), a footnote reference
- * (`[^note]`) and a footnote definition (both become text, so no footnote
- * section, no anchor and no id). A code block with an info
- * text (`ts title="x"`) gets the info text as a line of code above it.
+ * A remark plugin. `source` is the text that the parser read. Each part that
+ * Markdown does not show also shows as its source text:
+ *
+ * - A link reference definition (`[a]: url "title"`) stays, so that a
+ *   reference to it works, and a paragraph with its source follows it.
+ * - A footnote reference (`[^note]`) and a footnote definition become their
+ *   source text: no footnote section, no anchor and no id.
+ * - An image becomes its source text (`![label](src "title")`). Its label can
+ *   hold a link, a title or another image, and the alternative text of
+ *   Markdown keeps only the plain text of the label.
+ * - A table with a row that has more cells than the table has columns
+ *   becomes its source lines. Markdown drops the extra cells.
+ * - A full reference link (`[text][label]`) shows its label after it.
+ * - A code block with an info text (`ts title="x"`) gets the info text as a
+ *   line of code above it.
+ * - A link that the parser made from the text (`<https://x>`, `www.x`, an
+ *   e-mail address) gets the property `dataAutolink`, so that its address
+ *   shows once.
  */
 export function sourceAsText(source: string) {
   return function attach() {
     return function transform(tree: unknown): void {
-      if (isNode(tree)) {
-        replaceInChildren(tree, source);
+      if (!isNode(tree)) {
+        return;
+      }
+      const stack: TreeNode[] = [tree];
+      for (let parent = stack.pop(); parent !== undefined; parent = stack.pop()) {
+        const children = childrenOf(parent);
+        if (children === null) {
+          continue;
+        }
+        for (let index = 0; index < children.length; index += 1) {
+          const child = children[index];
+          if (!isNode(child)) {
+            continue;
+          }
+          const replaced = replacement(child, source);
+          if (replaced !== null) {
+            children.splice(index, 1, ...replaced);
+            index += replaced.length - 1;
+            continue;
+          }
+          if (child.type === "link" && !sourceOf(child, source).startsWith("[")) {
+            child.data = { hProperties: { dataAutolink: true } };
+          }
+          stack.push(child);
+          if (
+            child.type === "linkReference" &&
+            child.referenceType === "full" &&
+            typeof child.label === "string"
+          ) {
+            children.splice(index + 1, 0, { type: "text", value: `[${child.label}]` });
+            index += 1;
+          }
+        }
       }
     };
   };
 }
 
-function replaceInChildren(parent: TreeNode, source: string): void {
-  const children = childrenOf(parent);
-  if (children === null) {
-    return;
-  }
-  for (let index = 0; index < children.length; index += 1) {
-    const child = children[index];
-    if (!isNode(child)) {
-      continue;
-    }
-    const range = offsets(child);
-    const text = range === null ? "" : source.slice(range.start, range.end);
-    if (child.type === "definition") {
-      // Keep the definition, so that a reference to it still works, and show its source.
-      children.splice(index + 1, 0, {
-        type: "paragraph",
-        children: [{ type: "text", value: text }],
-      });
-      index += 1;
-    } else if (child.type === "footnoteDefinition") {
-      children[index] = { type: "paragraph", children: [{ type: "text", value: text }] };
-    } else if (child.type === "footnoteReference") {
-      children[index] = { type: "text", value: text };
-    } else {
-      if (child.type === "code") {
-        const info = [child.lang, child.meta].filter(
-          (part) => typeof part === "string" && part.length > 0,
-        );
-        if (info.length > 0) {
-          children.splice(index, 0, {
-            type: "paragraph",
-            children: [{ type: "inlineCode", value: info.join(" ") }],
-          });
-          index += 1;
-        }
+/** The nodes that take the place of `node`, or `null` to keep it and walk into it. */
+function replacement(node: TreeNode, source: string): TreeNode[] | null {
+  const text = sourceOf(node, source);
+  switch (node.type) {
+    case "definition":
+      return [node, linesParagraph(text)];
+    case "footnoteDefinition":
+      return [linesParagraph(text)];
+    case "footnoteReference":
+    case "image":
+    case "imageReference":
+      return [{ type: "text", value: text }];
+    case "table":
+      return hasExtraCells(node) ? [linesParagraph(text)] : null;
+
+    case "code": {
+      const info = [node.lang, node.meta].filter(
+        (part) => typeof part === "string" && part.length > 0,
+      );
+      if (info.length === 0) {
+        return null;
       }
-      replaceInChildren(child, source);
+      return [
+        { type: "paragraph", children: [{ type: "inlineCode", value: info.join(" ") }] },
+        node,
+      ];
     }
+    default:
+      return null;
   }
-}
-
-/** The properties of an element that the components show as text. */
-const SHOWN_PROPERTIES = ["href", "src", "alt", "title"];
-
-/**
- * A rehype plugin. In each text, and in each property that the components
- * show as text, a character that can hide or reorder text becomes a visible
- * `[U+XXXX]`. The hub refuses these characters in a body, but an entity of
- * Markdown (`&#x202E;`) makes them after that check.
- */
-export function markHidden() {
-  return function transform(tree: unknown): void {
-    if (isNode(tree)) {
-      markNode(tree);
-    }
-  };
-}
-
-function markNode(node: TreeNode): void {
-  if ((node.type === "text" || node.type === "raw") && typeof node.value === "string") {
-    node.value = showHidden(node.value);
-  }
-  const properties = node.properties;
-  if (typeof properties === "object" && properties !== null) {
-    for (const name of SHOWN_PROPERTIES) {
-      const value = Reflect.get(properties, name);
-      if (typeof value === "string") {
-        Reflect.set(properties, name, showHidden(value));
-      }
-    }
-  }
-  for (const child of childrenOf(node) ?? []) {
-    if (isNode(child)) {
-      markNode(child);
-    }
-  }
-}
-
-/**
- * True for a character that can hide or reorder text and that the hub
- * refuses in a body: a control character other than tab, line feed, carriage
- * return and form feed; a bidi embedding, override or isolate; the line and
- * paragraph separators; a tag character.
- */
-export function isHiddenCharacter(code: number): boolean {
-  return (
-    (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0c && code !== 0x0d) ||
-    (code >= 0x7f && code <= 0x9f) ||
-    (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069) ||
-    code === 0x2028 ||
-    code === 0x2029 ||
-    (code >= 0xe0000 && code <= 0xe007f)
-  );
-}
-
-/** Replaces each hidden character (`isHiddenCharacter`) with `[U+XXXX]`. */
-export function showHidden(text: string): string {
-  let result = "";
-  let changed = false;
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0;
-    if (isHiddenCharacter(code)) {
-      result += `[U+${code.toString(16).toUpperCase().padStart(4, "0")}]`;
-      changed = true;
-    } else {
-      result += char;
-    }
-  }
-  return changed ? result : text;
 }

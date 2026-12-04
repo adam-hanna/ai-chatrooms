@@ -7,10 +7,18 @@
 // before these limits, with 32 KiB bodies: 1200 nested block quotes or 800
 // nested lists overflow the stack (the timeline stops); 16 000 nested list
 // markers take 122 s; `*a_` repeated takes 4.5 s; 16 000 setext lines take
-// 2.2 s; `a]` repeated takes 1.4 s. A body above a limit shows as plain text.
+// 2.2 s; `a]` repeated takes 1.4 s; backtick runs of 62 different lengths
+// take 275 ms (each opener with no closer of its length scans to the end). A
+// body above a limit shows as plain text.
+//
+// The pipeline (`pipeline.ts`) gives this check the text after
+// `normalizeLines`, so that a lone carriage return cannot end a line for the
+// parser and not for the check. The check also ends a line at `\r`, as a
+// second guard. It counts indent as micromark does: a tab goes to the next
+// multiple of 4 columns, and a form feed is not indent.
 
 /** Why a body shows as plain text, or `null` when it shows as Markdown. */
-export type PlainReason = "size" | "nesting" | "markup";
+export type PlainReason = "size" | "nesting" | "markup" | "cells";
 
 export const MARKDOWN_LIMITS = {
   /** The hub limit is 32 KiB of UTF-8. A longer text is not a valid body. */
@@ -25,19 +33,37 @@ export const MARKDOWN_LIMITS = {
   /** The longest run of one emphasis character (`*`, `_`, `~`) or bracket. */
   maxRun: 16,
   /**
+   * The count of different lengths of backtick runs. A code span needs a
+   * closing run of the same length, so an opener with no closer makes the
+   * parser read to the end of the paragraph. Real messages use 1, 3 and 4.
+   */
+  maxBacktickLengths: 6,
+  /**
+   * The estimate of table cells: for each line, the most `|` of a line up to
+   * it. The parser fills each row of a table to the width of its header, so
+   * a wide header and many short lines make many cells (a 4 KB body made
+   * 496 496 elements). The budget of `pipeline.ts` counts the real cells,
+   * but only after the parser made them.
+   */
+  maxCellEstimate: 8000,
+  /**
    * The markup count: for each line, 1 plus its nesting (a list item or a
-   * quote makes more elements than a line of text); 1 for each character
-   * that can start or end an inline element (`* _ ~ [ ] < > \` | &`); 3 for
-   * each `@`, `:` and `www.`, which can start a link of 3 elements. It
-   * bounds the count of elements and the work of the inline parser. A
-   * message of 8 KiB of prose with lists and code has a count of about 600
-   * to 1200.
+   * quote makes more elements than a line of text); 2 for each emphasis
+   * character (`*`, `_`: the parser matches openers and closers, which costs
+   * more than linear time for many unmatched ones); 1 for each other
+   * character that can start or end an inline element (`~ [ ] < > \` | &`);
+   * 3 for each `@`, `:` and `www.`, which can start a link of 3 elements. It
+   * bounds the work of the parser. The budget of `pipeline.ts` bounds what
+   * the parser makes. A message of 8 KiB of prose with lists, a table and
+   * code has a count of about 1500 to 1900.
    */
   maxMarkup: 2000,
 } as const;
 
 /** The characters that can start or end an inline element, or a table cell. */
-const MARKUP = new Set(["*", "_", "~", "[", "]", "<", ">", "`", "|", "&"]);
+const MARKUP = new Set(["~", "[", "]", "<", ">", "`", "|", "&"]);
+const EMPHASIS = new Set(["*", "_"]);
+const EMPHASIS_WEIGHT = 2;
 const LINK_START = new Set(["@", ":"]);
 const LINK_WEIGHT = 3;
 const RUN = new Set(["*", "_", "~", "[", "]"]);
@@ -55,6 +81,17 @@ export function plainReason(body: string): PlainReason | null {
   let markup = 0;
   let runChar = "";
   let run = 0;
+  let backticks = 0;
+  let widest = 0;
+  let cellEstimate = 0;
+  const backtickLengths = new Set<number>();
+  const endBackticks = (): boolean => {
+    if (backticks > 0) {
+      backtickLengths.add(backticks);
+      backticks = 0;
+    }
+    return backtickLengths.size > MARKDOWN_LIMITS.maxBacktickLengths;
+  };
   let index = 0;
   while (index < body.length) {
     // The start of a line: count its nesting.
@@ -63,11 +100,22 @@ export function plainReason(body: string): PlainReason | null {
       return "nesting";
     }
     markup += 1 + nesting;
+    let pipes = 0;
     // The rest of the line.
-    while (index < body.length && body.charAt(index) !== "\n") {
+    while (index < body.length && !isLineEnd(body.charAt(index))) {
       const c = body.charAt(index);
+      if (c === "`") {
+        backticks += 1;
+      } else if (endBackticks()) {
+        return "markup";
+      }
+      if (c === "|") {
+        pipes += 1;
+      }
       if (MARKUP.has(c)) {
         markup += 1;
+      } else if (EMPHASIS.has(c)) {
+        markup += EMPHASIS_WEIGHT;
       } else if (LINK_START.has(c) || (c === "w" && body.startsWith("ww.", index + 1))) {
         markup += LINK_WEIGHT;
       }
@@ -83,8 +131,13 @@ export function plainReason(body: string): PlainReason | null {
       }
       index += 1;
     }
-    if (markup > MARKDOWN_LIMITS.maxMarkup) {
+    if (markup > MARKDOWN_LIMITS.maxMarkup || endBackticks()) {
       return "markup";
+    }
+    widest = Math.max(widest, pipes);
+    cellEstimate += widest;
+    if (cellEstimate > MARKDOWN_LIMITS.maxCellEstimate) {
+      return "cells";
     }
     runChar = "";
     run = 0;
@@ -161,7 +214,11 @@ function markerWidth(body: string, index: number): number {
 }
 
 function endsMarker(next: string): boolean {
-  return next === "" || next === " " || next === "\t" || next === "\n";
+  return next === "" || next === " " || next === "\t" || isLineEnd(next);
+}
+
+function isLineEnd(c: string): boolean {
+  return c === "\n" || c === "\r";
 }
 
 function isDigit(c: string): boolean {

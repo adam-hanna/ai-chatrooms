@@ -182,6 +182,11 @@ function resolve(token: string, known: Set<string>): string | null {
   if (known.has(token)) {
     return token;
   }
-  const trimmed = token.replace(/-+$/, "");
+  // A loop, not `/-+$/`: that expression takes quadratic time on a long run of `-`.
+  let end = token.length;
+  while (end > 0 && token.charAt(end - 1) === "-") {
+    end -= 1;
+  }
+  const trimmed = token.slice(0, end);
   return trimmed.length > 0 && known.has(trimmed) ? trimmed : null;
 }

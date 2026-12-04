@@ -8,7 +8,10 @@
  *   display: none, no fixed height, no font size or color from the body.
  * - Long words, addresses and code lines wrap (overflow-wrap: anywhere).
  * - A table scrolls to the side in its own box (.md-table), and the box
- *   takes the keyboard focus.
+ *   takes the keyboard focus. A shadow at an edge shows that more of the
+ *   table is to that side (macOS hides scroll bars until a scroll), and
+ *   WebKit shows a scroll bar that does not hide. A cell wraps a long unit,
+ *   also one made with no-break spaces.
  * - Each level of a list or a quote adds a small indent. limits.ts allows at
  *   most 8 levels, so the deepest text is at most about 10em from the edge.
  * - A horizontal rule is a short dashed line, so that it cannot look like the
@@ -99,6 +102,30 @@
 .md-table {
   max-width: 100%;
   overflow-x: auto;
+  /*
+   * Scroll shadows: the two "local" layers move with the content and cover
+   * the two "scroll" layers at the ends. A shadow shows only at a side that
+   * has more content.
+   */
+  background:
+    linear-gradient(to right, var(--color-bg) 30%, transparent) left center / 2.5em 100% no-repeat
+    local,
+    linear-gradient(to left, var(--color-bg) 30%, transparent) right center / 2.5em 100% no-repeat
+    local,
+    radial-gradient(farthest-side at 0 50%, rgb(0 0 0 / 0.3), transparent) left center / 1em 100%
+    no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgb(0 0 0 / 0.3), transparent) right center / 1em
+    100% no-repeat scroll;
+}
+
+/* A scroll bar that does not hide (WebKit). */
+.md-table::-webkit-scrollbar {
+  height: 8px;
+}
+
+.md-table::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 4px;
 }
 
 .md table {
@@ -111,9 +138,12 @@
   border: 1px solid var(--color-border);
   text-align: start;
   vertical-align: top;
-  /* A cell wraps at a space, but a long word does not make it narrow to one letter. */
-  overflow-wrap: normal;
-  min-width: 4ch;
+  /*
+   * A cell wraps a unit that is wider than the box, also a unit of no-break
+   * spaces. The minimum width keeps a cell from one letter for each line.
+   */
+  overflow-wrap: anywhere;
+  min-width: 6ch;
 }
 
 .md .md-align-left {

@@ -23,6 +23,14 @@ import "./timeline.css";
 /** The count of messages that the timeline shows at first, and adds for each "Show older". */
 export const PAGE_SIZE = 200;
 
+/**
+ * The last rows when the timeline opens, and each newer row, show their body
+ * as Markdown. Each other row shows its plain text until it comes near the
+ * view (or a reply link goes to it). Thus a page of 200 large bodies costs the
+ * parse of a few, not of 200.
+ */
+export const FORMATTED_TAIL = 6;
+
 /** The view is at the end when less than this many pixels are below it. */
 const BOTTOM_SLACK = 24;
 
@@ -73,26 +81,31 @@ class TimelineBoundary extends Component<TimelineProps, { failed: boolean }> {
             </button>
           </div>
           <ol className="timeline-list">
-            {this.props.messages.slice(-PAGE_SIZE).map((message) => (
-              <li key={message.seq} className="timeline-item" data-seq={message.seq}>
-                <article
-                  className="timeline-message"
-                  aria-label={`Message #${message.seq} from ${memberName(this.props.members, message.from)}`}
-                >
-                  <header className="timeline-header">
-                    <span className="timeline-seq">#{message.seq}</span>
-                    <bdi className="timeline-sender">
-                      {memberName(this.props.members, message.from)}
-                    </bdi>
-                  </header>
-                  <div className="timeline-body">
-                    <div className="md">
-                      <PlainBody body={message.body} reason="error" />
+            {this.props.messages.slice(-PAGE_SIZE).map((message) => {
+              const row = rowOf(
+                message,
+                this.props.members,
+                0,
+                0,
+                new Date().toDateString(),
+                false,
+              );
+              return (
+                <li key={message.seq} className="timeline-item" data-seq={message.seq}>
+                  <article
+                    className="timeline-message"
+                    aria-label={`Message #${message.seq} from ${row.senderName}`}
+                  >
+                    <MessageHeader row={row} />
+                    <div className="timeline-body">
+                      <div className="md">
+                        <PlainBody body={message.body} reason="error" />
+                      </div>
                     </div>
-                  </div>
-                </article>
-              </li>
-            ))}
+                  </article>
+                </li>
+              );
+            })}
           </ol>
         </section>
       </div>
@@ -146,6 +159,14 @@ function TimelineView(props: TimelineProps): JSX.Element {
   }, [lastSeq]);
 
   const [atBottom, setAtBottom] = useState(true);
+  // The rows that came near the view. They show their body as Markdown.
+  const [seen, setSeen] = useState<ReadonlySet<number>>(() => new Set());
+  // The rows of the tail when the timeline opened, and each newer row, show
+  // their Markdown. A row that got its Markdown keeps it.
+  const [formattedFrom] = useState(
+    () => messages.at(-FORMATTED_TAIL)?.seq ?? messages[0]?.seq ?? 0,
+  );
+  const observer = useRef<IntersectionObserver | null>(null);
   const [seenSeq, setSeenSeq] = useState(lastSeq);
   const unseen = atBottom ? 0 : countOwnedByOthersAfter(messages, seenSeq, members);
 
@@ -175,6 +196,8 @@ function TimelineView(props: TimelineProps): JSX.Element {
     }
   }, [atBottom, windowStart, shown]);
 
+  // `seen` changes the height of rows (Markdown in place of plain text): keep the view.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: run also after a row gets its Markdown.
   useLayoutEffect(() => {
     const element = scroller.current;
     if (element === null) {
@@ -209,7 +232,48 @@ function TimelineView(props: TimelineProps): JSX.Element {
     if (stick.current) {
       setSeenSeq(lastSeqRef.current);
     }
-  }, [shown, members]);
+  }, [shown, members, seen]);
+
+  // Each row that comes near the view gets its Markdown (a margin of one view
+  // above and below). jsdom has no IntersectionObserver: there only the last
+  // rows and the rows of a reply link get it.
+  useEffect(() => {
+    const element = scroller.current;
+    if (element === null || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    const watch = new IntersectionObserver(
+      (entries) => {
+        const seqs = entries
+          .filter((entry) => entry.isIntersecting && entry.target instanceof HTMLElement)
+          .map((entry) =>
+            Number(entry.target instanceof HTMLElement ? entry.target.dataset.seq : ""),
+          )
+          .filter((seq) => Number.isFinite(seq));
+        if (seqs.length > 0) {
+          setSeen((before) => withSeq(before, seqs));
+        }
+      },
+      { root: element, rootMargin: "100% 0px" },
+    );
+    observer.current = watch;
+    return () => {
+      watch.disconnect();
+      observer.current = null;
+    };
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: watch the rows again after each change of the shown rows.
+  useEffect(() => {
+    const element = scroller.current;
+    const watch = observer.current;
+    if (element === null || watch === null) {
+      return;
+    }
+    for (const item of items(element)) {
+      watch.observe(item);
+    }
+  }, [shown]);
 
   // A change of the size of the list (the window, or the composer below)
   // keeps the end in view when the view was at the end.
@@ -251,11 +315,15 @@ function TimelineView(props: TimelineProps): JSX.Element {
   }, [firstIndex, messages]);
 
   const jump = useCallback((seq: number) => {
+    setSeen((before) => withSeq(before, [seq]));
     const element = scroller.current;
     const target = element === null ? null : messageElement(element, seq);
     if (element !== null && target !== null) {
       scrollToMessage(element, target);
       target.focus({ preventScroll: true });
+      // The render for `seen` runs before the scroll event: keep the new place.
+      stick.current = isAtBottom(element);
+      anchor.current = findAnchor(element);
       return;
     }
     // The message is in the cache but not shown: show from it, then go to it.
@@ -278,7 +346,14 @@ function TimelineView(props: TimelineProps): JSX.Element {
   const rows = shown.map((message) => (
     <TimelineRow
       key={message.seq}
-      row={rowOf(message, members, firstSeq, lastSeq, today)}
+      row={rowOf(
+        message,
+        members,
+        firstSeq,
+        lastSeq,
+        today,
+        message.seq >= formattedFrom || seen.has(message.seq),
+      )}
       onJump={jump}
     />
   ));
@@ -333,6 +408,8 @@ type Row = {
   recipients: readonly string[];
   createdAt: number;
   today: string;
+  /** Show the body as Markdown. A row out of view shows its plain text. */
+  formatted: boolean;
   replyTo: number | null;
   replyLoaded: boolean;
   body: string;
@@ -346,6 +423,7 @@ function rowOf(
   firstSeq: number,
   lastSeq: number,
   today: string,
+  formatted: boolean,
 ): Row {
   const sender = members[message.from];
   return {
@@ -360,6 +438,7 @@ function rowOf(
     recipients: recipientNames(message, members),
     createdAt: message.createdAt,
     today,
+    formatted,
     replyTo: message.replyTo,
     replyLoaded:
       message.replyTo !== null && message.replyTo >= firstSeq && message.replyTo <= lastSeq,
@@ -387,6 +466,7 @@ function sameRow(a: { row: Row; onJump: unknown }, b: { row: Row; onJump: unknow
     sameList(x.recipients, y.recipients) &&
     x.createdAt === y.createdAt &&
     x.today === y.today &&
+    x.formatted === y.formatted &&
     x.replyTo === y.replyTo &&
     x.replyLoaded === y.replyLoaded &&
     x.body === y.body &&
@@ -419,33 +499,7 @@ const TimelineRow = memo(function TimelineRow(props: {
         tabIndex={-1}
         aria-label={`Message #${row.seq} from ${row.senderName}`}
       >
-        <header className="timeline-header">
-          <span className="timeline-seq">#{row.seq}</span>
-          <bdi className="timeline-sender">{row.senderName}</bdi>
-          {row.senderRole.length > 0 && <bdi className="timeline-role">{row.senderRole}</bdi>}
-          {row.own && <span className="badge">You</span>}
-          {row.removed && <span className="badge">Removed</span>}
-          {row.fullAuto && <FullAutoBadge />}
-          <span className={`badge timeline-kind timeline-kind-${row.kind}`}>
-            {KIND_LABELS[row.kind]}
-          </span>
-          {row.urgent && <span className="badge badge-warning">Urgent</span>}
-          <span className="timeline-to">
-            to{" "}
-            {row.recipients.length === 0
-              ? "no recipient"
-              : row.recipients.map((name, index) => (
-                  // The names can repeat ("unknown member"), so the key is the place.
-                  // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed for one message.
-                  <Fragment key={index}>
-                    {index > 0 && ", "}
-                    <bdi>{name}</bdi>
-                  </Fragment>
-                ))}
-            {row.routingState === "stored_only" && ` (${STORED_ONLY_TEXT})`}
-          </span>
-          <Time millis={row.createdAt} today={row.today} />
-        </header>
+        <MessageHeader row={row} />
         {replyTo !== null && (
           <p className="timeline-reply">
             {row.replyLoaded ? (
@@ -458,7 +512,7 @@ const TimelineRow = memo(function TimelineRow(props: {
           </p>
         )}
         <div className="timeline-body">
-          <Markdown body={row.body} />
+          <Markdown body={row.body} formatted={row.formatted} />
         </div>
         {row.routingState === "needs_routing" && (
           <p className="timeline-notice">{NEEDS_ROUTING_TEXT}</p>
@@ -474,6 +528,40 @@ const TimelineRow = memo(function TimelineRow(props: {
   );
 }, sameRow);
 
+/** The header of a message: each part comes from the core, none from the body. */
+function MessageHeader(props: { row: Row }): JSX.Element {
+  const { row } = props;
+  return (
+    <header className="timeline-header">
+      <span className="timeline-seq">#{row.seq}</span>
+      <bdi className="timeline-sender">{row.senderName}</bdi>
+      {row.senderRole.length > 0 && <bdi className="timeline-role">{row.senderRole}</bdi>}
+      {row.own && <span className="badge">You</span>}
+      {row.removed && <span className="badge">Removed</span>}
+      {row.fullAuto && <FullAutoBadge />}
+      <span className={`badge timeline-kind timeline-kind-${row.kind}`}>
+        {KIND_LABELS[row.kind]}
+      </span>
+      {row.urgent && <span className="badge badge-warning">Urgent</span>}
+      <span className="timeline-to">
+        to{" "}
+        {row.recipients.length === 0
+          ? "no recipient"
+          : row.recipients.map((name, index) => (
+              // The names can repeat ("unknown member"), so the key is the place.
+              // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed for one message.
+              <Fragment key={index}>
+                {index > 0 && ", "}
+                <bdi>{name}</bdi>
+              </Fragment>
+            ))}
+        {row.routingState === "stored_only" && ` (${STORED_ONLY_TEXT})`}
+      </span>
+      <Time millis={row.createdAt} today={row.today} />
+    </header>
+  );
+}
+
 const TIME = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const DATE_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
@@ -488,6 +576,18 @@ function Time(props: { millis: number; today: string }): JSX.Element | null {
       {(today ? TIME : DATE_TIME).format(date)}
     </time>
   );
+}
+
+/** `seqs` added to `before`, or `before` itself when it has each of them. */
+function withSeq(before: ReadonlySet<number>, seqs: readonly number[]): ReadonlySet<number> {
+  if (seqs.every((seq) => before.has(seq))) {
+    return before;
+  }
+  const next = new Set(before);
+  for (const seq of seqs) {
+    next.add(seq);
+  }
+  return next;
 }
 
 /** The first message of the view, and its distance from the top of the view. */

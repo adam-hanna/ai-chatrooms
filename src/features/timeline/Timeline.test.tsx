@@ -474,3 +474,42 @@ describe("review round 1", () => {
     }
   });
 });
+
+describe("review round 2", () => {
+  test.each([
+    ["a lone CR and 1200 quotes", `x\r${">".repeat(1200)} x`],
+    ["a lone CR and 800 list markers", `x\r${"- ".repeat(800)}x`],
+    ["CRLF and 800 list markers", `x\r\n${"- ".repeat(800)}x`],
+    ["a lone CR and 16 000 list markers", `x\r${"- ".repeat(16000)}x`],
+  ])("%s between two messages shows as plain text, and the room stays (P1 1)", (_, deep) => {
+    renderTimeline([fromImpl(1), fromImpl(2, { body: deep }), fromImpl(3)]);
+    expect(rows()).toHaveLength(3);
+    expect(header(2).querySelector(".timeline-sender")?.textContent).toBe("impl");
+    expect(bodyOf(2).querySelector(".md-note")?.textContent).toContain("too many nested");
+    expect(bodyOf(2).querySelector("pre.md-plain")?.textContent).toBe(deep.replace(/\r\n?/g, "\n"));
+  });
+
+  test("a table fill, a reference amplification and backtick runs show as plain text (P1 3)", () => {
+    const bodies = [
+      `${"|a".repeat(500)}|\n${"|-".repeat(500)}|\n${"a\n".repeat(990)}`,
+      `[a]: u "${"t".repeat(28000)}"\n\n${"[a] ".repeat(900)}`,
+      `${Array.from({ length: 62 }, (_, i) => `${"`".repeat(i + 1)}a `).join("")}${"b ".repeat(15000)}`,
+    ];
+    renderTimeline(bodies.map((body, index) => fromImpl(index + 1, { body })));
+    for (const seq of [1, 2, 3]) {
+      expect(bodyOf(seq).querySelector(".md-note")).not.toBeNull();
+      expect(bodyOf(seq).querySelectorAll("*").length).toBeLessThan(10);
+    }
+  });
+
+  test("a reply link gives the target row its Markdown", () => {
+    const list = range(1, 30).map((item) => fromImpl(item.seq, { body: `**bold ${item.seq}**` }));
+    list.push(fromImpl(31, { replyTo: 2 }));
+    renderTimeline(list);
+    expect(bodyOf(2).querySelector("strong")).toBeNull();
+    expect(bodyOf(2).querySelector(".md-unformatted")?.textContent).toBe("**bold 2**");
+    fireEvent.click(within(row(31)).getByRole("button", { name: "In reply to #2" }));
+    expect(bodyOf(2).querySelector("strong")?.textContent).toBe("bold 2");
+    expect(document.activeElement).toBe(row(2));
+  });
+});

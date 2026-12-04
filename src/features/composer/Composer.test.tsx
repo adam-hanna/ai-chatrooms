@@ -47,7 +47,7 @@ function textBox(): HTMLTextAreaElement {
 }
 
 function sendButton(): HTMLButtonElement {
-  const element = screen.getByRole("button", { name: /^(Send|Sending…)$/ });
+  const element = screen.getByRole("button", { name: /^(Send|Sending…|Send again)$/ });
   if (!(element instanceof HTMLButtonElement)) {
     throw new Error("no send button");
   }
@@ -489,6 +489,20 @@ describe("a send with no answer (review P2 4)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  test("after a change of the text, Enter sends again as usual", async () => {
+    vi.useFakeTimers();
+    const answer = deferred<void>();
+    const { onSend } = renderComposer({ onSend: () => answer.promise });
+    type("@impl go");
+    pressEnter();
+    await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    type("@impl go now");
+    expect(sendButton().textContent).toBe("Send");
+    pressEnter();
+    await settle();
+    expect(onSend).toHaveBeenCalledTimes(2);
+  });
+
   test("a late answer keeps a text that the human changed", async () => {
     vi.useFakeTimers();
     const answer = deferred<void>();
@@ -512,7 +526,12 @@ describe("a send with no answer (review P2 4)", () => {
     type("@impl go");
     pressEnter();
     await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    // One Enter does not send the same text again (review round 2, P3 3).
     pressEnter();
+    await settle();
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(sendButton().textContent).toBe("Send again");
+    fireEvent.click(sendButton());
     await settle();
     expect(onSend).toHaveBeenCalledTimes(2);
     await settle(() => first.reject(new CoreError("unavailable", "old answer")));
