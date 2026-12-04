@@ -590,9 +590,9 @@ Rules that the PRD does not give:
 - A name of `to` loses one leading `@`, then must be the exact name of an active member of the room, or `all`. No case folding: a name in another case or with a look-alike character is unknown. The error repeats the name escaped and cut to 48 characters.
 - The sender's own name is ignored before the routing. A `to` with only the sender is thus an empty `to`. A name two times gives one entry. `all` expands to the active agents, in roster order.
 - The human is a valid name in `to`. The message row has the human in `to`, with the state `addressed`, but the human gets no delivery: the human has no turn and reads the log. Thus `delivered_to` does not name the human, and `CheckedDraft::to_human()` gives the `to_human` of the `send` result (section 5.2). PRD 7.2, rule 3 says the same.
-- The body rule of section 5.3: the limit counts bytes, then the refused characters (`InvalidArguments`), then a body with no visible character is `EmptyBody`, then a run of more than 8 invisible characters (`InvalidArguments`).
+- The body rule of section 5.3: the limit counts bytes, then the refused characters (`InvalidArguments`), then a body with no visible character is `EmptyBody`, then a row of more than 8 hidden characters plus 1 for each line feed in the row (`InvalidArguments`).
 - A sender that is removed or is not in the room gets `MemberNotFound`. Only the app makes `system` messages: an agent and the human both get `KindNotAllowed`.
-- A room name has a visible character, no space and no invisible character at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check ignores the case and each invisible character. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
+- A room name has a visible character, no white space at its start or end, no control character (also no tab and no line feed), no other refused character of section 5.3, and at most `MAX_ROOM_NAME_CHARS` characters. The unique check compares the key of section 5.3: it ignores the case and each hidden character, and takes each row of blank characters as one space. It does not normalise. Each agent has a provider ID that is not empty. An error text repeats a repository path cut to 200 characters.
 
 `FinishInputs` maps a completed turn to delivery states (section 10, item 7): `Done` sets `done` and the turn ID. `Retry { count_attempt: true }` sets `pending` and adds one attempt, and sets `failed` at the third attempt. `Retry { count_attempt: false }` sets `pending` only. After a retry the hub calls `link.wake` when the member has a `pending` delivery: the returned ones, or ones that came during the turn. After `Done` the hub does not wake: the supervisor claims again itself. When a delivery goes to `failed`, the hub emits `MessageAppended` again for its message, with `failedFor`.
 
@@ -970,7 +970,8 @@ Owners of the field (decided):
 
 - **#64 (hub actor, merged)** added `to_human: bool` to `PostReceipt` in `model/view.rs` (`toHuman` in TypeScript, section 8.1). The hub actor fills it from `CheckedDraft::to_human()` (section 4.1).
 - **#65 (bus)** returns `PostReceipt.to_human` as `to_human` in the result of `send`, and uses the tool description above and the schema descriptions of `to` and `body`.
-- A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
+
+A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:
 
@@ -1006,7 +1007,7 @@ A tool error is a normal MCP result with `isError: true` and one short text. It 
 | `UnknownReplyTo` | `reply_to 99 is not a message of this room` |
 | `InvalidArguments` (schema) | `invalid arguments: <reason>` |
 | `InvalidArguments` (refused characters in the body) | `invalid arguments: the body has 4 characters that a message cannot have: U+001B (escape, starts an ANSI colour code) 4 times, first on line 2. Remove each of them and send the message again. To keep terminal output, remove each full colour code: ESC, then "[", digits and ";", then a letter, for example ESC[32m. For a terminal link, remove from ESC] to the next BEL or ESC\. Tab, line feed, carriage return and form feed are permitted.` |
-| `InvalidArguments` (a long run of invisible characters) | `invalid arguments: the body has 9 invisible characters in a row: U+200B (invisible) 9 times, first on line 1. A message can have at most 8 invisible characters between two visible characters. Remove them and send the message again.` |
+| `InvalidArguments` (a long row of hidden characters) | `invalid arguments: the body has 9 hidden characters with no visible character between them: U+200B (hidden) 9 times, first on line 1. A message can have at most 8 hidden characters in a row, and 1 more for each line feed in the row. Remove them, or put visible text between them, and send the message again.` |
 | `KindNotAllowed` | `only the app can send the kind system` |
 | `NoRecipient` (the human only) | `name at least one recipient` |
 | `Store`, `Stopped` | `the room cannot store the message now; try one more time` |
@@ -1015,39 +1016,42 @@ An agent and the human both get `KindNotAllowed` for the kind `system`. The comp
 
 **The body rule** (`hub/validate.rs`, PRD 9). It applies to each sender, the human too. A body that breaks it is not stored: the sender gets the error and sends again. The hub never changes a body.
 
-The rule is hygiene. It keeps terminal codes out of logs, keeps the text that a person sees in the timeline the same as the text that a model reads, and refuses text that a person cannot see. It does not make a sender authentic. A body can hold line feeds, and so can copy a header line of the turn input (`#99 from human, task:`). The format of the turn input alone guarantees which member sent each message (#92: a random boundary token for each turn). The turn input does not depend on this rule or on any list of characters. The UI shows each body as text, never as HTML, and no log line prints a body raw (a lone carriage return is permitted, and a terminal shows only the text after it).
+The rule is hygiene. It keeps terminal codes out of logs, keeps the text that a person sees in the timeline the same as the text that a model reads, and refuses long hidden text. It does not make a sender authentic. A body can hold line feeds, and so can copy a header line of the turn input (`#99 from human, task:`). The format of the turn input alone guarantees which member sent each message (#92: a random boundary token for each turn). The turn input does not depend on this rule or on any list of characters. The UI shows each body as text, never as HTML, and no log line prints a body raw (a lone carriage return is permitted, and a terminal shows only the text after it).
 
-The checks, in this order:
+Three sets of characters (`is_invisible`, `is_blank`, `is_hidden`):
 
-1. At most `MAX_BODY_BYTES` bytes (`BodyTooLarge`).
-2. No refused character (`InvalidArguments`):
+- **Invisible**: the property White_Space, the general categories Cc and Cf, the property Default_Ignorable_Code_Point, and the blank letters. The code holds the ranges of Cf and Default_Ignorable_Code_Point of Unicode 16.0 (Cf is the same in Unicode 17.0). A test compares the code with the tables of `regex-syntax` (Unicode 16.0, an independent source) for each code point that the tables know. The standard library of the toolchain can know a newer Unicode version: the test skips the code points that are unassigned in Unicode 16.0, so a newer toolchain alone does not make it fail. A format character that a later Unicode version adds is visible for this rule until the ranges change. The few prepended concatenation marks of Cf (for example U+0600) have a glyph, but they are invisible for this rule.
+- **Blank**: white space and the blank letters U+2800 BRAILLE PATTERN BLANK and U+16FE4 KHITAN SMALL SCRIPT FILLER. A blank character has width and shows nothing. It is not hidden.
+- **Hidden**: invisible, not blank and not refused. A person sees nothing, and a model reads it. Examples: U+200B, U+200C, U+200D, U+2060, U+FEFF, U+00AD, U+034F, the variation selectors, the Hangul fillers, the unassigned default-ignorable code points.
 
-   | Kind | Characters | Why |
-   | --- | --- | --- |
-   | Escape | U+001B | Starts an ANSI escape code: moves the cursor or erases text in a terminal. The error tells how to remove each full code. |
-   | Control | Each other character of the general category Cc (U+0000 to U+001F, U+007F, U+0080 to U+009F), except tab, line feed, carriage return and form feed | Terminal control, and NUL breaks C strings. |
-   | Bidirectional control | The property Bidi_Control except the marks U+061C, U+200E and U+200F: U+202A to U+202E, U+2066 to U+2069 | Reorder the text that a reader sees ("Trojan Source"). |
-   | Line and paragraph separator | U+2028, U+2029 (general categories Zl and Zp) | A renderer can show a line break that is not a line feed. |
-   | Tag | U+E0000 to U+E007F | A model reads them as ASCII text, and a person sees nothing ("ASCII smuggling"). |
-   | Interlinear annotation | U+FFF9 to U+FFFB | A renderer can hide the annotated text. |
-   | Deprecated format | U+206A to U+206F | Change the shaping of the text after them. |
-   | Unassigned invisible | Default_Ignorable_Code_Point and unassigned (Cn), out of the tags: U+2065, U+FFF0 to U+FFF8, U+E0080 to U+E00FF, U+E01F0 to U+E0FFF | A later Unicode version can make them invisible format characters. No text of today has them. |
+The checks, in this order. Each one has an attack that no other check stops:
 
-   Permitted: tab, line feed, carriage return and form feed. Plain text, terminal output and source files have them, and a form feed shows as white space. The bidirectional marks stay permitted: right-to-left text needs them, and they open no run. The cost: the three tag flags of Unicode (England, Scotland, Wales), and text copied from a UI that adds U+202A to U+202C or U+2066 to U+2069 (for example a phone number). The error names these code points, so one retry is sufficient.
-3. At least one visible character, else `EmptyBody`.
-4. At most `MAX_INVISIBLE_RUN` = 8 permitted invisible characters between two visible characters (`InvalidArguments`). White space in a run does not count and does not end the run. The longest run in honest text is about 3, for example U+FE0F U+200D in an emoji sequence.
+| Check | Error | The attack that it stops | The honest cost that remains |
+| --- | --- | --- | --- |
+| At most `MAX_BODY_BYTES` bytes | `BodyTooLarge` | A body too large for a turn input (PRD 7.1). | Large content must go in a file. |
+| No escape U+001B | `InvalidArguments` | An ANSI escape code moves the cursor or erases text in a terminal or a log. | Pasted terminal output with colour codes: the error tells how to remove each full code. |
+| No other control character (Cc), except tab, line feed, carriage return and form feed | `InvalidArguments` | Terminal control, and NUL, which breaks C strings and some tools. | Rare. A vertical tab or a bell in pasted output. |
+| No bidirectional control: Bidi_Control except the marks U+061C, U+200E and U+200F (that is U+202A to U+202E, U+2066 to U+2069) | `InvalidArguments` | "Trojan Source": the order of text that a person sees differs from the order that a model reads. | Text copied from a UI that adds isolates or embeddings, for example a phone number. The error names them, so one retry is sufficient. |
+| No U+2028 and U+2029 (Zl, Zp) | `InvalidArguments` | A renderer shows a line break that the model does not read as one. | Rare. Some text copied from a word processor. |
+| No tag U+E0000 to U+E007F | `InvalidArguments` | "ASCII smuggling": a model reads tags as ASCII, and a person sees nothing. | The three tag flags of Unicode (England, Scotland, Wales). |
+| No interlinear annotation U+FFF9 to U+FFFB | `InvalidArguments` | A renderer can hide the annotated text. | None known. |
+| No deprecated format character U+206A to U+206F | `InvalidArguments` | A renderer that supports them changes the shaping of the text after them, for example the digits that it shows. | None known: deprecated since Unicode 3.0. |
+| At least one visible character | `EmptyBody` | A message with no content that starts a turn for each recipient. | A body of only a prepended concatenation mark (U+0600, U+06DD). |
+| At most `MAX_HIDDEN_RUN` = 8 hidden characters in a row, and 1 more for each line feed in the row | `InvalidArguments` | A long hidden payload after a short visible text, for example 10 000 zero-width characters or variation selectors that hold bytes ("emoji smuggling"). | Hidden text with more than one hidden character on each line and no visible character, for example a byte order mark and a zero-width space on each of many lines. |
 
-**Invisible** (`is_invisible`) has an exact definition: the property White_Space, the general categories Cc and Cf, the property Default_Ignorable_Code_Point, and the two blank letters U+2800 BRAILLE PATTERN BLANK and U+16FE4 KHITAN SMALL SCRIPT FILLER. The code holds the ranges of Unicode 16 and 17. A test compares the code with the Unicode tables of the crate `regex` (an independent source) for each code point, and fails when a later Unicode version adds a character. Each refused character is invisible. A *permitted invisible* character is invisible, not refused and not white space: for example U+200B, U+200C, U+200D, U+FEFF, U+00AD, U+034F, the variation selectors and the Hangul fillers. Honest text needs some of them: Persian needs U+200C, Devanagari and emoji sequences need U+200D, emoji need U+FE0F, CJK ideographic variation sequences need U+E0100 to U+E01EF, and a pasted file can start with U+FEFF. The few prepended concatenation marks of Cf (for example U+0600) have a glyph, but they are not visible for this rule.
+A *row* is the text between two visible characters, or between a visible character and the start or the end of the body. Blank characters and line feeds in a row do not end it. Blank characters give no allowance; each line feed gives an allowance of 1. Thus a Braille drawing with rows of blank cells, nine lines that hold only U+200B, and the `cat` of nine files that hold only a byte order mark pass. The longest row in other honest text has about 3 hidden characters, for example U+FE0F U+200D in an emoji sequence. Persian (U+200C), Devanagari and emoji sequences (U+200D), emoji (U+FE0F), CJK ideographic variation sequences (U+E0100 to U+E01EF), Mongolian (U+180B to U+180F) and a byte order mark at the start of a file pass.
+
+The unassigned default-ignorable code points (U+2065, U+FFF0 to U+FFF8, U+E0080 to U+E00FF, U+E01F0 to U+E0FFF) are hidden, not refused. A refusal would stop nothing that the row limit and the variation selectors do not already permit, and it would refuse honest text when a later Unicode version assigns them.
 
 What the rule does not stop:
 
-- A sender can hide at most 8 permitted invisible characters after each visible character. For example one variation selector after each letter can hold one byte, which a person does not see and a model can decode when it is told how. The run limit only stops a long hidden payload after a short visible text.
-- Text that a person sees, but reads wrongly: look-alike letters of other scripts, combining marks, a long line of spaces. The body is Markdown, and the UI renders it.
+- A sender can hide up to 8 hidden characters after each visible character, and 1 more on each extra line. For example one variation selector after each letter can hold one byte, which a person does not see and a model can decode when it is told how. The row limit only stops a long hidden payload after a short visible text.
+- Text that a person sees but reads wrongly: look-alike letters of other scripts, combining marks, a long line of spaces. The body is Markdown, and the UI renders it.
 - A copy of a header line of the turn input (see above).
 
-The error text names each different refused character with its kind, its count and the line of its first occurrence. Lines count from 1, at each line feed only. It names at most 5 characters and counts the others, so that a hostile body cannot make a long error, and it repeats no character of the body. An agent can thus remove all of them in one retry. For a long run it gives the run length, the characters of the first long run, and the number of other long runs.
+The error text names each different refused character with its kind, its count and the line of its first occurrence. Lines count from 1, at each line feed only. It names at most 5 characters and counts the others, so that a hostile body cannot make a long error, and it repeats no character of the body. An agent can thus remove all of them in one retry. For a long row it gives the number of hidden characters and line feeds of the first long row, its characters, the number of other long rows, and what to do: "Remove them, or put visible text between them". When the row has U+FEFF, it says that U+FEFF is the byte order mark of a pasted file.
 
-The room name uses the same refused characters, and also refuses each control character, an invisible character at its start or end, and a name with no visible character. The unique check ignores the case and each invisible character, so that two names that look the same cannot both exist.
+**Room names** use the same refused characters, and also refuse each control character (also tab and line feed), white space at the start or the end, and a name with no visible character. An invisible character at the start or the end is permitted: many emoji end with U+FE0F, and a person cannot see or remove it alone. The unique check compares a key (`room_name_key`): lowercase, with no hidden character, and with each row of blank characters and Hangul fillers as one space, with no space at an end. The stored name stays as the human typed it. Thus `billing` with U+200B or U+FE0F, `My Room`, `my` U+00A0 `room`, `my  room` and `my` U+3164 `room` collide with `my room` or `billing`, and `my room` and `myroom` do not. The key does not normalise: `café` in NFC and in NFD, full-width letters and look-alike letters of other scripts can both exist. Two Persian names that differ only by U+200C collide. Follow-up: normalise the key with NFKC. The crate `unicode-normalization` is in `Cargo.lock` but is not a dependency of the core.
 
 ### 5.4 What each driver passes
 
