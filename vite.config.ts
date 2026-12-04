@@ -30,5 +30,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     include: ["src/**/*.test.{ts,tsx}"],
+    // After each test of each file: no fake timers stay on (src/state/testTimers.ts).
+    setupFiles: ["src/testSetup.ts"],
   },
 });
