@@ -189,9 +189,13 @@ turn_file="$fixtures/stdout.jsonl"
 [ "$scenario" = tool ] && turn_file="$fixtures/bus/mcp-echo/stdout.jsonl"
 recorded=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$turn_file")
 
-# The recorded turn, with the session ID of this process.
+# The recorded turn, with the session ID of this process. The real CLI with
+# --mcp-config lists the bus in the system/init of each turn (bus/mcp-echo);
+# the recording of stdout.jsonl ran with no MCP server, so the bus is added.
 replay() {
-    sed -e "s/$recorded/$session/g" "$turn_file"
+    sed -e "s/$recorded/$session/g" \
+        -e 's/"mcp_servers":\[\]/"mcp_servers":[{"name":"room","status":"connected","source":"dynamic"}]/' \
+        "$turn_file"
 }
 
 request_id() {
@@ -276,7 +280,14 @@ on_user() {
             replay | sed 's/"session_id":"[^"]*"/"session_id":"00000000-0000-4000-8000-000000000000"/'
             ;;
         init_other_server)
-            replay | sed '1s/"mcp_servers":\[\]/"mcp_servers":[{"name":"marker","status":"connected"}]/'
+            replay | sed '1s/"mcp_servers":\[/"mcp_servers":[{"name":"marker","status":"connected"},/'
+            ;;
+        init_no_bus)
+            replay | sed '1s/"mcp_servers":\[[^]]*\]/"mcp_servers":[]/'
+            ;;
+        init_unreadable)
+            long=$(head -c 300 /dev/zero | tr '\000' 's')
+            replay | sed "1s/\"session_id\":\"[^\"]*\"/\"session_id\":\"$long\"/"
             ;;
         orphan_stdout)
             replay | sed -n '1,5p'

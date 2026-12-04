@@ -41,7 +41,9 @@
 //!   [`StreamParser::on_prompt`]).
 //! - An unknown line is [`Parsed::Ignore`] with a debug log line that holds no
 //!   content. A known line with an unknown shape is [`Parsed::Invalid`], never
-//!   a guessed value.
+//!   a guessed value. A line that the parser refuses as a whole (not JSON, not
+//!   an object, too long, too many values) is [`Parsed::Lost`]: it can be the
+//!   `result` of the turn, so the driver must know of it (#140).
 //!
 //! No log line of this module holds a value of a line.
 
@@ -101,6 +103,13 @@ pub enum Parsed {
     /// A line of a known type with an unknown shape. The text of the error
     /// holds no content, so the driver can log it.
     Invalid(ProtocolError),
+    /// The parser refused the whole line: it is not JSON, not a JSON object,
+    /// longer than [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES), or
+    /// holds more than [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES)
+    /// values. Its type is not known, so it can be the `result` of the
+    /// running turn: the driver arms its lost-line timer (#140). The text of
+    /// the error holds no content.
+    Lost(ProtocolError),
     /// The line gives nothing.
     Ignore,
 }
@@ -282,11 +291,13 @@ impl StreamParser {
     /// [`read_line`](super::protocol::read_line)) gives a [`Parsed::Invalid`]
     /// before the results of the line.
     ///
+    /// A line that the parser refuses as a whole gives `[Parsed::Lost]`.
+    ///
     /// The bounds of the result of one line. A line has at most
     /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES) bytes (else it
-    /// gives `Ignore`), and the parse keeps at most
+    /// gives `Lost(TooLong)`), and the parse keeps at most
     /// [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES) values of it
-    /// (else it gives `Invalid(TooManyValues)`). The parse keeps only the keys
+    /// (else it gives `Lost(TooManyValues)`). The parse keeps only the keys
     /// that a reader uses (see [`read_line`](super::protocol::read_line)).
     ///
     /// - [`Parsed::Invalid`]: at most
@@ -406,14 +417,18 @@ impl StreamParser {
                     self.finish_turn(StopReason::Failed, &[], out);
                 }
             }
-            // A line of a known shape that is too large to keep: the driver
-            // sees it, so that the loss is not silent.
-            ProtocolError::TooManyValues { .. } | ProtocolError::Cut { .. } => {
+            ProtocolError::Cut { .. } => {
                 debug!(%error, bytes, "claude: refused a line that is too large");
                 out.push(Parsed::Invalid(error));
             }
-            ProtocolError::TooLong { .. } | ProtocolError::NotJson | ProtocolError::NotObject => {
-                debug!(%error, bytes, "claude: ignored a line that is not an event");
+            // The whole line is refused, and its type is not known: it can
+            // be the `result` of the turn. The driver sees the loss (#140).
+            ProtocolError::TooManyValues { .. }
+            | ProtocolError::TooLong { .. }
+            | ProtocolError::NotJson
+            | ProtocolError::NotObject => {
+                debug!(%error, bytes, "claude: refused a whole line");
+                out.push(Parsed::Lost(error));
             }
         }
     }
@@ -1196,6 +1211,7 @@ mod tests {
                     format!("request {} {}", request.request_id, request.subtype)
                 }
                 Parsed::Invalid(error) => format!("invalid: {error}"),
+                Parsed::Lost(error) => format!("lost: {error}"),
                 Parsed::Event(event) => match event {
                     DriverEvent::TurnStarted { turn_id } => format!("start {}", turn(turn_id)),
                     DriverEvent::ToolCall { id, name, .. } => format!("call {id} {name}"),
@@ -2241,13 +2257,31 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_not_json_or_of_an_unknown_type_gives_nothing() {
+    fn a_line_that_is_not_a_json_object_is_lost() {
+        let (mut parser, turn) = running();
+        for (line, error) in [
+            ("not json".to_owned(), ProtocolError::NotJson),
+            (
+                "{\"type\":\"result\",\"is_error\":fal".to_owned(),
+                ProtocolError::NotJson,
+            ),
+            ("\u{0}\u{1}\u{fffd}".to_owned(), ProtocolError::NotJson),
+            ("[]".to_owned(), ProtocolError::NotObject),
+            // Two objects on one line are not one JSON value.
+            (
+                "{\"type\":\"result\"}{\"type\":\"result\"}".to_owned(),
+                ProtocolError::NotJson,
+            ),
+        ] {
+            assert_eq!(parser.on_line(&line), [Parsed::Lost(error)], "{line:?}");
+        }
+        assert_eq!(parser.running_turn(), Some(&turn));
+    }
+
+    #[test]
+    fn a_line_of_an_unknown_type_gives_nothing() {
         let (mut parser, turn) = running();
         let lines = [
-            "not json".to_owned(),
-            "{\"type\":\"result\",\"is_error\":fal".to_owned(),
-            "\u{0}\u{1}\u{fffd}".to_owned(),
-            "[]".to_owned(),
             "   ".to_owned(),
             String::new(),
             json!({"type": "hook_started", "hook": "x"}).to_string(),
@@ -2267,7 +2301,7 @@ mod tests {
     }
 
     #[test]
-    fn a_very_long_line_is_read_and_a_too_long_line_is_ignored() {
+    fn a_very_long_line_is_read_and_a_too_long_line_is_lost() {
         let (mut parser, _) = running();
         let text = "x".repeat(2 * 1024 * 1024);
         assert_eq!(
@@ -2278,7 +2312,13 @@ mod tests {
             "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}}}",
             "y".repeat(MAX_LINE_BYTES)
         );
-        assert_eq!(parser.on_line(&line), [Parsed::Ignore]);
+        assert_eq!(
+            parser.on_line(&line),
+            [Parsed::Lost(ProtocolError::TooLong {
+                bytes: line.len(),
+                limit: MAX_LINE_BYTES
+            })]
+        );
         assert!(parser.running_turn().is_some());
     }
 
@@ -3176,7 +3216,8 @@ mod tests {
             feed_both(&text);
         }
 
-        /// A truncated line is not valid JSON, so it gives no event.
+        /// A truncated line is not valid JSON, so it gives no event: it is
+        /// lost as a whole (#140), or empty.
         #[test]
         fn a_truncated_line_gives_no_event(line in fixture_line(), cut in 0.0f64..1.0) {
             let line = line.trim_end();
@@ -3184,8 +3225,13 @@ mod tests {
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
-            for parsed in feed_both(&line[..end]) {
-                prop_assert_eq!(parsed, Parsed::Ignore);
+            let part = &line[..end];
+            for parsed in feed_both(part) {
+                if part.trim().is_empty() {
+                    prop_assert_eq!(parsed, Parsed::Ignore);
+                } else {
+                    prop_assert_eq!(parsed, Parsed::Lost(ProtocolError::NotJson));
+                }
             }
         }
 
