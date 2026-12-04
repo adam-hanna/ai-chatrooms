@@ -6,7 +6,7 @@
 
 use tauri::State;
 
-use super::support::supervisor_error;
+use super::support::{ready, supervisor_error};
 use crate::error::CommandError;
 use crate::model::MemberId;
 use crate::state::{Core, CoreState};
@@ -21,7 +21,7 @@ pub async fn retry_member(
     core: State<'_, CoreState>,
     member_id: MemberId,
 ) -> Result<(), CommandError> {
-    retry_member_with(&*core.ready().await?, member_id).await
+    retry_member_with(&*ready(&core, "retry_member").await?, member_id).await
 }
 
 /// The body of [`retry_member`]. The supervisor decides if the member can
