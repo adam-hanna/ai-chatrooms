@@ -32,5 +32,9 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     // After each test of each file: no fake timers stay on (src/state/testTimers.ts).
     setupFiles: ["src/testSetup.ts"],
+    // Vitest gives an empty text for a CSS import, also with `?raw`. The style
+    // test of the safety badge reads this file as text. No `$`: the module ID
+    // ends with `?raw`.
+    css: { include: [/PresetWarningBadge\.css/] },
   },
 });

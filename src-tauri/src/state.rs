@@ -207,7 +207,8 @@ impl Core {
     /// of `docs/design.md`, section 4.4, and `Core::start_with`.
     ///
     /// `providers` says where the environment of the agents comes from: the
-    /// app gives `ProviderOptions::login_shell()`, a test gives a probe result.
+    /// entry point of the app (`setup` in `lib.rs`) gives the login shell, a
+    /// test gives a probe result.
     ///
     /// # Errors
     ///

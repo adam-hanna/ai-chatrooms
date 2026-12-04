@@ -37,7 +37,11 @@ export type MemberCardProps = {
   provider: ProviderStatus | undefined;
   /** The live activity of the member. `undefined` when no event arrived. */
   activity: MemberActivity | undefined;
-  onRetry: (memberId: string) => Promise<void>;
+  /**
+   * Retries the member. Resolves with `true` when the new value of the member
+   * already came before the reply (then the card does not wait for it).
+   */
+  onRetry: (memberId: string) => Promise<boolean>;
 };
 
 /**
@@ -161,7 +165,11 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
 function MemberErrorPart(props: {
   member: MemberView;
   provider: ProviderStatus | undefined;
-  onRetry: (memberId: string) => Promise<void>;
+  /**
+   * Retries the member. Resolves with `true` when the new value of the member
+   * already came before the reply (then the card does not wait for it).
+   */
+  onRetry: (memberId: string) => Promise<boolean>;
   card: RefObject<HTMLElement | null>;
 }): JSX.Element {
   const { member, provider, onRetry, card } = props;
@@ -172,7 +180,9 @@ function MemberErrorPart(props: {
   //    a second click before React renders the busy button.
   // 2. `waitingOn`: after a reply with no error, until the core sends a new
   //    value of the member. The reply of `retry_member` can arrive before
-  //    `member://changed`. If no new value comes in `RETRY_WAIT_MS`, Retry is
+  //    `member://changed`. When the panel says that the new value already
+  //    came (the member is in `error` again before the reply), the card does
+  //    not wait. If no new value comes in `RETRY_WAIT_MS`, Retry is
   //    active again. A new read of the room (a resync, or the window that
   //    comes back to the front) also gives a new value.
   const running = useRef(false);
@@ -225,8 +235,10 @@ function MemberErrorPart(props: {
     setWaitingOn(null);
     setFailure(null);
     try {
-      await onRetry(member.id);
-      setWaitingOn(latest.current);
+      const came = await onRetry(member.id);
+      // When the new value already came (the same error again, before the
+      // reply), the result is on the screen: do not wait for another value.
+      setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
       setFailure(firstChars(shortenHomePaths(toCoreError(reason).message), ERROR_TEXT_LIMIT));
     } finally {
