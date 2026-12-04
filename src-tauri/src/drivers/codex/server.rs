@@ -116,6 +116,20 @@ const MAX_LATE_TURNS: usize = 64;
 /// The most late turns of one member that wait for their end.
 const MAX_IGNORED_TURNS: usize = 16;
 
+/// The longest turn ID or item ID that the driver reads. Codex makes these
+/// IDs (UUIDs); a longer one is an error of the server, and its notification
+/// is skipped, so that no kept ID can be large.
+const MAX_ID_BYTES: usize = 1024;
+
+/// The notifications of a turn that started while its `turn/start` waits for
+/// its result: at most this many, of at most this much memory together.
+const MAX_EARLY_TURN_NOTES: usize = 256;
+const MAX_EARLY_TURN_BYTES: usize = 1024 * 1024;
+
+/// The most bytes that wait for the writer before the driver drops an error
+/// answer to a server request.
+const MAX_WRITER_BACKLOG: usize = 1024 * 1024;
+
 /// The memory of one JSON value in place: the `Value` itself.
 pub const VALUE_COST: usize = std::mem::size_of::<Value>();
 /// The memory of an object with keys: its first `BTreeMap` node. The same
@@ -127,8 +141,9 @@ pub const ENTRY_COST: usize = 96;
 
 /// The limits of the Codex driver. The defaults are for the app. Tests make
 /// them short. Each one is shorter than the limit of the supervisor around
-/// it (PR #132): `start` and `resume` end in `start_timeout` (the supervisor
-/// waits 60 s), `prompt` in `request_timeout` (30 s), and `shutdown` in
+/// it (PR #132): `create` and `start` (or `resume`) together end in
+/// `handshake_timeout + 1 s + start_timeout` (49 s; the supervisor waits
+/// 60 s for both), `prompt` in `request_timeout` (30 s), and `shutdown` in
 /// `3 × stop_grace + 0.5 s` (4 s).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexOptions {
@@ -140,6 +155,8 @@ pub struct CodexOptions {
     /// The limit of a whole `start` or `resume`: all of its requests and
     /// waits together.
     pub start_timeout: Duration,
+    /// The limit of the handshake (`initialize`) that `create` waits for.
+    pub handshake_timeout: Duration,
     /// The wait for an exit after stdin closes, and the wait of the graceful
     /// step of `ChildControl::stop`.
     pub stop_grace: Duration,
@@ -158,8 +175,9 @@ impl Default for CodexOptions {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(20),
-            thread_timeout: Duration::from_secs(40),
-            start_timeout: Duration::from_secs(50),
+            thread_timeout: Duration::from_secs(30),
+            start_timeout: Duration::from_secs(40),
+            handshake_timeout: Duration::from_secs(8),
             stop_grace: Duration::from_secs(1),
             credential_timeout: Duration::from_secs(10),
             max_line_bytes: MAX_LINE_BYTES,
@@ -365,9 +383,21 @@ impl EventQueue {
     }
 
     /// `prompt` started this turn: its `TurnStarted` and its `TurnCompleted`
-    /// always go in.
+    /// always go in. When the queue dropped its `TurnStarted` before (it came
+    /// before the result, over the budget), it goes in now, so that the turn
+    /// starts and ends one time.
     fn prompted(&self, turn: TurnId) {
-        Self::keep_turn(&mut self.lock(), turn);
+        let mut queue = self.lock();
+        if queue.dropped_turn.as_ref() == Some(&turn) {
+            queue.dropped_turn = None;
+            let started = DriverEvent::TurnStarted {
+                turn_id: turn.clone(),
+            };
+            let size = event_memory(&started);
+            Self::append(&mut queue, Forward::Event(started), size);
+            self.after_push(&queue);
+        }
+        Self::keep_turn(&mut queue, turn);
     }
 
     /// A thread has one turn at a time, so a few entries are sufficient.
@@ -418,7 +448,10 @@ impl EventQueue {
             self.after_push(&queue);
             return false;
         }
-        let first = !queue.overflow.active;
+        // The first event over the budget starts an episode and the
+        // interrupt of its turn. A turn that Codex started alone and that is
+        // dropped in an episode gets its interrupt too (`deliver`).
+        let mut interrupt = !queue.overflow.active;
         queue.overflow.active = true;
         match (class, event) {
             (Class::TextDelta, DriverEvent::TextDelta { text }) => {
@@ -427,22 +460,35 @@ impl EventQueue {
                 let hold_from = queue.hold_from;
                 let len = queue.items.len();
                 let joinable = hold_from.is_none_or(|start| len > start);
-                let joined = joinable
-                    && match queue.items.back_mut() {
+                // The charge is the growth of the capacity of the joined text:
+                // `reserve_exact` makes it known before the push.
+                let joined = if joinable {
+                    match queue.items.back_mut() {
                         Some((
                             Forward::Event(DriverEvent::TextDelta { text: last }),
                             last_size,
-                        )) if joined_bytes + text.len() <= cap => {
-                            last.push_str(&text);
-                            *last_size += text.len();
-                            true
+                        )) => {
+                            let grown = (last.len() + text.len()).saturating_sub(last.capacity());
+                            if joined_bytes + grown <= cap {
+                                let before = last.capacity();
+                                last.reserve_exact(text.len());
+                                let grown = last.capacity() - before;
+                                last.push_str(&text);
+                                *last_size += grown;
+                                Some(grown)
+                            } else {
+                                None
+                            }
                         }
-                        _ => false,
-                    };
-                if joined {
-                    queue.bytes += text.len();
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(grown) = joined {
+                    queue.bytes += grown;
                     queue.overflow.joined += 1;
-                    queue.overflow.joined_bytes += text.len();
+                    queue.overflow.joined_bytes += grown;
                     self.counters.note_queue(queue.bytes, queue.items.len());
                 } else {
                     queue.overflow.dropped += 1;
@@ -473,10 +519,11 @@ impl EventQueue {
             (Class::OtherTurn, DriverEvent::TurnStarted { turn_id }) => {
                 queue.dropped_turn = Some(turn_id);
                 queue.overflow.dropped += 1;
+                interrupt = true;
             }
             _ => queue.overflow.dropped += 1,
         }
-        first
+        interrupt
     }
 
     /// Ends an overflow episode: one counted marker, then the slots.
@@ -658,11 +705,13 @@ async fn forward(queue: Arc<EventQueue>, events: mpsc::Sender<DriverEvent>) {
     }
 }
 
+/// The memory of one queue entry, besides the heap of its event.
+const EVENT_ENTRY: usize = std::mem::size_of::<(DriverEvent, usize)>();
+
 /// The memory of one event in the queue: its entry and the heap of its
 /// texts and values, at their capacity.
 pub fn event_memory(event: &DriverEvent) -> usize {
-    const ENTRY: usize = std::mem::size_of::<(DriverEvent, usize)>();
-    ENTRY
+    EVENT_ENTRY
         + match event {
             DriverEvent::SessionReady { session_id, .. } => session_id.as_str().len(),
             DriverEvent::TurnStarted { turn_id } => turn_id.as_str().len(),
@@ -844,10 +893,17 @@ struct Member {
     /// dropped call). Until its result comes, or until this time, a new
     /// `turn/start` would steer that turn.
     late_until: Option<Instant>,
-    /// The Codex turns of such late results: they are not turns of the
-    /// parser. They get `turn/interrupt` at their `turn/started`, and their
-    /// events are dropped until their end. Each one stays until its time.
-    ignored: Vec<(String, Instant)>,
+    /// The Codex turns of such late `turn/start` calls: they are not turns
+    /// of the parser. They got `turn/interrupt`, and their events are dropped
+    /// until their end. For each one: until when it keeps the `TurnRunning`
+    /// guard (the request limit; Codex ends an interrupted turn at once), and
+    /// until when its events are dropped (the life of a late record).
+    ignored: Vec<Ignored>,
+    /// A turn of the thread that started while a `turn/start` waits for its
+    /// result. Its notifications wait here: the result decides if it is the
+    /// turn of `prompt` (they then go to the parser) or a late turn (they
+    /// are dropped, and the turn gets `turn/interrupt`).
+    early_turn: Option<EarlyTurn>,
     /// The Codex ID of the last turn that `turn/start` gave, for an interrupt
     /// of a turn that did not start.
     last_vendor_turn: Option<String>,
@@ -873,6 +929,7 @@ impl Member {
             turn_requested: false,
             late_until: None,
             ignored: Vec::new(),
+            early_turn: None,
             last_vendor_turn: None,
             overflow_interrupted: None,
             overflow_turn: None,
@@ -890,6 +947,7 @@ impl Member {
         self.turn_requested = false;
         self.late_until = None;
         self.ignored.clear();
+        self.early_turn = None;
         self.last_vendor_turn = None;
         self.overflow_interrupted = None;
         self.overflow_turn = None;
@@ -941,34 +999,57 @@ impl Member {
         if self.late_until.is_some_and(|until| now >= until) {
             self.late_until = None;
         }
-        self.ignored.retain(|(_, until)| now < *until);
+        self.ignored.retain(|ignored| now < ignored.drop_until);
         self.turn_requested
             || self.late_until.is_some()
-            || !self.ignored.is_empty()
+            || self.ignored.iter().any(|ignored| now < ignored.guard_until)
+            || self.early_turn.is_some()
             || self.parser.has_turn()
     }
 
     /// The Codex turn of a notification, when it is a late turn: its events
-    /// are not events of the parser.
+    /// are not events of the parser. Its end removes it.
     fn is_ignored(&mut self, method: &str, params: &Value) -> bool {
         if self.ignored.is_empty() {
             return false;
         }
-        let Some(vendor) = params.get("turnId").and_then(Value::as_str).or_else(|| {
-            params
-                .get("turn")
-                .and_then(|turn| turn.get("id"))
-                .and_then(Value::as_str)
-        }) else {
+        let Some(vendor) = turn_of(params) else {
             return false;
         };
-        let Some(index) = self.ignored.iter().position(|(turn, _)| turn == vendor) else {
+        let Some(index) = self
+            .ignored
+            .iter()
+            .position(|ignored| ignored.vendor == vendor)
+        else {
             return false;
         };
         if method == "turn/completed" {
             self.ignored.remove(index);
         }
         true
+    }
+
+    /// A late turn: its events are dropped until its end.
+    fn ignore(&mut self, vendor: String, limits: LateLimits) {
+        if self.ignored.iter().any(|ignored| ignored.vendor == vendor) {
+            return;
+        }
+        if self.ignored.len() >= MAX_IGNORED_TURNS {
+            self.ignored.remove(0);
+        }
+        let now = Instant::now();
+        self.ignored.push(Ignored {
+            vendor,
+            guard_until: now + limits.guard,
+            drop_until: now + limits.record,
+        });
+    }
+
+    /// A Codex turn that the driver knows: the active turn of the parser, or
+    /// the turn of the last `turn/start` result.
+    fn knows_turn(&self, vendor: &str) -> bool {
+        self.parser.active_vendor_turn() == Some(vendor)
+            || self.last_vendor_turn.as_deref() == Some(vendor)
     }
 
     /// The Codex turn of the thread that runs or waits for `turn/started`,
@@ -1079,11 +1160,93 @@ struct Pending {
 
 /// A `turn/start` whose call ended before its result: a time limit, or a
 /// dropped call. Its turn is not a turn of the parser: it gets
-/// `turn/interrupt` at its `turn/started`.
+/// `turn/interrupt`, in each order of its `turn/started` and its result.
 struct LateTurn {
     member: MemberKey,
     thread: SessionId,
     since: Instant,
+    /// The Codex turn that started on the thread after the call ended, or
+    /// that waited in `Member::early_turn`. It got `turn/interrupt`.
+    started: Option<String>,
+}
+
+/// A late turn of a member: see `Member::ignored`.
+struct Ignored {
+    vendor: String,
+    guard_until: Instant,
+    drop_until: Instant,
+}
+
+/// The two lives of a late `turn/start`: the `TurnRunning` guard of its
+/// member (the request limit), and its record, which knows the late turn
+/// when it starts (ten times the request limit: Codex under load can answer
+/// late).
+#[derive(Debug, Clone, Copy)]
+struct LateLimits {
+    guard: Duration,
+    record: Duration,
+}
+
+/// The notifications of a turn that started while a `turn/start` waits.
+struct EarlyTurn {
+    vendor: String,
+    notes: Vec<(String, Value)>,
+    bytes: usize,
+    ended: bool,
+}
+
+impl EarlyTurn {
+    /// Keeps one notification under the bound. `turn/started` and
+    /// `turn/completed` are always kept; the others are dropped over it.
+    fn keep(&mut self, method: &str, params: &Value) {
+        if method == "turn/completed" {
+            self.ended = true;
+        }
+        let size = value_memory(params);
+        let full =
+            self.notes.len() >= MAX_EARLY_TURN_NOTES || self.bytes + size > MAX_EARLY_TURN_BYTES;
+        if full && method != "turn/started" && method != "turn/completed" {
+            return;
+        }
+        self.bytes += size;
+        self.notes.push((method.to_owned(), params.clone()));
+    }
+}
+
+/// The Codex turn of a notification: `turnId`, or `turn.id`.
+fn turn_of(params: &Value) -> Option<&str> {
+    params.get("turnId").and_then(Value::as_str).or_else(|| {
+        params
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+    })
+}
+
+/// `true` when a turn ID or an item ID of the notification is longer than
+/// [`MAX_ID_BYTES`].
+fn has_long_id(params: &Value) -> bool {
+    let long = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.len() > MAX_ID_BYTES)
+    };
+    long(params.get("turnId"))
+        || long(params.get("itemId"))
+        || long(params.get("turn").and_then(|turn| turn.get("id")))
+        || long(params.get("item").and_then(|item| item.get("id")))
+}
+
+/// The Codex turn of a `turn/start` result, when its ID is not too long.
+fn result_turn(result: &Result<Value, RpcError>) -> Option<String> {
+    result
+        .as_ref()
+        .ok()?
+        .get("turn")?
+        .get("id")?
+        .as_str()
+        .filter(|id| id.len() <= MAX_ID_BYTES)
+        .map(str::to_owned)
 }
 
 /// One start status of a thread with no member yet.
@@ -1109,9 +1272,9 @@ struct State {
     /// The `turn/interrupt` requests to send after the lock is free.
     interrupts: Vec<(SessionId, String)>,
     /// The `turn/start` requests whose call ended before their result, by
-    /// request ID. Each one stays at most `late_limit`.
+    /// request ID. Each one stays at most the record life of `late`.
     late_turns: HashMap<u64, LateTurn>,
-    late_limit: Duration,
+    late: LateLimits,
     /// A start status of a bus came.
     bus_status: bool,
 }
@@ -1129,7 +1292,10 @@ impl State {
             orphans: Vec::new(),
             interrupts: Vec::new(),
             late_turns: HashMap::new(),
-            late_limit,
+            late: LateLimits {
+                guard: late_limit,
+                record: late_limit * 10,
+            },
             bus_status: false,
         }
     }
@@ -1142,52 +1308,121 @@ impl State {
 
     /// Keeps a `turn/start` whose call ended before its result. Its member
     /// keeps the `TurnRunning` guard until the result, or until the limit.
-    fn add_late_turn(&mut self, id: u64, member: MemberKey, thread: SessionId) {
+    ///
+    /// A turn that started while the call waited (in `early_turn`) is that
+    /// late turn: it gets `turn/interrupt` now, and its events are dropped.
+    fn add_late_turn(&mut self, id: u64, key: MemberKey, thread: SessionId) {
         let now = Instant::now();
-        let limit = self.late_limit;
+        let limits = self.late;
+        let mut started = None;
+        if let Some(member) = self.members.get_mut(&key) {
+            member.turn_requested = false;
+            member.late_until = Some(now + limits.guard);
+            if let Some(early) = member.early_turn.take()
+                && member.thread.as_ref() == Some(&thread)
+            {
+                if !early.ended {
+                    member.ignore(early.vendor.clone(), limits);
+                    self.interrupts.push((thread.clone(), early.vendor.clone()));
+                }
+                started = Some(early.vendor);
+            }
+        }
         self.late_turns
-            .retain(|_, late| now.duration_since(late.since) < limit);
+            .retain(|_, late| now.duration_since(late.since) < limits.record);
         if self.late_turns.len() >= MAX_LATE_TURNS {
             return;
-        }
-        if let Some(member) = self.members.get_mut(&member) {
-            member.turn_requested = false;
-            member.late_until = Some(now + limit);
         }
         self.late_turns.insert(
             id,
             LateTurn {
-                member,
+                member: key,
                 thread,
                 since: now,
+                started,
             },
         );
+    }
+
+    /// A `turn/started` of a thread with a late `turn/start` whose result did
+    /// not come: when no driver knows that turn, it is the late turn. It gets
+    /// `turn/interrupt` now. Returns `true` when the notification is of such
+    /// a turn.
+    fn late_started(&mut self, key: Option<MemberKey>, thread: &SessionId, vendor: &str) -> bool {
+        let limits = self.late;
+        let now = Instant::now();
+        let Some(late) = self.late_turns.values_mut().find(|late| {
+            late.thread == *thread
+                && late.started.is_none()
+                && now.duration_since(late.since) < limits.record
+        }) else {
+            return false;
+        };
+        if let Some(key) = key
+            && let Some(member) = self.members.get_mut(&key)
+        {
+            if member.knows_turn(vendor) {
+                return false;
+            }
+            member.ignore(vendor.to_owned(), limits);
+        }
+        late.started = Some(vendor.to_owned());
+        self.interrupts.push((thread.clone(), vendor.to_owned()));
+        true
+    }
+
+    /// Marks the open late record of a thread with the turn that ended
+    /// before the driver knew it. Returns `true` when a record was open.
+    fn claim_late(&mut self, thread: &SessionId, vendor: &str) -> bool {
+        let record = self.late.record;
+        let now = Instant::now();
+        match self.late_turns.values_mut().find(|late| {
+            late.thread == *thread
+                && late.started.is_none()
+                && now.duration_since(late.since) < record
+        }) {
+            Some(late) => {
+                late.started = Some(vendor.to_owned());
+                true
+            }
+            None => false,
+        }
     }
 
     /// The result of a late `turn/start`. Its turn is never a turn of the
     /// parser: it gets `turn/interrupt` at its `turn/started`, and the member
     /// drops its events.
+    ///
+    /// In each order: when its turn already started (it waited in
+    /// `early_turn`, or `late_started` saw it), it got its interrupt. Else the
+    /// turn gets `turn/interrupt` now (Codex refuses it before `turn/started`,
+    /// #10) and again at its `turn/started` (an orphan), and its events are
+    /// dropped until its end.
     fn late_result(&mut self, late: LateTurn, result: Result<Value, RpcError>) {
-        let vendor = result
-            .ok()
-            .and_then(|value| value.get("turn")?.get("id")?.as_str().map(str::to_owned));
-        let limit = self.late_limit;
+        let vendor = result_turn(&result);
+        let limits = self.late;
         if let Some(member) = self.members.get_mut(&late.member) {
             member.late_until = None;
-            if let Some(vendor) = &vendor
-                && member.thread.as_ref() == Some(&late.thread)
-            {
-                if member.ignored.len() >= MAX_IGNORED_TURNS {
-                    member.ignored.remove(0);
-                }
-                member
-                    .ignored
-                    .push((vendor.clone(), Instant::now() + limit));
+        }
+        let Some(vendor) = vendor else {
+            return;
+        };
+        if late.started.as_deref() == Some(vendor.as_str()) {
+            return;
+        }
+        if let Some(member) = self.members.get_mut(&late.member)
+            && member.thread.as_ref() == Some(&late.thread)
+        {
+            if member.parser.active_vendor_turn() == Some(vendor.as_str()) {
+                // The parser has it: its end reaches the parser and ends the
+                // turn for the supervisor too.
+                self.interrupts.push((late.thread, vendor));
+                return;
             }
+            member.ignore(vendor.clone(), limits);
         }
-        if let Some(vendor) = vendor {
-            self.add_orphan(late.thread, vendor);
-        }
+        self.interrupts.push((late.thread.clone(), vendor.clone()));
+        self.add_orphan(late.thread, vendor);
     }
 
     fn open_pending(&mut self, pending: Pending) -> u64 {
@@ -1266,13 +1501,7 @@ impl State {
         input: &InputId,
         result: Result<Value, RpcError>,
     ) -> Result<Answer, Failure> {
-        let vendor = result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("turn"))
-            .and_then(|turn| turn.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let vendor = result_turn(&result);
         let Some(member) = self.members.get_mut(&key) else {
             // The driver left while the request ran: interrupt the turn when
             // it starts.
@@ -1282,19 +1511,47 @@ impl State {
             return Err(Failure::Protocol("the driver is shut down".into()));
         };
         member.turn_requested = false;
-        match result {
+        let answer = match result {
             Err(error) => Err(Failure::Rpc(error)),
-            // A result that names a turn that already ended is an error.
-            Ok(value) => {
-                member.last_vendor_turn = vendor;
-                let turn = member
-                    .parser
-                    .on_turn_start_result(input, &value)
-                    .map_err(|error| Failure::Protocol(error.to_string()))?;
-                member.queue.prompted(turn.clone());
-                Ok(Answer::Turn(turn))
+            Ok(value) => match vendor {
+                None => Err(Failure::Protocol(
+                    "the turn/start result has no usable turn ID".into(),
+                )),
+                // A result that names a turn that already ended is an error.
+                Some(vendor) => {
+                    member.last_vendor_turn = Some(vendor);
+                    match member.parser.on_turn_start_result(input, &value) {
+                        Ok(turn) => {
+                            member.queue.prompted(turn.clone());
+                            Ok(Answer::Turn(turn))
+                        }
+                        Err(error) => Err(Failure::Protocol(error.to_string())),
+                    }
+                }
+            },
+        };
+        // A turn that started before this result. When the result names it,
+        // it is the turn of `prompt`: its notifications go to the parser in
+        // their order. Else, when a late `turn/start` of the thread has no
+        // result yet, it is that late turn: it gets `turn/interrupt`, and its
+        // notifications are dropped. Else Codex started it alone.
+        if let Some(early) = member.early_turn.take() {
+            let ours = member.last_vendor_turn.as_deref() == Some(early.vendor.as_str());
+            if !ours {
+                if early.ended {
+                    // It ended in the buffer: it needs no interrupt.
+                    if self.claim_late(&thread, &early.vendor) {
+                        return answer;
+                    }
+                } else if self.late_started(Some(key), &thread, &early.vendor) {
+                    return answer;
+                }
+            }
+            for (method, params) in early.notes {
+                self.route(key, &method, &params);
             }
         }
+        answer
     }
 
     fn add_orphan(&mut self, thread: SessionId, vendor: String) {
@@ -1314,6 +1571,13 @@ impl State {
 
     /// Routes one notification of a bound thread to its member.
     fn route(&mut self, key: MemberKey, method: &str, params: &Value) {
+        if has_long_id(params) {
+            tracing::debug!(
+                method = short(method),
+                "a Codex notification with a turn or item ID over the limit; it is skipped"
+            );
+            return;
+        }
         let Some(member) = self.members.get_mut(&key) else {
             return;
         };
@@ -1323,6 +1587,40 @@ impl State {
         if member.is_ignored(method, params) {
             return;
         }
+        // The notifications of a turn that waits for the `turn/start` result.
+        if let Some(early) = &mut member.early_turn
+            && turn_of(params) == Some(early.vendor.as_str())
+        {
+            early.keep(method, params);
+            return;
+        }
+        if method == "turn/started"
+            && let Some(vendor) = turn_of(params)
+            && !member.knows_turn(vendor)
+        {
+            // A turn starts while a `turn/start` waits: the result decides.
+            if member.turn_requested && member.early_turn.is_none() {
+                let mut early = EarlyTurn {
+                    vendor: vendor.to_owned(),
+                    notes: Vec::new(),
+                    bytes: 0,
+                    ended: false,
+                };
+                early.keep(method, params);
+                member.early_turn = Some(early);
+                return;
+            }
+            // A turn starts after a `turn/start` call ended with no result:
+            // it is the late turn.
+            if let Some(thread) = member.thread.clone()
+                && self.late_started(Some(key), &thread, vendor)
+            {
+                return;
+            }
+        }
+        let Some(member) = self.members.get_mut(&key) else {
+            return;
+        };
         let mut interrupts = Vec::new();
         match member.parser.on_notification(method, params) {
             Ok(events) => {
@@ -1398,6 +1696,8 @@ impl From<HandshakeFailure> for DriverError {
 struct Shared {
     state: Mutex<State>,
     writer: mpsc::UnboundedSender<WriterMessage>,
+    /// The bytes that wait for the writer.
+    backlog: Arc<AtomicUsize>,
     stop: watch::Sender<bool>,
     exited: watch::Sender<Option<ExitInfo>>,
     ready: watch::Sender<Option<Result<(), HandshakeFailure>>>,
@@ -1413,7 +1713,14 @@ impl Shared {
     }
 
     fn write(&self, line: String) -> bool {
-        self.writer.send(WriterMessage::Line(line)).is_ok()
+        let size = line.len();
+        self.backlog.fetch_add(size, Ordering::SeqCst);
+        if self.writer.send(WriterMessage::Line(line)).is_ok() {
+            true
+        } else {
+            self.backlog.fetch_sub(size, Ordering::SeqCst);
+            false
+        }
     }
 
     /// Sends one request and waits for its answer, at most `limit`. The outer
@@ -1440,16 +1747,40 @@ impl Shared {
             return Err(self.lock().exit_error());
         }
         tracing::debug!(method, id, "Codex request sent");
-        match tokio::time::timeout(limit, answer).await {
-            Ok(Ok(Ok(answer))) => Ok(Ok(answer)),
-            Ok(Ok(Err(Failure::Rpc(error)))) => Ok(Err(error)),
-            Ok(Ok(Err(Failure::Exited(code)))) => Err(DriverError::Exited { code }),
-            Ok(Ok(Err(Failure::Protocol(text)))) => Err(DriverError::Protocol(text)),
-            Ok(Err(_)) => Err(self.lock().exit_error()),
+        let mut answer = answer;
+        let received = match tokio::time::timeout(limit, &mut answer).await {
+            Ok(received) => received,
             Err(_) => {
-                tracing::debug!(method, id, "Codex request timed out");
-                Err(DriverError::Timeout(limit))
+                // At the limit, close the request under the state lock. When
+                // the reader took the answer first, use it: else a result at
+                // the limit would be lost (a turn with no caller).
+                let closed = {
+                    let mut state = self.lock();
+                    let pending = state.close_pending(id);
+                    if let Some(Pending {
+                        kind: PendingKind::Turn { member, thread, .. },
+                        ..
+                    }) = &pending
+                    {
+                        state.add_late_turn(id, *member, thread.clone());
+                    }
+                    pending.is_some()
+                };
+                match answer.try_recv() {
+                    Ok(received) if !closed => Ok(received),
+                    _ => {
+                        tracing::debug!(method, id, "Codex request timed out");
+                        return Err(DriverError::Timeout(limit));
+                    }
+                }
             }
+        };
+        match received {
+            Ok(Ok(answer)) => Ok(Ok(answer)),
+            Ok(Err(Failure::Rpc(error))) => Ok(Err(error)),
+            Ok(Err(Failure::Exited(code))) => Err(DriverError::Exited { code }),
+            Ok(Err(Failure::Protocol(text))) => Err(DriverError::Protocol(text)),
+            Err(_) => Err(self.lock().exit_error()),
         }
     }
 
@@ -1564,7 +1895,17 @@ impl Shared {
         };
         let mut state = self.lock();
         state.check_orphans(&thread, method, params);
-        match state.threads.get(&thread).copied() {
+        let bound = state.threads.get(&thread).copied();
+        // The driver of a late `turn/start` left: its turn gets
+        // `turn/interrupt` when it starts.
+        if bound.is_none()
+            && method == "turn/started"
+            && let Some(vendor) = turn_of(params)
+            && vendor.len() <= MAX_ID_BYTES
+        {
+            state.late_started(None, &thread, vendor);
+        }
+        match bound {
             Some(key) => state.route(key, method, params),
             // Only a start status can belong to the thread of an open
             // `thread/start`, and the check needs it.
@@ -1599,6 +1940,18 @@ impl Shared {
     fn on_server_request(&self, id: &Value, method: &str) {
         // The M1 settings cause no request: the approval policy is `never`,
         // and the bus entry approves the bus tools (#9, #12).
+        // The answer repeats the ID: none for a long ID, and none while the
+        // writer is behind (Codex does not read stdin), so that the answers
+        // cannot fill the memory.
+        if id.to_string().len() > MAX_ID_BYTES
+            || self.backlog.load(Ordering::SeqCst) > MAX_WRITER_BACKLOG
+        {
+            tracing::debug!(
+                method = short(method),
+                "Codex sent a request that gets no answer: a long ID or a full writer"
+            );
+            return;
+        }
         tracing::debug!(
             method = short(method),
             "Codex sent a request that M1 does not expect; it gets an error answer"
@@ -1688,9 +2041,11 @@ impl AppServer {
         } = spawner.spawn(spec).await?;
         let pid = control.pid();
         let (writer, lines) = mpsc::unbounded_channel();
+        let backlog = Arc::new(AtomicUsize::new(0));
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new(options.request_timeout)),
             writer,
+            backlog: Arc::clone(&backlog),
             stop: watch::Sender::new(false),
             exited: watch::Sender::new(None),
             ready: watch::Sender::new(None),
@@ -1698,7 +2053,7 @@ impl AppServer {
             tasks: tasks.clone(),
             options,
         });
-        let writer_task = tasks.spawn(write_stdin(stdin, lines));
+        let writer_task = tasks.spawn(write_stdin(stdin, lines, backlog));
         let stderr_task = tasks.spawn(drain_stderr(stderr));
         tasks.spawn(run_process(
             Arc::clone(&shared),
@@ -1731,7 +2086,7 @@ impl AppServer {
     pub(crate) async fn wait_ready(&self) -> DriverResult<()> {
         let mut ready = self.shared.ready.subscribe();
         // The handshake request has its own limit. This one only guards it.
-        let limit = self.shared.options.request_timeout + Duration::from_secs(1);
+        let limit = self.shared.options.handshake_timeout + Duration::from_secs(1);
         let result = match tokio::time::timeout(limit, ready.wait_for(Option::is_some)).await {
             Ok(Ok(value)) => value.clone(),
             Ok(Err(_)) => Some(Err(HandshakeFailure::Exited(None))),
@@ -1996,7 +2351,7 @@ fn plain(answer: Result<Answer, RpcError>) -> DriverResult<Result<Value, RpcErro
 /// Sends `initialize` and `initialized` one time for the process (#8).
 async fn handshake(shared: Arc<Shared>) {
     let params = protocol::initialize_params(CLIENT_NAME, env!("CARGO_PKG_VERSION"));
-    let limit = shared.options.request_timeout;
+    let limit = shared.options.handshake_timeout;
     let result = match shared
         .request(method::INITIALIZE, params, PendingKind::Call, limit)
         .await
@@ -2096,12 +2451,18 @@ async fn read_stdout(stdout: ChildStdout, shared: Arc<Shared>) {
     }
 }
 
-async fn write_stdin(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<WriterMessage>) {
+async fn write_stdin(
+    mut stdin: ChildStdin,
+    mut lines: mpsc::UnboundedReceiver<WriterMessage>,
+    backlog: Arc<AtomicUsize>,
+) {
     while let Some(message) = lines.recv().await {
         let WriterMessage::Line(line) = message else {
             break;
         };
-        if let Err(error) = write_line(&mut stdin, &line).await {
+        let written = write_line(&mut stdin, &line).await;
+        backlog.fetch_sub(line.len(), Ordering::SeqCst);
+        if let Err(error) = written {
             tracing::debug!(%error, "cannot write to the stdin of the Codex app-server");
             break;
         }
@@ -2656,6 +3017,166 @@ mod tests {
         assert!(open.is_empty(), "{open:?}");
     }
 
+    /// The charge of the queue is exact: `bytes` is the sum of the charge of
+    /// each item, and each charge is the `event_memory` of its event now
+    /// (also after a join). The byte budget binds text before the event
+    /// count: the real text in the queue stays under the budget and the
+    /// join cap.
+    #[test]
+    fn the_byte_budget_binds_text_and_each_charge_is_exact() {
+        let budget = 8 * 1024;
+        let queue = queue(budget, 100_000);
+        let check = |queue: &EventQueue| {
+            let state = queue.lock();
+            let mut sum = 0;
+            let mut text = 0;
+            for (item, size) in &state.items {
+                if let Forward::Event(event) = item {
+                    assert_eq!(*size, event_memory(event), "{event:?}");
+                    if let DriverEvent::TextDelta { text: delta } = event {
+                        text += delta.capacity();
+                    }
+                }
+                sum += size;
+            }
+            assert_eq!(state.bytes, sum + state.in_flight);
+            text
+        };
+        for index in 0..400 {
+            queue.push(delta(&format!("{index:03}-{}", "t".repeat(200))));
+            let text = check(&queue);
+            assert!(text <= budget + queue.join_cap(), "{text}");
+        }
+        assert!(queue.lock().overflow.joined > 0);
+        assert!(queue.lock().overflow.dropped > 0);
+        // A kept event ends the episode; the next text goes the same way.
+        queue.push(DriverEvent::Exited { code: None });
+        for _ in 0..100 {
+            queue.push(delta(&"u".repeat(300)));
+            check(&queue);
+        }
+    }
+
+    /// Round 3: a dropped Codex turn keeps its end out also after the queue
+    /// drained; the first `LoginNeeded` stays; no text joins across a hold;
+    /// a failed open ends its episode.
+    #[test]
+    fn the_slots_and_the_hold_keep_their_rules() {
+        // The end of a dropped Codex turn, after a drain.
+        let queue = queue(100_000, 1);
+        queue.push(delta("fill"));
+        let other = TurnId::from("other");
+        assert!(queue.push(DriverEvent::TurnStarted {
+            turn_id: other.clone()
+        }));
+        take(&queue);
+        queue.push(DriverEvent::TurnCompleted {
+            turn_id: other,
+            stop: StopReason::Completed,
+            inputs: Vec::new(),
+        });
+        assert!(take(&queue).is_empty());
+
+        // The first `LoginNeeded` of an episode stays.
+        let queue = queue_with(100_000, 1);
+        queue.push(delta("fill"));
+        for text in ["first login error", "second login error"] {
+            queue.push(DriverEvent::Error {
+                message: text.into(),
+                kind: ErrorKind::LoginNeeded,
+                recoverable: false,
+            });
+        }
+        queue.push(DriverEvent::Exited { code: None });
+        let got = take(&queue);
+        assert!(got.iter().any(|event| matches!(event, DriverEvent::Error { message, .. } if message == "first login error")));
+        assert!(!got.iter().any(|event| matches!(event, DriverEvent::Error { message, .. } if message == "second login error")));
+
+        // No join into a text that waits before the hold.
+        let queue = queue_with(100_000, 1);
+        queue.push(delta("before"));
+        queue.hold();
+        queue.push(delta("held"));
+        assert_eq!(take(&queue), [delta("before")]);
+
+        // A failed open ends its overflow episode: no marker later.
+        let queue = queue_with(100_000, 1);
+        queue.hold();
+        queue.push(delta("a"));
+        queue.push(delta("b"));
+        assert!(queue.lock().overflow.active);
+        queue.discard_held();
+        queue.push(DriverEvent::Exited { code: None });
+        assert_eq!(take(&queue), [DriverEvent::Exited { code: None }]);
+    }
+
+    fn queue_with(bytes: usize, events: usize) -> Arc<EventQueue> {
+        queue(bytes, events)
+    }
+
+    /// Round 3, P3-1 and P3-8: a turn whose `TurnStarted` was dropped over
+    /// the budget and then became the turn of `prompt` gets its start back;
+    /// a turn that Codex started alone and that is dropped in an open
+    /// episode asks for its interrupt.
+    #[test]
+    fn a_dropped_start_comes_back_for_prompt_and_a_dropped_codex_turn_asks_an_interrupt() {
+        let queue = queue(100_000, 1);
+        queue.push(delta("fill"));
+        let turn = TurnId::from("p");
+        assert!(queue.push(DriverEvent::TurnStarted {
+            turn_id: turn.clone()
+        }));
+        // In the same episode, another dropped Codex turn asks again.
+        assert!(queue.push(DriverEvent::TurnStarted {
+            turn_id: TurnId::from("q")
+        }));
+        queue.prompted(TurnId::from("q"));
+        queue.push(DriverEvent::TurnCompleted {
+            turn_id: TurnId::from("q"),
+            stop: StopReason::Completed,
+            inputs: Vec::new(),
+        });
+        let got = take(&queue);
+        let starts = got
+            .iter()
+            .filter(|event| matches!(event, DriverEvent::TurnStarted { turn_id } if turn_id.as_str() == "q"))
+            .count();
+        let ends = got
+            .iter()
+            .filter(|event| matches!(event, DriverEvent::TurnCompleted { turn_id, .. } if turn_id.as_str() == "q"))
+            .count();
+        assert_eq!((starts, ends), (1, 1), "{got:?}");
+    }
+
+    /// Round 3, P3-6 and P3-7: a notification with a long turn ID is
+    /// skipped; a server request gets no answer while the writer is behind.
+    #[test]
+    fn a_long_id_is_skipped_and_a_full_writer_gets_no_answer() {
+        let (shared, mut lines) = shared();
+        let (key, queue) = add(&shared);
+        shared
+            .lock()
+            .bind_thread(key, &SessionId::from("t"))
+            .unwrap();
+        let long = "x".repeat(MAX_ID_BYTES + 1);
+        shared.on_notification(
+            "turn/started",
+            &json!({ "threadId": "t", "turn": { "id": long } }),
+        );
+        assert!(!shared.lock().members[&key].parser.has_turn());
+        assert!(queue.lock().items.is_empty());
+        shared.on_server_request(&json!(1), "item/tool/requestUserInput");
+        assert!(matches!(lines.try_recv(), Ok(WriterMessage::Line(_))));
+        shared
+            .backlog
+            .store(MAX_WRITER_BACKLOG + 1, Ordering::SeqCst);
+        shared.on_server_request(&json!(2), "item/tool/requestUserInput");
+        assert!(lines.try_recv().is_err());
+        shared.backlog.store(0, Ordering::SeqCst);
+        shared.on_server_request(&json!("y".repeat(MAX_ID_BYTES)), "x");
+        assert!(lines.try_recv().is_err());
+    }
+
     #[test]
     fn a_start_status_names_only_other_servers() {
         let (mut member, _queue) = member();
@@ -2733,6 +3254,7 @@ mod tests {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new(Duration::from_secs(30))),
             writer,
+            backlog: Arc::new(AtomicUsize::new(0)),
             stop: watch::Sender::new(false),
             exited: watch::Sender::new(None),
             ready: watch::Sender::new(None),
@@ -2818,6 +3340,74 @@ mod tests {
         }
         assert!(begin.elapsed() < shared.options.request_timeout);
         assert_eq!(shared.lock().pending.len(), 0);
+    }
+
+    /// Round 3, P2-1: the driver of a late `turn/start` is gone. Its turn
+    /// gets `turn/interrupt` at its `turn/started`, before any result.
+    #[test]
+    fn a_late_turn_of_a_gone_driver_is_interrupted_when_it_starts() {
+        let (shared, mut lines) = shared();
+        let (key, _queue) = add(&shared);
+        let thread = SessionId::from("t");
+        shared.lock().bind_thread(key, &thread).unwrap();
+        {
+            let mut state = shared.lock();
+            state.add_late_turn(7, key, thread.clone());
+            state.members.remove(&key);
+            state.threads.remove(&thread);
+        }
+        shared.on_notification(
+            "turn/started",
+            &json!({ "threadId": "t", "turn": { "id": "late-1" } }),
+        );
+        shared.send_interrupts();
+        let Ok(WriterMessage::Line(line)) = lines.try_recv() else {
+            panic!("no interrupt");
+        };
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], TURN_INTERRUPT);
+        assert_eq!(request["params"]["turnId"], "late-1");
+    }
+
+    /// Round 3, P3-2: the reader takes the answer at the moment of the limit,
+    /// before the request closes it. The call uses that answer: it is not
+    /// lost.
+    #[test]
+    fn an_answer_at_the_limit_is_not_lost() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (shared, mut lines) = shared();
+            let call = {
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    shared
+                        .request(
+                            "x/y",
+                            json!({}),
+                            PendingKind::Call,
+                            Duration::from_millis(200),
+                        )
+                        .await
+                })
+            };
+            assert!(matches!(lines.recv().await, Some(WriterMessage::Line(_))));
+            {
+                // The limit passes while the reader holds the state.
+                let mut state = shared.lock();
+                std::thread::sleep(Duration::from_millis(400));
+                let pending = state.close_pending(0).unwrap();
+                let _ = pending.reply.send(Ok(Answer::Value(json!({ "ok": true }))));
+            }
+            let result = call.await.unwrap();
+            assert!(
+                matches!(&result, Ok(Ok(Answer::Value(value))) if value["ok"] == true),
+                "the answer was lost"
+            );
+        });
     }
 
     /// A resume binds its thread before the request, and the binding refuses

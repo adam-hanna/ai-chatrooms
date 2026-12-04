@@ -127,6 +127,10 @@ fn shapes() -> Vec<(&'static str, String)> {
         ("empty lists", join("[]", 100_000)),
         ("nested lists", join("[[1],[2]]", 30_000)),
         ("one wide object", wide),
+        (
+            "objects with one long key",
+            join(&format!("{{\"{}\":1}}", "k".repeat(1024)), 2000),
+        ),
         ("deep objects", deep),
         (
             "one long string",

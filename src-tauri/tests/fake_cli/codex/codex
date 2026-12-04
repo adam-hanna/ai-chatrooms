@@ -57,6 +57,9 @@
 #   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
 #   FAKE_CODEX_RUNAWAY   The text deltas of a `runaway` turn. Default: 2000.
 #   FAKE_CODEX_SILENT    A method that gets no answer.
+#   FAKE_CODEX_SILENT_ONCE  A method that gets no answer the first time.
+#   FAKE_CODEX_SLOW      The seconds before the late answers of `slow`,
+#                        `startfirst` and `startlate`. Default: 3.
 #
 # Each `thread/start` and `thread/resume` writes the bus URL to stderr, plain
 # and in the JSON form, as a Codex log line can.
@@ -68,10 +71,13 @@
 # runaway, then the fake exits with code 3), floodfail (the deltas of runaway,
 # then a fatal error ends the turn), bigtool (an MCP tool call with arguments
 # of about 16 MB in memory), bigdelta (one text delta of 1.5 MB), late
-# (`turn/started` comes
-# when the next line arrives), slow (the `turn/start` result comes after 3 s,
-# then the turn runs until an interrupt), pair (the turn waits) and pair2
-# (completes the two turns, with their events mixed).
+# (`turn/started` comes when the next line arrives), slow (the `turn/start`
+# result comes after FAKE_CODEX_SLOW, then `turn/started`), startfirst
+# (`turn/started` and a delta at once, the result after FAKE_CODEX_SLOW),
+# startlate (after FAKE_CODEX_SLOW, `turn/started` and a delta, then the
+# result), pair (the turn waits) and pair2 (completes the two turns, with
+# their events mixed). Each of slow, startfirst and startlate then runs until
+# an interrupt.
 
 set -u
 dir=${FAKE_CODEX_DIR:?FAKE_CODEX_DIR is not set}
@@ -119,6 +125,8 @@ provider=${FAKE_CODEX_PROVIDER:-openai}
 mcp=${FAKE_CODEX_MCP:-ok}
 silent=${FAKE_CODEX_SILENT:-}
 runaway=${FAKE_CODEX_RUNAWAY:-2000}
+slow_seconds=${FAKE_CODEX_SLOW:-3}
+silent_once=${FAKE_CODEX_SILENT_ONCE:-}
 count=0
 ghost_done=
 pair_thread=
@@ -355,9 +363,21 @@ turn_start() {
 	text=$(field "$line" text)
 	count=$((count + 1))
 	turn="turn-$$-$count"
-	if [ "${text%% *}" = slow ]; then
-		/bin/sleep 3
-	fi
+	case "${text%% *}" in
+	slow)
+		/bin/sleep "$slow_seconds"
+		;;
+	startfirst)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "EARLY"
+		/bin/sleep "$slow_seconds"
+		;;
+	startlate)
+		/bin/sleep "$slow_seconds"
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "EARLY"
+		;;
+	esac
 	send "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"inProgress\",\"error\":null}}}"
 	case "${text%% *}" in
 	tool)
@@ -385,6 +405,9 @@ turn_start() {
 		;;
 	slow)
 		started "$thread" "$turn"
+		keep_running "$thread" "$turn"
+		;;
+	startfirst | startlate)
 		keep_running "$thread" "$turn"
 		;;
 	late)
@@ -504,6 +527,10 @@ while IFS= read -r line; do
 		;;
 	esac
 	if [ -n "$silent" ] && [ "$method" = "$silent" ]; then
+		continue
+	fi
+	if [ -n "$silent_once" ] && [ "$method" = "$silent_once" ]; then
+		silent_once=
 		continue
 	fi
 	case "$method" in

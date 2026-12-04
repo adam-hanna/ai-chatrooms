@@ -1495,6 +1495,155 @@ async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
     harness.assert_clean().await;
 }
 
+/// Round 3, P2-1: a late turn in each order of its `turn/started` and its
+/// `turn/start` result, with a driver that stays and with a dropped driver.
+/// Each one gets `turn/interrupt`, its events never reach the supervisor,
+/// and `prompt` works again when it ended.
+#[tokio::test]
+async fn a_late_turn_in_each_order_is_interrupted_and_never_delivered() {
+    // `startfirst`: `turn/started` and a delta at once, the result after
+    // 3 s. `startlate`: after 3 s, `turn/started` and a delta, then the
+    // result. The limit of `prompt` is 1.5 s.
+    let short = CodexOptions {
+        request_timeout: Duration::from_millis(1500),
+        ..options()
+    };
+    for scenario in ["startfirst", "startlate"] {
+        // The driver stays.
+        let harness = Harness::with_options(&[], short.clone()).await;
+        let (mut driver, mut events, _) = started(&harness).await;
+        assert!(matches!(
+            driver.prompt(input(scenario)).await,
+            Err(DriverError::Timeout(_))
+        ));
+        harness.wait_interrupted(1).await;
+        let deadline = Instant::now() + LIMIT;
+        let (late_input, turn_id) = loop {
+            let next_input = input("hello");
+            let id = next_input.id.clone();
+            match driver.prompt(next_input).await {
+                Ok(turn_id) => break (id, turn_id),
+                Err(DriverError::TurnRunning) => {
+                    assert!(Instant::now() < deadline, "{scenario}: TurnRunning stays");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("{scenario}: {error:?}"),
+            }
+        };
+        let got = until(&mut events, is_completed).await;
+        for event in &got {
+            match event {
+                DriverEvent::TurnStarted { turn_id: started } => {
+                    assert_eq!(*started, turn_id, "{scenario}: a late TurnStarted");
+                }
+                DriverEvent::TextDelta { text } => {
+                    assert!(!text.contains("EARLY"), "{scenario}: a late delta");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            completed_of(&got),
+            (turn_id, StopReason::Completed, vec![late_input])
+        );
+        driver.shutdown().await.unwrap();
+        harness.assert_clean().await;
+
+        // The supervisor drops the call, then the driver.
+        let harness = Harness::with_options(&[], short.clone()).await;
+        let (mut keeper, _keeper_events, _) = started(&harness).await;
+        let (mut driver, _events, _) = started(&harness).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), driver.prompt(input(scenario)))
+                .await
+                .is_err()
+        );
+        drop(driver);
+        harness.wait_interrupted(1).await;
+        keeper.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
+}
+
+/// Round 3, P2-2: the guard of `TurnRunning` ends when the late turn ends,
+/// not only at the limit of its record.
+#[tokio::test]
+async fn the_guard_of_a_late_turn_ends_with_the_turn() {
+    // The late result comes 4 s after the request, 2 s after the limit of
+    // `prompt`. Its turn is interrupted at once; a guard that waited for its
+    // limit would hold 2 s more.
+    let short = CodexOptions {
+        request_timeout: Duration::from_secs(2),
+        ..options()
+    };
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "4")], short).await;
+    let (mut driver, _events, _) = started(&harness).await;
+    assert!(matches!(
+        driver.prompt(input("slow")).await,
+        Err(DriverError::Timeout(_))
+    ));
+    harness.wait_interrupted(1).await;
+    let after = Instant::now();
+    loop {
+        match driver.prompt(input("hello")).await {
+            Ok(_) => break,
+            Err(DriverError::TurnRunning) => {
+                assert!(
+                    after.elapsed() < Duration::from_millis(1500),
+                    "the guard waited for its limit"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// Round 3, P2-2 and P3-4: a `start` or `resume` ends at `start_timeout`,
+/// also when one request has a longer limit, and the thread is closed: a new
+/// driver resumes the same thread on the same process.
+#[tokio::test]
+async fn a_resume_ends_at_its_start_limit_and_closes_its_thread() {
+    let limits = CodexOptions {
+        request_timeout: Duration::from_secs(10),
+        thread_timeout: Duration::from_secs(10),
+        start_timeout: Duration::from_millis(1500),
+        ..options()
+    };
+    let harness =
+        Harness::with_options(&[("FAKE_CODEX_SILENT_ONCE", "thread/resume")], limits).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let thread = SessionId::from("thread-x");
+    let (mut a, mut a_events) = harness.driver().await;
+    let begin = Instant::now();
+    let error = a.resume(&harness.config(), &thread).await.unwrap_err();
+    assert!(
+        matches!(error, DriverError::Timeout(limit) if limit == Duration::from_millis(1500)),
+        "{error:?}"
+    );
+    assert!(
+        begin.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        begin.elapsed()
+    );
+    assert!(a_events.try_recv().is_err());
+    // The thread is free: another member resumes it.
+    let (mut b, mut b_events) = harness.driver().await;
+    b.resume(&harness.config(), &thread).await.unwrap();
+    assert!(matches!(
+        next(&mut b_events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    // The first driver stays usable.
+    a.start(&harness.config()).await.unwrap();
+    for driver in [&mut a, &mut b, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
 /// P2-4 of round 2: over the budget, a process exit and a fatal error still
 /// end the turn: `TurnCompleted`, then `Exited`, are never dropped.
 #[tokio::test]
