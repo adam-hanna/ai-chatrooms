@@ -456,6 +456,14 @@ impl ProcessLog {
 
 `rooms.next_seq` is read and incremented in the transaction that inserts the message. A failed transaction leaves it as it was. This, with the one hub task, gives a `seq` with no gaps.
 
+Rules of the store methods that the signatures do not show:
+
+- **Errors.** A unique constraint gives `Conflict`, and a foreign key gives `NotFound`. Each text names the true cause. `create_room` refuses a member whose `room_id` is not the ID of the room with `Conflict`, and writes nothing. `append_message` refuses a sender or a recipient that is not a member of the room with `NotFound`.
+- **Only the rows that the call changes.** `claim_deliveries` returns only the deliveries that it set to `in_turn`. A second claim with the same input ID does not return the deliveries of the first claim again. `finish_inputs` changes only deliveries of the member in `in_turn`, so a second call for the same inputs, also a second `Done` with another turn ID, changes nothing and returns nothing.
+- **The first end stays.** `end_turn`, `end_session` and `ProcessLog::record_ended` change nothing on a row that already ended, and return `Ok`. A turn thus keeps the state and the usage of its first end, and `close_open_turns` does not touch it.
+- **Transactions.** Each write transaction starts with `BEGIN IMMEDIATE`, so a transaction that reads first cannot fail with `SQLITE_BUSY_SNAPSHOT` at its first write, also when a second process opens the file.
+- **Query plans.** `pending_counts` runs for each post, so it starts from the members of the room and reads only their `pending` deliveries through `deliveries_by_recipient`. A test checks its plan. `claim_deliveries`, `finish_inputs` and `in_turn_deliveries` use `deliveries_by_recipient`. `messages`, `deliveries` and `failed_deliveries` use the primary keys. `turns_of` and `turn_events` are reads for tests: `turns_of` scans `turns`. Add an index on `turns(member_id)` with a migration when the UI reads turns.
+
 ## 4. Actors and channels
 
 ```
