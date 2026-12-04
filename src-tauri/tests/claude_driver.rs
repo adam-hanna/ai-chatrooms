@@ -912,11 +912,14 @@ async fn a_slow_answer_inside_the_limit_works_and_stderr_noise_does_not_block() 
 
 /// A CLI that never answers: the wait has a limit. The limit is short and
 /// real: the process layer writes its record to SQLite at a spawn, and a
-/// paused clock would end the waits of the database pool.
+/// paused clock would end the waits of the database pool. The test checks
+/// the step that timed out (#140).
 #[tokio::test]
 async fn a_silent_cli_gives_timeout_and_is_stopped() {
+    // Long enough for the `initialize` reply of the fake on a loaded
+    // machine, so that `silent_mcp` waits at `mcp_status`.
     let limits = Limits {
-        control: Duration::from_millis(500),
+        control: Duration::from_secs(2),
         ..Limits::default()
     };
     for scenario in ["silent_init", "silent_mcp"] {
@@ -933,6 +936,13 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
             matches!(error, DriverError::Timeout(_)),
             "{scenario}: {error:?}"
         );
+        // The time limit is the one of the silent step (#140): `silent_mcp`
+        // answered `initialize` and the driver sent `mcp_status`.
+        let asked_mcp = rig
+            .stdin_lines()
+            .iter()
+            .any(|line| line.contains(r#""subtype":"mcp_status""#));
+        assert_eq!(asked_mcp, scenario == "silent_mcp", "{scenario}");
         assert!(rig.manager.live_children().is_empty(), "{scenario}");
         assert!(rig.launch_dirs().is_empty(), "{scenario}");
         assert_quiet(&mut events).await;
@@ -1472,6 +1482,13 @@ async fn a_system_init_with_another_session_or_server_fails_the_turn() {
     for (scenario, text) in [
         ("init_other_session", "session ID"),
         ("init_other_server", "MCP server other than the bus"),
+        // #140: fail closed when the bus is missing, and when the turn has
+        // no readable `system/init`.
+        ("init_no_bus", "bus MCP server is not"),
+        ("init_unreadable", "no readable `system/init`"),
+        // Review round 1 of PR #143, P1-1: the bus and an entry that cannot
+        // be read.
+        ("init_unreadable_server", "cannot be read"),
     ] {
         let rig = Rig::new().await;
         let (mut driver, mut events, _id) = started(&rig, scenario).await;
@@ -1485,11 +1502,16 @@ async fn a_system_init_with_another_session_or_server_fails_the_turn() {
             )),
             "{scenario}: {got:?}"
         );
-        assert!(
-            got.iter()
-                .any(|e| matches!(e, DriverEvent::TurnCompleted { .. })),
-            "{scenario}: {got:?}"
-        );
+        // The turn of a failed check ends `Failed`, never `Completed`
+        // (review round 1 of PR #143, P2-3).
+        let ends: Vec<StopReason> = got
+            .iter()
+            .filter_map(|e| match e {
+                DriverEvent::TurnCompleted { stop, .. } => Some(*stop),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [StopReason::Failed], "{scenario}: {got:?}");
         assert_gone(child).await;
         driver.shutdown().await.unwrap();
     }
