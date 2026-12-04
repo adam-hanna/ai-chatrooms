@@ -11,8 +11,11 @@
 //! feature.
 //!
 //! Rule 5 of `tests/architecture.rs` permits `probe_login_shell` in this file
-//! only. Each probe here runs with a recording stand-in `SHELL`, so a broken
-//! guard starts the stand-in, never a real shell.
+//! only. The one probe here runs only in a child process that the parent test
+//! starts with a recording stand-in `SHELL` and a throwaway `HOME`, `ZDOTDIR`
+//! and `XDG_CONFIG_HOME` in a temporary directory that it made. The inner test
+//! checks this before the probe, and runs no probe in a direct run or with
+//! `--include-ignored`, so a broken guard can start only the stand-in.
 
 use std::path::Path;
 use std::process::Command;
@@ -31,11 +34,25 @@ fn an_integration_test_is_a_test_build() {
     assert!(probe::refused_by_this_build());
 }
 
+/// The variable that gives the child the directory that the parent made.
+const CHILD_DIR_VAR: &str = "AICHATROOMS_GUARD_TEST_DIR";
+
+/// The file that the parent writes in that directory.
+const PARENT_MARK: &str = "parent-of-the-guard-test";
+
+/// The stand-in shell in that directory.
+const STAND_IN: &str = "recording-shell";
+
+/// The throwaway home in that directory.
+const HOME_DIR: &str = "home";
+
 #[test]
 fn an_integration_test_gets_disabled_with_no_guard_variable() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("started");
-    let shell = dir.path().join("recording-shell");
+    let shell = dir.path().join(STAND_IN);
+    let home = dir.path().join(HOME_DIR);
+    std::fs::create_dir(&home).unwrap();
     std::fs::write(
         &shell,
         format!("#!/bin/sh\necho started >> '{}'\n", record.display()),
@@ -47,13 +64,21 @@ fn an_integration_test_gets_disabled_with_no_guard_variable() {
         .status()
         .unwrap();
     assert!(status.success());
+    std::fs::write(dir.path().join(PARENT_MARK), "").unwrap();
 
     // The child runs the inner test of this binary with no guard variable,
-    // the stand-in as `SHELL`, and the real `HOME` of the test process.
+    // the stand-in as `SHELL`, and a throwaway home, so that a broken guard
+    // can start only the stand-in, with no file of the user.
     let output = Command::new(std::env::current_exe().unwrap())
         .args([INNER, "--exact", "--ignored", "--nocapture"])
         .env_remove(GUARD_VAR)
+        .env_remove("ENV")
+        .env_remove("BASH_ENV")
+        .env(CHILD_DIR_VAR, dir.path())
         .env("SHELL", &shell)
+        .env("HOME", &home)
+        .env("ZDOTDIR", &home)
+        .env("XDG_CONFIG_HOME", &home)
         .output()
         .unwrap();
     let text = format!(
@@ -66,19 +91,50 @@ fn an_integration_test_gets_disabled_with_no_guard_variable() {
         text.contains("1 passed"),
         "the inner test did not run: {text}"
     );
+    assert!(text.contains("the probe gave Disabled"), "{text}");
     assert!(
         !Path::new(&record).exists(),
         "the probe started the stand-in shell"
     );
 }
 
-/// Runs only as the child of `an_integration_test_gets_disabled_with_no_guard_variable`.
+/// The directory of the parent, when this process is the child of
+/// `an_integration_test_gets_disabled_with_no_guard_variable` and its
+/// environment holds only the throwaway values of the parent. `None` in
+/// each other run (a direct run, `--include-ignored`).
+fn parent_dir() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR_VAR)?);
+    let temp = std::env::temp_dir().canonicalize().ok()?;
+    let canonical = dir.canonicalize().ok()?;
+    let home = dir.join(HOME_DIR);
+    let is =
+        |name: &str, value: &Path| std::env::var_os(name).as_deref() == Some(value.as_os_str());
+    let ok = canonical.starts_with(&temp)
+        && dir.join(PARENT_MARK).is_file()
+        && is("SHELL", &dir.join(STAND_IN))
+        && is("HOME", &home)
+        && is("ZDOTDIR", &home)
+        && is("XDG_CONFIG_HOME", &home)
+        && std::env::var_os("ENV").is_none()
+        && std::env::var_os("BASH_ENV").is_none()
+        && std::env::var_os(GUARD_VAR).is_none();
+    ok.then_some(dir)
+}
+
+/// Runs the probe only as the child of
+/// `an_integration_test_gets_disabled_with_no_guard_variable`. In each other
+/// run it starts no process and passes, so that a direct run or
+/// `--include-ignored` can never run the shell of the user.
 #[tokio::test]
 #[ignore = "the child of an_integration_test_gets_disabled_with_no_guard_variable"]
 async fn inner_probe_with_no_guard_variable() {
-    assert_eq!(std::env::var_os(GUARD_VAR), None);
+    if parent_dir().is_none() {
+        println!("not the child of the guard test: no probe runs");
+        return;
+    }
     let result = ai_chatrooms::cli_env::probe_login_shell(Duration::from_secs(5)).await;
     assert_eq!(result.unwrap_err(), ProbeError::Disabled);
+    println!("the probe gave Disabled");
 }
 
 /// The features of the crate in a resolve of `cargo tree` with these edges.

@@ -21,7 +21,11 @@ harness = false
 # (docs/design.md, section 6). Only the self dev-dependency below turns it on,
 # so each test kind gets it (unit, integration, doctest, also a direct
 # `cargo test` or an IDE runner), and `cargo run`, `cargo build`, `tauri dev`
-# and the bundle do not (issue #139).
+# and the bundle do not (issue #139). After `cargo test`, the file
+# `target/debug/ai-chatrooms` is the build with the feature (Cargo copies the
+# binary of the tests there): a direct start of it has the probe refused.
+# `cargo run` and `tauri dev` build it again. A crate that depends on this one
+# does not get the feature in its tests.
 no-login-shell = []
 
 [build-dependencies]

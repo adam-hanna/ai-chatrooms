@@ -150,16 +150,31 @@ pub fn refused_by_this_build() -> bool {
 /// shell both a `HOME` and a `ZDOTDIR` of its own (a missing or empty one is
 /// enough to refuse) would run the rc files of the user (zsh reads an
 /// inherited `ZDOTDIR` also with another `HOME`).
-fn refuses(test_build: bool, variable: Option<&std::ffi::OsStr>, options: &ProbeOptions) -> bool {
+///
+/// "Of its own" means given in `shell_env`, not empty, and not the value that
+/// the test process inherited (`inherited`, from the environment of the
+/// process: a test that passes on the real `HOME` or `ZDOTDIR` is refused).
+fn refuses(
+    test_build: bool,
+    variable: Option<&std::ffi::OsStr>,
+    options: &ProbeOptions,
+    inherited: &dyn Fn(&str) -> Option<OsString>,
+) -> bool {
     let off = test_build || variable.is_some_and(|value| value == "1");
     let own = |wanted: &str| {
-        options
-            .shell_env
-            .iter()
-            .any(|(name, value)| name == wanted && !value.is_empty())
+        options.shell_env.iter().any(|(name, value)| {
+            name == wanted
+                && !value.is_empty()
+                && inherited(wanted).as_deref() != Some(value.as_os_str())
+                && inherited("HOME").as_deref() != Some(value.as_os_str())
+        })
     };
     off && !(own("HOME") && own("ZDOTDIR"))
 }
+
+/// The variables that an interactive `sh` or `bash` reads as an rc file. A
+/// test build removes them from the probe shell unless the options give them.
+const RC_FILE_VARIABLES: &[&str] = &["ENV", "BASH_ENV"];
 
 /// Facts about one run for the log line of a failure. They hold no value of
 /// the environment.
@@ -188,6 +203,7 @@ async fn run_probe(
         refused_by_this_build(),
         std::env::var_os(NO_LOGIN_SHELL_VAR).as_deref(),
         options,
+        &|name| std::env::var_os(name),
     ) {
         return Err(ProbeError::Disabled);
     }
@@ -213,6 +229,11 @@ async fn run_probe(
         .stdout(Stdio::piped())
         // stderr can hold values, for example with `set -x`. Discard it.
         .stderr(Stdio::null());
+    if refused_by_this_build() {
+        for name in RC_FILE_VARIABLES {
+            launcher.env_remove(name);
+        }
+    }
     for (name, value) in &options.shell_env {
         launcher.env(name, value);
     }
@@ -340,6 +361,11 @@ impl Launcher {
         value: impl AsRef<std::ffi::OsStr>,
     ) -> &mut Self {
         self.command.env(name, value);
+        self
+    }
+
+    pub(super) fn env_remove(&mut self, name: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.command.env_remove(name);
         self
     }
 
@@ -1331,18 +1357,33 @@ pub(crate) mod tests {
         ];
         let on = Some(std::ffi::OsStr::new("1"));
         let other = Some(std::ffi::OsStr::new("0"));
+        let none = |_: &str| None;
         // The app: no test build, no variable. Each probe runs.
         for options in &shared {
-            assert!(!refuses(false, None, options));
-            assert!(!refuses(false, other, options));
+            assert!(!refuses(false, None, options, &none));
+            assert!(!refuses(false, other, options, &none));
         }
         // A test build or the variable: only a probe with its own HOME and
         // ZDOTDIR runs.
         for (test_build, variable) in [(true, None), (false, on), (true, on)] {
             for options in &shared {
-                assert!(refuses(test_build, variable, options), "{options:?}");
+                assert!(refuses(test_build, variable, options, &none), "{options:?}");
             }
-            assert!(!refuses(test_build, variable, &isolated));
+            assert!(!refuses(test_build, variable, &isolated, &none));
+        }
+        // A HOME or a ZDOTDIR that is the inherited one (the real one of the
+        // user) is not of its own.
+        let given = home.path().as_os_str().to_owned();
+        for inherited_name in ["HOME", "ZDOTDIR"] {
+            let inherited = |name: &str| (name == inherited_name).then(|| given.clone());
+            assert!(
+                refuses(true, None, &isolated, &inherited),
+                "{inherited_name}"
+            );
+            assert!(
+                !refuses(false, None, &isolated, &inherited),
+                "{inherited_name}"
+            );
         }
     }
 

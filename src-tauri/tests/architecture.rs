@@ -149,6 +149,12 @@ fn src_dir() -> PathBuf {
 
 /// Each `.rs` file under `dir`, with its path relative to `src/` (with `/`).
 fn rust_files(dir: &Path) -> Vec<(String, String)> {
+    rust_files_under(dir, &src_dir())
+}
+
+/// Each `.rs` file under `dir` and its subdirectories, with its path relative
+/// to `base` (with `/`).
+fn rust_files_under(dir: &Path, base: &Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -158,7 +164,7 @@ fn rust_files(dir: &Path) -> Vec<(String, String)> {
                 stack.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let relative = path
-                    .strip_prefix(src_dir())
+                    .strip_prefix(base)
                     .unwrap()
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -1057,7 +1063,9 @@ fn login_shell_word_permitted(file: &str, word: &str, code: &str, at: usize) -> 
         ("cli_env/mod.rs", "from_app_env") => {
             defined_at(code, at) || in_body_of(code, "login_shell", at)
         }
-        ("cli_env/mod.rs", "probe_login_shell") => in_use_line(code, at),
+        ("cli_env/mod.rs", "probe_login_shell") => {
+            in_use_line(code, at) && !RENAMED.is_match(&code[at..])
+        }
         ("cli_env/probe.rs", "probe_login_shell") => defined_at(code, at),
         ("cli_env/probe.rs", "from_app_env") => in_body_of(code, "probe_login_shell", at),
         _ => false,
@@ -1095,6 +1103,55 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
     // Only the library has doctests.
     if !file.starts_with("tests/") {
         hits.extend(doc_test_uses(source));
+        if !file.starts_with(SEAM_DIR) {
+            hits.extend(text_uses(source, &code));
+        }
+    }
+    hits
+}
+
+/// A `doc` attribute whose text comes from another file.
+static DOC_INCLUDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bdoc\s*=\s*include_str\s*!").unwrap());
+
+/// Rule 5 in the text of `src/` outside `cli_env/`: each word of the login
+/// shell in a comment, a doc comment of any form or a string literal is a
+/// hit, and so is a `doc` attribute that includes a file. Outside `cli_env/`
+/// no prose needs these words, so this part is complete for each doctest
+/// form there. In `cli_env/` the doctest part of rule 5 is best effort; the
+/// feature `no-login-shell` is the guard of each doctest.
+fn text_uses(source: &str, code: &str) -> Vec<String> {
+    // The lexer keeps each character position: a comment or a literal is
+    // white space in `code`.
+    let text: String = source
+        .chars()
+        .zip(code.chars().chain(std::iter::repeat(' ')))
+        .map(|(original, lexed)| {
+            if lexed == ' ' && !original.is_whitespace() {
+                original
+            } else if original == '\n' {
+                '\n'
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut hits: Vec<String> = LOGIN_SHELL_ENTRY
+        .find_iter(&text)
+        .chain(LOGIN_SHELL_PROBE.find_iter(&text))
+        .map(|hit| {
+            format!(
+                "line {} (text): {}",
+                line_at(&text, hit.start()),
+                hit.as_str()
+            )
+        })
+        .collect();
+    for hit in DOC_INCLUDE.find_iter(code) {
+        hits.push(format!(
+            "line {} (text): doc = include_str!",
+            line_at(code, hit.start())
+        ));
     }
     hits
 }
@@ -1228,31 +1285,8 @@ fn doc_test_uses(source: &str) -> Vec<String> {
 /// Each `.rs` file of `tests/` and of its subdirectories (for example a
 /// helper module in `tests/common/`), as `tests/<path>`.
 fn integration_test_files() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut files = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let relative = path
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .components()
-                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                files.push((
-                    format!("tests/{relative}"),
-                    fs::read_to_string(&path).unwrap(),
-                ));
-            }
-        }
-    }
-    files.sort();
-    files
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    rust_files_under(&manifest.join("tests"), manifest)
 }
 
 #[test]
@@ -1333,10 +1367,12 @@ fn the_login_shell_check_permits_the_entry_point_and_the_definitions_only() {
         login_shell_uses("tests/ipc.rs", probe),
         ["line 1: LoginShell", "line 1: ProbeOptions"]
     );
-    // Comments, strings and longer names are not hits.
+    // In `cli_env/`, comments, strings and longer names are not hits in
+    // code (outside `cli_env/` the text of `src/` is checked too).
     let quiet =
         "// ProviderOptions::login_shell()\nlet s = \"from_app_env\";\nlet a_login_shell_x = 1;\n";
-    assert!(login_shell_uses("state.rs", quiet).is_empty());
+    assert!(login_shell_uses("cli_env/service.rs", quiet).is_empty());
+    assert!(login_shell_uses("tests/x.rs", quiet).is_empty());
 }
 
 #[test]
@@ -1416,10 +1452,6 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
     // (c) A doctest.
     let doc = "/// Example:\n///\n/// ```\n/// let o = ProviderOptions::login_shell();\n/// ```\n///\n/// The text `login_shell` out of a block is prose.\npub fn f() {}\n";
     assert_eq!(
-        login_shell_uses("hub/mod.rs", doc),
-        ["line 4 (doctest): login_shell"]
-    );
-    assert_eq!(
         login_shell_uses("cli_env/mod.rs", doc),
         ["line 4 (doctest): login_shell"]
     );
@@ -1428,11 +1460,17 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_4() {
 #[test]
 fn the_login_shell_check_closes_the_gaps_of_review_round_5() {
     // (a) A helper module in a subdirectory of `tests/` is scanned.
-    let files = integration_test_files();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("tests/common")).unwrap();
+    std::fs::write(root.path().join("tests/top.rs"), "").unwrap();
+    std::fs::write(root.path().join("tests/common/mod.rs"), "x").unwrap();
+    let found = rust_files_under(&root.path().join("tests"), root.path());
+    let names: Vec<&str> = found.iter().map(|(file, _)| file.as_str()).collect();
+    assert_eq!(names, ["tests/common/mod.rs", "tests/top.rs"]);
     assert!(
-        files
+        integration_test_files()
             .iter()
-            .any(|(file, _)| file == "tests/no_login_shell.rs"),
+            .any(|(file, _)| file == GUARD_TEST_FILE),
         "the scan reads tests/"
     );
     let helper = "pub fn app() -> ProviderOptions { ProviderOptions::login_shell() }\n";
@@ -1484,9 +1522,10 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_5() {
             1,
         ),
     ];
+    // In `cli_env/`, the best-effort scan of code blocks finds each form.
     for (form, source, line) in forms {
         assert_eq!(
-            login_shell_uses("hub/mod.rs", source),
+            login_shell_uses("cli_env/build.rs", source),
             [format!("line {line} (doctest): login_shell")],
             "{form}"
         );
@@ -1507,5 +1546,59 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_5() {
     assert_eq!(
         login_shell_uses("tests/other.rs", guard),
         ["line 2: probe_login_shell"]
+    );
+}
+
+#[test]
+fn the_login_shell_check_closes_the_gaps_of_review_round_1_of_pr_142() {
+    // The exception of the guard test is only `probe_login_shell`.
+    let wide = "fn t() {\n    let o = ProviderOptions::login_shell();\n    let p = ProbeOptions::from_app_env(LIMIT);\n}\n";
+    assert_eq!(
+        login_shell_uses(GUARD_TEST_FILE, wide),
+        [
+            "line 2: login_shell",
+            "line 3: from_app_env",
+            "line 3: ProbeOptions"
+        ]
+    );
+    // A rename of an entry word in the re-export of `cli_env/mod.rs`.
+    let renamed = "pub use probe::{probe_login_shell as quiet_probe, probe_login_shell_with};\n";
+    assert_eq!(
+        login_shell_uses("cli_env/mod.rs", renamed),
+        ["line 1: probe_login_shell"]
+    );
+    // Outside `cli_env/`, each word in any comment or string of `src/` is a
+    // hit, whatever the doctest form (the forms of review round 1).
+    let forms = [
+        "#[doc = r\"```\nlet o = ProviderOptions::login_shell();\n```\"]\npub fn f() {}\n",
+        "#[cfg_attr(all(), doc = \"```\\nProviderOptions::login_shell();\\n```\")]\npub fn f() {}\n",
+        "# [doc = \"login_shell\"]\npub fn f() {}\n",
+        "/** a /* nested */ login_shell */\npub fn f() {}\n",
+        "/// # Examples\n///     let o = ProviderOptions::login_shell();\npub fn f() {}\n",
+        "// login_shell in a plain comment\n",
+    ];
+    for form in forms {
+        let hits = login_shell_uses("hub/mod.rs", form);
+        assert!(
+            hits.iter().any(|hit| hit.contains("(text): login_shell")),
+            "{form}: {hits:?}"
+        );
+    }
+    let include = "#[doc = include_str!(\"x.md\")]\npub fn f() {}\n";
+    assert_eq!(
+        login_shell_uses("hub/mod.rs", include),
+        ["line 1 (text): doc = include_str!"]
+    );
+    // Code outside `cli_env/` that names no word, and prose in `cli_env/`,
+    // are not hits.
+    assert!(
+        login_shell_uses("hub/mod.rs", "/// The probe of the shell.\npub fn f() {}\n").is_empty()
+    );
+    assert!(
+        login_shell_uses(
+            "cli_env/service.rs",
+            "/// See `ProbeOptions`.\npub fn f() {}\n"
+        )
+        .is_empty()
     );
 }

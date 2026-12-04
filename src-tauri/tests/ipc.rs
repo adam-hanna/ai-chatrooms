@@ -124,10 +124,6 @@ mod early {
             Self(super::app())
         }
 
-        pub(super) fn main_window(&self) -> WebviewWindow<MockRuntime> {
-            super::main_window(&self.0)
-        }
-
         /// Registers a handler of the event `name`.
         pub(super) fn on<F>(&self, name: impl Into<String>, handler: F)
         where
@@ -137,8 +133,11 @@ mod early {
         }
 
         /// Ends the time of the listeners: the core starts with this app.
-        pub(super) fn into_app(self) -> App<MockRuntime> {
-            self.0
+        /// The window comes only here, so that no handle of the app (a
+        /// window gives one) exists while a listener can still be added.
+        pub(super) fn into_app(self) -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
+            let window = super::main_window(&self.0);
+            (self.0, window)
         }
     }
 }
@@ -743,10 +742,9 @@ impl Harness {
         setup: impl FnOnce(&Unstarted) -> T,
     ) -> (Self, T) {
         let early = Unstarted::new();
-        let window = early.main_window();
         let listeners = setup(&early);
         let start = listen(&early, PROVIDERS_CHANGED);
-        let app = early.into_app();
+        let (app, window) = early.into_app();
         let (core, writer, dir) = build_core(&app, hub, supervisor);
         start
             .recv_timeout(LIMIT)
@@ -889,11 +887,10 @@ fn listen(app: &Unstarted, name: &str) -> mpsc::Receiver<Value> {
 #[test]
 fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
     let early = Unstarted::new();
-    let window = early.main_window();
     let data_dir = tempfile::tempdir().unwrap();
 
     let ready_rx = listen(&early, CORE_READY);
-    let app = early.into_app();
+    let (app, window) = early.into_app();
 
     tauri::async_runtime::block_on(state::start_in(
         app.handle(),

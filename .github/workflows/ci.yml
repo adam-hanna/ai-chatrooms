@@ -76,20 +76,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the system packages that Tauri needs
-        # An apt mirror that hangs ends this step (one hung for 22 minutes).
-        timeout-minutes: 10
+        # Normal runs take 1 minute. A slow mirror took 17 to 20 minutes and
+        # then passed, and one hung for 22 minutes. Each try has 9 minutes,
+        # and one retry follows: apt keeps the partial downloads in its cache,
+        # so the retry continues them on a new connection. The step limit
+        # stops a hang, and the job limit (30 minutes) still has room for the
+        # checks (about 10 minutes with a cold cache).
+        timeout-minutes: 19
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
+          install() {
+            sudo timeout 540 apt-get update &&
+              sudo timeout 540 apt-get install -y \
+                libwebkit2gtk-4.1-dev \
+                build-essential \
+                curl \
+                wget \
+                file \
+                libxdo-dev \
+                libssl-dev \
+                libayatana-appindicator3-dev \
+                librsvg2-dev
+          }
+          install || { echo "apt did not complete in 9 minutes or failed: one retry"; install; }
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
