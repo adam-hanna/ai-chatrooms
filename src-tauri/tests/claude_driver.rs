@@ -1486,6 +1486,9 @@ async fn a_system_init_with_another_session_or_server_fails_the_turn() {
         // no readable `system/init`.
         ("init_no_bus", "bus MCP server is not"),
         ("init_unreadable", "no readable `system/init`"),
+        // Review round 1 of PR #143, P1-1: the bus and an entry that cannot
+        // be read.
+        ("init_unreadable_server", "cannot be read"),
     ] {
         let rig = Rig::new().await;
         let (mut driver, mut events, _id) = started(&rig, scenario).await;
@@ -1499,11 +1502,16 @@ async fn a_system_init_with_another_session_or_server_fails_the_turn() {
             )),
             "{scenario}: {got:?}"
         );
-        assert!(
-            got.iter()
-                .any(|e| matches!(e, DriverEvent::TurnCompleted { .. })),
-            "{scenario}: {got:?}"
-        );
+        // The turn of a failed check ends `Failed`, never `Completed`
+        // (review round 1 of PR #143, P2-3).
+        let ends: Vec<StopReason> = got
+            .iter()
+            .filter_map(|e| match e {
+                DriverEvent::TurnCompleted { stop, .. } => Some(*stop),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [StopReason::Failed], "{scenario}: {got:?}");
         assert_gone(child).await;
         driver.shutdown().await.unwrap();
     }

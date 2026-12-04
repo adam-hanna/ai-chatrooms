@@ -57,7 +57,7 @@ use tokio::time::Instant;
 use super::launch::{self, Launch, LaunchFiles, SessionArg};
 use super::parser::{
     InitInfo, Parsed, RouteProblem, ServerState, StreamParser, bus_status, models_from_initialize,
-    route_from_account,
+    route_from_account, split_mcp_servers,
 };
 use super::protocol::{
     ControlBody, ControlFailure, MAX_ERROR_BYTES, MAX_LINE_BYTES, control_request, plain_name,
@@ -138,9 +138,13 @@ pub struct Limits {
     /// timer, ends after this time with no stdout line (#140). A background
     /// task of the CLI can print lines after a lost `result`: they disarm the
     /// short timer, and without this bound the turn could wait for ever.
-    /// Interim rule: #76 records what comes after a `result` while a
-    /// background task runs, and the exact rule follows from that.
+    /// Interim rule, only for a turn that lost a line: it goes beyond PRD 8.6
+    /// and waits for a decision of the owner and for the recording of #76
+    /// (what comes after a `result` while a background task runs).
     pub lost_line_cap: Duration,
+    /// The most bytes that the lines kept from the drain after the exit hold
+    /// together. The default is [`MAX_DRAIN_BYTES`].
+    pub drain_bytes: usize,
     /// After the exit of the process, the time to read what stays in stdout
     /// and stderr. Only the reading counts, not the wait for the supervisor.
     /// A process that the CLI started can keep a copy of the pipes.
@@ -164,6 +168,7 @@ impl Default for Limits {
             silence_warning: Duration::from_secs(30 * 60),
             lost_line: Duration::from_secs(5 * 60),
             lost_line_cap: Duration::from_secs(60 * 60),
+            drain_bytes: MAX_DRAIN_BYTES,
             exit_drain: Duration::from_secs(1),
             exit_wait: Duration::from_secs(5),
             stop_grace: Duration::from_secs(3),
@@ -866,7 +871,7 @@ enum Step {
 
 /// The most bytes that the lines kept from the drain after the exit hold
 /// together (exactly: the line that does not fit is dropped).
-const MAX_DRAIN_BYTES: usize = 2 * MAX_LINE_BYTES;
+pub const MAX_DRAIN_BYTES: usize = 2 * MAX_LINE_BYTES;
 
 /// Reads stdout until it ends or the process exits, then ends the session.
 /// Generic, so that a test can give a pipe with no process.
@@ -916,7 +921,12 @@ async fn read_stdout<R: AsyncRead + Unpin>(shared: Arc<Shared>, stdout: R, mut r
                 // the parser: the wait for the supervisor does not count.
                 let now = Instant::now();
                 exited_at = Some(now);
-                let rest = drain(&mut lines, now + reader.limits.exit_drain, MAX_DRAIN_BYTES).await;
+                let rest = drain(
+                    &mut lines,
+                    now + reader.limits.exit_drain,
+                    reader.limits.drain_bytes,
+                )
+                .await;
                 for line in &rest {
                     on_line_bytes(&shared, line);
                     shared.flush().await;
@@ -1030,7 +1040,7 @@ fn on_stdout_line(shared: &Shared, line: &str) {
                     .into_iter()
                     .map(|wire| state.input_of(wire))
                     .collect();
-                check_init_seen(&mut state);
+                let stop = verdict_of_turn(&mut state, stop);
                 state.end_turn();
                 state.push(DriverEvent::TurnCompleted {
                     turn_id,
@@ -1038,13 +1048,20 @@ fn on_stdout_line(shared: &Shared, line: &str) {
                     inputs,
                 });
             }
+            Parsed::Event(DriverEvent::TurnStarted { turn_id }) => {
+                // The CLI starts a turn of its own for a steered input (M3).
+                // Its `system/init` comes after this event.
+                state.init_seen = false;
+                state.turn_error_sent = false;
+                state.line_dropped = false;
+                state.push(DriverEvent::TurnStarted { turn_id });
+            }
             Parsed::Event(event) => {
                 // A later event of the turn shows that the lost line was not
                 // the `result` (review round 2 of PR #125). A
                 // `command_lifecycle` or `control_response` line can come
                 // after a lost `result`, and it gives no event.
                 state.line_dropped = false;
-                check_init_seen(&mut state);
                 state.push(event);
             }
             Parsed::Init(info) => check_init(&mut state, &info),
@@ -1089,9 +1106,10 @@ fn on_stdout_line(shared: &Shared, line: &str) {
 }
 
 /// The checks of each `system/init` (PR #91, notes for #66): the session ID,
-/// the route signal and the MCP servers. A failed check ends the turn: the
-/// driver sends an `Error` and stops the process. The restart then runs the
-/// full start checks again.
+/// the route signal and the MCP servers, with the one list rule of the start
+/// check (#140). A failed check ends the turn: the driver sends an `Error`
+/// and stops the process, and the turn ends `Failed` ([`verdict_of_turn`]).
+/// The restart then runs the full start checks again.
 fn check_init(state: &mut State, info: &InitInfo) {
     let problem = if state
         .session_id
@@ -1101,22 +1119,19 @@ fn check_init(state: &mut State, info: &InitInfo) {
         Some("The CLI reports a session ID that the driver did not open.")
     } else if !info.route_signal_ok {
         Some("The turn does not run on the subscription login (`system/init`).")
-    } else if info
-        .mcp_servers
-        .iter()
-        .any(|server| server.name != SERVER_NAME)
-    {
-        Some("An MCP server other than the bus started.")
-    } else if !info
-        .mcp_servers
-        .iter()
-        .any(|server| server.name == SERVER_NAME)
-    {
-        // Fail closed: an `mcp_servers` list that the parser cannot read is
-        // empty, so the bus is missing from it (#140).
-        Some("The bus MCP server is not in the `system/init` of the turn.")
     } else {
-        None
+        // The one rule of the start check and of this check (#140):
+        // `read_mcp_servers` read the list, and `split_mcp_servers` splits it.
+        match info.mcp_servers.as_deref() {
+            None => Some("The MCP servers of the `system/init` cannot be read."),
+            Some(servers) => match split_mcp_servers(servers, SERVER_NAME) {
+                (_, others) if !others.is_empty() => {
+                    Some("An MCP server other than the bus started.")
+                }
+                (None, _) => Some("The bus MCP server is not in the `system/init` of the turn."),
+                (Some(_), _) => None,
+            },
+        }
     };
     let Some(problem) = problem else {
         if state.parser.running_turn().is_some() {
@@ -1144,30 +1159,35 @@ fn check_init(state: &mut State, info: &InitInfo) {
     state.request_stop();
 }
 
-/// An event of the running turn came before a `system/init` that passed its
-/// checks: the CLI sends one at the start of each turn (`docs/drivers.md`,
-/// "Start and the session ID"), so the init was lost or refused, for example
-/// with a session ID longer than the parser keeps. The checks of the turn did
-/// not run: fail closed (#140). A failed init check already stopped the
-/// process.
-fn check_init_seen(state: &mut State) {
-    if state.init_seen
-        || !state.ready
-        || state.turn_error_sent
-        || state.parser.running_turn().is_none()
-    {
-        return;
+/// The stop reason of a turn that the CLI ended (#140). A turn whose checks
+/// failed, or that had no readable `system/init` (the CLI sends one at the
+/// start of each turn, `docs/drivers.md`, "Start and the session ID"), ends
+/// `Failed`, also when its `result` says `Completed`: its checks did not pass,
+/// so its deliveries must not count as done. The driver sends the `Error` if
+/// none went out, and stops the process, as for each other failed check. The
+/// rule does not depend on the order of the lines in the turn: an init that
+/// comes after an event still counts.
+fn verdict_of_turn(state: &mut State, stop: StopReason) -> StopReason {
+    if !state.ready {
+        return stop;
     }
-    tracing::warn!("claude: a turn has no readable system/init; the process is stopped");
-    state.turn_error_sent = true;
-    state.push(DriverEvent::Error {
-        message: "The turn has no readable `system/init`, so its checks did not run. \
-                  The driver stopped the CLI."
-            .to_owned(),
-        kind: ErrorKind::Other,
-        recoverable: false,
-    });
-    state.request_stop();
+    if !state.init_seen && !state.turn_error_sent {
+        tracing::warn!("claude: a turn ended with no readable system/init; the process is stopped");
+        state.turn_error_sent = true;
+        state.push(DriverEvent::Error {
+            message: "The turn had no readable `system/init`, so its checks did not run. \
+                      The driver stopped the CLI."
+                .to_owned(),
+            kind: ErrorKind::Other,
+            recoverable: false,
+        });
+        state.request_stop();
+    }
+    if state.turn_error_sent {
+        StopReason::Failed
+    } else {
+        stop
+    }
 }
 
 /// A timer of the running turn ended.
@@ -2076,6 +2096,32 @@ mod tests {
         (shared, receiver, stops)
     }
 
+    /// A ready session with a running turn that had no `system/init` yet.
+    fn turn_without_init() -> (
+        Shared,
+        mpsc::Receiver<DriverEvent>,
+        mpsc::Receiver<StopRequest>,
+    ) {
+        let (events, receiver) = mpsc::channel(64);
+        let (stop, stops) = mpsc::channel(1);
+        let shared = Shared::new(
+            events,
+            State {
+                ready: true,
+                session_id: Some(SessionId::from(SID)),
+                stop: Some(stop),
+                ..State::default()
+            },
+        );
+        {
+            let mut state = shared.lock();
+            let wire = InputId::from("wire-1");
+            state.parser.on_prompt(&wire).unwrap();
+            state.begin_turn(InputId::from("input-1"), wire);
+        }
+        (shared, receiver, stops)
+    }
+
     fn timer_kind(shared: &Shared, limits: &Limits) -> Option<Timer> {
         next_timer(&shared.lock(), limits).map(|(_, timer)| timer)
     }
@@ -2288,78 +2334,254 @@ mod tests {
         assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
     }
 
-    /// #140: the bus must be in the `mcp_servers` of each `system/init`. A
-    /// list that the parser cannot read is empty, so the check fails closed.
-    #[tokio::test(start_paused = true)]
-    async fn an_init_with_no_readable_bus_fails_the_turn() {
-        let init = |servers: &str| {
-            format!(
-                r#"{{"type":"system","subtype":"init","session_id":"{SID}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":{servers}}}"#
-            )
-        };
-        for servers in [
-            "[]",
-            r#"{"room":{"status":"connected"}}"#,
-            r#"[{"name":7,"status":"connected"}]"#,
-        ] {
-            let (shared, _events, mut stops) = turn_state(64);
-            on_stdout_line(&shared, &init(servers));
-            assert!(stops.try_recv().is_ok(), "{servers}");
-            assert!(
-                shared.lock().outbox.iter().any(|(_, event)| matches!(
-                    event,
-                    DriverEvent::Error { recoverable: false, message, .. }
-                        if message.contains("bus MCP server is not")
-                )),
-                "{servers}"
-            );
-        }
+    fn init_with_servers(servers: &str) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{SID}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":{servers}}}"#
+        )
     }
 
-    /// #140: an event of a turn before a readable `system/init` (here an init
-    /// with a session ID longer than the parser keeps) fails the turn. With
-    /// the init, nothing fails.
-    #[tokio::test(start_paused = true)]
-    async fn a_turn_with_no_readable_init_fails() {
-        let (events, _receiver) = mpsc::channel(64);
-        let (stop, mut stops) = mpsc::channel(1);
-        let shared = Shared::new(
-            events,
-            State {
-                ready: true,
-                session_id: Some(SessionId::from(SID)),
-                stop: Some(stop),
-                ..State::default()
-            },
-        );
-        {
-            let mut state = shared.lock();
-            let wire = InputId::from("wire-1");
-            state.parser.on_prompt(&wire).unwrap();
-            state.begin_turn(InputId::from("input-1"), wire);
-        }
-        let long = "s".repeat(300);
-        on_stdout_line(
-            &shared,
-            &format!(
-                r#"{{"type":"system","subtype":"init","session_id":"{long}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":[{{"name":"room","status":"connected"}}]}}"#
-            ),
-        );
-        assert!(!shared.lock().init_seen);
-        assert!(stops.try_recv().is_err(), "the init alone stops nothing");
-        on_stdout_line(&shared, &delta_line("text"));
-        assert!(stops.try_recv().is_ok());
-        let state = shared.lock();
-        let kinds: Vec<_> = state
+    /// The kinds of the events in the outbox, in order.
+    fn outbox_kinds(shared: &Shared) -> Vec<String> {
+        shared
+            .lock()
             .outbox
             .iter()
             .map(|(_, event)| match event {
-                DriverEvent::Error { message, .. } if message.contains("system/init") => "error",
-                DriverEvent::TextDelta { .. } => "text",
-                _ => "other",
+                DriverEvent::Error { recoverable, .. } => format!("error {recoverable}"),
+                DriverEvent::TextDelta { .. } => "text".to_owned(),
+                DriverEvent::TurnCompleted { stop, .. } => format!("end {stop:?}"),
+                other => format!("{other:?}"),
             })
-            .collect();
-        assert_eq!(kinds, ["error", "text"]);
+            .collect()
+    }
+
+    /// Review round 1 of PR #143, P1-1 and P2-3: one rule for the start check
+    /// and the check of each turn. The bus with a second entry that cannot be
+    /// read fails both, as do a list with no bus and a list that cannot be
+    /// read. The turn then ends `Failed`, also when its `result` says
+    /// `Completed`, with one `Error`.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_or_wrong_server_list_fails_both_checks() {
+        let bus = r#"{"name":"room","status":"connected"}"#;
+        let long = format!(r#"{{"name":"{}","status":"connected"}}"#, "m".repeat(300));
+        let cases = [
+            format!(r#"[{bus},{{"name":7,"status":"connected"}}]"#),
+            format!(r#"[{bus},{{"name":"marker"}}]"#),
+            format!(r#"[{bus},{{"name":"marker","status":{{"state":"connected"}}}}]"#),
+            format!("[{bus},{long}]"),
+            format!(r#"[{bus},{{"name":"marker","status":"connected"}}]"#),
+            format!("[{bus},{bus}]"),
+            "[]".to_owned(),
+            r#"{"room":{"status":"connected"}}"#.to_owned(),
+            r#"[{"name":"marker","status":"connected"}]"#.to_owned(),
+        ];
+        for servers in &cases {
+            // The check of each turn.
+            let (shared, _events, mut stops) = turn_state(64);
+            on_stdout_line(&shared, &init_with_servers(servers));
+            assert!(stops.try_recv().is_ok(), "{servers}");
+            on_stdout_line(&shared, &delta_line("text"));
+            on_stdout_line(&shared, &result_line());
+            assert_eq!(
+                outbox_kinds(&shared),
+                ["error false", "text", "end Failed"],
+                "{servers}"
+            );
+            // The start check: the same list in an `mcp_status` reply.
+            let reply = super::super::protocol::parse_line(&format!(
+                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"m","response":{{"mcpServers":{servers}}}}}}}"#
+            ));
+            let ready = match reply {
+                Ok(super::super::protocol::Inbound::ControlResponse(reply)) => reply
+                    .outcome
+                    .ok()
+                    .and_then(|payload| bus_status(&payload, SERVER_NAME).ok())
+                    .is_some_and(|status| status.is_ready()),
+                _ => false,
+            };
+            assert!(!ready, "the start check passes {servers}");
+        }
+        // The only list that passes both: the bus alone.
+        let (shared, _events, mut stops) = turn_state(64);
+        on_stdout_line(&shared, &init_with_servers(&format!("[{bus}]")));
+        assert!(stops.try_recv().is_err());
+    }
+
+    /// Review round 1 of PR #143, P2-1, P2-2 and P3-1: the order of the lines
+    /// does not matter. An init after an event of the turn still counts. A
+    /// turn that ends with no readable init (here an init with a session ID
+    /// longer than the parser keeps) fails, also when it has only a
+    /// `result`, with one `Error` and a stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_fails_at_its_end_when_it_had_no_readable_init() {
+        let long = "s".repeat(300);
+        let refused = format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{long}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":[{{"name":"room","status":"connected"}}]}}"#
+        );
+        // A refused init, an event, then the result: the event stops nothing,
+        // the end fails the turn.
+        let (shared, _events, mut stops) = turn_without_init();
+        on_stdout_line(&shared, &refused);
+        on_stdout_line(&shared, &delta_line("text"));
+        assert!(
+            stops.try_recv().is_err(),
+            "an event before an init is no failure"
+        );
+        on_stdout_line(&shared, &result_line());
+        assert!(stops.try_recv().is_ok());
+        assert_eq!(outbox_kinds(&shared), ["text", "error false", "end Failed"]);
+        // A refused init and only a `result` (P3-1).
+        let (shared, _events, mut stops) = turn_without_init();
+        on_stdout_line(&shared, &refused);
+        on_stdout_line(&shared, &result_line());
+        assert!(stops.try_recv().is_ok());
+        assert_eq!(outbox_kinds(&shared), ["error false", "end Failed"]);
+        // An event, then a good init, then the result: the turn completes.
+        let (shared, _events, mut stops) = turn_without_init();
+        on_stdout_line(&shared, &delta_line("early"));
+        on_stdout_line(&shared, &init_line());
+        on_stdout_line(&shared, &result_line());
+        assert!(stops.try_recv().is_err());
+        assert_eq!(outbox_kinds(&shared), ["text", "end Completed"]);
+    }
+
+    /// A steered input that runs as a turn of its own (M3): the parser gives
+    /// `TurnStarted`, then the new init comes. The new turn needs its own
+    /// init, and the earlier init does not count for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_the_cli_starts_needs_its_own_init() {
+        let (shared, _events, mut stops) = turn_state(64);
+        shared
+            .lock()
+            .parser
+            .on_steer(&InputId::from("wire-2"))
+            .unwrap();
+        on_stdout_line(&shared, &result_line());
+        on_stdout_line(
+            &shared,
+            r#"{"type":"command_lifecycle","command_uuid":"wire-2","state":"started"}"#,
+        );
+        assert!(!shared.lock().init_seen);
+        on_stdout_line(&shared, &init_line());
+        on_stdout_line(&shared, &result_line());
+        assert!(stops.try_recv().is_err(), "no failure for a steered turn");
+        let kinds = outbox_kinds(&shared);
+        assert_eq!(
+            kinds.iter().filter(|kind| *kind == "end Completed").count(),
+            2,
+            "{kinds:?}"
+        );
+    }
+
+    /// Mutant C of the review: a failed init check gives one `Error` only,
+    /// not a second one for "no readable init" at the end of the turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_init_check_gives_one_error() {
+        // No good init before: the failed one is the only init of the turn.
+        let (shared, _events, _stops) = turn_without_init();
+        on_stdout_line(
+            &shared,
+            &init_with_servers(
+                r#"[{"name":"room","status":"connected"},{"name":"marker","status":"connected"}]"#,
+            ),
+        );
+        on_stdout_line(&shared, &delta_line("text"));
+        on_stdout_line(&shared, &result_line());
+        assert_eq!(outbox_kinds(&shared), ["error false", "text", "end Failed"]);
+    }
+
+    /// Mutant B2: the long timer of a turn that lost a line does not stay for
+    /// the next turn. PRD 8.6 holds for each normal turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_long_timer_ends_with_its_turn() {
+        let limits = short_limits();
+        let (shared, _events, _stops) = turn_state(64);
+        on_stdout_line(&shared, "lost");
+        on_stdout_line(&shared, &delta_line("more"));
+        assert!(shared.lock().line_lost_in_turn);
+        on_stdout_line(&shared, &result_line());
+        {
+            let mut state = shared.lock();
+            assert!(!state.line_lost_in_turn);
+            let wire = InputId::from("wire-2");
+            state.parser.on_prompt(&wire).unwrap();
+            state.begin_turn(InputId::from("input-2"), wire);
+        }
+        on_stdout_line(&shared, &init_line());
+        tokio::time::advance(limits.silence_warning).await;
+        on_timer(&shared, &limits, Timer::Silence);
+        assert_eq!(next_timer(&shared.lock(), &limits), None);
+        // Also when a turn starts with no end of the last one.
+        shared.lock().line_lost_in_turn = true;
+        {
+            let mut state = shared.lock();
+            state.begin_turn(InputId::from("input-3"), InputId::from("wire-3"));
+            assert!(!state.line_lost_in_turn);
+        }
+    }
+
+    /// Mutant L: a cut line or a line that is not UTF-8 (`mark_dropped`)
+    /// arms the long timer too.
+    #[tokio::test(start_paused = true)]
+    async fn mark_dropped_arms_the_long_timer() {
+        let limits = short_limits();
+        let (shared, _events, _stops) = turn_state(64);
+        mark_dropped(&shared);
+        on_stdout_line(&shared, &delta_line("more"));
+        tokio::time::advance(limits.silence_warning).await;
+        on_timer(&shared, &limits, Timer::Silence);
+        assert_eq!(timer_kind(&shared, &limits), Some(Timer::LostLineCap));
+    }
+
+    /// Mutant F: the long timer fires one time.
+    #[tokio::test(start_paused = true)]
+    async fn the_long_timer_fires_one_time() {
+        let limits = short_limits();
+        let (shared, _events, mut stops) = turn_state(64);
+        on_stdout_line(&shared, "lost");
+        on_stdout_line(&shared, &delta_line("more"));
+        tokio::time::advance(limits.silence_warning).await;
+        on_timer(&shared, &limits, Timer::Silence);
+        tokio::time::advance(limits.lost_line_cap).await;
+        on_timer(&shared, &limits, Timer::LostLineCap);
+        assert!(stops.try_recv().is_ok());
+        assert_ne!(timer_kind(&shared, &limits), Some(Timer::LostLineCap));
+        on_timer(&shared, &limits, Timer::LostLineCap);
+        let errors = outbox_kinds(&shared)
+            .iter()
+            .filter(|kind| *kind == "error false")
+            .count();
+        assert_eq!(errors, 1);
+    }
+
+    /// P3-4: `read_stdout` uses the drain cap of its limits, and the default
+    /// is `MAX_DRAIN_BYTES`.
+    #[tokio::test(start_paused = true)]
+    async fn read_stdout_passes_its_drain_cap() {
+        use tokio::io::AsyncWriteExt as _;
+        assert_eq!(Limits::default().drain_bytes, MAX_DRAIN_BYTES);
+        let limits = Limits {
+            drain_bytes: 2 * delta_line("x").len(),
+            ..Limits::default()
+        };
+        let mut rig = reader_rig(64, limits);
+        let mut text = String::new();
+        for _ in 0..5 {
+            text += &(delta_line("x") + "\n");
+        }
+        rig.stdout.write_all(text.as_bytes()).await.unwrap();
+        rig.exit.send_replace(exit_code(0));
+        let mut deltas = 0;
+        loop {
+            match rig.events.recv().await.unwrap() {
+                DriverEvent::TextDelta { .. } => deltas += 1,
+                DriverEvent::Exited { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(deltas, 2);
+        rig.task.await.unwrap();
+        drop((rig.stdout, rig.stderr_done));
     }
 
     /// #140, R11: after a broken pipe, `control` waits for the cause at most

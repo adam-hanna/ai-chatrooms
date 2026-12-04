@@ -56,7 +56,7 @@ use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
     Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, ResultBlock, Stream,
     StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User, UserBlock, plain_name,
-    read_line_counted, redact_bus_urls, truncate,
+    read_line_counted, read_mcp_servers, redact_bus_urls, truncate,
 };
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
@@ -124,8 +124,10 @@ pub struct InitInfo {
     /// `apiKeySource` is `"none"` and `served_by_anthropic` is `true`. It is
     /// necessary for the subscription route, but not sufficient.
     pub route_signal_ok: bool,
-    /// The MCP servers and their state.
-    pub mcp_servers: Vec<McpServer>,
+    /// The MCP servers and their state. `None`: the list is absent or one of
+    /// its entries cannot be read (`protocol::read_mcp_servers`); the check
+    /// of the turn then fails closed (#140).
+    pub mcp_servers: Option<Vec<McpServer>>,
 }
 
 /// The turn that runs.
@@ -869,32 +871,58 @@ pub enum ServerState {
 pub fn bus_status(reply: &Value, server: &str) -> Result<BusStatus, ProtocolError> {
     const WHAT: &str = "the `mcp_status` reply";
     let reply = Fields::of(reply, WHAT, "response")?;
-    let mut state = None;
-    let mut other_servers = Vec::new();
-    for entry in reply.arr("mcpServers")? {
-        let entry = Fields::of(entry, WHAT, "mcpServers")?;
-        let name = entry.str("name")?;
-        let status = entry.str("status")?;
-        if name != server || state.is_some() {
-            other_servers.push(truncate(&name.replace(char::is_control, "?"), 64));
-            continue;
-        }
-        state = Some(match status {
+    let entries = reply.arr("mcpServers")?;
+    // The one rule of the start check and of the check of each turn (#140).
+    let servers = read_mcp_servers(entries, WHAT, "mcpServers")?;
+    let (bus, others) = split_mcp_servers(&servers, server);
+    let other_servers = others
+        .iter()
+        .map(|other| truncate(&other.name.replace(char::is_control, "?"), 64))
+        .collect();
+    let state = match bus {
+        None => ServerState::Missing,
+        Some((index, bus)) => match bus.status.as_str() {
             "connected" => ServerState::Connected,
             "pending" => ServerState::Pending,
             "needs-auth" => ServerState::NeedsAuth,
-            "failed" => ServerState::Failed {
-                error: entry
-                    .opt_str("error")?
-                    .map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
-            },
+            "failed" => {
+                // `read_mcp_servers` read each entry, so the entry is an object.
+                let error = match entries.get(index) {
+                    Some(entry) => Fields::of(entry, WHAT, "mcpServers")?.opt_str("error")?,
+                    None => None,
+                };
+                ServerState::Failed {
+                    error: error.map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
+                }
+            }
             other => ServerState::Other(plain_name(other)),
-        });
-    }
+        },
+    };
     Ok(BusStatus {
-        state: state.unwrap_or(ServerState::Missing),
+        state,
         other_servers,
     })
+}
+
+/// The bus entry (with its index) and each other entry of a list of MCP
+/// servers. The first entry named `bus` is the bus. Each other entry, also a
+/// second entry named `bus`, is another server. The start check
+/// ([`bus_status`]) and the check of each `system/init` of the driver use
+/// this one split (#140).
+pub fn split_mcp_servers<'a>(
+    servers: &'a [McpServer],
+    bus: &str,
+) -> (Option<(usize, &'a McpServer)>, Vec<&'a McpServer>) {
+    let mut found = None;
+    let mut others = Vec::new();
+    for (index, entry) in servers.iter().enumerate() {
+        if entry.name == bus && found.is_none() {
+            found = Some((index, entry));
+        } else {
+            others.push(entry);
+        }
+    }
+    (found, others)
 }
 
 #[cfg(test)]
@@ -2780,10 +2808,10 @@ mod tests {
                 session_id: SessionId::from("s-1"),
                 first: true,
                 route_signal_ok: true,
-                mcp_servers: vec![McpServer {
+                mcp_servers: Some(vec![McpServer {
                     name: "room".into(),
                     status: "connected".into()
-                }],
+                }]),
             })]
         );
         assert_eq!(parser.session_id(), Some(&SessionId::from("s-1")));
