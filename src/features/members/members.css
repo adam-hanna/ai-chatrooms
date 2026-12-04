@@ -115,19 +115,8 @@
   margin-bottom: var(--space-1);
 }
 
-.member-warning,
+/* The safety badge has its own CSS (PresetWarningBadge.css): it does not shrink. */
 .member-state {
-  flex: none;
-}
-
-/* The safety badge. "Safety unknown" has the same look as "Full auto". */
-.member-warning {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-}
-
-.member-warning-icon {
   flex: none;
 }
 

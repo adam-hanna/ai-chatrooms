@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::bus_mcp::BusServer;
-use crate::cli_env::ProviderService;
+use crate::cli_env::{ProviderOptions, ProviderService};
 use crate::commands::AppInfo;
 use crate::data_dir::{self, Build};
 use crate::error::{Error, Result};
@@ -206,6 +206,9 @@ impl Core {
     /// call to them returns "stopped". Issue #74 writes the ten startup steps
     /// of `docs/design.md`, section 4.4, and `Core::start_with`.
     ///
+    /// `providers` says where the environment of the agents comes from: the
+    /// app gives `ProviderOptions::login_shell()`, a test gives a probe result.
+    ///
     /// # Errors
     ///
     /// Returns an error when the store does not open.
@@ -214,12 +217,14 @@ impl Core {
         version: String,
         data_dir: &Path,
         events: Arc<dyn EventSink>,
+        providers: ProviderOptions,
     ) -> Result<Self> {
         let path = data_dir.join(DATABASE_FILE);
         tracing::info!(database = %path.display(), "opening the store");
         let store = Store::open(&path).await?;
         let providers =
-            ProviderService::start(Vec::new(), store.clone(), Arc::clone(&events)).await;
+            ProviderService::start_with(Vec::new(), store.clone(), Arc::clone(&events), providers)
+                .await;
         // Handles with no task behind them: each call returns "stopped".
         let (hub, _) = HubHandle::channel(1);
         let (supervisors, _) = supervisor_channel();
@@ -483,7 +488,7 @@ where
 ///
 /// Call it once, from a background task (see [`run_guarded`]). The app must
 /// manage a [`CoreState`].
-pub async fn start<R: Runtime>(app: &AppHandle<R>) {
+pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // Read the variable here, once. Never log the environment.
     let override_value = std::env::var_os(data_dir::DATA_DIR_VAR);
     let resolved = data_dir::resolve(override_value, Build::CURRENT, || {
@@ -492,7 +497,7 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) {
     match resolved {
         Ok((dir, source)) => {
             tracing::info!(data_dir = %dir.display(), ?source, "data directory");
-            start_in(app, &dir).await;
+            start_in(app, &dir, providers).await;
         }
         Err(error) => fail(app, &error),
     }
@@ -503,7 +508,7 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) {
 ///
 /// The function sets the status in [`CoreState`]. On success, it sends the
 /// `core://ready` event.
-pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path) {
+pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path, providers: ProviderOptions) {
     let package = app.package_info();
     let sink: Arc<dyn EventSink> = Arc::new(TauriSink::new(app.clone()));
     let started = Core::start(
@@ -511,6 +516,7 @@ pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path) {
         package.version.to_string(),
         data_dir,
         sink,
+        providers,
     )
     .await;
     let core = match started {

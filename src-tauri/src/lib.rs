@@ -69,7 +69,9 @@ fn setup<R: Runtime>(app: &App<R>) {
     let handle = app.handle().clone();
     let startup_handle = handle.clone();
     tauri::async_runtime::spawn(state::run_guarded(handle, async move {
-        state::start(&startup_handle).await;
+        // The entry point of the app is the only code that runs the login
+        // shell of the user (`docs/design.md`, section 6).
+        state::start(&startup_handle, cli_env::ProviderOptions::login_shell()).await;
     }));
 }
 
