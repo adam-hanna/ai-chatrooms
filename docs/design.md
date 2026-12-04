@@ -899,9 +899,12 @@ The driver gives the graceful step its best chance: the Codex driver closes stdi
 - `axum` with the Streamable HTTP server of `rmcp`, on `127.0.0.1` and a random port. The server name is `room`.
 - The URL of a member is `http://127.0.0.1:<port>/mcp/<token>`. The token is 32 random bytes as 64 hex characters.
 - An axum layer reads the token from the path, resolves it, and puts the `MemberRef` in the request extensions. An unknown or revoked token, and each other path, gets `404` with an empty body. No CORS header. No tool has a sender parameter: `from` is always the member of the token.
-- After the token, the layer refuses a browser with `403` and an empty body: a `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding), or any `Origin` header (each web page sends one; the CLIs send none). The `rmcp` configuration repeats the two checks (`allowed_hosts` with the port, `enforce_origin_validation`).
+- After the token, the layer refuses a browser with `403` and an empty body: a `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding), or any `Origin` header (a browser sends one with each `POST`, also from a form or a "no-cors" request; the CLIs send none, not tested). The `rmcp` configuration repeats the two checks (`allowed_hosts` with the port, `enforce_origin_validation`).
+- Then each method other than `POST` gets `405` with an empty body and `Allow: POST`, from the layer itself. A browser can send a `GET` or a `HEAD` with no `Origin` (an image, a link), so this check does not depend on `rmcp`.
+- The server accepts each connection itself and serves it with `hyper` (HTTP/1.1): at most `MAX_CONNECTIONS` (64) connections (one more is closed at once), the headers of each request in `HEADER_LIMIT` (10 s; the same limit closes a connection that is idle between two requests), each full request in `REQUEST_LIMIT` (30 s, else `408`). Before the layer, `hyper` answers a URI that is too long with `414` and a request that it cannot parse with `400`, with an empty body.
 - The layer gives `rmcp` a new request with the path `/mcp`, so that `rmcp` and the tools never see the token. The tool handler reads the `MemberRef` from the extensions of the HTTP request (`http::request::Parts`). Issue #65 confirmed this with `rmcp` 3.12.1 (section 10).
-- `rmcp` runs stateless (`legacy_session_mode: false`, `json_response: true`, `NeverSessionManager`): no MCP session, and one JSON response for each call. Thus no session expires while an agent is idle, and no session stays after its token is revoked. A `GET` gets `405`. A body over `MAX_REQUEST_BYTES` (256 KiB) gets `413`.
+- `rmcp` runs stateless (`legacy_session_mode: false`, `json_response: true`, `NeverSessionManager`): no MCP session, and one JSON response for each call. Thus no session expires while an agent is idle, and no session stays after its token is revoked. A body over `MAX_REQUEST_BYTES` (256 KiB) gets `413`.
+- `stop` and a drop of the server revoke each token and close each idle or half-sent connection at once. A request in progress gets `503` and `STOP_GRACE` (2 s) to send it. `stop` then returns; a drop does not wait.
 - `send`, `members` and `read_log` do not wait (PRD 9). A tool waits at most `ANSWER_LIMIT` (10 s) for the hub or the store, then gives a tool error ("Answers in time" below). The CLIs end a silent call after 60 s.
 
 ```rust
@@ -909,8 +912,9 @@ pub struct MemberRef { pub member: MemberId, pub room: RoomId }
 
 /// The supervisor gets member URLs through this trait.
 pub trait BusEndpoints: Send + Sync {
-    /// Makes a new token for the member and revokes its earlier token.
-    fn issue(&self, member: &MemberRef) -> BusUrl;
+    /// Makes a new token for the member and revokes its earlier token. `NoRandom` when
+    /// the OS gives no random bytes: then the member has no token. Never a URL with no token.
+    fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError>;
     fn revoke(&self, member: &MemberId);
 }
 
@@ -932,7 +936,8 @@ impl BusServer {
 impl BusEndpoints for BusServer {}
 pub type ToolOutcome = Result<serde_json::Value, ToolError>;
 pub struct ToolError { pub message: String }      // ToolError::new(text)
-pub enum BusError { Bind(io::Error), Serve(String), NotImplemented(&'static str) }   // permanent
+pub enum BusError { Bind(io::Error), NoRandom(String), Serve(String),
+                   NotImplemented(&'static str) }   // NotImplemented: permanent, never returned
 pub const SERVER_NAME: &str = "room";
 ```
 
@@ -945,8 +950,13 @@ pub const SERVER_NAME: &str = "room";
 | The hub does not answer `send` in `ANSWER_LIMIT`. The hub can still commit the message. | `the room did not answer in time; call read_log to see if the message is stored before you send it again` |
 | The store does not answer a read in `ANSWER_LIMIT` | `the room did not answer in time; try one more time` |
 | The store refuses a read | `the room cannot read the log now; try one more time` |
-| A caller that is removed, or not in the room of its token, calls `members` or `read_log` | The text of `HubError::MemberNotFound` |
+| A caller that is removed, or not in the room of its token, calls `members` or `read_log` | `you are not a member of this room now; do not use the room tools again` (a `send` of such a caller goes to the hub, which refuses it) |
 | A tool name that the server does not have | `unknown tool "route"; the tools are: send, members, read_log` |
+| An argument of a JSON type other than the schema type, also `null` (a number with a zero fraction, such as `20.0`, is an integer) | `invalid arguments: limit must be an integer` |
+
+An `invalid arguments` reason repeats a part of the input (for example an unknown field name) with each character that is not printable ASCII escaped (`\u{1b}`), and cut to 200 characters.
+
+**Size of `read_log`.** One result holds at most 100 messages of at most 32 KB each: about 3.3 MB of JSON, more with escapes, two times (the text block and `structuredContent`). The drivers (#66, #67) must check the tool output limit of each CLI before M2. If a CLI cuts the result, lower `MAX_LOG_LIMIT`.
 
 ### 5.2 Tools in M1
 
@@ -960,7 +970,7 @@ pub const SERVER_NAME: &str = "room";
     "to":       { "type": "array", "items": { "type": "string" },
                   "description": "Member names. An empty list gives nobody a turn. The human reads the room and gets no turn." },
     "body":     { "type": "string", "minLength": 1,
-                  "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed: remove ANSI colour codes from terminal output." },
+                  "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed, and no hidden text: remove ANSI colour codes from terminal output." },
     "kind":     { "type": "string", "enum": ["message", "task", "result", "question", "fyi"],
                   "default": "message" },
     "reply_to": { "type": "integer", "minimum": 1, "description": "The seq of the message that this answers." } } }
@@ -968,9 +978,25 @@ pub const SERVER_NAME: &str = "room";
 
 Result: `{"seq": 42, "delivered_to": ["reviewer"], "to_human": false}`.
 
-- `delivered_to` names the agents that get a turn. It is empty for `fyi`, for an empty `to`, and for a `to` with only the human.
-- `to_human` is `true` when `to` names the human. The human gets no delivery and no turn, and is never in `delivered_to`, but sees the message in the timeline. Thus `{"delivered_to": [], "to_human": true}` means "the human got it". The tool description of `send` says: "`delivered_to` names the agents that get a turn. `to_human` is true when the human got the message: the human reads the room and gets no turn."
-- The hub takes `to_human` from `CheckedDraft::to_human()` (section 4.1). **Contract change for #64 and #65:** `PostReceipt` (`model/view.rs`, section 8.1) gets the field `to_human: bool` (`toHuman` in TypeScript), and the bus returns it as `to_human`. The issue that next edits `model/view.rs` adds the field.
+- `delivered_to` names the agents that get a turn. The human is never in it.
+- `to_human` is `true` when `to` names the human. The human gets no delivery and no turn, but sees the message in the timeline. Thus `{"delivered_to": [], "to_human": true}` means "the human got it".
+- The tool description of `send` has this sentence: "`delivered_to` names the agents that get a turn. `to_human` is true when the human got the message: the human reads the room and gets no turn."
+
+What `send` returns in each case (the sender is the agent `impl`; `reviewer` is an agent):
+
+| `to` | `kind` | `delivered_to` | `to_human` | Routing state |
+| --- | --- | --- | --- | --- |
+| `["reviewer"]` | not `fyi` | `["reviewer"]` | `false` | `addressed` |
+| `["human"]` | not `fyi` | `[]` | `true` | `addressed` |
+| `["human", "reviewer"]` | not `fyi` | `["reviewer"]` | `true` | `addressed` |
+| `[]`, or only `["impl"]` | not `fyi` | `[]` | `false` | `needs_routing` (the human sees the flag) |
+| `["reviewer"]` | `fyi` | `[]` | `false` | `stored_only` |
+| `["human"]` | `fyi` | `[]` | `true` | `stored_only` |
+
+Owners of the field (decided):
+
+- **#64 (hub actor, merged)** added `to_human: bool` to `PostReceipt` in `model/view.rs` (`toHuman` in TypeScript, section 8.1). The hub actor fills it from `CheckedDraft::to_human()` (section 4.1).
+- **#65 (bus)** returns `PostReceipt.to_human` as `to_human` in the result of `send`, and uses the tool description above and the schema descriptions of `to` and `body`.
 - A leading `@` on a name is removed. The sender's own name in `to` is ignored. `all` is refused for an agent in M1.
 
 **`members`**: no parameters. Result:

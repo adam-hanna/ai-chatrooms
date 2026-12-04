@@ -53,6 +53,11 @@ pub const READ_TIMEOUT_TEXT: &str = "the room did not answer in time; try one mo
 /// The text of a read that the store refused.
 pub const READ_FAILED_TEXT: &str = "the room cannot read the log now; try one more time";
 
+/// The text for a caller that is removed, or that is not in the room of its
+/// token.
+pub const NOT_A_MEMBER_TEXT: &str =
+    "you are not a member of this room now; do not use the room tools again";
+
 /// The longest text of a reason in `invalid arguments: <reason>`. A reason can
 /// repeat a part of the input.
 const MAX_REASON_CHARS: usize = 200;
@@ -85,7 +90,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "to": { "type": "array", "items": { "type": "string" },
                             "description": "Member names. An empty list gives nobody a turn. The human reads the room and gets no turn." },
                     "body": { "type": "string", "minLength": 1,
-                              "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed: remove ANSI colour codes from terminal output." },
+                              "description": "Markdown. At most 32 KB. No control characters other than tab, line ends and form feed, and no hidden text: remove ANSI colour codes from terminal output." },
                     "kind": { "type": "string",
                               "enum": ["message", "task", "result", "question", "fyi"],
                               "default": "message" },
@@ -154,10 +159,10 @@ pub async fn call(
 struct SendArgs {
     to: Vec<String>,
     body: String,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    reply_to: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    kind: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    reply_to: Option<Value>,
 }
 
 async fn send(hub: &HubHandle, member: &MemberRef, args: Value) -> ToolOutcome {
@@ -165,8 +170,11 @@ async fn send(hub: &HubHandle, member: &MemberRef, args: Value) -> ToolOutcome {
     if args.body.is_empty() {
         return Err(hub_error(&HubError::EmptyBody));
     }
-    let kind = args.kind.as_deref().map(parse_kind).transpose()?;
-    let reply_to = match args.reply_to {
+    let kind = optional_string("kind", args.kind)?
+        .as_deref()
+        .map(parse_kind)
+        .transpose()?;
+    let reply_to = match optional_integer("reply_to", args.reply_to)? {
         Some(seq) if seq < 1 => return Err(invalid("reply_to must be 1 or more")),
         other => other,
     };
@@ -215,12 +223,9 @@ pub fn send_result(receipt: &PostReceipt) -> Value {
     json!(result)
 }
 
-/// The `to_human` of a receipt.
-// TODO(#64): return `receipt.to_human`. Issue #64 adds the field
-// `PostReceipt.to_human` (`docs/design.md`, section 5.2). Until then the bus
-// cannot know it, and the value is `false`.
-fn to_human(_receipt: &PostReceipt) -> bool {
-    false
+/// The `to_human` of a receipt: the hub sets it when `to` names the human.
+fn to_human(receipt: &PostReceipt) -> bool {
+    receipt.to_human
 }
 
 fn parse_kind(text: &str) -> Result<MessageKind, ToolError> {
@@ -262,21 +267,21 @@ async fn members(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadLogArgs {
-    #[serde(default)]
-    since_seq: Option<i64>,
-    #[serde(default)]
-    limit: Option<i64>,
-    #[serde(default)]
-    from: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    since_seq: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    from: Option<Value>,
 }
 
 async fn read_log(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     let args: ReadLogArgs = parse_args(args)?;
-    let since: Option<Seq> = match args.since_seq {
+    let since: Option<Seq> = match optional_integer("since_seq", args.since_seq)? {
         Some(seq) if seq < 0 => return Err(invalid("since_seq must be 0 or more")),
         other => other,
     };
-    let limit = match args.limit {
+    let limit = match optional_integer("limit", args.limit)? {
         None => DEFAULT_LOG_LIMIT,
         Some(limit) => u32::try_from(limit)
             .ok()
@@ -287,7 +292,7 @@ async fn read_log(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome
     // messages.
     let roster = read(store.members(&member.room)).await?;
     let active = check_caller(&roster, member)?;
-    let from = match args.from {
+    let from = match optional_string("from", args.from)? {
         None => None,
         Some(name) => Some(member_by_name(&roster, &active, &name)?),
     };
@@ -335,7 +340,7 @@ fn check_caller(roster: &[Member], caller: &MemberRef) -> Result<Vec<String>, To
         member.id == caller.member && member.room_id == caller.room && member.removed_at.is_none()
     });
     if !is_active {
-        return Err(hub_error(&HubError::MemberNotFound(caller.member.clone())));
+        return Err(ToolError::new(NOT_A_MEMBER_TEXT));
     }
     Ok(roster
         .iter()
@@ -376,6 +381,43 @@ async fn read<T>(future: impl Future<Output = Result<T, StoreError>>) -> Result<
     }
 }
 
+/// Reads a field that is present as `Some`, also when its value is `null`.
+/// An absent field is `None` through `#[serde(default)]`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// The largest integer that a JSON number with a fraction part of zero can
+/// hold with no loss: 2^53.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// An integer field of the schema. JSON Schema counts `20.0` as an integer,
+/// so a number with a fraction part of zero is accepted. `null` is refused.
+fn optional_integer(name: &str, value: Option<Value>) -> Result<Option<i64>, ToolError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let integer = value.as_i64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|number| number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER)
+            // The filter makes the cast exact.
+            .map(|number| number as i64)
+    });
+    integer
+        .map(Some)
+        .ok_or_else(|| invalid(&format!("{name} must be an integer")))
+}
+
+/// A string field of the schema. `null` is refused.
+fn optional_string(name: &str, value: Option<Value>) -> Result<Option<String>, ToolError> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(invalid(&format!("{name} must be a string"))),
+    }
+}
+
 /// Reads the arguments as `T`. Absent arguments are an empty object.
 fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     let args = match args {
@@ -386,14 +428,24 @@ fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     serde_json::from_value(args).map_err(|error| invalid(&error.to_string()))
 }
 
-/// `invalid arguments: <reason>` (`docs/design.md`, section 5.3).
+/// `invalid arguments: <reason>` (`docs/design.md`, section 5.3). A reason
+/// can repeat a part of the input, for example the name of an unknown field.
+/// Thus each character other than a printable ASCII character is escaped,
+/// and the reason is cut to [`MAX_REASON_CHARS`] characters.
 fn invalid(reason: &str) -> ToolError {
     let mut chars = reason.chars();
-    let mut reason: String = chars.by_ref().take(MAX_REASON_CHARS).collect();
-    if chars.next().is_some() {
-        reason.push_str("...");
+    let mut safe = String::new();
+    for c in chars.by_ref().take(MAX_REASON_CHARS) {
+        if c == ' ' || c.is_ascii_graphic() {
+            safe.push(c);
+        } else {
+            safe.extend(c.escape_unicode());
+        }
     }
-    hub_error(&HubError::InvalidArguments(reason))
+    if chars.next().is_some() {
+        safe.push_str("...");
+    }
+    hub_error(&HubError::InvalidArguments(safe))
 }
 
 /// The tool error of a hub error: its `Display` text (`docs/design.md`,
@@ -583,10 +635,32 @@ pub(super) mod testing {
         seen
     }
 
+    /// A receipt with no `to_human`.
     pub fn receipt(seq: i64, names: &[&str]) -> PostReceipt {
         PostReceipt {
             seq,
             delivered_to: names.iter().map(|name| (*name).to_owned()).collect(),
+            to_human: false,
+        }
+    }
+
+    /// The receipt of the real hub for a draft from an agent, with no
+    /// check: each name of `to` but `human` gets a turn, and `to_human` is
+    /// `true` when `to` names `human`.
+    pub fn receipt_for(seq: i64, draft: &MessageDraft) -> PostReceipt {
+        let names: Vec<String> = draft
+            .to
+            .iter()
+            .map(|name| name.strip_prefix('@').unwrap_or(name).to_owned())
+            .collect();
+        PostReceipt {
+            seq,
+            delivered_to: names
+                .iter()
+                .filter(|name| name.as_str() != "human")
+                .cloned()
+                .collect(),
+            to_human: names.iter().any(|name| name == "human"),
         }
     }
 
@@ -598,7 +672,7 @@ pub(super) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{Fixture, answer_posts, hub, receipt};
+    use super::testing::{Fixture, answer_posts, hub, receipt, receipt_for};
     use super::*;
     use crate::model::{MemberKind, MessageDraft};
 
@@ -663,28 +737,37 @@ mod tests {
         assert_eq!(seen[0].0, PostOrigin::Member(fixture.reviewer.id.clone()));
     }
 
-    // TODO(#64): remove the `ignore` when `PostReceipt.to_human` exists, and
-    // set `to_human: true` in the receipt below.
     #[tokio::test]
-    #[ignore = "TODO(#64): PostReceipt.to_human is not in develop yet"]
-    async fn send_to_the_human_says_that_the_human_got_the_message() {
+    async fn send_returns_the_to_human_of_the_receipt() {
         let fixture = Fixture::new().await;
         let (hub, rx) = hub();
-        answer_posts(rx, |_| Ok(receipt(5, &[])));
+        answer_posts(rx, |draft| Ok(receipt_for(5, draft)));
         let caller = fixture.member_ref(&fixture.implementer);
-        let result = call(
-            &hub,
-            &fixture.store,
-            &caller,
-            SEND,
-            json!({"to": ["human"], "body": "done"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result,
-            json!({"seq": 5, "delivered_to": [], "to_human": true})
-        );
+        for (to, expected) in [
+            (
+                json!(["human"]),
+                json!({"seq": 5, "delivered_to": [], "to_human": true}),
+            ),
+            (
+                json!(["@human", "reviewer"]),
+                json!({"seq": 5, "delivered_to": ["reviewer"], "to_human": true}),
+            ),
+            (
+                json!(["reviewer"]),
+                json!({"seq": 5, "delivered_to": ["reviewer"], "to_human": false}),
+            ),
+        ] {
+            let result = call(
+                &hub,
+                &fixture.store,
+                &caller,
+                SEND,
+                json!({"to": to, "body": "done"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, expected);
+        }
     }
 
     #[tokio::test]
@@ -716,6 +799,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_checks_the_schema_before_the_hub() {
+        // The text of the hub (`hub/mod.rs`).
+        let system_text = HubError::KindNotAllowed(MessageKind::System).to_string();
         let fixture = Fixture::new().await;
         let (hub, rx) = hub();
         let seen = answer_posts(rx, |_| Ok(receipt(1, &[])));
@@ -737,7 +822,7 @@ mod tests {
             ),
             (
                 json!({"to": [], "body": "x", "kind": "system"}),
-                "an agent cannot send the kind system",
+                system_text.as_str(),
             ),
             (
                 json!({"to": [], "body": "x", "reply_to": 0}),
@@ -745,7 +830,7 @@ mod tests {
             ),
             (
                 json!({"to": [], "body": "x", "reply_to": 1.5}),
-                "invalid arguments: invalid type",
+                "invalid arguments: reply_to must be an integer",
             ),
             (
                 json!(["x"]),
@@ -788,6 +873,7 @@ mod tests {
             || HubError::Store(StoreError::Conflict("x".into())),
             || HubError::Stopped,
         ];
+        let system_text = HubError::KindNotAllowed(MessageKind::System).to_string();
         let texts = [
             "the room is closed; do not send more messages",
             "unknown member \"reviwer\"; members are: impl, reviewer, human",
@@ -796,7 +882,7 @@ mod tests {
             "only the human can send to all; name the members",
             "reply_to 99 is not a message of this room",
             "invalid arguments: the body has the control character U+001B at byte 0; remove it",
-            "an agent cannot send the kind system",
+            system_text.as_str(),
             "name at least one recipient",
             "the room cannot store the message now; try one more time",
             "the room cannot store the message now; try one more time",
@@ -919,10 +1005,7 @@ mod tests {
                 let error = call(&hub, &fixture.store, &caller, tool, json!({}))
                     .await
                     .unwrap_err();
-                assert_eq!(
-                    error.message,
-                    HubError::MemberNotFound(caller.member.clone()).to_string()
-                );
+                assert_eq!(error.message, NOT_A_MEMBER_TEXT);
             }
         }
     }
@@ -1042,7 +1125,10 @@ mod tests {
                 json!({"since_seq": -1}),
                 "invalid arguments: since_seq must be 0 or more",
             ),
-            (json!({"since_seq": "1"}), "invalid arguments: invalid type"),
+            (
+                json!({"since_seq": "1"}),
+                "invalid arguments: since_seq must be an integer",
+            ),
             (json!({"seq": 1}), "invalid arguments: unknown field `seq`"),
             (
                 json!({"from": "reviwer"}),
@@ -1072,6 +1158,110 @@ mod tests {
         );
         assert!(error.message.contains("...\"; members are"), "{error}");
         assert!(!error.message.contains(&"x".repeat(48)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_arguments_follow_the_json_types_of_the_schema() {
+        let mut fixture = Fixture::new().await;
+        let (h, i) = (fixture.human.clone(), fixture.implementer.clone());
+        for n in 0..3 {
+            fixture
+                .append(&h, &[&i], MessageKind::Task, &format!("body {n}"), None)
+                .await;
+        }
+        let (hub, rx) = hub();
+        let seen = answer_posts(rx, |draft| Ok(receipt_for(1, draft)));
+        let caller = fixture.member_ref(&i);
+        let count = |value: &Value| value["messages"].as_array().unwrap().len();
+        // JSON Schema counts a number with a zero fraction as an integer.
+        let read = call(
+            &hub,
+            &fixture.store,
+            &caller,
+            READ_LOG,
+            json!({"limit": 2.0, "since_seq": 0.0}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count(&read), 2);
+        let sent = call(
+            &hub,
+            &fixture.store,
+            &caller,
+            SEND,
+            json!({"to": ["human"], "body": "x", "reply_to": 2.0}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["seq"], json!(1));
+        assert_eq!(seen.lock().unwrap()[0].1.reply_to, Some(2));
+        // `null`, a fraction and a text are not the type of the schema.
+        let cases = [
+            (
+                SEND,
+                json!({"to": [], "body": "x", "kind": null}),
+                "kind must be a string",
+            ),
+            (
+                SEND,
+                json!({"to": [], "body": "x", "kind": 1}),
+                "kind must be a string",
+            ),
+            (
+                SEND,
+                json!({"to": [], "body": "x", "reply_to": null}),
+                "reply_to must be an integer",
+            ),
+            (
+                SEND,
+                json!({"to": [], "body": "x", "reply_to": 2.5}),
+                "reply_to must be an integer",
+            ),
+            (READ_LOG, json!({"limit": "20"}), "limit must be an integer"),
+            (READ_LOG, json!({"limit": null}), "limit must be an integer"),
+            (
+                READ_LOG,
+                json!({"since_seq": 1e300}),
+                "since_seq must be an integer",
+            ),
+            (READ_LOG, json!({"from": null}), "from must be a string"),
+        ];
+        for (tool, args, reason) in cases {
+            let error = call(&hub, &fixture.store, &caller, tool, args.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("invalid arguments: {reason}"),
+                "{args}"
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_is_repeated_with_escapes() {
+        let fixture = Fixture::new().await;
+        let (hub, _rx) = hub();
+        let caller = fixture.member_ref(&fixture.implementer);
+        let mut args = json!({"to": [], "body": "x"});
+        args["a\u{1b}[2J\u{202e}b\nc"] = json!(1);
+        let error = call(&hub, &fixture.store, &caller, SEND, args)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("invalid arguments: unknown field `a\\u{1b}[2J\\u{202e}b\\u{a}c`"),
+            "{error}"
+        );
+        assert!(
+            error
+                .message
+                .chars()
+                .all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1166,9 +1356,11 @@ mod tests {
         assert_eq!(MemberKind::Agent.as_str(), "agent");
     }
 
-    // After issue #65 no function of `bus_mcp/` returns
-    // `BusError::NotImplemented`, and no tool says that it is not
-    // implemented. The variant stays (`docs/design.md`, section 5.1).
+    // After issue #65 no function of `bus_mcp/` returns the stub variant of
+    // `BusError` of wave 0, and no text says that a tool is missing. The
+    // variant stays (`docs/design.md`, section 5.1). The
+    // check reads each file in full, the tests too. It builds the words from
+    // parts, so that this test does not find itself.
     #[test]
     fn no_file_of_the_bus_returns_not_implemented() {
         let files = [
@@ -1177,16 +1369,15 @@ mod tests {
             ("tools.rs", include_str!("tools.rs")),
         ];
         let banned = [
-            "NotImplemented",
-            "not implemented",
-            "todo!",
-            "unimplemented!",
+            ["Not", "Implemented"].concat(),
+            ["not ", "implemented"].concat(),
+            ["todo", "!"].concat(),
+            ["unimplemented", "!"].concat(),
         ];
         for (name, source) in files {
-            // Only the code before the tests.
-            let code = source.split("#[cfg(test)]").next().unwrap();
-            for word in banned {
-                assert!(!code.contains(word), "{name} has {word}");
+            assert!(source.contains("fn "), "{name} is read");
+            for word in &banned {
+                assert!(!source.contains(word.as_str()), "{name} has {word}");
             }
         }
     }
