@@ -16,6 +16,18 @@ name = "ai_chatrooms"
 name = "process_cleanup"
 harness = false
 
+[features]
+# The login-shell probe refuses a probe that lacks a HOME or a ZDOTDIR of its own
+# (docs/design.md, section 6). Only the self dev-dependency below turns it on,
+# so each test kind gets it (unit, integration, doctest, also a direct
+# `cargo test` or an IDE runner), and `cargo run`, `cargo build`, `tauri dev`
+# and the bundle do not (issue #139). After `cargo test`, the file
+# `target/debug/ai-chatrooms` is the build with the feature (Cargo copies the
+# binary of the tests there): a direct start of it has the probe refused.
+# `cargo run` and `tauri dev` build it again. A crate that depends on this one
+# does not get the feature in its tests.
+no-login-shell = []
+
 [build-dependencies]
 # Keep the Tauri crates and `@tauri-apps/api` in package.json on the same minor
 # version. `~` stops Cargo from moving to the next minor without a review.
@@ -31,6 +43,11 @@ futures = "0.3.34"
 # 32 random bytes for a member token and for a child marker, from the OS.
 getrandom = "0.4.3"
 http = "1.6.0"
+# The bus serves each HTTP connection itself, so that it can set a header read
+# timeout, cap the count of connections and close each connection at `stop`
+# (issue #65). `axum` already uses these two versions.
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 # Process facts and signals. Only `process/platform.rs` calls it.
 libc = "0.2.191"
 # The bus MCP server: rmcp's Streamable HTTP transport, mounted in axum.
@@ -74,6 +91,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 
 [dev-dependencies]
+# The crate itself with the feature `no-login-shell`, for each test build
+# (issue #139). `tests/no_login_shell.rs` checks that a normal build does not
+# get the feature.
+ai-chatrooms = { path = ".", features = ["no-login-shell"] }
 proptest = "1.12.0"
 # The source rules of tests/architecture.rs.
 regex = "1.13.2"
@@ -94,7 +115,9 @@ ts-rs = "12.0.1"
 
 [lints.rust]
 # Only `process/platform.rs` has `unsafe`, with `#[allow(unsafe_code)]` on each
-# function (docs/design.md, section 1). `tests/architecture.rs` checks it.
+# function (docs/design.md, section 1). `tests/architecture.rs` checks it in
+# `src/`. The lint also applies to the test crates: the one exception is the
+# counting allocator of `tests/claude_line_memory.rs` (AGENTS.md).
 unsafe_code = "deny"
 
 [lints.clippy]

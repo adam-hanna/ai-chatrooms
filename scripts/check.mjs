@@ -22,9 +22,15 @@ const ci = process.argv.includes("--ci");
 const generate = ci ? ["bindings:check"] : ["bindings"];
 const verify = ["typecheck", "lint", "test", "fmt:rust:check", "lint:rust", "test:rust"];
 
+// No step may run the login shell of the user: the login-shell probe of the
+// core refuses a probe that lacks a HOME or a ZDOTDIR of its own when this
+// variable is 1 (docs/design.md, section 6). Each test build also has the
+// feature no-login-shell (issue #139), so the variable is a second guard.
+const env = { ...process.env, AICHATROOMS_NO_LOGIN_SHELL: "1" };
+
 function step(script) {
   console.log(`\n== check: ${script}`);
-  const result = spawnSync("pnpm", ["run", script], { cwd: root, stdio: "inherit" });
+  const result = spawnSync("pnpm", ["run", script], { cwd: root, stdio: "inherit", env });
   if (result.error) {
     console.error(`check: cannot run pnpm: ${result.error.message}`);
   }

@@ -1,0 +1,74 @@
+# Fake `claude` for the driver tests
+
+`claude` in this directory is a POSIX shell script. The tests of `tests/claude_driver.rs` start it in place of the real Claude Code CLI. No test starts the real CLI.
+
+## What it checks
+
+At each start in the stream mode, the script checks its own arguments and environment. A failed check prints `FAKE CLAUDE: <reason>` on stderr, writes `FAIL <reason>` to the record file, and exits with code 97. It fails when:
+
+- `--bare` is an argument, or the instruction text is an argument (`--append-system-prompt`).
+- `-p`, `--strict-mcp-config`, `--verbose`, `--input-format stream-json` or `--output-format stream-json` is missing.
+- The permission mode is `plan`.
+- `ENABLE_TOOL_SEARCH` is not `false`.
+- A session process (`--session-id` or `--resume`) has no `--include-partial-messages`, no `--mcp-config`, no `--append-system-prompt-file`, a mode other than `bypassPermissions`, or `--allowedTools` other than `mcp__room`.
+- No flag follows the value of `--mcp-config` or `--allowedTools` (both are variadic).
+- The MCP configuration file or the instruction file does not have the mode `-rw-------`, or its directory does not have the mode `drwx------`.
+- The member token of the bus URL (read from the MCP configuration file) is in an argument or in the environment.
+
+## Variables
+
+| Variable | Use |
+| --- | --- |
+| `FAKE_CLAUDE_SCENARIO` | The behaviour. Default `normal`. |
+| `FAKE_CLAUDE_RECORD` | A file. The script adds `ARGS <arguments>`, `MCP <file content>`, `IN <stdin line>` for each stdin line, `FAIL <reason>` and `EOF`. |
+| `FAKE_CLAUDE_AUTH_JSON` | The stdout of `claude auth status --json`. |
+| `FAKE_CLAUDE_AUTH_CODE` | The exit code of `claude auth status --json`. |
+
+## Replies
+
+The script replays the recorded lines of `tests/fixtures/claude-2.1.335/`, with the session ID and the request IDs of the driver:
+
+- `initialize`: line 1 of `turn-control/initialize/stdout.jsonl`. The `account` object has the placeholder e-mail address `fake.user@example.com`, or the `account` of a route scenario. The route values are the recorded values of `docs/drivers.md`, "Claude Code: the signals".
+- `mcp_status`: a line of `bus/control-mcp-status/responses.jsonl`, with the bus URL of the MCP configuration file in `config.url` (the real CLI puts the URL with the token there).
+- A user message: `stdout.jsonl` (one turn with partial messages), or `bus/mcp-echo/stdout.jsonl` for the scenario `tool`. The recording of `stdout.jsonl` ran with no MCP server, so its `system/init` has `"mcp_servers":[]`. The script puts the bus (`room`, `connected`) in it, as the real CLI with `--mcp-config` does (`bus/mcp-echo`).
+- End of stdin: exit with code 0.
+
+The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `control_error` are not recorded. The script builds them from the shapes that `docs/drivers.md` gives ("Results that are not a good turn", "Claude Code: no credential", "Control requests on stdin").
+
+## Scenarios
+
+| Scenario | Behaviour |
+| --- | --- |
+| `normal` | The recorded replies. |
+| `tool` | A turn with a `ToolSearch` call and a bus tool call. |
+| `slow_init` | The `initialize` reply comes after 0.2 s. |
+| `silent_init`, `silent_mcp` | No reply to `initialize` or to `mcp_status`. |
+| `control_error` | An error reply to `initialize`. Its text holds the bus URL. |
+| `route_api_key`, `route_bedrock`, `no_credential` | Another `account` in the `initialize` reply. |
+| `bus_failed` | The bus server is `failed` (unknown token). |
+| `bus_pending`, `bus_pending_forever` | The bus server is `pending` for two replies, or for each reply. |
+| `isolation` | A second MCP server is in the `mcp_status` reply. |
+| `exit_on_start`, `exit_on_init`, `login_on_init` | The process exits at its start or at `initialize`, with a stderr line. |
+| `unknown_session`, `unknown_session_late` | With `--resume`: the reply of an unknown session ID, at the start or at `initialize`. |
+| `hang_turn`, `ignore_term` | A turn that starts and never ends. `ignore_term` also ignores `SIGTERM`. |
+| `silent_turn` | A turn that prints no line at all. |
+| `lost_result_cut` | A turn whose `result` line is cut to 40 bytes, so it is not JSON. |
+| `init_other_session`, `init_other_server` | The `system/init` of the turn has another session ID, or a second MCP server. |
+| `init_no_bus` | The `system/init` of the turn lists no MCP server. |
+| `init_unreadable_server` | The `system/init` of the turn lists the bus and a second entry with no `status`. |
+| `init_unreadable` | The `system/init` of the turn has a session ID of 300 bytes, which the parser refuses. |
+| `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background in a process group of its own (`perl` `setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. It writes `ORPHAN <pid>` to the record and exits with code 1. |
+| `stray_then_slow_result` | A line that is not JSON early in the turn, the rest of the turn, 1 s of silence, then the `result`. The turn must complete. |
+| `many_deltas_exit` | The turn of `many_deltas` with its `result`, then an exit with code 0 at once. |
+| `stderr_long_line` | One stderr line of 100 000 bytes at the start. |
+| `exit_mid_turn` | The process exits with code 1 in a turn. |
+| `lost_result` | A turn with no `result` line, and no other lost line. |
+| `failed_turn`, `login_turn` | A turn that fails, or that fails with "Not logged in". |
+| `malformed` | A line that is not JSON and a line of more than 32 MiB before the turn. |
+| `route_change` | The `system/init` of the turn shows an API key. |
+| `many_deltas` | A turn with 600 text deltas. |
+| `stderr_noise` | 3000 stderr lines that hold the bus URL, before the replies. |
+
+## `help-2.1.335.reconstructed.txt`
+
+This file is **not a recording**. No `claude --help` output of 2.1.335 is in the repository, and the tests must not run the real CLI. The text holds the flags of the driver in the form of the `--help` output of Claude Code. Each flag in it is a flag that `docs/drivers.md` says `--help` of 2.1.335 shows, or that the vendor CLI reference lists. The first line of the file says so. The first live test (#76) records `claude --help`, compares it with `required_flags`, and replaces the file with the recording under its real version.

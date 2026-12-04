@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 use tauri::ipc::{Invoke, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 use tempfile::TempDir;
 
 /// The time limit of each wait for an answer or an event. A test that passes
@@ -105,6 +105,44 @@ where
 fn app() -> App<MockRuntime> {
     app_with(commands::handler())
 }
+
+/// The app of a test before its core starts (issue #139). Only a listener
+/// takes it, and `into_app` gives the app to the code that starts the core,
+/// so a listener cannot be added after the core starts: that fails to
+/// compile. Tauri 2.13 adds a listener with `try_lock`, and a listener added
+/// while the sink thread emits can stay pending, so its next event is lost
+/// (review of PR #85, round 4). `each_listener_goes_through_the_unstarted_app`
+/// checks that no test listens on an app or a window directly.
+mod early {
+    use tauri::test::MockRuntime;
+    use tauri::{App, Event, Listener, WebviewWindow};
+
+    pub(super) struct Unstarted(App<MockRuntime>);
+
+    impl Unstarted {
+        pub(super) fn new() -> Self {
+            Self(super::app())
+        }
+
+        /// Registers a handler of the event `name`.
+        pub(super) fn on<F>(&self, name: impl Into<String>, handler: F)
+        where
+            F: Fn(Event) + Send + 'static,
+        {
+            self.0.listen_any(name, handler);
+        }
+
+        /// Ends the time of the listeners: the core starts with this app.
+        /// The window comes only here, so that no handle of the app (a
+        /// window gives one) exists while a listener can still be added.
+        pub(super) fn into_app(self) -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
+            let window = super::main_window(&self.0);
+            (self.0, window)
+        }
+    }
+}
+
+use early::Unstarted;
 
 fn main_window(app: &App<MockRuntime>) -> WebviewWindow<MockRuntime> {
     match app.get_webview_window(MAIN_WINDOW) {
@@ -667,6 +705,9 @@ enum HubMode {
 /// A core with the seeded database. `None` for the hub or the supervisor
 /// gives a handle with no task behind it: each call returns "stopped".
 struct Harness {
+    /// The app lives as long as the harness. No test reads it: each listener
+    /// is registered in `Harness::listening`, before the core starts.
+    #[allow(dead_code, reason = "The harness keeps the app alive.")]
     app: App<MockRuntime>,
     window: WebviewWindow<MockRuntime>,
     core: Arc<Core>,
@@ -681,17 +722,42 @@ impl Harness {
     }
 
     fn with(hub: HubMode, supervisor: Option<SupervisorAnswer>) -> Self {
-        let app = app();
-        let window = main_window(&app);
+        Self::listening(hub, supervisor, |_| ()).0
+    }
+
+    /// A harness whose listeners `setup` registers before the core and the
+    /// thread of its sink exist. Each test that listens registers here.
+    ///
+    /// Tauri 2.13 adds a listener with `try_lock`. While another thread
+    /// emits, the new listener goes to a pending queue that only a later
+    /// emit with a handler drains, so the next event of its name can be lost.
+    /// The provider service sends `providers://changed` at its first
+    /// `refresh`, from the thread of the sink, while the core starts (review
+    /// of PR #85, round 4). The harness then waits until that start event has
+    /// passed, so each test starts with no emit in flight. A listener of
+    /// `providers://changed` gets the start event first.
+    fn listening<T>(
+        hub: HubMode,
+        supervisor: Option<SupervisorAnswer>,
+        setup: impl FnOnce(&Unstarted) -> T,
+    ) -> (Self, T) {
+        let early = Unstarted::new();
+        let listeners = setup(&early);
+        let start = listen(&early, PROVIDERS_CHANGED);
+        let (app, window) = early.into_app();
         let (core, writer, dir) = build_core(&app, hub, supervisor);
+        start
+            .recv_timeout(LIMIT)
+            .expect("the provider service sends its statuses at the start");
         app.state::<CoreState>().set_ready(Arc::clone(&core));
-        Self {
+        let harness = Self {
             app,
             window,
             core,
             writer,
             dir,
-        }
+        };
+        (harness, listeners)
     }
 
     fn writer(&mut self) -> &mut HubWriter {
@@ -800,9 +866,9 @@ fn draft_json() -> Value {
 }
 
 /// Listens to the event `name` and gives each payload as JSON.
-fn listen(app: &App<MockRuntime>, name: &str) -> mpsc::Receiver<Value> {
+fn listen(app: &Unstarted, name: &str) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::channel();
-    app.listen_any(name.to_owned(), move |event| {
+    app.on(name.to_owned(), move |event| {
         let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
         // The receiver can be gone at the end of a test. Never panic in a
         // listener: Tauri calls it with its lock held.
@@ -815,19 +881,23 @@ fn listen(app: &App<MockRuntime>, name: &str) -> mpsc::Receiver<Value> {
 // The scaffold: startup, ACL and registration.
 // ---------------------------------------------------------------------------
 
-/// Note for #74: `state::start_in` starts the provider service with the
-/// default options, which run the login shell probe once #58 lands. When
-/// `state.rs` has a start with options, give this test the options of the
-/// fake providers. The other tests use `build_core`.
+/// `state::start_in` takes the provider options (#58): this test gives the
+/// options of the fake providers, so no login shell runs. The other tests use
+/// `build_core`.
 #[test]
 fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
-    let app = app();
-    let window = main_window(&app);
+    let early = Unstarted::new();
     let data_dir = tempfile::tempdir().unwrap();
 
-    let ready_rx = listen(&app, CORE_READY);
+    let ready_rx = listen(&early, CORE_READY);
+    let (app, window) = early.into_app();
 
-    tauri::async_runtime::block_on(state::start_in(app.handle(), data_dir.path()));
+    tauri::async_runtime::block_on(state::start_in(
+        app.handle(),
+        data_dir.path(),
+        // No login shell in a test: an empty environment, no provider.
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    ));
 
     assert!(data_dir.path().join(store::DATABASE_FILE).is_file());
 
@@ -851,7 +921,12 @@ fn app_info_returns_a_startup_error_when_the_store_does_not_open() {
     // A regular file where the data directory must be. The store cannot create
     // its directory there.
     let blocker = tempfile::NamedTempFile::new().unwrap();
-    tauri::async_runtime::block_on(state::start_in(app.handle(), blocker.path()));
+    tauri::async_runtime::block_on(state::start_in(
+        app.handle(),
+        blocker.path(),
+        // No login shell in a test: an empty environment, no provider.
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    ));
 
     let error = invoke(&window, "app_info").unwrap_err();
     assert_eq!(error["kind"], "startup");
@@ -1573,12 +1648,29 @@ fn payload_json(event: &UiEvent) -> Value {
 
 #[test]
 fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
-    let harness = Harness::new(None, None);
+    let kinds = [
+        ROOM_CHANGED,
+        MEMBER_CHANGED,
+        MESSAGE_APPENDED,
+        MEMBER_ACTIVITY,
+        PROVIDERS_CHANGED,
+    ];
+    let (harness, mut listeners) = Harness::listening(HubMode::Stopped, None, |app| {
+        kinds
+            .iter()
+            .map(|name| (*name, listen(app, name)))
+            .collect::<BTreeMap<&str, mpsc::Receiver<Value>>>()
+    });
+    // The start event of the provider service came first.
+    listeners[PROVIDERS_CHANGED].recv_timeout(LIMIT).unwrap();
     let events = one_event_of_each_kind(&harness);
     let payload_types = event_payload_types();
     let receivers: Vec<(String, mpsc::Receiver<Value>)> = events
         .iter()
-        .map(|event| (event.name().to_owned(), listen(&harness.app, event.name())))
+        .map(|event| {
+            let name = event.name();
+            (name.to_owned(), listeners.remove(name).unwrap())
+        })
         .collect();
 
     // Each `UiEvent` name is a constant of events.rs and an event of
@@ -1617,8 +1709,8 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
 
 #[test]
 fn the_tauri_sink_keeps_the_order_of_the_events_of_each_room() {
-    let harness = Harness::new(None, None);
-    let received = listen(&harness.app, MESSAGE_APPENDED);
+    let (harness, received) =
+        Harness::listening(HubMode::Stopped, None, |app| listen(app, MESSAGE_APPENDED));
     let store = harness.core.store();
     let template = harness
         .block_on(store.messages(&RoomId::from(ROOM), None, 1, None))
@@ -1652,19 +1744,20 @@ fn the_tauri_sink_keeps_the_order_of_the_events_of_each_room() {
 
 #[test]
 fn a_slow_listener_does_not_block_the_caller_of_emit() {
-    let harness = Harness::new(None, None);
     let (gate_tx, gate_rx) = mpsc::channel::<()>();
     let (seen_tx, seen_rx) = mpsc::channel::<i64>();
     // A listener that waits on the gate at the first event, as a webview that
     // does not run the script of the event.
-    harness.app.listen_any(MEMBER_ACTIVITY, move |event| {
-        let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
-        let text = payload["text"].as_str().unwrap_or_default().to_owned();
-        if text == "text 0" {
-            let _ = gate_rx.recv_timeout(LIMIT);
-        }
-        let index = text.trim_start_matches("text ").parse().unwrap_or(-1);
-        let _ = seen_tx.send(index);
+    let (harness, ()) = Harness::listening(HubMode::Stopped, None, |app| {
+        app.on(MEMBER_ACTIVITY, move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
+            let text = payload["text"].as_str().unwrap_or_default().to_owned();
+            if text == "text 0" {
+                let _ = gate_rx.recv_timeout(LIMIT);
+            }
+            let index = text.trim_start_matches("text ").parse().unwrap_or(-1);
+            let _ = seen_tx.send(index);
+        });
     });
 
     // The caller emits in its own thread. If emit waited for the listener,
@@ -1775,22 +1868,20 @@ fn by_id(list: &Value) -> BTreeMap<String, Value> {
 
 #[test]
 fn a_snapshot_and_the_later_events_give_the_state_that_the_commands_read() {
-    let mut harness = Harness::new(None, None);
     // Listen first, then read.
-    let names = [
-        ROOM_CHANGED,
-        MEMBER_CHANGED,
-        MESSAGE_APPENDED,
-        PROVIDERS_CHANGED,
-    ];
-    let (tx, events) = mpsc::channel::<(String, Value)>();
-    for name in names {
-        let tx = tx.clone();
-        harness.app.listen_any(name, move |event| {
-            let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
-            let _ = tx.send((name.to_owned(), payload));
-        });
-    }
+    let (mut harness, events) = Harness::listening(HubMode::Stopped, None, |app| {
+        listen_all(
+            app,
+            &[
+                ROOM_CHANGED,
+                MEMBER_CHANGED,
+                MESSAGE_APPENDED,
+                PROVIDERS_CHANGED,
+            ],
+        )
+    });
+    // The start event of the provider service came first.
+    assert_eq!(events.recv_timeout(LIMIT).unwrap().0, PROVIDERS_CHANGED);
     let mut cache = UiCache::read(&harness.window);
 
     // The test does what the hub does: it commits, then it emits the view
@@ -1956,11 +2047,11 @@ fn the_typescript_check_rejects_json_that_does_not_match() {
 
 /// Listens to each event of `names`. Gives each one as (name, payload), in
 /// the order in which the sink sent them.
-fn listen_all(app: &App<MockRuntime>, names: &[&'static str]) -> mpsc::Receiver<(String, Value)> {
+fn listen_all(app: &Unstarted, names: &[&'static str]) -> mpsc::Receiver<(String, Value)> {
     let (tx, rx) = mpsc::channel();
     for &name in names {
         let tx = tx.clone();
-        app.listen_any(name, move |event| {
+        app.on(name, move |event| {
             let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
             let _ = tx.send((name.to_owned(), payload));
         });
@@ -1979,10 +2070,10 @@ struct Gate {
 const GATE_ROOM: &str = "gate";
 
 impl Gate {
-    fn install(app: &App<MockRuntime>) -> Self {
+    fn install(app: &Unstarted) -> Self {
         let (inside_tx, inside) = mpsc::channel();
         let (open, open_rx) = mpsc::channel::<()>();
-        app.listen_any(ROOM_CHANGED, move |event| {
+        app.on(ROOM_CHANGED, move |event| {
             let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
             if payload["id"] == GATE_ROOM {
                 let _ = inside_tx.send(());
@@ -2044,9 +2135,12 @@ fn activity_of(room: &str, text: &str) -> UiEvent {
 
 #[test]
 fn a_full_state_queue_gives_one_resync_after_the_kept_events() {
-    let harness = Harness::new(None, None);
-    let gate = Gate::install(&harness.app);
-    let events = listen_all(&harness.app, &[MESSAGE_APPENDED, CORE_RESYNC]);
+    let (harness, (gate, events)) = Harness::listening(HubMode::Stopped, None, |app| {
+        (
+            Gate::install(app),
+            listen_all(app, &[MESSAGE_APPENDED, CORE_RESYNC]),
+        )
+    });
     let sink = harness.core.events();
     let views: Vec<UiEvent> = (1..=1100)
         .map(|seq| message_view(&harness, ROOM, seq))
@@ -2087,12 +2181,12 @@ fn a_full_state_queue_gives_one_resync_after_the_kept_events() {
 
 #[test]
 fn activity_never_pushes_out_a_state_event_and_each_room_keeps_its_order() {
-    let harness = Harness::new(None, None);
-    let gate = Gate::install(&harness.app);
-    let events = listen_all(
-        &harness.app,
-        &[MESSAGE_APPENDED, MEMBER_ACTIVITY, CORE_RESYNC],
-    );
+    let (harness, (gate, events)) = Harness::listening(HubMode::Stopped, None, |app| {
+        (
+            Gate::install(app),
+            listen_all(app, &[MESSAGE_APPENDED, MEMBER_ACTIVITY, CORE_RESYNC]),
+        )
+    });
     let sink = harness.core.events();
     let rooms = [ROOM, "room-2"];
     let count = 300;
@@ -2154,17 +2248,20 @@ fn events_during_a_read_applied_after_the_snapshot_give_the_state_of_the_command
     // The real hub commits and emits while the UI reads in another thread.
     // As the UI does (design 8.2), the test holds each event that arrives
     // during the read and applies it after the snapshot.
-    let harness = Harness::with(HubMode::Real, None);
-    let events = listen_all(
-        &harness.app,
-        &[
-            ROOM_CHANGED,
-            MEMBER_CHANGED,
-            MESSAGE_APPENDED,
-            PROVIDERS_CHANGED,
-            CORE_RESYNC,
-        ],
-    );
+    let (harness, events) = Harness::listening(HubMode::Real, None, |app| {
+        listen_all(
+            app,
+            &[
+                ROOM_CHANGED,
+                MEMBER_CHANGED,
+                MESSAGE_APPENDED,
+                PROVIDERS_CHANGED,
+                CORE_RESYNC,
+            ],
+        )
+    });
+    // The start event of the provider service came first.
+    assert_eq!(events.recv_timeout(LIMIT).unwrap().0, PROVIDERS_CHANGED);
     let hub = harness.core.hub().clone();
     let sink = Arc::clone(harness.core.events());
     let impl_id = MemberId::from(IMPL);
@@ -2211,17 +2308,19 @@ fn events_during_a_read_applied_after_the_snapshot_give_the_state_of_the_command
 
         let mut cache = reader.join().unwrap();
         // The hub sent each event of its commands before it answered. A last
-        // event of the test marks the end of this round.
-        sink.emit(UiEvent::ProvidersChanged(
-            harness.core.providers().statuses(),
-        ));
+        // event of the test marks the end of this round. No core code of this
+        // harness sends it: the provider service of `build_core` has one fake
+        // provider, so it sends `providers://changed` with one status, and the
+        // marker has an empty list. The marker is not applied. A core from
+        // `state::start_in` has no provider and sends an empty list at its
+        // start: do not use this marker with such a core.
+        sink.emit(UiEvent::ProvidersChanged(Vec::new()));
         loop {
             let (name, payload) = events.recv_timeout(LIMIT).unwrap();
-            let end = name == PROVIDERS_CHANGED;
-            cache.apply(&name, payload);
-            if end {
+            if name == PROVIDERS_CHANGED && payload == json!([]) {
                 break;
             }
+            cache.apply(&name, payload);
         }
         let read = UiCache::read(&harness.window);
         assert_eq!(
@@ -2316,9 +2415,9 @@ fn forced_interleavings_of_a_read_and_hub_commits_converge() {
     // The gate holds the events of the hub until the test opens it. So the
     // events of commits before and after the read arrive after the snapshot,
     // as the hold rule of design 8.2 makes them.
-    let harness = Harness::with(HubMode::Real, None);
-    let gate = Gate::install(&harness.app);
-    let events = listen_all(&harness.app, &STATE_EVENTS);
+    let (harness, (gate, events)) = Harness::listening(HubMode::Real, None, |app| {
+        (Gate::install(app), listen_all(app, &STATE_EVENTS))
+    });
     let sink = Arc::clone(harness.core.events());
     let mut step = 0;
     // Each case: the hub steps before the read, then the hub steps after it.
@@ -2354,9 +2453,9 @@ fn forced_interleavings_of_a_read_and_hub_commits_converge() {
 
 #[test]
 fn the_real_hub_through_a_stall_a_resync_and_a_new_read_converges() {
-    let harness = Harness::with(HubMode::Real, None);
-    let gate = Gate::install(&harness.app);
-    let events = listen_all(&harness.app, &STATE_EVENTS);
+    let (harness, (gate, events)) = Harness::listening(HubMode::Real, None, |app| {
+        (Gate::install(app), listen_all(app, &STATE_EVENTS))
+    });
     let sink = Arc::clone(harness.core.events());
     let mut cache = UiCache::read(&harness.window);
 
@@ -2392,4 +2491,48 @@ fn a_hub_command_after_the_store_closes_is_unavailable() {
         .unwrap_err();
     assert_eq!(error_kind(&error), "unavailable", "{error}");
     assert_eq!(error["message"], "the core is stopping");
+}
+
+/// Each listener goes through `early::Unstarted`, which exists only before
+/// the core starts. The check reads this file with all white space removed
+/// and finds each direct call of a listen method of Tauri, and each use of
+/// its trait, outside the module `early` (issue #139). The trait is only
+/// imported in `early`, so a direct call does not compile either.
+#[test]
+fn each_listener_goes_through_the_unstarted_app() {
+    let source = include_str!("ipc.rs");
+    let start = source.find("mod early {").unwrap();
+    let mut depth = 0usize;
+    let mut end = start;
+    for (offset, c) in source[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + offset + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let outside: String = format!("{}{}", &source[..start], &source[end..])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for call in [
+        concat!(".listen", "_any"),
+        concat!(".once", "_any"),
+        concat!(".listen", "("),
+        concat!(".listen", "::<"),
+        concat!(".once", "("),
+        // The trait of the listen methods: an import or a path.
+        concat!("Listen", "er"),
+    ] {
+        assert!(
+            !outside.contains(call),
+            "a test calls `{call}` outside the module `early`"
+        );
+    }
 }

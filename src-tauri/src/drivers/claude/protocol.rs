@@ -7,10 +7,16 @@
 //! --include-partial-messages`. It keeps only the fields that the driver uses.
 //! It is strict about these fields and ignores all other fields:
 //!
-//! - A line that is not a JSON object, or a JSON object with an unknown
-//!   `type`, is not an error. The CLI can add event types. The parser ignores
-//!   such a line ([`Inbound::Unknown`], or [`ProtocolError::NotJson`] and
-//!   [`ProtocolError::NotObject`] that the parser ignores).
+//! - A JSON object with an unknown `type` is not an error. The CLI can add
+//!   event types. The parser ignores such a line ([`Inbound::Unknown`]).
+//! - A line that is not a JSON object ([`ProtocolError::NotJson`],
+//!   [`ProtocolError::NotObject`]), is too long, or holds too many values is
+//!   refused as a whole. The parser gives it to the driver as
+//!   `Parsed::Lost`: its type is not known, so it can be the `result` of the
+//!   turn (#140).
+//! - The lists of MCP servers of `system/init` and of the `mcp_status` reply
+//!   have one strict rule, [`read_mcp_servers`]: one entry that cannot be
+//!   read makes the whole list unreadable, and each check fails closed.
 //! - A line of a known `type` with a missing or wrong field that the driver
 //!   needs is a [`ProtocolError::Shape`]. Such fields are the fields that
 //!   judge or filter a line (for example `is_error`, `terminal_reason`,
@@ -19,6 +25,12 @@
 //! - Each other field degrades alone: a wrong `usage` is absent, and a
 //!   content block that cannot be read is left out, but the other blocks of
 //!   the line stay. [`read_line`] lists each such field.
+//! - The parse keeps only the keys that a reader uses, also in the payload of
+//!   a control reply. serde skips each other key and allocates nothing for
+//!   it. An ID, a type or a name longer than 256 bytes is refused, not cut. A
+//!   text that the parser only cuts keeps its first [`MAX_KEPT_TEXT_BYTES`].
+//!   The tool inputs of a line share the budget [`MAX_KEPT_VALUE_BYTES`], and
+//!   a cut gives the problem [`ProtocolError::Cut`].
 //! - The lines for stdin hold no character that a line reader can take as a
 //!   line end.
 //!
@@ -26,8 +38,11 @@
 //! hold a member token, an e-mail address or a message body
 //! (`docs/drivers.md`, "Never log").
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 
+use serde::de;
 use serde_json::{Map, Value};
 
 use crate::model::InputId;
@@ -39,6 +54,51 @@ pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The longest error text that the driver keeps from the CLI, in bytes.
 pub const MAX_ERROR_BYTES: usize = 1024;
+
+/// The most JSON values that [`parse_line`] keeps from one line, outside the
+/// tool inputs (these have the budget [`MAX_KEPT_VALUE_BYTES`]). A line with
+/// more is [`ProtocolError::TooManyValues`]. The parse keeps only the keys
+/// that a reader uses: a key that no reader uses (for example
+/// `tool_use_result`, which holds the diff of a file edit, or `commands` and
+/// `agents` of the `initialize` reply) costs no memory and counts no value. A
+/// recorded line keeps at most a few dozen values.
+///
+/// The memory of one line is measured by `tests/claude_line_memory.rs` (a
+/// counting allocator, 29 hostile shapes, each with its own bound near its
+/// measured value). The doc of
+/// [`StreamParser::on_line`](super::parser::StreamParser::on_line) gives the
+/// numbers. In short: each string that the parse reads can take up to 3 times
+/// its length while the parse runs, when it has an escape, so one line can
+/// take up to 3 times the line (96 MiB above a line of 32 MiB). A shape with
+/// no long string takes at most about 2.6 MiB. A control payload keeps up to
+/// 8 KiB of `error` for each `mcpServers` entry.
+pub const MAX_LINE_VALUES: usize = 8192;
+
+/// The longest part of a text that the parse keeps when the parser only cuts
+/// the text: the `result` text, a control error text, an MCP server error
+/// text and each tool result text. It is longer than `MAX_SUMMARY_BYTES` and
+/// [`MAX_ERROR_BYTES`], so each cut still shows its mark.
+pub const MAX_KEPT_TEXT_BYTES: usize = 8192;
+
+/// The bytes that the tool inputs of one line can take together, counted as
+/// the parsed value holds them in memory: 32 bytes for each value (also each
+/// number, `true`, `false` and `null`), the bytes of each string, 640 bytes
+/// for each object, and for each object entry the bytes of its key and
+/// 96 bytes. A list keeps no spare room. A key that does not fit is not read
+/// into memory. The parse cuts the input where the budget ends, and puts
+/// [`TOOL_INPUT_CUT_MARK`] there: at the end of a cut string, as the last
+/// item of a cut list, and as a key with the value `true` in a cut object.
+/// The line then gives the problem [`ProtocolError::Cut`]. A control payload
+/// is not in this budget: it has its own schema of the keys that a reader
+/// uses.
+pub const MAX_KEPT_VALUE_BYTES: usize = 1024 * 1024;
+
+/// The mark of a cut in a tool input.
+pub const TOOL_INPUT_CUT_MARK: &str = "…[cut: larger than the limit of the driver]";
+
+/// The most problems that [`read_line`] keeps for one line. It counts the
+/// others ([`read_line_counted`]).
+pub const MAX_PROBLEMS_PER_LINE: usize = 8;
 
 /// The `model` of a message that the CLI made itself, for example the reply
 /// to a slash command, a login error or a replayed message after a
@@ -58,6 +118,15 @@ pub enum ProtocolError {
     NotJson,
     #[error("the line is not a JSON object")]
     NotObject,
+    /// The parse would keep more than [`MAX_LINE_VALUES`] values of the line.
+    /// Added by #109: do not match `ProtocolError` with no `_` arm.
+    #[error("the line has more than {limit} JSON values that the driver reads")]
+    TooManyValues { limit: usize },
+    /// The tool inputs of the line are larger than [`MAX_KEPT_VALUE_BYTES`]:
+    /// the parse kept a cut part, marked with [`TOOL_INPUT_CUT_MARK`]. The
+    /// other fields of the line are read. Added by #109.
+    #[error("a tool input is larger than the limit of {limit} bytes; the driver keeps a cut part")]
+    Cut { limit: usize },
     #[error("{what}: the field `{field}` is missing or has a wrong type or value")]
     Shape {
         what: &'static str,
@@ -116,7 +185,10 @@ pub struct SystemInit {
     /// `false` when the CLI sends requests to an endpoint that is not the
     /// endpoint of the vendor.
     pub served_by_anthropic: Option<bool>,
-    pub mcp_servers: Vec<McpServer>,
+    /// The MCP servers and their state. `None`: the list is absent, or one
+    /// of its entries cannot be read ([`read_mcp_servers`]). Each check then
+    /// fails closed (#140).
+    pub mcp_servers: Option<Vec<McpServer>>,
 }
 
 /// One entry of `mcp_servers` in `system/init`.
@@ -441,11 +513,599 @@ pub fn parse_line(line: &str) -> Result<Inbound, ProtocolError> {
 /// [`parse_line`], and a [`ProtocolError::Shape`] for each field that the
 /// reader read as absent because it has a wrong type. The line still gives
 /// its other fields: for example an `assistant` line with an unreadable
-/// `usage` keeps its tool calls.
+/// `usage` keeps its tool calls. The list holds at most
+/// [`MAX_PROBLEMS_PER_LINE`] problems: [`read_line_counted`] also counts the
+/// others.
 pub fn read_line(line: &str) -> Result<(Inbound, Vec<ProtocolError>), ProtocolError> {
-    let mut problems = Vec::new();
+    read_line_counted(line).map(|read| (read.inbound, read.problems))
+}
+
+/// The result of [`read_line_counted`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineRead {
+    pub inbound: Inbound,
+    /// At most [`MAX_PROBLEMS_PER_LINE`] problems, in the order of the line.
+    pub problems: Vec<ProtocolError>,
+    /// The count of the problems after the first [`MAX_PROBLEMS_PER_LINE`].
+    pub dropped_problems: usize,
+}
+
+/// [`read_line`], with the count of the problems that it did not keep.
+pub fn read_line_counted(line: &str) -> Result<LineRead, ProtocolError> {
+    let mut problems = Problems::default();
     let inbound = read_inbound(line, &mut problems)?;
-    Ok((inbound, problems))
+    Ok(LineRead {
+        inbound,
+        problems: problems.kept,
+        dropped_problems: problems.dropped,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The pruned parse (#109)
+//
+// A line is not parsed into a full `serde_json::Value`. The schema below
+// names each key that a reader of this module, or of the payload of a control
+// reply, uses. serde skips each other key with `IgnoredAny`, which allocates
+// nothing, so a key that the parser never reads (for example
+// `tool_use_result.structuredPatch`, `wire_tool_inputs`, or `commands` and
+// `agents` of the `initialize` reply) costs no memory and counts no value.
+//
+// - An ID, a type or a name (`Text::Id`) longer than `MAX_KEPT_NAME_BYTES`
+//   is refused: it becomes an empty list, so that its reader sees a wrong
+//   type. A cut could make two IDs equal.
+// - A text that the parser only cuts keeps its first `MAX_KEPT_TEXT_BYTES`.
+// - A tool `input` is kept whole up to the budget `MAX_KEPT_VALUE_BYTES` of
+//   the line. The budget counts the memory that each kept value takes. A cut
+//   adds `TOOL_INPUT_CUT_MARK` and gives the problem `ProtocolError::Cut`.
+// ---------------------------------------------------------------------------
+
+/// The longest ID, type or name that the parse keeps. A longer one is
+/// refused. Each recorded one is shorter than 100 bytes.
+const MAX_KEPT_NAME_BYTES: usize = 256;
+
+/// What the pruned parse keeps of a text.
+#[derive(Clone, Copy)]
+enum Text {
+    /// An ID, a type or a name: kept whole up to `MAX_KEPT_NAME_BYTES`, else
+    /// refused (kept as an empty list, a wrong type for each reader).
+    Id,
+    /// The whole text.
+    Full,
+    /// The first bytes, cut at a character boundary.
+    Prefix(usize),
+    /// The first bytes, with each bus URL path replaced by `/mcp/<token>`: a
+    /// text that can hold the member token.
+    Redacted(usize),
+    /// An empty text: the type stays visible.
+    Empty,
+}
+
+/// What the pruned parse keeps of the value at one place of a line.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// A string, number, `true`, `false` or `null`. A list or an object at
+    /// this place is kept empty, so that its wrong type stays visible.
+    Scalar(Text),
+    /// An object: only the named keys, each with its own rule.
+    Object(&'static [(&'static str, Keep)]),
+    /// A list of items with one rule.
+    List(&'static Keep),
+    /// A string (with this text rule) or a list of items (with this rule).
+    TextOrList(Text, &'static Keep),
+    /// The whole value, within the byte budget of the line.
+    Bounded,
+    /// Only the presence of a value that is not `null`: kept as `true`.
+    Present,
+}
+
+const S: Keep = Keep::Scalar(Text::Id);
+const KEPT_TEXT: Keep = Keep::Scalar(Text::Prefix(MAX_KEPT_TEXT_BYTES));
+const USAGE: Keep = Keep::Object(&[
+    ("input_tokens", S),
+    ("output_tokens", S),
+    ("cache_read_input_tokens", S),
+    ("cache_creation_input_tokens", S),
+]);
+const RESULT_PART: Keep = Keep::Object(&[("type", S), ("text", KEPT_TEXT), ("tool_name", S)]);
+const BLOCK: Keep = Keep::Object(&[
+    ("type", S),
+    ("id", S),
+    ("name", S),
+    ("input", Keep::Bounded),
+    ("tool_use_id", S),
+    ("is_error", S),
+    (
+        "content",
+        Keep::TextOrList(Text::Prefix(MAX_KEPT_TEXT_BYTES), &RESULT_PART),
+    ),
+]);
+const MESSAGE: Keep = Keep::Object(&[
+    ("id", S),
+    ("model", S),
+    ("usage", USAGE),
+    ("content", Keep::TextOrList(Text::Empty, &BLOCK)),
+]);
+const SERVER: Keep = Keep::Object(&[("name", S), ("status", S)]);
+
+/// The payload of a control reply (`response.response`): the keys that
+/// `route_from_account`, `models_from_initialize` and `bus_status` read, and
+/// the keys of the replies that M3 reads (`interrupt`, `set_model`,
+/// `set_permission_mode`, `get_settings`, `get_context_usage`). Each other
+/// key, for example `commands` and `agents` of `initialize`, the e-mail
+/// address and the organization of `account` and the bus URL in
+/// `mcpServers[].config`, is skipped. `subscriptionType` keeps only its
+/// presence. `mcpServers[].error` keeps its first 8 KiB, with each bus URL
+/// path redacted at the parse, so the payload holds no member token.
+const PAYLOAD: Keep = Keep::Object(&[
+    (
+        "account",
+        Keep::Object(&[
+            ("apiProvider", S),
+            ("apiKeySource", S),
+            ("tokenSource", S),
+            ("subscriptionType", Keep::Present),
+        ]),
+    ),
+    (
+        "models",
+        Keep::List(&Keep::Object(&[
+            ("value", S),
+            ("displayName", S),
+            ("supportsEffort", S),
+            ("supportedEffortLevels", Keep::List(&S)),
+        ])),
+    ),
+    (
+        "mcpServers",
+        Keep::List(&Keep::Object(&[
+            ("name", S),
+            ("status", S),
+            ("error", Keep::Scalar(Text::Redacted(MAX_KEPT_TEXT_BYTES))),
+        ])),
+    ),
+    ("still_queued", Keep::List(&S)),
+    ("cancelled", Keep::List(&S)),
+    ("model", S),
+    ("mode", S),
+    ("applied", Keep::Object(&[("model", S), ("effort", S)])),
+    ("totalTokens", S),
+    ("maxTokens", S),
+]);
+
+const LINE: Keep = Keep::Object(&[
+    ("type", S),
+    ("subtype", S),
+    ("session_id", S),
+    ("apiKeySource", S),
+    ("served_by_anthropic", S),
+    ("mcp_servers", Keep::List(&SERVER)),
+    ("status", S),
+    ("compact_result", S),
+    (
+        "compact_metadata",
+        Keep::Object(&[("trigger", S), ("pre_tokens", S)]),
+    ),
+    (
+        "event",
+        Keep::Object(&[
+            ("type", S),
+            (
+                "delta",
+                Keep::Object(&[("type", S), ("text", Keep::Scalar(Text::Full))]),
+            ),
+        ]),
+    ),
+    ("parent_tool_use_id", S),
+    ("message", MESSAGE),
+    ("isSynthetic", S),
+    ("isReplay", S),
+    ("is_error", S),
+    ("terminal_reason", S),
+    ("num_turns", S),
+    ("local_command", Keep::Present),
+    ("result", KEPT_TEXT),
+    ("usage", USAGE),
+    ("user_message_uuids", Keep::List(&S)),
+    (
+        "response",
+        Keep::Object(&[
+            ("subtype", S),
+            ("request_id", S),
+            ("error", KEPT_TEXT),
+            ("error_code", S),
+            ("response", PAYLOAD),
+        ]),
+    ),
+    ("request_id", S),
+    ("request", Keep::Object(&[("subtype", S)])),
+    ("command_uuid", S),
+    ("state", S),
+]);
+
+/// The memory of one kept value: the `Value` itself, 32 bytes.
+const VALUE_COST: usize = std::mem::size_of::<Value>();
+/// The memory of an object with keys: its first `BTreeMap` node.
+const OBJECT_COST: usize = 640;
+/// The memory of one object entry, besides its key text and its value: the
+/// `String` of the key (24 bytes) and a share of the nodes (11 entries in a
+/// node of 640 bytes, and the inner nodes).
+const ENTRY_COST: usize = 96;
+
+/// The state of the pruned parse of one line.
+struct Prune {
+    /// The values kept outside the budget.
+    values: Cell<usize>,
+    /// The bytes that the tool inputs of the line can still take.
+    budget: Cell<usize>,
+    too_many: Cell<bool>,
+    /// A tool input was cut.
+    cut: Cell<bool>,
+}
+
+impl Prune {
+    fn new() -> Self {
+        Self {
+            values: Cell::new(0),
+            budget: Cell::new(MAX_KEPT_VALUE_BYTES),
+            too_many: Cell::new(false),
+            cut: Cell::new(false),
+        }
+    }
+
+    fn count<E: de::Error>(&self) -> Result<(), E> {
+        let values = self.values.get() + 1;
+        self.values.set(values);
+        if values > MAX_LINE_VALUES {
+            self.too_many.set(true);
+            return Err(E::custom("too many values"));
+        }
+        Ok(())
+    }
+
+    /// Takes `bytes` of the budget. `false` when the budget is too small: the
+    /// budget is then empty, and the parse records a cut.
+    fn spend(&self, bytes: usize) -> bool {
+        let budget = self.budget.get();
+        if bytes <= budget {
+            self.budget.set(budget - bytes);
+            true
+        } else {
+            self.budget.set(0);
+            self.cut.set(true);
+            false
+        }
+    }
+
+    fn out_of_budget(&self) -> bool {
+        self.budget.get() == 0
+    }
+}
+
+/// The first `max` bytes of `text`, cut at a character boundary.
+fn prefix(text: Cow<'_, str>, max: usize) -> String {
+    if text.len() <= max {
+        return text.into_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// `head` and the cut mark, in a string of the exact size.
+fn with_cut_mark(head: &str) -> String {
+    let mut text = String::with_capacity(head.len() + TOOL_INPUT_CUT_MARK.len());
+    text.push_str(head);
+    text.push_str(TOOL_INPUT_CUT_MARK);
+    text
+}
+
+#[derive(Clone, Copy)]
+struct Pruned<'a> {
+    keep: Keep,
+    prune: &'a Prune,
+}
+
+impl<'de> de::DeserializeSeed<'de> for Pruned<'_> {
+    type Value = Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+/// Finds a key in the list of an `Object` rule with no allocation.
+struct KeyIndex(&'static [(&'static str, Keep)]);
+
+impl<'de> de::DeserializeSeed<'de> for KeyIndex {
+    type Value = Option<usize>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for KeyIndex {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.iter().position(|(name, _)| *name == key))
+    }
+}
+
+/// Reads a key of a tool input. It allocates the key only when the key and
+/// its entry fit the budget; else it gives `None`.
+struct BoundedKey<'a>(&'a Prune);
+
+impl<'de> de::DeserializeSeed<'de> for BoundedKey<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for BoundedKey<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.spend(key.len() + ENTRY_COST).then(|| key.to_owned()))
+    }
+}
+
+fn skip_seq<'de, A: de::SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn skip_map<'de, A: de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map
+        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+        .is_some()
+    {}
+    Ok(())
+}
+
+impl Pruned<'_> {
+    fn scalar<E: de::Error>(self, value: Value) -> Result<Value, E> {
+        match self.keep {
+            Keep::Present if value.is_null() => Ok(Value::Null),
+            Keep::Present => Ok(Value::Bool(true)),
+            // A scalar takes the memory of one value.
+            Keep::Bounded if self.prune.spend(VALUE_COST) => Ok(value),
+            Keep::Bounded => Ok(Value::from(TOOL_INPUT_CUT_MARK)),
+            _ => {
+                self.prune.count()?;
+                Ok(value)
+            }
+        }
+    }
+
+    fn text<E: de::Error>(self, text: Cow<'_, str>) -> Result<Value, E> {
+        let rule = match self.keep {
+            Keep::Present => return Ok(Value::Bool(true)),
+            Keep::Bounded => {
+                // A string takes one value and its bytes (`into_owned` and
+                // `prefix` allocate the exact size).
+                let budget = self.prune.budget.get();
+                if self.prune.spend(VALUE_COST + text.len()) {
+                    return Ok(Value::String(text.into_owned()));
+                }
+                let room = budget.saturating_sub(VALUE_COST + TOOL_INPUT_CUT_MARK.len());
+                return Ok(Value::String(with_cut_mark(&prefix(text, room))));
+            }
+            Keep::Scalar(rule) | Keep::TextOrList(rule, _) => rule,
+            Keep::Object(_) | Keep::List(_) => Text::Empty,
+        };
+        self.prune.count()?;
+        Ok(match rule {
+            Text::Id if text.len() > MAX_KEPT_NAME_BYTES => Value::Array(Vec::new()),
+            Text::Id | Text::Full => Value::String(text.into_owned()),
+            Text::Prefix(max) => Value::String(prefix(text, max)),
+            Text::Redacted(max) => Value::String(redact_bus_urls(&prefix(text, max))),
+            Text::Empty => Value::String(String::new()),
+        })
+    }
+}
+
+impl<'de> de::Visitor<'de> for Pruned<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        self.scalar(Value::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        self.scalar(Value::from(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        self.scalar(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        self.scalar(Value::from(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        self.scalar(Value::Null)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+        self.scalar(Value::Null)
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Value, E> {
+        self.text(Cow::Borrowed(text))
+    }
+
+    fn visit_string<E: de::Error>(self, text: String) -> Result<Value, E> {
+        self.text(Cow::Owned(text))
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        match self.keep {
+            Keep::List(item) | Keep::TextOrList(_, item) => {
+                self.prune.count()?;
+                let mut items = Vec::new();
+                while let Some(value) = seq.next_element_seed(Pruned {
+                    keep: *item,
+                    prune: self.prune,
+                })? {
+                    items.push(value);
+                }
+                items.shrink_to_fit();
+                Ok(Value::Array(items))
+            }
+            Keep::Bounded => {
+                if !self.prune.spend(VALUE_COST) {
+                    skip_seq(seq)?;
+                    return Ok(Value::from(TOOL_INPUT_CUT_MARK));
+                }
+                let mut items = Vec::new();
+                loop {
+                    if self.prune.out_of_budget() {
+                        // Mark the cut only when an item is left out.
+                        if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                            self.prune.cut.set(true);
+                            items.push(Value::from(TOOL_INPUT_CUT_MARK));
+                            skip_seq(seq)?;
+                        }
+                        break;
+                    }
+                    match seq.next_element_seed(self)? {
+                        Some(value) => items.push(value),
+                        None => break,
+                    }
+                }
+                // Each item paid for its own value: the list keeps no spare
+                // room.
+                items.shrink_to_fit();
+                Ok(Value::Array(items))
+            }
+            Keep::Present => {
+                skip_seq(seq)?;
+                Ok(Value::Bool(true))
+            }
+            Keep::Scalar(_) | Keep::Object(_) => {
+                self.prune.count()?;
+                skip_seq(seq)?;
+                Ok(Value::Array(Vec::new()))
+            }
+        }
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        match self.keep {
+            Keep::Object(fields) => {
+                self.prune.count()?;
+                let mut out = Map::new();
+                while let Some(index) = map.next_key_seed(KeyIndex(fields))? {
+                    match index.and_then(|index| fields.get(index)) {
+                        Some((name, keep)) => {
+                            let value = map.next_value_seed(Pruned {
+                                keep: *keep,
+                                prune: self.prune,
+                            })?;
+                            out.insert((*name).to_owned(), value);
+                        }
+                        None => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Value::Object(out))
+            }
+            Keep::Bounded => {
+                if !self.prune.spend(VALUE_COST + OBJECT_COST) {
+                    skip_map(map)?;
+                    return Ok(Value::from(TOOL_INPUT_CUT_MARK));
+                }
+                let mut out = Map::new();
+                let mut cut = false;
+                loop {
+                    if self.prune.out_of_budget() {
+                        // Mark the cut only when an entry is left out.
+                        if map.next_key::<de::IgnoredAny>()?.is_some() {
+                            map.next_value::<de::IgnoredAny>()?;
+                            cut = true;
+                        }
+                        break;
+                    }
+                    match map.next_key_seed(BoundedKey(self.prune))? {
+                        None => break,
+                        Some(Some(key)) => {
+                            let value = map.next_value_seed(self)?;
+                            out.insert(key, value);
+                        }
+                        Some(None) => {
+                            // The key does not fit: it is not allocated.
+                            map.next_value::<de::IgnoredAny>()?;
+                            cut = true;
+                            break;
+                        }
+                    }
+                }
+                if cut {
+                    self.prune.cut.set(true);
+                    out.insert(TOOL_INPUT_CUT_MARK.to_owned(), Value::Bool(true));
+                    skip_map(map)?;
+                }
+                Ok(Value::Object(out))
+            }
+            Keep::Present => {
+                skip_map(map)?;
+                Ok(Value::Bool(true))
+            }
+            Keep::Scalar(_) | Keep::List(_) | Keep::TextOrList(..) => {
+                self.prune.count()?;
+                skip_map(map)?;
+                Ok(Value::Object(Map::new()))
+            }
+        }
+    }
+}
+
+/// Parses `line` with the schema [`LINE`]. The flag is true when the parse
+/// cut a tool input.
+fn parse_pruned(line: &str) -> Result<(Value, bool), ProtocolError> {
+    let prune = Prune::new();
+    let mut deserializer = serde_json::Deserializer::from_str(line);
+    let value = de::DeserializeSeed::deserialize(
+        Pruned {
+            keep: LINE,
+            prune: &prune,
+        },
+        &mut deserializer,
+    )
+    .and_then(|value| deserializer.end().map(|()| value));
+    match value {
+        Ok(value) => Ok((value, prune.cut.get())),
+        Err(_) if prune.too_many.get() => Err(ProtocolError::TooManyValues {
+            limit: MAX_LINE_VALUES,
+        }),
+        Err(_) => Err(ProtocolError::NotJson),
+    }
 }
 
 fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, ProtocolError> {
@@ -456,19 +1116,33 @@ fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, Protocol
         });
     }
     // serde_json has a recursion limit, so a deep line is an error, not a
-    // stack overflow.
-    let value: Value = serde_json::from_str(line).map_err(|_| ProtocolError::NotJson)?;
+    // stack overflow. The pruned parse keeps only what the readers use.
+    let (value, cut) = parse_pruned(line)?;
     let Value::Object(map) = value else {
         return Err(ProtocolError::NotObject);
     };
-    let Some(kind) = map.get("type").and_then(Value::as_str) else {
+    if cut {
+        problems.push(ProtocolError::Cut {
+            limit: MAX_KEPT_VALUE_BYTES,
+        });
+    }
+    read_map(map, problems)
+}
+
+/// Reads the object of one line. The tests also give it a full parse, to
+/// check that the schema keeps each key that a reader uses.
+fn read_map(
+    mut map: Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<Inbound, ProtocolError> {
+    let Some(kind) = map.get("type").and_then(Value::as_str).map(str::to_owned) else {
         return Ok(Inbound::Unknown { kind: None });
     };
-    match kind {
+    match kind.as_str() {
         "system" => parse_system(&map, problems).map(Inbound::System),
-        "stream_event" => parse_stream_event(&map).map(Inbound::StreamEvent),
-        "assistant" => parse_assistant(&map, problems).map(Inbound::Assistant),
-        "user" => parse_user(&map, problems).map(Inbound::User),
+        "stream_event" => parse_stream_event(&mut map).map(Inbound::StreamEvent),
+        "assistant" => parse_assistant(&mut map, problems).map(Inbound::Assistant),
+        "user" => parse_user(&mut map, problems).map(Inbound::User),
         "result" => parse_result(&map, problems).map(Inbound::Result),
         "control_response" => parse_control_response(map, problems).map(Inbound::ControlResponse),
         "control_request" => parse_control_request(&map).map(Inbound::ControlRequest),
@@ -625,8 +1299,31 @@ const CONTROL_RESPONSE: &str = "a `control_response` line";
 const CONTROL_REQUEST: &str = "a `control_request` line";
 const COMMAND_LIFECYCLE: &str = "a `command_lifecycle` line";
 
-/// The fields that a reader read as absent because they had a wrong type.
-type Problems = Vec<ProtocolError>;
+/// The fields that a reader read as absent because they had a wrong type: the
+/// first [`MAX_PROBLEMS_PER_LINE`], and a count of the others.
+#[derive(Default)]
+struct Problems {
+    kept: Vec<ProtocolError>,
+    dropped: usize,
+}
+
+impl Problems {
+    fn push(&mut self, problem: ProtocolError) {
+        if self.kept.len() < MAX_PROBLEMS_PER_LINE {
+            self.kept.push(problem);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
+
+/// A string field that must not be empty, for example an ID.
+fn non_empty<'a>(fields: &Fields<'a>, field: &'static str) -> Result<&'a str, ProtocolError> {
+    match fields.str(field)? {
+        "" => Err(fields.error(field)),
+        text => Ok(text),
+    }
+}
 
 /// The value of a field that the driver can do without. A wrong type gives
 /// `None` and a problem.
@@ -664,16 +1361,18 @@ fn parse_system(
     let line = Fields::new(map, SYSTEM);
     match line.str("subtype")? {
         "init" => {
-            // A list that cannot be read is empty: the bus check of the driver
-            // then fails, which is fail closed.
-            let items = soft(line.opt_arr("mcp_servers"), problems).unwrap_or_default();
-            let mcp_servers = each(items, problems, |item, _| {
-                let server = Fields::of(item, SYSTEM, "mcp_servers")?;
-                Ok(McpServer {
-                    name: server.str("name")?.to_owned(),
-                    status: server.str("status")?.to_owned(),
-                })
-            });
+            // A list that cannot be read, also in one entry, is `None`: the
+            // checks of the driver then fail, which is fail closed (#140).
+            let mcp_servers = match soft(line.opt_arr("mcp_servers"), problems) {
+                Some(items) => match read_mcp_servers(items, SYSTEM, "mcp_servers") {
+                    Ok(servers) => Some(servers),
+                    Err(error) => {
+                        problems.push(error);
+                        None
+                    }
+                },
+                None => None,
+            };
             Ok(System::Init(SystemInit {
                 session_id: line.str("session_id")?.to_owned(),
                 // An unreadable route field is absent: the route signal is then
@@ -721,38 +1420,82 @@ fn parse_system(
     }
 }
 
-fn parse_stream_event(map: &Map<String, Value>) -> Result<StreamEvent, ProtocolError> {
-    let line = Fields::new(map, STREAM_EVENT);
-    let event = line.obj("event")?;
-    let stream = match event.str("type")? {
-        "content_block_delta" => {
-            let delta = event.obj("delta")?;
-            match delta.str("type")? {
-                "text_delta" => Stream::TextDelta {
-                    text: delta.str("text")?.to_owned(),
-                },
-                _ => Stream::Other,
+fn parse_stream_event(map: &mut Map<String, Value>) -> Result<StreamEvent, ProtocolError> {
+    let (text_delta, parent_tool_use_id) = {
+        let line = Fields::new(map, STREAM_EVENT);
+        let event = line.obj("event")?;
+        let text_delta = match event.str("type")? {
+            "content_block_delta" => {
+                let delta = event.obj("delta")?;
+                match delta.str("type")? {
+                    "text_delta" => {
+                        delta.str("text")?;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        (
+            text_delta,
+            line.opt_str("parent_tool_use_id")?.map(str::to_owned),
+        )
+    };
+    // Move the text out of the parsed line: a text can be as long as the line.
+    let stream = if text_delta {
+        let text = map
+            .get_mut("event")
+            .and_then(|event| event.get_mut("delta"))
+            .and_then(|delta| delta.get_mut("text"))
+            .map(Value::take);
+        match text {
+            Some(Value::String(text)) => Stream::TextDelta { text },
+            _ => {
+                return Err(ProtocolError::Shape {
+                    what: STREAM_EVENT,
+                    field: "text",
+                });
             }
         }
-        _ => Stream::Other,
+    } else {
+        Stream::Other
     };
     Ok(StreamEvent {
-        parent_tool_use_id: line.opt_str("parent_tool_use_id")?.map(str::to_owned),
+        parent_tool_use_id,
         event: stream,
     })
 }
 
 fn parse_assistant(
-    map: &Map<String, Value>,
+    map: &mut Map<String, Value>,
     problems: &mut Problems,
 ) -> Result<Assistant, ProtocolError> {
+    // Move each tool input out of the parsed line, in the order of the
+    // blocks: an input is never copied.
+    let mut inputs = Vec::new();
+    if let Some(Value::Array(blocks)) = map
+        .get_mut("message")
+        .and_then(|message| message.get_mut("content"))
+    {
+        for block in blocks.iter_mut() {
+            inputs.push(
+                block
+                    .as_object_mut()
+                    .and_then(|block| block.remove("input")),
+            );
+        }
+    }
+    let mut inputs = inputs.into_iter();
     let line = Fields::new(map, ASSISTANT);
     let message = line.obj("message")?;
     // `model` and `parent_tool_use_id` are strict: they tell a replayed or a
     // subagent message.
     let model = message.opt_str("model")?.map(str::to_owned);
     let parent_tool_use_id = line.opt_str("parent_tool_use_id")?.map(str::to_owned);
-    let content = each(message.arr("content")?, problems, read_assistant_block);
+    let content = each(message.arr("content")?, problems, |item, problems| {
+        read_assistant_block(item, inputs.next().flatten(), problems)
+    });
     let usage = soft(message.opt_obj("usage"), problems).and_then(|usage| {
         let read = || -> Result<MessageUsage, ProtocolError> {
             Ok(MessageUsage {
@@ -776,6 +1519,7 @@ fn parse_assistant(
 
 fn read_assistant_block(
     item: &Value,
+    input: Option<Value>,
     problems: &mut Problems,
 ) -> Result<AssistantBlock, ProtocolError> {
     let block = Fields::of(item, ASSISTANT, "message.content")?;
@@ -783,10 +1527,10 @@ fn read_assistant_block(
         "text" => AssistantBlock::Text,
         "thinking" | "redacted_thinking" => AssistantBlock::Thinking,
         "tool_use" => AssistantBlock::ToolUse {
-            id: block.str("id")?.to_owned(),
+            id: non_empty(&block, "id")?.to_owned(),
             name: block.str("name")?.to_owned(),
-            input: match block.map.get("input") {
-                Some(input) => input.clone(),
+            input: match input {
+                Some(input) => input,
                 None => {
                     problems.push(ProtocolError::Shape {
                         what: ASSISTANT,
@@ -800,12 +1544,19 @@ fn read_assistant_block(
     })
 }
 
-fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User, ProtocolError> {
-    let line = Fields::new(map, USER);
-    let message = line.obj("message")?;
-    let content = match message.get("content") {
+fn parse_user(
+    map: &mut Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<User, ProtocolError> {
+    Fields::new(map, USER).obj("message")?;
+    // The readers of the blocks move each text out of the parsed line: a
+    // tool result text is never copied.
+    let content = match map
+        .get_mut("message")
+        .and_then(|message| message.get_mut("content"))
+    {
         Some(Value::String(_)) => vec![UserBlock::Text],
-        Some(Value::Array(items)) => each(items, problems, read_user_block),
+        Some(Value::Array(items)) => each_mut(items, problems, read_user_block),
         _ => {
             return Err(ProtocolError::Shape {
                 what: USER,
@@ -813,6 +1564,7 @@ fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User,
             });
         }
     };
+    let line = Fields::new(map, USER);
     // The three flags are strict: they tell a summary, a replay or a subagent.
     Ok(User {
         is_synthetic: line.opt_bool("isSynthetic")?.unwrap_or(false),
@@ -822,51 +1574,82 @@ fn parse_user(map: &Map<String, Value>, problems: &mut Problems) -> Result<User,
     })
 }
 
-fn read_user_block(item: &Value, problems: &mut Problems) -> Result<UserBlock, ProtocolError> {
-    let block = Fields::of(item, USER, "message.content")?;
-    match block.str("type")? {
-        "tool_result" => {
-            let content = match block.get("content") {
-                None => ToolResultContent::Empty,
-                Some(Value::String(text)) => ToolResultContent::Text(text.clone()),
-                Some(Value::Array(items)) => {
-                    ToolResultContent::Blocks(each(items, problems, |item, _| {
-                        let part = Fields::of(item, USER, "tool_result.content")?;
-                        Ok(match part.str("type")? {
-                            "text" => ResultBlock::Text(part.str("text")?.to_owned()),
-                            "tool_reference" => {
-                                ResultBlock::ToolReference(part.str("tool_name")?.to_owned())
-                            }
-                            other => ResultBlock::Other(plain_name(other)),
-                        })
-                    }))
-                }
-                Some(_) => {
-                    problems.push(ProtocolError::Shape {
-                        what: USER,
-                        field: "tool_result.content",
-                    });
-                    ToolResultContent::Empty
-                }
-            };
-            // An unreadable `is_error` is an error result: never a good result
-            // by guess.
-            let is_error = match block.opt_bool("is_error") {
-                Ok(flag) => flag.unwrap_or(false),
-                Err(error) => {
-                    problems.push(error);
-                    true
-                }
-            };
-            Ok(UserBlock::ToolResult {
-                tool_use_id: block.str("tool_use_id")?.to_owned(),
-                is_error,
-                content,
-            })
+/// [`each`] for items that the reader can take values out of.
+fn each_mut<T>(
+    items: &mut [Value],
+    problems: &mut Problems,
+    mut read: impl FnMut(&mut Value, &mut Problems) -> Result<T, ProtocolError>,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match read(item, problems) {
+            Ok(value) => out.push(value),
+            Err(error) => problems.push(error),
         }
-        "text" => Ok(UserBlock::Text),
-        _ => Ok(UserBlock::Other),
     }
+    out
+}
+
+/// Takes the string at `key` out of an object, if it is a string.
+fn take_string(item: &mut Value, key: &str) -> Option<String> {
+    match item.as_object_mut()?.get_mut(key)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
+fn read_user_block(item: &mut Value, problems: &mut Problems) -> Result<UserBlock, ProtocolError> {
+    match Fields::of(item, USER, "message.content")?.str("type")? {
+        "tool_result" => {}
+        "text" => return Ok(UserBlock::Text),
+        _ => return Ok(UserBlock::Other),
+    }
+    let content = match item
+        .as_object_mut()
+        .and_then(|block| block.get_mut("content"))
+    {
+        None | Some(Value::Null) => ToolResultContent::Empty,
+        Some(Value::String(text)) => ToolResultContent::Text(std::mem::take(text)),
+        Some(Value::Array(parts)) => {
+            ToolResultContent::Blocks(each_mut(parts, problems, |part, _| {
+                let kind = Fields::of(part, USER, "tool_result.content")?.str("type")?;
+                Ok(match kind {
+                    "text" => {
+                        Fields::of(part, USER, "tool_result.content")?.str("text")?;
+                        ResultBlock::Text(take_string(part, "text").unwrap_or_default())
+                    }
+                    "tool_reference" => ResultBlock::ToolReference(
+                        Fields::of(part, USER, "tool_result.content")?
+                            .str("tool_name")?
+                            .to_owned(),
+                    ),
+                    other => ResultBlock::Other(plain_name(other)),
+                })
+            }))
+        }
+        Some(_) => {
+            problems.push(ProtocolError::Shape {
+                what: USER,
+                field: "tool_result.content",
+            });
+            ToolResultContent::Empty
+        }
+    };
+    let block = Fields::of(item, USER, "message.content")?;
+    // An unreadable `is_error` is an error result: never a good result by
+    // guess.
+    let is_error = match block.opt_bool("is_error") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(error) => {
+            problems.push(error);
+            true
+        }
+    };
+    Ok(UserBlock::ToolResult {
+        tool_use_id: non_empty(&block, "tool_use_id")?.to_owned(),
+        is_error,
+        content,
+    })
 }
 
 fn parse_result(
@@ -892,7 +1675,8 @@ fn parse_result(
         is_error: line.bool("is_error")?,
         terminal_reason: line.opt_str("terminal_reason")?.map(str::to_owned),
         subtype: soft(line.opt_str("subtype"), problems).map(str::to_owned),
-        num_turns: soft(line.opt_u64("num_turns"), problems),
+        // `num_turns` is strict: it tells a slash command reply from a turn.
+        num_turns: line.opt_u64("num_turns")?,
         local_command: line.has("local_command"),
         result: soft(line.opt_str("result"), problems).map(str::to_owned),
         usage,
@@ -931,16 +1715,43 @@ fn parse_control_response(
     })
 }
 
+/// Reads a list of MCP servers: `mcp_servers` of `system/init`, or
+/// `mcpServers` of the `mcp_status` reply. The start check and the check of
+/// each turn use this one rule, so that they cannot differ (#140): each entry
+/// is an object with a `name` and a `status` that are strings, and the parse
+/// refuses a name or a status longer than it keeps. The list is read whole or
+/// not at all: one entry that cannot be read makes the list unreadable, so
+/// that a server that the driver cannot see never passes a check.
+pub fn read_mcp_servers(
+    items: &[Value],
+    what: &'static str,
+    field: &'static str,
+) -> Result<Vec<McpServer>, ProtocolError> {
+    items
+        .iter()
+        .map(|item| {
+            let server = Fields::of(item, what, field)?;
+            Ok(McpServer {
+                name: server.str("name")?.to_owned(),
+                status: server.str("status")?.to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// Replaces the part after each `/mcp/` with `<token>`. The path of a bus URL
 /// is `/mcp/<member token>` (`docs/design.md`, section 5.1).
 pub(crate) fn redact_bus_urls(text: &str) -> String {
     const PATH: &str = "/mcp/";
+    const TOKEN_MARK: &str = "<token>";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(position) = rest.find(PATH) {
         out.push_str(&rest[..position + PATH.len()]);
-        out.push_str("<token>");
+        out.push_str(TOKEN_MARK);
         rest = &rest[position + PATH.len()..];
+        // A text that is redacted already keeps its mark one time.
+        rest = rest.strip_prefix(TOKEN_MARK).unwrap_or(rest);
         let end = rest
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ',')
@@ -963,7 +1774,10 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{MARK}", &text[..end])
+    let mut cut = String::with_capacity(end + MARK.len());
+    cut.push_str(&text[..end]);
+    cut.push_str(MARK);
+    cut
 }
 
 fn parse_control_request(map: &Map<String, Value>) -> Result<ControlRequest, ProtocolError> {
@@ -994,6 +1808,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The pruned value of a line, with no cut flag.
+    fn pruned(line: &str) -> Result<Value, ProtocolError> {
+        parse_pruned(line).map(|(value, _)| value)
+    }
 
     fn parse(value: Value) -> Result<Inbound, ProtocolError> {
         parse_line(&value.to_string())
@@ -1144,6 +1963,22 @@ mod tests {
                 json!({"type": "result", "is_error": false, "terminal_reason": 3}),
                 "terminal_reason",
             ),
+            // #109: `num_turns` tells a slash command reply from a turn.
+            (
+                json!({"type": "result", "is_error": false, "num_turns": "0"}),
+                "num_turns",
+            ),
+            (
+                json!({"type": "result", "is_error": false, "num_turns": -1}),
+                "num_turns",
+            ),
+            // #109: the `parent_tool_use_id` of a `stream_event` is strict. A
+            // soft read would make subagent text main-agent text.
+            (
+                json!({"type": "stream_event", "event": {"type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "x"}}, "parent_tool_use_id": 7}),
+                "parent_tool_use_id",
+            ),
             (
                 json!({"type": "system", "subtype": "status", "status": 3}),
                 "status",
@@ -1253,7 +2088,7 @@ mod tests {
 
         // A result keeps its judgement fields and loses only the bad ones.
         let (inbound, problems) = read(json!({"type": "result", "is_error": false,
-            "terminal_reason": "completed", "usage": {"input_tokens": "x"}, "num_turns": "x",
+            "terminal_reason": "completed", "usage": {"input_tokens": "x"},
             "result": 4, "user_message_uuids": [1], "subtype": [], "session_id": {}}));
         let Inbound::Result(result) = inbound else {
             panic!("{inbound:?}");
@@ -1261,15 +2096,10 @@ mod tests {
         assert!(!result.is_error);
         assert_eq!(result.terminal_reason.as_deref(), Some("completed"));
         assert_eq!(
-            (
-                result.usage,
-                result.num_turns,
-                result.result,
-                result.user_message_uuids
-            ),
-            (None, None, None, None)
+            (result.usage, result.result, result.user_message_uuids),
+            (None, None, None)
         );
-        assert_eq!(problems.len(), 6, "{problems:?}");
+        assert_eq!(problems.len(), 5, "{problems:?}");
 
         // `system/init` with unreadable route fields and servers: absent, which
         // makes the route signal and the bus check fail.
@@ -1282,10 +2112,9 @@ mod tests {
                 session_id: "s".into(),
                 api_key_source: None,
                 served_by_anthropic: None,
-                mcp_servers: vec![McpServer {
-                    name: "room".into(),
-                    status: "connected".into()
-                }],
+                // One entry that cannot be read makes the whole list
+                // unreadable (#140): fail closed.
+                mcp_servers: None,
             }))
         );
         assert_eq!(problems.len(), 3, "{problems:?}");
@@ -1412,15 +2241,16 @@ mod tests {
     #[test]
     fn the_debug_output_of_a_control_response_holds_no_payload() {
         let line = json!({"type": "control_response", "response": {"subtype": "success",
-            "request_id": "r1", "response": {"account": {"email": "SECRET"}}}});
+            "request_id": "r1", "response": {"account": {"email": "SECRET-MAIL",
+                "apiProvider": "SECRET"}}}});
         let Inbound::ControlResponse(reply) = parse(line).unwrap() else {
             panic!("not a control response");
         };
         assert_eq!(reply.request_id, "r1");
-        assert_eq!(
-            reply.outcome.as_ref().unwrap()["account"]["email"],
-            "SECRET"
-        );
+        let account = &reply.outcome.as_ref().unwrap()["account"];
+        assert_eq!(account["apiProvider"], "SECRET");
+        // #109: the payload schema keeps no e-mail address at all.
+        assert_eq!(account["email"], Value::Null);
         let text = format!("{reply:?} {:?}", Inbound::ControlResponse(reply.clone()));
         assert!(!text.contains("SECRET"), "{text}");
     }
@@ -1433,5 +2263,603 @@ mod tests {
         assert_eq!(plain_name("a b"), "<other>");
         assert_eq!(plain_name(&"a".repeat(65)), "<other>");
         assert_eq!(plain_name("x@y.z"), "<other>");
+    }
+
+    /// #109: the parse keeps only the keys that the readers use. A key that
+    /// no reader uses is not kept and counts no value, at any depth.
+    #[test]
+    fn the_pruned_parse_keeps_only_the_keys_that_the_readers_use() {
+        let line = json!({"type": "assistant", "wire_tool_inputs": {"t": {"a": 1}},
+            "tool_use_meta": [1, 2], "message": {"id": "m", "model": "x", "stop": "end",
+            "content": [{"type": "text", "text": "the reply", "citations": []},
+                {"type": "tool_use", "id": "t", "name": "B", "input": {"a": [1, {"b": "c"}]},
+                    "caller": {"type": "direct"}}]}});
+        let value = pruned(&line.to_string()).unwrap();
+        assert_eq!(
+            value,
+            json!({"type": "assistant", "message": {"id": "m", "model": "x",
+                "content": [{"type": "text"},
+                    {"type": "tool_use", "id": "t", "name": "B",
+                        "input": {"a": [1, {"b": "c"}]}}]}})
+        );
+        // A list or an object where the rule wants a scalar stays visible as
+        // an empty one; a scalar where it wants an object stays as it is.
+        let value = pruned(r#"{"type":["x"],"message":5,"status":{"a":1}}"#).unwrap();
+        assert_eq!(value, json!({"type": [], "message": 5, "status": {}}));
+        // `local_command` keeps only its presence.
+        let value = pruned(r#"{"local_command":{"big":[1,2,3]}}"#).unwrap();
+        assert_eq!(value, json!({"local_command": true}));
+        let value = pruned(r#"{"local_command":null}"#).unwrap();
+        assert_eq!(value, json!({"local_command": null}));
+        // A text that the parser only cuts keeps its first bytes.
+        let long = "é".repeat(MAX_KEPT_TEXT_BYTES);
+        let value = pruned(&json!({"result": long}).to_string()).unwrap();
+        let kept = value["result"].as_str().unwrap();
+        assert!(kept.len() <= MAX_KEPT_TEXT_BYTES && long.starts_with(kept));
+        // A user message text is not kept.
+        let value = pruned(r#"{"message":{"content":"a long prompt text"}}"#).unwrap();
+        assert_eq!(value, json!({"message": {"content": ""}}));
+    }
+
+    /// #109, review P2-1: a `user` line with a large diff in
+    /// `tool_use_result` keeps its tool result.
+    #[test]
+    fn a_large_unread_key_does_not_drop_the_line() {
+        let lines: Vec<String> = (0..70_000).map(|i| format!("+line {i}")).collect();
+        let line = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+            "tool_use_result": {"type": "update",
+                "structuredPatch": [{"oldStart": 1, "lines": lines}]}});
+        let (inbound, problems) = read_line(&line.to_string()).unwrap();
+        assert!(problems.is_empty());
+        let Inbound::User(user) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert_eq!(
+            user.content,
+            [UserBlock::ToolResult {
+                tool_use_id: "t".into(),
+                is_error: false,
+                content: ToolResultContent::Text("ok".into())
+            }]
+        );
+    }
+
+    /// #109: a tool input and a control payload are kept within one budget
+    /// for each line. A cut shows `TOOL_INPUT_CUT_MARK`.
+    #[test]
+    fn a_large_tool_input_is_cut_with_a_mark() {
+        let small = json!({"file_path": "/x", "content": "short"});
+        let big = "y".repeat(MAX_KEPT_VALUE_BYTES * 2);
+        // The keys in the order of the CLI: `json!` would sort them.
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"t1","name":"Write","input":{small}}},{{"type":"tool_use","id":"t2","name":"Write","input":{{"file_path":"/y","content":"{big}","after":[1,2]}}}},{{"type":"tool_use","id":"t3","name":"Write","input":{{"a":1}}}}]}}}}"#
+        );
+        let (inbound, _) = read_line(&line).unwrap();
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let inputs: Vec<&Value> = assistant
+            .content
+            .iter()
+            .map(|block| match block {
+                AssistantBlock::ToolUse { input, .. } => input,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(*inputs[0], small);
+        // The second input keeps its path and the start of the text.
+        assert_eq!(inputs[1]["file_path"], "/y");
+        let content = inputs[1]["content"].as_str().unwrap();
+        assert!(content.ends_with(TOOL_INPUT_CUT_MARK), "{}", &content[..20]);
+        assert!(content.len() < MAX_KEPT_VALUE_BYTES);
+        assert_eq!(inputs[1][TOOL_INPUT_CUT_MARK], true);
+        // The budget is for the line: the third input is cut also.
+        assert_eq!(*inputs[2], json!(TOOL_INPUT_CUT_MARK));
+        // Nested objects cost their nodes, so a deep input is cut early.
+        let nested = format!("{}0{}", r#"{"a":"#.repeat(100), "}".repeat(100));
+        let items = vec![nested.as_str(); 5000].join(",");
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"t","name":"B","input":[{items}]}}]}}}}"#
+        );
+        let (inbound, _) = read_line(&line).unwrap();
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let AssistantBlock::ToolUse { input, .. } = &assistant.content[0] else {
+            panic!("{assistant:?}");
+        };
+        let items = input.as_array().unwrap();
+        assert!(items.len() < 5000, "{}", items.len());
+        assert_eq!(items.last().unwrap(), TOOL_INPUT_CUT_MARK);
+    }
+
+    /// #109: a line that keeps more values than `MAX_LINE_VALUES` is
+    /// refused, and a line at the limit is read.
+    #[test]
+    fn a_line_with_too_many_kept_values_is_refused() {
+        let line = |blocks: usize| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"m","content":[{}]}}}}"#,
+                vec!["0"; blocks].join(",")
+            )
+        };
+        // The line, `type`, the message, `id` and the content list keep 5
+        // values. Each bad block keeps one.
+        let at_limit = line(MAX_LINE_VALUES - 5);
+        let read = read_line_counted(&at_limit).unwrap();
+        assert_eq!(read.problems.len(), MAX_PROBLEMS_PER_LINE);
+        assert_eq!(
+            read.dropped_problems,
+            MAX_LINE_VALUES - 5 - MAX_PROBLEMS_PER_LINE
+        );
+        assert_eq!(
+            read_line(&line(MAX_LINE_VALUES - 4)).unwrap_err(),
+            ProtocolError::TooManyValues {
+                limit: MAX_LINE_VALUES
+            }
+        );
+        // The hostile line of the review: 5 000 000 bad blocks in 10 MB.
+        assert!(matches!(
+            read_line(&line(5_000_000)),
+            Err(ProtocolError::TooManyValues { .. })
+        ));
+    }
+
+    /// #109: an empty ID is not an ID: the block is unreadable, so no event
+    /// gets an empty ID.
+    #[test]
+    fn a_block_with_an_empty_id_is_unreadable() {
+        let (inbound, problems) = read_line(
+            &json!({"type": "assistant", "message": {"id": "m", "content": [
+                {"type": "tool_use", "id": "", "name": "Bash", "input": {}},
+                {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert_eq!(assistant.content.len(), 1);
+        assert_eq!(
+            problems,
+            [ProtocolError::Shape {
+                what: ASSISTANT,
+                field: "id"
+            }]
+        );
+        let (inbound, problems) = read_line(
+            &json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "", "content": "x"}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let Inbound::User(user) = inbound else {
+            panic!("{inbound:?}");
+        };
+        assert!(user.content.is_empty());
+        assert_eq!(
+            problems,
+            [ProtocolError::Shape {
+                what: USER,
+                field: "tool_use_id"
+            }]
+        );
+    }
+
+    /// #109: the error text of a control reply is cut to `MAX_ERROR_BYTES`,
+    /// at a character boundary.
+    #[test]
+    fn a_control_error_text_is_cut() {
+        let long = "é".repeat(MAX_ERROR_BYTES);
+        let Inbound::ControlResponse(reply) = parse(json!({"type": "control_response",
+            "response": {"subtype": "error", "request_id": "r", "error": long}}))
+        .unwrap() else {
+            panic!("not a control response");
+        };
+        let message = reply.outcome.unwrap_err().message;
+        assert!(message.len() <= MAX_ERROR_BYTES, "{}", message.len());
+        assert!(message.ends_with('…'));
+        assert!(long.starts_with(message.trim_end_matches('…')));
+    }
+
+    // ---------------------------------------------------------------------
+    // Round 2 of the review of PR #124
+    // ---------------------------------------------------------------------
+
+    fn fixture_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-2.1.335")
+    }
+
+    /// The recorded `initialize` reply, with the rows of `commands` and of
+    /// `agents` replaced, in the key order of the CLI (`commands` and
+    /// `agents` come before `models` and `account`).
+    fn initialize_reply(commands: usize, agents: usize, description: usize) -> String {
+        let path = fixture_dir().join("turn-control/initialize/stdout.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().next().unwrap();
+        let rows = |key: &str| {
+            let start = line.find(&format!("\"{key}\":[")).unwrap() + key.len() + 4;
+            let mut depth = 1;
+            let mut end = start;
+            for (index, byte) in line[start..].bytes().enumerate() {
+                match byte {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = start + index;
+                    break;
+                }
+            }
+            (start, end)
+        };
+        let (command_start, command_end) = rows("commands");
+        let command_rows: Vec<&str> =
+            vec![&line[command_start..command_end]; commands.div_ceil(70)];
+        let (agent_start, agent_end) = rows("agents");
+        assert!(command_end < agent_start);
+        let agent_rows: Vec<String> = (0..agents)
+            .map(|index| {
+                format!(
+                    r#"{{"name":"agent-{index}","description":"{}"}}"#,
+                    "d".repeat(description)
+                )
+            })
+            .collect();
+        let agent_rows = if agents == 0 {
+            line[agent_start..agent_end].to_owned()
+        } else {
+            agent_rows.join(",")
+        };
+        let reply = format!(
+            "{}{}{}{}{}",
+            &line[..command_start],
+            command_rows.join(","),
+            &line[command_end..agent_start],
+            agent_rows,
+            &line[agent_end..]
+        );
+        let models_at = reply.find("\"models\":").unwrap();
+        assert!(reply.find("\"commands\":").unwrap() < models_at);
+        assert!(reply.find("\"agents\":").unwrap() < models_at);
+        reply
+    }
+
+    /// Review P1-1: many commands or agents before `account` and `models` do
+    /// not cut the reply. The payload keeps only the keys that a reader
+    /// uses.
+    #[test]
+    fn a_large_initialize_reply_keeps_the_account_and_the_models() {
+        use super::super::parser::{models_from_initialize, route_from_account};
+        for (commands, agents, description) in
+            [(70, 0, 0), (750, 0, 0), (1000, 0, 0), (70, 300, 3000)]
+        {
+            let line = initialize_reply(commands, agents, description);
+            let (inbound, problems) = read_line(&line).unwrap();
+            assert!(problems.is_empty(), "{commands}/{agents}: {problems:?}");
+            let Inbound::ControlResponse(reply) = inbound else {
+                panic!("{inbound:?}");
+            };
+            let payload = reply.outcome.unwrap();
+            assert_eq!(
+                route_from_account(&payload["account"]),
+                Ok(crate::model::Route::Subscription),
+                "{commands} commands, {agents} agents ({} bytes)",
+                line.len()
+            );
+            assert!(!models_from_initialize(&payload).unwrap().is_empty());
+            // Each other key is skipped: also the e-mail address.
+            let keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["account", "models"], "{keys:?}");
+            assert_eq!(payload["account"]["email"], Value::Null);
+            assert_eq!(payload["account"]["subscriptionType"], true);
+        }
+    }
+
+    /// Review round 3, P2-1: each row of `docs/drivers.md`, "Claude Code: the
+    /// signals", in the recorded `initialize` reply. The route keys go
+    /// through the payload schema, so a schema that drops one of them fails
+    /// here.
+    #[test]
+    fn each_route_row_reads_the_same_through_the_payload_schema() {
+        use super::super::parser::{RouteProblem, route_from_account};
+        use crate::model::Route;
+        let path = fixture_dir().join("turn-control/initialize/stdout.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().next().unwrap();
+        let start = line.find("\"account\":{").unwrap() + "\"account\":".len();
+        let end = start + line[start..].find('}').unwrap() + 1;
+        let rows = [
+            (
+                json!({"apiProvider": "firstParty", "email": "a@b.c", "organization": "Org",
+                    "subscriptionType": "<plan>"}),
+                Ok(Route::Subscription),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "claude.ai"}),
+                Err(RouteProblem::ApiKey("ANTHROPIC_API_KEY".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "ANTHROPIC_AUTH_TOKEN"}),
+                Err(RouteProblem::Token("ANTHROPIC_AUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"}),
+                Err(RouteProblem::Token("CLAUDE_CODE_OAUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper",
+                    "tokenSource": "apiKeyHelper"}),
+                Err(RouteProblem::ApiKey("apiKeyHelper".into())),
+            ),
+            (
+                json!({"apiProvider": "bedrock"}),
+                Err(RouteProblem::OtherProvider("bedrock".into())),
+            ),
+            (
+                json!({"apiProvider": "vertex"}),
+                Err(RouteProblem::OtherProvider("vertex".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "none"}),
+                Err(RouteProblem::NoCredential),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "none"}),
+                Err(RouteProblem::ApiKey("ANTHROPIC_API_KEY".into())),
+            ),
+        ];
+        for (account, expected) in rows {
+            let reply = format!("{}{account}{}", &line[..start], &line[end..]);
+            let (inbound, problems) = read_line(&reply).unwrap();
+            assert!(problems.is_empty(), "{account}: {problems:?}");
+            let Inbound::ControlResponse(reply) = inbound else {
+                panic!("{inbound:?}");
+            };
+            let payload = reply.outcome.unwrap();
+            assert_eq!(
+                route_from_account(&payload["account"]),
+                expected,
+                "{account}"
+            );
+            // The account keeps no identity: no e-mail address, no
+            // organization, no plan text.
+            let kept = &payload["account"];
+            assert_eq!(kept["email"], Value::Null, "{account}");
+            assert_eq!(kept["organization"], Value::Null, "{account}");
+            assert!(!kept.to_string().contains("<plan>"), "{account}");
+        }
+    }
+
+    /// Review round 3, P2-1 and P3-2: an `mcp_status` entry keeps only
+    /// `name`, `status` and `error`. The error keeps at most
+    /// `MAX_KEPT_TEXT_BYTES`, with each bus URL path redacted at the parse:
+    /// the member token is not kept.
+    #[test]
+    fn an_mcp_status_entry_keeps_no_token() {
+        let long = "e".repeat(3 * MAX_KEPT_TEXT_BYTES);
+        let line = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": "mcp-0", "response": {"mcpServers": [
+                {"name": "room", "status": "failed",
+                    "error": "SSE error at http://127.0.0.1:4100/mcp/SECRETTOKEN (ECONNREFUSED)",
+                    "config": {"type": "http", "url": "http://127.0.0.1:4100/mcp/SECRETTOKEN"},
+                    "serverInfo": {"name": "room-test"}, "tools": [{"name": "send"}]},
+                {"name": "other", "status": "failed", "error": long}]}}});
+        let (inbound, problems) = read_line(&line.to_string()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let Inbound::ControlResponse(reply) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let payload = reply.outcome.unwrap();
+        assert!(!payload.to_string().contains("SECRETTOKEN"), "{payload}");
+        let first = payload["mcpServers"][0].as_object().unwrap();
+        let keys: Vec<&String> = first.keys().collect();
+        assert_eq!(keys, ["error", "name", "status"]);
+        assert_eq!(
+            first["error"],
+            "SSE error at http://127.0.0.1:4100/mcp/<token> (ECONNREFUSED)"
+        );
+        let error = payload["mcpServers"][1]["error"].as_str().unwrap();
+        assert!(error.len() <= MAX_KEPT_TEXT_BYTES, "{}", error.len());
+        // `bus_status` redacts again with no second mark.
+        let status = super::super::parser::bus_status(&payload, "room").unwrap();
+        assert_eq!(
+            format!("{:?}", status.state),
+            "Failed { error: Some(\"SSE error at http://127.0.0.1:4100/mcp/<token> (ECONNREFUSED)\") }"
+        );
+    }
+
+    /// Review P2-2: an ID that is longer than the limit is refused, not cut. A
+    /// cut could make two IDs equal. An ID at the limit is kept.
+    #[test]
+    fn an_over_long_id_is_refused() {
+        let id = |len: usize, last: char| format!("{}{last}", "a".repeat(len - 1));
+        for (len, kept) in [
+            (MAX_KEPT_NAME_BYTES, true),
+            (MAX_KEPT_NAME_BYTES + 1, false),
+            (267, false),
+        ] {
+            let line = json!({"type": "assistant", "message": {"id": "m", "content": [
+                {"type": "tool_use", "id": id(len, 'x'), "name": "B", "input": {}}]}});
+            let (inbound, problems) = read_line(&line.to_string()).unwrap();
+            let Inbound::Assistant(assistant) = inbound else {
+                panic!("{inbound:?}");
+            };
+            assert_eq!(assistant.content.len(), usize::from(kept), "{len}");
+            assert_eq!(problems.len(), usize::from(!kept), "{len}");
+            let line = json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id(len, 'y'), "content": "ok"}]}});
+            let (inbound, _) = read_line(&line.to_string()).unwrap();
+            let Inbound::User(user) = inbound else {
+                panic!("{inbound:?}");
+            };
+            assert_eq!(user.content.len(), usize::from(kept), "{len}");
+        }
+        let long = "s".repeat(300);
+        for line in [
+            json!({"type": "system", "subtype": "init", "session_id": long}),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": long}}),
+            json!({"type": "command_lifecycle", "command_uuid": long, "state": "started"}),
+        ] {
+            assert!(
+                matches!(parse(line.clone()), Err(ProtocolError::Shape { .. })),
+                "{line}"
+            );
+        }
+    }
+
+    /// Review P3-1: an input that fits the budget exactly has no cut mark. One
+    /// more item has the mark.
+    #[test]
+    fn an_input_that_fits_the_budget_has_no_cut_mark() {
+        let read = |input: &str| {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"t","name":"B","input":{input}}}]}}}}"#
+            );
+            let (inbound, problems) = read_line(&line).unwrap();
+            let Inbound::Assistant(assistant) = inbound else {
+                panic!("{inbound:?}");
+            };
+            let AssistantBlock::ToolUse { input, .. } = assistant.content[0].clone() else {
+                panic!("{assistant:?}");
+            };
+            (input, problems)
+        };
+        // A list of one string uses the budget exactly: the list and the
+        // string take one value each, and the string its bytes.
+        let exact = "s".repeat(MAX_KEPT_VALUE_BYTES - 2 * VALUE_COST);
+        let (input, problems) = read(&format!(r#"["{exact}"]"#));
+        assert_eq!(input, json!([exact]));
+        assert!(problems.is_empty());
+        let (input, problems) = read(&format!(r#"["{exact}",1]"#));
+        assert_eq!(input, json!([exact, TOOL_INPUT_CUT_MARK]));
+        assert_eq!(
+            problems,
+            [ProtocolError::Cut {
+                limit: MAX_KEPT_VALUE_BYTES
+            }]
+        );
+        // The same for an object: its last entry fits exactly.
+        let key_room = MAX_KEPT_VALUE_BYTES - 2 * VALUE_COST - OBJECT_COST - ENTRY_COST - 1;
+        let (input, problems) = read(&format!(r#"{{"k":"{}"}}"#, "v".repeat(key_room)));
+        assert_eq!(input["k"].as_str().unwrap().len(), key_room);
+        assert!(problems.is_empty());
+        let (input, problems) = read(&format!(r#"{{"k":"{}","l":1}}"#, "v".repeat(key_room)));
+        assert_eq!(input[TOOL_INPUT_CUT_MARK], true);
+        assert_eq!(problems.len(), 1);
+        // A key that does not fit is not kept, not even in part.
+        let (input, _) = read(&format!(
+            r#"{{"{}":1}}"#,
+            "k".repeat(2 * MAX_KEPT_VALUE_BYTES)
+        ));
+        assert_eq!(input, json!({TOOL_INPUT_CUT_MARK: true}));
+    }
+
+    /// Review P3-2: a cut inside a character of 3 bytes moves back to the
+    /// start of the character, at each limit.
+    #[test]
+    fn a_cut_inside_a_character_keeps_whole_characters() {
+        // `€` has 3 bytes: neither 8 192 nor the budget is a multiple of 3.
+        let euros = "€".repeat(MAX_KEPT_TEXT_BYTES);
+        let line = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": euros}]}});
+        let (inbound, _) = read_line(&line.to_string()).unwrap();
+        let Inbound::User(user) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let UserBlock::ToolResult {
+            content: ToolResultContent::Text(kept),
+            ..
+        } = &user.content[0]
+        else {
+            panic!("{user:?}");
+        };
+        assert!(kept.len() <= MAX_KEPT_TEXT_BYTES && kept.len() > MAX_KEPT_TEXT_BYTES - 3);
+        assert!(euros.starts_with(kept.as_str()));
+        let big = "€".repeat(MAX_KEPT_VALUE_BYTES);
+        let line = json!({"type": "assistant", "message": {"id": "m", "content": [
+            {"type": "tool_use", "id": "t", "name": "B", "input": [big]}]}});
+        let (inbound, _) = read_line(&line.to_string()).unwrap();
+        let Inbound::Assistant(assistant) = inbound else {
+            panic!("{inbound:?}");
+        };
+        let AssistantBlock::ToolUse { input, .. } = &assistant.content[0] else {
+            panic!("{assistant:?}");
+        };
+        let text = input[0].as_str().unwrap();
+        let head = text.strip_suffix(TOOL_INPUT_CUT_MARK).unwrap();
+        assert!(big.starts_with(head));
+        assert_eq!(head.len() % 3, 0);
+        assert!(prefix(Cow::Borrowed("a€"), 2) == "a");
+    }
+
+    /// Review P3-3: the schema keeps each key that a reader uses. Each recorded
+    /// line gives the same result with the pruned parse and with a full
+    /// parse (for a control reply: the same results of its readers).
+    #[test]
+    fn the_schema_keeps_each_key_that_a_reader_uses() {
+        use super::super::parser::{bus_status, models_from_initialize, route_from_account};
+        let mut files = Vec::new();
+        let mut dirs = vec![fixture_dir()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut lines = 0;
+        for file in files {
+            for line in std::fs::read_to_string(&file).unwrap().lines() {
+                let Ok(Value::Object(full)) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                lines += 1;
+                let mut full_problems = Problems::default();
+                let full = read_map(full, &mut full_problems);
+                let pruned = read_line_counted(line);
+                match (full, pruned) {
+                    (Ok(Inbound::ControlResponse(full)), Ok(read)) => {
+                        let Inbound::ControlResponse(pruned) = read.inbound else {
+                            panic!("{}", file.display());
+                        };
+                        assert_eq!(full.request_id, pruned.request_id);
+                        match (full.outcome, pruned.outcome) {
+                            (Ok(full), Ok(pruned)) => {
+                                assert_eq!(
+                                    route_from_account(&full["account"]),
+                                    route_from_account(&pruned["account"])
+                                );
+                                assert_eq!(
+                                    models_from_initialize(&full).ok(),
+                                    models_from_initialize(&pruned).ok()
+                                );
+                                assert_eq!(
+                                    bus_status(&full, "room").ok(),
+                                    bus_status(&pruned, "room").ok()
+                                );
+                            }
+                            (full, pruned) => assert_eq!(full.err(), pruned.err()),
+                        }
+                    }
+                    (Ok(full), Ok(read)) => {
+                        assert_eq!(full, read.inbound, "{}", file.display());
+                        assert_eq!(full_problems.kept, read.problems, "{}", file.display());
+                    }
+                    (full, pruned) => {
+                        assert_eq!(full.err(), pruned.err(), "{}", file.display());
+                    }
+                }
+            }
+        }
+        assert!(lines > 1000, "{lines} lines");
     }
 }

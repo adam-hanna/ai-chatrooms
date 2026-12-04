@@ -53,7 +53,17 @@ export type UiState = {
 };
 
 export type Action =
-  | { type: "snapshot"; snapshot: RoomSnapshot; messages: MessageView[] }
+  /**
+   * A snapshot of a room. `keepOlderFrom`: keep the cached messages from this
+   * `seq` up to the page when they join it (older pages that the user loaded);
+   * absent or `null`: keep none (design 8.3).
+   */
+  | {
+      type: "snapshot";
+      snapshot: RoomSnapshot;
+      messages: MessageView[];
+      keepOlderFrom?: number | null;
+    }
   | { type: "event"; event: CoreEvent }
   | { type: "rooms"; rooms: RoomSummary[] }
   | { type: "providers"; providers: ProviderStatus[] }
@@ -100,7 +110,7 @@ export function reduce(state: UiState, action: Action): UiState {
     case "rooms":
       return reduceRooms(state, action.rooms);
     case "snapshot":
-      return reduceSnapshot(state, action.snapshot, action.messages);
+      return reduceSnapshot(state, action.snapshot, action.messages, action.keepOlderFrom ?? null);
     case "messages":
       return reduceMessages(state, action.roomId, action.messages, action.complete);
     case "older":
@@ -139,7 +149,23 @@ function reduceRooms(state: UiState, list: RoomSummary[]): UiState {
   };
 }
 
-function reduceSnapshot(state: UiState, snapshot: RoomSnapshot, list: MessageView[]): UiState {
+/**
+ * The page of a snapshot as the cache takes it: the messages of the room, in
+ * `seq` order, the run with no gap that holds the newest message.
+ */
+export function pageRun(list: MessageView[], roomId: string): MessageView[] {
+  return contiguous(
+    list.filter((message) => message.roomId === roomId),
+    null,
+  ).messages;
+}
+
+function reduceSnapshot(
+  state: UiState,
+  snapshot: RoomSnapshot,
+  list: MessageView[],
+  keepOlderFrom: number | null,
+): UiState {
   const roomId = snapshot.room.id;
   const members: Record<string, MemberView> = {};
   for (const member of snapshot.members) {
@@ -156,18 +182,21 @@ function reduceSnapshot(state: UiState, snapshot: RoomSnapshot, list: MessageVie
     }
   }
   // The snapshot replaces the message cache with its page (design 8.2). It
-  // keeps the older cached messages (older pages that the user loaded) only
-  // when they join the page with no gap; the controller then reads them
-  // again, because an older message can have a lost change (`failedFor`).
+  // keeps the cached messages from `keepOlderFrom` (older pages that the user
+  // loaded; the controller sets it and caps it) only when they join the page
+  // with no gap; the controller then reads them again, because an older
+  // message can have a lost change (`failedFor`).
   const page = contiguous(
     list.filter((message) => message.roomId === roomId),
     null,
   );
   const pageFirst = page.messages[0]?.seq;
   const older =
-    previous === null || pageFirst === undefined
+    previous === null || pageFirst === undefined || keepOlderFrom === null
       ? []
-      : previous.messages.filter((message) => message.seq < pageFirst);
+      : previous.messages.filter(
+          (message) => message.seq >= keepOlderFrom && message.seq < pageFirst,
+        );
   const joins = older.length > 0 && older.at(-1)?.seq === (pageFirst ?? 0) - 1;
   const messages = joins ? [...older, ...page.messages] : page.messages;
   const gap = page.gap;

@@ -332,6 +332,31 @@ pub fn new_process_group(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
+/// Makes the directory `path` with mode 0700: only the owner can list it or
+/// open a file in it. The parent must exist, and `path` must not exist. The
+/// Claude driver keeps the MCP configuration file with the member token in
+/// such a directory (PRD 12).
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Makes the new file `path` with mode 0600 and writes `bytes`. The file is
+/// never readable by another user: the mode is set when the file is made, in
+/// one step (`O_CREAT | O_EXCL`). The call fails when `path` exists, also as
+/// a symbolic link.
+pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
 /// The login shell of the account of the core, from the user database
 /// (`getpwuid_r`). `cli_env` uses it when `SHELL` is not set
 /// (`docs/design.md`, section 6, "Probe"). `None` when the account has no
@@ -380,6 +405,58 @@ pub fn account_shell() -> Option<std::path::PathBuf> {
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal()
+}
+
+// File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
+// the check that a file is executable, and helpers of its tests. The block
+// of issue #68 below has the descriptor code of the watchdog pipe.
+
+/// An `OsString` from raw bytes, for example a name or a value of the output
+/// of `env -0`. On Unix each byte sequence is a valid `OsString`.
+pub fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes)
+}
+
+/// Tells if `path` is a file that this user can execute (`access` with
+/// `X_OK`). The check follows symbolic links. A directory is not an
+/// executable file.
+#[allow(unsafe_code)]
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid string that ends with a NUL. `access` only
+    // reads it.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// The session of a process (`getsid`), or `None` when it is gone. Tests
+/// check with it that a child leads its own session.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn session_id(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: `getsid` only reads.
+    let session = unsafe { libc::getsid(pid) };
+    u32::try_from(session).ok()
+}
+
+/// Sets the permission bits of a file. Tests make fake CLIs with it.
+#[cfg(test)]
+pub(crate) fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Makes a symbolic link at `link` to `target`. Tests use it.
+#[cfg(test)]
+pub(crate) fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
 }
 
 // ---------------------------------------------------------------------------

@@ -209,43 +209,51 @@ export function installFacts(install: ProviderInstall): { path: string; version:
   }
 }
 
-const HOME_PREFIXES = [
-  /^\/Users\/[^/]+(?=\/|$)/,
-  /^\/home\/[^/]+(?=\/|$)/,
-  /^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/,
-];
-
 /**
  * Replaces the home directory at the start of a path with `~`, so that a
- * screenshot of the panel does not show the name of the user account.
+ * screenshot of the panel does not show the name of the user account. It is
+ * `shortenHomePaths` on one path, so that the two cannot disagree.
  */
 export function shortenHome(path: string): string {
-  for (const prefix of HOME_PREFIXES) {
-    if (prefix.test(path)) {
-      return path.replace(prefix, "~");
-    }
-  }
-  return path;
+  return shortenHomePaths(path);
 }
 
-// The same home directories as `HOME_PREFIXES`, inside a text: at the start
-// or after a space, a quote, a bracket, `=` or `:`.
+// A home directory in a text: `/Users/<name>`, `/home/<name>` or
+// `C:\Users\<name>`, also on another volume of macOS
+// (`/Volumes/<volume>/Users/<name>`, `/System/Volumes/<volume>/Users/<name>`;
+// a volume name can hold spaces). It starts after the start of the text or
+// after a character that cannot be in a path name (so also after `file://`, a
+// bracket, a comma or an angle bracket), and not after a letter, a digit, `.`,
+// `~` or `-`. The account name ends at a character that cannot be in it (also
+// `=` and `&`, which start the value of a query). `/Users/Shared` is not a
+// home, but `/Users/Shared-zed` is.
+//
+// Not found (rare): a home path right after a letter (`-C/Users/name` in an
+// argument of git), other cases of `/Users` (`/users`, `/USERS`: `/users/42`
+// is also a web route), slashes with a backslash before them (JSON), and a
+// name with a curly apostrophe stops at the next space.
+const NAME_CHAR = String.raw`[^/\\\s"'\`()[\]{}<>,;:|=&]`;
+const NAME = String.raw`(?!Shared(?:[/\\]|[.?!…]*(?!${NAME_CHAR})))${NAME_CHAR}+`;
 const HOME_IN_TEXT = [
-  /(^|[\s"'`(=:])\/Users\/[^/\s"'`)]+(?=[/\s"'`)]|$)/g,
-  /(^|[\s"'`(=:])\/home\/[^/\s"'`)]+(?=[/\s"'`)]|$)/g,
-  /(^|[\s"'`(=:])[A-Za-z]:\\Users\\[^\\\s"'`)]+(?=[\\\s"'`)]|$)/g,
+  new RegExp(String.raw`(^|[^\w.~-])(?:(?:\/System)?\/Volumes\/[^/\n]+)?\/Users\/(${NAME})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])\/home\/(${NAME})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${NAME})`, "g"),
 ];
 
 /**
  * Replaces each home directory in a text of the core (for example an error
  * that names the configured path of a CLI) with `~`, as `shortenHome` does
- * for a path. The core is meant to send safe texts. This only keeps the name
+ * for a path. The punctuation at the end of a sentence after the account
+ * name stays (`.`, `?`, `!`, `…`). The core is meant to send safe texts. This only keeps the name
  * of the user account out of a screenshot.
  */
 export function shortenHomePaths(text: string): string {
   let result = text;
   for (const pattern of HOME_IN_TEXT) {
-    result = result.replace(pattern, "$1~");
+    result = result.replace(pattern, (_match, before: string, name: string) => {
+      const stops = /[.?!…]+$/.exec(name)?.[0] ?? "";
+      return `${before}~${stops}`;
+    });
   }
   return result;
 }

@@ -83,9 +83,11 @@ pub enum Probe {
     Given(BTreeMap<OsString, OsString>),
 }
 
-/// The options of [`ProviderService::start_with`]. `ProviderService::start`
-/// uses [`ProviderOptions::default`]: the login shell of the app, no path of
-/// its own, and each check.
+/// The options of [`ProviderService::start_with`]. The type has no
+/// `Default`: each caller says where the environment comes from. Only the
+/// entry point of the app (`lib.rs`) uses [`ProviderOptions::login_shell`];
+/// a test gives [`Probe::Given`] or a probe with a throwaway `HOME` and
+/// `ZDOTDIR` (`tests/architecture.rs` checks it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderOptions {
     pub probe: Probe,
@@ -101,17 +103,18 @@ pub struct ProviderOptions {
     pub check_cli: bool,
 }
 
-impl Default for ProviderOptions {
-    fn default() -> Self {
+impl ProviderOptions {
+    /// The options of the app: the login shell of the user with the
+    /// environment of the app, no path of its own, and each check. Only the
+    /// entry point of the app calls it.
+    pub fn login_shell() -> Self {
         Self {
             probe: Probe::LoginShell(ProbeOptions::from_app_env(PROBE_LIMIT)),
             cli_paths: BTreeMap::new(),
             check_cli: true,
         }
     }
-}
 
-impl ProviderOptions {
     /// Options for a test: the given environment, and `FakeProvider` paths
     /// that are not run. Each provider of `providers` is then installed,
     /// unless its credential state says otherwise.
@@ -191,6 +194,11 @@ pub enum ProbeError {
     NoMarkers,
     #[error("no login shell is known for this account")]
     NoShell,
+    /// A test build, or `AICHATROOMS_NO_LOGIN_SHELL=1`, and the options do
+    /// not give the probe shell both a `HOME` and a `ZDOTDIR` of its own: the
+    /// probe would run the rc files of the user.
+    #[error("the login-shell probe is off in tests unless it gets a HOME and a ZDOTDIR of its own")]
+    Disabled,
 }
 
 /// How `discover` found a CLI.

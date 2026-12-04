@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { type JSX, useLayoutEffect, useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MemberErrorKind } from "../../bindings/MemberErrorKind";
 import type { MemberState } from "../../bindings/MemberState";
@@ -7,11 +8,12 @@ import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { FULL_AUTO_WARNING } from "../setup/FullAuto";
+import { RETRY_WAIT_MS } from "./MemberCard";
 import { MembersPanel } from "./MembersPanel";
 import { ERROR_TEXT_LIMIT, MODEL_LIMIT, ROLE_LIMIT } from "./memberText";
 import {
   FULL_AUTO_NAME,
+  FULL_AUTO_WARNING,
   UNKNOWN_PRESET_NAME,
   UNKNOWN_PRESET_NOTE,
   UNKNOWN_PRESET_WARNING,
@@ -104,6 +106,44 @@ function rows<K extends string, V>(table: Record<K, V>): [K, V][] {
 /** A value that the type cannot hold: the core is newer than the UI. */
 function fromNewerCore<T>(value: unknown): T {
   return value as T;
+}
+
+/**
+ * A panel whose members change from outside React. When the commit shows
+ * `again`, a layout effect calls `onShown`: a reply resolved there continues
+ * after the layout effects of the commit and before its passive effects, as
+ * an IPC reply can in the app (a separate task).
+ */
+function RetryRaceHarness(props: {
+  first: MemberView;
+  again: MemberView;
+  onRetry: (memberId: string) => Promise<void>;
+  onShown: () => void;
+  expose: { members: (list: MemberView[]) => void };
+}): JSX.Element {
+  const { again, onShown } = props;
+  const [members, setMembers] = useState<MemberView[]>([props.first]);
+  props.expose.members = setMembers;
+  useLayoutEffect(() => {
+    if (members[0] === again) {
+      onShown();
+    }
+  }, [members, again, onShown]);
+  return (
+    <MembersPanel members={members} providers={[PROVIDER]} activity={{}} onRetry={props.onRetry} />
+  );
+}
+
+/** Lets one task of the event loop run (a message to itself), with no clock. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
 }
 
 function errored(kind: MemberErrorKind, message = `failure of kind ${kind}`): MemberView {
@@ -214,7 +254,8 @@ describe("the live activity", () => {
     expect(text.endsWith("<b>end</b>")).toBe(true);
     // 3 lines of the narrowest card hold about 75 characters. The clip box
     // hides the oldest text if a line is longer (no layout in jsdom).
-    expect(text.length).toBeLessThanOrEqual(90);
+    // The last 89 characters and the "…" mark.
+    expect(text.length).toBe(90);
     expect(card("impl").querySelector("img, b")).toBeNull();
     // The text is the last child of the box that clips at the top.
     const clip = card("impl").querySelector(".member-activity-clip");
@@ -473,6 +514,55 @@ describe("the error and Retry", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  test("Retry stays busy while the call runs, also when a new member value arrives", async () => {
+    const reply = deferred<void>();
+    const onRetry = vi.fn(() => reply.promise);
+    const view = renderPanel({ members: [errored("other")], onRetry });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    // A new value of the member (for example a new pending count) while the call runs.
+    await settle(() => view.update({ members: [{ ...errored("other"), pendingDeliveries: 1 }] }));
+    const busy = within(card("impl")).getByRole("button", { name: "Retrying… impl" });
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    await settle(() => fireEvent.click(busy));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    // The reply. A new value in `error` came while the call ran: the panel
+    // takes it as the result (it says "Error" again), and the card agrees and
+    // does not wait for another value (issue #137).
+    await settle(() => reply.resolve());
+    expect(within(card("impl")).getByRole("button", { name: "Retry impl" })).toBeTruthy();
+  });
+
+  test("Retry stays busy after the reply when the card renders again with the same member", async () => {
+    const value = errored("other");
+    const view = renderPanel({ members: [value] });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    // A new provider object renders the card again. The member is the same value.
+    await settle(() => view.update({ providers: [{ ...PROVIDER }] }));
+    expect(within(card("impl")).getByRole("button", { name: "Retrying… impl" })).toBeTruthy();
+  });
+
+  test("Retry is active again after the time limit when no new member value comes", async () => {
+    vi.useFakeTimers();
+    try {
+      renderPanel({ members: [errored("other")] });
+      await settle(() =>
+        fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+      );
+      expect(within(card("impl")).getByRole("button", { name: "Retrying… impl" })).toBeTruthy();
+      await settle(() => vi.advanceTimersByTime(RETRY_WAIT_MS - 1));
+      expect(within(card("impl")).getByRole("button", { name: "Retrying… impl" })).toBeTruthy();
+      await settle(() => vi.advanceTimersByTime(1));
+      const again = within(card("impl")).getByRole("button", { name: "Retry impl" });
+      expect(again.getAttribute("aria-disabled")).toBe("false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("Retry stays busy after the reply until the core sends a new member value", async () => {
     const onRetry = vi.fn(() => Promise.resolve());
     const view = renderPanel({ members: [errored("process_exited")], onRetry });
@@ -545,6 +635,17 @@ describe("the error and Retry", () => {
     expect(within(card("impl")).getByRole("alert")).toBeTruthy();
     await settle(() => view.update({ members: [member("impl", { state: "starting" })] }));
     await settle(() => view.update({ members: [errored("other")] }));
+    expect(within(card("impl")).queryByRole("alert")).toBeNull();
+  });
+
+  test("a new message of the same error kind drops the old Retry error", async () => {
+    const onRetry = vi.fn(() => Promise.reject(new CoreError("invalid", "first failure")));
+    const view = renderPanel({ members: [errored("other", "one")], onRetry });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    expect(within(card("impl")).getByRole("alert")).toBeTruthy();
+    await settle(() => view.update({ members: [errored("other", "two")] }));
     expect(within(card("impl")).queryByRole("alert")).toBeNull();
   });
 
@@ -692,7 +793,12 @@ describe("untrusted text", () => {
 
 describe("announcements", () => {
   function liveText(): string {
-    return screen.getByRole("status").textContent ?? "";
+    // Each announcement is one element that ends with a space.
+    return (screen.getByRole("status").textContent ?? "").trim();
+  }
+
+  function liveElements(): Element[] {
+    return [...screen.getByRole("status").children];
   }
 
   test("say nothing at the first render, also for an agent in error", () => {
@@ -733,7 +839,7 @@ describe("announcements", () => {
     const view = renderPanel({ members: [member("impl", { state: "running" })] });
     await settle(() => view.update({ members: [errored("other")] }));
     const first = screen.getByRole("status").firstElementChild;
-    expect(first?.textContent).toBe("impl: Error.");
+    expect(first?.textContent?.trim()).toBe("impl: Error.");
     // Retry: the agent starts, works, and fails again.
     await settle(() => view.update({ members: [member("impl", { state: "starting" })] }));
     // No member needs the user: the old text goes away.
@@ -741,7 +847,7 @@ describe("announcements", () => {
     await settle(() => view.update({ members: [member("impl", { state: "idle" })] }));
     await settle(() => view.update({ members: [errored("other")] }));
     const second = screen.getByRole("status").firstElementChild;
-    expect(second?.textContent).toBe("impl: Error.");
+    expect(second?.textContent?.trim()).toBe("impl: Error.");
     expect(second).not.toBe(first);
   });
 
@@ -750,15 +856,125 @@ describe("announcements", () => {
     const view = renderPanel({ members: [member("impl", { state: "running" }), rev] });
     await settle(() => view.update({ members: [errored("other"), rev] }));
     const first = screen.getByRole("status").firstElementChild;
-    expect(first?.textContent).toBe("impl: Error.");
-    // rev stays in error, so the text stays. impl starts and fails again.
+    expect(first?.textContent?.trim()).toBe("impl: Error.");
+    // rev stays in error (it was never announced). impl starts: its text
+    // is no longer true and goes away. Then impl fails again.
     await settle(() => view.update({ members: [member("impl", { state: "starting" }), rev] }));
-    expect(liveText()).toBe("impl: Error.");
+    expect(liveText()).toBe("");
     await settle(() => view.update({ members: [errored("other"), rev] }));
     const second = screen.getByRole("status").firstElementChild;
-    expect(second?.textContent).toBe("impl: Error.");
+    expect(second?.textContent?.trim()).toBe("impl: Error.");
     // A new element: a screen reader announces the same text again.
     expect(second).not.toBe(first);
+  });
+
+  test("keep only the texts that are still true", async () => {
+    const view = renderPanel({
+      members: [member("a", { state: "running" }), member("b", { state: "running" })],
+    });
+    const errorOf = (id: string) =>
+      member(id, { state: "error", error: { kind: "other", message: "m" } });
+    await settle(() => view.update({ members: [errorOf("a"), member("b", { state: "running" })] }));
+    await settle(() => view.update({ members: [errorOf("a"), errorOf("b")] }));
+    expect(liveText()).toBe("a: Error. b: Error.");
+    const [elementOfA] = liveElements();
+    // b recovers while a stays in error: only "a: Error." stays, in the same
+    // element (a removal is not announced, and a is not announced again).
+    await settle(() =>
+      view.update({ members: [errorOf("a"), member("b", { state: "starting" })] }),
+    );
+    expect(liveText()).toBe("a: Error.");
+    expect(liveElements()).toEqual([elementOfA]);
+  });
+
+  test("say an error again after a Retry when starting and error arrive in one render", async () => {
+    const view = renderPanel({ members: [member("impl", { state: "running" })] });
+    await settle(() => view.update({ members: [errored("other")] }));
+    const first = liveElements()[0];
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    // The reply came. The core then sends a new value that is again the same
+    // error (the change to starting was in the same batch).
+    await settle(() => view.update({ members: [errored("other")] }));
+    expect(liveText()).toBe("impl: Error.");
+    expect(liveElements()[0]).not.toBe(first);
+  });
+
+  test("say an error again after a Retry when the new value comes before the reply", async () => {
+    const reply = deferred<void>();
+    const onRetry = vi.fn(() => reply.promise);
+    const view = renderPanel({ members: [member("impl", { state: "running" })], onRetry });
+    await settle(() => view.update({ members: [errored("other")] }));
+    const first = liveElements()[0];
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    await settle(() => view.update({ members: [errored("other")] }));
+    // Not yet: the call still runs.
+    expect(liveElements()[0]).toBe(first);
+    await settle(() => reply.resolve());
+    expect(liveText()).toBe("impl: Error.");
+    expect(liveElements()[0]).not.toBe(first);
+    // The screen reader hears "Error", and Retry is active again at once, not
+    // after the time limit (issue #137).
+    const button = within(card("impl")).getByRole("button", { name: "Retry impl" });
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+  });
+
+  test("Retry is active at once when the repeated error is committed before the reply and its effects run (review of PR #146, P2-1)", async () => {
+    const reply = deferred<void>();
+    const onRetry = vi.fn(() => reply.promise);
+    const first = errored("other");
+    const again = errored("other");
+    const set: { members: (list: MemberView[]) => void } = { members: () => undefined };
+    render(
+      <RetryRaceHarness
+        first={first}
+        again={again}
+        onRetry={onRetry}
+        onShown={() => reply.resolve()}
+        expose={set}
+      />,
+    );
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", false);
+    try {
+      set.members([again]);
+      // Let React render, commit and run its passive effects (scheduler
+      // tasks): one task at a time, a bounded count, no clock.
+      for (let hop = 0; hop < 50; hop += 1) {
+        await nextTask();
+      }
+    } finally {
+      Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+    }
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(liveText()).toBe("impl: Error.");
+    const button = within(card("impl")).getByRole("button", { name: "Retry impl" });
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+  });
+
+  test("say nothing more after a Retry that the core rejects, or that starts the agent", async () => {
+    const onRetry = vi.fn((): Promise<void> => Promise.reject(new CoreError("invalid", "No.")));
+    const view = renderPanel({ members: [member("impl", { state: "running" })], onRetry });
+    await settle(() => view.update({ members: [errored("other")] }));
+    const first = liveElements()[0];
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    // The card shows the rejection itself. A later value of the same error is not news.
+    await settle(() => view.update({ members: [errored("other")] }));
+    expect(liveElements()).toEqual([first]);
+    // A Retry that starts the agent: no announcement for starting.
+    onRetry.mockImplementation(() => Promise.resolve());
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    await settle(() => view.update({ members: [member("impl", { state: "starting" })] }));
+    expect(liveText()).toBe("");
   });
 
   test("say nothing for a member that joins in error (no earlier state)", async () => {
