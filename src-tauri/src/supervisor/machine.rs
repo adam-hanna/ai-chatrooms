@@ -3964,6 +3964,38 @@ mod tests {
         }
     }
 
+    /// A login error at the result of `prompt` wins over an exit that came
+    /// during the call, also after `TurnStarted`: the member goes to `error`
+    /// (`LoginNeeded`) with no restart, and no attempt counts (PRD 7.4). The
+    /// case of the macOS CI run 47304514515.
+    #[test]
+    fn a_login_error_at_the_result_wins_over_an_exit_during_the_call() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, started("t1"));
+        assert_eq!(run(&mut m, exited()), vec![]);
+        let effects = run(
+            &mut m,
+            Input::Prompted(input(1), Err(DriverError::LoginNeeded("x".to_owned()))),
+        );
+        assert_eq!(
+            effects[..2],
+            [
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Failed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: retry(false),
+                },
+            ]
+        );
+        assert_eq!(error_status(&effects, 2), MemberErrorKind::LoginNeeded);
+        assert_eq!(effects[3..], [Effect::DropDriver]);
+    }
+
     /// Issue #150: a driver that always exits before the turn begins costs
     /// no attempt, and the restart bound still ends the loop in `error`.
     #[test]
@@ -4617,6 +4649,11 @@ mod tests {
             /// The machine handles an exit in this step, so the rule of issue
             /// #150 applies to its `FinishInputs`.
             exit_step: bool,
+            /// The result of a `prompt` call is `LoginNeeded`. A login error
+            /// counts no attempt (PRD 7.4), also when the process exited
+            /// during the call: the machine then goes to `error` for the
+            /// login, not to a restart.
+            login_step: bool,
         }
 
         impl World {
@@ -4645,6 +4682,7 @@ mod tests {
                     stopped: false,
                     counter: 0,
                     exit_in_prompt: false,
+                    login_step: false,
                     exit_step: false,
                 }
             }
@@ -4709,12 +4747,18 @@ mod tests {
                         }
                         true
                     }
+                    Input::Prompted(_, Err(DriverError::LoginNeeded(_))) if ends_call => {
+                        self.exit_in_prompt = false;
+                        false
+                    }
                     Input::Prompted(..) if ends_call => {
                         std::mem::take(&mut self.exit_in_prompt) || cause == Cause::PromptExited
                     }
                     Input::Prompted(..) => cause == Cause::PromptExited,
                     _ => false,
                 };
+                self.login_step = ends_call
+                    && matches!(input, Input::Prompted(_, Err(DriverError::LoginNeeded(_))));
                 if ends_call && !self.stopped {
                     self.pending = None;
                     match &input {
@@ -4826,6 +4870,15 @@ mod tests {
                         // Issue #150: at an exit, an attempt counts only
                         // when the turn began.
                         let began = turn.as_ref().is_some_and(|turn| self.begun.contains(turn));
+                        if self.login_step {
+                            assert_eq!(
+                                *outcome,
+                                InputOutcome::Retry {
+                                    count_attempt: false
+                                },
+                                "a login error counts no attempt"
+                            );
+                        }
                         if self.exit_step {
                             assert_eq!(
                                 *outcome,
@@ -5253,6 +5306,27 @@ mod tests {
                 };
                 self.give(stray);
             }
+        }
+
+        /// The case of the macOS CI run 47304514515: `TurnStarted`, then
+        /// `Exited` while `prompt` is pending, then `Prompted(Err(LoginNeeded))`.
+        /// The login error wins, and counts no attempt (PRD 7.4).
+        #[test]
+        fn a_login_error_at_the_result_wins_over_an_exit_during_the_call() {
+            let mut world = World::new(true);
+            world.give(Input::Begin);
+            for (action, choice) in [
+                (166, 110),
+                (64, 0),
+                (56, 28),
+                (49, 218),
+                (133, 0),
+                (24, 132),
+            ] {
+                world.act(action, choice);
+            }
+            world.finish();
+            assert_eq!(world.m.state(), MemberState::Stopped);
         }
 
         proptest! {
