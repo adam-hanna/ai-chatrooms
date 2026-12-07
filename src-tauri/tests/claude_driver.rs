@@ -1584,7 +1584,9 @@ async fn a_broken_stdin_at_a_prompt_gives_exited() {
     let child = rig.live_child();
     let error = driver.prompt(input("i1", "hello")).await.unwrap_err();
     assert!(matches!(error, DriverError::Exited { .. }), "{error:?}");
-    assert_gone(child).await;
+    // `prompt` returned only after the exit (review round 1 of PR #155,
+    // P3-3): the process is gone at once, with no poll.
+    assert_ne!(platform::check(&child), IdentityCheck::Same);
     // `TurnStarted` went out before the write (the driver duty of design
     // 2.2), and the exit ends that turn.
     let got = until(&mut events, is_exited).await;

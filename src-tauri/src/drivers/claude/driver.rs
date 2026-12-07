@@ -266,8 +266,9 @@ struct State {
     /// Asks the process task to stop the process.
     stop: Option<mpsc::Sender<StopRequest>>,
     /// The driver asked the process to stop (a failed check, a lost line, a
-    /// broken stdin). The process is going away: `prompt` refuses each new
-    /// input with `Exited` and sends no `TurnStarted` (#153).
+    /// broken stdin, a write time limit), or stdout ended. The process is
+    /// going away: `prompt` refuses each new input with `Exited` and sends no
+    /// `TurnStarted` (#153).
     stop_requested: bool,
 }
 
@@ -964,6 +965,10 @@ async fn read_stdout<R: AsyncRead + Unpin>(shared: Arc<Shared>, stdout: R, mut r
         }
     }
     // The exit status. When stdout ended first, wait for it with a limit.
+    // stdout is gone, so the driver can read no event of a new turn: a
+    // `prompt` from now on gets `Exited` (#153). The flag sends no signal;
+    // the stop below comes only when the process does not exit.
+    shared.lock().stop_requested = true;
     let limits = &reader.limits;
     let mut info = *reader.exit.borrow();
     if info.is_none() {
@@ -1685,6 +1690,13 @@ impl ClaudeDriver {
             if state.stop_requested {
                 tracing::debug!(member = %self.member, "claude: a prompt after a stop request is refused");
                 return Err(DriverError::Exited { code: None });
+            }
+            // The process exited, and the reader has not yet ended the
+            // session (it reads what stays in stdout for at most
+            // `exit_drain`). No CLI can get the input.
+            if let Some(info) = *session.exit.borrow() {
+                tracing::debug!(member = %self.member, "claude: a prompt after the exit is refused");
+                return Err(DriverError::Exited { code: info.code });
             }
             let turn_id = state.parser.on_prompt(&wire)?;
             state.begin_turn(input.id.clone(), wire);
@@ -2835,6 +2847,84 @@ mod tests {
         assert_eq!(Instant::now() - begin, limits.exit_wait + limits.stop_limit);
     }
 
+    /// Review round 1 of PR #155, P2-1: a prompt write that runs out of time
+    /// stays `Timeout`, not `Exited`. The writer task still holds the line,
+    /// so the CLI can still read it (duty (b) of design 2.2). The stop is
+    /// requested.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_write_that_times_out_stays_timeout() {
+        let limits = Limits {
+            write: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let (mut driver, _events, requests, _exit) = driver_with_session(true, limits);
+        let Some(mut requests) = requests else {
+            unreachable!()
+        };
+        let result = driver
+            .prompt(TurnInput {
+                id: InputId::from("i1"),
+                text: "hello there".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::Timeout(limit)) if limit == Duration::from_secs(1)),
+            "{result:?}"
+        );
+        if let Some(session) = &driver.session {
+            assert!(session.shared.lock().stop_requested);
+        }
+        // The line waits in the writer: it can still reach the CLI.
+        let held = requests.try_recv().unwrap();
+        assert!(held.line.contains("hello there"), "{}", held.line);
+    }
+
+    /// Review round 1 of PR #155, P3-2: after the exit of the process and
+    /// before the reader ends the session, a prompt gets `Exited` with the
+    /// exit code, and no `TurnStarted`.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_after_the_exit_is_refused_before_the_reader_ends() {
+        let (mut driver, mut events, requests, exit) = driver_with_session(true, Limits::default());
+        let Some(mut requests) = requests else {
+            unreachable!()
+        };
+        exit.send_replace(Some(ExitInfo {
+            code: Some(5),
+            signal: None,
+        }));
+        let result = driver
+            .prompt(TurnInput {
+                id: InputId::from("i1"),
+                text: "hello".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::Exited { code: Some(5) })),
+            "{result:?}"
+        );
+        assert!(events.try_recv().is_err(), "no TurnStarted");
+        assert!(requests.try_recv().is_err(), "nothing on stdin");
+    }
+
+    /// Review round 1 of PR #155, P3-2: the end of stdout marks the process
+    /// as going away at once, so a prompt in the wait for the exit status is
+    /// refused.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_stdout_refuses_later_prompts() {
+        let rig = reader_rig(16, Limits::default());
+        assert!(!rig.shared.lock().stop_requested);
+        drop(rig.stdout);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(rig.shared.lock().stop_requested);
+        // No exit yet: the reader still waits for it.
+        assert!(!rig.task.is_finished());
+        rig.exit.send_replace(exit_code(0));
+        rig.task.await.unwrap();
+        drop(rig.stderr_done);
+    }
+
     /// #140, R11: after a broken pipe, `control` waits for the cause at most
     /// to the deadline of `start` (the 49 s bound), not `exit_wait`.
     #[tokio::test(start_paused = true)]
@@ -2918,6 +3008,7 @@ mod tests {
     /// The reader with an in-memory pipe for stdout, and the exit status,
     /// the end of stderr and the events in the hands of the test.
     struct ReaderRig {
+        shared: Arc<Shared>,
         stdout: tokio::io::DuplexStream,
         exit: watch::Sender<Option<ExitInfo>>,
         stderr_done: oneshot::Sender<()>,
@@ -2931,7 +3022,7 @@ mod tests {
         let (exit, exit_rx) = watch::channel(None);
         let (stderr_done, stderr_rx) = oneshot::channel();
         let task = tokio::spawn(read_stdout(
-            shared,
+            Arc::clone(&shared),
             pipe,
             Reader {
                 exit: exit_rx,
@@ -2942,6 +3033,7 @@ mod tests {
             },
         ));
         ReaderRig {
+            shared,
             stdout,
             exit,
             stderr_done,
