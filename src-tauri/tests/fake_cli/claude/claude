@@ -5,6 +5,7 @@
 #
 # The test selects the behaviour with variables of the agent environment:
 #   FAKE_CLAUDE_SCENARIO   the behaviour (see README.md), default "normal"
+#   FAKE_CLAUDE_SCENARIOS  a file of scenarios, one for each start (see below)
 #   FAKE_CLAUDE_RECORD     a file: the script adds each argument list, each
 #                          stdin line and each failed check to it
 #   FAKE_CLAUDE_AUTH_JSON  the stdout of `auth status --json`
@@ -47,6 +48,19 @@ case "$1" in
 esac
 
 note "ARGS $*"
+
+# FAKE_CLAUDE_SCENARIOS: a file with one scenario on each line. Each start of
+# a stream process takes the first line as its scenario and removes it from
+# the file, so each start of one member can do something else. With no file,
+# or with no line left, FAKE_CLAUDE_SCENARIO applies. The tests start the
+# processes of one member one after the other.
+if [ -n "${FAKE_CLAUDE_SCENARIOS:-}" ] && [ -s "$FAKE_CLAUDE_SCENARIOS" ]; then
+    next=$(sed -n '1p' "$FAKE_CLAUDE_SCENARIOS")
+    sed '1d' "$FAKE_CLAUDE_SCENARIOS" > "$FAKE_CLAUDE_SCENARIOS.next"
+    mv "$FAKE_CLAUDE_SCENARIOS.next" "$FAKE_CLAUDE_SCENARIOS"
+    [ -n "$next" ] && scenario="$next"
+    note "SCENARIO $scenario"
+fi
 
 # ---------------------------------------------------------------------------
 # The arguments

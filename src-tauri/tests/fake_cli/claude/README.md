@@ -20,6 +20,7 @@ At each start in the stream mode, the script checks its own arguments and enviro
 | Variable | Use |
 | --- | --- |
 | `FAKE_CLAUDE_SCENARIO` | The behaviour. Default `normal`. |
+| `FAKE_CLAUDE_SCENARIOS` | A file with one scenario on each line. Each start of a stream process takes the first line and removes it, so each start of one member can do something else. With no file, or with no line left, `FAKE_CLAUDE_SCENARIO` applies. The record gets `SCENARIO <name>` for each line taken. The tests start the processes of one member one after the other. |
 | `FAKE_CLAUDE_RECORD` | A file. The script adds `ARGS <arguments>`, `MCP <file content>`, `IN <stdin line>` for each stdin line, `FAIL <reason>` and `EOF`. |
 | `FAKE_CLAUDE_AUTH_JSON` | The stdout of `claude auth status --json`. |
 | `FAKE_CLAUDE_AUTH_CODE` | The exit code of `claude auth status --json`. |
