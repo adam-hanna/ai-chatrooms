@@ -2,9 +2,11 @@
 // The reducer is pure: these tests need no DOM.
 
 import { describe, expect, test } from "vitest";
+import type { ActivityKind } from "../bindings/ActivityKind";
 import { CoreError } from "../core/errors";
 import {
   ACTIVITY_TEXT_LIMIT,
+  ACTIVITY_TEXT_SOURCE,
   type Action,
   initialState,
   type ReadName,
@@ -559,6 +561,45 @@ describe("member://activity", () => {
       { type: "event", event: activityEvent(activity("impl", "error", { text: "rate limit" })) },
     );
     expect(state.room?.activity.impl?.text).toBe("work\nrate limit");
+  });
+
+  test("an error from the core shows each home directory as ~, the text of the agent does not change (issue #147)", () => {
+    const state = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "turn_started")) },
+      {
+        type: "event",
+        event: activityEvent(activity("impl", "text", { text: "I read /Users/someone/notes" })),
+      },
+      {
+        type: "event",
+        event: activityEvent(
+          activity("impl", "error", {
+            text: "EACCES: permission denied, open '/Users/someone/.config/x'",
+          }),
+        ),
+      },
+    );
+    expect(state.room?.activity.impl?.text).toBe(
+      "I read /Users/someone/notes\nEACCES: permission denied, open '~/.config/x'",
+    );
+  });
+
+  test("each activity kind that keeps a text of the core keeps it with ~ (issue #147)", () => {
+    const home = "at /Users/someone/x";
+    for (const kind of Object.keys(ACTIVITY_TEXT_SOURCE) as ActivityKind[]) {
+      const state = run(
+        loaded(),
+        { type: "event", event: activityEvent(activity("impl", "turn_started")) },
+        { type: "event", event: activityEvent(activity("impl", kind, { text: home })) },
+      );
+      const text = state.room?.activity.impl?.text ?? "";
+      // Only the text of the agent can keep the home directory.
+      expect(text.includes("someone"), kind).toBe(ACTIVITY_TEXT_SOURCE[kind] === "agent");
+      if (ACTIVITY_TEXT_SOURCE[kind] === "core") {
+        expect(text, kind).toBe("at ~/x");
+      }
+    }
   });
 
   test("an event of a new turn with no turn_started starts the text again", () => {

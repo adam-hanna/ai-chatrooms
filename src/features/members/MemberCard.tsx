@@ -10,7 +10,7 @@ import {
 } from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
-import { errorText } from "../../core/coreText";
+import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
 import {
@@ -145,7 +145,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
       {member.state === "error" && (
         <MemberErrorPart
           // A new error starts a new part: no old "Retry failed" text stays.
-          key={`${error?.kind ?? ""}\u0000${error === null ? "" : errorText(error)}`}
+          key={error === null ? "" : errorKey(error)}
           member={member}
           provider={provider}
           onRetry={props.onRetry}

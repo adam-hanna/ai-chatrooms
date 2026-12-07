@@ -9,6 +9,10 @@
 // - `errorText` gives the text of an error of the core (`CoreError`,
 //   `MemberError`). Each part of the UI that shows such a text calls it.
 // - `shortenHome` gives a path of the core (`ProviderInstall.path`).
+// - The reducer gives the text of an `error` activity (`member://activity`,
+//   a driver error) through `shortenHomePaths` (`ACTIVITY_TEXT_SOURCE` in
+//   src/state/reducer.ts). The text of the agent stays as it is.
+// - `errorKey` gives a React key for an error. It is not shown.
 //
 // A guard test (src/state/testGuards.test.ts) fails when the app reads
 // `message` outside this file and src/core/errors.ts, or `install.path`
@@ -17,6 +21,14 @@
 /** The text of an error of the core, with each home directory as `~`. */
 export function errorText(error: { readonly message: string }): string {
   return shortenHomePaths(error.message);
+}
+
+/**
+ * A key that changes when the error changes (its kind or its full text), for
+ * a React key. Do not show it: it holds the text as it came from the core.
+ */
+export function errorKey(error: { readonly kind: string; readonly message: string }): string {
+  return `${error.kind}\u0000${error.message}`;
 }
 
 /**
