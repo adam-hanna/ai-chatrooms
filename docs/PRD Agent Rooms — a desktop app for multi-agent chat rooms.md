@@ -615,7 +615,7 @@ The moderator is not given a turn for messages other members address to each oth
 | `pending` | Waiting for the recipient to be idle, or for the room to be unpaused. | `in_turn` when the supervisor starts a turn containing it. |
 | `in_turn` | Included in the input of a turn that is running. | `done` on `TurnCompleted` with the stop reason `Completed` or `Interrupted`. Back to `pending` if the turn fails, the process exits or the app restarts mid-turn. |
 | `done` | The turn that carried it completed. | Final. |
-| `failed` | Returned to `pending` 3 times without a completed turn. A normal quit of the app, a login error and a stop by the human do not count. | The human is notified and can retry. |
+| `failed` | Returned to `pending` 3 times without a completed turn. A normal quit of the app, a login error, a stop by the human, and an exit of the process before the turn began do not count. | The human is notified and can retry. |
 
 When a member is idle and has pending deliveries, the supervisor puts them into one turn, up to the size limit below. When the member is busy they wait, except that an `urgent` message is steered into the running turn if the driver supports it. Because the app starts the turn, agents the app drives never call a read or acknowledge tool.
 
