@@ -36,6 +36,7 @@ use crate::drivers::DriverFactory;
 use crate::error::{Error, Result};
 use crate::events::{self, EventSink, TauriSink};
 use crate::hub::{HubHandle, SupervisorLink, spawn_hub};
+use crate::instance::{self, InstanceError, InstanceLock};
 use crate::model::MemberId;
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
@@ -87,6 +88,9 @@ pub struct Core {
     /// `true` when [`Core::shutdown`] is done. The lock makes a second call
     /// wait for the first one.
     shut_down: tokio::sync::Mutex<bool>,
+    /// The single-instance lock of the data directory (`instance.rs`).
+    /// `shutdown` and `abort` release it, as the end of the process does.
+    instance: std::sync::Mutex<Option<InstanceLock>>,
 }
 
 /// The work that `Core::abort` has not done yet.
@@ -261,6 +265,9 @@ pub struct CoreConfig {
     pub providers: ProviderOptions,
     pub processes: ProcessMode,
     pub supervisor: SupervisorOptions,
+    /// The single-instance lock that the caller already holds. `None`:
+    /// `start_with` takes it.
+    pub instance_lock: Option<InstanceLock>,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -294,7 +301,16 @@ impl CoreConfig {
             providers,
             processes: ProcessMode::NoWatchdog,
             supervisor: SupervisorOptions::default(),
+            instance_lock: None,
         }
+    }
+
+    /// The single-instance lock of the data directory, taken by the caller
+    /// (the app takes it first, to answer a second start).
+    #[must_use]
+    pub fn with_instance_lock(mut self, lock: InstanceLock) -> Self {
+        self.instance_lock = Some(lock);
+        self
     }
 
     /// Starts the watchdog and installs the exit hooks.
@@ -316,6 +332,8 @@ impl Core {
     /// Starts the core: the steps 1 to 9 of `docs/design.md`, section 4.4.
     /// The caller sends `core://ready` (step 10) when this returns.
     ///
+    /// 0. Take the single-instance lock of the data directory, or fail: one
+    ///    copy of the app for each data directory (`instance.rs`).
     /// 1. Open the store and run the migrations.
     /// 2. `ProcessManager::start` (or a manager with no watchdog), `sweep`,
     ///    then `install_exit_hooks`: the children of an earlier core die
@@ -346,6 +364,7 @@ impl Core {
             providers,
             processes,
             supervisor,
+            instance_lock,
         } = config;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
@@ -354,6 +373,14 @@ impl Core {
                 data_dir.display()
             )));
         }
+
+        // 0. One copy of the app for each data directory, before the store
+        // opens and before the sweep (issue #78).
+        let lock = match instance_lock {
+            Some(lock) => lock,
+            None => InstanceLock::acquire(&data_dir)
+                .map_err(|error| instance_error(&data_dir, &error))?,
+        };
 
         // 1. The store.
         let path = data_dir.join(DATABASE_FILE);
@@ -372,7 +399,13 @@ impl Core {
         )
         .await
         {
-            Ok(core) => Ok(core),
+            Ok(core) => {
+                *core
+                    .instance
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+                Ok(core)
+            }
             Err(error) => {
                 store.close().await;
                 Err(error)
@@ -515,6 +548,7 @@ impl Core {
                 liveness: Some(parts.liveness),
             }),
             shut_down: tokio::sync::Mutex::new(false),
+            instance: std::sync::Mutex::new(None),
         }
     }
 
@@ -603,7 +637,21 @@ impl Core {
         } else {
             tracing::info!("the store is closed");
         }
+        self.release_instance();
         *done = true;
+    }
+
+    /// Releases the single-instance lock: a new core can start on the data
+    /// directory.
+    fn release_instance(&self) {
+        let lock = self
+            .instance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(lock) = lock {
+            tracing::info!(lock = %shown_path(lock.path()), "the data directory is free");
+        }
     }
 
     /// A liveness token of this core. A test gives it, or
@@ -678,6 +726,8 @@ impl Core {
         if let Some(bus) = &self.bus {
             bus.stop().await;
         }
+        // As after a real kill: the lock ends with the process.
+        self.release_instance();
     }
 
     /// Returns the facts about the app that the UI shows.
@@ -849,6 +899,24 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         }
         Err(error) => return fail(app, &error),
     };
+    // One copy of the app for each data directory: a second start brings the
+    // window of the first copy to the front and exits (issue #78).
+    let lock = match InstanceLock::acquire(&dir) {
+        Ok(lock) => lock,
+        Err(InstanceError::AlreadyRunning) => {
+            tracing::info!("another copy of the app uses this data directory; it gets the focus");
+            if !instance::ask_focus(&dir).await {
+                tracing::info!("the other copy did not answer; this copy exits");
+            }
+            app.exit(0);
+            return;
+        }
+        Err(error) => return fail(app, &instance_error(&dir, &error)),
+    };
+    let window_app = app.clone();
+    if let Err(error) = instance::serve_focus(&dir, move || focus_main_window(&window_app)).await {
+        tracing::warn!(%error, "no focus requests: a second start cannot bring this window to the front");
+    }
     // The watchdog is this binary with `--watchdog` (`main.rs`).
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
@@ -866,8 +934,37 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         Arc::new(TauriSink::new(app.clone())),
         providers,
     )
-    .with_watchdog(executable);
+    .with_watchdog(executable)
+    .with_instance_lock(lock);
     launch(app, config).await;
+}
+
+/// Brings the main window to the front: a second start of the app asked
+/// for it.
+fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) else {
+        return;
+    };
+    for result in [window.unminimize(), window.show(), window.set_focus()] {
+        if let Err(error) = result {
+            tracing::warn!(%error, "cannot bring the window to the front");
+        }
+    }
+}
+
+/// The error of a lock that was not taken. The path shows the home
+/// directory as `~`.
+fn instance_error(data_dir: &Path, error: &InstanceError) -> Error {
+    match error {
+        InstanceError::AlreadyRunning => Error::Startup(format!(
+            "another copy of the app uses the data directory {}",
+            shown_path(data_dir)
+        )),
+        InstanceError::Io(io) => Error::Startup(format!(
+            "cannot lock the data directory {}: {io}",
+            shown_path(data_dir)
+        )),
+    }
 }
 
 /// Starts a core with its database in `data_dir`, with no provider and no
