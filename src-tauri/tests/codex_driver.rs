@@ -1637,6 +1637,122 @@ async fn the_guard_of_a_late_turn_ends_with_the_turn() {
     harness.assert_clean().await;
 }
 
+/// Round 4, P2-2: the `turn/started` of the turn of `prompt` and a delta
+/// come before its result (inside the limit). The supervisor gets
+/// `TurnStarted`, the early delta, the later delta and the end, in order.
+#[tokio::test]
+async fn a_turn_that_starts_before_its_result_reaches_the_supervisor_in_order() {
+    let harness = Harness::new(&[("FAKE_CODEX_SLOW", "0")]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (input_id, turn_id, got) = turn(&mut driver, &mut events, "startdone").await;
+    let [
+        DriverEvent::TurnStarted { turn_id: first },
+        DriverEvent::TextDelta { text: early },
+        DriverEvent::TextDelta { text: done },
+        DriverEvent::TurnCompleted {
+            turn_id: ended,
+            stop: StopReason::Completed,
+            inputs,
+        },
+    ] = got.as_slice()
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!((first, ended), (&turn_id, &turn_id));
+    assert_eq!((early.as_str(), done.as_str()), ("EARLY ", "DONE"));
+    assert_eq!(inputs, &[input_id]);
+    assert!(harness.interrupted().is_empty());
+    // The next turn works.
+    let (_, _, got) = turn(&mut driver, &mut events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// Round 4, P2-1, order G: after a prompt `Timeout`, the supervisor drops
+/// the driver, and a new driver resumes the same thread on the same process
+/// (the Retry path). The late turn starts while the new driver holds the
+/// thread: it is interrupted, and none of its events reach the new driver.
+#[tokio::test]
+async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
+    // The fake answers `slowresume` after 2 s, and starts its turn after the
+    // next `thread/resume` result. The limit of each request is 1.5 s, so
+    // the requests of the new driver that wait behind the late result end
+    // in time.
+    let short = CodexOptions {
+        request_timeout: Duration::from_millis(1500),
+        ..options()
+    };
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "2")], short).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (mut old, _old_events, thread) = started(&harness).await;
+    assert!(matches!(
+        old.prompt(input("slowresume")).await,
+        Err(DriverError::Timeout(_))
+    ));
+    drop(old);
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&harness.config(), &thread).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    // The interrupt at the late result fails (the turn did not start, #10);
+    // the one at its `turn/started` ends it.
+    harness.wait_interrupted(1).await;
+    let deadline = Instant::now() + LIMIT;
+    let (prompt_input, turn_id) = loop {
+        let next_input = input("hello");
+        let id = next_input.id.clone();
+        match driver.prompt(next_input).await {
+            Ok(turn_id) => break (id, turn_id),
+            Err(DriverError::TurnRunning) => {
+                assert!(Instant::now() < deadline, "TurnRunning stays");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    };
+    let got = until(&mut events, is_completed).await;
+    let starts: Vec<&TurnId> = got
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::TurnStarted { turn_id } => Some(turn_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, [&turn_id], "{got:?}");
+    assert!(!text_of(&got).contains("LATE"), "{got:?}");
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Completed, vec![prompt_input])
+    );
+    assert!(events.try_recv().is_err());
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// Round 4, P2-2: the writer gives back the bytes that it wrote. After more
+/// than 1 MiB of writes in the life of the process, a server request still
+/// gets its error answer.
+#[tokio::test]
+async fn a_server_request_gets_its_answer_after_a_mebibyte_of_writes() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let long = format!("plain {}", "w".repeat(600 * 1024));
+    for _ in 0..2 {
+        let (_, _, got) = turn(&mut driver, &mut events, &long).await;
+        assert_eq!(completed_of(&got).1, StopReason::Completed);
+    }
+    // The fake ends the turn when it gets the answer.
+    let (_, _, got) = turn(&mut driver, &mut events, "request").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 /// Round 3, P2-2 and P3-4: a `start` or `resume` ends at `start_timeout`,
 /// also when one request has a longer limit, and the thread is closed: a new
 /// driver resumes the same thread on the same process.
