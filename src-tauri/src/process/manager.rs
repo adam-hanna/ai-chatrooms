@@ -45,6 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
+use super::group;
 use super::platform::{self, IdentityCheck, ProcessIdentity, Signal};
 use super::stop::{Graceful, StopTarget, stop_tree};
 use super::sweep::{self, SweepReport};
@@ -724,12 +725,6 @@ impl std::fmt::Debug for ChildControl {
     }
 }
 
-/// Tells if the child runs. The handle is not reaped, so its pid is its own;
-/// `facts` reads a process that runs and fails for a zombie.
-fn child_runs(child: &tokio::process::Child) -> bool {
-    child.id().and_then(platform::facts).is_some()
-}
-
 /// The exit status as [`ExitInfo`].
 fn exit_info(status: std::io::Result<std::process::ExitStatus>) -> ExitInfo {
     match status {
@@ -773,20 +768,11 @@ impl ChildControl {
                     signal: None,
                 };
             };
-            // The exit of the leader, before the reap. The poll uses the
+            // The exit of the leader, before the reap, then the group signal
+            // through the handle until the group is empty. The poll uses the
             // handle, so it also works for a child whose start time was not
             // read at the start.
-            while child_runs(child) {
-                tokio::time::sleep(EXIT_POLL).await;
-            }
-            // The child is not reaped: its group still has its ID. Repeat the
-            // signal until the group is empty: a member can fork while the
-            // first signal goes out.
-            let deadline = Instant::now() + GROUP_KILL_LIMIT;
-            while platform::signal_unreaped_group(child, Signal::Kill) && Instant::now() < deadline
-            {
-                tokio::time::sleep(GROUP_KILL_POLL).await;
-            }
+            group::kill_group_after_leader(child, None, EXIT_POLL).await;
             child.wait().await
         };
         let info = exit_info(status);
@@ -808,7 +794,7 @@ impl ChildControl {
             if self.target.leader.started_at_us == 0 {
                 // No start time was read at the start: only the handle,
                 // which is not reaped, identifies the child.
-                if child_runs(child) {
+                if group::child_runs(child) {
                     self.stopping = true;
                     if let Err(error) = child.start_kill() {
                         tracing::debug!(%error, "cannot kill the child");
@@ -882,11 +868,6 @@ fn current_target(inner: &Inner, key: u64, start: &StopTarget) -> StopTarget {
 const DROP_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// The poll interval of the drop cleanup.
 const DROP_POLL: Duration = Duration::from_millis(2);
-/// The longest time for the repeat of the group signal through the handle,
-/// until `killpg` finds no member (`ESRCH`).
-const GROUP_KILL_LIMIT: Duration = Duration::from_millis(200);
-/// The interval of that repeat.
-const GROUP_KILL_POLL: Duration = Duration::from_millis(1);
 
 /// The stop of a dropped [`ChildControl`], on a thread of its own.
 struct DropCleanup {
@@ -901,7 +882,7 @@ struct DropCleanup {
 impl DropCleanup {
     /// The same order as `wait` after `stop` (I1). Blocking.
     fn run(mut self) {
-        let ended_before = !child_runs(&self.child);
+        let ended_before = !group::child_runs(&self.child);
         // Steps 1 to 4: the tree is read before the first signal.
         stop_tree(&self.target, Graceful::No);
         // The handle identifies the child also when no start time was read.
@@ -909,19 +890,9 @@ impl DropCleanup {
             tracing::debug!(%error, "cannot kill a dropped child");
         }
         // The leader got `SIGKILL`. When it does not run any more, each
-        // child that it forked during the kill is a member of its group.
-        let deadline = Instant::now() + DROP_EXIT_WAIT;
-        while child_runs(&self.child) && Instant::now() < deadline {
-            std::thread::sleep(DROP_POLL);
-        }
-        // Repeat until the group is empty: a member can fork while the first
-        // signal goes out.
-        let deadline = Instant::now() + GROUP_KILL_LIMIT;
-        while platform::signal_unreaped_group(&self.child, Signal::Kill)
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(GROUP_KILL_POLL);
-        }
+        // child that it forked during the kill is a member of its group:
+        // signal the group until it is empty.
+        group::kill_group_after_leader_blocking(&self.child, DROP_EXIT_WAIT, DROP_POLL);
         let deadline = Instant::now() + DROP_EXIT_WAIT;
         loop {
             match self.child.try_wait() {

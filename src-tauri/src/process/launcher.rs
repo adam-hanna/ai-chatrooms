@@ -9,7 +9,7 @@
 //! kills its own process group when the pipe gives end of file (the core
 //! died), and then runs the program with `exec`, so the pid and the start
 //! time stay the same. Each signal of this module goes through
-//! `platform.rs` with an identity (I2).
+//! `platform.rs` with an identity or with the handle that is not reaped (I2).
 
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
@@ -19,7 +19,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::Instant;
 
-use super::platform::{self, IdentityCheck, ProcessIdentity, Signal};
+use super::group;
+use super::platform::{self, IdentityCheck, ProcessIdentity};
 use super::stop::{Graceful, StopTarget, stop_tree};
 
 /// After a kill, the time that a caller waits for the program to exit.
@@ -31,6 +32,9 @@ pub(crate) const PIPE_GRACE: Duration = Duration::from_millis(500);
 
 /// The interval of the check that the leader still runs.
 pub(crate) const LEADER_POLL: Duration = Duration::from_millis(100);
+
+/// The interval of the check that the leader still runs, during a stop.
+const STOP_POLL: Duration = Duration::from_millis(2);
 
 /// How the child of the watched launcher is cut off from the core. The
 /// launcher cannot be built without one: the watcher kills its own process
@@ -267,11 +271,14 @@ impl Watched {
     /// program, and returns its exit status.
     ///
     /// Call it before any `wait`. A program that exited is a zombie until
-    /// `wait`: `stop_tree` then finds no tree and refuses the group, so the
-    /// stop also signals the group through the handle that is not reaped
-    /// (`platform::signal_unreaped_group`). The close of the watch pipe then
-    /// makes the watcher, if it still lives, kill the rest of the group from
-    /// inside it (`kill -KILL 0`).
+    /// `wait`: `stop_tree` then finds no tree and refuses the group. Thus
+    /// the stop waits until the leader no longer runs, and then signals the
+    /// group through the handle that is not reaped until the group is empty
+    /// (`group::kill_group_after_leader`, as `ChildControl` does, I1). This
+    /// also stops a member that forks during the stop, and a member whose
+    /// watcher is gone. The close of the watch pipe then makes the watcher,
+    /// if it still lives, kill the rest of the group from inside it
+    /// (`kill -KILL 0`).
     pub(crate) async fn stop(&mut self) -> Option<ExitStatus> {
         let leader = self.leader;
         let target = StopTarget {
@@ -283,14 +290,15 @@ impl Watched {
         if let Err(error) = stop.await {
             tracing::warn!(%error, "the stop task of a child failed");
         }
-        // A program that exited is a zombie until `wait`, and `stop_tree`
-        // then cannot check its group. The handle that is not reaped is the
-        // identity of the group (I2): signal the rest of the group with it.
-        platform::signal_unreaped_group(&self.child, Signal::Kill);
-        drop(self.watch.take());
         // The child is not reaped yet, so its pid is still its own. A child
         // that already exited is a zombie, and the kill has no effect.
         let _ = self.child.start_kill();
+        // A program that exited is a zombie until `wait`, and `stop_tree`
+        // then cannot check its group. The handle that is not reaped is the
+        // identity of the group (I2): when the leader no longer runs, signal
+        // the rest of the group with it until the group is empty.
+        group::kill_group_after_leader(&self.child, Some(KILL_WAIT), STOP_POLL).await;
+        drop(self.watch.take());
         tokio::time::timeout(KILL_WAIT, self.child.wait())
             .await
             .ok()
@@ -322,6 +330,7 @@ impl GoneSince {
         self.0.map(|since| now.duration_since(since))
     }
 }
+
 /// The exit status as text for the log: `code N` or `signal N`.
 pub(crate) fn describe(status: ExitStatus) -> String {
     match (status.code(), platform::exit_signal(&status)) {
@@ -339,9 +348,10 @@ pub(crate) mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::process::platform::Signal;
 
     /// Waits until `path` holds a pid and a newline, and reads it.
-    async fn wait_for_pid(path: &Path) -> u32 {
+    pub(crate) async fn wait_for_pid(path: &Path) -> u32 {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(pid) = std::fs::read_to_string(path)
@@ -360,9 +370,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The processes that a test started. Drop kills each
-    /// one that is still the same process, so that a failed test leaves no
-    /// orphan.
+    /// The processes that a test started. Drop kills each one that is still
+    /// the same process, so that a failed test leaves no orphan.
     #[derive(Default)]
     pub(crate) struct Started(Vec<ProcessIdentity>);
 
@@ -398,6 +407,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+
     #[test]
     fn a_short_gone_state_is_not_an_exit_and_a_long_one_is() {
         let start = Instant::now();
@@ -460,6 +470,103 @@ pub(crate) mod tests {
         assert_eq!(platform::check(&watched.leader), IdentityCheck::Same);
         watched.stop().await;
         assert!(is_gone(&watched.leader).await);
+    }
+
+    /// The live processes of the group `pgid`, with no zombie.
+    fn group_members(pgid: u32) -> Vec<platform::ProcessFacts> {
+        platform::all_processes()
+            .into_iter()
+            .filter(|process| process.pgid == pgid)
+            .collect()
+    }
+
+    /// A program that forks 100 `sleep 2` in its group, as `FORK_LOOP` of
+    /// `tests/process_cleanup.rs` does.
+    const FORK_LOOP: &str =
+        "echo ready; i=0; while [ $i -lt 100 ]; do /bin/sleep 2 & i=$((i+1)); done; wait";
+
+    /// A stop while the program forks: a process that the program forks
+    /// during the stop must not survive (#138, #141). The count of rounds is
+    /// `AICHATROOMS_DROP_ROUNDS` (default 50). One group signal with no
+    /// repeat leaves a member in about 1 of 10 stops.
+    #[tokio::test]
+    async fn a_stop_while_the_program_forks_leaves_no_process_in_its_group() {
+        use tokio::io::AsyncBufReadExt;
+        let rounds: u32 = std::env::var("AICHATROOMS_DROP_ROUNDS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(50);
+        let mut started = Started::default();
+        for round in 0..rounds {
+            let mut launcher = Launcher::new(Path::new("/bin/sh"), Isolation::Group);
+            launcher.arg("-c").arg(FORK_LOOP).stdout(Stdio::piped());
+            let mut watched = launcher.spawn().await.unwrap();
+            started.0.push(watched.leader);
+            let stdout = watched.child.stdout.take().unwrap();
+            let mut line = String::new();
+            tokio::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            let pgid = watched.leader.pid;
+            watched.stop().await;
+            // A survivor is a `sleep 2`: check now and once more after a
+            // short time, well inside its 2 s.
+            for check in 0..2 {
+                let members = group_members(pgid);
+                assert!(
+                    members.is_empty(),
+                    "round {round}, check {check}: the group {pgid} has {} live members",
+                    members.len()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// The program kills its watcher, starts a job in its group and exits.
+    /// The close of the watch pipe then kills nothing, and `stop_tree`
+    /// refuses the group of a zombie. Only the group signal through the
+    /// handle stops the job.
+    #[tokio::test]
+    async fn a_stop_kills_a_group_job_also_when_the_watcher_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let job_file = dir.path().join("job");
+        let program = format!(
+            "/bin/sleep 600 & echo $! > '{}'; exit 3",
+            job_file.display()
+        );
+        let mut launcher = Launcher::new(Path::new("/bin/sh"), Isolation::Group);
+        launcher.arg("-c").arg(&program);
+        let mut watched = launcher.spawn().await.unwrap();
+        let mut started = Started::default();
+        let job = started.record(wait_for_pid(&job_file).await);
+        let leader = watched.leader;
+        // The leader exited: it is a zombie until the stop reaps it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while platform::facts(leader.pid).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the program runs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Kill the watcher: each live member of the group but the job.
+        let watchers: Vec<_> = group_members(leader.pid)
+            .into_iter()
+            .filter(|process| process.pid != job.pid)
+            .map(|process| process.identity())
+            .collect();
+        assert!(!watchers.is_empty(), "no watcher in the group");
+        for watcher in &watchers {
+            assert!(platform::signal(watcher, Signal::Kill));
+            assert!(is_gone(watcher).await);
+        }
+        assert_eq!(platform::check(&job), IdentityCheck::Same);
+        let status = watched.stop().await;
+        assert_eq!(status.and_then(|status| status.code()), Some(3));
+        assert!(
+            is_gone(&job).await,
+            "the job of the group survived the stop"
+        );
     }
 
     #[tokio::test]

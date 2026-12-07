@@ -40,6 +40,7 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 use crate::cli_env::AgentEnv;
 
+mod group;
 pub mod launcher;
 mod manager;
 pub mod platform;

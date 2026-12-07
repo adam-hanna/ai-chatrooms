@@ -532,22 +532,7 @@ pub(crate) mod tests {
 
         /// Waits until the rc file wrote the pid file `name`, and reads it.
         pub(crate) async fn wait_for_pid(&self, name: &str) -> u32 {
-            let path = self.path().join(name);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                if let Some(pid) = std::fs::read_to_string(&path)
-                    .ok()
-                    .filter(|text| text.ends_with('\n'))
-                    .and_then(|text| text.trim().parse().ok())
-                {
-                    return pid;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the rc file did not write {name}"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            crate::process::launcher::tests::wait_for_pid(&self.path().join(name)).await
         }
     }
 
@@ -1077,6 +1062,10 @@ pub(crate) mod tests {
         assert!(refuses(true, None, &options, &inherited_home));
     }
 
+    /// This test covers `probe_launcher` only, not its call site in
+    /// `run_probe`. A test of the call site needs `ENV` or
+    /// `BASH_ENV` in the environment of the test process, and the tests do
+    /// not change that environment.
     #[test]
     fn a_test_build_removes_env_and_bash_env_from_the_probe_shell_unless_given() {
         let home = RcHome::new("");

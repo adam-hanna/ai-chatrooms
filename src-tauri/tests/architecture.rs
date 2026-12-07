@@ -1216,10 +1216,54 @@ fn login_shell_uses(file: &str, source: &str) -> Vec<String> {
 }
 
 /// A `doc` attribute whose text a macro makes: `include_str!`, `concat!`
-/// (which can split a word) or any other macro. The text is not in the
-/// source, so the check cannot read it.
-static DOC_MACRO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bdoc\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*!").unwrap());
+/// (which can split a word) or any other macro, also with a path
+/// (`core::concat!`, `::std::include_str!`). The text is not in the source,
+/// so the check cannot read it. Only the text of an attribute is checked
+/// ([`attributes`]), so a variable `doc` in code is not a hit.
+static DOC_MACRO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\bdoc\s*=\s*((?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*[A-Za-z_][A-Za-z0-9_]*)\s*!",
+    )
+    .unwrap()
+});
+
+/// Each attribute (`#[..]` or `#![..]`) of the lexed `code`, with the
+/// position of its `[`. The lexer made each string white space, so each
+/// bracket in the attribute is code.
+fn attributes(code: &str) -> Vec<(usize, &str)> {
+    let bytes = code.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = code[at..].find('#') {
+        let hash = at + offset;
+        at = hash + 1;
+        let rest = code[at..].trim_start();
+        let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
+        if !rest.starts_with('[') {
+            continue;
+        }
+        let open = code.len() - rest.len();
+        let mut depth = 0usize;
+        let mut close = None;
+        for (index, byte) in bytes.iter().enumerate().skip(open) {
+            match byte {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = close.unwrap_or(code.len());
+        found.push((open, &code[open..end]));
+        at = end;
+    }
+    found
+}
 
 /// Rule 5 in the text of `src/` outside `cli_env/`: each word of the login
 /// shell in a comment, a doc comment of any form or a string literal is a
@@ -1255,13 +1299,15 @@ fn text_uses(source: &str, code: &str) -> Vec<String> {
             )
         })
         .collect();
-    for hit in DOC_MACRO.captures_iter(code) {
-        let whole = hit.get(0).map_or(0, |m| m.start());
-        hits.push(format!(
-            "line {} (text): doc = {}!",
-            line_at(code, whole),
-            &hit[1]
-        ));
+    for (open, attribute) in attributes(code) {
+        for hit in DOC_MACRO.captures_iter(attribute) {
+            let whole = open + hit.get(0).map_or(0, |m| m.start());
+            let name: String = hit[1].split_whitespace().collect();
+            hits.push(format!(
+                "line {} (text): doc = {name}!",
+                line_at(code, whole)
+            ));
+        }
     }
     hits
 }
@@ -1704,6 +1750,37 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_1_of_pr_142() {
     assert_eq!(
         login_shell_uses("hub/mod.rs", split),
         ["line 1 (text): doc = concat!"]
+    );
+    // A macro with a path, also in `cfg_attr` and in an inner attribute.
+    let paths = [
+        (
+            "#[doc = core::concat!(\"login_\", \"shell\")]\npub fn f() {}\n",
+            "core::concat!",
+        ),
+        (
+            "#[doc = ::std::concat!(\"login_\", \"shell\")]\npub fn f() {}\n",
+            "::std::concat!",
+        ),
+        (
+            "#[cfg_attr(all(), doc = std :: include_str!(\"x.md\"))]\npub fn f() {}\n",
+            "std::include_str!",
+        ),
+        ("#![doc = include_str!(\"x.md\")]\n", "include_str!"),
+    ];
+    for (form, name) in paths {
+        assert_eq!(
+            login_shell_uses("hub/mod.rs", form),
+            [format!("line 1 (text): doc = {name}")],
+            "{form}"
+        );
+    }
+    // A variable `doc` in code is not an attribute.
+    assert!(
+        login_shell_uses(
+            "hub/mod.rs",
+            "pub fn f() -> String { let doc = format!(\"x{}\", 1); doc }\n"
+        )
+        .is_empty()
     );
     // Code outside `cli_env/` that names no word, and prose in `cli_env/`,
     // are not hits.
