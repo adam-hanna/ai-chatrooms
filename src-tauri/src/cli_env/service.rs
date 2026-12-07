@@ -23,7 +23,6 @@ use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
 use super::discover::override_variable;
-use super::probe::{GoneSince, Isolation, LEADER_POLL, Launcher, Watched};
 use super::{
     AgentEnv, DiscoverError, Discovered, FoundBy, Probe, ProbeOptions, ProviderError,
     ProviderOptions, ReadyProvider, build_agent_env, discover, missing_flags,
@@ -32,6 +31,7 @@ use super::{
 use crate::drivers::DriverFactory;
 use crate::events::{EventSink, UiEvent};
 use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus};
+use crate::process::launcher::{GoneSince, Isolation, LEADER_POLL, Launcher, Watched};
 use crate::process::platform;
 use crate::store::Store;
 
@@ -649,13 +649,14 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::cli_env::probe::tests::{RcHome, Started, is_gone, shells};
+    use crate::cli_env::probe::tests::{RcHome, shells};
     use crate::drivers::fake::{FakeControl, FakeProvider};
     use crate::drivers::{
         AgentDriver, DriverContext, DriverError, DriverResult, ProviderDescriptor,
     };
     use crate::events::RecordingSink;
     use crate::model::MemberErrorKind;
+    use crate::process::launcher::tests::{Started, is_gone};
     use crate::process::platform::ProcessIdentity;
     use crate::store::DATABASE_FILE;
 
