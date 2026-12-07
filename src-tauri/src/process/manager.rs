@@ -70,6 +70,35 @@ const FLUSH_WAIT: Duration = Duration::from_millis(250);
 /// The longest wait of an exit hook for the lock of the live children.
 const EXIT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
+/// The time that the exit signal thread gives a graceful end of the app
+/// ([`set_exit_request`]) before it stops the children and exits itself. The
+/// core shutdown has 5 s; the rest is a margin for the end of the app.
+pub const GRACEFUL_EXIT_LIMIT: Duration = Duration::from_secs(7);
+
+/// The request of a graceful end, with the exit code `128 + signal`.
+type ExitRequest = Arc<dyn Fn(i32) + Send + Sync>;
+
+/// The request that [`set_exit_request`] gave.
+static EXIT_REQUEST: Mutex<Option<ExitRequest>> = Mutex::new(None);
+
+/// Sets the request of a graceful end that the exit signal thread calls at
+/// the first `SIGTERM`, `SIGINT` or `SIGHUP`, with the exit code
+/// `128 + signal`. The app gives `AppHandle::exit`, so that the exit events of
+/// Tauri run `Core::shutdown` (`docs/design.md`, section 4.5, "The signal
+/// handlers"). If the process still runs after [`GRACEFUL_EXIT_LIMIT`], or at
+/// a second signal, the thread stops the children and exits, as with no
+/// request. The request must not wait.
+pub fn set_exit_request(request: impl Fn(i32) + Send + Sync + 'static) {
+    *EXIT_REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(request));
+}
+
+fn exit_request() -> Option<ExitRequest> {
+    EXIT_REQUEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// One live child of the manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveChild {
@@ -494,13 +523,26 @@ fn install_signal_thread() {
     }
 }
 
-/// Waits for an exit signal, stops the children and exits.
+/// Waits for an exit signal, stops the children and exits. With an exit
+/// request ([`set_exit_request`]), the first signal asks for a graceful end
+/// first, and the hard end follows only after [`GRACEFUL_EXIT_LIMIT`] or at a
+/// second signal.
 fn read_exit_signals(pipe: &mut std::fs::File) {
     let mut byte = [0u8; 1];
+    let mut graceful = false;
     loop {
         match pipe.read(&mut byte) {
             Ok(1) => {
                 let signal = i32::from(byte[0]);
+                if !graceful
+                    && let Some(request) = exit_request()
+                    && start_exit_limit(signal)
+                {
+                    graceful = true;
+                    tracing::info!(signal, "exit signal: the app ends gracefully");
+                    request(128 + signal);
+                    continue;
+                }
                 tracing::info!(signal, "exit signal: stop the children");
                 stop_registered(QUIT_GRACE);
                 std::process::exit(128 + signal);
@@ -510,6 +552,30 @@ fn read_exit_signals(pipe: &mut std::fs::File) {
                 tracing::warn!("the exit signal pipe closed");
                 return;
             }
+        }
+    }
+}
+
+/// Starts the thread that ends the process when a graceful end takes too
+/// long. `false` when the thread does not start: then the hard end comes at
+/// once.
+fn start_exit_limit(signal: i32) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name("exit-limit".into())
+        .spawn(move || {
+            std::thread::sleep(GRACEFUL_EXIT_LIMIT);
+            tracing::warn!(
+                signal,
+                "the graceful end did not end in time: stop the children"
+            );
+            stop_registered(QUIT_GRACE);
+            std::process::exit(128 + signal);
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "no limit thread for the graceful end");
+            false
         }
     }
 }

@@ -1517,6 +1517,87 @@ async fn a_system_init_with_another_session_or_server_fails_the_turn() {
     }
 }
 
+/// #153: after a failed check the driver asks the process to stop, and the
+/// turn ends `Failed`. The process lives on for a moment (here it ignores
+/// `SIGTERM` until the stop procedure kills it). A `prompt` in that time gets
+/// `Exited`, and no `TurnStarted` goes out: the CLI never gets the input, so
+/// the supervisor returns it with no attempt counted (PR #151).
+#[tokio::test]
+async fn a_prompt_after_a_stop_request_gets_exited_and_no_turn() {
+    let rig = Rig::new().await;
+    let limits = Limits {
+        stop_grace: Duration::from_millis(1500),
+        ..Limits::default()
+    };
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "init_unreadable_hold",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    next(&mut events).await;
+    let child = rig.live_child();
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        matches!(
+            got.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Failed,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    // The process still lives: it ignores SIGTERM for the grace time.
+    assert_eq!(platform::check(&child), IdentityCheck::Same);
+    assert!(matches!(
+        driver.prompt(input("i2", "again")).await,
+        Err(DriverError::Exited { code: None })
+    ));
+    // Only `Exited` follows: no `TurnStarted` for the refused input.
+    let rest = until(&mut events, is_exited).await;
+    assert_eq!(rest.len(), 1, "{rest:?}");
+    assert_quiet(&mut events).await;
+    // The fake read one user line only.
+    let users = rig
+        .stdin_lines()
+        .iter()
+        .filter(|line| line.contains(r#""type":"user""#))
+        .count();
+    assert_eq!(users, 1);
+    assert_gone(child).await;
+    driver.shutdown().await.unwrap();
+}
+
+/// #153: a broken stdin at a prompt (the CLI closed its stdin) gives
+/// `Exited`, not a process error: the member then restarts. The driver asks
+/// the process to stop (a CLI that cannot read stdin is of no use) and waits
+/// for the exit, as `control` does. The stop ends the fake by `SIGTERM`, so
+/// the exit has no code.
+#[tokio::test]
+async fn a_broken_stdin_at_a_prompt_gives_exited() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "close_stdin").await;
+    let child = rig.live_child();
+    let error = driver.prompt(input("i1", "hello")).await.unwrap_err();
+    assert!(matches!(error, DriverError::Exited { .. }), "{error:?}");
+    // `prompt` returned only after the exit (review round 1 of PR #155,
+    // P3-3): the process is gone at once, with no poll.
+    assert_ne!(platform::check(&child), IdentityCheck::Same);
+    // `TurnStarted` went out before the write (the driver duty of design
+    // 2.2), and the exit ends that turn.
+    let got = until(&mut events, is_exited).await;
+    assert!(
+        matches!(got.first(), Some(DriverEvent::TurnStarted { .. })),
+        "{got:?}"
+    );
+    assert!(is_exited(got.last().unwrap()), "{got:?}");
+    driver.shutdown().await.unwrap();
+}
+
 /// The session ends at the exit of the process, not at the end of stdout: a
 /// process that the CLI started keeps a copy of stdout and stderr (review of
 /// PR #125, P2-1). The orphan sleeps 2 s; the events come well before.
