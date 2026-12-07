@@ -7,10 +7,16 @@
 //! --include-partial-messages`. It keeps only the fields that the driver uses.
 //! It is strict about these fields and ignores all other fields:
 //!
-//! - A line that is not a JSON object, or a JSON object with an unknown
-//!   `type`, is not an error. The CLI can add event types. The parser ignores
-//!   such a line ([`Inbound::Unknown`], or [`ProtocolError::NotJson`] and
-//!   [`ProtocolError::NotObject`] that the parser ignores).
+//! - A JSON object with an unknown `type` is not an error. The CLI can add
+//!   event types. The parser ignores such a line ([`Inbound::Unknown`]).
+//! - A line that is not a JSON object ([`ProtocolError::NotJson`],
+//!   [`ProtocolError::NotObject`]), is too long, or holds too many values is
+//!   refused as a whole. The parser gives it to the driver as
+//!   `Parsed::Lost`: its type is not known, so it can be the `result` of the
+//!   turn (#140).
+//! - The lists of MCP servers of `system/init` and of the `mcp_status` reply
+//!   have one strict rule, [`read_mcp_servers`]: one entry that cannot be
+//!   read makes the whole list unreadable, and each check fails closed.
 //! - A line of a known `type` with a missing or wrong field that the driver
 //!   needs is a [`ProtocolError::Shape`]. Such fields are the fields that
 //!   judge or filter a line (for example `is_error`, `terminal_reason`,
@@ -179,7 +185,10 @@ pub struct SystemInit {
     /// `false` when the CLI sends requests to an endpoint that is not the
     /// endpoint of the vendor.
     pub served_by_anthropic: Option<bool>,
-    pub mcp_servers: Vec<McpServer>,
+    /// The MCP servers and their state. `None`: the list is absent, or one
+    /// of its entries cannot be read ([`read_mcp_servers`]). Each check then
+    /// fails closed (#140).
+    pub mcp_servers: Option<Vec<McpServer>>,
 }
 
 /// One entry of `mcp_servers` in `system/init`.
@@ -1352,16 +1361,18 @@ fn parse_system(
     let line = Fields::new(map, SYSTEM);
     match line.str("subtype")? {
         "init" => {
-            // A list that cannot be read is empty: the bus check of the driver
-            // then fails, which is fail closed.
-            let items = soft(line.opt_arr("mcp_servers"), problems).unwrap_or_default();
-            let mcp_servers = each(items, problems, |item, _| {
-                let server = Fields::of(item, SYSTEM, "mcp_servers")?;
-                Ok(McpServer {
-                    name: server.str("name")?.to_owned(),
-                    status: server.str("status")?.to_owned(),
-                })
-            });
+            // A list that cannot be read, also in one entry, is `None`: the
+            // checks of the driver then fail, which is fail closed (#140).
+            let mcp_servers = match soft(line.opt_arr("mcp_servers"), problems) {
+                Some(items) => match read_mcp_servers(items, SYSTEM, "mcp_servers") {
+                    Ok(servers) => Some(servers),
+                    Err(error) => {
+                        problems.push(error);
+                        None
+                    }
+                },
+                None => None,
+            };
             Ok(System::Init(SystemInit {
                 session_id: line.str("session_id")?.to_owned(),
                 // An unreadable route field is absent: the route signal is then
@@ -1702,6 +1713,30 @@ fn parse_control_response(
         request_id,
         outcome,
     })
+}
+
+/// Reads a list of MCP servers: `mcp_servers` of `system/init`, or
+/// `mcpServers` of the `mcp_status` reply. The start check and the check of
+/// each turn use this one rule, so that they cannot differ (#140): each entry
+/// is an object with a `name` and a `status` that are strings, and the parse
+/// refuses a name or a status longer than it keeps. The list is read whole or
+/// not at all: one entry that cannot be read makes the list unreadable, so
+/// that a server that the driver cannot see never passes a check.
+pub fn read_mcp_servers(
+    items: &[Value],
+    what: &'static str,
+    field: &'static str,
+) -> Result<Vec<McpServer>, ProtocolError> {
+    items
+        .iter()
+        .map(|item| {
+            let server = Fields::of(item, what, field)?;
+            Ok(McpServer {
+                name: server.str("name")?.to_owned(),
+                status: server.str("status")?.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Replaces the part after each `/mcp/` with `<token>`. The path of a bus URL
@@ -2077,10 +2112,9 @@ mod tests {
                 session_id: "s".into(),
                 api_key_source: None,
                 served_by_anthropic: None,
-                mcp_servers: vec![McpServer {
-                    name: "room".into(),
-                    status: "connected".into()
-                }],
+                // One entry that cannot be read makes the whole list
+                // unreadable (#140): fail closed.
+                mcp_servers: None,
             }))
         );
         assert_eq!(problems.len(), 3, "{problems:?}");
