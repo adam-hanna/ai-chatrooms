@@ -47,6 +47,9 @@ pub mod method {
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const TURN_START: &str = "turn/start";
     pub const MCP_SERVER_STATUS_LIST: &str = "mcpServerStatus/list";
+    /// Interrupts one turn of a thread (#10). The parameters come from
+    /// [`super::turn_interrupt_params`].
+    pub const TURN_INTERRUPT: &str = "turn/interrupt";
 }
 
 /// The notification that tells the state of each MCP server that a thread
@@ -381,6 +384,13 @@ pub fn turn_start_params(thread: &SessionId, input: &TurnInput) -> Value {
     })
 }
 
+/// The parameters of `turn/interrupt` for one Codex turn of a thread (#10).
+/// Codex refuses the request before `turn/started` of that turn, and for a
+/// turn that already ended (`no active turn to interrupt`).
+pub fn turn_interrupt_params(thread: &SessionId, vendor_turn: &str) -> Value {
+    json!({ "threadId": thread.as_str(), "turnId": vendor_turn })
+}
+
 /// The names of the configured MCP servers: only the keys of
 /// `config.mcp_servers` of a `config/read` result, sorted. The result holds
 /// the full configuration of the user (#9): this function reads no value, and
@@ -558,8 +568,91 @@ pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
 
 /// The parameters of `mcpServerStatus/list` for one thread. The call always
 /// names a thread: with no `threadId` it starts each configured server (#9).
+/// Do not call it for a thread that has no isolation `config` (rule 4 of
+/// `docs/drivers.md`, #9): the thread then starts the servers of the user.
+/// This is the first page; [`mcp_server_status_list_page_params`] gives the
+/// later pages.
 pub fn mcp_server_status_list_params(thread: &SessionId) -> Value {
-    json!({ "threadId": thread.as_str(), "detail": "toolsAndAuthOnly" })
+    mcp_server_status_list_page_params(thread, None)
+}
+
+/// [`mcp_server_status_list_params`] with the cursor of a page (`None`: the
+/// first page). The parameters always name the thread.
+pub fn mcp_server_status_list_page_params(thread: &SessionId, cursor: Option<&str>) -> Value {
+    match cursor {
+        None => json!({ "threadId": thread.as_str(), "detail": "toolsAndAuthOnly" }),
+        Some(cursor) => json!({
+            "threadId": thread.as_str(),
+            "detail": "toolsAndAuthOnly",
+            "cursor": cursor,
+        }),
+    }
+}
+
+/// The most pages of `mcpServerStatus/list` that [`McpStatusPages`] takes. A
+/// server on a later page would not be checked, so more pages is an error.
+pub const MAX_MCP_STATUS_PAGES: usize = 32;
+
+/// The entries of each page of `mcpServerStatus/list` (#9). `mcp_start_check`
+/// needs each page: a bus entry or a server that is not `disabled` can be on
+/// a later page.
+///
+/// ```text
+/// let mut pages = McpStatusPages::new();
+/// let mut cursor = None;
+/// loop {
+///     let result = call(mcp_server_status_list_page_params(thread, cursor.as_deref()));
+///     match pages.add_page(&result)? {
+///         Some(next) => cursor = Some(next),
+///         None => break,
+///     }
+/// }
+/// mcp_start_check(&started, pages.servers())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpStatusPages {
+    servers: Vec<McpServerStatus>,
+    pages: usize,
+    cursors: Vec<String>,
+}
+
+impl McpStatusPages {
+    /// No page yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the entries of one result, and returns the cursor of the next
+    /// page (`None`: this was the last page). An error for a page that does
+    /// not read, for more than [`MAX_MCP_STATUS_PAGES`] pages, and for a
+    /// cursor that came before (the pages would repeat).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProtocolError`].
+    pub fn add_page(&mut self, result: &Value) -> Result<Option<String>, ProtocolError> {
+        const WHAT: &str = "the mcpServerStatus/list result";
+        if self.pages >= MAX_MCP_STATUS_PAGES {
+            return Err(ProtocolError::shape(WHAT, "too many pages"));
+        }
+        let servers = mcp_server_statuses(result)?;
+        let next = mcp_server_status_next_cursor(result)?;
+        if let Some(cursor) = &next {
+            if self.cursors.contains(cursor) {
+                return Err(ProtocolError::shape(WHAT, "a cursor repeats"));
+            }
+            self.cursors.push(cursor.clone());
+        }
+        self.pages += 1;
+        self.servers.extend(servers);
+        Ok(next)
+    }
+
+    /// The entries of each page so far. Complete only after `add_page`
+    /// returned `None`.
+    pub fn servers(&self) -> &[McpServerStatus] {
+        &self.servers
+    }
 }
 
 /// One entry of an `mcpServerStatus/list` result.
@@ -624,7 +717,9 @@ pub struct McpStartup {
     /// that it starts.
     pub name: String,
     pub state: McpStartupState,
-    /// The error text of a failed start, with no bus token.
+    /// The error text of a failed start, with no bus token. The text of a
+    /// server of the user can hold its URL or its arguments: put it only in a
+    /// debug log.
     pub failure: Option<String>,
 }
 
@@ -676,6 +771,10 @@ pub enum McpCheckFailure {
 /// the [`mcp_server_statuses`] of the thread. The check passes when no name
 /// other than the bus is in `started`, each other entry of `list` is
 /// `disabled`, and the bus entry is `connected`.
+///
+/// `list` must hold each page ([`McpStatusPages`]). `started` is complete only
+/// after the bus entry of the startup notifications reached `ready` or
+/// `failed`.
 pub fn mcp_start_check(
     started: &[String],
     list: &[McpServerStatus],
@@ -1616,6 +1715,93 @@ mod tests {
         let recorded = recorded_params("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
         let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
         assert_eq!(mcp_server_status_list_params(&thread), recorded);
+    }
+
+    #[test]
+    fn the_page_params_always_name_the_thread_and_carry_the_cursor() {
+        let thread = SessionId::from("t");
+        assert_eq!(
+            mcp_server_status_list_page_params(&thread, None),
+            mcp_server_status_list_params(&thread)
+        );
+        assert_eq!(
+            mcp_server_status_list_page_params(&thread, Some("c2")),
+            json!({ "threadId": "t", "detail": "toolsAndAuthOnly", "cursor": "c2" })
+        );
+        assert_eq!(
+            turn_interrupt_params(&thread, "v1"),
+            json!({ "threadId": "t", "turnId": "v1" })
+        );
+        assert_eq!(method::TURN_INTERRUPT, "turn/interrupt");
+    }
+
+    fn page(entries: &[(&str, &str)], next: Option<&str>) -> Value {
+        let data: Vec<Value> = entries
+            .iter()
+            .map(|(name, runtime_status)| json!({ "name": name, "runtimeStatus": runtime_status }))
+            .collect();
+        json!({ "data": data, "nextCursor": next })
+    }
+
+    #[test]
+    fn mcp_status_pages_fold_each_page_before_the_check() {
+        // The bus is on the second page: one page gives `BusNotConnected`.
+        let first = page(&[("docs", "disabled")], Some("c2"));
+        let second = page(&[(SERVER_NAME, "connected")], None);
+        assert_eq!(
+            mcp_start_check(&[], &mcp_server_statuses(&first).unwrap()),
+            Err(McpCheckFailure::BusNotConnected)
+        );
+        let mut pages = McpStatusPages::new();
+        assert_eq!(pages.add_page(&first).unwrap().as_deref(), Some("c2"));
+        assert_eq!(pages.add_page(&second).unwrap(), None);
+        assert_eq!(pages.servers().len(), 2);
+        assert_eq!(mcp_start_check(&[], pages.servers()), Ok(()));
+
+        // A server that is not `disabled` on a later page fails the check.
+        let mut pages = McpStatusPages::new();
+        pages
+            .add_page(&page(&[(SERVER_NAME, "connected")], Some("c2")))
+            .unwrap();
+        pages
+            .add_page(&page(&[("docs", "connected")], None))
+            .unwrap();
+        assert_eq!(
+            mcp_start_check(&[], pages.servers()),
+            Err(McpCheckFailure::OtherServers(vec!["docs".into()]))
+        );
+
+        // The recorded result is one page.
+        let recorded = recorded_result("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
+        let mut pages = McpStatusPages::new();
+        assert_eq!(pages.add_page(&recorded).unwrap(), None);
+        assert_eq!(pages.servers(), mcp_server_statuses(&recorded).unwrap());
+    }
+
+    #[test]
+    fn mcp_status_pages_refuse_too_many_pages_a_repeated_cursor_and_a_bad_page() {
+        let mut pages = McpStatusPages::new();
+        for n in 0..MAX_MCP_STATUS_PAGES {
+            let cursor = format!("c{n}");
+            assert_eq!(
+                pages.add_page(&page(&[], Some(&cursor))).unwrap(),
+                Some(cursor)
+            );
+        }
+        assert!(pages.add_page(&page(&[], None)).is_err());
+
+        let mut pages = McpStatusPages::new();
+        pages.add_page(&page(&[], Some("c"))).unwrap();
+        assert!(pages.add_page(&page(&[], Some("c"))).is_err());
+
+        let mut pages = McpStatusPages::new();
+        assert!(pages.add_page(&json!({ "nextCursor": null })).is_err());
+        assert!(
+            pages
+                .add_page(&json!({ "data": [], "nextCursor": 7 }))
+                .is_err()
+        );
+        assert!(pages.servers().is_empty());
     }
 
     #[test]
