@@ -63,6 +63,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// The interval at which `wait` looks for the exit of the leader before it
 /// reaps it.
 const EXIT_POLL: Duration = Duration::from_millis(50);
+/// The longest wait of `wait` and `stop` for the write of the end of a row.
+/// A task writes it when the database is busy.
+const FLUSH_WAIT: Duration = Duration::from_millis(250);
 /// The longest wait of an exit hook for the lock of the live children.
 const EXIT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
@@ -614,7 +617,10 @@ impl ProcessSpawner for ProcessManager {
             pgid,
             recorded_descendants: Vec::new(),
         };
-        // The watchdog first: from now on it covers a crash of the core.
+        // The watchdog first. `send` only changes the wanted state: the
+        // writer thread writes the entry some microseconds later. A crash of
+        // the core in that gap, before the `started` row, leaves the child
+        // with no record (design 4.5, "Limits").
         inner.send(&WatchdogEntry::Started {
             id: row.clone(),
             target: target.clone(),
@@ -635,7 +641,7 @@ impl ProcessSpawner for ProcessManager {
         );
         let stdio = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let mut control = ChildControl {
-            child,
+            child: Some(child),
             key,
             row,
             target,
@@ -681,13 +687,17 @@ impl ProcessSpawner for ProcessManager {
 
 /// The control of one started child.
 ///
-/// A drop of the control while the child is not reaped runs the stop
-/// procedure with no graceful step, on the thread of the drop (two reads of
-/// the process list: some milliseconds). Tokio then reaps the child. The end
-/// goes to the queue of the rows, which a task of the runtime of the manager
-/// writes, also for a drop on a thread with no runtime.
+/// A drop of the control before the end of the child is complete hands the
+/// stop to a thread of its own (`DropCleanup`), so that the drop does not
+/// block the async runtime and the stop also runs while the runtime shuts
+/// down. The thread does what `wait` does (I1): the stop procedure with no
+/// graceful step, then a wait until the leader does not run, then the group
+/// signal through the handle (a child that the leader forked during the kill
+/// is in the group then), the reap, the recorded descendants, and the end of
+/// the record. Prefer `stop` to a drop: `stop` gives the graceful step.
 pub struct ChildControl {
-    child: tokio::process::Child,
+    /// `None` only after the drop moved it to the cleanup thread.
+    child: Option<tokio::process::Child>,
     key: u64,
     row: String,
     /// The target at the start. The live entry adds the recorded
@@ -714,97 +724,132 @@ impl std::fmt::Debug for ChildControl {
     }
 }
 
+/// Tells if the child runs. The handle is not reaped, so its pid is its own;
+/// `facts` reads a process that runs and fails for a zombie.
+fn child_runs(child: &tokio::process::Child) -> bool {
+    child.id().and_then(platform::facts).is_some()
+}
+
+/// The exit status as [`ExitInfo`].
+fn exit_info(status: std::io::Result<std::process::ExitStatus>) -> ExitInfo {
+    match status {
+        Ok(status) => ExitInfo {
+            code: status.code(),
+            signal: platform::exit_signal(&status),
+        },
+        Err(error) => {
+            tracing::warn!(%error, "cannot wait for a child");
+            ExitInfo {
+                code: None,
+                signal: None,
+            }
+        }
+    }
+}
+
 impl ChildControl {
     /// The pid of the child.
     pub fn pid(&self) -> u32 {
         self.target.leader.pid
     }
 
-    /// Waits until the child exits. Before the reap, it stops the group of
-    /// the child through the handle (I1). Then it reaps the child, stops each
-    /// recorded descendant that is still alive, sends `Ended` and writes
-    /// `ended_at` (reason `stopped` after `stop`, else `exited`). Safe to
-    /// cancel at each await, and safe to call again: it then returns the same
-    /// value.
+    /// Waits until the child exits. When the child does not run any more
+    /// (before the reap), it stops the group of the child through the handle
+    /// (I1). Then it reaps the child, stops each recorded descendant that is
+    /// still alive, sends `Ended` and queues `ended_at` (reason `stopped`
+    /// after `stop`, else `exited`). It waits at most [`FLUSH_WAIT`] for the
+    /// row write: a task writes it when the database is busy, so the row can
+    /// lag the return. Safe to cancel at each await, and safe to call again:
+    /// it then returns the same value.
     pub async fn wait(&mut self) -> ExitInfo {
         if let Some(exit) = self.exit {
-            self.inner.flush_ends().await;
+            self.flush_briefly().await;
             return exit;
         }
-        // The exit of the leader, before the reap. `facts` fails for a
-        // zombie, so `check` is `Same` exactly while the leader runs. A
-        // leader with no recorded start time is not polled: the reap is then
-        // the first sign of its exit.
-        let leader = self.target.leader;
-        if leader.started_at_us != 0 {
-            while platform::check(&leader) == IdentityCheck::Same {
-                tokio::time::sleep(EXIT_POLL).await;
-            }
-            // The child is not reaped: its group still has its ID.
-            platform::signal_unreaped_group(&self.child, Signal::Kill);
-        }
-        let info = match self.child.wait().await {
-            Ok(status) => ExitInfo {
-                code: status.code(),
-                signal: platform::exit_signal(&status),
-            },
-            Err(error) => {
-                tracing::warn!(%error, "cannot wait for a child");
-                ExitInfo {
+        let status = {
+            let Some(child) = self.child.as_mut() else {
+                return ExitInfo {
                     code: None,
                     signal: None,
-                }
+                };
+            };
+            // The exit of the leader, before the reap. The poll uses the
+            // handle, so it also works for a child whose start time was not
+            // read at the start.
+            while child_runs(child) {
+                tokio::time::sleep(EXIT_POLL).await;
             }
+            // The child is not reaped: its group still has its ID. Repeat the
+            // signal until the group is empty: a member can fork while the
+            // first signal goes out.
+            let deadline = Instant::now() + GROUP_KILL_LIMIT;
+            while platform::signal_unreaped_group(child, Signal::Kill) && Instant::now() < deadline
+            {
+                tokio::time::sleep(GROUP_KILL_POLL).await;
+            }
+            child.wait().await
         };
+        let info = exit_info(status);
         self.finish(info);
-        self.inner.flush_ends().await;
+        self.flush_briefly().await;
         info
     }
 
     /// The stop procedure with the graceful step. `grace` is the wait of step
-    /// 2. Safe to call more than one time, and safe to cancel. A child that
-    /// already exited gets no signal: only its recorded descendants and,
-    /// before the reap, its group (I1).
+    /// 2. Then `wait`, which signals the group through the handle when the
+    /// leader does not run any more (also a member that started in the
+    /// graceful step). Safe to call more than one time, and safe to cancel. A
+    /// child that already exited gets no signal: only its recorded
+    /// descendants and, before the reap, its group (I1).
     pub async fn stop(&mut self, grace: Duration) -> ExitInfo {
-        if self.exit.is_none() && self.target.leader.started_at_us == 0 {
-            // No start time was read at the start: only the handle, which is
-            // not reaped, identifies the child.
-            self.stopping = true;
-            platform::signal_unreaped_group(&self.child, Signal::Kill);
-            if let Err(error) = self.child.start_kill() {
-                tracing::debug!(%error, "cannot kill the child");
-            }
-        }
-        if self.exit.is_none() && platform::check(&self.target.leader) == IdentityCheck::Same {
-            self.stopping = true;
-            let target = self.current_target();
-            let graceful = Graceful::Yes {
-                signal: self.graceful,
-                wait: grace,
-            };
-            if let Err(error) =
-                tokio::task::spawn_blocking(move || stop_tree(&target, graceful)).await
-            {
-                tracing::warn!(%error, "the stop task failed");
-                // The child is not reaped, so its pid is still its own.
-                if let Err(error) = self.child.start_kill() {
-                    tracing::debug!(%error, "cannot kill the child");
+        if self.exit.is_none()
+            && let Some(child) = self.child.as_mut()
+        {
+            if self.target.leader.started_at_us == 0 {
+                // No start time was read at the start: only the handle,
+                // which is not reaped, identifies the child.
+                if child_runs(child) {
+                    self.stopping = true;
+                    if let Err(error) = child.start_kill() {
+                        tracing::debug!(%error, "cannot kill the child");
+                    }
+                }
+            } else if platform::check(&self.target.leader) == IdentityCheck::Same {
+                self.stopping = true;
+                let target = self.current_target();
+                let graceful = Graceful::Yes {
+                    signal: self.graceful,
+                    wait: grace,
+                };
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || stop_tree(&target, graceful)).await
+                {
+                    tracing::warn!(%error, "the stop task failed");
+                    if let Some(child) = self.child.as_mut()
+                        && let Err(error) = child.start_kill()
+                    {
+                        tracing::debug!(%error, "cannot kill the child");
+                    }
                 }
             }
-            // A member of the group that started while the leader ended in
-            // the graceful step (the group signal of step 3 needs a live
-            // leader).
-            platform::signal_unreaped_group(&self.child, Signal::Kill);
         }
         self.wait().await
     }
 
     /// The target with the recorded descendants.
     fn current_target(&self) -> StopTarget {
-        self.inner
-            .live()
-            .get(&self.key)
-            .map_or_else(|| self.target.clone(), Entry::target)
+        current_target(&self.inner, self.key, &self.target)
+    }
+
+    /// Writes the queued ends, for at most [`FLUSH_WAIT`]. The task of
+    /// `Inner::end` writes the rest.
+    async fn flush_briefly(&self) {
+        if tokio::time::timeout(FLUSH_WAIT, self.inner.flush_ends())
+            .await
+            .is_err()
+        {
+            tracing::debug!("the end of a child is not written yet: a task writes it");
+        }
     }
 
     /// The end after the reap, with no await: the recorded descendants get
@@ -824,22 +869,119 @@ impl ChildControl {
     }
 }
 
-impl Drop for ChildControl {
-    fn drop(&mut self) {
-        if self.exit.is_some() {
-            return;
+/// The target of a child with the recorded descendants of its live entry.
+fn current_target(inner: &Inner, key: u64, start: &StopTarget) -> StopTarget {
+    inner
+        .live()
+        .get(&key)
+        .map_or_else(|| start.clone(), Entry::target)
+}
+
+/// The longest wait of the drop cleanup for the end of the leader after
+/// `SIGKILL`, and then for the reap.
+const DROP_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// The poll interval of the drop cleanup.
+const DROP_POLL: Duration = Duration::from_millis(2);
+/// The longest time for the repeat of the group signal through the handle,
+/// until `killpg` finds no member (`ESRCH`).
+const GROUP_KILL_LIMIT: Duration = Duration::from_millis(200);
+/// The interval of that repeat.
+const GROUP_KILL_POLL: Duration = Duration::from_millis(1);
+
+/// The stop of a dropped [`ChildControl`], on a thread of its own.
+struct DropCleanup {
+    child: tokio::process::Child,
+    key: u64,
+    row: String,
+    target: StopTarget,
+    inner: Arc<Inner>,
+    stopping: bool,
+}
+
+impl DropCleanup {
+    /// The same order as `wait` after `stop` (I1). Blocking.
+    fn run(mut self) {
+        let ended_before = !child_runs(&self.child);
+        // Steps 1 to 4: the tree is read before the first signal.
+        stop_tree(&self.target, Graceful::No);
+        // The handle identifies the child also when no start time was read.
+        if let Err(error) = self.child.start_kill() {
+            tracing::debug!(%error, "cannot kill a dropped child");
         }
-        // The child is not reaped: its pid, and its group while it is a
-        // zombie, are still its own.
-        let ended_before = platform::check(&self.target.leader) != IdentityCheck::Same;
-        stop_tree(&self.current_target(), Graceful::No);
-        platform::signal_unreaped_group(&self.child, Signal::Kill);
+        // The leader got `SIGKILL`. When it does not run any more, each
+        // child that it forked during the kill is a member of its group.
+        let deadline = Instant::now() + DROP_EXIT_WAIT;
+        while child_runs(&self.child) && Instant::now() < deadline {
+            std::thread::sleep(DROP_POLL);
+        }
+        // Repeat until the group is empty: a member can fork while the first
+        // signal goes out.
+        let deadline = Instant::now() + GROUP_KILL_LIMIT;
+        while platform::signal_unreaped_group(&self.child, Signal::Kill)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(GROUP_KILL_POLL);
+        }
+        let deadline = Instant::now() + DROP_EXIT_WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(DROP_POLL),
+                // Reaped, or not now: then tokio reaps it after the drop.
+                Ok(_) | Err(_) => break,
+            }
+        }
+        // The recorder can add a descendant while this thread works: read
+        // the live entry again.
+        let target = current_target(&self.inner, self.key, &self.target);
+        for descendant in &target.recorded_descendants {
+            platform::signal(descendant, Signal::Kill);
+        }
         let reason = if ended_before && !self.stopping {
             EndReason::Exited
         } else {
             EndReason::Stopped
         };
         self.inner.end(Some(self.key), &self.row, reason);
+    }
+}
+
+impl Drop for ChildControl {
+    fn drop(&mut self) {
+        if self.exit.is_some() {
+            return;
+        }
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let cleanup = DropCleanup {
+            child,
+            key: self.key,
+            row: self.row.clone(),
+            target: self.current_target(),
+            inner: Arc::clone(&self.inner),
+            stopping: self.stopping,
+        };
+        // When the thread does not start, the cleanup runs here.
+        let slot = Arc::new(Mutex::new(Some(cleanup)));
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("child-drop".into())
+            .spawn(move || {
+                let cleanup = thread_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(cleanup) = cleanup {
+                    cleanup.run();
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "no thread for the stop of a dropped child: it runs here");
+            let cleanup = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(cleanup) = cleanup {
+                cleanup.run();
+            }
+        }
     }
 }
 
@@ -966,19 +1108,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
         let child = manager
-            .spawn(spec(dir.path(), "trap '' TERM; echo ready; /bin/sleep 30"))
+            .spawn(spec(
+                dir.path(),
+                "trap '' TERM; echo ready; \
+                 i=0; while [ $i -lt 100 ]; do /bin/sleep 2 & i=$((i+1)); done; wait",
+            ))
             .await
             .unwrap();
         let leader = platform::facts(child.control.pid()).unwrap().identity();
         let mut lines = BufReader::new(child.stdout).lines();
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
         drop(child.control);
-        assert!(manager.live_children().is_empty());
+        // The cleanup thread stops the leader and each member of its group
+        // (also a `sleep` that the shell forked during the kill), then
+        // removes the live entry.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while platform::check(&leader) == IdentityCheck::Same {
-            assert!(Instant::now() < deadline, "the child is alive");
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        while !manager.live_children().is_empty() {
+            assert!(Instant::now() < deadline, "the cleanup did not end");
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        // Shorter than the 2 s of a `sleep`: a survivor cannot end by itself.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let members: Vec<ProcessIdentity> = platform::all_processes()
+                .into_iter()
+                .filter(|process| process.pgid == leader.pid)
+                .map(|process| process.identity())
+                .collect();
+            if members.is_empty() && manager.live_children().is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // Leave nothing behind, then fail.
+                for member in &members {
+                    platform::signal(member, platform::Signal::Kill);
+                }
+                panic!("alive in the group: {members:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(platform::check(&leader), IdentityCheck::Gone);
     }
 
     #[test]

@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 use tauri::ipc::{Invoke, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 use tempfile::TempDir;
 
 /// The time limit of each wait for an answer or an event. A test that passes
@@ -105,6 +105,44 @@ where
 fn app() -> App<MockRuntime> {
     app_with(commands::handler())
 }
+
+/// The app of a test before its core starts (issue #139). Only a listener
+/// takes it, and `into_app` gives the app to the code that starts the core,
+/// so a listener cannot be added after the core starts: that fails to
+/// compile. Tauri 2.13 adds a listener with `try_lock`, and a listener added
+/// while the sink thread emits can stay pending, so its next event is lost
+/// (review of PR #85, round 4). `each_listener_goes_through_the_unstarted_app`
+/// checks that no test listens on an app or a window directly.
+mod early {
+    use tauri::test::MockRuntime;
+    use tauri::{App, Event, Listener, WebviewWindow};
+
+    pub(super) struct Unstarted(App<MockRuntime>);
+
+    impl Unstarted {
+        pub(super) fn new() -> Self {
+            Self(super::app())
+        }
+
+        /// Registers a handler of the event `name`.
+        pub(super) fn on<F>(&self, name: impl Into<String>, handler: F)
+        where
+            F: Fn(Event) + Send + 'static,
+        {
+            self.0.listen_any(name, handler);
+        }
+
+        /// Ends the time of the listeners: the core starts with this app.
+        /// The window comes only here, so that no handle of the app (a
+        /// window gives one) exists while a listener can still be added.
+        pub(super) fn into_app(self) -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
+            let window = super::main_window(&self.0);
+            (self.0, window)
+        }
+    }
+}
+
+use early::Unstarted;
 
 fn main_window(app: &App<MockRuntime>) -> WebviewWindow<MockRuntime> {
     match app.get_webview_window(MAIN_WINDOW) {
@@ -701,12 +739,12 @@ impl Harness {
     fn listening<T>(
         hub: HubMode,
         supervisor: Option<SupervisorAnswer>,
-        setup: impl FnOnce(&App<MockRuntime>) -> T,
+        setup: impl FnOnce(&Unstarted) -> T,
     ) -> (Self, T) {
-        let app = app();
-        let window = main_window(&app);
-        let listeners = setup(&app);
-        let start = listen(&app, PROVIDERS_CHANGED);
+        let early = Unstarted::new();
+        let listeners = setup(&early);
+        let start = listen(&early, PROVIDERS_CHANGED);
+        let (app, window) = early.into_app();
         let (core, writer, dir) = build_core(&app, hub, supervisor);
         start
             .recv_timeout(LIMIT)
@@ -828,9 +866,9 @@ fn draft_json() -> Value {
 }
 
 /// Listens to the event `name` and gives each payload as JSON.
-fn listen(app: &App<MockRuntime>, name: &str) -> mpsc::Receiver<Value> {
+fn listen(app: &Unstarted, name: &str) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::channel();
-    app.listen_any(name.to_owned(), move |event| {
+    app.on(name.to_owned(), move |event| {
         let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
         // The receiver can be gone at the end of a test. Never panic in a
         // listener: Tauri calls it with its lock held.
@@ -848,11 +886,11 @@ fn listen(app: &App<MockRuntime>, name: &str) -> mpsc::Receiver<Value> {
 /// `build_core`.
 #[test]
 fn startup_sends_core_ready_and_app_info_returns_the_same_value() {
-    let app = app();
-    let window = main_window(&app);
+    let early = Unstarted::new();
     let data_dir = tempfile::tempdir().unwrap();
 
-    let ready_rx = listen(&app, CORE_READY);
+    let ready_rx = listen(&early, CORE_READY);
+    let (app, window) = early.into_app();
 
     tauri::async_runtime::block_on(state::start_in(
         app.handle(),
@@ -1711,7 +1749,7 @@ fn a_slow_listener_does_not_block_the_caller_of_emit() {
     // A listener that waits on the gate at the first event, as a webview that
     // does not run the script of the event.
     let (harness, ()) = Harness::listening(HubMode::Stopped, None, |app| {
-        app.listen_any(MEMBER_ACTIVITY, move |event| {
+        app.on(MEMBER_ACTIVITY, move |event| {
             let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
             let text = payload["text"].as_str().unwrap_or_default().to_owned();
             if text == "text 0" {
@@ -2009,11 +2047,11 @@ fn the_typescript_check_rejects_json_that_does_not_match() {
 
 /// Listens to each event of `names`. Gives each one as (name, payload), in
 /// the order in which the sink sent them.
-fn listen_all(app: &App<MockRuntime>, names: &[&'static str]) -> mpsc::Receiver<(String, Value)> {
+fn listen_all(app: &Unstarted, names: &[&'static str]) -> mpsc::Receiver<(String, Value)> {
     let (tx, rx) = mpsc::channel();
     for &name in names {
         let tx = tx.clone();
-        app.listen_any(name, move |event| {
+        app.on(name, move |event| {
             let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
             let _ = tx.send((name.to_owned(), payload));
         });
@@ -2032,10 +2070,10 @@ struct Gate {
 const GATE_ROOM: &str = "gate";
 
 impl Gate {
-    fn install(app: &App<MockRuntime>) -> Self {
+    fn install(app: &Unstarted) -> Self {
         let (inside_tx, inside) = mpsc::channel();
         let (open, open_rx) = mpsc::channel::<()>();
-        app.listen_any(ROOM_CHANGED, move |event| {
+        app.on(ROOM_CHANGED, move |event| {
             let payload: Value = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
             if payload["id"] == GATE_ROOM {
                 let _ = inside_tx.send(());
@@ -2455,22 +2493,46 @@ fn a_hub_command_after_the_store_closes_is_unavailable() {
     assert_eq!(error["message"], "the core is stopping");
 }
 
-/// Each test that listens registers its listeners before the core starts
-/// (`Harness::listening`): a listener added while the sink thread emits can
-/// stay pending in Tauri, and its next event is lost (review of PR #85,
-/// round 4).
+/// Each listener goes through `early::Unstarted`, which exists only before
+/// the core starts. The check reads this file with all white space removed
+/// and finds each direct call of a listen method of Tauri, and each use of
+/// its trait, outside the module `early` (issue #139). The trait is only
+/// imported in `early`, so a direct call does not compile either.
 #[test]
-fn each_test_registers_its_listeners_before_the_core_starts() {
+fn each_listener_goes_through_the_unstarted_app() {
     let source = include_str!("ipc.rs");
-    for late in [
-        concat!("listen(&harness", ".app"),
-        concat!("listen_all(&harness", ".app"),
-        concat!("Gate::install(&harness", ".app"),
-        concat!("harness.app", ".listen_any"),
+    let start = source.find("mod early {").unwrap();
+    let mut depth = 0usize;
+    let mut end = start;
+    for (offset, c) in source[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + offset + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let outside: String = format!("{}{}", &source[..start], &source[end..])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for call in [
+        concat!(".listen", "_any"),
+        concat!(".once", "_any"),
+        concat!(".listen", "("),
+        concat!(".listen", "::<"),
+        concat!(".once", "("),
+        // The trait of the listen methods: an import or a path.
+        concat!("Listen", "er"),
     ] {
         assert!(
-            !source.contains(late),
-            "a test listens after the core started: {late}"
+            !outside.contains(call),
+            "a test calls `{call}` outside the module `early`"
         );
     }
 }

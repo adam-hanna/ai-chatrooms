@@ -22,6 +22,9 @@
 //! Safety rule of this file: no function sends a signal to a pid or a group
 //! that did not pass the identity check directly before. No function sends a
 //! signal to pid 0, pid 1, the core itself or the process group of the core.
+//! One exception that sends nothing: `check_known` calls `kill` with the
+//! signal 0, which the system never delivers, to learn if a pid exists (also
+//! pid 1; never pid 0).
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -288,7 +291,8 @@ pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool
 /// the reap (also as a zombie) the pid stays the pid of the child, so no other
 /// process can lead a group with that ID. This works after the child exited,
 /// when `signal_group` cannot check the leader any more. Never to the group of
-/// the core. Returns `true` when the signal was sent.
+/// the core. Returns `true` when the signal was sent, and `false` when the
+/// group has no member left (`ESRCH`; a zombie is not a member).
 #[allow(unsafe_code)]
 pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool {
     let Some(pid) = child.id() else {
@@ -403,8 +407,9 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
-// File and byte helpers of `cli_env` (issue #58). They hold the only
-// platform-specific file code of the crate.
+// File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
+// the check that a file is executable, and helpers of its tests. The block
+// of issue #68 below has the descriptor code of the watchdog pipe.
 
 /// An `OsString` from raw bytes, for example a name or a value of the output
 /// of `env -0`. On Unix each byte sequence is a valid `OsString`.
@@ -457,6 +462,39 @@ pub(crate) fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::
 // ---------------------------------------------------------------------------
 // Issue #68: the pipe of the watchdog and the exit signals. Keep this block
 // together, so that a merge with other additions to this file stays simple.
+
+/// The identity check with three answers and "unknown" (#131). `check` gives
+/// `Gone` for each failure to read the facts. This one gives `Gone` only when
+/// the system says that no process has the pid (`kill` with the signal 0
+/// fails with `ESRCH`; the signal 0 is never delivered). A process of another
+/// user (`EPERM`) gives `Reused`: the sweep uses this function for the core of
+/// a row, and that core ran as this user, so the pid now belongs to another
+/// process. Any other process that cannot be read (for example a zombie,
+/// which `facts` cannot read on macOS) gives `None`: a core that the sweep
+/// cannot identify counts as alive.
+#[allow(unsafe_code)]
+pub fn check_known(identity: &ProcessIdentity) -> Option<IdentityCheck> {
+    if let Some(live) = facts(identity.pid) {
+        return Some(if live.started_at_us == identity.started_at_us {
+            IdentityCheck::Same
+        } else {
+            IdentityCheck::Reused
+        });
+    }
+    // Never pid 0: `kill(0, ..)` names the group of the caller.
+    let pid = libc::pid_t::try_from(identity.pid)
+        .ok()
+        .filter(|pid| *pid > 0)?;
+    // SAFETY: `kill` with the signal 0 only checks that the pid exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return None;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => Some(IdentityCheck::Gone),
+        Some(libc::EPERM) => Some(IdentityCheck::Reused),
+        _ => None,
+    }
+}
 
 /// Sets close-on-exec on the descriptor if it is not set, so that no child
 /// that starts later gets a copy. The standard library sets it on each pipe
@@ -674,6 +712,55 @@ mod tests {
         shell.wait().await.unwrap();
         // Reaped: no pid, no signal.
         assert!(!signal_unreaped_group(&shell, Signal::Kill));
+    }
+
+    #[tokio::test]
+    async fn check_known_says_unknown_when_the_system_gives_no_facts() {
+        let me = own_identity();
+        assert_eq!(check_known(&me), Some(IdentityCheck::Same));
+        let other_start = ProcessIdentity {
+            started_at_us: me.started_at_us + 1,
+            ..me
+        };
+        assert_eq!(check_known(&other_start), Some(IdentityCheck::Reused));
+        assert_eq!(
+            check_known(&ProcessIdentity {
+                pid: 0,
+                started_at_us: 1
+            }),
+            None
+        );
+        // Pid 1 is a process of another user: its pid is not a core of this
+        // user. Nothing is sent (signal 0).
+        assert_eq!(
+            check_known(&ProcessIdentity {
+                pid: 1,
+                started_at_us: 1
+            }),
+            Some(IdentityCheck::Reused)
+        );
+
+        // A zombie: the pid exists, `facts` cannot read it.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let identity = ProcessIdentity {
+            pid,
+            started_at_us: 1,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while facts(pid).is_some() {
+            assert!(std::time::Instant::now() < deadline, "no exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        assert_eq!(check_known(&identity), None);
+        // Reaped: no process has the pid.
+        child.wait().await.unwrap();
+        assert_eq!(check_known(&identity), Some(IdentityCheck::Gone));
     }
 
     #[test]
