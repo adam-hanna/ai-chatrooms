@@ -17,9 +17,12 @@
 //! `HubCommand`, `DriverEvent`) holds message bodies and tool inputs. Log such
 //! a value only at debug level.
 //!
-//! Wave 0 (#56) gives [`ProcessManager`] a plain body: a new process group,
-//! `kill_on_drop`, a group kill in [`ChildControl::stop`], no watchdog and an
-//! empty sweep. Issue #68 ("Process cleanup") replaces it.
+//! [`ProcessManager`] records each child in `child_processes`, tells the
+//! watchdog, stops a child with the stop procedure, and runs the startup
+//! sweep (issue #68). The exit hooks stop the children on a panic that ends
+//! the process and on `SIGTERM`, `SIGINT` and `SIGHUP`; with an exit request
+//! ([`set_exit_request`], the app gives `AppHandle::exit`) a signal first asks
+//! for a graceful end, so that `Core::shutdown` runs (issue #74).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -38,7 +41,7 @@ pub mod stop;
 pub mod sweep;
 pub mod watchdog;
 
-pub use manager::{ChildControl, LiveChild, ProcessManager};
+pub use manager::{ChildControl, GRACEFUL_EXIT_LIMIT, LiveChild, ProcessManager, set_exit_request};
 pub use platform::{IdentityCheck, ProcessFacts, ProcessIdentity, Signal};
 pub use stop::{Graceful, StopReport, StopTarget};
 pub use sweep::SweepReport;
