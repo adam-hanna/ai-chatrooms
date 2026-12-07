@@ -12,6 +12,10 @@ dist/
 # Rust core (Cargo and Tauri build output)
 src-tauri/target/
 src-tauri/gen/schemas/
+# Failure seeds that proptest writes for the unit tests of the crate. A
+# mutation run or a work in progress writes them too. To keep a real
+# regression, add the file with `git add -f` and say why in the PR.
+/src-tauri/proptest-regressions/
 
 # Files that the Rust build writes for itself. The build writes them again each
 # time, so they are not committed (AGENTS.md, "Generated files").

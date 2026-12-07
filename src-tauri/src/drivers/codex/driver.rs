@@ -1,3 +1,685 @@
-//! The Codex driver: one thread on the shared `codex app-server` process.
+//! `CodexDriver`: the driver of one member, one thread on the shared
+//! `codex app-server` process (PRD 6.2, column Codex; `docs/design.md`,
+//! sections 2.2 and 5.4).
 //!
-//! Stub of wave 0 (#56). Issue #67 writes it.
+//! `start` and `resume` do the checks of PRD 6.1 before `SessionReady`, in
+//! this order:
+//!
+//! 1. `account/read`: the route must be the subscription (#32).
+//! 2. `model/list`: the model and the effort must be in the list (PRD 6.3).
+//! 3. `config/read {cwd}`: the names of the configured MCP servers (#9). The
+//!    driver reads only the names, and never logs the result.
+//! 4. `thread/start` or `thread/resume` with the full settings of the codec:
+//!    the bus entry, `{"enabled": false}` for each name, `"features.apps":
+//!    false`, the card, the approval policy and the sandbox (`docs/drivers.md`,
+//!    "Send again on each start and resume"). The thread must use the model
+//!    provider `openai` (#32).
+//! 5. `mcpServerStatus/list {threadId}`: only the bus started, and it is
+//!    connected (#9).
+//!
+//! M1 implements `capabilities`, `list_models`, `start`, `resume`, `prompt`
+//! and `shutdown`. The other methods return `DriverError::Unsupported`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use super::factory::LOGIN_COMMAND;
+use super::protocol::{self, McpCheckFailure, McpStartupState, RouteProblem, RpcError, method};
+use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey};
+use crate::drivers::{
+    AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
+    ModelInfo, SessionSummary, StartCheck, TurnInput,
+};
+use crate::model::{Effort, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId};
+
+/// The most pages of `model/list` and `mcpServerStatus/list`.
+const MAX_PAGES: usize = 32;
+
+/// The model provider of the subscription route (#32).
+const SUBSCRIPTION_PROVIDER: &str = "openai";
+
+/// The error text of `thread/resume` for an unknown thread, or for a thread
+/// with no turn (#8).
+const NO_ROLLOUT: &str = "no rollout found for thread id";
+
+/// The error text of `thread/start` when the bus did not start (#9).
+const BUS_FAILED: &str = "required MCP servers failed to initialize";
+
+/// The error text of `thread/start` when a server of `config/read` was
+/// removed before the start (#9). The driver reads the names again one time.
+const REMOVED_SERVER: &str = "invalid transport in mcp_servers.";
+
+/// The driver of one Codex member.
+pub struct CodexDriver {
+    member: MemberId,
+    /// `None` after `shutdown`.
+    server: Option<Arc<AppServer>>,
+    /// Its member on the server, and its forwarder task.
+    handle: MemberHandle,
+    key: MemberKey,
+    thread: Option<SessionId>,
+    options: CodexOptions,
+    /// `true` from the start of a call to its end. When it is still `true` at
+    /// the next call, the supervisor dropped the future of the earlier call.
+    in_call: bool,
+    /// A call future was dropped. Only `shutdown` is valid now.
+    broken: bool,
+}
+
+impl CodexDriver {
+    pub(crate) fn new(
+        member: MemberId,
+        server: Arc<AppServer>,
+        handle: MemberHandle,
+        options: CodexOptions,
+    ) -> Self {
+        Self {
+            member,
+            server: Some(server),
+            key: handle.key,
+            handle,
+            thread: None,
+            options,
+            in_call: false,
+            broken: false,
+        }
+    }
+
+    /// The start of each call but `shutdown`.
+    fn begin(&mut self, call: &'static str) -> DriverResult<Arc<AppServer>> {
+        if self.in_call {
+            self.broken = true;
+        }
+        if self.broken {
+            tracing::warn!(
+                member = %self.member,
+                call,
+                "a Codex driver call after a dropped call; only shutdown is valid"
+            );
+            return Err(DriverError::Protocol(format!(
+                "{call} after a dropped call: only shutdown is valid"
+            )));
+        }
+        let Some(server) = self.server.clone() else {
+            return Err(DriverError::Protocol(format!("{call} after shutdown")));
+        };
+        if let Some(code) = server.exit_code() {
+            return Err(DriverError::Exited { code });
+        }
+        self.in_call = true;
+        Ok(server)
+    }
+
+    /// [`Self::open`] in `start_timeout`, which is shorter than the limit of
+    /// the supervisor for a start (PR #132). At the limit the thread of the
+    /// driver is closed: the driver stays usable.
+    async fn open_in_time(
+        &mut self,
+        server: &AppServer,
+        cfg: &LaunchConfig,
+        resume: Option<&SessionId>,
+    ) -> DriverResult<SessionId> {
+        let limit = self.options.start_timeout;
+        match tokio::time::timeout(limit, self.open(server, cfg, resume)).await {
+            Ok(result) => result,
+            Err(_) => {
+                server.close_thread(self.key);
+                self.thread = None;
+                Err(DriverError::Timeout(limit))
+            }
+        }
+    }
+
+    /// `start` (`resume` is `None`) or `resume`.
+    async fn open(
+        &mut self,
+        server: &AppServer,
+        cfg: &LaunchConfig,
+        resume: Option<&SessionId>,
+    ) -> DriverResult<SessionId> {
+        // A start or a resume replaces the thread of the driver.
+        if self.thread.take().is_some() {
+            server.close_thread(self.key);
+        }
+        // The settings that need no request: the preset, the working
+        // directory and the model name. M1 maps only Full auto.
+        protocol::thread_start_params(cfg, &[])?;
+        check_route(server, &self.options).await?;
+        let models = list_models(server, &self.options).await?;
+        check_model(cfg, &models)?;
+        let session = match open_checked_thread(server, self.key, cfg, resume, &self.options).await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                server.close_thread(self.key);
+                return Err(error);
+            }
+        };
+        let flushed = server.ready(
+            self.key,
+            DriverEvent::SessionReady {
+                session_id: session.clone(),
+                route: Route::Subscription,
+            },
+        )?;
+        // `SessionReady` reaches the supervisor before the call returns: the
+        // supervisor reads events while a call is pending (design 2.2). The
+        // limit only guards against a supervisor that does not read. An
+        // error: the forwarder is gone, and nobody reads the events.
+        if tokio::time::timeout(self.options.request_timeout, flushed)
+            .await
+            .is_err()
+        {
+            tracing::debug!(member = %self.member, "SessionReady waits in the queue");
+        }
+        self.thread = Some(session.clone());
+        tracing::info!(
+            member = %self.member,
+            resumed = resume.is_some(),
+            "the Codex thread is ready"
+        );
+        Ok(session)
+    }
+
+    async fn prompt_on(&self, server: &AppServer, input: &TurnInput) -> DriverResult<TurnId> {
+        let Some(thread) = &self.thread else {
+            return Err(DriverError::NoSession);
+        };
+        let params = protocol::turn_start_params(thread, input);
+        server
+            .start_turn(self.key, &input.id, params, self.options.request_timeout)
+            .await?
+            .map_err(|error| DriverError::Protocol(format!("turn/start failed: {error}")))
+    }
+}
+
+#[async_trait]
+impl AgentDriver for CodexDriver {
+    fn capabilities(&self) -> Capabilities {
+        // What this code does in M1 (design 2.2). M3 sets the tested values
+        // of PRD 6.1.
+        Capabilities {
+            resume: true,
+            reports_context_usage: true,
+            effort_levels: Effort::ALL.to_vec(),
+            ..Capabilities::default()
+        }
+    }
+
+    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+        let server = self.begin("list_models")?;
+        let result = list_models(&server, &self.options).await;
+        self.in_call = false;
+        result
+    }
+
+    async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
+        let server = self.begin("start")?;
+        let result = self.open_in_time(&server, cfg, None).await;
+        self.in_call = false;
+        result
+    }
+
+    async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
+        let server = self.begin("resume")?;
+        let result = self.open_in_time(&server, cfg, Some(id)).await.map(|_| ());
+        self.in_call = false;
+        result
+    }
+
+    async fn list_sessions(&mut self, _cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+        Err(DriverError::Unsupported("list_sessions (M2)"))
+    }
+
+    async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
+        let server = self.begin("prompt")?;
+        let result = self.prompt_on(&server, &input).await;
+        self.in_call = false;
+        result
+    }
+
+    async fn steer(&mut self, _input: TurnInput) -> DriverResult<()> {
+        Err(DriverError::Unsupported("steer (M3)"))
+    }
+
+    async fn interrupt(&mut self) -> DriverResult<()> {
+        Err(DriverError::Unsupported("interrupt (M3)"))
+    }
+
+    async fn compact(&mut self, _keep: Option<String>) -> DriverResult<()> {
+        Err(DriverError::Unsupported("compact (M3)"))
+    }
+
+    async fn answer_permission(&mut self, _id: PermissionId, _d: Decision) -> DriverResult<()> {
+        Err(DriverError::Unsupported("answer_permission (M3)"))
+    }
+
+    async fn set_model(&mut self, _model: &str, _effort: Effort) -> DriverResult<()> {
+        Err(DriverError::Unsupported("set_model (M3)"))
+    }
+
+    async fn set_permission_preset(&mut self, _preset: PermissionPreset) -> DriverResult<()> {
+        Err(DriverError::Unsupported("set_permission_preset (M3)"))
+    }
+
+    /// Ends the use of the thread. The driver sends no event after this call.
+    /// The turn of the thread gets `turn/interrupt`: at once when it runs,
+    /// and at its `turn/started` when it did not start yet. The driver starts
+    /// no process of its own: when it holds the last handle of the shared
+    /// process, the process stops here, and the call waits until it ended.
+    async fn shutdown(&mut self) -> DriverResult<()> {
+        self.in_call = false;
+        self.thread = None;
+        let Some(server) = self.server.take() else {
+            return Ok(());
+        };
+        // No event goes out after `close`.
+        let forwarder = self.handle.close();
+        server.remove_member(self.key);
+        if let Some(forwarder) = forwarder {
+            let _ = forwarder.await;
+        }
+        AppServer::release(server).await;
+        tracing::debug!(member = %self.member, "the Codex driver is shut down");
+        Ok(())
+    }
+}
+
+impl Drop for CodexDriver {
+    /// A dropped driver sends no more events, and its turn gets
+    /// `turn/interrupt` as in `shutdown`. The process stops when this was its
+    /// last handle; the drop does not wait for it.
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(server) = self.server.take() {
+            server.remove_member(self.key);
+        }
+    }
+}
+
+/// The positive route check of PRD 5 (d) with no turn: `account/read` (#32).
+async fn check_route(server: &AppServer, options: &CodexOptions) -> DriverResult<()> {
+    // The result holds the e-mail address and the plan: never log it.
+    let result = server
+        .call(
+            method::ACCOUNT_READ,
+            protocol::account_read_params(),
+            options.request_timeout,
+        )
+        .await?
+        .map_err(|error| failed_with_code("account/read", &error))?;
+    match protocol::route_from_account_read(&result) {
+        Ok(Route::Subscription) => Ok(()),
+        Ok(Route::ApiKey) => Err(DriverError::StartCheck {
+            check: StartCheck::Route,
+            message: format!(
+                "Codex uses a stored API key. M1 runs each agent on the subscription login. \
+                 Run `{LOGIN_COMMAND}` in a terminal, then retry."
+            ),
+        }),
+        Err(RouteProblem::LoginNeeded) => Err(DriverError::LoginNeeded(format!(
+            "Codex has no login. Run `{LOGIN_COMMAND}` in a terminal, then retry."
+        ))),
+        Err(problem @ (RouteProblem::OtherProvider | RouteProblem::UnknownAccountType)) => {
+            Err(DriverError::StartCheck {
+                check: StartCheck::Route,
+                message: problem.to_string(),
+            })
+        }
+        Err(problem @ RouteProblem::Shape(_)) => Err(DriverError::Protocol(problem.to_string())),
+    }
+}
+
+/// Each page of `model/list` (#10).
+async fn list_models(server: &AppServer, options: &CodexOptions) -> DriverResult<Vec<ModelInfo>> {
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let result = server
+            .call(
+                method::MODEL_LIST,
+                protocol::model_list_params(cursor.as_deref()),
+                options.request_timeout,
+            )
+            .await?
+            .map_err(|error| DriverError::Protocol(format!("model/list failed: {error}")))?;
+        models.extend(protocol::models_from_model_list(&result)?);
+        match protocol::model_list_next_cursor(&result)? {
+            Some(next) => cursor = Some(next),
+            None => return Ok(models),
+        }
+    }
+    Err(DriverError::Protocol(format!(
+        "model/list has more than {MAX_PAGES} pages"
+    )))
+}
+
+/// A model that is not in the list is `InvalidConfig` (design 2.2). So is an
+/// effort level that the model (or the default model) does not have: Codex
+/// does not check the values, and a bad value stays on the thread (#10).
+fn check_model(cfg: &LaunchConfig, models: &[ModelInfo]) -> DriverResult<()> {
+    let model = match &cfg.model {
+        Some(name) => Some(
+            models
+                .iter()
+                .find(|model| model.id == *name)
+                .ok_or_else(|| {
+                    DriverError::InvalidConfig(format!(
+                        "the model {name} is not in the model list of Codex"
+                    ))
+                })?,
+        ),
+        None => match models.iter().find(|model| model.is_default) {
+            Some(model) => Some(model),
+            // With no default model, an effort cannot be checked: fail closed.
+            None if cfg.effort.is_some() => {
+                return Err(DriverError::InvalidConfig(
+                    "Codex lists no default model, so the effort level cannot be checked; \
+                     choose a model"
+                        .into(),
+                ));
+            }
+            None => None,
+        },
+    };
+    if let (Some(effort), Some(model)) = (cfg.effort, model)
+        && !model.effort_levels.contains(&effort)
+    {
+        return Err(DriverError::InvalidConfig(format!(
+            "the model {} has no effort level {}",
+            model.id,
+            effort.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Steps 3 to 5 of the module documentation. Returns the thread ID.
+async fn open_checked_thread(
+    server: &AppServer,
+    key: MemberKey,
+    cfg: &LaunchConfig,
+    resume: Option<&SessionId>,
+    options: &CodexOptions,
+) -> DriverResult<SessionId> {
+    let result = open_thread(server, key, cfg, resume, options).await?;
+    let thread = protocol::opened_thread(&result)?;
+    if let Some(id) = resume
+        && thread.id != *id
+    {
+        return Err(DriverError::Protocol(
+            "thread/resume opened a different thread".into(),
+        ));
+    }
+    if thread.model_provider.as_deref() != Some(SUBSCRIPTION_PROVIDER) {
+        return Err(DriverError::StartCheck {
+            check: StartCheck::Route,
+            message: "the thread does not use the OpenAI model provider of the subscription \
+                      login"
+                .into(),
+        });
+    }
+    check_servers(server, key, &thread.id, options).await?;
+    Ok(thread.id)
+}
+
+/// `config/read`, then `thread/start` or `thread/resume` with each name
+/// disabled. When a server was removed between the two requests, the start
+/// fails: the driver reads the names again one time (#9).
+async fn open_thread(
+    server: &AppServer,
+    key: MemberKey,
+    cfg: &LaunchConfig,
+    resume: Option<&SessionId>,
+    options: &CodexOptions,
+) -> DriverResult<Value> {
+    let mut retried = false;
+    loop {
+        let names = {
+            // The full configuration of the user: read the names only, and
+            // drop the rest at once (#9).
+            let config = server
+                .call(
+                    method::CONFIG_READ,
+                    protocol::config_read_params(&cfg.cwd)?,
+                    options.request_timeout,
+                )
+                .await?
+                .map_err(|error| failed_with_code("config/read", &error))?;
+            protocol::server_names_from_config_read(&config)?
+        };
+        let (method, params) = match resume {
+            None => (
+                method::THREAD_START,
+                protocol::thread_start_params(cfg, &names)?,
+            ),
+            Some(id) => (
+                method::THREAD_RESUME,
+                protocol::thread_resume_params(cfg, id, &names)?,
+            ),
+        };
+        match server
+            .open_thread(key, method, params, resume, options.thread_timeout)
+            .await?
+        {
+            Ok(result) => return Ok(result),
+            Err(error) if !retried && error.message.contains(REMOVED_SERVER) => {
+                tracing::debug!(
+                    "a configured MCP server was removed; the driver reads the names again"
+                );
+                retried = true;
+            }
+            Err(error) => return Err(open_error(method, error, resume)),
+        }
+    }
+}
+
+/// The error of a failed `thread/start` or `thread/resume`. The codec removed
+/// the member token from the text.
+fn open_error(method: &str, error: RpcError, resume: Option<&SessionId>) -> DriverError {
+    if let Some(id) = resume
+        && error.message.contains(NO_ROLLOUT)
+    {
+        return DriverError::UnknownSession(id.to_string());
+    }
+    if error.message.contains(BUS_FAILED) {
+        return DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message: error.message,
+        };
+    }
+    DriverError::Protocol(format!("{method} failed: {error}"))
+}
+
+/// The error of a request whose error text can hold data of the user: only
+/// the code.
+fn failed_with_code(method: &str, error: &RpcError) -> DriverError {
+    DriverError::Protocol(format!("{method} failed with error code {}", error.code))
+}
+
+/// The MCP isolation check and the bus check of PRD 6.1 (#9, design 5.4).
+/// It waits until the bus sent the start status `ready` or `failed`, reads
+/// each page of `mcpServerStatus/list {threadId}`, and then runs the check of
+/// the codec: no server but the bus sent a start status, each other entry of
+/// the list is `disabled`, and the bus is `connected`.
+async fn check_servers(
+    server: &AppServer,
+    key: MemberKey,
+    thread: &SessionId,
+    options: &CodexOptions,
+) -> DriverResult<()> {
+    // With `"required": true`, a bus that does not start fails
+    // `thread/start`. A start status `failed` is the same failure. With no
+    // start status in the limit, the list decides.
+    if let Some(startup) = server.wait_bus_startup(key, options.request_timeout).await
+        && startup.state == McpStartupState::Failed
+    {
+        return Err(DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message: startup
+                .failure
+                .unwrap_or_else(|| "the bus MCP server did not start".into()),
+        });
+    }
+    let mut list = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut complete = false;
+    for _ in 0..MAX_PAGES {
+        let mut params = protocol::mcp_server_status_list_params(thread);
+        if let Some(cursor) = &cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let result = server
+            .call(
+                method::MCP_SERVER_STATUS_LIST,
+                params,
+                options.request_timeout,
+            )
+            .await?
+            .map_err(|error| {
+                DriverError::Protocol(format!(
+                    "{} failed: {error}",
+                    method::MCP_SERVER_STATUS_LIST
+                ))
+            })?;
+        list.extend(protocol::mcp_server_statuses(&result)?);
+        match protocol::mcp_server_status_next_cursor(&result)? {
+            Some(next) => cursor = Some(next),
+            None => {
+                complete = true;
+                break;
+            }
+        }
+    }
+    // A server on a page after the limit would not be checked: fail closed.
+    if !complete {
+        return Err(DriverError::Protocol(format!(
+            "{} has more than {MAX_PAGES} pages",
+            method::MCP_SERVER_STATUS_LIST
+        )));
+    }
+    protocol::mcp_start_check(&server.started_servers(key), &list).map_err(|failure| {
+        let check = match failure {
+            McpCheckFailure::BusNotConnected => StartCheck::BusConnection,
+            McpCheckFailure::OtherServers(_) => StartCheck::McpIsolation,
+        };
+        DriverError::StartCheck {
+            check,
+            message: short_list(&failure.to_string()),
+        }
+    })
+}
+
+/// At most 512 bytes of a list of server names, for an error text.
+fn short_list(text: &str) -> String {
+    let mut end = text.len().min(512);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::drivers::BusUrl;
+    use crate::model::LaunchEnv;
+
+    fn models() -> Vec<ModelInfo> {
+        vec![
+            ModelInfo {
+                id: "model-a".into(),
+                display_name: "A".into(),
+                is_default: true,
+                effort_levels: vec![Effort::Low, Effort::High],
+            },
+            ModelInfo {
+                id: "model-b".into(),
+                display_name: "B".into(),
+                is_default: false,
+                effort_levels: vec![Effort::Low],
+            },
+        ]
+    }
+
+    fn config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
+        LaunchConfig {
+            launch_env: LaunchEnv::Native,
+            cwd: PathBuf::from("/work"),
+            model: model.map(str::to_owned),
+            effort,
+            instructions: String::new(),
+            bus_url: BusUrl::new("http://127.0.0.1:1/mcp/t".into()),
+            permission_preset: PermissionPreset::FullAuto,
+        }
+    }
+
+    #[test]
+    fn check_model_accepts_only_models_and_levels_of_the_list() {
+        let models = models();
+        assert!(check_model(&config(None, None), &models).is_ok());
+        assert!(check_model(&config(Some("model-b"), Some(Effort::Low)), &models).is_ok());
+        // The default model has `high`.
+        assert!(check_model(&config(None, Some(Effort::High)), &models).is_ok());
+        for cfg in [
+            config(Some("model-x"), None),
+            config(Some("model-b"), Some(Effort::High)),
+            config(None, Some(Effort::Max)),
+        ] {
+            assert!(matches!(
+                check_model(&cfg, &models),
+                Err(DriverError::InvalidConfig(_))
+            ));
+        }
+        // With no default model, an effort cannot be checked: fail closed.
+        let mut no_default = models.clone();
+        no_default[0].is_default = false;
+        assert!(check_model(&config(None, None), &no_default).is_ok());
+        assert!(matches!(
+            check_model(&config(None, Some(Effort::Low)), &no_default),
+            Err(DriverError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn open_error_maps_the_tested_error_texts() {
+        let id = SessionId::from("t-1");
+        let error = |message: &str| RpcError {
+            code: -32600,
+            message: message.into(),
+        };
+        assert!(matches!(
+            open_error("thread/resume", error("no rollout found for thread id t-1"), Some(&id)),
+            DriverError::UnknownSession(text) if text == "t-1"
+        ));
+        assert!(matches!(
+            open_error(
+                "thread/start",
+                error("required MCP servers failed to initialize: room: x"),
+                None
+            ),
+            DriverError::StartCheck {
+                check: StartCheck::BusConnection,
+                ..
+            }
+        ));
+        assert!(matches!(
+            open_error("thread/start", error("other"), None),
+            DriverError::Protocol(_)
+        ));
+        // A start has no session to be unknown.
+        assert!(matches!(
+            open_error(
+                "thread/start",
+                error("no rollout found for thread id x"),
+                None
+            ),
+            DriverError::Protocol(_)
+        ));
+    }
+}
