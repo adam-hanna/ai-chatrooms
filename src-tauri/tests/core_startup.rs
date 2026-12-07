@@ -3,8 +3,9 @@
 //! keep", "Process cleanup").
 //!
 //! Each test starts the real core with `Core::start_with` on a temporary
-//! directory: the store, the process manager (no watchdog: a test binary
-//! cannot run as it), the hub, the bus on loopback and the supervisor. The
+//! directory: the store, the process manager, the hub, the bus on loopback
+//! and the supervisor. Most tests run with no watchdog; the signal tests run
+//! a child process of this binary with the app binary as its watchdog. The
 //! providers are `FakeProvider` values with `ProviderOptions::for_fake_providers`
 //! (no login shell, no CLI). A stand-in child is `/bin/sleep`, started by the
 //! test itself. No test runs a real agent CLI.
@@ -48,7 +49,10 @@ const FAKE: &str = "fake";
 /// Each start of a core binds a free port for its bus. The abort test holds
 /// the write side while it checks that the port of an aborted bus gets no
 /// connection, so that no other test of this binary takes the free port in
-/// that time.
+/// that time. The guard covers this process only: a child process of the
+/// signal tests, or a parallel run of this binary, binds in its own process
+/// and can take the free port. The abort test thus proves the stop by a
+/// connection that it holds across the abort.
 static BIND_GUARD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// An event sink that bumps a counter at each event.
@@ -661,14 +665,81 @@ async fn after_abort_the_old_bus_url_gets_no_connection() {
     let dir = data_dir();
     let h = Harness::new(dir.path());
     let core = h.start().await;
-    let addr = core.bus().unwrap().local_addr();
-    tokio::net::TcpStream::connect(addr).await.unwrap();
-    // No other test binds a port until the check is done.
+    use ai_chatrooms::bus_mcp::{BusEndpoints, MemberRef};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bus = core.bus().unwrap();
+    let addr = bus.local_addr();
+    // A connection of this core, open across the abort. One valid request
+    // first: the bus then keeps it open for `IDLE_LIMIT` (30 s), not for the
+    // shorter limits of a connection with no request or a refused one.
+    let url = bus
+        .issue(&MemberRef {
+            member: MemberId::from("held"),
+            room: RoomId::from("held"),
+        })
+        .unwrap();
+    let path = &url.expose()[url.expose().find("/mcp/").unwrap()..];
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
+         accept: application/json, text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+    held.write_all(request.as_bytes()).await.unwrap();
+    read_one_response(&mut held).await;
+    // No other test of this process binds a port until the check is done.
     let _no_bind = BIND_GUARD.write().await;
     tokio::time::timeout(WAIT, core.abort()).await.unwrap();
     assert!(!core.bus().unwrap().is_running());
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    // The serve task of this core ended: it closed the held connection
+    // before the idle limit, and it owned the listener. This holds whatever
+    // process takes the port later.
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), held.read(&mut buf))
+        .await
+        .expect("the bus of the aborted core keeps its connections");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    // Mostly the old URL now gets no connection. A child process of the
+    // signal tests, or a parallel run of this binary, binds in its own
+    // process, out of `BIND_GUARD`, and can take the free port.
+    if tokio::net::TcpStream::connect(addr).await.is_ok() {
+        eprintln!("another process took the free port of the aborted bus");
+    }
     core.shutdown().await;
+}
+
+/// Reads one HTTP response (its head and a `Content-Length` body) and leaves
+/// the connection open.
+async fn read_one_response(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 1024];
+    let head_end = loop {
+        if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let n = tokio::time::timeout(WAIT, stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "the bus closed the connection");
+        data.extend_from_slice(&buf[..n]);
+    };
+    let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+    assert!(!head.contains("connection: close"), "{head}");
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |value| value.trim().parse().unwrap());
+    while data.len() < head_end + length {
+        let n = tokio::time::timeout(WAIT, stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "the bus closed the connection");
+        data.extend_from_slice(&buf[..n]);
+    }
 }
 
 /// PR #98: a `send` with the token of a removed member reaches the hub, and
@@ -902,108 +973,286 @@ async fn a_slow_driver_shutdown_keeps_the_limit_and_the_store_closes() {
     store.close().await;
 }
 
-/// Set in the child process of the signal test: the data directory.
+/// Set in the child process of the signal tests: the data directory.
 const SIGNAL_CHILD: &str = "AICHATROOMS_CORE_SIGNAL_CHILD";
+/// Set in the child process of the signal tests: what its exit request does.
+const SIGNAL_MODE: &str = "AICHATROOMS_CORE_SIGNAL_MODE";
+/// The exit code of a child that got no exit request in [`WAIT`]: the parent
+/// failed before its signal. It fails the test.
+const CHILD_TIMED_OUT: i32 = 99;
 
-/// P2-2: `SIGTERM` to an app with an exit request runs `Core::shutdown` (as
-/// the exit events of Tauri do in the app), then the process exits with
-/// `128 + 15`. The deliveries of the turn go back with no counted attempt,
-/// the store closes, and the watchdog ends. The test runs again in a child
-/// process of this binary, with the watchdog and the exit hooks of the app,
-/// and signals only that child.
-#[test]
-fn an_exit_signal_runs_the_shutdown_of_the_core() {
-    if let Some(dir) = std::env::var_os(SIGNAL_CHILD) {
-        signal_child(PathBuf::from(dir));
-        return;
+/// What the exit request of the child does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalMode {
+    /// It runs `Core::shutdown`, as the exit events of Tauri do in the app.
+    Graceful,
+    /// Nothing: a hung app. The fallbacks of the signal thread end it.
+    Hung,
+}
+
+impl SignalMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Graceful => "graceful",
+            Self::Hung => "hung",
+        }
     }
-    use std::io::BufRead;
-    let dir = data_dir();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "an_exit_signal_runs_the_shutdown_of_the_core",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(SIGNAL_CHILD, dir.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            let Ok(line) = line else { return };
-            if lines_tx.send(line).is_err() {
+}
+
+/// A child process of this binary that runs [`signal_child`]. A drop kills
+/// it (only this child, by its identity), so that a failed test leaves no
+/// process.
+struct SignalChild {
+    child: std::process::Child,
+    identity: ProcessIdentity,
+    lines: std::sync::mpsc::Receiver<String>,
+    dir: TempDir,
+    /// From the `READY` line.
+    room: RoomId,
+    seq: i64,
+    member: MemberId,
+    watchdog: ProcessIdentity,
+    sleeper: ProcessIdentity,
+}
+
+impl SignalChild {
+    fn start(test: &str, mode: SignalMode) -> Self {
+        use std::io::BufRead;
+        let dir = data_dir();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(SIGNAL_CHILD, dir.path())
+            .env(SIGNAL_MODE, mode.name())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let identity = platform::facts(child.id()).unwrap().identity();
+        let stdout = child.stdout.take().unwrap();
+        let (lines_tx, lines) = std::sync::mpsc::channel();
+        // The thread ends at the end of the stream: the channel then closes.
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if lines_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut started = Self {
+            child,
+            identity,
+            lines,
+            dir,
+            room: RoomId::from(""),
+            seq: 0,
+            member: MemberId::from(""),
+            watchdog: identity,
+            sleeper: identity,
+        };
+        let ready = loop {
+            let line = started
+                .lines
+                .recv_timeout(WAIT)
+                .expect("the child is ready");
+            // The harness of the child can print its test name on the line.
+            if let Some((_, rest)) = line.split_once("READY ") {
+                break rest.to_owned();
+            }
+        };
+        let fields: Vec<&str> = ready.split(' ').collect();
+        started.room = RoomId::from(fields[0]);
+        started.seq = fields[1].parse().unwrap();
+        started.member = MemberId::from(fields[2]);
+        started.watchdog = platform::facts(fields[3].parse().unwrap())
+            .unwrap()
+            .identity();
+        started.sleeper = platform::facts(fields[4].parse().unwrap())
+            .unwrap()
+            .identity();
+        started
+    }
+
+    /// Waits for a line of the child that contains `text`.
+    fn wait_for_line(&self, text: &str) {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|error| panic!("no line {text:?} from the child: {error}"));
+            if line.contains(text) {
                 return;
             }
         }
-    });
-    let ready = loop {
-        let line = lines_rx.recv_timeout(WAIT).expect("the child is ready");
-        // The harness of the child can print its test name on the same line.
-        if let Some((_, rest)) = line.split_once("READY ") {
-            break rest.to_owned();
+    }
+
+    fn signal_term(&self) {
+        assert!(platform::signal(&self.identity, platform::Signal::Term));
+    }
+
+    /// Waits for the exit of the child, and reads each line up to the end of
+    /// its output.
+    fn wait(&mut self) -> (std::process::ExitStatus, Vec<String>) {
+        let deadline = std::time::Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child did not end"
+            );
+            std::thread::sleep(RECHECK);
+        };
+        let mut rest = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => rest.push(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("the output of the child did not end")
+                }
+            }
         }
+        (status, rest)
+    }
+
+    fn assert_gone(identity: &ProcessIdentity, what: &str) {
+        let deadline = std::time::Instant::now() + WAIT;
+        while platform::check(identity) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "{what} is alive");
+            std::thread::sleep(RECHECK);
+        }
+    }
+}
+
+impl Drop for SignalChild {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            platform::signal(&self.identity, platform::Signal::Kill);
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// The data directory and the mode of a child process of the signal tests.
+fn signal_child_env() -> Option<(PathBuf, SignalMode)> {
+    let dir = std::env::var_os(SIGNAL_CHILD)?;
+    let mode = match std::env::var(SIGNAL_MODE).as_deref() {
+        Ok("hung") => SignalMode::Hung,
+        _ => SignalMode::Graceful,
     };
-    let fields: Vec<&str> = ready.split(' ').collect();
-    let (room, seq, member, watchdog) = (
-        RoomId::from(fields[0]),
-        fields[1].parse::<i64>().unwrap(),
-        MemberId::from(fields[2]),
-        fields[3].parse::<u32>().unwrap(),
+    Some((PathBuf::from(dir), mode))
+}
+
+/// P2-2 of PR #149: `SIGTERM` to an app with an exit request runs
+/// `Core::shutdown` (as the exit events of Tauri do in the app), then the
+/// process exits with `128 + 15`. The deliveries of the turn go back with no
+/// counted attempt, the store closes, and the watchdog ends. The test runs
+/// again in a child process of this binary, with the watchdog and the exit
+/// hooks of the app, and signals only that child.
+#[test]
+fn an_exit_signal_runs_the_shutdown_of_the_core() {
+    if let Some((dir, mode)) = signal_child_env() {
+        signal_child(dir, mode);
+        return;
+    }
+    let mut child = SignalChild::start(
+        "an_exit_signal_runs_the_shutdown_of_the_core",
+        SignalMode::Graceful,
     );
-    let watchdog = platform::facts(watchdog).unwrap().identity();
-    let target = platform::facts(child.id()).unwrap().identity();
-    assert!(platform::signal(&target, platform::Signal::Term));
-    let deadline = std::time::Instant::now() + WAIT;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the child did not end"
-        );
-        std::thread::sleep(RECHECK);
-    };
+    child.signal_term();
+    let (status, rest) = child.wait();
     assert_eq!(status.code(), Some(128 + 15), "{status:?}");
-    let rest: Vec<String> = lines_rx.try_iter().collect();
     assert!(
         rest.iter().any(|line| line.contains("SHUTDOWN DONE")),
         "{rest:?}"
     );
-    // The watchdog ends when the core ends.
-    let deadline = std::time::Instant::now() + WAIT;
-    while platform::check(&watchdog) == IdentityCheck::Same {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the watchdog is alive"
-        );
-        std::thread::sleep(RECHECK);
-    }
-    let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
+    SignalChild::assert_gone(&child.watchdog, "the watchdog");
+    SignalChild::assert_gone(&child.sleeper, "the child of the core");
+    let wal = child.dir.path().join(format!("{DATABASE_FILE}-wal"));
     assert!(
         std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0),
         "the store is not closed"
     );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let store = Store::open(&child.dir.path().join(DATABASE_FILE))
+            .await
+            .unwrap();
         assert_eq!(
-            delivery_state(&store, &room, seq, &member).await,
+            delivery_state(&store, &child.room, child.seq, &child.member).await,
             (DeliveryState::Pending, 0)
         );
         store.close().await;
     });
 }
 
-/// The child of [`an_exit_signal_runs_the_shutdown_of_the_core`]: the core
-/// of the app with the watchdog and the exit hooks, an agent in a turn, and
-/// an exit request that runs `Core::shutdown` as `lib.rs` does.
-fn signal_child(dir: PathBuf) {
+/// Review round 2 of PR #149, P2: a hung app (its exit request does
+/// nothing) still ends on one `SIGTERM`: after `GRACEFUL_EXIT_LIMIT` the
+/// signal thread stops the children and exits.
+#[test]
+fn a_hung_app_ends_after_the_limit_of_the_graceful_end() {
+    if let Some((dir, mode)) = signal_child_env() {
+        signal_child(dir, mode);
+        return;
+    }
+    let mut child = SignalChild::start(
+        "a_hung_app_ends_after_the_limit_of_the_graceful_end",
+        SignalMode::Hung,
+    );
+    let started = std::time::Instant::now();
+    child.signal_term();
+    let (status, rest) = child.wait();
+    let took = started.elapsed();
+    assert_eq!(status.code(), Some(128 + 15), "{status:?}");
+    assert!(
+        took >= ai_chatrooms::process::GRACEFUL_EXIT_LIMIT,
+        "the hard end came after {took:?}, before the limit"
+    );
+    assert!(
+        !rest.iter().any(|line| line.contains("SHUTDOWN DONE")),
+        "{rest:?}"
+    );
+    SignalChild::assert_gone(&child.sleeper, "the child of the core");
+    SignalChild::assert_gone(&child.watchdog, "the watchdog");
+}
+
+/// Review round 2 of PR #149, P2: a second signal during the graceful end
+/// gives the hard end at once.
+#[test]
+fn a_second_signal_ends_a_hung_app_at_once() {
+    if let Some((dir, mode)) = signal_child_env() {
+        signal_child(dir, mode);
+        return;
+    }
+    let mut child = SignalChild::start("a_second_signal_ends_a_hung_app_at_once", SignalMode::Hung);
+    let started = std::time::Instant::now();
+    child.signal_term();
+    // The request of the first signal runs, and it changes nothing. Then
+    // the second signal comes: a signal sent while the first one is still
+    // pending would merge with it.
+    child.wait_for_line("EXIT REQUESTED");
+    child.signal_term();
+    let (status, _) = child.wait();
+    let took = started.elapsed();
+    assert_eq!(status.code(), Some(128 + 15), "{status:?}");
+    assert!(
+        took < ai_chatrooms::process::GRACEFUL_EXIT_LIMIT,
+        "the second signal did not end the app at once ({took:?})"
+    );
+    SignalChild::assert_gone(&child.sleeper, "the child of the core");
+    SignalChild::assert_gone(&child.watchdog, "the watchdog");
+}
+
+/// The child of the signal tests: the core of the app with the watchdog and
+/// the exit hooks, an agent in a turn, a `/bin/sleep` child of the process
+/// manager, and an exit request of `mode`. It exits with
+/// [`CHILD_TIMED_OUT`] when no request comes in [`WAIT`].
+fn signal_child(dir: PathBuf, mode: SignalMode) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -1012,6 +1261,9 @@ fn signal_child(dir: PathBuf) {
     runtime.block_on(async move {
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         ai_chatrooms::process::set_exit_request(move |code| {
+            // The parent sends a second signal only after this line: two
+            // pending signals of one kind merge into one.
+            println!("EXIT REQUESTED");
             let _ = exit_tx.send(code);
         });
         let repo = repo(&dir);
@@ -1032,13 +1284,120 @@ fn signal_child(dir: PathBuf) {
         })
         .await;
         drop(store);
-        let watchdog = core.processes().unwrap().watchdog_pid().unwrap();
-        println!("READY {} {seq} {a} {watchdog}", room.id);
-        let code = tokio::task::spawn_blocking(move || exit_rx.recv().unwrap())
+        let sleeper = core
+            .processes()
+            .unwrap()
+            .spawn(ChildSpec {
+                owner: a.to_string(),
+                program: "/bin/sleep".into(),
+                args: vec!["60".into()],
+                env: Arc::new(AgentEnv::default()),
+                extra_env: Vec::new(),
+                cwd: repo.clone(),
+                graceful: GracefulSignal::Term,
+            })
             .await
             .unwrap();
-        core.shutdown().await;
-        println!("SHUTDOWN DONE");
-        std::process::exit(code);
+        let watchdog = core.processes().unwrap().watchdog_pid().unwrap();
+        println!(
+            "READY {} {seq} {a} {watchdog} {}",
+            room.id,
+            sleeper.control.pid()
+        );
+        let request = tokio::task::spawn_blocking(move || exit_rx.recv_timeout(WAIT))
+            .await
+            .unwrap();
+        let Ok(code) = request else {
+            std::process::exit(CHILD_TIMED_OUT);
+        };
+        match mode {
+            SignalMode::Graceful => {
+                core.shutdown().await;
+                println!("SHUTDOWN DONE");
+                std::process::exit(code);
+            }
+            SignalMode::Hung => {
+                // A hung app: no shutdown. The signal thread ends it.
+                std::thread::sleep(WAIT);
+                std::process::exit(CHILD_TIMED_OUT);
+            }
+        }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Review round 2 of PR #149
+// ---------------------------------------------------------------------------
+
+/// A marked scratch root that cannot be deleted is moved aside, and the
+/// startup continues; a later start deletes the moved-aside folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_root_that_cannot_be_deleted_is_moved_aside_and_deleted_later() {
+    let dir = data_dir();
+    let root = dir.path().join(SCRATCH_DIR);
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("launch.json"), "old").unwrap();
+    std::fs::write(root.join(SCRATCH_MARKER), "").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // A user that can delete in a 0500 folder (root) cannot test this.
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        eprintln!("this user can write in a 0500 folder: the test does not apply");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let old_folders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{SCRATCH_DIR}.old-"))
+            })
+            .collect()
+    };
+    let h = Harness::new(dir.path());
+    let core = h.start().await;
+    // The new root holds only its marker; the old one is aside, whole.
+    let entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [SCRATCH_MARKER]);
+    let aside = old_folders(dir.path());
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert!(aside[0].join("locked").join("launch.json").is_file());
+    shut_down(&core, &h).await;
+    drop(core);
+
+    // The folder can be deleted now: the next start deletes it.
+    std::fs::set_permissions(
+        aside[0].join("locked"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let h = Harness::new(dir.path());
+    let core = h.start().await;
+    assert!(old_folders(dir.path()).is_empty());
+    shut_down(&core, &h).await;
+}
+
+/// A watchdog that does not start gives the UI a fixed text: the path of the
+/// app can name the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_watchdog_start_gives_a_fixed_text_with_no_path() {
+    let dir = data_dir();
+    let h = Harness::new(dir.path());
+    let missing = dir.path().join("no-such-app");
+    let error = Core::start_with(h.config().with_watchdog(missing.clone()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the watchdog process did not start; the log has the reason"),
+        "{error}"
+    );
+    assert!(!error.contains("no-such-app"), "{error}");
 }
