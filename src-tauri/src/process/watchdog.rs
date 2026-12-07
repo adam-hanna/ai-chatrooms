@@ -41,7 +41,8 @@ const STABLE_RUN: Duration = Duration::from_secs(60);
 /// end of the watchdog pipe holds this lock. macOS has no `pipe2`, so the
 /// standard library makes a pipe and sets close-on-exec in a second call. A
 /// spawn on another thread between the two calls gets a copy. The process
-/// manager and the watchdog link hold the lock for each spawn.
+/// manager, the watchdog link and the watched launcher hold the lock for each
+/// spawn.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Takes [`SPAWN_LOCK`].

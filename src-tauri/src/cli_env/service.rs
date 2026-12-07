@@ -10,12 +10,17 @@
 //!
 //! The service knows no provider. Each name, flag and route variable comes
 //! from a `ProviderDescriptor`. It never logs a value of the environment.
+//!
+//! Each CLI run is a recorded child of the [`ProcessSpawner`] of the core
+//! (issue #141): it has a `child_processes` row, the watchdog and the startup
+//! sweep know it, and its end stops its group and its recorded descendants
+//! (I1). The login-shell probe is not a recorded child (owner decision,
+//! #141): it starts through the watched launcher of `process/`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -31,8 +36,10 @@ use super::{
 use crate::drivers::DriverFactory;
 use crate::events::{EventSink, UiEvent};
 use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus};
-use crate::process::launcher::{GoneSince, Isolation, LEADER_POLL, Launcher, Watched};
-use crate::process::platform;
+use crate::process::launcher::PIPE_GRACE;
+use crate::process::{
+    ChildControl, ChildSpec, ExitInfo, GracefulSignal, ManagedChild, ProcessSpawner, platform,
+};
 use crate::store::Store;
 
 /// The time limit of each run of a CLI (`--version`, `--help`) and of each
@@ -54,6 +61,8 @@ pub struct ProviderService {
     env: Arc<AgentEnv>,
     store: Store,
     events: Arc<dyn EventSink>,
+    /// The spawner of the core: each CLI run is a recorded child.
+    spawner: Arc<dyn ProcessSpawner>,
     cli_paths: BTreeMap<ProviderId, PathBuf>,
     check_cli: bool,
     probe_failed: bool,
@@ -99,10 +108,14 @@ impl ProviderService {
     ///
     /// When the probe fails, the agents get the environment of the app, and
     /// each status has `probe_failed: true`.
+    ///
+    /// Each CLI run (`version_args`, `help_args`) starts through `spawner`,
+    /// the spawner of the core. The probe does not use it.
     pub async fn start_with(
         factories: Vec<Arc<dyn DriverFactory>>,
         store: Store,
         events: Arc<dyn EventSink>,
+        spawner: Arc<dyn ProcessSpawner>,
         options: ProviderOptions,
     ) -> Arc<Self> {
         let (base, shell, probe_failed) = base_environment(options.probe).await;
@@ -122,6 +135,7 @@ impl ProviderService {
             env: Arc::new(env),
             store,
             events,
+            spawner,
             cli_paths: options.cli_paths,
             check_cli: options.check_cli,
             probe_failed,
@@ -389,10 +403,15 @@ impl ProviderService {
         if args.is_empty() {
             return String::new();
         }
-        match self.run_cli(path, args).await {
-            Ok(output) if output.status.success() => first_line(&output),
+        match self.run_cli(provider, path, args).await {
+            Ok(output) if output.exit.code == Some(0) => first_line(&output),
             Ok(output) => {
-                tracing::warn!(provider = %provider, status = %output.status, "the version check of a CLI failed");
+                tracing::warn!(
+                    provider = %provider,
+                    code = ?output.exit.code,
+                    signal = ?output.exit.signal,
+                    "the version check of a CLI failed"
+                );
                 String::new()
             }
             Err(error) => {
@@ -424,7 +443,7 @@ impl ProviderService {
             );
             return all_missing;
         }
-        match self.run_cli(path, help_args).await {
+        match self.run_cli(provider, path, help_args).await {
             Ok(output) => {
                 let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
                 text.push('\n');
@@ -462,66 +481,89 @@ impl ProviderService {
         }
     }
 
-    /// Runs the CLI with the agent environment and [`CHECK_LIMIT`].
-    async fn run_cli(&self, path: &Path, args: &[&str]) -> Result<Output, String> {
-        run_cli(path, args, &self.env, CHECK_LIMIT).await
+    /// Runs the CLI of `provider` with the agent environment and
+    /// [`CHECK_LIMIT`], as a recorded child.
+    async fn run_cli(
+        &self,
+        provider: &ProviderId,
+        path: &Path,
+        args: &[&str],
+    ) -> Result<CliOutput, String> {
+        let spec = cli_spec(provider, path, args, &self.env);
+        run_cli(self.spawner.as_ref(), spec, CHECK_LIMIT).await
     }
 }
 
-/// Runs a CLI with this environment, in `/`, with no stdin, in a new process
-/// group, through the watched launcher: when the core dies during the run,
-/// the group of the CLI dies too. It keeps at most [`MAX_CLI_OUTPUT`] bytes of
-/// stdout and of stderr. When the CLI prints more, does not exit before
-/// `limit`, or exits while a process that it started keeps its output open,
-/// the one stop procedure of `process/` stops its group and its descendants.
+/// The end and the output of a CLI run.
+#[derive(Debug)]
+struct CliOutput {
+    exit: ExitInfo,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// The child of a CLI run: the CLI of `provider` with `args` and exactly the
+/// agent environment, in `/`. The owner of its row is
+/// `provider:<provider id>`.
+fn cli_spec(provider: &ProviderId, path: &Path, args: &[&str], env: &Arc<AgentEnv>) -> ChildSpec {
+    ChildSpec {
+        owner: format!("provider:{provider}"),
+        program: path.to_path_buf(),
+        args: args.iter().map(OsString::from).collect(),
+        env: Arc::clone(env),
+        extra_env: Vec::new(),
+        cwd: PathBuf::from("/"),
+        graceful: GracefulSignal::Term,
+    }
+}
+
+/// Runs a CLI as a recorded child of `spawner` (in a new process group,
+/// stdin closed at once). It keeps at most [`MAX_CLI_OUTPUT`] bytes of
+/// stdout and of stderr. When the CLI exits, `ChildControl::wait` stops its
+/// group and its recorded descendants before the reap (I1), so a helper in
+/// its group does not keep the output open. When the CLI prints more, does
+/// not exit before `limit`, or exits while a process outside its group keeps
+/// its output open, the run is an error, and the stop procedure of
+/// `process/` stops the CLI.
 async fn run_cli(
-    path: &Path,
-    args: &[&str],
-    env: &AgentEnv,
+    spawner: &dyn ProcessSpawner,
+    spec: ChildSpec,
     limit: Duration,
-) -> Result<Output, String> {
+) -> Result<CliOutput, String> {
     let deadline = Instant::now() + limit;
-    let mut launcher = Launcher::new(path, Isolation::Group);
-    launcher
-        .args(args)
-        .env_exactly(env.iter())
-        .current_dir("/")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut watched = launcher
-        .spawn()
+    let program = spec.program.display().to_string();
+    let ManagedChild {
+        stdin,
+        stdout,
+        stderr,
+        mut control,
+    } = spawner
+        .spawn(spec)
         .await
-        .map_err(|error| format!("cannot start {}: {error}", path.display()))?;
-    let (Some(stdout), Some(stderr)) = (watched.child.stdout.take(), watched.child.stderr.take())
-    else {
-        watched.stop().await;
-        return Err(format!("{} has no pipes", path.display()));
-    };
+        .map_err(|error| format!("cannot start {program}: {error}"))?;
+    // A CLI that reads stdin gets end of file.
+    drop(stdin);
     // The first error (too much output) ends the reads at once.
     let reads = async { tokio::try_join!(read_limited(stdout), read_limited(stderr)) };
-    let outcome = match tokio::time::timeout_at(deadline, collect(reads, &watched)).await {
-        Ok(Ok(output)) => match tokio::time::timeout_at(deadline, watched.child.wait()).await {
-            Ok(Ok(status)) => Ok((status, output)),
-            Ok(Err(error)) => Err(format!("cannot wait for {}: {error}", path.display())),
-            Err(_) => Err(timeout_text(path, limit)),
-        },
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(timeout_text(path, limit)),
+    let outcome = match tokio::time::timeout_at(deadline, collect(reads, &mut control)).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(format!(
+            "{program} did not exit in {} ms",
+            limit.as_millis()
+        )),
     };
     match outcome {
-        Ok((status, (stdout, stderr))) => {
-            watched.release().await;
-            Ok(Output {
-                status,
-                stdout,
-                stderr,
-            })
-        }
+        Ok((exit, (stdout, stderr))) => Ok(CliOutput {
+            exit,
+            stdout,
+            stderr,
+        }),
         Err(error) => {
-            let status = watched.stop().await;
+            let exit = control.stop(Duration::ZERO).await;
             tracing::debug!(
-                path = %path.display(),
-                status = ?status,
+                path = %program,
+                code = ?exit.code,
+                signal = ?exit.signal,
                 "a CLI run is stopped"
             );
             Err(error)
@@ -529,33 +571,39 @@ async fn run_cli(
     }
 }
 
-fn timeout_text(path: &Path, limit: Duration) -> String {
-    format!(
-        "{} did not exit in {} ms",
-        path.display(),
-        limit.as_millis()
-    )
+/// What ends first in [`collect`].
+enum First {
+    Output(Result<(Vec<u8>, Vec<u8>), String>),
+    Exit(ExitInfo),
 }
 
-/// Waits for the reads of the output. When the leader stays gone for
-/// [`PIPE_GRACE`] and the reads do not end (a process that the CLI started
-/// keeps the output open), it is an error. A short "gone" (a process inside
-/// `execve`) does not count.
-async fn collect<F>(reads: F, watched: &Watched) -> Result<(Vec<u8>, Vec<u8>), String>
+/// Waits for the output and the end of the CLI. When the CLI ends first,
+/// `wait` already stopped its group and its recorded descendants (I1). When
+/// the output stays open [`PIPE_GRACE`] after that, a process outside the
+/// group keeps it open, and it is an error.
+async fn collect<F>(
+    reads: F,
+    control: &mut ChildControl,
+) -> Result<(ExitInfo, (Vec<u8>, Vec<u8>)), String>
 where
     F: std::future::Future<Output = Result<(Vec<u8>, Vec<u8>), String>>,
 {
     tokio::pin!(reads);
-    let mut gone = GoneSince::default();
-    loop {
-        if let Ok(result) = tokio::time::timeout(LEADER_POLL, &mut reads).await {
-            return result;
+    let first = tokio::select! {
+        output = &mut reads => First::Output(output),
+        exit = control.wait() => First::Exit(exit),
+    };
+    match first {
+        First::Output(output) => {
+            let output = output?;
+            Ok((control.wait().await, output))
         }
-        if gone.exited(watched.exited(), Instant::now()) {
-            return Err(
+        First::Exit(exit) => match tokio::time::timeout(PIPE_GRACE, reads).await {
+            Ok(output) => Ok((exit, output?)),
+            Err(_) => Err(
                 "the CLI exited, and a process that it started keeps its output open".to_owned(),
-            );
-        }
+            ),
+        },
     }
 }
 
@@ -629,7 +677,7 @@ fn install_kind(location: &Location) -> &'static str {
 
 /// The first line of stdout that is not empty, else of stderr, trimmed and
 /// cut to [`MAX_VERSION_CHARS`].
-fn first_line(output: &Output) -> String {
+fn first_line(output: &CliOutput) -> String {
     [&output.stdout, &output.stderr]
         .into_iter()
         .find_map(|bytes| {
@@ -656,6 +704,7 @@ mod tests {
     };
     use crate::events::RecordingSink;
     use crate::model::MemberErrorKind;
+    use crate::process::ProcessManager;
     use crate::process::launcher::tests::{Started, is_gone};
     use crate::process::platform::ProcessIdentity;
     use crate::store::DATABASE_FILE;
@@ -668,16 +717,46 @@ mod tests {
         dir: tempfile::TempDir,
         store: Store,
         events: Arc<RecordingSink>,
+        manager: Arc<ProcessManager>,
     }
 
     impl Fixture {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+            let manager = ProcessManager::without_watchdog(store.process_log());
             Self {
                 dir,
                 store,
                 events: Arc::new(RecordingSink::new()),
+                manager,
+            }
+        }
+
+        /// Runs a CLI through the manager of the fixture, with the owner of
+        /// the provider `p`.
+        async fn run(
+            &self,
+            path: &Path,
+            args: &[&str],
+            env: &Arc<AgentEnv>,
+            limit: Duration,
+        ) -> Result<CliOutput, String> {
+            let spec = cli_spec(&ProviderId::from("p"), path, args, env);
+            run_cli(self.manager.as_ref(), spec, limit).await
+        }
+
+        /// Waits until the store has no open row and the manager no live
+        /// child: each CLI run ended under the control of the manager.
+        async fn assert_no_open_child(&self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let open = self.store.process_log().open_children().await.unwrap();
+                if open.is_empty() && self.manager.live_children().is_empty() {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "open rows: {open:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
 
@@ -722,6 +801,7 @@ mod tests {
                 factories,
                 self.store.clone(),
                 Arc::clone(&self.events) as Arc<dyn EventSink>,
+                Arc::clone(&self.manager) as Arc<dyn ProcessSpawner>,
                 options,
             )
             .await
@@ -1290,9 +1370,10 @@ mod tests {
     #[tokio::test]
     async fn a_cli_run_keeps_a_limited_output_and_stops_a_cli_that_prints_with_no_end() {
         let fixture = Fixture::new().await;
-        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
         let small = fixture.fake_cli("bin/small", FAKE_HELP);
-        let output = run_cli(&small, &["--help"], &env, Duration::from_secs(10))
+        let output = fixture
+            .run(&small, &["--help"], &env, Duration::from_secs(10))
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&output.stdout).contains("--print"));
@@ -1312,7 +1393,7 @@ mod tests {
         .unwrap();
         platform::set_mode(&endless, 0o755).unwrap();
         let begin = std::time::Instant::now();
-        let run = run_cli(&endless, &["--version"], &env, Duration::from_secs(10));
+        let run = fixture.run(&endless, &["--version"], &env, Duration::from_secs(10));
         let (result, (child, _started)) = tokio::join!(run, record_when_written(&pid_file));
         let error = result.unwrap_err();
         assert!(error.contains("larger than"), "{error}");
@@ -1322,47 +1403,93 @@ mod tests {
             begin.elapsed()
         );
         assert!(is_gone(&child).await, "the printing child is alive");
+        fixture.assert_no_open_child().await;
     }
 
     /// Waits until `path` holds a pid and records that live process.
     async fn record_when_written(path: &Path) -> (ProcessIdentity, Started) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(pid) = std::fs::read_to_string(path)
-                .ok()
-                .filter(|text| text.ends_with('\n'))
-                .and_then(|text| text.trim().parse::<u32>().ok())
-            {
-                let mut started = Started::default();
-                break (started.record(pid), started);
-            }
-            assert!(std::time::Instant::now() < deadline, "no pid file");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let pid = crate::process::launcher::tests::wait_for_pid(path).await;
+        let mut started = Started::default();
+        (started.record(pid), started)
+    }
+
+    /// Writes an executable shell script.
+    fn script(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        platform::set_mode(path, 0o755).unwrap();
     }
 
     #[tokio::test]
-    async fn a_cli_that_exits_while_its_child_keeps_the_output_open_is_stopped_at_once() {
+    async fn a_cli_run_is_a_recorded_child_with_the_owner_of_its_provider() {
         let fixture = Fixture::new().await;
-        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
-        let pid_file = fixture.path("helper.pid");
-        // The wrapper starts a helper that keeps the output open, and exits.
-        let wrapper = fixture.path("bin/exits");
-        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\n/bin/sleep 45 &\necho $! > '{}'\nexit 0\n",
-                pid_file.display()
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
+        let pid_file = fixture.path("cli.pid");
+        let go = fixture.path("go");
+        let cli = fixture.path("bin/recorded");
+        script(
+            &cli,
+            &format!(
+                "echo $$ > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'recorded 1.0'\n",
+                pid_file.display(),
+                go.display()
             ),
-        )
-        .unwrap();
-        platform::set_mode(&wrapper, 0o755).unwrap();
+        );
+        let check = async {
+            let (cli_process, started) = record_when_written(&pid_file).await;
+            let open = fixture.store.process_log().open_children().await.unwrap();
+            let row = open
+                .iter()
+                .find(|row| row.pid == Some(cli_process.pid))
+                .unwrap_or_else(|| panic!("no open row for the CLI: {open:?}"));
+            assert_eq!(row.owner, "provider:p");
+            assert_eq!(row.started_at_us, Some(cli_process.started_at_us));
+            let live = fixture.manager.live_children();
+            assert!(
+                live.iter()
+                    .any(|child| child.owner == "provider:p" && child.leader == cli_process),
+                "{live:?}"
+            );
+            std::fs::write(&go, "").unwrap();
+            started
+        };
+        let run = fixture.run(&cli, &["--version"], &env, Duration::from_secs(10));
+        let (output, _started) = tokio::join!(run, check);
+        let output = output.unwrap();
+        assert_eq!(output.exit.code, Some(0));
+        assert_eq!(first_line(&output), "recorded 1.0");
+        fixture.assert_no_open_child().await;
+    }
+
+    #[tokio::test]
+    async fn a_helper_in_the_group_of_a_cli_that_exits_dies_with_the_cli() {
+        // The CLI starts a helper that keeps the output open, and exits. The
+        // end of the recorded child stops its group (I1), so the output
+        // closes and the run ends normally. The CLI waits until the test
+        // recorded the helper.
+        let fixture = Fixture::new().await;
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
+        let pid_file = fixture.path("helper.pid");
+        let go = fixture.path("go");
+        let cli = fixture.path("bin/exits");
+        script(
+            &cli,
+            &format!(
+                "/bin/sleep 45 &\necho $! > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'exits 1.0'\nexit 0\n",
+                pid_file.display(),
+                go.display()
+            ),
+        );
+        let record = async {
+            let recorded = record_when_written(&pid_file).await;
+            std::fs::write(&go, "").unwrap();
+            recorded
+        };
         let begin = std::time::Instant::now();
-        let run = run_cli(&wrapper, &["--version"], &env, Duration::from_secs(10));
-        let (result, (helper, _started)) = tokio::join!(run, record_when_written(&pid_file));
-        let error = result.unwrap_err();
-        assert!(error.contains("keeps its output open"), "{error}");
+        let run = fixture.run(&cli, &["--version"], &env, Duration::from_secs(10));
+        let (result, (helper, _started)) = tokio::join!(run, record);
+        let output = result.unwrap();
+        assert_eq!(first_line(&output), "exits 1.0");
         assert!(
             begin.elapsed() < Duration::from_secs(4),
             "{:?}",
@@ -1372,42 +1499,84 @@ mod tests {
             is_gone(&helper).await,
             "the helper of the exited CLI is alive"
         );
+        fixture.assert_no_open_child().await;
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_exits_while_a_process_outside_its_group_keeps_the_output_open_is_stopped_at_once()
+     {
+        // A daemon in a session of its own (two forks and `setsid`) is not
+        // in the group of the CLI, and it is not a descendant after the
+        // forks. The run waits `PIPE_GRACE`, not the full limit.
+        let fixture = Fixture::new().await;
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
+        let pid_file = fixture.path("daemon.pid");
+        // The first process waits until the daemon wrote its pid, so that
+        // the daemon is in its own session before the CLI exits.
+        let daemon_script = fixture.path("daemon.pl");
+        std::fs::write(
+            &daemon_script,
+            "use POSIX;\nmy $file = shift;\nif (fork) { select(undef, undef, undef, 0.02) until -s $file; exit 0; }\nPOSIX::setsid();\nexit 0 if fork;\nopen(my $out, '>', $file) or die;\nprint $out \"$$\\n\";\nclose $out;\nexec '/bin/sleep', '45';\n",
+        )
+        .unwrap();
+        let cli = fixture.path("bin/daemon");
+        script(
+            &cli,
+            &format!(
+                "/usr/bin/perl '{}' '{}'\nexit 0\n",
+                daemon_script.display(),
+                pid_file.display()
+            ),
+        );
+        let begin = std::time::Instant::now();
+        let run = fixture.run(&cli, &["--version"], &env, Duration::from_secs(10));
+        let (result, (daemon, _started)) = tokio::join!(run, record_when_written(&pid_file));
+        let error = result.unwrap_err();
+        assert!(error.contains("keeps its output open"), "{error}");
+        assert!(
+            begin.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            begin.elapsed()
+        );
+        // The daemon is outside the group and has no record: the run cannot
+        // stop it. The test stops it.
+        assert_eq!(platform::check(&daemon), platform::IdentityCheck::Same);
+        assert!(platform::signal(&daemon, platform::Signal::Kill));
+        assert!(is_gone(&daemon).await, "the daemon is alive after the kill");
+        fixture.assert_no_open_child().await;
     }
 
     #[tokio::test]
     async fn a_cli_run_that_does_not_exit_in_time_stops_its_group_and_descendants() {
         let fixture = Fixture::new().await;
-        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
         let pid_file = fixture.path("child.pid");
         // A wrapper script: its child keeps running in the same group.
         let wrapper = fixture.path("bin/wrapper");
-        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
-        std::fs::write(
+        script(
             &wrapper,
-            format!(
-                "#!/bin/sh\n/bin/sleep 600 &\necho $! > '{}'\nwait\n",
+            &format!(
+                "/bin/sleep 600 &\necho $! > '{}'\nwait\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        platform::set_mode(&wrapper, 0o755).unwrap();
-        let run = run_cli(&wrapper, &["--version"], &env, Duration::from_secs(1));
+        );
+        let run = fixture.run(&wrapper, &["--version"], &env, Duration::from_secs(1));
         let (result, (child, _started)) = tokio::join!(run, record_when_written(&pid_file));
         let error = result.unwrap_err();
         assert!(error.contains("did not exit"), "{error}");
         assert!(is_gone(&child).await, "the child of the wrapper is alive");
+        fixture.assert_no_open_child().await;
     }
 
     #[tokio::test]
     async fn a_cli_that_reads_stdin_gets_end_of_file() {
         let fixture = Fixture::new().await;
-        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
         let cli = fixture.path("bin/reads");
-        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-        std::fs::write(&cli, "#!/bin/sh\nread line\necho 'reader 1.0'\n").unwrap();
-        platform::set_mode(&cli, 0o755).unwrap();
+        script(&cli, "read line\necho 'reader 1.0'\n");
         let begin = std::time::Instant::now();
-        let output = run_cli(&cli, &["--version"], &env, Duration::from_secs(5))
+        let output = fixture
+            .run(&cli, &["--version"], &env, Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(first_line(&output), "reader 1.0");
@@ -1419,59 +1588,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exported_shell_functions_do_not_replace_the_builtins_of_the_launcher() {
-        // bash, which is `/bin/sh` on macOS, imports `BASH_FUNC_<name>%%`. A
-        // `read` that returns at once would end the launcher before `go`.
+    async fn a_cli_that_runs_exec_again_is_not_stopped_before_its_end() {
+        // A CLI is often a script that runs `exec` (`#!/usr/bin/env node`).
+        // A process inside `execve` has no facts for a moment: the end of
+        // the run must not count that moment as the exit of the CLI.
         let fixture = Fixture::new().await;
-        let env = AgentEnv::from_vars(fixture.env(
-            &[],
-            &[
-                ("BASH_FUNC_read%%", "() { return 0; }"),
-                ("BASH_FUNC_kill%%", "() { return 0; }"),
-            ],
-        ));
-        let cli = fixture.fake_cli("bin/plain", FAKE_HELP);
-        let output = run_cli(&cli, &["--help"], &env, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(String::from_utf8_lossy(&output.stdout).contains("--print"));
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
+        let last = fixture.path("bin/chain-3");
+        script(&last, "echo 'chain 1.0'\n");
+        let middle = fixture.path("bin/chain-2");
+        script(&middle, &format!("exec '{}'\n", last.display()));
+        let cli = fixture.path("bin/chain-1");
+        script(&cli, &format!("exec '{}'\n", middle.display()));
+        for round in 0..30 {
+            let output = fixture
+                .run(&cli, &["--version"], &env, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(
+                output.exit.code,
+                Some(0),
+                "round {round}: {:?}",
+                output.exit
+            );
+            assert_eq!(first_line(&output), "chain 1.0", "round {round}");
+        }
+        fixture.assert_no_open_child().await;
     }
 
     #[tokio::test]
-    async fn a_cli_run_that_ends_normally_releases_the_watch() {
-        // The CLI leaves a helper with no output. After a normal end the
-        // watcher exits with no kill, so the helper stays.
+    async fn a_cli_run_that_ends_normally_stops_its_group_and_ends_its_row() {
+        // The CLI leaves a helper with no output. The CLI runs have no
+        // daemon to keep (owner decision, #141): the end of the recorded
+        // child stops its group (I1). The CLI waits until the test recorded
+        // the helper.
         let fixture = Fixture::new().await;
-        let env = AgentEnv::from_vars(fixture.env(&[], &[]));
+        let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
         let pid_file = fixture.path("helper.pid");
+        let go = fixture.path("go");
         let cli = fixture.path("bin/helper");
-        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-        std::fs::write(
+        script(
             &cli,
-            format!(
-                "#!/bin/sh\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\necho 'helper 1.0'\n",
-                pid_file.display()
+            &format!(
+                "/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'helper 1.0'\n",
+                pid_file.display(),
+                go.display()
             ),
-        )
-        .unwrap();
-        platform::set_mode(&cli, 0o755).unwrap();
-        let output = run_cli(&cli, &["--version"], &env, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(first_line(&output), "helper 1.0");
-        let (helper, _started) = record_when_written(&pid_file).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(
-            platform::check(&helper),
-            platform::IdentityCheck::Same,
-            "the watcher killed the group after a normal end"
         );
+        let record = async {
+            let recorded = record_when_written(&pid_file).await;
+            std::fs::write(&go, "").unwrap();
+            recorded
+        };
+        let run = fixture.run(&cli, &["--version"], &env, Duration::from_secs(10));
+        let (output, (helper, _started)) = tokio::join!(run, record);
+        assert_eq!(first_line(&output.unwrap()), "helper 1.0");
+        assert!(is_gone(&helper).await, "the helper of the CLI is alive");
+        fixture.assert_no_open_child().await;
     }
 
     #[test]
     fn the_first_line_of_the_version_output_is_the_version() {
-        let output = |stdout: &str, stderr: &str| Output {
-            status: std::process::ExitStatus::default(),
+        let output = |stdout: &str, stderr: &str| CliOutput {
+            exit: ExitInfo {
+                code: Some(0),
+                signal: None,
+            },
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };

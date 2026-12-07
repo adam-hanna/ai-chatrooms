@@ -431,9 +431,15 @@ impl Core {
         prepare_scratch_root(&scratch_root).await?;
 
         // 4. and 5. The agent environment and the provider statuses.
-        let providers =
-            ProviderService::start_with(factories, store.clone(), Arc::clone(&events), providers)
-                .await;
+        // Each CLI run of a refresh is a recorded child of the manager (#141).
+        let providers = ProviderService::start_with(
+            factories,
+            store.clone(),
+            Arc::clone(&events),
+            Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
+            providers,
+        )
+        .await;
 
         // 6. The channel of the supervisor first, so that the hub gets its
         // link before the manager runs.
@@ -1072,6 +1078,7 @@ mod tests {
             Vec::new(),
             store.clone(),
             Arc::clone(&events),
+            ProcessManager::without_watchdog(store.process_log()),
             crate::cli_env::ProviderOptions::for_fake_providers(Default::default(), &[]),
         )
         .await;
