@@ -1787,6 +1787,7 @@ mod tests {
             vec![provider.clone()],
             store.clone(),
             Arc::clone(&events),
+            crate::process::ProcessManager::without_watchdog(store.process_log()),
             crate::cli_env::ProviderOptions::for_fake_providers(
                 std::collections::BTreeMap::new(),
                 &[ProviderId::from("fake")],

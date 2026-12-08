@@ -789,9 +789,14 @@ fn build_core(
         let factories: Vec<Arc<dyn DriverFactory>> = vec![factory];
         let options =
             ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(FAKE)]);
-        let providers =
-            ProviderService::start_with(factories, store.clone(), Arc::clone(&events), options)
-                .await;
+        let providers = ProviderService::start_with(
+            factories,
+            store.clone(),
+            Arc::clone(&events),
+            ai_chatrooms::process::ProcessManager::without_watchdog(store.process_log()),
+            options,
+        )
+        .await;
 
         let (supervisors, mut supervisor_rx) = supervisor_channel();
         let (hub_handle, writer) = match hub {

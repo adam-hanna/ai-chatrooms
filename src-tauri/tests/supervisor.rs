@@ -766,6 +766,7 @@ impl Harness {
             vec![factory.clone() as Arc<dyn DriverFactory>],
             store.clone(),
             Arc::clone(&events),
+            ProcessManager::without_watchdog(store.process_log()),
             ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(FAKE)]),
         )
         .await;

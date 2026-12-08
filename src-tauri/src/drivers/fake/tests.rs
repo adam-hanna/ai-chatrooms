@@ -1068,6 +1068,7 @@ async fn core_abort_waits_for_the_turn_tasks_of_a_fake_provider() {
         Vec::new(),
         store.clone(),
         Arc::clone(&sink),
+        crate::process::ProcessManager::without_watchdog(store.process_log()),
         ProviderOptions::for_fake_providers(Default::default(), &[]),
     )
     .await;
