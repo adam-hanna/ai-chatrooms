@@ -943,6 +943,97 @@ async fn a_parser_error_on_the_turn_end_fails_the_turn_and_the_next_turn_works()
     harness.assert_clean().await;
 }
 
+/// Issue #166: the driver ends a turn by force (a `turn/completed` that the
+/// parser cannot read), and Codex still runs that turn. The driver sends
+/// `turn/interrupt` for it, and the next prompt on the same thread waits for
+/// its end (Codex ends an interrupted turn a little later). With no interrupt
+/// or no wait, the `turn/start` would steer the old turn (#10), and the
+/// prompt would fail with "the turn already ended".
+#[tokio::test]
+async fn a_forced_end_then_a_new_prompt_on_the_same_thread() {
+    let harness = Harness::new(&[
+        ("FAKE_CODEX_STEER", "1"),
+        ("FAKE_CODEX_INTERRUPT_DELAY", "0.3"),
+    ])
+    .await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (input, turn_id, got) = turn(&mut driver, &mut events, "stuck").await;
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Failed, vec![input])
+    );
+    let (input, turn_id, got) = turn(&mut driver, &mut events, "hello").await;
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Completed, vec![input])
+    );
+    assert!(text_of(&got).starts_with("SECRET-REPLY"), "{got:?}");
+    // The stuck turn got its interrupt before the second `turn/start`.
+    assert_eq!(harness.interrupted().len(), 1);
+    let methods = harness.methods();
+    let interrupt = methods
+        .iter()
+        .position(|method| method == "turn/interrupt")
+        .unwrap();
+    let starts: Vec<usize> = methods
+        .iter()
+        .enumerate()
+        .filter(|(_, method)| *method == "turn/start")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(
+        starts[0] < interrupt && interrupt < starts[1],
+        "{methods:?}"
+    );
+    // No event of the stuck turn came after its forced end.
+    assert!(events.try_recv().is_err());
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// Issue #166, rule 1 of `ThreadParser`: Codex does not end the stale turn
+/// (here it does not answer `turn/interrupt`). The next prompt waits
+/// `late_wait`, forgets the stale turn, and sends `turn/start`. The input
+/// steers the old turn, and the prompt fails with that error.
+#[tokio::test]
+async fn a_stale_turn_that_codex_does_not_end_fails_the_next_prompt_after_late_wait() {
+    let late_wait = Duration::from_secs(1);
+    let harness = Harness::with_options(
+        &[
+            ("FAKE_CODEX_STEER", "1"),
+            ("FAKE_CODEX_SILENT", "turn/interrupt"),
+        ],
+        CodexOptions {
+            late_wait,
+            ..options()
+        },
+    )
+    .await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (_, _, got) = turn(&mut driver, &mut events, "stuck").await;
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+    let begin = Instant::now();
+    let error = driver.prompt(input("hello")).await.unwrap_err();
+    assert!(begin.elapsed() >= late_wait);
+    assert!(
+        matches!(&error, DriverError::Protocol(text) if text.contains("already ended")),
+        "{error:?}"
+    );
+    assert_eq!(harness.requests("turn/start").len(), 2);
+    // The forced end, then the result that names the stale turn: the input
+    // steered it, so it gets its interrupt again.
+    let deadline = Instant::now() + LIMIT;
+    while harness.requests("turn/interrupt").len() < 2 {
+        assert!(Instant::now() < deadline, "{:?}", harness.methods());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(harness.requests("turn/interrupt").len(), 2);
+    assert!(events.try_recv().is_err());
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 #[tokio::test]
 async fn a_server_request_gets_an_error_answer() {
     let harness = Harness::new(&[]).await;
