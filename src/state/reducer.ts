@@ -11,12 +11,14 @@
 // and ignores the parts of a room that it does not show.
 
 import type { ActivityEvent } from "../bindings/ActivityEvent";
+import type { ActivityKind } from "../bindings/ActivityKind";
 import type { AppInfo } from "../bindings/AppInfo";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import { shortenHomePaths } from "../core/coreText";
 import type { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
 
@@ -398,6 +400,30 @@ function reduceActivity(state: UiState, event: ActivityEvent): UiState {
   };
 }
 
+/**
+ * The source of the `text` of each activity kind (issue #147). The text of an
+ * agent (`text`) is content of the agent: it stays as it is. The text of an
+ * `error` comes from the core: a driver error, for example the result text of
+ * a failed turn or the last line of stderr of a CLI. It can hold a home
+ * directory, so the reducer gives each home directory as `~`. A kind with
+ * `none` has no text. A new kind in the bindings fails the type check here
+ * until it has a source.
+ */
+export const ACTIVITY_TEXT_SOURCE: Record<ActivityKind, "agent" | "core" | "none"> = {
+  turn_started: "none",
+  text: "agent",
+  tool_call: "none",
+  tool_result: "none",
+  turn_completed: "none",
+  error: "core",
+};
+
+/** The text of an activity event, as the UI keeps it. */
+function activityText(event: ActivityEvent): string {
+  const text = event.text ?? "";
+  return ACTIVITY_TEXT_SOURCE[event.kind] === "core" ? shortenHomePaths(text) : text;
+}
+
 function nextActivity(current: MemberActivity, event: ActivityEvent): MemberActivity {
   // An event of another turn starts the text again, also when its
   // `turn_started` was lost.
@@ -410,14 +436,14 @@ function nextActivity(current: MemberActivity, event: ActivityEvent): MemberActi
     case "turn_started":
       return { turnId: event.turnId, text: "", tool: null };
     case "text":
-      return { ...base, text: limitText(base.text + (event.text ?? "")) };
+      return { ...base, text: limitText(base.text + activityText(event)) };
     case "tool_call":
       return { ...base, tool: event.tool };
     case "tool_result":
     case "turn_completed":
       return { ...base, tool: null };
     case "error": {
-      const text = event.text ?? "";
+      const text = activityText(event);
       if (text.length === 0) {
         return base;
       }

@@ -297,6 +297,16 @@ struct DriverKnobs {
     /// begins (`Exited`, then `DriverError::Exited`), as after a failed check
     /// of a real driver (issue #150).
     exit_before_turn: AtomicU32,
+    /// `prompt` does not reach the fake and returns `DriverError::TurnRunning`
+    /// (issue #161): the driver sees a turn that the supervisor did not
+    /// start, for example a late Codex turn on the same thread.
+    turn_running: AtomicU32,
+    /// A broken stdin at a prompt (design 5.4, the PR #163 review): the
+    /// prompt does not reach the fake. The driver sends `TurnStarted`,
+    /// `TurnCompleted { Failed }` and `Exited`, then `prompt` returns
+    /// `DriverError::Exited`. The actor can take the result before or after
+    /// the `Exited` event.
+    fail_after_turn: AtomicU32,
     violations: Mutex<Vec<String>>,
 }
 
@@ -332,6 +342,7 @@ impl DriverFactory for TestFactory {
             knobs: Arc::clone(&self.knobs),
             dropped: Arc::new(AtomicBool::new(false)),
             bus_url: None,
+            exited: false,
         }))
     }
 }
@@ -346,6 +357,9 @@ struct TestDriver {
     dropped: Arc<AtomicBool>,
     /// The bus URL of the last launch.
     bus_url: Option<String>,
+    /// A call of this driver returned `Exited`. Each later call except
+    /// `shutdown` breaks design 2.2, "Calls after `Exited`".
+    exited: bool,
 }
 
 /// Sets the flag when the future that holds it is dropped before its end.
@@ -359,6 +373,12 @@ impl Drop for DropFlag {
 
 impl TestDriver {
     fn check(&self, call: &str) {
+        if self.exited {
+            self.knobs.violations.lock().unwrap().push(format!(
+                "{}: {call} after a call returned Exited (only shutdown is valid)",
+                self.member
+            ));
+        }
         if self.dropped.load(Ordering::SeqCst) {
             self.knobs.violations.lock().unwrap().push(format!(
                 "{}: {call} after a dropped call (only shutdown is valid)",
@@ -432,6 +452,34 @@ impl AgentDriver for TestDriver {
         if take_one(&self.knobs.exit_before_turn) {
             exit_and_wait(&self.events, &self.knobs).await;
             return Err(DriverError::Exited { code: Some(1) });
+        }
+        if take_one(&self.knobs.turn_running) {
+            return Err(DriverError::TurnRunning);
+        }
+        if take_one(&self.knobs.fail_after_turn) {
+            let turn_id = TurnId::from(format!("broken-{}", input.id.as_str()));
+            let events = [
+                DriverEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                },
+                DriverEvent::TurnCompleted {
+                    turn_id,
+                    stop: StopReason::Failed,
+                    inputs: vec![input.id.clone()],
+                },
+            ];
+            for event in events {
+                let _ = self.events.send(event).await;
+            }
+            // The real driver waits for the exit, so the actor reads the
+            // turn events first. Then the result and `Exited` are both
+            // ready, and the `select!` of the actor takes either one first.
+            while self.events.capacity() < self.events.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            let _ = self.events.send(DriverEvent::Exited { code: None }).await;
+            self.exited = true;
+            return Err(DriverError::Exited { code: None });
         }
         let stall = take_one(&self.knobs.stall_prompts);
         let result = self.inner.prompt(input).await;
@@ -1608,6 +1656,98 @@ async fn exits_before_the_turn_began_count_no_attempt() {
         .count();
     assert_eq!(resumes, 3);
     h.wait_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
+
+/// Issue #161: `TurnRunning` from `prompt` costs no attempt. Each one drops
+/// the driver and resumes it; then the message runs and is `done` with 0
+/// attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_running_from_prompt_counts_no_attempt_and_restarts() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.factory.knobs.turn_running.store(3, Ordering::SeqCst);
+    let seq = h.post(&room.id, "a", "do it").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(
+        h.delivery(&room.id, seq, a).await.attempts,
+        0,
+        "TurnRunning counts no attempt"
+    );
+    assert_eq!(h.factory.knobs.turn_running.load(Ordering::SeqCst), 0);
+    let resumes = h
+        .calls(a)
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Resume(_)))
+        .count();
+    assert_eq!(resumes, 3);
+    h.wait_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
+
+/// Issue #161: a driver that always gives `TurnRunning` cannot loop for
+/// ever: the restart bound ends it in `error`, with no attempt counted.
+/// Retry then runs the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_driver_that_always_gives_turn_running_ends_in_error_with_no_attempt() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let many = 100;
+    h.factory.knobs.turn_running.store(many, Ordering::SeqCst);
+    let seq = h.post(&room.id, "a", "do it").await;
+    h.wait_state(a, MemberState::Error).await;
+    let error = h.status(a).await.error.unwrap();
+    // No process stopped: the kind is `Other`, and the text names no part
+    // of the app.
+    assert_eq!(error.kind, MemberErrorKind::Other);
+    assert!(
+        error.message.contains("busy with an earlier turn"),
+        "{}",
+        error.message
+    );
+    h.hub_round_trip().await;
+    let delivery = h.delivery(&room.id, seq, a).await;
+    assert_eq!(
+        (delivery.state, delivery.attempts),
+        (DeliveryState::Pending, 0)
+    );
+    // One prompt, and one after each of the three automatic restarts.
+    let prompts = many - h.factory.knobs.turn_running.load(Ordering::SeqCst);
+    assert_eq!(prompts, 4);
+    h.factory.knobs.turn_running.store(0, Ordering::SeqCst);
+    h.supervisor.retry(a.clone()).await.unwrap();
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+    h.finish().await;
+}
+
+/// The PR #163 review: at a broken stdin, the result `Err(Exited)` of
+/// `prompt` can come between `TurnCompleted { Failed }` and `Exited`. In each
+/// order the member counts one attempt, restarts, and makes no call on the
+/// driver that exited (the test driver records such a call as a violation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exited_prompt_after_its_turn_failed_gets_no_call_on_that_driver() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    for round in 0..4 {
+        h.factory.knobs.fail_after_turn.store(1, Ordering::SeqCst);
+        let seq = h.post(&room.id, "a", &format!("do it {round}")).await;
+        h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+        assert_eq!(h.factory.knobs.fail_after_turn.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            h.delivery(&room.id, seq, a).await.attempts,
+            1,
+            "the turn began, so one attempt counts"
+        );
+        h.wait_state(a, MemberState::Idle).await;
+        assert_eq!(h.factory.violations(), Vec::<String>::new());
+    }
     h.finish().await;
 }
 

@@ -20,11 +20,17 @@
 //! - The results of `config/read` and `account/read` hold data of the user
 //!   ("Never log" in `docs/drivers.md`). The readers below take only the
 //!   members that they need, and they log nothing.
+//! - [`parse_line`] keeps only the members that a reader uses, and the memory
+//!   of the kept values has a budget for each line (#145). A reader that
+//!   starts to read a new member must add it to the schema ("The pruned
+//!   parse" below).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
+use serde::de::{self, Deserialize};
 use serde_json::{Map, Value, json};
 
 use crate::bus_mcp::SERVER_NAME;
@@ -35,6 +41,53 @@ use crate::model::{Effort, LaunchEnv, PermissionPreset, Route, SessionId};
 /// must not keep more than this in its buffer. The longest recorded line (a
 /// `thread/resume` result with the full history) is far below it.
 pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The memory that the kept values of one line can take besides the bytes of
+/// their texts and keys, and besides the values in
+/// [`MAX_WHOLE_VALUE_BYTES`]. A line that needs more is
+/// [`ProtocolError::OverBudget`]. See [`line_budget`].
+pub const MAX_LINE_VALUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The memory that the values which the parse keeps whole can take together
+/// in one line, also their texts: the tool inputs (`item.arguments`,
+/// `item.changes`) and `codexErrorInfo`. The count is the count of
+/// [`line_budget`]. The parse does not fail the line at this budget: it cuts
+/// the value where the budget ends and puts the cut mark of the driver
+/// (`server::CUT_MARK`) there: at the end of a cut string, as the last item of
+/// a cut list, and as a key with the value `true` in a cut object. A key that
+/// does not fit is not read into memory. The budget is larger than the limit
+/// of a tool input in `server.rs` (`MAX_TOOL_INPUT_BYTES`, 1 MiB), so the cut
+/// of the driver comes after this cut and shows its own mark.
+pub const MAX_WHOLE_VALUE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The longest ID that [`parse_line`] keeps: a thread ID, a turn ID, an item
+/// ID or the `id` of a request. Codex makes these IDs: UUIDs (36 bytes) and
+/// item IDs of at most 54 bytes in the recordings. `server.rs` skips a turn
+/// ID or an item ID longer than the same limit, so the two checks agree.
+pub const MAX_ID_BYTES: usize = 1024;
+
+/// The most memory that the values which [`parse_line`] keeps from a line of
+/// `line_bytes` bytes can take: the length of the line,
+/// [`MAX_LINE_VALUE_BYTES`] and [`MAX_WHOLE_VALUE_BYTES`].
+///
+/// The count is the memory of each value as `serde_json` holds it, the same
+/// count as `server::value_memory`: 32 bytes for each value, 640 bytes for
+/// each object (also an empty one), and for each object entry 96 bytes, 32
+/// bytes for its value and the bytes of its key. A list counts its capacity,
+/// and a string its bytes.
+///
+/// The texts and the keys have no budget of their own: a kept text or key is
+/// not longer than its JSON text, and no two of them share a byte of the line,
+/// so together they take at most the length of the line. Each other count
+/// takes from [`MAX_LINE_VALUE_BYTES`], or in a value that the parse keeps
+/// whole, from [`MAX_WHOLE_VALUE_BYTES`]. The cut marks are not counted: at
+/// most one for each level of a cut value, and a value has at most 127
+/// levels.
+pub fn line_budget(line_bytes: usize) -> usize {
+    line_bytes
+        .saturating_add(MAX_LINE_VALUE_BYTES)
+        .saturating_add(MAX_WHOLE_VALUE_BYTES)
+}
 
 /// The method names that the driver sends.
 pub mod method {
@@ -47,6 +100,9 @@ pub mod method {
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const TURN_START: &str = "turn/start";
     pub const MCP_SERVER_STATUS_LIST: &str = "mcpServerStatus/list";
+    /// Interrupts one turn of a thread (#10). The parameters come from
+    /// [`super::turn_interrupt_params`].
+    pub const TURN_INTERRUPT: &str = "turn/interrupt";
 }
 
 /// The notification that tells the state of each MCP server that a thread
@@ -110,6 +166,14 @@ pub enum ProtocolError {
         what: &'static str,
         reason: &'static str,
     },
+    /// The values that the driver reads from the line need more than
+    /// [`MAX_LINE_VALUE_BYTES`] of memory besides their texts. Added by #145.
+    #[error("the values of the line need more than their memory budget of {budget} bytes")]
+    OverBudget { budget: usize },
+    /// A notification with an ID longer than [`MAX_ID_BYTES`], or a request
+    /// with an `id` longer than it. Added by #145.
+    #[error("an ID of the message is longer than {MAX_ID_BYTES} bytes")]
+    LongId,
 }
 
 impl ProtocolError {
@@ -129,6 +193,55 @@ impl From<ProtocolError> for DriverError {
 /// It accepts and ignores a `jsonrpc` member and each unknown member (for
 /// example `emittedAtMs`). A trailing `\r` or `\n` is removed. An error never
 /// stops the stream: the caller skips the line.
+///
+/// The parse keeps only the members that a reader of the driver uses (see
+/// "The pruned parse" below). Each other member is skipped and takes no
+/// memory. `params` and `result` thus hold only those members.
+///
+/// The memory of one line (#145) is bounded by construction:
+///
+/// - The kept values take at most [`line_budget`] bytes: their texts and
+///   keys (`T`), which together are not longer than the line, at most
+///   [`MAX_WHOLE_VALUE_BYTES`] (2 MiB) for the tool inputs, and at most
+///   [`MAX_LINE_VALUE_BYTES`] (8 MiB) for all else. The parse counts the
+///   memory of each value before it allocates the value. A list also counts
+///   its old block while it grows, so the two budgets hold at each moment of
+///   the parse, not only at its end. A tool input over its budget is cut with
+///   a mark. A line that needs more for all else is
+///   [`ProtocolError::OverBudget`].
+/// - The cut marks are not counted: at most one for each level of a cut
+///   value, less than 128 KiB together.
+/// - `serde_json` decodes each string with an escape that it reads into one
+///   scratch buffer, which grows by doubling. The buffer can take up to 3
+///   times the longest such string (`E`) while it grows. It reads each kept
+///   text and each key, and also each string at a place that keeps no text: a
+///   number place such as `exitCode`, an object place such as `params.turn`,
+///   an ID that the parse then refuses, and a line that is only a string. It
+///   skips each string of a member that no reader uses with no decode.
+///
+/// The peak memory of one line above the line itself is thus at most
+/// `T + 3 * E + 10 MiB + 128 KiB`, and `T` and `E` are each at most the
+/// line. `tests/codex_line_memory.rs` measures 34 hostile shapes with a
+/// counting allocator:
+///
+/// - at most 2.1 MiB for a tool input of any shape (at most 2 MiB kept);
+/// - at most 8.2 MiB for each other shape with no long text: a line of many
+///   small values stops at the budget and is refused;
+/// - a kept text takes its length (64 MiB for a delta of 64 MiB);
+/// - a string of 64 MiB with one escape takes 192 MiB while the parse runs,
+///   also when the parse keeps nothing of it. This is the worst measured
+///   shape: 192 MiB above a line of 64 MiB;
+/// - a member that the parse skips takes no memory. Before #145, a
+///   `thread/resume` result of 29 MiB kept 556 MiB, a tool result of 26 MiB
+///   with many text blocks kept 647 MiB, and a line of 64 MiB with escaped
+///   strings in an unused member took 784 MiB.
+///
+/// An ID (`threadId`, `thread.id`, `turnId`, `turn.id`, `itemId`, `item.id`,
+/// and the `id` of a request) longer than [`MAX_ID_BYTES`] is refused, not
+/// cut: a cut could make two IDs equal. A notification with such an ID, and a
+/// request with such an `id`, are [`ProtocolError::LongId`]. In a result or in
+/// the `params` of a request, the ID becomes an empty list, so that each
+/// reader sees a value of the wrong type and fails.
 pub fn parse_line(line: &str) -> Result<Incoming, ProtocolError> {
     if line.len() > MAX_LINE_BYTES {
         return Err(ProtocolError::TooLong { bytes: line.len() });
@@ -137,22 +250,42 @@ pub fn parse_line(line: &str) -> Result<Incoming, ProtocolError> {
     if line.trim().is_empty() {
         return Err(ProtocolError::Empty);
     }
-    let value: Value = serde_json::from_str(line).map_err(|error| ProtocolError::NotJson {
-        column: error.column(),
-    })?;
-    let Value::Object(mut message) = value else {
-        return Err(ProtocolError::NotObject);
-    };
-    let id = message.remove("id");
-    let method = match message.remove("method") {
+    incoming(parse_pruned(line)?.0)
+}
+
+/// The members of one message that the codec reads. A member that is present
+/// with the value `null` is `Some(Value::Null)`.
+#[derive(Default)]
+struct Envelope {
+    id: Option<Value>,
+    method: Option<Value>,
+    params: Option<Value>,
+    result: Option<Value>,
+    error: Option<Value>,
+    /// The `id` is a string longer than [`MAX_ID_BYTES`].
+    long_request_id: bool,
+    /// An ID in `params` is longer than [`MAX_ID_BYTES`].
+    long_param_id: bool,
+}
+
+fn incoming(message: Envelope) -> Result<Incoming, ProtocolError> {
+    let method = match message.method {
         None => None,
         Some(Value::String(method)) => Some(method),
         Some(_) => return Err(ProtocolError::Envelope("`method` is not a string")),
     };
-    let params = message.remove("params").unwrap_or(Value::Null);
-    match (method, id) {
-        (Some(method), None) => Ok(Incoming::Notification { method, params }),
+    let params = message.params.unwrap_or(Value::Null);
+    match (method, message.id) {
+        (Some(method), None) => {
+            if message.long_param_id {
+                return Err(ProtocolError::LongId);
+            }
+            Ok(Incoming::Notification { method, params })
+        }
         (Some(method), Some(id)) => {
+            if message.long_request_id {
+                return Err(ProtocolError::LongId);
+            }
             if !(id.is_u64() || id.is_i64() || id.is_string()) {
                 return Err(ProtocolError::Envelope(
                     "the `id` of a request is not a number or a string",
@@ -164,7 +297,7 @@ pub fn parse_line(line: &str) -> Result<Incoming, ProtocolError> {
             let id = id.as_u64().ok_or(ProtocolError::Envelope(
                 "the `id` of a response is not a request ID of the client",
             ))?;
-            let result = match (message.remove("result"), message.remove("error")) {
+            let result = match (message.result, message.error) {
                 (Some(result), None) => Ok(result),
                 (None, Some(error)) => Err(rpc_error(&error)?),
                 (Some(_), Some(_)) => {
@@ -197,6 +330,864 @@ fn rpc_error(error: &Value) -> Result<RpcError, ProtocolError> {
         code,
         message: redact_bus_url(message),
     })
+}
+
+// ---------------------------------------------------------------------------
+// The pruned parse (#145)
+//
+// A line is not parsed into a full `serde_json::Value`. The schema below names
+// each member that a reader uses: the readers of this module, `parser.rs`,
+// `server.rs` and the replay of the recordings in the tests. serde skips each
+// other member with `IgnoredAny`, which allocates nothing. So the history of a
+// `thread/resume` result, the e-mail address of `account/read` and the
+// configuration of the user in `config/read` take no memory.
+//
+// - A kept value keeps exactly the value that its readers read. A value that
+//   its readers pass on whole (`item.arguments`, `item.changes`,
+//   `codexErrorInfo`) is kept whole up to `MAX_WHOLE_VALUE_BYTES`, and cut
+//   with the cut mark after it.
+// - A value of a type that its place does not keep becomes an empty value of
+//   the same type: an empty string, list or object. Its readers thus see the
+//   same type as in the line, and fail or skip it as before.
+// - Each kept value is counted before it is allocated. Texts and keys are not
+//   longer than the line. The values kept whole take from
+//   `MAX_WHOLE_VALUE_BYTES`. All else takes from `MAX_LINE_VALUE_BYTES`, and
+//   a line over that budget fails as a whole (see `line_budget`).
+// - An ID longer than `MAX_ID_BYTES` is refused (see `parse_line`).
+//
+// When a reader starts to read a new member, add the member to the schema.
+// The test `the_pruned_parse_gives_each_reader_the_same_value_as_a_full_parse`
+// compares the readers on the recordings.
+// ---------------------------------------------------------------------------
+
+/// What the pruned parse keeps of a string.
+#[derive(Clone, Copy)]
+enum Text {
+    /// The whole text.
+    Full,
+    /// An ID: the whole text up to `MAX_ID_BYTES`, else refused.
+    Id,
+    /// An empty string: only the type stays.
+    Empty,
+}
+
+/// What the pruned parse keeps of the value at one place of a line.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// A number, `true`, `false` or `null`, and a string with this rule. A
+    /// list or an object at this place is kept empty.
+    Scalar(Text),
+    /// An object with only the named members, each with its own rule. A
+    /// string at this place has the text rule.
+    Object(Text, &'static [(&'static str, Keep)]),
+    /// An object with each key, and each value with this rule.
+    Map(&'static Keep),
+    /// A list of items with this rule.
+    List(&'static Keep),
+    /// The whole value, up to [`MAX_WHOLE_VALUE_BYTES`] for all of these
+    /// values in the line, then cut.
+    Whole,
+    /// Nothing: the value is skipped and becomes `null`.
+    Skip,
+}
+
+/// A text, kept whole.
+const TEXT: Keep = Keep::Scalar(Text::Full);
+/// An ID.
+const ID: Keep = Keep::Scalar(Text::Id);
+/// A number or a boolean. A string at this place is kept empty.
+const NUMBER: Keep = Keep::Scalar(Text::Empty);
+const ID_OBJECT: Keep = Keep::Object(Text::Empty, &[("id", ID)]);
+
+/// `error` of a turn, and of a notification `error` (`message`,
+/// `codexErrorInfo`, which `error_kind` reads whole). The text form is the
+/// failure text of `mcpServer/startupStatus/updated`.
+const ERROR_FIELDS: &[(&str, Keep)] = &[("message", TEXT), ("codexErrorInfo", Keep::Whole)];
+
+/// `params.item` (`parser.rs`, `item_started`, `item_completed` and the
+/// replay of the recordings, which reads `text`).
+const ITEM: Keep = Keep::Object(
+    Text::Empty,
+    &[
+        ("type", TEXT),
+        ("id", ID),
+        ("command", TEXT),
+        ("cwd", TEXT),
+        ("changes", Keep::Whole),
+        ("server", TEXT),
+        ("tool", TEXT),
+        ("arguments", Keep::Whole),
+        ("status", TEXT),
+        ("exitCode", NUMBER),
+        ("aggregatedOutput", TEXT),
+        ("error", Keep::Object(Text::Empty, &[("message", TEXT)])),
+        (
+            "result",
+            Keep::Object(
+                Text::Empty,
+                &[
+                    ("isError", NUMBER),
+                    (
+                        "content",
+                        Keep::List(&Keep::Object(Text::Empty, &[("text", TEXT)])),
+                    ),
+                ],
+            ),
+        ),
+        ("text", TEXT),
+    ],
+);
+
+/// The `params` of a notification or of a request of the server: the members
+/// that `ThreadParser::on_notification`, `thread_id_of`, `mcp_startup` and
+/// `server.rs` read. One schema serves each method, because `method` can come
+/// after `params` in the line.
+const PARAMS: Keep = Keep::Object(
+    Text::Empty,
+    &[
+        ("threadId", ID),
+        ("thread", ID_OBJECT),
+        ("turnId", ID),
+        (
+            "turn",
+            Keep::Object(
+                Text::Empty,
+                &[
+                    ("id", ID),
+                    ("status", TEXT),
+                    ("error", Keep::Object(Text::Empty, ERROR_FIELDS)),
+                ],
+            ),
+        ),
+        ("itemId", ID),
+        ("delta", TEXT),
+        ("item", ITEM),
+        (
+            "tokenUsage",
+            Keep::Object(
+                Text::Empty,
+                &[
+                    (
+                        "last",
+                        Keep::Object(
+                            Text::Empty,
+                            &[
+                                ("totalTokens", NUMBER),
+                                ("inputTokens", NUMBER),
+                                ("outputTokens", NUMBER),
+                            ],
+                        ),
+                    ),
+                    ("modelContextWindow", NUMBER),
+                ],
+            ),
+        ),
+        ("error", Keep::Object(Text::Full, ERROR_FIELDS)),
+        ("willRetry", NUMBER),
+        ("name", TEXT),
+        ("status", TEXT),
+        ("failureReason", TEXT),
+    ],
+);
+
+/// The `result` of a response: the members that the result readers of this
+/// module and `ThreadParser::on_turn_start_result` read. The parse does not
+/// know the method of the request, so one schema serves each result.
+/// Of `account`, only `type` is kept: never the e-mail address or the plan.
+/// Of `config.mcp_servers`, only the names are kept.
+const RESULT: Keep = Keep::Object(
+    Text::Empty,
+    &[
+        ("account", Keep::Object(Text::Empty, &[("type", TEXT)])),
+        ("requiresOpenaiAuth", NUMBER),
+        (
+            "config",
+            Keep::Object(Text::Empty, &[("mcp_servers", Keep::Map(&Keep::Skip))]),
+        ),
+        (
+            "data",
+            Keep::List(&Keep::Object(
+                Text::Empty,
+                &[
+                    ("hidden", NUMBER),
+                    ("model", TEXT),
+                    ("displayName", TEXT),
+                    ("isDefault", NUMBER),
+                    (
+                        "supportedReasoningEfforts",
+                        Keep::List(&Keep::Object(Text::Empty, &[("reasoningEffort", TEXT)])),
+                    ),
+                    ("name", TEXT),
+                    ("runtimeStatus", TEXT),
+                ],
+            )),
+        ),
+        ("nextCursor", TEXT),
+        ("thread", ID_OBJECT),
+        ("modelProvider", TEXT),
+        ("turn", ID_OBJECT),
+    ],
+);
+
+/// The `error` of a response (`rpc_error`).
+const RPC_ERROR: Keep = Keep::Object(Text::Empty, &[("code", NUMBER), ("message", TEXT)]);
+
+/// The members of a message, in the order of [`Envelope`].
+const MESSAGE: &[(&str, Keep)] = &[
+    ("id", ID),
+    ("method", TEXT),
+    ("params", PARAMS),
+    ("result", RESULT),
+    ("error", RPC_ERROR),
+];
+
+/// The memory of one value in place: the `Value` itself.
+const VALUE_COST: usize = std::mem::size_of::<Value>();
+/// The memory of an object with keys: its first `BTreeMap` node. The same
+/// number as `server::OBJECT_COST`.
+const OBJECT_COST: usize = 640;
+/// The memory of one object entry, besides its key text and its value: the
+/// `String` of the key and a share of the nodes. The same number as
+/// `server::ENTRY_COST`.
+const ENTRY_COST: usize = 96;
+
+/// The deepest nesting that the codec reads. `serde_json` refuses a deeper
+/// value that it reads, but it skips an unread value at any depth. The codec
+/// refuses each line with a deeper value, so that each line that a full parse
+/// refuses is also refused here.
+const MAX_DEPTH: usize = 127;
+
+/// The state of the pruned parse of one line.
+struct Prune {
+    /// The bytes of [`MAX_LINE_VALUE_BYTES`] that the kept values can still
+    /// take.
+    budget: Cell<usize>,
+    /// The bytes of the kept texts and keys. They need no limit: see
+    /// [`line_budget`].
+    text: Cell<usize>,
+    /// The bytes of [`MAX_WHOLE_VALUE_BYTES`] that the values kept whole can
+    /// still take.
+    whole: Cell<usize>,
+    /// The parse stopped at the budget.
+    over: Cell<bool>,
+    /// The count of IDs that were refused.
+    long_ids: Cell<usize>,
+}
+
+impl Prune {
+    fn new() -> Self {
+        Self {
+            budget: Cell::new(MAX_LINE_VALUE_BYTES),
+            text: Cell::new(0),
+            whole: Cell::new(MAX_WHOLE_VALUE_BYTES),
+            over: Cell::new(false),
+            long_ids: Cell::new(0),
+        }
+    }
+
+    /// Takes `bytes` of the budget of the values kept whole. `false` when the
+    /// budget is too small: the budget is then empty, and the value is cut.
+    fn spend_whole(&self, bytes: usize) -> bool {
+        let whole = self.whole.get();
+        if bytes <= whole {
+            self.whole.set(whole - bytes);
+            true
+        } else {
+            self.whole.set(0);
+            false
+        }
+    }
+
+    fn whole_is_spent(&self) -> bool {
+        self.whole.get() == 0
+    }
+
+    /// Takes `bytes` of the budget of the values kept whole when they fit.
+    /// Else it changes nothing.
+    fn try_spend_whole(&self, bytes: usize) -> bool {
+        let whole = self.whole.get();
+        let fits = bytes <= whole;
+        if fits {
+            self.whole.set(whole - bytes);
+        }
+        fits
+    }
+
+    /// Takes `bytes` of the budget when they fit. Else it changes nothing.
+    fn try_charge(&self, bytes: usize) -> bool {
+        let budget = self.budget.get();
+        let fits = bytes <= budget;
+        if fits {
+            self.budget.set(budget - bytes);
+        }
+        fits
+    }
+
+    /// Gives back `bytes` that a value kept whole no longer holds.
+    fn refund_whole(&self, bytes: usize) {
+        self.whole
+            .set((self.whole.get() + bytes).min(MAX_WHOLE_VALUE_BYTES));
+    }
+
+    /// Gives back `bytes` that a kept value no longer holds.
+    fn refund(&self, bytes: usize) {
+        self.budget
+            .set((self.budget.get() + bytes).min(MAX_LINE_VALUE_BYTES));
+    }
+
+    /// Takes `bytes` of the budget, before the parse allocates them. An error
+    /// stops the parse when the budget is too small.
+    fn charge<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
+        let budget = self.budget.get();
+        if bytes > budget {
+            self.over.set(true);
+            return Err(E::custom("the line is over its memory budget"));
+        }
+        self.budget.set(budget - bytes);
+        Ok(())
+    }
+
+    /// Counts the bytes of a kept text or key, before the parse allocates
+    /// them.
+    fn charge_text(&self, bytes: usize) {
+        self.text.set(self.text.get().saturating_add(bytes));
+    }
+
+    /// The memory of the kept values, besides the cut marks.
+    fn used(&self) -> usize {
+        MAX_LINE_VALUE_BYTES - self.budget.get() + self.text.get() + MAX_WHOLE_VALUE_BYTES
+            - self.whole.get()
+    }
+}
+
+/// Makes room for one more item in `items`. The list grows by doubling, and
+/// `Vec` holds the old block and the new block at the same time while it
+/// grows. So `take` must give the bytes of the new block before the growth,
+/// and `give` gets back the bytes of the old block after it. The count of a
+/// list is thus never less than its memory, also while it grows. `false`:
+/// `take` refused the bytes, and the list did not grow.
+fn grow_list(
+    items: &mut Vec<Value>,
+    take: impl FnOnce(usize) -> bool,
+    give: impl FnOnce(usize),
+) -> bool {
+    let old = items.capacity();
+    let new = old + old.max(4);
+    if !take(new * VALUE_COST) {
+        return false;
+    }
+    items.reserve_exact(new - items.len());
+    give(old * VALUE_COST);
+    true
+}
+
+/// Gives the spare room of `items` back to the allocator, when `take` gives
+/// the bytes of the new block for the time of the move. `give` then gets back
+/// the bytes of the old block.
+fn shrink_list(items: &mut Vec<Value>, take: impl FnOnce(usize) -> bool, give: impl FnOnce(usize)) {
+    let old = items.capacity();
+    if items.len() < old && take(items.len() * VALUE_COST) {
+        items.shrink_to_fit();
+        give(old * VALUE_COST);
+    }
+}
+
+/// The cut mark of the driver (`server::CUT_MARK`).
+const CUT_MARK: &str = "…[cut: larger than the limit of the driver]";
+
+/// The first bytes of `text` that leave room for [`CUT_MARK`] in `room`
+/// bytes, cut at a character boundary, and the mark. The string has its exact
+/// size.
+fn cut_text(text: &str, room: usize) -> String {
+    let mut end = room.saturating_sub(CUT_MARK.len()).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = String::with_capacity(end + CUT_MARK.len());
+    cut.push_str(&text[..end]);
+    cut.push_str(CUT_MARK);
+    cut
+}
+
+/// The column of the first bracket deeper than [`MAX_DEPTH`], or `None`. It
+/// reads the bytes one time and allocates nothing. For valid JSON the depth
+/// is exact: a quote ends a string only when no backslash escapes it.
+fn too_deep(line: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in line.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Some(index + 1);
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses one line with the schema [`MESSAGE`]. It also gives the bytes that
+/// the kept values took of the budget.
+fn parse_pruned(line: &str) -> Result<(Envelope, usize), ProtocolError> {
+    if let Some(column) = too_deep(line) {
+        return Err(ProtocolError::NotJson { column });
+    }
+    let prune = Prune::new();
+    let mut deserializer = serde_json::Deserializer::from_str(line);
+    let parsed = de::DeserializeSeed::deserialize(Top(&prune), &mut deserializer)
+        .and_then(|message| deserializer.end().map(|()| message));
+    match parsed {
+        Ok(Some(message)) => Ok((message, prune.used())),
+        Ok(None) => Err(ProtocolError::NotObject),
+        Err(_) if prune.over.get() => Err(ProtocolError::OverBudget {
+            budget: MAX_LINE_VALUE_BYTES,
+        }),
+        Err(error) => Err(ProtocolError::NotJson {
+            column: error.column(),
+        }),
+    }
+}
+
+/// The top level of a line: an object gives its [`Envelope`], each other
+/// value gives `None`.
+struct Top<'a>(&'a Prune);
+
+impl<'de> de::DeserializeSeed<'de> for Top<'_> {
+    type Value = Option<Envelope>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for Top<'_> {
+    type Value = Option<Envelope>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        skip_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let prune = self.0;
+        let mut message = Envelope::default();
+        while let Some(index) = map.next_key_seed(KeyIndex(MESSAGE))? {
+            let Some((_, keep)) = index.and_then(|index| MESSAGE.get(index)) else {
+                map.next_value::<de::IgnoredAny>()?;
+                continue;
+            };
+            // The `Value` of the member, in the `Incoming`.
+            prune.charge(VALUE_COST)?;
+            let long_ids = prune.long_ids.get();
+            let value = map.next_value_seed(Pruned { keep: *keep, prune })?;
+            let long = prune.long_ids.get() > long_ids;
+            // A later member with the same name replaces the earlier one, as
+            // in `serde_json::Map`.
+            match index {
+                Some(0) => {
+                    message.id = Some(value);
+                    message.long_request_id = long;
+                }
+                Some(1) => message.method = Some(value),
+                Some(2) => {
+                    message.params = Some(value);
+                    message.long_param_id = long;
+                }
+                Some(3) => message.result = Some(value),
+                _ => message.error = Some(value),
+            }
+        }
+        Ok(Some(message))
+    }
+}
+
+/// Reads one value with the rule `keep`.
+#[derive(Clone, Copy)]
+struct Pruned<'a> {
+    keep: Keep,
+    prune: &'a Prune,
+}
+
+impl<'de> de::DeserializeSeed<'de> for Pruned<'_> {
+    type Value = Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        if let Keep::Skip = self.keep {
+            de::IgnoredAny::deserialize(deserializer)?;
+            return Ok(Value::Null);
+        }
+        deserializer.deserialize_any(self)
+    }
+}
+
+/// Finds a key in the list of an `Object` rule with no allocation.
+struct KeyIndex(&'static [(&'static str, Keep)]);
+
+impl<'de> de::DeserializeSeed<'de> for KeyIndex {
+    type Value = Option<usize>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for KeyIndex {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.iter().position(|(name, _)| *name == key))
+    }
+}
+
+/// Reads a key of an object that keeps each key. It counts the entry and the
+/// key before it allocates the key.
+struct CountedKey<'a>(&'a Prune);
+
+impl<'de> de::DeserializeSeed<'de> for CountedKey<'_> {
+    type Value = String;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for CountedKey<'_> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<String, E> {
+        self.0.charge(ENTRY_COST + VALUE_COST)?;
+        self.0.charge_text(key.len());
+        Ok(key.to_owned())
+    }
+}
+
+/// Reads a key of a value that the parse keeps whole. It allocates the key
+/// only when the entry and the key fit the budget of the values kept whole;
+/// else it gives `None`.
+struct WholeKey<'a>(&'a Prune);
+
+impl<'de> de::DeserializeSeed<'de> for WholeKey<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for WholeKey<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self
+            .0
+            .spend_whole(ENTRY_COST + VALUE_COST + key.len())
+            .then(|| key.to_owned()))
+    }
+}
+
+fn skip_seq<'de, A: de::SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn skip_map<'de, A: de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map
+        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+        .is_some()
+    {}
+    Ok(())
+}
+
+impl Pruned<'_> {
+    fn text<E: de::Error>(self, text: &str) -> Result<Value, E> {
+        let rule = match self.keep {
+            Keep::Scalar(rule) | Keep::Object(rule, _) => rule,
+            Keep::Whole => {
+                let room = self.prune.whole.get();
+                if self.prune.spend_whole(text.len()) {
+                    return Ok(Value::String(text.to_owned()));
+                }
+                return Ok(Value::String(cut_text(text, room)));
+            }
+            Keep::Map(_) | Keep::List(_) | Keep::Skip => Text::Empty,
+        };
+        match rule {
+            Text::Empty => Ok(Value::String(String::new())),
+            Text::Id if text.len() > MAX_ID_BYTES => {
+                self.prune.long_ids.set(self.prune.long_ids.get() + 1);
+                Ok(Value::Array(Vec::new()))
+            }
+            Text::Id | Text::Full => {
+                // `to_owned` allocates the exact length.
+                self.prune.charge_text(text.len());
+                Ok(Value::String(text.to_owned()))
+            }
+        }
+    }
+
+    /// An object with each key, and each value with the rule `values`.
+    fn keyed<'de, A: de::MapAccess<'de>>(
+        self,
+        mut map: A,
+        values: Keep,
+    ) -> Result<Value, A::Error> {
+        self.prune.charge(OBJECT_COST)?;
+        let mut out = Map::new();
+        while let Some(key) = map.next_key_seed(CountedKey(self.prune))? {
+            let value = map.next_value_seed(Pruned {
+                keep: values,
+                prune: self.prune,
+            })?;
+            out.insert(key, value);
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// A list of a value that the parse keeps whole: cut where the budget of
+    /// these values ends. The mark comes only when an item is left out.
+    fn whole_seq<'de, A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items: Vec<Value> = Vec::new();
+        loop {
+            if self.prune.whole_is_spent() {
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    // The mark takes the place of the last item, so that the
+                    // list does not grow past its count.
+                    if items.len() == items.capacity() && items.pop().is_none() {
+                        items.reserve_exact(1);
+                    }
+                    items.push(Value::from(CUT_MARK));
+                    skip_seq(seq)?;
+                }
+                break;
+            }
+            if items.len() == items.capacity()
+                && !grow_list(
+                    &mut items,
+                    |bytes| self.prune.spend_whole(bytes),
+                    |bytes| self.prune.refund_whole(bytes),
+                )
+            {
+                // The budget is now empty: the next pass cuts the list.
+                continue;
+            }
+            match seq.next_element_seed(self)? {
+                Some(value) => items.push(value),
+                None => break,
+            }
+        }
+        shrink_list(
+            &mut items,
+            |bytes| self.prune.try_spend_whole(bytes),
+            |bytes| self.prune.refund_whole(bytes),
+        );
+        Ok(Value::Array(items))
+    }
+
+    /// An object of a value that the parse keeps whole: cut where the budget
+    /// of these values ends. The mark comes only when an entry is left out.
+    fn whole_map<'de, A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        if !self.prune.spend_whole(OBJECT_COST) {
+            skip_map(map)?;
+            return Ok(Value::from(CUT_MARK));
+        }
+        let mut out = Map::new();
+        let mut cut = false;
+        loop {
+            if self.prune.whole_is_spent() {
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    map.next_value::<de::IgnoredAny>()?;
+                    cut = true;
+                }
+                break;
+            }
+            match map.next_key_seed(WholeKey(self.prune))? {
+                None => break,
+                Some(Some(key)) => {
+                    let value = map.next_value_seed(self)?;
+                    out.insert(key, value);
+                }
+                Some(None) => {
+                    // The key does not fit: it is not allocated.
+                    map.next_value::<de::IgnoredAny>()?;
+                    cut = true;
+                    break;
+                }
+            }
+        }
+        if cut {
+            out.insert(CUT_MARK.to_owned(), Value::Bool(true));
+            skip_map(map)?;
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+impl<'de> de::Visitor<'de> for Pruned<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    // A scalar takes no memory besides its `Value`, which the list or the
+    // object around it counts.
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Value, E> {
+        self.text(text)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let item = match self.keep {
+            Keep::List(item) => *item,
+            Keep::Whole => return self.whole_seq(seq),
+            Keep::Scalar(_) | Keep::Object(..) | Keep::Map(_) | Keep::Skip => {
+                skip_seq(seq)?;
+                return Ok(Value::Array(Vec::new()));
+            }
+        };
+        let mut items: Vec<Value> = Vec::new();
+        while let Some(value) = seq.next_element_seed(Pruned {
+            keep: item,
+            prune: self.prune,
+        })? {
+            if items.len() == items.capacity()
+                && !grow_list(
+                    &mut items,
+                    |bytes| self.prune.charge::<A::Error>(bytes).is_ok(),
+                    |bytes| self.prune.refund(bytes),
+                )
+            {
+                return Err(de::Error::custom("the line is over its memory budget"));
+            }
+            items.push(value);
+        }
+        shrink_list(
+            &mut items,
+            |bytes| self.prune.try_charge(bytes),
+            |bytes| self.prune.refund(bytes),
+        );
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        match self.keep {
+            Keep::Object(_, fields) => {
+                self.prune.charge(OBJECT_COST)?;
+                let mut out = Map::new();
+                while let Some(index) = map.next_key_seed(KeyIndex(fields))? {
+                    match index.and_then(|index| fields.get(index)) {
+                        Some((name, keep)) => {
+                            self.prune.charge(ENTRY_COST + VALUE_COST)?;
+                            self.prune.charge_text(name.len());
+                            let value = map.next_value_seed(Pruned {
+                                keep: *keep,
+                                prune: self.prune,
+                            })?;
+                            out.insert((*name).to_owned(), value);
+                        }
+                        None => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Value::Object(out))
+            }
+            Keep::Map(values) => self.keyed(map, *values),
+            Keep::Whole => self.whole_map(map),
+            Keep::Scalar(_) | Keep::List(_) | Keep::Skip => {
+                // An empty map allocates nothing, but `server::value_memory`
+                // counts each object, so the count here is the same.
+                self.prune.charge(OBJECT_COST)?;
+                skip_map(map)?;
+                Ok(Value::Object(Map::new()))
+            }
+        }
+    }
 }
 
 /// One request line, with the line end.
@@ -381,6 +1372,13 @@ pub fn turn_start_params(thread: &SessionId, input: &TurnInput) -> Value {
     })
 }
 
+/// The parameters of `turn/interrupt` for one Codex turn of a thread (#10).
+/// Codex refuses the request before `turn/started` of that turn, and for a
+/// turn that already ended (`no active turn to interrupt`).
+pub fn turn_interrupt_params(thread: &SessionId, vendor_turn: &str) -> Value {
+    json!({ "threadId": thread.as_str(), "turnId": vendor_turn })
+}
+
 /// The names of the configured MCP servers: only the keys of
 /// `config.mcp_servers` of a `config/read` result, sorted. The result holds
 /// the full configuration of the user (#9): this function reads no value, and
@@ -536,19 +1534,25 @@ pub struct OpenedThread {
     pub model_provider: Option<String>,
 }
 
+/// The reason of [`opened_thread`] for a `thread.id` that is not a text or
+/// that is longer than [`MAX_ID_BYTES`]. [`parse_line`] refuses a longer ID
+/// in a result: the reader then sees a value that is not a text.
+pub const LONG_THREAD_ID: &str =
+    "`thread.id` is not a text of at most 1 KiB (a longer ID is refused)";
+
 /// Reads a `thread/start` or `thread/resume` result.
 pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
-    let id = result
-        .get("thread")
-        .and_then(|thread| thread.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or(ProtocolError::shape(
-            "the thread/start or thread/resume result",
-            "no `thread.id`",
-        ))?;
+    const WHAT: &str = "the thread/start or thread/resume result";
+    let id = match result.get("thread").and_then(|thread| thread.get("id")) {
+        None | Some(Value::Null) => return Err(ProtocolError::shape(WHAT, "no `thread.id`")),
+        Some(Value::String(id)) if id.is_empty() => {
+            return Err(ProtocolError::shape(WHAT, "no `thread.id`"));
+        }
+        Some(Value::String(id)) if id.len() <= MAX_ID_BYTES => id,
+        Some(_) => return Err(ProtocolError::shape(WHAT, LONG_THREAD_ID)),
+    };
     Ok(OpenedThread {
-        id: SessionId::from(id),
+        id: SessionId::from(id.as_str()),
         model_provider: result
             .get("modelProvider")
             .and_then(Value::as_str)
@@ -558,8 +1562,97 @@ pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
 
 /// The parameters of `mcpServerStatus/list` for one thread. The call always
 /// names a thread: with no `threadId` it starts each configured server (#9).
+/// Do not call it for a thread that has no isolation `config` (rule 4 of
+/// `docs/drivers.md`, #9): the thread then starts the servers of the user.
+/// This is the first page; [`mcp_server_status_list_page_params`] gives the
+/// later pages.
 pub fn mcp_server_status_list_params(thread: &SessionId) -> Value {
-    json!({ "threadId": thread.as_str(), "detail": "toolsAndAuthOnly" })
+    mcp_server_status_list_page_params(thread, None)
+}
+
+/// [`mcp_server_status_list_params`] with the cursor of a page (`None`: the
+/// first page). The parameters always name the thread.
+pub fn mcp_server_status_list_page_params(thread: &SessionId, cursor: Option<&str>) -> Value {
+    match cursor {
+        None => json!({ "threadId": thread.as_str(), "detail": "toolsAndAuthOnly" }),
+        Some(cursor) => json!({
+            "threadId": thread.as_str(),
+            "detail": "toolsAndAuthOnly",
+            "cursor": cursor,
+        }),
+    }
+}
+
+/// The most pages of `mcpServerStatus/list` that [`McpStatusPages`] takes. A
+/// server on a later page would not be checked, so more pages is an error.
+pub const MAX_MCP_STATUS_PAGES: usize = 32;
+
+/// The entries of each page of `mcpServerStatus/list` (#9). `mcp_start_check`
+/// needs each page: a bus entry or a server that is not `disabled` can be on
+/// a later page.
+///
+/// ```text
+/// let mut pages = McpStatusPages::new();
+/// let mut cursor = None;
+/// loop {
+///     let result = call(mcp_server_status_list_page_params(thread, cursor.as_deref()));
+///     match pages.add_page(&result)? {
+///         Some(next) => cursor = Some(next),
+///         None => break,
+///     }
+/// }
+/// mcp_start_check(&started, pages.servers())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpStatusPages {
+    servers: Vec<McpServerStatus>,
+    pages: usize,
+    cursors: Vec<String>,
+}
+
+impl McpStatusPages {
+    /// No page yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the entries of one result, and returns the cursor of the next
+    /// page (`None`: this was the last page). An error for a page that does
+    /// not read, for more than [`MAX_MCP_STATUS_PAGES`] pages, for a cursor
+    /// longer than [`MAX_ID_BYTES`], and for a cursor that came before (the
+    /// pages would repeat).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProtocolError`].
+    pub fn add_page(&mut self, result: &Value) -> Result<Option<String>, ProtocolError> {
+        const WHAT: &str = "the mcpServerStatus/list result";
+        if self.pages >= MAX_MCP_STATUS_PAGES {
+            return Err(ProtocolError::shape(WHAT, "too many pages"));
+        }
+        let servers = mcp_server_statuses(result)?;
+        let next = mcp_server_status_next_cursor(result)?;
+        if let Some(cursor) = &next {
+            // The pages keep each cursor for this check: a long cursor
+            // would take the memory of the line for each page.
+            if cursor.len() > MAX_ID_BYTES {
+                return Err(ProtocolError::shape(WHAT, "a cursor is longer than 1 KiB"));
+            }
+            if self.cursors.contains(cursor) {
+                return Err(ProtocolError::shape(WHAT, "a cursor repeats"));
+            }
+            self.cursors.push(cursor.clone());
+        }
+        self.pages += 1;
+        self.servers.extend(servers);
+        Ok(next)
+    }
+
+    /// The entries of each page so far. Complete only after `add_page`
+    /// returned `None`.
+    pub fn servers(&self) -> &[McpServerStatus] {
+        &self.servers
+    }
 }
 
 /// One entry of an `mcpServerStatus/list` result.
@@ -624,7 +1717,9 @@ pub struct McpStartup {
     /// that it starts.
     pub name: String,
     pub state: McpStartupState,
-    /// The error text of a failed start, with no bus token.
+    /// The error text of a failed start, with no bus token. The text of a
+    /// server of the user can hold its URL or its arguments: put it only in a
+    /// debug log.
     pub failure: Option<String>,
 }
 
@@ -676,6 +1771,10 @@ pub enum McpCheckFailure {
 /// the [`mcp_server_statuses`] of the thread. The check passes when no name
 /// other than the bus is in `started`, each other entry of `list` is
 /// `disabled`, and the bus entry is `connected`.
+///
+/// `list` must hold each page ([`McpStatusPages`]). `started` is complete only
+/// after the bus entry of the startup notifications reached `ready` or
+/// `failed`.
 pub fn mcp_start_check(
     started: &[String],
     list: &[McpServerStatus],
@@ -816,16 +1915,18 @@ impl<T> PendingRequests<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     use proptest::prelude::*;
 
     use super::*;
-    use crate::drivers::BusUrl;
+    use crate::drivers::codex::parser::ThreadParser;
     use crate::drivers::codex::parser::test_support::{
         recorded_params, recorded_result, run_dir, stdout_lines,
     };
-    use crate::model::InputId;
+    use crate::drivers::{BusUrl, DriverEvent};
+    use crate::model::{InputId, TurnId};
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1390,8 +2491,21 @@ mod tests {
 
     #[test]
     fn route_from_account_read_reads_the_account_type_and_never_the_plan() {
+        // The recorded line has the plan. The parse does not keep it.
+        let line = stdout_lines(&run_dir("app-server"))
+            .into_iter()
+            .find(|line| line.contains(r#""result":{"account":"#))
+            .unwrap();
+        let Ok(Incoming::Response {
+            result: Ok(full), ..
+        }) = parse_line_full(&line)
+        else {
+            panic!("not a result")
+        };
+        assert_eq!(full["account"]["planType"], "PLAN");
         let subscription = recorded_result("app-server", "account/read");
-        assert_eq!(subscription["account"]["planType"], "PLAN");
+        assert!(subscription["account"].get("planType").is_none());
+        assert_eq!(route_from_account_read(&full), Ok(Route::Subscription));
         assert_eq!(
             route_from_account_read(&subscription),
             Ok(Route::Subscription)
@@ -1616,6 +2730,120 @@ mod tests {
         let recorded = recorded_params("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
         let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
         assert_eq!(mcp_server_status_list_params(&thread), recorded);
+    }
+
+    #[test]
+    fn the_page_params_always_name_the_thread_and_carry_the_cursor() {
+        let thread = SessionId::from("t");
+        assert_eq!(
+            mcp_server_status_list_page_params(&thread, None),
+            mcp_server_status_list_params(&thread)
+        );
+        assert_eq!(
+            mcp_server_status_list_page_params(&thread, Some("c2")),
+            json!({ "threadId": "t", "detail": "toolsAndAuthOnly", "cursor": "c2" })
+        );
+        assert_eq!(
+            turn_interrupt_params(&thread, "v1"),
+            json!({ "threadId": "t", "turnId": "v1" })
+        );
+        assert_eq!(method::TURN_INTERRUPT, "turn/interrupt");
+    }
+
+    fn page(entries: &[(&str, &str)], next: Option<&str>) -> Value {
+        let data: Vec<Value> = entries
+            .iter()
+            .map(|(name, runtime_status)| json!({ "name": name, "runtimeStatus": runtime_status }))
+            .collect();
+        json!({ "data": data, "nextCursor": next })
+    }
+
+    #[test]
+    fn mcp_status_pages_fold_each_page_before_the_check() {
+        // The bus is on the second page: one page gives `BusNotConnected`.
+        let first = page(&[("docs", "disabled")], Some("c2"));
+        let second = page(&[(SERVER_NAME, "connected")], None);
+        assert_eq!(
+            mcp_start_check(&[], &mcp_server_statuses(&first).unwrap()),
+            Err(McpCheckFailure::BusNotConnected)
+        );
+        let mut pages = McpStatusPages::new();
+        assert_eq!(pages.add_page(&first).unwrap().as_deref(), Some("c2"));
+        assert_eq!(pages.add_page(&second).unwrap(), None);
+        assert_eq!(pages.servers().len(), 2);
+        assert_eq!(mcp_start_check(&[], pages.servers()), Ok(()));
+
+        // A server that is not `disabled` on a later page fails the check.
+        let mut pages = McpStatusPages::new();
+        pages
+            .add_page(&page(&[(SERVER_NAME, "connected")], Some("c2")))
+            .unwrap();
+        pages
+            .add_page(&page(&[("docs", "connected")], None))
+            .unwrap();
+        assert_eq!(
+            mcp_start_check(&[], pages.servers()),
+            Err(McpCheckFailure::OtherServers(vec!["docs".into()]))
+        );
+
+        // The recorded result is one page.
+        let recorded = recorded_result("app-server-mcp-approval", method::MCP_SERVER_STATUS_LIST);
+        let mut pages = McpStatusPages::new();
+        assert_eq!(pages.add_page(&recorded).unwrap(), None);
+        assert_eq!(pages.servers(), mcp_server_statuses(&recorded).unwrap());
+    }
+
+    #[test]
+    fn mcp_status_pages_refuse_too_many_pages_a_repeated_cursor_and_a_bad_page() {
+        let mut pages = McpStatusPages::new();
+        for n in 0..MAX_MCP_STATUS_PAGES {
+            let cursor = format!("c{n}");
+            assert_eq!(
+                pages.add_page(&page(&[], Some(&cursor))).unwrap(),
+                Some(cursor)
+            );
+        }
+        assert!(pages.add_page(&page(&[], None)).is_err());
+
+        let mut pages = McpStatusPages::new();
+        pages.add_page(&page(&[], Some("c"))).unwrap();
+        assert!(pages.add_page(&page(&[], Some("c"))).is_err());
+
+        // Each earlier cursor counts, not only the last one.
+        let mut pages = McpStatusPages::new();
+        pages.add_page(&page(&[], Some("a"))).unwrap();
+        pages.add_page(&page(&[], Some("b"))).unwrap();
+        assert_eq!(
+            pages.add_page(&page(&[], Some("a"))),
+            Err(ProtocolError::shape(
+                "the mcpServerStatus/list result",
+                "a cursor repeats"
+            ))
+        );
+
+        // A cursor over the ID limit is refused, and one at the limit is kept.
+        let mut pages = McpStatusPages::new();
+        let at_limit = "c".repeat(MAX_ID_BYTES);
+        assert_eq!(
+            pages.add_page(&page(&[], Some(&at_limit))).unwrap(),
+            Some(at_limit)
+        );
+        assert_eq!(
+            pages.add_page(&page(&[], Some(&"c".repeat(MAX_ID_BYTES + 1)))),
+            Err(ProtocolError::shape(
+                "the mcpServerStatus/list result",
+                "a cursor is longer than 1 KiB"
+            ))
+        );
+
+        let mut pages = McpStatusPages::new();
+        assert!(pages.add_page(&json!({ "nextCursor": null })).is_err());
+        assert!(
+            pages
+                .add_page(&json!({ "data": [], "nextCursor": 7 }))
+                .is_err()
+        );
+        assert!(pages.servers().is_empty());
     }
 
     #[test]
@@ -1873,6 +3101,843 @@ mod tests {
         assert_eq!(pending.open('b'), u64::MAX);
         assert_eq!(pending.open('c'), 1);
         assert_eq!(pending.close(0), Some('a'));
+    }
+
+    // The pruned parse (#145).
+
+    /// The parse of `parse_line` before #145: a full `serde_json::Value`.
+    fn parse_line_full(line: &str) -> Result<Incoming, ProtocolError> {
+        let line = line.trim_end_matches(['\n', '\r']);
+        let value: Value = serde_json::from_str(line).map_err(|error| ProtocolError::NotJson {
+            column: error.column(),
+        })?;
+        let Value::Object(mut message) = value else {
+            return Err(ProtocolError::NotObject);
+        };
+        incoming(Envelope {
+            id: message.remove("id"),
+            method: message.remove("method"),
+            params: message.remove("params"),
+            result: message.remove("result"),
+            error: message.remove("error"),
+            ..Envelope::default()
+        })
+    }
+
+    /// A parser with no turn.
+    fn fresh_parser() -> ThreadParser {
+        let mut count = 0;
+        ThreadParser::with_turn_ids(Box::new(move || {
+            count += 1;
+            TurnId::from(format!("turn-{count}"))
+        }))
+    }
+
+    /// A parser with the active Codex turn `vendor`, and the open tool item
+    /// `item` when it is given.
+    fn parser_with_turn(vendor: &str, item: Option<&str>) -> ThreadParser {
+        let mut count = 0;
+        let mut parser = ThreadParser::with_turn_ids(Box::new(move || {
+            count += 1;
+            TurnId::from(format!("turn-{count}"))
+        }));
+        let _ = parser
+            .on_turn_start_result(&InputId::from("in-1"), &json!({ "turn": { "id": vendor } }));
+        let _ = parser.on_notification("turn/started", &json!({ "turn": { "id": vendor } }));
+        if let Some(item) = item {
+            let _ = parser.on_notification(
+                "item/started",
+                &json!({ "turnId": vendor, "item": { "type": "commandExecution", "id": item, "command": "x" } }),
+            );
+        }
+        parser
+    }
+
+    /// What each reader of the driver reads from one parsed line.
+    fn readings(parsed: &Result<Incoming, ProtocolError>) -> Vec<String> {
+        let mut out = Vec::new();
+        match parsed {
+            Err(error) => out.push(format!("error {:?}", std::mem::discriminant(error))),
+            Ok(Incoming::Response { id, result }) => {
+                out.push(format!("response {id}"));
+                match result {
+                    Err(error) => out.push(format!("{error:?}")),
+                    Ok(result) => {
+                        out.push(format!("{:?}", route_from_account_read(result)));
+                        out.push(format!("{:?}", models_from_model_list(result)));
+                        out.push(format!("{:?}", model_list_next_cursor(result)));
+                        out.push(format!("{:?}", opened_thread(result)));
+                        out.push(format!("{:?}", server_names_from_config_read(result)));
+                        out.push(format!("{:?}", mcp_server_statuses(result)));
+                        out.push(format!("{:?}", mcp_server_status_next_cursor(result)));
+                        let mut parser = parser_with_turn("other", None);
+                        out.push(format!(
+                            "{:?}",
+                            parser.on_turn_start_result(&InputId::from("in-2"), result)
+                        ));
+                        // `server.rs`, `result_turn`.
+                        out.push(format!("{:?}", result["turn"]["id"].as_str()));
+                    }
+                }
+            }
+            Ok(Incoming::Notification { method, params }) => {
+                out.push(format!("notification {method}"));
+                out.extend(param_readings(params));
+                let turn = params
+                    .get("turnId")
+                    .or_else(|| params.get("turn").and_then(|turn| turn.get("id")))
+                    .and_then(Value::as_str);
+                let item = params
+                    .get("item")
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_str);
+                let mut fresh = parser_with_turn("other", None);
+                out.push(format!("{:?}", fresh.on_notification(method, params)));
+                if let Some(turn) = turn {
+                    let mut running = parser_with_turn(turn, item);
+                    out.push(format!("{:?}", running.on_notification(method, params)));
+                }
+            }
+            Ok(Incoming::ServerRequest { id, method, params }) => {
+                out.push(format!("request {id} {method}"));
+                out.extend(param_readings(params));
+            }
+        }
+        out
+    }
+
+    /// The members of `params` that `server.rs` and the replay of the tests
+    /// read, and the readers of this module.
+    fn param_readings(params: &Value) -> Vec<String> {
+        vec![
+            format!("{:?}", thread_id_of(params)),
+            format!("{:?}", mcp_startup(params)),
+            format!("{:?}", params["turnId"].as_str()),
+            format!("{:?}", params["itemId"].as_str()),
+            format!("{:?}", params["turn"]["id"].as_str()),
+            format!("{:?}", params["item"]["id"].as_str()),
+            format!("{:?}", params["delta"].as_str()),
+            format!("{:?}", params["item"]["type"].as_str()),
+            format!("{:?}", params["item"]["text"].as_str()),
+        ]
+    }
+
+    /// Each fixture line of the tested version.
+    fn fixture_lines() -> Vec<String> {
+        let dir = crate::drivers::codex::parser::test_support::version_dir_in(
+            &crate::drivers::codex::parser::test_support::fixtures_root(),
+            crate::drivers::codex::parser::test_support::VERSION,
+        )
+        .unwrap();
+        let mut runs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("stdout.jsonl").is_file())
+            .collect();
+        runs.sort();
+        runs.iter().flat_map(|run| stdout_lines(run)).collect()
+    }
+
+    /// The JSON pointer of each value in `value`, at most the first two items
+    /// of each list.
+    fn pointers(value: &Value, at: &str, out: &mut Vec<String>) {
+        match value {
+            Value::Array(items) => {
+                for (index, item) in items.iter().take(2).enumerate() {
+                    let path = format!("{at}/{index}");
+                    out.push(path.clone());
+                    pointers(item, &path, out);
+                }
+            }
+            Value::Object(members) => {
+                for (key, item) in members {
+                    let path = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    out.push(path.clone());
+                    pointers(item, &path, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_pruned_parse_gives_each_reader_the_same_value_as_a_full_parse() {
+        let lines = fixture_lines();
+        assert!(lines.len() > 400);
+        // Each recorded line.
+        for line in &lines {
+            assert_eq!(
+                readings(&parse_line(line)),
+                readings(&parse_line_full(line)),
+                "{line}"
+            );
+        }
+        // Variants of the first two lines of each method and of each result
+        // shape: each value replaced by a value of each type, and each member
+        // removed.
+        let replacements = [
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(u64::MAX),
+            json!(""),
+            json!("x"),
+            json!("completed"),
+            json!([]),
+            json!(["a", 1]),
+            json!({}),
+            json!({ "a": { "b": [1, 2] } }),
+        ];
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut variants = 0;
+        for line in &lines {
+            let message: Value = serde_json::from_str(line).unwrap();
+            let mut shape = message["method"].as_str().unwrap_or("").to_owned();
+            if let Some(result) = message["result"].as_object() {
+                shape.extend(result.keys().map(String::as_str));
+            }
+            let count = seen.entry(shape).or_default();
+            *count += 1;
+            if *count > 2 {
+                continue;
+            }
+            let mut paths = Vec::new();
+            pointers(&message, "", &mut paths);
+            for path in &paths {
+                let mut variant_lines = Vec::new();
+                for replacement in &replacements {
+                    let mut variant = message.clone();
+                    if let Some(place) = variant.pointer_mut(path) {
+                        *place = replacement.clone();
+                    }
+                    variant_lines.push(variant.to_string());
+                }
+                let (parent, key) = path.rsplit_once('/').unwrap();
+                let mut variant = message.clone();
+                if let Some(Value::Object(members)) = variant.pointer_mut(parent) {
+                    members.remove(&key.replace("~1", "/").replace("~0", "~"));
+                }
+                variant_lines.push(variant.to_string());
+                for variant in variant_lines {
+                    variants += 1;
+                    assert_eq!(
+                        readings(&parse_line(&variant)),
+                        readings(&parse_line_full(&variant)),
+                        "{variant}"
+                    );
+                }
+            }
+        }
+        assert!(variants > 10_000, "{variants}");
+    }
+
+    #[test]
+    fn the_pruned_parse_keeps_only_the_members_that_the_readers_use() {
+        // The history of a resumed thread is not kept.
+        let resumed = recorded_result("app-server-resume", "thread/resume");
+        assert_eq!(
+            resumed.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["modelProvider", "thread"]
+        );
+        assert_eq!(resumed["thread"].as_object().unwrap().len(), 1);
+        // The e-mail address of the account is not kept.
+        let line = json!({ "id": 1, "result": { "account": {
+            "type": "chatgpt", "email": "EMAIL", "planType": "PLAN" },
+            "requiresOpenaiAuth": true } })
+        .to_string();
+        let Ok(Incoming::Response {
+            result: Ok(result), ..
+        }) = parse_line(&line)
+        else {
+            panic!("not a response")
+        };
+        assert!(!result.to_string().contains("EMAIL"), "{result}");
+        assert!(!result.to_string().contains("PLAN"), "{result}");
+        assert_eq!(route_from_account_read(&result), Ok(Route::Subscription));
+        // Of the MCP servers of the user, only the names are kept.
+        let secret = "sk-FAKE-secret-value-123";
+        let line = json!({ "id": 2, "result": { "config": { "model": secret, "mcp_servers": {
+            "mail": { "command": "mail-mcp", "env": { "MAIL_TOKEN": secret } },
+            "github": { "url": format!("https://example.com/mcp/{secret}") } } },
+            "origins": { "mcp_servers.mail": secret } } })
+        .to_string();
+        let parsed = parse_line(&line).unwrap();
+        assert!(!format!("{parsed:?}").contains(secret), "{parsed:?}");
+        let Incoming::Response {
+            result: Ok(result), ..
+        } = parsed
+        else {
+            panic!("not a response")
+        };
+        assert_eq!(
+            server_names_from_config_read(&result).unwrap(),
+            ["github", "mail"]
+        );
+        // A member of the wrong type stays of that type, but empty.
+        let line = r#"{"method":"x","params":{"turn":"long text","item":[1,2,3],"threadId":{"a":1},"other":[1]}}"#;
+        let Ok(Incoming::Notification { params, .. }) = parse_line(line) else {
+            panic!("not a notification")
+        };
+        assert_eq!(params, json!({ "turn": "", "item": [], "threadId": {} }));
+        // A tool input is kept whole.
+        let arguments = json!({ "a": [1, { "b": null }], "c": "d" });
+        let line = json!({ "method": "item/started", "params": { "item": {
+            "type": "mcpToolCall", "arguments": arguments, "server": "s", "tool": "t" } } })
+        .to_string();
+        let Ok(Incoming::Notification { params, .. }) = parse_line(&line) else {
+            panic!("not a notification")
+        };
+        assert_eq!(params["item"]["arguments"], arguments);
+    }
+
+    #[test]
+    fn an_id_over_the_limit_is_refused_and_an_id_at_the_limit_is_kept() {
+        let at_limit = "i".repeat(MAX_ID_BYTES);
+        let over = "i".repeat(MAX_ID_BYTES + 1);
+        let delta = |turn: &str, item: &str| {
+            json!({ "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": turn, "itemId": item, "delta": "d" } })
+            .to_string()
+        };
+        assert!(matches!(
+            parse_line(&delta(&at_limit, &at_limit)),
+            Ok(Incoming::Notification { params, .. }) if params["turnId"] == at_limit.as_str()
+        ));
+        // A notification with a long ID at any place.
+        for line in [
+            delta(&over, "m"),
+            delta("v", &over),
+            json!({ "method": "turn/started", "params": { "threadId": over, "turn": { "id": "v" } } })
+                .to_string(),
+            json!({ "method": "turn/started", "params": { "thread": { "id": over } } }).to_string(),
+            json!({ "method": "turn/completed", "params": { "turn": { "id": over } } }).to_string(),
+            json!({ "method": "item/started", "params": { "item": { "id": over } } }).to_string(),
+        ] {
+            assert_eq!(parse_line(&line), Err(ProtocolError::LongId), "{line}");
+        }
+        // A request with a long `id` cannot get an answer.
+        let request = json!({ "id": over, "method": "x", "params": {} }).to_string();
+        assert_eq!(parse_line(&request), Err(ProtocolError::LongId));
+        let request = json!({ "id": at_limit, "method": "x", "params": {} }).to_string();
+        assert!(
+            matches!(parse_line(&request), Ok(Incoming::ServerRequest { id, .. }) if id == at_limit.as_str())
+        );
+        // A request with a long ID in `params` still gets its answer.
+        let request = json!({ "id": 3, "method": "x", "params": { "itemId": over } }).to_string();
+        assert_eq!(
+            parse_line(&request),
+            Ok(Incoming::ServerRequest {
+                id: json!(3),
+                method: "x".into(),
+                params: json!({ "itemId": [] }),
+            })
+        );
+        // A result with a long ID: its reader fails at once.
+        let line = json!({ "id": 4, "result": { "thread": { "id": over } } }).to_string();
+        let Ok(Incoming::Response {
+            result: Ok(result), ..
+        }) = parse_line(&line)
+        else {
+            panic!("not a response")
+        };
+        // The reason names the limit, also for a long ID that did not come
+        // through the parse.
+        let reason = Err(ProtocolError::shape(
+            "the thread/start or thread/resume result",
+            LONG_THREAD_ID,
+        ));
+        assert_eq!(opened_thread(&result), reason);
+        assert_eq!(opened_thread(&json!({ "thread": { "id": over } })), reason);
+        assert_eq!(MAX_ID_BYTES, 1024, "the texts say 1 KiB");
+        assert!(opened_thread(&json!({ "thread": { "id": at_limit } })).is_ok());
+        let line = json!({ "id": 5, "result": { "turn": { "id": over } } }).to_string();
+        let Ok(Incoming::Response {
+            result: Ok(result), ..
+        }) = parse_line(&line)
+        else {
+            panic!("not a response")
+        };
+        assert!(
+            parser_with_turn("v", None)
+                .on_turn_start_result(&InputId::from("in-2"), &result)
+                .is_err()
+        );
+        // The error text holds no part of the line.
+        let text = ProtocolError::LongId.to_string();
+        assert!(!text.contains(&over), "{text}");
+    }
+
+    #[test]
+    fn a_line_over_its_memory_budget_is_refused_and_each_charge_covers_the_value() {
+        // A list of the schema: each number takes 32 bytes, and its list
+        // grows by doubling.
+        let zeros = |count: usize, pad: usize| {
+            format!(
+                r#"{{"id":1,"result":{{"data":[{}],"nextCursor":"{}"}}}}"#,
+                vec!["0"; count].join(","),
+                "x".repeat(pad)
+            )
+        };
+        assert!(matches!(
+            parse_line(&zeros(100_000, 0)),
+            Ok(Incoming::Response { .. })
+        ));
+        let line = zeros(1_000_000, 0);
+        let error = parse_line(&line).unwrap_err();
+        assert_eq!(
+            error,
+            ProtocolError::OverBudget {
+                budget: MAX_LINE_VALUE_BYTES
+            }
+        );
+        assert!(!error.to_string().contains("nextCursor"));
+        // A long line gives no more budget to the values: the pad is a text.
+        assert!(matches!(
+            parse_line(&zeros(100_000, 16 * 1024 * 1024)),
+            Ok(Incoming::Response { result: Ok(result), .. })
+                if result["nextCursor"].as_str().map(str::len) == Some(16 * 1024 * 1024)
+        ));
+        assert!(matches!(
+            parse_line(&zeros(300_000, 16 * 1024 * 1024)),
+            Err(ProtocolError::OverBudget { .. })
+        ));
+        // Empty objects: at least 640 bytes each.
+        let objects = |count: usize| {
+            format!(
+                r#"{{"id":1,"result":{{"data":[{}]}}}}"#,
+                vec!["{}"; count].join(",")
+            )
+        };
+        assert!(matches!(
+            parse_line(&objects(20_000)),
+            Err(ProtocolError::OverBudget { .. })
+        ));
+        // Keys of an object that keeps each key.
+        let keys = |count: usize| {
+            format!(
+                r#"{{"id":2,"result":{{"config":{{"mcp_servers":{{{}}}}}}}}}"#,
+                (0..count)
+                    .map(|index| format!(r#""k{index}":{{"env":{{"a":"b"}}}}"#))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        assert!(matches!(
+            parse_line(&keys(100_000)),
+            Err(ProtocolError::OverBudget { .. })
+        ));
+        // The charge of each recorded line and of these shapes is not less
+        // than the memory that `server.rs` counts for the kept values, and
+        // at most twice that memory (a list counts its growth by doubling).
+        let tool = json!({ "method": "item/started", "params": { "item": {
+            "type": "mcpToolCall", "arguments": { "a": [1, "two", { "b": null }], "c": {} },
+            "changes": [{ "path": "p", "diff": "d" }] } } })
+        .to_string();
+        let shapes = [zeros(1000, 10), zeros(5, 0), objects(100), keys(100), tool];
+        for line in fixture_lines().iter().chain(&shapes) {
+            let (message, charged) = parse_pruned(line).unwrap();
+            let memory: usize = [
+                &message.id,
+                &message.method,
+                &message.params,
+                &message.result,
+                &message.error,
+            ]
+            .into_iter()
+            .flatten()
+            .map(crate::drivers::codex::server::value_memory)
+            .sum();
+            assert!(charged >= memory, "{charged} < {memory}: {line}");
+            assert!(charged <= 2 * memory, "{charged} > 2 * {memory}: {line}");
+            assert!(charged <= line_budget(line.len()), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_tool_input_over_its_budget_is_cut_with_the_mark_of_the_driver() {
+        use crate::drivers::codex::server;
+        assert_eq!(CUT_MARK, server::CUT_MARK);
+        // The cut of the driver comes after this cut.
+        const _: () = assert!(MAX_WHOLE_VALUE_BYTES > server::MAX_TOOL_INPUT_BYTES);
+        let tool = |arguments: &str| {
+            let line = format!(
+                r#"{{"method":"item/started","params":{{"turnId":"v","item":{{"type":"mcpToolCall","id":"c","server":"s","tool":"t","arguments":{arguments}}}}}}}"#
+            );
+            match parse_line(&line) {
+                Ok(Incoming::Notification { params, .. }) => params["item"]["arguments"].clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let bounded = |value: &Value| {
+            server::value_memory(value) <= MAX_WHOLE_VALUE_BYTES + 128 * (CUT_MARK.len() + 256)
+        };
+        // A list of many numbers: the last item is the mark.
+        let list = tool(&format!("[{}]", vec!["0"; 1_000_000].join(",")));
+        let items = list.as_array().unwrap();
+        assert_eq!(items.last().unwrap(), CUT_MARK);
+        assert!(items.len() < 70_000, "{}", items.len());
+        assert!(bounded(&list));
+        // A long string ends with the mark, at a character boundary.
+        let text = tool(&format!(r#""{}""#, "é".repeat(2 * 1024 * 1024)));
+        let text = text.as_str().unwrap();
+        assert!(text.ends_with(CUT_MARK));
+        assert!(text.len() <= MAX_WHOLE_VALUE_BYTES);
+        assert!(text.len() > MAX_WHOLE_VALUE_BYTES - 64);
+        // An object of many keys has the mark as a key.
+        let keys = (0..100_000)
+            .map(|index| format!(r#""k{index}":1"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let object = tool(&format!("{{{keys}}}"));
+        assert_eq!(object[CUT_MARK], true);
+        assert!(bounded(&object));
+        // A key that does not fit is not kept.
+        let object = tool(&format!(
+            r#"{{"a":1,"{}":2,"b":3}}"#,
+            "k".repeat(4 * 1024 * 1024)
+        ));
+        assert_eq!(object, json!({ "a": 1, CUT_MARK: true }));
+        // Deep values: each cut level has at most one mark.
+        let deep = format!(
+            "{}{}{}",
+            "[".repeat(100),
+            vec!["0"; 200_000].join(","),
+            "]".repeat(100)
+        );
+        assert!(bounded(&tool(&deep)));
+        // A value that fits has no mark.
+        let small = json!({ "a": [1, "two", { "b": null }], "c": "é".repeat(1000) });
+        assert_eq!(tool(&small.to_string()), small);
+        // The values kept whole of one line share the budget.
+        let line = format!(
+            r#"{{"method":"item/started","params":{{"item":{{"type":"fileChange","arguments":"{}","changes":[{{"path":"p"}}]}}}}}}"#,
+            "a".repeat(3 * 1024 * 1024)
+        );
+        let Ok(Incoming::Notification { params, .. }) = parse_line(&line) else {
+            panic!("not a notification")
+        };
+        assert!(
+            params["item"]["arguments"]
+                .as_str()
+                .unwrap()
+                .ends_with(CUT_MARK)
+        );
+        assert_eq!(params["item"]["changes"], json!([CUT_MARK]));
+    }
+
+    #[test]
+    fn the_depth_limit_is_the_limit_of_a_full_parse_also_for_a_skipped_value() {
+        let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        for depth in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1] {
+            for line in [
+                // A skipped member, a kept member, and the top level.
+                format!(
+                    r#"{{"method":"x","params":{{"other":{}}}}}"#,
+                    nested(depth - 2)
+                ),
+                format!(
+                    r#"{{"method":"x","params":{{"item":{{"arguments":{}}}}}}}"#,
+                    nested(depth - 3)
+                ),
+                nested(depth),
+            ] {
+                let full = parse_line_full(&line).map(|_| ());
+                let pruned = parse_line(&line).map(|_| ());
+                assert_eq!(
+                    std::mem::discriminant(&full),
+                    std::mem::discriminant(&pruned),
+                    "{depth}: {full:?} {pruned:?}"
+                );
+                if depth > MAX_DEPTH {
+                    assert!(
+                        matches!(pruned, Err(ProtocolError::NotJson { .. })),
+                        "{depth}"
+                    );
+                }
+            }
+        }
+        // Brackets in a string, also after an escaped quote, are text.
+        let line = format!(
+            r#"{{"method":"x","params":{{"delta":"\"{}\\","other":"{}"}}}}"#,
+            "[".repeat(500),
+            "{".repeat(500)
+        );
+        assert!(parse_line(&line).is_ok(), "{line}");
+        assert!(parse_line_full(&line).is_ok());
+    }
+
+    /// A failed MCP tool call (`result.isError: true`, status `completed`)
+    /// through `parse_line` and the parser gives a failed `ToolResult`. No
+    /// recording has `isError` (review of PR #158, P2-2).
+    #[test]
+    fn a_tool_result_with_is_error_through_the_parse_is_a_failed_result() {
+        let lines = [
+            json!({ "id": 2, "result": { "turn": { "id": "v1" } } }),
+            json!({ "method": "turn/started",
+                "params": { "threadId": "t", "turn": { "id": "v1" } } }),
+            json!({ "method": "item/started", "params": { "threadId": "t", "turnId": "v1",
+                "item": { "type": "mcpToolCall", "id": "m1", "server": "room", "tool": "send",
+                    "status": "inProgress", "arguments": { "to": "x" } } } }),
+            json!({ "method": "item/completed", "params": { "threadId": "t", "turnId": "v1",
+                "item": { "type": "mcpToolCall", "id": "m1", "status": "completed",
+                    "error": null, "result": { "isError": true,
+                        "content": [{ "type": "text", "text": "boom" }] } } } }),
+        ];
+        let mut parser = fresh_parser();
+        let mut events = Vec::new();
+        for line in &lines {
+            match parse_line(&line.to_string()).unwrap() {
+                Incoming::Response {
+                    result: Ok(result), ..
+                } => {
+                    parser
+                        .on_turn_start_result(&InputId::from("in-2"), &result)
+                        .unwrap();
+                }
+                Incoming::Notification { method, params } => {
+                    events.extend(parser.on_notification(&method, &params).unwrap());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::ToolResult { id, ok: false, summary } if id == "m1" && summary == "boom"
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// Lines written by hand, with each member of the schema at least one
+    /// time, and with values that change what the readers give. The schema
+    /// test below does not depend on the recordings.
+    fn synthetic_lines() -> Vec<Value> {
+        let item = |kind: &str, id: &str, extra: Value| {
+            let mut item = json!({ "type": kind, "id": id });
+            if let (Some(item), Some(extra)) = (item.as_object_mut(), extra.as_object()) {
+                item.extend(extra.clone());
+            }
+            item
+        };
+        let note = |method: &str, item: Value| {
+            json!({ "method": method,
+                "params": { "threadId": "t", "turnId": "v1", "item": item } })
+        };
+        vec![
+            json!({ "id": 1, "result": { "thread": { "id": "t" }, "modelProvider": "openai" } }),
+            json!({ "id": 2, "result": { "turn": { "id": "v1" } } }),
+            json!({ "method": "thread/started", "params": { "thread": { "id": "t" } } }),
+            json!({ "method": "turn/started",
+                "params": { "threadId": "t", "turn": { "id": "v1", "status": "inProgress" } } }),
+            json!({ "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": "v1", "itemId": "msg", "delta": "hi" } }),
+            note(
+                "item/started",
+                item(
+                    "commandExecution",
+                    "c1",
+                    json!({ "command": "ls", "cwd": "/w" }),
+                ),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "commandExecution",
+                    "c1",
+                    json!({ "status": "completed", "exitCode": 2, "aggregatedOutput": "out" }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "fileChange",
+                    "f1",
+                    json!({ "changes": [{ "path": "a.rs", "kind": { "type": "update" } }] }),
+                ),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "fileChange",
+                    "f1",
+                    json!({ "status": "completed", "changes": [{ "path": "a.rs" }] }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "mcpToolCall",
+                    "m1",
+                    json!({ "server": "room", "tool": "send", "arguments": { "to": ["x"] } }),
+                ),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "mcpToolCall",
+                    "m1",
+                    json!({ "status": "completed", "error": null, "result": {
+                        "isError": true, "content": [{ "type": "text", "text": "boom" }] } }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "mcpToolCall",
+                    "m2",
+                    json!({ "server": "room", "tool": "read" }),
+                ),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "mcpToolCall",
+                    "m2",
+                    json!({ "status": "failed", "error": { "message": "denied" } }),
+                ),
+            ),
+            note(
+                "item/completed",
+                item("agentMessage", "msg", json!({ "text": "hi" })),
+            ),
+            json!({ "method": "thread/tokenUsage/updated", "params": { "threadId": "t",
+                "turnId": "v1", "tokenUsage": { "last": { "totalTokens": 30,
+                    "inputTokens": 20, "outputTokens": 10 }, "modelContextWindow": 1000 } } }),
+            json!({ "method": "error", "params": { "threadId": "t", "turnId": "v1",
+                "error": { "message": "retry", "codexErrorInfo":
+                    { "httpConnectionFailed": { "httpStatusCode": 401 } } },
+                "willRetry": true } }),
+            json!({ "method": MCP_STARTUP_STATUS_UPDATED,
+                "params": { "threadId": "t", "name": "room", "status": "failed", "error": "e1" } }),
+            json!({ "method": MCP_STARTUP_STATUS_UPDATED, "params": { "threadId": "t",
+                "name": "room", "status": "failed", "error": { "message": "e2" } } }),
+            json!({ "method": MCP_STARTUP_STATUS_UPDATED, "params": { "threadId": "t",
+                "name": "mail", "status": "failed", "failureReason": "e3" } }),
+            json!({ "method": "turn/completed", "params": { "threadId": "t",
+                "turn": { "id": "v1", "status": "failed",
+                    "error": { "message": "x", "codexErrorInfo": "unauthorized" } } } }),
+            json!({ "id": 3, "result": { "account": { "type": "chatgpt" },
+                "requiresOpenaiAuth": true } }),
+            json!({ "id": 4, "result": { "config": { "mcp_servers": { "mail": { "command": "m" } } } } }),
+            json!({ "id": 5, "result": { "data": [
+                { "model": "a", "displayName": "A", "isDefault": true, "hidden": false,
+                  "supportedReasoningEfforts": [{ "reasoningEffort": "low" }] },
+                { "model": "b", "displayName": "B", "isDefault": false, "hidden": true,
+                  "supportedReasoningEfforts": [] }
+            ], "nextCursor": "2" } }),
+            json!({ "id": 6, "result": { "data": [{ "name": "room", "runtimeStatus": "connected" }],
+                "nextCursor": null } }),
+            json!({ "id": 7, "error": { "code": -1, "message": "no" } }),
+            json!({ "id": "r1", "method": "item/tool/requestUserInput",
+                "params": { "threadId": "t", "itemId": "m1" } }),
+        ]
+    }
+
+    /// The path of each member of a JSON value: `a.b`, with `[]` for the
+    /// items of a list.
+    fn value_paths(value: &Value, at: &str, out: &mut HashSet<String>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    value_paths(item, &format!("{at}[]"), out);
+                }
+            }
+            Value::Object(members) => {
+                for (key, item) in members {
+                    let path = if at.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{at}.{key}")
+                    };
+                    out.insert(path.clone());
+                    value_paths(item, &path, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The path of each member that the schema names.
+    fn schema_paths(keep: Keep, at: &str, out: &mut Vec<String>) {
+        match keep {
+            Keep::Object(_, fields) => {
+                for (name, keep) in fields {
+                    let path = if at.is_empty() {
+                        (*name).to_owned()
+                    } else {
+                        format!("{at}.{name}")
+                    };
+                    out.push(path.clone());
+                    schema_paths(*keep, &path, out);
+                }
+            }
+            Keep::List(item) => schema_paths(*item, &format!("{at}[]"), out),
+            Keep::Scalar(_) | Keep::Map(_) | Keep::Whole | Keep::Skip => {}
+        }
+    }
+
+    #[test]
+    fn each_member_of_the_schema_gives_each_reader_the_value_of_a_full_parse() {
+        let lines = synthetic_lines();
+        // Each member of the schema is in a line.
+        let mut have = HashSet::new();
+        for line in &lines {
+            value_paths(line, "", &mut have);
+        }
+        let mut wanted = Vec::new();
+        schema_paths(Keep::Object(Text::Empty, MESSAGE), "", &mut wanted);
+        let missing: Vec<&String> = wanted.iter().filter(|path| !have.contains(*path)).collect();
+        assert!(missing.is_empty(), "no synthetic line has {missing:?}");
+        // Each reader reads the same from the two parses, line by line.
+        for line in &lines {
+            let text = line.to_string();
+            assert_eq!(
+                readings(&parse_line(&text)),
+                readings(&parse_line_full(&text)),
+                "{text}"
+            );
+        }
+        // And in order, as the driver reads them.
+        let replay = |parse: fn(&str) -> Result<Incoming, ProtocolError>| {
+            let mut parser = fresh_parser();
+            let mut out = Vec::new();
+            for line in &lines {
+                match parse(&line.to_string()) {
+                    Ok(Incoming::Response {
+                        id: 2,
+                        result: Ok(result),
+                    }) => out.push(format!(
+                        "{:?}",
+                        parser.on_turn_start_result(&InputId::from("in-2"), &result)
+                    )),
+                    Ok(Incoming::Notification { method, params }) => {
+                        out.push(format!("{:?}", parser.on_notification(&method, &params)));
+                    }
+                    _ => out.push(String::new()),
+                }
+            }
+            out
+        };
+        let pruned = replay(parse_line);
+        assert_eq!(pruned, replay(parse_line_full));
+        // The lines reach the rules that they are for.
+        let all = pruned.join("\n");
+        for wanted in [
+            "TurnStarted",
+            "TextDelta",
+            "ToolCall",
+            "ok: false, summary: \"boom\"",
+            "ok: false, summary: \"denied\"",
+            "Usage",
+            "recoverable: true",
+            "LoginNeeded",
+        ] {
+            assert!(all.contains(wanted), "{wanted}: {all}");
+        }
     }
 
     proptest! {

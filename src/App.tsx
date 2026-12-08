@@ -1,4 +1,5 @@
 import type { JSX } from "react";
+import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
 import { RoomView } from "./features/room/RoomView";
 import { SetupForm } from "./features/setup/SetupForm";
@@ -30,7 +31,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
       return (
         <div className="panel" role="alert">
           <h1>The core did not start</h1>
-          <p>{state.core.error.message}</p>
+          <p>{errorText(state.core.error)}</p>
         </div>
       );
     }
@@ -100,7 +101,7 @@ function ReadFailed(props: {
   return (
     <div className="panel" role="alert">
       <h1>{props.what}</h1>
-      <p>{props.error.message}</p>
+      <p>{errorText(props.error)}</p>
       <button type="button" onClick={() => void props.onRetry()}>
         Try again
       </button>

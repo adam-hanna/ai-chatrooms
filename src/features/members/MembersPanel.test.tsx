@@ -649,6 +649,17 @@ describe("the error and Retry", () => {
     expect(within(card("impl")).queryByRole("alert")).toBeNull();
   });
 
+  test("a new message that differs only in the home directory also drops the old Retry error (review round 1 of PR #148, P3-3)", async () => {
+    const onRetry = vi.fn(() => Promise.reject(new CoreError("invalid", "first failure")));
+    const view = renderPanel({ members: [errored("other", "cannot read /Users/one/x")], onRetry });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    expect(within(card("impl")).getByRole("alert")).toBeTruthy();
+    await settle(() => view.update({ members: [errored("other", "cannot read /Users/two/x")] }));
+    expect(within(card("impl")).queryByRole("alert")).toBeNull();
+  });
+
   test("a change from one error to another error drops the old Retry error", async () => {
     const onRetry = vi.fn(() => Promise.reject(new CoreError("invalid", "first failure")));
     const view = renderPanel({ members: [errored("other", "one")], onRetry });
