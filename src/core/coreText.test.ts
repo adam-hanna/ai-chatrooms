@@ -61,6 +61,21 @@ describe("home directories", () => {
     expect(shortenHomePaths("/Users/Shared-zed/x")).toBe("~/x");
     expect(shortenHomePaths("/Users/Shared.zed/x")).toBe("~/x");
     expect(shortenHomePaths("Saved in /Users/Shared.")).toBe("Saved in /Users/Shared.");
+    // Other folders of the system are not a home (issue #168), but a name
+    // that only starts with one is.
+    expect(shortenHomePaths("/home/linuxbrew/.linuxbrew/bin/codex")).toBe(
+      "/home/linuxbrew/.linuxbrew/bin/codex",
+    );
+    expect(shortenHomePaths("at /home/linuxbrew.")).toBe("at /home/linuxbrew.");
+    expect(shortenHomePaths("/home/linuxbrewer/x")).toBe("~/x");
+    expect(shortenHomePaths("C:\\Users\\Public\\tool.exe")).toBe("C:\\Users\\Public\\tool.exe");
+    expect(shortenHomePaths("C:\\Users\\Default\\x")).toBe("C:\\Users\\Default\\x");
+    expect(shortenHomePaths("C:\\Users\\Default User\\x")).toBe("C:\\Users\\Default User\\x");
+    expect(shortenHomePaths("C:\\Users\\All Users\\x")).toBe("C:\\Users\\All Users\\x");
+    expect(shortenHomePaths("C:\\Users\\Publican\\x")).toBe("~\\x");
+    expect(shortenHomePaths("C:\\Users\\All\\x")).toBe("~\\x");
+    // Each list belongs to its form: `Public` under `/home` is a home.
+    expect(shortenHomePaths("/home/Public/x /Users/linuxbrew/y")).toBe("~/x ~/y");
     // A web route is not a home: only `/Users` with a capital letter is one.
     expect(shortenHomePaths("GET /users/42 failed")).toBe("GET /users/42 failed");
     expect(shortenHomePaths("Request to /users/me failed: 401")).toBe(

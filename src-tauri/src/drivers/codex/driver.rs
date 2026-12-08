@@ -24,10 +24,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::factory::LOGIN_COMMAND;
-use super::protocol::{self, McpCheckFailure, McpStartupState, RouteProblem, RpcError, method};
+use super::protocol::{
+    self, McpCheckFailure, McpStartupState, McpStatusPages, RouteProblem, RpcError, method,
+};
 use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey};
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
@@ -35,7 +37,8 @@ use crate::drivers::{
 };
 use crate::model::{Effort, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId};
 
-/// The most pages of `model/list` and `mcpServerStatus/list`.
+/// The most pages of `model/list`. `McpStatusPages` has the limit of
+/// `mcpServerStatus/list`.
 const MAX_PAGES: usize = 32;
 
 /// The model provider of the subscription route (#32).
@@ -266,8 +269,9 @@ impl AgentDriver for CodexDriver {
     }
 
     /// Ends the use of the thread. The driver sends no event after this call.
-    /// The turn of the thread gets `turn/interrupt`: at once when it runs,
-    /// and at its `turn/started` when it did not start yet. The driver starts
+    /// Each turn of the thread, also a stale turn, gets `turn/interrupt`: at
+    /// once when it runs, and at its `turn/started` when it did not start yet
+    /// (rule 6 of `ThreadParser`, in `AppServer::remove_member`). The driver starts
     /// no process of its own: when it holds the last handle of the shared
     /// process, the process stops here, and the call waits until it ended.
     async fn shutdown(&mut self) -> DriverResult<()> {
@@ -524,18 +528,16 @@ async fn check_servers(
                 .unwrap_or_else(|| "the bus MCP server did not start".into()),
         });
     }
-    let mut list = Vec::new();
+    // The pages fail closed: more than `MAX_MCP_STATUS_PAGES` pages, or a
+    // cursor that repeats, is an error, because a server on a later page
+    // would not be checked.
+    let mut pages = McpStatusPages::new();
     let mut cursor: Option<String> = None;
-    let mut complete = false;
-    for _ in 0..MAX_PAGES {
-        let mut params = protocol::mcp_server_status_list_params(thread);
-        if let Some(cursor) = &cursor {
-            params["cursor"] = json!(cursor);
-        }
+    loop {
         let result = server
             .call(
                 method::MCP_SERVER_STATUS_LIST,
-                params,
+                protocol::mcp_server_status_list_page_params(thread, cursor.as_deref()),
                 options.request_timeout,
             )
             .await?
@@ -545,23 +547,12 @@ async fn check_servers(
                     method::MCP_SERVER_STATUS_LIST
                 ))
             })?;
-        list.extend(protocol::mcp_server_statuses(&result)?);
-        match protocol::mcp_server_status_next_cursor(&result)? {
+        match pages.add_page(&result)? {
             Some(next) => cursor = Some(next),
-            None => {
-                complete = true;
-                break;
-            }
+            None => break,
         }
     }
-    // A server on a page after the limit would not be checked: fail closed.
-    if !complete {
-        return Err(DriverError::Protocol(format!(
-            "{} has more than {MAX_PAGES} pages",
-            method::MCP_SERVER_STATUS_LIST
-        )));
-    }
-    protocol::mcp_start_check(&server.started_servers(key), &list).map_err(|failure| {
+    protocol::mcp_start_check(&server.started_servers(key), pages.servers()).map_err(|failure| {
         let check = match failure {
             McpCheckFailure::BusNotConnected => StartCheck::BusConnection,
             McpCheckFailure::OtherServers(_) => StartCheck::McpIsolation,
