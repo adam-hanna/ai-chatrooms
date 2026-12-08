@@ -1,10 +1,12 @@
 #!/bin/sh
-# A fake `claude` for the tests of the Claude driver (tests/claude_driver.rs).
+# A fake `claude` for the tests of the Claude driver (tests/claude_driver.rs)
+# and for the end-to-end tests of the core with it (tests/m1_claude_e2e.rs).
 # The tests never start the real CLI. This script checks its own arguments and
 # environment, and replays the recorded lines of tests/fixtures/claude-2.1.335/.
 #
 # The test selects the behaviour with variables of the agent environment:
 #   FAKE_CLAUDE_SCENARIO   the behaviour (see README.md), default "normal"
+#   FAKE_CLAUDE_SCENARIOS  a file of scenarios, one for each start (see below)
 #   FAKE_CLAUDE_RECORD     a file: the script adds each argument list, each
 #                          stdin line and each failed check to it
 #   FAKE_CLAUDE_AUTH_JSON  the stdout of `auth status --json`
@@ -47,6 +49,38 @@ case "$1" in
 esac
 
 note "ARGS $*"
+
+# FAKE_CLAUDE_SCENARIOS: a file with one scenario on each line. Each start of
+# a stream process takes the first line as its scenario and removes it from
+# the file, so each start of a member can do something else. With no file, or
+# with no line left, FAKE_CLAUDE_SCENARIO applies. Processes can start at the
+# same time (two members of one core share the file): a lock directory
+# (`mkdir` is atomic) makes the read and the rewrite one step, and the
+# temporary file has the process ID in its name.
+take_scenario() {
+    file="$1"
+    lock="$file.lock"
+    tries=0
+    until mkdir "$lock" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 1000 ] || fail "the lock $lock is held for 10 s"
+        sleep 0.01
+    done
+    taken=""
+    if [ -s "$file" ]; then
+        taken=$(sed -n '1p' "$file")
+        sed '1d' "$file" > "$file.$$"
+        mv "$file.$$" "$file"
+    fi
+    rmdir "$lock"
+    if [ -n "$taken" ]; then
+        scenario="$taken"
+        note "SCENARIO $scenario"
+    fi
+}
+if [ -n "${FAKE_CLAUDE_SCENARIOS:-}" ]; then
+    take_scenario "$FAKE_CLAUDE_SCENARIOS"
+fi
 
 # ---------------------------------------------------------------------------
 # The arguments
