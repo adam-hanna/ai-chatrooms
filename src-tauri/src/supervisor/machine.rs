@@ -40,12 +40,17 @@
 //! - **A new driver for each start.** `Start` and `Resume` make a new driver.
 //!   When a driver exists, `DropDriver` comes first. `SetStatus` comes before
 //!   `DropDriver`, because the shutdown of a driver can take its full limit.
-//! - **One automatic restart for each exit** (PRD 8.6). The restart fails when
+//! - **One automatic restart for each exit** (PRD 8.6), and for each
+//!   `TurnRunning` from `prompt` (issue #161). The restart fails when
 //!   its call fails or the process exits again before the member is `idle`:
-//!   then `error` (`ProcessExited`). [`MAX_RESTARTS_WITHOUT_PROGRESS`]
+//!   then `error` (`ProcessExited`; `Other` for `TurnRunning`, because no
+//!   process stopped). [`MAX_RESTARTS_WITHOUT_PROGRESS`]
 //!   restarts with no progress also give `error`, so a restart loop always
 //!   ends. Progress is a delivery turn (from `Prompt`) that ends `Completed`
 //!   or `Interrupted`; a first turn and a failed turn are not progress.
+//! - **No call after `Exited`** (design 2.2). An `Exited` event, or a call
+//!   that returned `Exited`, also after its turn ended, drops the driver
+//!   before the next call.
 //! - **Events and results in any order.** The actor drains driver events while
 //!   a call is pending, so `SessionReady` can come before or after `Started`,
 //!   and `TurnStarted`, `TurnCompleted` or `Exited` can come before
@@ -54,9 +59,11 @@
 //! - **Each claimed input is finished one time.** Each input that the hub
 //!   answered with a batch gets one `FinishInputs` that succeeds: `Done` for a
 //!   turn that ended `Completed` or `Interrupted`, a counted retry for a turn
-//!   that failed or whose process exited, and a retry that is not counted for
-//!   a login error, a shutdown, or a batch that the machine cannot run. A
-//!   failed `FinishInputs` is sent again.
+//!   that failed or whose process exited after the turn began (`TurnStarted`),
+//!   and a retry that is not counted for a login error, a shutdown, an exit
+//!   before the turn began (issue #150), `TurnRunning` from `prompt` (issue
+//!   #161), or a batch that the machine cannot run. A failed `FinishInputs`
+//!   is sent again.
 //! - **No secret in a `Log` text or a `Debug` output** (design 4.2, issue
 //!   #127). They hold no message body, no agent text, no tool input and no
 //!   error text of a driver or a provider. IDs go through [`SafeId`], errors
@@ -807,6 +814,21 @@ fn effect_name(effect: &Effect) -> &'static str {
     }
 }
 
+/// The start of the error text after `TurnRunning` from `prompt` at the end
+/// of the restart bound (issue #161). The user reads it on the member card,
+/// with the hint of `Other` ("Click Retry to try again."). It names no part of
+/// the app.
+const TURN_RUNNING_TEXT: &str = "The agent stayed busy with an earlier turn";
+
+/// Why the machine restarts the driver.
+#[derive(Debug, Clone, Copy)]
+enum RestartCause {
+    /// The process exited, with this code.
+    Exit(Option<i32>),
+    /// `prompt` returned `TurnRunning` (issue #161).
+    TurnRunning,
+}
+
 fn exit_text(code: Option<i32>) -> String {
     match code {
         Some(code) => format!("the agent process exited with code {code}"),
@@ -1210,19 +1232,24 @@ impl Machine {
             }
             Err(error) => {
                 if !turn_open {
-                    // The turn ended before the call returned.
-                    if let Some(code) = exit {
-                        self.on_exit(code, out);
-                    } else {
-                        Self::log(
-                            out,
-                            format!(
-                                "prompt failed after its turn ended: {}",
-                                RedactedDriverError(&error)
-                            ),
-                        );
-                    }
-                    return;
+                    // The events of the turn came before the result of the
+                    // call, for example `TurnCompleted { Failed }` of a broken
+                    // stdin before its `Exited` (design 5.4). The inputs of
+                    // the turn are finished, but the error still tells the
+                    // state of the driver: a login error, an exit and
+                    // `TurnRunning` keep their rules, so that no call goes to
+                    // a driver that exited (design 2.2, "Calls after
+                    // `Exited`"). The drop of the driver also drops its later
+                    // `Exited` event. Another error only logs: the turn has
+                    // its result, and after a `Timeout` the actor poisons the
+                    // driver, so its `Exited` restarts it (PR #132).
+                    Self::log(
+                        out,
+                        format!(
+                            "prompt failed after its turn ended: {}",
+                            RedactedDriverError(&error)
+                        ),
+                    );
                 }
                 match error {
                     DriverError::LoginNeeded(_) => {
@@ -1235,6 +1262,8 @@ impl Machine {
                     }
                     DriverError::Exited { code } => self.on_exit(code, out),
                     _ if exit.is_some() => self.on_exit(exit.flatten(), out),
+                    DriverError::TurnRunning => self.on_turn_running(out),
+                    _ if !turn_open => {}
                     _ => self.enter_error(MemberErrorKind::Other, error.to_string(), true, out),
                 }
             }
@@ -1569,40 +1598,86 @@ impl Machine {
     }
 
     /// The process of the driver exited (design 7, PRD 8.6).
+    ///
+    /// The exit counts one attempt of the inputs of the open turn only when
+    /// the turn began (`TurnStarted`): the agent then got the input. A
+    /// prompt that the driver accepted just before its process exited never
+    /// ran, so its inputs return with no attempt counted (issue #150). The
+    /// restart bound still applies: each exit uses one automatic restart.
     fn on_exit(&mut self, code: Option<i32>, out: &mut Vec<Effect>) {
+        let began = self.turn.as_ref().is_some_and(|turn| turn.begun);
+        self.restart(RestartCause::Exit(code), began, out);
+    }
+
+    /// `prompt` returned `TurnRunning` (issue #161): the driver refused the
+    /// input because it sees a turn that the machine did not start, for
+    /// example a late turn of an earlier driver on the same vendor thread.
+    /// The input never reached the agent, so its deliveries return with no
+    /// attempt counted, also when a stray `TurnStarted` came during the call
+    /// (design 2.2: no `TurnStarted` goes out for a refused input). The
+    /// driver does not agree with the machine on the turn, so the machine
+    /// drops it and restarts, as at an exit. The machine adds no delay: a
+    /// driver that sees only a late turn waits for it first (design 2.2). The
+    /// restart bound ends a driver that always gives `TurnRunning` in `error`
+    /// (`Other`: no process stopped).
+    fn on_turn_running(&mut self, out: &mut Vec<Effect>) {
+        self.restart(RestartCause::TurnRunning, false, out);
+    }
+
+    /// Ends the open turn (one attempt counted when `count_attempt`), drops
+    /// the driver and restarts it, within the restart bound. `cause` gives
+    /// the log text, and the error kind and text at the end of the bound.
+    fn restart(&mut self, cause: RestartCause, count_attempt: bool, out: &mut Vec<Effect>) {
         self.exit_seen = None;
         self.launch = None;
         self.new_session = None;
-        self.abort_turn(StopReason::Failed, true, out);
+        self.abort_turn(StopReason::Failed, count_attempt, out);
         // `SetStatus` comes before `DropDriver` on each path: the shutdown of a
         // driver can take its full limit. `advance` and `launch` drop it.
         if self.restarting {
-            self.enter_error(
-                MemberErrorKind::ProcessExited,
-                format!(
-                    "{} before the automatic restart was complete",
-                    exit_text(code)
+            let (kind, message) = match cause {
+                RestartCause::Exit(code) => (
+                    MemberErrorKind::ProcessExited,
+                    format!(
+                        "{} before the automatic restart was complete",
+                        exit_text(code)
+                    ),
                 ),
-                false,
-                out,
-            );
+                RestartCause::TurnRunning => (
+                    MemberErrorKind::Other,
+                    format!("{TURN_RUNNING_TEXT} during an automatic restart."),
+                ),
+            };
+            self.enter_error(kind, message, false, out);
             return;
         }
         if self.restarts >= MAX_RESTARTS_WITHOUT_PROGRESS {
-            self.enter_error(
-                MemberErrorKind::ProcessExited,
-                format!(
-                    "{}; after {} automatic restarts the agent finished no message",
-                    exit_text(code),
-                    self.restarts
+            let (kind, message) = match cause {
+                RestartCause::Exit(code) => (
+                    MemberErrorKind::ProcessExited,
+                    format!(
+                        "{}; after {} automatic restarts the agent finished no message",
+                        exit_text(code),
+                        self.restarts
+                    ),
                 ),
-                false,
-                out,
-            );
+                RestartCause::TurnRunning => (
+                    MemberErrorKind::Other,
+                    format!(
+                        "{TURN_RUNNING_TEXT} after {} automatic restarts.",
+                        self.restarts
+                    ),
+                ),
+            };
+            self.enter_error(kind, message, false, out);
             return;
         }
         self.restarts += 1;
-        Self::log(out, format!("{}; one automatic restart", exit_text(code)));
+        let reason = match cause {
+            RestartCause::Exit(code) => exit_text(code),
+            RestartCause::TurnRunning => "prompt returned TurnRunning".to_owned(),
+        };
+        Self::log(out, format!("{reason}; one automatic restart"));
         if self.state != MemberState::Starting {
             self.state = MemberState::Starting;
             self.error = None;
@@ -3862,6 +3937,8 @@ mod tests {
 
     #[test]
     fn an_exit_while_a_call_is_pending_waits_for_the_result() {
+        // No `TurnStarted` came: the agent never got the input, so the exit
+        // counts no attempt (issue #150).
         for (result, turn_id) in [
             (Ok(turn("t1")), Some(turn("t1"))),
             (Err(DriverError::Exited { code: None }), None),
@@ -3877,12 +3954,479 @@ mod tests {
                     Effect::FinishInputs {
                         inputs: vec![input(1)],
                         turn: turn_id,
-                        outcome: retry(true)
+                        outcome: retry(false)
                     },
                     Effect::SetStatus(status(MemberState::Starting)),
                     Effect::DropDriver,
                     Effect::Resume(session("s0"))
                 ]
+            );
+        }
+    }
+
+    /// Issue #150: an exit counts an attempt only when the turn began.
+    #[test]
+    fn an_exit_counts_an_attempt_only_after_the_turn_began() {
+        let restart = || {
+            vec![
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0")),
+            ]
+        };
+        // The prompt returned, but the turn did not begin: no attempt.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        let mut expected = vec![Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: retry(false),
+        }];
+        expected.extend(restart());
+        assert_eq!(run(&mut m, exited()), expected);
+
+        // The driver refused the prompt with `Exited`: no attempt.
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        let mut expected = vec![Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: None,
+            outcome: retry(false),
+        }];
+        expected.extend(restart());
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Prompted(input(1), Err(DriverError::Exited { code: Some(1) }))
+            ),
+            expected
+        );
+
+        // The turn began: one attempt, also when `TurnStarted` came before
+        // the result of `prompt`.
+        for started_first in [false, true] {
+            let mut m = idle_resumed();
+            run(&mut m, Input::Claimed(input(1), Some(batch())));
+            if started_first {
+                run(&mut m, started("t1"));
+                run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+            } else {
+                run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+                run(&mut m, started("t1"));
+            }
+            let mut expected = vec![
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Failed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: retry(true),
+                },
+            ];
+            expected.extend(restart());
+            assert_eq!(run(&mut m, exited()), expected, "{started_first}");
+        }
+    }
+
+    /// A login error at the result of `prompt` wins over an exit that came
+    /// during the call, also after `TurnStarted`: the member goes to `error`
+    /// (`LoginNeeded`) with no restart, and no attempt counts (PRD 7.4). The
+    /// case of the macOS CI run 47304514515.
+    #[test]
+    fn a_login_error_at_the_result_wins_over_an_exit_during_the_call() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, started("t1"));
+        assert_eq!(run(&mut m, exited()), vec![]);
+        let effects = run(
+            &mut m,
+            Input::Prompted(input(1), Err(DriverError::LoginNeeded("x".to_owned()))),
+        );
+        assert_eq!(
+            effects[..2],
+            [
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Failed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: retry(false),
+                },
+            ]
+        );
+        assert_eq!(error_status(&effects, 2), MemberErrorKind::LoginNeeded);
+        assert_eq!(effects[3..], [Effect::DropDriver]);
+    }
+
+    /// Issue #150: a driver that always exits before the turn begins costs
+    /// no attempt, and the restart bound still ends the loop in `error`.
+    #[test]
+    fn a_driver_that_always_exits_before_the_turn_begins_ends_in_error() {
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        let mut prompts = 0;
+        loop {
+            let effects = run(&mut m, Input::Claimed(claim.clone(), Some(batch())));
+            let Some(Effect::Prompt(prompt, _)) = effects.last().cloned() else {
+                panic!("no prompt: {effects:?}");
+            };
+            prompts += 1;
+            let effects = run(
+                &mut m,
+                Input::Prompted(prompt.clone(), Err(DriverError::Exited { code: Some(1) })),
+            );
+            assert_eq!(
+                effects[0],
+                Effect::FinishInputs {
+                    inputs: vec![prompt],
+                    turn: None,
+                    outcome: retry(false),
+                },
+                "an exit before the turn counts no attempt"
+            );
+            if m.state() == MemberState::Error {
+                assert_eq!(error_status(&effects, 1), MemberErrorKind::ProcessExited);
+                break;
+            }
+            assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            claim = next;
+            assert!(
+                prompts <= MAX_RESTARTS_WITHOUT_PROGRESS,
+                "no end of the loop"
+            );
+        }
+        assert_eq!(prompts, MAX_RESTARTS_WITHOUT_PROGRESS + 1);
+    }
+
+    /// Issue #161: `TurnRunning` from `prompt` returns the inputs with no
+    /// attempt counted, drops the driver and restarts it, as an exit before
+    /// the turn began does (issue #150). No `EndTurn`: no turn began.
+    #[test]
+    fn turn_running_from_prompt_restarts_with_no_attempt() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        let effects = step(
+            &mut m,
+            Input::Prompted(input(1), Err(DriverError::TurnRunning)),
+        );
+        let logs: Vec<&Effect> = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Log(_)))
+            .collect();
+        let effects: Vec<Effect> = effects
+            .iter()
+            .filter(|effect| !matches!(effect, Effect::Log(_)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            effects,
+            vec![
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: None,
+                    outcome: retry(false),
+                },
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0")),
+            ]
+        );
+        assert!(
+            logs.iter()
+                .any(|log| matches!(log, Effect::Log(text) if text.contains("TurnRunning"))),
+            "{logs:?}"
+        );
+        // The restart completes, and the member claims again.
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        assert!(
+            matches!(effects.last(), Some(Effect::Claim(_))),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
+    /// Issue #161: an exit that came while the `prompt` call was pending wins
+    /// over `TurnRunning`: the rule of the exit applies (no attempt, because
+    /// no turn began).
+    #[test]
+    fn an_exit_during_the_call_wins_over_turn_running() {
+        let mut m = idle_resumed();
+        let effects = run(&mut m, Input::Claimed(input(1), Some(batch())));
+        assert!(matches!(effects.last(), Some(Effect::Prompt(id, _)) if *id == input(1)));
+        assert_eq!(run(&mut m, exited()), vec![]);
+        let effects = step(
+            &mut m,
+            Input::Prompted(input(1), Err(DriverError::TurnRunning)),
+        );
+        // The log names the exit, not `TurnRunning`.
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Log(text) if text.contains("TurnRunning"))),
+            "{effects:?}"
+        );
+        let effects: Vec<Effect> = effects
+            .into_iter()
+            .filter(|effect| !matches!(effect, Effect::Log(_)))
+            .collect();
+        assert_eq!(
+            effects,
+            vec![
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: None,
+                    outcome: retry(false),
+                },
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0")),
+            ]
+        );
+    }
+
+    /// Issue #161: a driver that always gives `TurnRunning` cannot loop for
+    /// ever. Each `TurnRunning` uses one automatic restart, so the member goes
+    /// to `error` after `MAX_RESTARTS_WITHOUT_PROGRESS` restarts, and no
+    /// attempt counts. The kind is `Other`: no process stopped.
+    #[test]
+    fn a_driver_that_always_gives_turn_running_ends_in_error() {
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        let mut prompts = 0;
+        loop {
+            let effects = run(&mut m, Input::Claimed(claim.clone(), Some(batch())));
+            let Some(Effect::Prompt(prompt, _)) = effects.last().cloned() else {
+                panic!("no prompt: {effects:?}");
+            };
+            prompts += 1;
+            let effects = run(
+                &mut m,
+                Input::Prompted(prompt.clone(), Err(DriverError::TurnRunning)),
+            );
+            assert_eq!(
+                effects[0],
+                Effect::FinishInputs {
+                    inputs: vec![prompt],
+                    turn: None,
+                    outcome: retry(false),
+                },
+                "TurnRunning counts no attempt"
+            );
+            if m.state() == MemberState::Error {
+                assert_eq!(error_status(&effects, 1), MemberErrorKind::Other);
+                assert!(
+                    m.status()
+                        .error
+                        .is_some_and(|error| error.message.contains(TURN_RUNNING_TEXT))
+                );
+                break;
+            }
+            assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            claim = next;
+            assert!(
+                prompts <= MAX_RESTARTS_WITHOUT_PROGRESS,
+                "no end of the loop"
+            );
+        }
+        assert_eq!(prompts, MAX_RESTARTS_WITHOUT_PROGRESS + 1);
+    }
+
+    /// Issue #161: `TurnRunning` from `PromptFirstTurn` restarts like the
+    /// first exit. When it comes while an automatic restart runs, the member
+    /// goes to `error` (`Other`), as a second exit gives `error`.
+    #[test]
+    fn turn_running_from_the_first_turn_restarts_and_then_gives_error() {
+        let mut m = Machine::new(None, counter());
+        assert_eq!(run(&mut m, Input::Begin), vec![Effect::Start]);
+        run(&mut m, ready("s1"));
+        let effects = run(&mut m, Input::Started(Ok(session("s1"))));
+        let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+            panic!("no first turn: {effects:?}");
+        };
+        // No `FinishInputs`: a first turn has no deliveries. The state is
+        // already `starting`, so no `SetStatus`.
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Prompted(first, Err(DriverError::TurnRunning))
+            ),
+            vec![Effect::DropDriver, Effect::Start]
+        );
+        assert_eq!(m.state(), MemberState::Starting);
+        // The automatic restart runs until `idle`. A second `TurnRunning` in
+        // it gives `error`.
+        run(&mut m, ready("s2"));
+        let effects = run(&mut m, Input::Started(Ok(session("s2"))));
+        let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+            panic!("no first turn: {effects:?}");
+        };
+        let effects = run(
+            &mut m,
+            Input::Prompted(first, Err(DriverError::TurnRunning)),
+        );
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::Other);
+        assert_eq!(effects[1..], [Effect::DropDriver]);
+        let message = m
+            .status()
+            .error
+            .map(|error| error.message)
+            .unwrap_or_default();
+        assert!(message.starts_with(TURN_RUNNING_TEXT), "{message}");
+        assert!(message.contains("during an automatic restart"), "{message}");
+    }
+
+    /// Issue #161: a stray `TurnStarted` during the call does not make
+    /// `TurnRunning` count an attempt. A driver sends no `TurnStarted` for an
+    /// input that it refuses (design 2.2), so the event is not of this input.
+    /// The turn that the event began ends `Failed`.
+    #[test]
+    fn turn_running_after_a_stray_turn_started_counts_no_attempt() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, started("t9"));
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Prompted(input(1), Err(DriverError::TurnRunning))
+            ),
+            vec![
+                Effect::EndTurn {
+                    turn: turn("t9"),
+                    stop: StopReason::Failed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t9")),
+                    outcome: retry(false),
+                },
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0")),
+            ]
+        );
+    }
+
+    /// The case of the PR #163 review: at a broken stdin the reader of the
+    /// driver sends `TurnCompleted { Failed }`, then `Exited`, and the result
+    /// `Err(Exited)` of `prompt` can come between them. The machine then
+    /// restarts at the result: no `Claim` and no `Prompt` go to the driver
+    /// that exited (design 2.2, "Calls after `Exited`"). The actor drops the
+    /// event channel of that driver with `DropDriver`, so the later `Exited`
+    /// does not reach the machine.
+    #[test]
+    fn an_exited_prompt_after_its_turn_failed_restarts_with_no_call() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        assert_eq!(
+            run(&mut m, started("t1")),
+            vec![Effect::BeginTurn {
+                turn: turn("t1"),
+                input: input(1),
+            }]
+        );
+        let effects = run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Claim(_) | Effect::Prompt(..))),
+            "a call is pending: {effects:?}"
+        );
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Prompted(input(1), Err(DriverError::Exited { code: None }))
+            ),
+            vec![
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0")),
+            ]
+        );
+        // The restart completes, and only then the member claims again.
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        assert!(
+            matches!(effects.last(), Some(Effect::Claim(_))),
+            "{effects:?}"
+        );
+    }
+
+    /// After the turn ended, a login error and `TurnRunning` from `prompt`
+    /// keep their rules too, so no call goes to the same driver. Another
+    /// error only logs: the turn has its result, and the member claims again
+    /// on the same driver (a `Timeout` gets its restart from the `Exited` of
+    /// the poisoned driver, PR #132). No attempt counts again: the turn
+    /// finished its inputs.
+    #[test]
+    fn a_prompt_error_after_its_turn_ended_keeps_its_rule() {
+        let cases: [(DriverError, MemberState, Option<MemberErrorKind>, bool); 4] = [
+            (
+                DriverError::LoginNeeded("x".to_owned()),
+                MemberState::Error,
+                Some(MemberErrorKind::LoginNeeded),
+                true,
+            ),
+            (DriverError::TurnRunning, MemberState::Starting, None, true),
+            (
+                DriverError::Protocol("x".to_owned()),
+                MemberState::Idle,
+                None,
+                false,
+            ),
+            (
+                DriverError::Timeout(std::time::Duration::from_secs(30)),
+                MemberState::Idle,
+                None,
+                false,
+            ),
+        ];
+        for (error, state, kind, drop) in cases {
+            let name = driver_error_name(&error);
+            let mut m = idle_resumed();
+            run(&mut m, Input::Claimed(input(1), Some(batch())));
+            run(&mut m, started("t1"));
+            run(
+                &mut m,
+                completed("t1", StopReason::Completed, vec![input(1)]),
+            );
+            let effects = run(&mut m, Input::Prompted(input(1), Err(error)));
+            assert_eq!(m.state(), state, "{name}: {effects:?}");
+            assert_eq!(m.status().error.map(|error| error.kind), kind, "{name}");
+            assert!(
+                !effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FinishInputs { .. } | Effect::Prompt(..)
+                )),
+                "{name}: {effects:?}"
+            );
+            assert_eq!(
+                effects.contains(&Effect::DropDriver),
+                drop,
+                "{name}: {effects:?}"
+            );
+            // The member claims again only on a driver that it keeps.
+            assert_eq!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Claim(_))),
+                !drop,
+                "{name}: {effects:?}"
             );
         }
     }
@@ -4366,6 +4910,9 @@ mod tests {
                                     input,
                                     Err(DriverError::Exited { code: None }),
                                 ));
+                            } else if choice % 8 == 2 {
+                                // Issue #161: the driver refuses the input.
+                                inputs.push(Input::Prompted(input, Err(DriverError::TurnRunning)));
                             } else {
                                 let turn_id = turn(&format!("t{counter}"));
                                 cli_turn = Some((input.clone(), turn_id.clone()));
@@ -4418,6 +4965,17 @@ mod tests {
             }
         }
 
+        /// Issue #161: a driver that always gives `TurnRunning`, with and
+        /// without a session row (first turns, then delivery turns).
+        #[test]
+        fn a_driver_that_always_gives_turn_running_ends_in_error() {
+            for with_session in [false, true] {
+                let (launches, ended) = run_choices(with_session, 2, &[2]);
+                assert!(ended, "{with_session}");
+                assert!(launches < 40, "{with_session}: {launches}");
+            }
+        }
+
         #[test]
         fn a_driver_that_always_exits_at_rest_ends_in_error() {
             let (launches, ended) = run_choices(true, 2, &[3, 2, 2, 2, 2, 0]);
@@ -4445,6 +5003,9 @@ mod tests {
         enum Cause {
             Completed(StopReason),
             Exited,
+            /// `Prompted(_, Err(Exited))`: the driver refused the prompt
+            /// because its process exited.
+            PromptExited,
             CallResult,
             LoginEvent,
             Claimed,
@@ -4486,6 +5047,24 @@ mod tests {
             must_fail: Vec<Effect>,
             stopped: bool,
             counter: u32,
+            /// An `Exited` came while a `prompt` call was pending. The machine
+            /// handles that exit at the result of the call.
+            exit_in_prompt: bool,
+            /// The machine handles an exit in this step, so the rule of issue
+            /// #150 applies to its `FinishInputs`.
+            exit_step: bool,
+            /// The result of a `prompt` call is `LoginNeeded`. A login error
+            /// counts no attempt (PRD 7.4), also when the process exited
+            /// during the call: the machine then goes to `error` for the
+            /// login, not to a restart.
+            login_step: bool,
+            /// The result of a `prompt` call is `TurnRunning` and no exit came
+            /// during the call (issue #161): no attempt, and a restart.
+            turn_running_step: bool,
+            /// The machine read `Exited` of the driver, or a call of the
+            /// driver returned `Exited`. Design 2.2, "Calls after `Exited`":
+            /// no call goes to that driver; only a new `Start` or `Resume`.
+            driver_exited: bool,
         }
 
         impl World {
@@ -4513,6 +5092,11 @@ mod tests {
                     failable: Vec::new(),
                     stopped: false,
                     counter: 0,
+                    exit_in_prompt: false,
+                    login_step: false,
+                    exit_step: false,
+                    turn_running_step: false,
+                    driver_exited: false,
                 }
             }
 
@@ -4527,6 +5111,7 @@ mod tests {
                         Cause::Completed(*stop)
                     }
                     Input::Driver(DriverEvent::Exited { .. }) => Cause::Exited,
+                    Input::Prompted(_, Err(DriverError::Exited { .. })) => Cause::PromptExited,
                     Input::Driver(DriverEvent::Error {
                         kind: ErrorKind::LoginNeeded,
                         ..
@@ -4565,6 +5150,42 @@ mod tests {
                     (Input::Prompted(id, _), Some(Pending::Prompt(pending))) => id == pending,
                     _ => false,
                 };
+                // Issue #150: the machine handles an exit at an `Exited` event,
+                // at `Prompted(Err(Exited))`, and at the result of a `prompt`
+                // call during which an `Exited` came.
+                self.exit_step = match &input {
+                    Input::Driver(DriverEvent::Exited { .. }) => {
+                        if matches!(self.pending, Some(Pending::Prompt(_))) {
+                            self.exit_in_prompt = true;
+                        }
+                        true
+                    }
+                    Input::Prompted(_, Err(DriverError::LoginNeeded(_))) if ends_call => {
+                        self.exit_in_prompt = false;
+                        false
+                    }
+                    Input::Prompted(..) if ends_call => {
+                        std::mem::take(&mut self.exit_in_prompt) || cause == Cause::PromptExited
+                    }
+                    Input::Prompted(..) => cause == Cause::PromptExited,
+                    _ => false,
+                };
+                self.login_step = ends_call
+                    && matches!(input, Input::Prompted(_, Err(DriverError::LoginNeeded(_))));
+                self.turn_running_step = ends_call
+                    && !self.exit_step
+                    && matches!(input, Input::Prompted(_, Err(DriverError::TurnRunning)));
+                if (ends_call
+                    && matches!(
+                        input,
+                        Input::Started(Err(DriverError::Exited { .. }))
+                            | Input::Resumed(Err(DriverError::Exited { .. }))
+                            | Input::Prompted(_, Err(DriverError::Exited { .. }))
+                    ))
+                    || cause == Cause::Exited
+                {
+                    self.driver_exited = true;
+                }
                 if ends_call && !self.stopped {
                     self.pending = None;
                     match &input {
@@ -4629,8 +5250,15 @@ mod tests {
                         self.pending
                     );
                 }
+                if matches!(effect, Effect::PromptFirstTurn(_) | Effect::Prompt(..)) {
+                    assert!(
+                        !self.driver_exited,
+                        "{effect:?} on a driver that exited (design 2.2)"
+                    );
+                }
                 match effect {
                     Effect::Start | Effect::Resume(_) => {
+                        self.driver_exited = false;
                         assert!(!self.driver_live, "{effect:?} with a live driver");
                         if let Effect::Resume(id) = effect {
                             assert_eq!(Some(id), self.store_session.as_ref());
@@ -4658,6 +5286,7 @@ mod tests {
                             assert!(self.prompted.insert(id.clone()));
                         }
                         self.pending = Some(Pending::Prompt(id.clone()));
+                        self.exit_in_prompt = false;
                     }
                     Effect::Claim(id) => {
                         assert!(
@@ -4667,9 +5296,41 @@ mod tests {
                         self.claims.push(id.clone());
                     }
                     Effect::FinishInputs {
-                        inputs, outcome, ..
+                        inputs,
+                        outcome,
+                        turn,
                     } => {
                         assert!(!inputs.is_empty());
+                        // Issue #150: at an exit, an attempt counts only
+                        // when the turn began.
+                        let began = turn.as_ref().is_some_and(|turn| self.begun.contains(turn));
+                        if self.login_step {
+                            assert_eq!(
+                                *outcome,
+                                InputOutcome::Retry {
+                                    count_attempt: false
+                                },
+                                "a login error counts no attempt"
+                            );
+                        }
+                        if self.exit_step {
+                            assert_eq!(
+                                *outcome,
+                                InputOutcome::Retry {
+                                    count_attempt: began
+                                },
+                                "an exit counts an attempt only after TurnStarted"
+                            );
+                        }
+                        if self.turn_running_step {
+                            assert_eq!(
+                                *outcome,
+                                InputOutcome::Retry {
+                                    count_attempt: false
+                                },
+                                "TurnRunning from prompt counts no attempt"
+                            );
+                        }
                         for id in inputs {
                             let n = self.finished.entry(id.clone()).or_default();
                             *n += 1;
@@ -4697,6 +5358,7 @@ mod tests {
                                             cause,
                                             Cause::Completed(StopReason::Failed)
                                                 | Cause::Exited
+                                                | Cause::PromptExited
                                                 | Cause::CallResult
                                         ),
                                         "a counted retry from {cause:?}"
@@ -4712,6 +5374,8 @@ mod tests {
                                                 | Cause::LoginEvent
                                                 | Cause::CallResult
                                                 | Cause::Claimed
+                                                | Cause::Exited
+                                                | Cause::PromptExited
                                         ),
                                         "a retry with no count from {cause:?}"
                                     );
@@ -5046,7 +5710,7 @@ mod tests {
             }
 
             fn call_err(&mut self, choice: u8) {
-                let error = match choice % 6 {
+                let error = match choice % 7 {
                     0 => DriverError::LoginNeeded("x".to_owned()),
                     1 => DriverError::Exited { code: None },
                     2 => DriverError::Protocol("x".to_owned()),
@@ -5055,9 +5719,27 @@ mod tests {
                         message: "x".to_owned(),
                     },
                     4 => DriverError::UnknownSession("x".to_owned()),
+                    5 => DriverError::TurnRunning,
                     _ => DriverError::Timeout(std::time::Duration::from_secs(1)),
                 };
                 if matches!(error, DriverError::Exited { .. }) {
+                    if let Some(Pending::Prompt(input)) = self.pending.clone()
+                        && choice & 0x10 != 0
+                    {
+                        // A broken stdin (design 5.4, the PR #163 review): the
+                        // turn began and failed, and the result of the call
+                        // comes before the `Exited` event.
+                        let turn_id = turn(&self.next("t"));
+                        self.cli_turn = None;
+                        self.give(Input::Driver(DriverEvent::TurnStarted {
+                            turn_id: turn_id.clone(),
+                        }));
+                        self.give(Input::Driver(DriverEvent::TurnCompleted {
+                            turn_id,
+                            stop: StopReason::Failed,
+                            inputs: vec![input],
+                        }));
+                    }
                     self.queue.push_back(DriverEvent::Exited { code: None });
                 }
                 match self.pending.clone() {
@@ -5085,6 +5767,27 @@ mod tests {
                 };
                 self.give(stray);
             }
+        }
+
+        /// The case of the macOS CI run 47304514515: `TurnStarted`, then
+        /// `Exited` while `prompt` is pending, then `Prompted(Err(LoginNeeded))`.
+        /// The login error wins, and counts no attempt (PRD 7.4).
+        #[test]
+        fn a_login_error_at_the_result_wins_over_an_exit_during_the_call() {
+            let mut world = World::new(true);
+            world.give(Input::Begin);
+            for (action, choice) in [
+                (166, 110),
+                (64, 0),
+                (56, 28),
+                (49, 218),
+                (133, 0),
+                (24, 132),
+            ] {
+                world.act(action, choice);
+            }
+            world.finish();
+            assert_eq!(world.m.state(), MemberState::Stopped);
         }
 
         proptest! {

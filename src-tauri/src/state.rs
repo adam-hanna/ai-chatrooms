@@ -7,31 +7,65 @@
 //! An event that the core sends before the UI listens is lost. Thus the UI first
 //! listens to the events and then calls a command for the current state.
 //!
-//! Later startup work, for example the reset of deliveries left `in_turn`
-//! (PRD 5), goes into [`Core::start`]. Each step that waits for something outside
-//! the core, such as a child process, must have its own time limit. Commands wait
-//! until the startup ends, so a step that never ends blocks the UI. A panic in the
-//! startup task is reported as a startup failure (see [`run_guarded`]).
+//! [`Core::start_with`] does the startup and the recovery of
+//! `docs/design.md`, section 4.4, and [`Core::shutdown`] stops the agents and
+//! the actors. Each step that waits for something outside the core, such as a
+//! child process, has its own time limit. Commands wait until the startup
+//! ends, so a step that never ends blocks the UI. A panic in the startup task
+//! is reported as a startup failure (see [`run_guarded`]).
+//!
+//! This file is the only place outside `drivers/` that names the factories
+//! of the two providers ([`start`]).
 
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::bus_mcp::BusServer;
 use crate::cli_env::{ProviderOptions, ProviderService};
 use crate::commands::AppInfo;
 use crate::data_dir::{self, Build};
+use crate::drivers::DriverFactory;
 use crate::error::{Error, Result};
 use crate::events::{self, EventSink, TauriSink};
-use crate::hub::HubHandle;
-use crate::process::ProcessManager;
+use crate::hub::{HubHandle, SupervisorLink, spawn_hub};
+use crate::instance::{self, Claim, InstanceError, InstanceLock};
+use crate::model::MemberId;
+use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
-use crate::supervisor::{SupervisorHandle, supervisor_channel};
+use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
+use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
+
+/// The limit of [`Core::shutdown`] (`docs/design.md`, section 4.4).
+pub const CORE_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+/// The time of the shutdown that the steps after the supervisor keep: the
+/// stop of the bus, of the hub and of the store.
+const SHUTDOWN_RESERVE: Duration = Duration::from_millis(500);
+
+/// The time of the shutdown that the close of the store keeps: the wait for
+/// the tasks of the core ends this early.
+const STORE_RESERVE: Duration = Duration::from_millis(200);
+
+/// The limit of the wait for the startup scan of the supervisor manager.
+const SUPERVISOR_SCAN_LIMIT: Duration = Duration::from_secs(10);
+
+/// The name of the scratch root in the data directory. Each member gets one
+/// directory in it (`DriverContext.scratch_dir`).
+pub const SCRATCH_DIR: &str = "scratch";
+
+/// The file that marks a scratch root that the app made. The startup empties
+/// a scratch root only when it holds this file: the data directory can be
+/// any folder (`AICHATROOMS_DATA_DIR`), and the app never deletes a folder
+/// that it did not make.
+pub const SCRATCH_MARKER: &str = ".aichatrooms-scratch";
 
 /// The running core: the composition root (`docs/design.md`, section 4.4).
 /// Commands reach each part through its accessor.
@@ -51,6 +85,12 @@ pub struct Core {
     stop: tokio::sync::Mutex<StopState>,
     /// Gives a token while the core runs.
     weak: WeakCoreToken,
+    /// `true` when [`Core::shutdown`] is done. The lock makes a second call
+    /// wait for the first one.
+    shut_down: tokio::sync::Mutex<bool>,
+    /// The single-instance lock of the data directory (`instance.rs`).
+    /// `shutdown` and `abort` release it, as the end of the process does.
+    instance: std::sync::Mutex<Option<InstanceLock>>,
 }
 
 /// The work that `Core::abort` has not done yet.
@@ -196,48 +236,287 @@ impl fmt::Debug for Core {
     }
 }
 
+/// How the core starts and records its child processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessMode {
+    /// The app: a watchdog process (this binary with `--watchdog`) and the
+    /// exit hooks (`docs/design.md`, section 4.5).
+    Watchdog { app_executable: PathBuf },
+    /// Tests: no watchdog and no exit hooks. A test binary cannot run as the
+    /// watchdog, and the hooks are global to the process.
+    NoWatchdog,
+}
+
+/// What [`Core::start_with`] needs. The app uses [`start`]; a test gives
+/// fake providers.
+#[non_exhaustive]
+pub struct CoreConfig {
+    /// The product name and the version of the app.
+    pub name: String,
+    pub version: String,
+    /// The data directory: an absolute path. It holds the database and the
+    /// scratch root.
+    pub data_dir: PathBuf,
+    /// The driver factories, one for each provider.
+    pub factories: Vec<Arc<dyn DriverFactory>>,
+    /// Make one sink for each core (a `TauriSink` starts one thread).
+    pub events: Arc<dyn EventSink>,
+    /// The source of the agent environment (`docs/design.md`, section 6).
+    pub providers: ProviderOptions,
+    pub processes: ProcessMode,
+    pub supervisor: SupervisorOptions,
+    /// The single-instance lock that the caller already holds. `None`:
+    /// `start_with` takes it.
+    pub instance_lock: Option<InstanceLock>,
+}
+
+impl fmt::Debug for CoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreConfig")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("data_dir", &self.data_dir)
+            .field("factories", &self.factories.len())
+            .field("processes", &self.processes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CoreConfig {
+    /// A configuration with no watchdog and the default supervisor options.
+    pub fn new(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        data_dir: impl Into<PathBuf>,
+        factories: Vec<Arc<dyn DriverFactory>>,
+        events: Arc<dyn EventSink>,
+        providers: ProviderOptions,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+            data_dir: data_dir.into(),
+            factories,
+            events,
+            providers,
+            processes: ProcessMode::NoWatchdog,
+            supervisor: SupervisorOptions::default(),
+            instance_lock: None,
+        }
+    }
+
+    /// The single-instance lock of the data directory, taken by the caller
+    /// (the app takes it first, to answer a second start).
+    #[must_use]
+    pub fn with_instance_lock(mut self, lock: InstanceLock) -> Self {
+        self.instance_lock = Some(lock);
+        self
+    }
+
+    /// Starts the watchdog and installs the exit hooks.
+    #[must_use]
+    pub fn with_watchdog(mut self, app_executable: PathBuf) -> Self {
+        self.processes = ProcessMode::Watchdog { app_executable };
+        self
+    }
+
+    /// The clock and the limits of the supervisor.
+    #[must_use]
+    pub fn with_supervisor(mut self, options: SupervisorOptions) -> Self {
+        self.supervisor = options;
+        self
+    }
+}
+
 impl Core {
-    /// Opens the database in `data_dir` and runs the migrations.
+    /// Starts the core: the steps 1 to 9 of `docs/design.md`, section 4.4.
+    /// The caller sends `core://ready` (step 10) when this returns.
     ///
-    /// `name` and `version` are the product name and the version of the app.
+    /// 0. Take the single-instance lock of the data directory, or fail: one
+    ///    copy of the app for each data directory (`instance.rs`).
+    /// 1. Open the store and run the migrations.
+    /// 2. `ProcessManager::start` (or a manager with no watchdog), `sweep`,
+    ///    then `install_exit_hooks`: the children of an earlier core die
+    ///    before any agent starts.
+    /// 3. `HubWriter::recover` and `SupervisorStore::close_open_turns`. Then
+    ///    the scratch root is made again, empty, with mode 0700.
+    /// 4. and 5. `ProviderService::start_with`: the agent environment and the
+    ///    status of each provider. A provider that is not usable only sets its
+    ///    status.
+    /// 6. `supervisor_channel`, then `spawn_hub` with the link.
+    /// 7. `BusServer::start`, then the supervisor manager.
+    /// 8. and 9. The manager starts one actor for each agent of each running
+    ///    room. This function returns after the startup scan of the manager.
     ///
-    /// Wave 0 (#56): the core has the store and the provider service with no
-    /// factory. The hub and the supervisor handles are not connected, so each
-    /// call to them returns "stopped". Issue #74 writes the ten startup steps
-    /// of `docs/design.md`, section 4.4, and `Core::start_with`.
-    ///
-    /// `providers` says where the environment of the agents comes from: the
-    /// entry point of the app (`setup` in `lib.rs`) gives the login shell, a
-    /// test gives a probe result.
+    /// A step that fails stops the startup. The steps before it are undone
+    /// as far as they started something: the hub stops and the store closes.
     ///
     /// # Errors
     ///
-    /// Returns an error when the store does not open.
-    pub async fn start(
-        name: String,
-        version: String,
-        data_dir: &Path,
-        events: Arc<dyn EventSink>,
-        providers: ProviderOptions,
-    ) -> Result<Self> {
+    /// Returns an error when a step fails.
+    pub async fn start_with(config: CoreConfig) -> Result<Self> {
+        let CoreConfig {
+            name,
+            version,
+            data_dir,
+            factories,
+            events,
+            providers,
+            processes,
+            supervisor,
+            instance_lock,
+        } = config;
+        // An app that Finder starts runs in `/`: each path is absolute.
+        if !data_dir.is_absolute() {
+            return Err(Error::Startup(format!(
+                "the data directory {} is not an absolute path",
+                data_dir.display()
+            )));
+        }
+
+        // 0. One copy of the app for each data directory, before the store
+        // opens and before the sweep (issue #78).
+        let lock = match instance_lock {
+            Some(lock) => lock,
+            None => InstanceLock::acquire(&data_dir)
+                .map_err(|error| instance_error(&data_dir, &error))?,
+        };
+
+        // 1. The store.
         let path = data_dir.join(DATABASE_FILE);
         tracing::info!(database = %path.display(), "opening the store");
         let store = Store::open(&path).await?;
-        let providers =
-            ProviderService::start_with(Vec::new(), store.clone(), Arc::clone(&events), providers)
-                .await;
-        // Handles with no task behind them: each call returns "stopped".
-        let (hub, _) = HubHandle::channel(1);
-        let (supervisors, _) = supervisor_channel();
-        Ok(Self::from_parts(CoreParts::new(
+        match Self::start_parts(
             name,
             version,
+            &data_dir,
+            store.clone(),
+            factories,
+            events,
+            providers,
+            processes,
+            supervisor,
+        )
+        .await
+        {
+            Ok(core) => {
+                *core
+                    .instance
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+                Ok(core)
+            }
+            Err(error) => {
+                store.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// The steps 2 to 9 of [`Core::start_with`].
+    #[allow(clippy::too_many_arguments)]
+    async fn start_parts(
+        name: String,
+        version: String,
+        data_dir: &Path,
+        store: Store,
+        factories: Vec<Arc<dyn DriverFactory>>,
+        events: Arc<dyn EventSink>,
+        providers: ProviderOptions,
+        processes: ProcessMode,
+        supervisor: SupervisorOptions,
+    ) -> Result<Self> {
+        // 2. The process manager and the sweep, before any agent starts.
+        let manager = match &processes {
+            ProcessMode::Watchdog { app_executable } => {
+                match ProcessManager::start(store.process_log(), app_executable).await {
+                    Ok(manager) => manager,
+                    Err(error) => {
+                        // The error holds the path of the app, which can name
+                        // the account: the UI gets a fixed text.
+                        tracing::error!(%error, "the watchdog did not start");
+                        return Err(Error::Startup(
+                            "the watchdog process did not start; the log has the reason".to_owned(),
+                        ));
+                    }
+                }
+            }
+            ProcessMode::NoWatchdog => ProcessManager::without_watchdog(store.process_log()),
+        };
+        let report = manager.sweep().await;
+        tracing::info!(?report, "the startup sweep is done");
+        if matches!(processes, ProcessMode::Watchdog { .. }) {
+            // After any other code that sets a panic hook (Tauri sets none).
+            manager.install_exit_hooks();
+        }
+
+        // 3. Recovery. No actor runs at this time.
+        let mut writer = store.take_hub_writer()?;
+        let recovery = writer.recover().await?;
+        let interrupted = store.supervisor().close_open_turns().await?;
+        tracing::info!(
+            reset_to_pending = recovery.reset_to_pending,
+            failed = recovery.failed,
+            interrupted_turns = interrupted,
+            "recovery is done"
+        );
+        let scratch_root = data_dir.join(SCRATCH_DIR);
+        prepare_scratch_root(&scratch_root).await?;
+
+        // 4. and 5. The agent environment and the provider statuses.
+        let providers =
+            ProviderService::start_with(factories, store.clone(), Arc::clone(&events), providers)
+                .await;
+
+        // 6. The channel of the supervisor first, so that the hub gets its
+        // link before the manager runs.
+        let (supervisors, supervisor_rx) = supervisor_channel();
+        let link: Arc<dyn SupervisorLink> = Arc::new(supervisors.clone());
+        let (hub, hub_task) = spawn_hub(writer, store.clone(), link, Arc::clone(&events));
+
+        // 7. The bus, then the supervisor manager with the bus.
+        let bus = match BusServer::start(hub.clone(), store.clone()).await {
+            Ok(bus) => bus,
+            Err(error) => {
+                hub.shutdown().await;
+                let _ = hub_task.await;
+                return Err(error.into());
+            }
+        };
+        tracing::info!(port = bus.port(), "the bus listens on loopback");
+        let parts = CoreParts::new(
+            name,
+            version,
+            store.clone(),
+            hub.clone(),
+            supervisors.clone(),
+            Arc::clone(&providers),
+            Arc::clone(&events),
+        )
+        .with_bus(Arc::clone(&bus))
+        .with_processes(Arc::clone(&manager))
+        .with_task(hub_task);
+        let deps = SupervisorDeps {
             store,
             hub,
-            supervisors,
             providers,
+            bus,
+            spawner: Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
             events,
-        )))
+            scratch_root,
+            core_token: parts.token(),
+        };
+        let manager_task = spawn_supervisor_with(supervisor_rx, deps, supervisor);
+        let core = Self::from_parts(parts.with_task(manager_task));
+
+        // 8. and 9. The manager reads the rooms and starts the actors before
+        // it handles its first command. The answer to one command thus means
+        // that each actor runs (`core://ready` after the actors, step 10).
+        if let Err(error) = wait_for_scan(&core.supervisors).await {
+            core.shutdown().await;
+            return Err(error);
+        }
+        Ok(core)
     }
 
     /// Builds a core from its parts. Tests of the commands use it.
@@ -258,6 +537,109 @@ impl Core {
                 own: Some(parts.token),
                 liveness: Some(parts.liveness),
             }),
+            shut_down: tokio::sync::Mutex::new(false),
+            instance: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Stops the core on a normal quit (`docs/design.md`, section 4.4), in
+    /// at most [`CORE_SHUTDOWN_LIMIT`] in total. It does not wait for a turn.
+    ///
+    /// 1. The supervisor: each actor returns its `in_turn` deliveries to
+    ///    `pending` with no attempt counted, shuts its driver down, and ends
+    ///    (at most `Limits::shutdown`, 4.5 s).
+    /// 2. `ProcessManager::stop_all` for each child that is still alive.
+    /// 3. The bus stops, the hub handles its queue and stops, and the store
+    ///    closes (SQLite merges the WAL file).
+    ///
+    /// A step that does not end in the time that is left is given up, and the
+    /// next step runs. It is safe to call two times: the second call returns
+    /// when the first one is done.
+    pub async fn shutdown(&self) {
+        let mut done = self.shut_down.lock().await;
+        if *done {
+            return;
+        }
+        let deadline = Instant::now() + CORE_SHUTDOWN_LIMIT;
+        let reserve = deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline);
+        tracing::info!("the core stops");
+
+        // 1. The supervisor and its actors.
+        if tokio::time::timeout_at(reserve, self.supervisors.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the supervisor did not stop in time");
+        }
+
+        // 2. Each child that is still alive.
+        if let Some(processes) = &self.processes {
+            let left = reserve.saturating_duration_since(Instant::now());
+            let grace = QUIT_GRACE.min(left);
+            if tokio::time::timeout_at(reserve, processes.stop_all(grace))
+                .await
+                .is_err()
+            {
+                tracing::warn!("the child processes did not stop in time");
+            }
+        }
+
+        // 3. The bus, the hub and the store.
+        let tasks_end = deadline.checked_sub(STORE_RESERVE).unwrap_or(deadline);
+        if let Some(bus) = &self.bus
+            && tokio::time::timeout_at(tasks_end, bus.stop())
+                .await
+                .is_err()
+        {
+            tracing::warn!("the bus server did not stop in time");
+        }
+        if tokio::time::timeout_at(tasks_end, self.hub.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the hub did not stop in time");
+        }
+        {
+            // The hub task and the manager task end now. A task that ended
+            // leaves the list, so that `abort` does not wait for it again.
+            // The wait ends before the deadline: the store keeps its time.
+            let mut stop = self.stop.lock().await;
+            let mut index = 0;
+            while index < stop.tasks.len() {
+                if tokio::time::timeout_at(tasks_end, &mut stop.tasks[index])
+                    .await
+                    .is_ok()
+                {
+                    drop(stop.tasks.remove(index));
+                } else {
+                    tracing::warn!("a task of the core did not end in time; it is aborted");
+                    stop.tasks[index].abort();
+                    index += 1;
+                }
+            }
+        }
+        if tokio::time::timeout_at(deadline, self.store.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the store did not close in time");
+        } else {
+            tracing::info!("the store is closed");
+        }
+        self.release_instance();
+        *done = true;
+    }
+
+    /// Releases the single-instance lock: a new core can start on the data
+    /// directory.
+    fn release_instance(&self) {
+        let lock = self
+            .instance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(lock) = lock {
+            tracing::info!(lock = %shown_path(lock.path()), "the data directory is free");
         }
     }
 
@@ -333,6 +715,8 @@ impl Core {
         if let Some(bus) = &self.bus {
             bus.stop().await;
         }
+        // As after a real kill: the lock ends with the process.
+        self.release_instance();
     }
 
     /// Returns the facts about the app that the UI shows.
@@ -485,53 +869,122 @@ where
     }
 }
 
-/// Starts the core in the data directory of `crate::data_dir`.
+/// Starts the core of the app in the data directory of `crate::data_dir`,
+/// with the factories of the two providers and the watchdog.
 ///
 /// Call it once, from a background task (see [`run_guarded`]). The app must
-/// manage a [`CoreState`].
+/// manage a [`CoreState`]. `providers` comes from the entry point of the app
+/// (`setup` in `lib.rs`): the login shell of the user.
 pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // Read the variable here, once. Never log the environment.
     let override_value = std::env::var_os(data_dir::DATA_DIR_VAR);
     let resolved = data_dir::resolve(override_value, Build::CURRENT, || {
         Ok(app.path().app_data_dir()?)
     });
-    match resolved {
+    let dir = match resolved {
         Ok((dir, source)) => {
             tracing::info!(data_dir = %dir.display(), ?source, "data directory");
-            start_in(app, &dir, providers).await;
+            dir
         }
-        Err(error) => fail(app, &error),
+        Err(error) => return fail(app, &error),
+    };
+    // One copy of the app for each data directory: a second start brings the
+    // window of the first copy to the front and exits (issue #78).
+    let window_app = app.clone();
+    let lock = match instance::claim(&dir, move || focus_main_window(&window_app)).await {
+        Ok(Claim::First { lock, .. }) => lock,
+        Ok(Claim::Second { .. }) => {
+            app.exit(0);
+            return;
+        }
+        Err(error) => return fail(app, &instance_error(&dir, &error)),
+    };
+    // The watchdog is this binary with `--watchdog` (`main.rs`).
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => return fail(app, &Error::Io(error)),
+    };
+    let package = app.package_info();
+    let config = CoreConfig::new(
+        package.name.clone(),
+        package.version.to_string(),
+        dir,
+        vec![
+            crate::drivers::claude::factory::new_factory(),
+            crate::drivers::codex::factory::new_factory(),
+        ],
+        Arc::new(TauriSink::new(app.clone())),
+        providers,
+    )
+    .with_watchdog(executable)
+    .with_instance_lock(lock);
+    launch(app, config).await;
+}
+
+/// Brings the main window to the front: a second start of the app asked
+/// for it.
+fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) else {
+        return;
+    };
+    for result in [window.unminimize(), window.show(), window.set_focus()] {
+        if let Err(error) = result {
+            tracing::warn!(%error, "cannot bring the window to the front");
+        }
     }
 }
 
-/// Starts the core with its database in `data_dir`. Tests use a temporary
-/// directory.
-///
-/// The function sets the status in [`CoreState`]. On success, it sends the
-/// `core://ready` event.
+/// The error of a lock that was not taken. The path shows the home
+/// directory as `~`.
+fn instance_error(data_dir: &Path, error: &InstanceError) -> Error {
+    match error {
+        InstanceError::AlreadyRunning => Error::Startup(format!(
+            "another copy of the app uses the data directory {}",
+            shown_path(data_dir)
+        )),
+        InstanceError::Io(io) => Error::Startup(format!(
+            "cannot lock the data directory {}: {io}",
+            shown_path(data_dir)
+        )),
+    }
+}
+
+/// Starts a core with its database in `data_dir`, with no provider and no
+/// watchdog. The IPC tests use it with a temporary directory and the
+/// options of the fake providers.
 pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path, providers: ProviderOptions) {
     let package = app.package_info();
-    let sink: Arc<dyn EventSink> = Arc::new(TauriSink::new(app.clone()));
-    let started = Core::start(
+    let config = CoreConfig::new(
         package.name.clone(),
         package.version.to_string(),
         data_dir,
-        sink,
+        Vec::new(),
+        Arc::new(TauriSink::new(app.clone())),
         providers,
-    )
-    .await;
-    let core = match started {
+    );
+    launch(app, config).await;
+}
+
+/// Starts the core of `config`, sets the status in [`CoreState`], and on
+/// success sends `core://ready` (step 10 of `docs/design.md`, section 4.4).
+/// A failed step sets the failed status with its reason.
+pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
+    let core = match Core::start_with(config).await {
         Ok(core) => Arc::new(core),
         Err(error) => return fail(app, &error),
     };
 
     let info = match core.app_info().await {
         Ok(info) => info,
-        Err(error) => return fail(app, &error),
+        Err(error) => {
+            core.shutdown().await;
+            return fail(app, &error);
+        }
     };
 
     let Some(state) = app.try_state::<CoreState>() else {
         tracing::error!("the app does not manage a CoreState");
+        core.shutdown().await;
         return;
     };
     state.set_ready(core);
@@ -539,6 +992,154 @@ pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path, providers
 
     if let Err(error) = events::emit_core_ready(app, &info) {
         tracing::error!(%error, "cannot send the core ready event");
+    }
+}
+
+/// Makes the scratch root again: empty, with mode 0700, with the marker
+/// file. Each member gets a directory in it. After a crash of an earlier core
+/// it can hold the launch directories of its agents (an instruction text, a
+/// dead member token): the sweep stopped their processes, so nothing uses
+/// them now.
+///
+/// It deletes an old root only when the root holds [`SCRATCH_MARKER`]; a
+/// folder with the same name that the app did not make stops the startup,
+/// and the error names it. When a marked root cannot be deleted, it is moved
+/// aside (`scratch.old-<id>`), and the startup continues. A later start
+/// deletes each marked folder that an earlier start moved aside, best
+/// effort.
+async fn prepare_scratch_root(root: &Path) -> Result<()> {
+    let shown = shown_path(root);
+    remove_moved_aside(root).await;
+    match tokio::fs::symlink_metadata(root).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // `symlink_metadata`: a link is not a directory, so it is never
+        // followed.
+        Ok(meta) if meta.is_dir() && root.join(SCRATCH_MARKER).is_file() => {
+            if let Err(error) = tokio::fs::remove_dir_all(root).await {
+                let aside =
+                    root.with_file_name(format!("{SCRATCH_DIR}.old-{}", MemberId::new_v7()));
+                tracing::warn!(
+                    %error,
+                    root = %shown,
+                    aside = %shown_path(&aside),
+                    "cannot empty the scratch root; it is moved aside"
+                );
+                tokio::fs::rename(root, &aside).await.map_err(|error| {
+                    Error::Startup(format!(
+                        "cannot empty the scratch root {shown}: {error}. Delete it, then start again"
+                    ))
+                })?;
+                // The failed delete can have removed the marker before it
+                // stopped: mark the folder again, so that a later start
+                // deletes it. `write_private_file` does not follow a link,
+                // and a marker that is still there is kept.
+                let marker = aside.join(SCRATCH_MARKER);
+                let marked = tokio::task::spawn_blocking(move || {
+                    platform::write_private_file(&marker, b"made by AI Chatrooms\n")
+                })
+                .await;
+                match marked {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                    }
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(Error::Startup(format!(
+                "{shown} exists, and the app did not make it (it has no file {SCRATCH_MARKER}). \
+                 Move it or delete it, then start again"
+            )));
+        }
+        Err(error) => {
+            return Err(Error::Startup(format!(
+                "cannot read the scratch root {shown}: {error}"
+            )));
+        }
+    }
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        platform::create_private_dir(&root)?;
+        platform::write_private_file(&root.join(SCRATCH_MARKER), b"made by AI Chatrooms\n")
+    })
+    .await
+    .map_err(|error| Error::Startup(format!("cannot make the scratch root {shown}: {error}")))?
+    .map_err(|error| Error::Startup(format!("cannot make the scratch root {shown}: {error}")))?;
+    Ok(())
+}
+
+/// Deletes each folder `scratch.old-*` next to `root` that holds
+/// [`SCRATCH_MARKER`]: a scratch root that an earlier start moved aside. It
+/// holds the launch folders of old agents (instruction texts, dead member
+/// tokens). A folder that cannot be deleted stays, with a log line.
+async fn remove_moved_aside(root: &Path) {
+    let Some(parent) = root.parent() else {
+        return;
+    };
+    let prefix = format!("{SCRATCH_DIR}.old-");
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let marked = entry.file_name().to_string_lossy().starts_with(&prefix)
+            && tokio::fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            && path.join(SCRATCH_MARKER).is_file();
+        if !marked {
+            continue;
+        }
+        match tokio::fs::remove_dir_all(&path).await {
+            Ok(()) => tracing::info!(folder = %shown_path(&path), "an old scratch root is deleted"),
+            Err(error) => {
+                tracing::warn!(%error, folder = %shown_path(&path), "cannot delete an old scratch root");
+            }
+        }
+    }
+}
+
+/// Waits until the supervisor manager has read the rooms and started the
+/// actors: the manager does this before it handles its first command, so the
+/// answer to one command (a `Retry` of no member) means that each actor runs
+/// (step 8 of `docs/design.md`, section 4.4).
+///
+/// # Errors
+///
+/// [`Error::Startup`] when the manager stopped (its task ended in the scan):
+/// no member could start. A manager that does not answer in
+/// [`SUPERVISOR_SCAN_LIMIT`] gives only a log line.
+async fn wait_for_scan(supervisors: &SupervisorHandle) -> Result<()> {
+    let scan = supervisors.retry(MemberId::from(""));
+    match tokio::time::timeout(SUPERVISOR_SCAN_LIMIT, scan).await {
+        Err(_) => {
+            tracing::warn!("the supervisor did not answer in time; the startup continues");
+            Ok(())
+        }
+        Ok(Err(SupervisorError::Stopped)) => Err(Error::Startup(
+            "the supervisor stopped during the startup".to_owned(),
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// A path for a text that the UI shows: the home directory is `~`, so that
+/// the text does not name the account.
+fn shown_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home.parent().is_some());
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -577,6 +1178,27 @@ mod tests {
         assert_eq!(waiter.await.unwrap().unwrap(), "n");
         assert!(state.current().is_some());
         assert!(state.current().unwrap().bus().is_none());
+    }
+
+    /// Review round 2 of PR #149, P3: a manager that stopped (its task ended
+    /// in its scan) fails the start; an answer means that the actors run.
+    #[tokio::test]
+    async fn a_stopped_supervisor_at_the_scan_fails_the_start() {
+        let (supervisors, rx) = supervisor_channel();
+        drop(rx);
+        let error = wait_for_scan(&supervisors).await.unwrap_err();
+        assert!(error.to_string().contains("supervisor stopped"), "{error}");
+
+        let (supervisors, mut rx) = supervisor_channel();
+        let manager = tokio::spawn(async move {
+            if let Some(crate::supervisor::SupervisorCommand::Retry { member, reply }) =
+                rx.recv().await
+            {
+                let _ = reply.send(Err(SupervisorError::UnknownMember(member)));
+            }
+        });
+        wait_for_scan(&supervisors).await.unwrap();
+        manager.await.unwrap();
     }
 
     #[tokio::test]

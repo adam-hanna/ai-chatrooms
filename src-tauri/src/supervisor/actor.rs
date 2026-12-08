@@ -1112,10 +1112,17 @@ impl Actor {
             return;
         }
         if self.pending.is_some() {
-            // The machine never gives two calls at a time (design 4.2).
+            // The machine never gives two calls at a time (design 4.2). This
+            // is a fault of the supervisor, not of the driver: `Protocol`
+            // puts the member in `error`, so that the fault is seen.
+            // `TurnRunning` would restart the driver (issue #161).
             tracing::error!(member = %self.id(), "a prompt while a call is pending is refused");
-            self.ready
-                .push_back(Input::Prompted(input, Err(DriverError::TurnRunning)));
+            self.ready.push_back(Input::Prompted(
+                input,
+                Err(DriverError::Protocol(
+                    "the supervisor refused a prompt while a call was pending".to_owned(),
+                )),
+            ));
             return;
         }
         let limit = self.ctx.limits.prompt;

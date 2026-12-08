@@ -357,6 +357,24 @@ pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     file.flush()
 }
 
+/// Opens the lock file `path` for reading and writing, and makes it with
+/// mode 0600 when it does not exist. An older file with a wider mode gets
+/// mode 0600 (best effort: the owner can change it).
+pub fn open_private_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
 /// The login shell of the account of the core, from the user database
 /// (`getpwuid_r`). `cli_env` uses it when `SHELL` is not set
 /// (`docs/design.md`, section 6, "Probe"). `None` when the account has no

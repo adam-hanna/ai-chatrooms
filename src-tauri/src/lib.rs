@@ -12,6 +12,7 @@ pub mod drivers;
 pub mod error;
 pub mod events;
 pub mod hub;
+pub mod instance;
 pub mod logging;
 pub mod model;
 pub mod process;
@@ -43,8 +44,11 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
+        // `ExitRequested` comes first. `Exit` also comes after an exit that
+        // was not requested; the second call of `Core::shutdown` returns at
+        // once.
         Ok(app) => app.run(|app, event| {
-            if let RunEvent::Exit = event {
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                 shutdown(app);
             }
         }),
@@ -67,6 +71,13 @@ fn setup<R: Runtime>(app: &App<R>) {
     }
 
     let handle = app.handle().clone();
+    // An exit signal (`SIGTERM`, `SIGINT`, `SIGHUP`) ends the app through the
+    // exit events, so that `Core::shutdown` runs: the deliveries of a turn go
+    // back with no counted attempt, and the store closes. The signal thread
+    // ends the process itself if this takes too long (`docs/design.md`,
+    // section 4.5, "The signal handlers").
+    let exit_handle = handle.clone();
+    process::set_exit_request(move |code| exit_handle.exit(code));
     let startup_handle = handle.clone();
     tauri::async_runtime::spawn(state::run_guarded(handle, async move {
         // The entry point of the app is the only code that runs the login
@@ -75,13 +86,15 @@ fn setup<R: Runtime>(app: &App<R>) {
     }));
 }
 
-/// Closes the store, so that SQLite merges the WAL file into the database.
+/// Stops the core (`Core::shutdown`, at most 5 s): the agents, the actors,
+/// the child processes, the bus, the hub and the store. A quit in a turn
+/// loses the reply in progress and no message (`docs/design.md`, section
+/// 4.4).
 fn shutdown<R: Runtime>(app: &AppHandle<R>) {
     if let Some(core) = app
         .try_state::<CoreState>()
         .and_then(|state| state.current())
     {
-        tauri::async_runtime::block_on(core.store().close());
-        tracing::info!("the store is closed");
+        tauri::async_runtime::block_on(core.shutdown());
     }
 }

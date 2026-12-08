@@ -75,7 +75,10 @@
 # result comes after FAKE_CODEX_SLOW, then `turn/started`), startfirst
 # (`turn/started` and a delta at once, the result after FAKE_CODEX_SLOW),
 # startlate (after FAKE_CODEX_SLOW, `turn/started` and a delta, then the
-# result), startexit (`turn/started` and a delta, then the fake exits with
+# result), slowresume (the result after FAKE_CODEX_SLOW; `turn/started` and a
+# delta come after the next `thread/resume` result, and the turn runs until an
+# interrupt), startdone (`turn/started` and a delta, then the result, a delta and
+# the end), startexit (`turn/started` and a delta, then the fake exits with
 # code 3 before the result), pair (the turn waits) and pair2 (completes the
 # two turns, with their events mixed). Each of slow, startfirst and startlate
 # then runs until an interrupt.
@@ -136,6 +139,8 @@ wait_thread=
 wait_turn=
 late_thread=
 late_turn=
+resume_thread=
+resume_turn=
 # The started turns that wait for an end, as "thread=turn" words.
 running=
 
@@ -267,6 +272,13 @@ thread_open() {
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
 		send "{\"method\":\"thread/goal/cleared\",\"params\":{\"threadId\":\"$thread\"},\"emittedAtMs\":1}"
+		if [ -n "$resume_turn" ]; then
+			started "$resume_thread" "$resume_turn"
+			delta "$resume_thread" "$resume_turn" "LATE"
+			keep_running "$resume_thread" "$resume_turn"
+			resume_thread=
+			resume_turn=
+		fi
 	else
 		send "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"$thread\"}},\"emittedAtMs\":1}"
 		server_statuses
@@ -365,7 +377,7 @@ turn_start() {
 	count=$((count + 1))
 	turn="turn-$$-$count"
 	case "${text%% *}" in
-	slow)
+	slow | slowresume)
 		/bin/sleep "$slow_seconds"
 		;;
 	startfirst)
@@ -377,6 +389,10 @@ turn_start() {
 		/bin/sleep "$slow_seconds"
 		started "$thread" "$turn"
 		delta "$thread" "$turn" "EARLY"
+		;;
+	startdone)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "EARLY "
 		;;
 	startexit)
 		started "$thread" "$turn"
@@ -415,6 +431,14 @@ turn_start() {
 		;;
 	startfirst | startlate)
 		keep_running "$thread" "$turn"
+		;;
+	startdone)
+		delta "$thread" "$turn" "DONE"
+		completed "$thread" "$turn" completed null
+		;;
+	slowresume)
+		resume_thread=$thread
+		resume_turn=$turn
 		;;
 	late)
 		late_thread=$thread
