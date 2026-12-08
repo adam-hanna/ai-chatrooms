@@ -419,8 +419,17 @@ impl Core {
         // opens and before the sweep (issue #78).
         let lock = match instance_lock {
             Some(lock) => lock,
-            None => InstanceLock::acquire(&data_dir)
-                .map_err(|error| instance_error(&data_dir, &error))?,
+            None => match InstanceLock::acquire(&data_dir) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    // As on the other early errors: the listener stops. The
+                    // focus file can belong to the copy that holds the lock.
+                    if let Some(focus) = &focus_server {
+                        focus.stop();
+                    }
+                    return Err(instance_error(&data_dir, &error));
+                }
+            },
         };
 
         let started = async {
@@ -627,8 +636,8 @@ impl Core {
     /// start of the app now gets no answer and shows a status. After step 3,
     /// the single-instance lock is released only when each step ended in
     /// time. After a step that was given up, a child, a task or the store
-    /// can still use the data directory, so the lock stays until the end of
-    /// the process (or `abort`). The app exits directly after the shutdown,
+    /// can still use the data directory, so the lock stays until `abort`, a
+    /// drop of the core or the end of the process. The app exits directly after the shutdown,
     /// so this costs nothing (issue #167).
     pub async fn shutdown(&self) {
         let mut done = self.shut_down.lock().await;
@@ -713,7 +722,7 @@ impl Core {
             self.release_instance();
         } else {
             tracing::warn!(
-                "a shutdown step did not end in time: the data directory stays locked until the process ends"
+                "a shutdown step did not end in time: the data directory stays locked until the core is dropped or the process ends"
             );
         }
         *done = true;
@@ -1486,6 +1495,46 @@ mod tests {
         // The focus server of the other directory stopped; its file stays.
         assert!(other.path().join(FOCUS_FILE).is_file());
         assert!(!instance::ask_focus(other.path()).await);
+    }
+
+    /// Issue #179: a focus server with no lock, and a lock that another copy
+    /// holds. The start fails, and the focus listener stops. The focus file
+    /// stays: it can belong to the copy that holds the lock.
+    #[tokio::test]
+    async fn a_failed_lock_stops_the_focus_server_of_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let _held = InstanceLock::acquire(dir.path()).unwrap();
+        let focus = instance::serve_focus(dir.path(), || {}).await.unwrap();
+        let mut config = CoreConfig::new(
+            "n",
+            "v",
+            dir.path(),
+            Vec::new(),
+            Arc::new(RecordingSink::new()) as Arc<dyn EventSink>,
+            crate::cli_env::ProviderOptions::for_fake_providers(Default::default(), &[]),
+        );
+        config.focus_server = Some(focus);
+        assert!(Core::start_with(config).await.is_err());
+        assert!(!dir.path().join(DATABASE_FILE).exists());
+        assert!(dir.path().join(FOCUS_FILE).is_file());
+        assert!(!instance::ask_focus(dir.path()).await);
+    }
+
+    /// Issue #179: `abort` stops the focus listener and releases the lock,
+    /// as the end of the process does. The focus file stays, as after a kill.
+    #[tokio::test]
+    async fn abort_stops_the_focus_listener_and_releases_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = InstanceLock::acquire(dir.path()).unwrap();
+        let focus = instance::serve_focus(dir.path(), || {}).await.unwrap();
+        let core = core(dir.path(), idle_task()).await;
+        *core.instance.lock().unwrap() = Some(lock);
+        *core.focus.lock().unwrap() = Some(focus);
+        assert!(instance::ask_focus(dir.path()).await);
+        abort_in_time(&core).await;
+        assert!(dir.path().join(FOCUS_FILE).is_file());
+        assert!(!instance::ask_focus(dir.path()).await);
+        let _again = InstanceLock::acquire(dir.path()).unwrap();
     }
 
     #[tokio::test]
