@@ -1446,40 +1446,40 @@ async fn a_member_resumes_its_thread_on_the_same_process_after_shutdown_and_drop
 /// P2-3 of round 2: after `prompt` returned `Timeout`, the late turn is not
 /// a turn of the driver. It gets `turn/interrupt` at its `turn/started`, its
 /// events do not go to the supervisor, and no new `turn/start` steers it.
+/// Round 1 of PR #157, P2-1: after a prompt `Timeout`, the next prompt
+/// waits for the late guard of the thread (the late result, then the end of
+/// the interrupted late turn) and then sends its `turn/start`. It does not
+/// steer the late turn, and the supervisor sees only its own turn.
 #[tokio::test]
 async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
-    // The fake answers `slow` after 3 s.
+    // The fake answers `slow` after 2 s: in the guard, which ends 1.5 s
+    // after the `Timeout`.
     let short = CodexOptions {
         request_timeout: Duration::from_millis(1500),
         ..options()
     };
-    let harness = Harness::with_options(&[], short).await;
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "2")], short).await;
     let (mut driver, mut events, _) = started(&harness).await;
     assert!(matches!(
         driver.prompt(input("slow")).await,
         Err(DriverError::Timeout(_))
     ));
-    // The guard stays: a new `turn/start` would steer the late turn.
-    assert!(matches!(
-        driver.prompt(input("second")).await,
-        Err(DriverError::TurnRunning)
-    ));
     assert_eq!(harness.requests("turn/start").len(), 1);
+    let next_input = input("hello");
+    let input_id = next_input.id.clone();
+    let turn_id = driver.prompt(next_input).await.unwrap();
+    // The interrupt of the late turn went out before the second
+    // `turn/start` (the fake ends a running turn at its interrupt).
+    let methods = harness.methods();
+    let interrupt = methods.iter().position(|method| method == "turn/interrupt");
+    let second = methods
+        .iter()
+        .enumerate()
+        .filter(|(_, method)| *method == "turn/start")
+        .nth(1)
+        .map(|(index, _)| index);
+    assert!(interrupt.is_some() && interrupt < second, "{methods:?}");
     harness.wait_interrupted(1).await;
-    // When the late turn ended, the next prompt works.
-    let deadline = Instant::now() + LIMIT;
-    let (input, turn_id) = loop {
-        let next_input = input("hello");
-        let id = next_input.id.clone();
-        match driver.prompt(next_input).await {
-            Ok(turn_id) => break (id, turn_id),
-            Err(DriverError::TurnRunning) => {
-                assert!(Instant::now() < deadline, "the late turn did not end");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(error) => panic!("{error:?}"),
-        }
-    };
     let got = until(&mut events, is_completed).await;
     // The supervisor saw only the turn that `prompt` returned.
     for event in &got {
@@ -1489,8 +1489,39 @@ async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
     }
     assert_eq!(
         completed_of(&got),
-        (turn_id, StopReason::Completed, vec![input])
+        (turn_id, StopReason::Completed, vec![input_id])
     );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// Round 1 of PR #157, P2-1: when the late guard does not end in
+/// `late_wait`, `prompt` returns `TurnRunning` and sends no `turn/start`.
+#[tokio::test]
+async fn a_prompt_waits_for_the_late_guard_at_most_late_wait() {
+    // The late result comes 4 s after the request; the wait is 500 ms.
+    let short = CodexOptions {
+        request_timeout: Duration::from_millis(1500),
+        late_wait: Duration::from_millis(500),
+        ..options()
+    };
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "4")], short).await;
+    let (mut driver, _events, _) = started(&harness).await;
+    assert!(matches!(
+        driver.prompt(input("slow")).await,
+        Err(DriverError::Timeout(_))
+    ));
+    let begin = Instant::now();
+    assert!(matches!(
+        driver.prompt(input("second")).await,
+        Err(DriverError::TurnRunning)
+    ));
+    let waited = begin.elapsed();
+    assert!(
+        waited >= Duration::from_millis(450) && waited < Duration::from_millis(1500),
+        "{waited:?}"
+    );
+    assert_eq!(harness.requests("turn/start").len(), 1);
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }
@@ -1697,22 +1728,14 @@ async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
         next(&mut events).await,
         DriverEvent::SessionReady { .. }
     ));
-    // The interrupt at the late result fails (the turn did not start, #10);
-    // the one at its `turn/started` ends it.
+    // The first prompt at once after the resume works (the Retry path of
+    // the review of PR #157): it waits for the late guard of the thread. The
+    // interrupt at the late result fails (the turn did not start, #10); the
+    // one at its `turn/started` ends it.
+    let next_input = input("hello");
+    let prompt_input = next_input.id.clone();
+    let turn_id = driver.prompt(next_input).await.unwrap();
     harness.wait_interrupted(1).await;
-    let deadline = Instant::now() + LIMIT;
-    let (prompt_input, turn_id) = loop {
-        let next_input = input("hello");
-        let id = next_input.id.clone();
-        match driver.prompt(next_input).await {
-            Ok(turn_id) => break (id, turn_id),
-            Err(DriverError::TurnRunning) => {
-                assert!(Instant::now() < deadline, "TurnRunning stays");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(error) => panic!("{error:?}"),
-        }
-    };
     let got = until(&mut events, is_completed).await;
     let starts: Vec<&TurnId> = got
         .iter()

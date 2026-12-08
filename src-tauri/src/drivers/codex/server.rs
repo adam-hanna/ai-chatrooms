@@ -128,6 +128,11 @@ const MAX_ID_BYTES: usize = 1024;
 const MAX_EARLY_TURN_NOTES: usize = 256;
 const MAX_EARLY_TURN_BYTES: usize = 1024 * 1024;
 
+/// The most memory of the small copy of a `turn/started` or `turn/completed`
+/// that the early buffer keeps over its bound, and of its error value.
+const SMALL_NOTE_BYTES: usize = 32 * 1024;
+const SMALL_ERROR_BYTES: usize = 16 * 1024;
+
 /// The most turns that the buffer of one member keeps while a `turn/start`
 /// waits. A thread has one turn at a time, so more is an error of Codex.
 const MAX_EARLY_TURNS: usize = 4;
@@ -151,7 +156,8 @@ pub const ENTRY_COST: usize = 96;
 /// 10 s in `cli_env`), `create` and `start` (or `resume`) together end in
 /// `10 s + handshake_timeout + 1 s + start_timeout` (54 s; the supervisor
 /// waits 60 s for all three), `prompt` in `request_timeout` (20 s; the
-/// supervisor waits 30 s), and `shutdown` in `3 × stop_grace + 0.5 s` (3.5 s;
+/// supervisor waits 30 s; with the wait for a late guard, `late_wait +
+/// request_timeout`, 28 s), and `shutdown` in `3 × stop_grace + 0.5 s` (3.5 s;
 /// the supervisor waits 4 s).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexOptions {
@@ -165,6 +171,10 @@ pub struct CodexOptions {
     pub start_timeout: Duration,
     /// The limit of the handshake (`initialize`) that `create` waits for.
     pub handshake_timeout: Duration,
+    /// The longest wait of `prompt` for the late guard of its thread (a late
+    /// `turn/start` of a driver that is gone, or its late turn) before it
+    /// sends `turn/start`. At this limit, `prompt` returns `TurnRunning`.
+    pub late_wait: Duration,
     /// The wait for an exit after stdin closes, and the wait of the graceful
     /// step of `ChildControl::stop`.
     pub stop_grace: Duration,
@@ -186,6 +196,7 @@ impl Default for CodexOptions {
             thread_timeout: Duration::from_secs(30),
             start_timeout: Duration::from_secs(35),
             handshake_timeout: Duration::from_secs(8),
+            late_wait: Duration::from_secs(8),
             stop_grace: Duration::from_secs(1),
             credential_timeout: Duration::from_secs(10),
             max_line_bytes: MAX_LINE_BYTES,
@@ -264,6 +275,10 @@ enum Forward {
 #[derive(Default)]
 struct Overflow {
     active: bool,
+    /// The supervisor read the events too slowly (the queue budget).
+    slow: bool,
+    /// The early buffer dropped notifications before the `turn/start` result.
+    early: bool,
     dropped: u64,
     joined: u64,
     joined_bytes: usize,
@@ -419,6 +434,7 @@ impl EventQueue {
         }
         let start = !queue.overflow.active;
         queue.overflow.active = true;
+        queue.overflow.early = true;
         queue.overflow.dropped += count;
         start
     }
@@ -476,6 +492,7 @@ impl EventQueue {
         // dropped in an episode gets its interrupt too (`deliver`).
         let mut interrupt = !queue.overflow.active;
         queue.overflow.active = true;
+        queue.overflow.slow = true;
         match (class, event) {
             (Class::TextDelta, DriverEvent::TextDelta { text }) => {
                 let cap = self.join_cap();
@@ -555,10 +572,17 @@ impl EventQueue {
             return;
         }
         let overflow = std::mem::take(&mut queue.overflow);
+        let cause = match (overflow.slow, overflow.early) {
+            (true, true) => {
+                "the supervisor read the events too slowly, and Codex sent too many \
+                 notifications before the turn/start result"
+            }
+            (false, true) => "Codex sent too many notifications before the turn/start result",
+            _ => "the supervisor read the events too slowly",
+        };
         let marker = DriverEvent::Error {
             message: format!(
-                "the supervisor read the events too slowly: {} events were dropped and {} \
-                 text parts were joined",
+                "{cause}: {} events were dropped and {} text parts were joined",
                 overflow.dropped, overflow.joined
             ),
             kind: ErrorKind::Other,
@@ -1208,18 +1232,35 @@ impl EarlyTurns {
         self.turns.iter().position(|turn| turn.vendor == vendor)
     }
 
+    /// `true` when a notification of `size` bytes does not fit in the bound.
+    fn full(&self, size: usize) -> bool {
+        self.notes >= MAX_EARLY_TURN_NOTES || self.bytes + size > MAX_EARLY_TURN_BYTES
+    }
+
+    /// The copy of a `turn/started` or `turn/completed` that the buffer
+    /// keeps: the notification itself, or over the bound a small copy.
+    fn kept_copy(&self, params: &Value) -> Value {
+        let size = value_memory(params);
+        if self.full(size) {
+            small_turn_note(params)
+        } else {
+            params.clone()
+        }
+    }
+
     /// A new turn, with its `turn/started`. `false` when the buffer has
     /// [`MAX_EARLY_TURNS`] turns.
     fn start(&mut self, vendor: &str, params: &Value) -> bool {
         if self.turns.len() >= MAX_EARLY_TURNS {
             return false;
         }
-        let size = value_memory(params);
+        let kept = self.kept_copy(params);
+        let size = value_memory(&kept);
         self.notes += 1;
         self.bytes += size;
         self.turns.push(EarlyTurn {
             vendor: vendor.to_owned(),
-            notes: vec![("turn/started".to_owned(), params.clone())],
+            notes: vec![("turn/started".to_owned(), kept)],
             bytes: size,
             ended: false,
             lost: 0,
@@ -1230,26 +1271,34 @@ impl EarlyTurns {
 
     /// Keeps one notification of the turn at `index` under the bound. The
     /// turn keeps its first `turn/started` (from `start`) and its first
-    /// `turn/completed` over the bound, and nothing after its end. Each
-    /// other notification over the bound is counted as lost.
+    /// `turn/completed` over the bound (as a small copy), and nothing after
+    /// its end. Each other notification over the bound is counted as lost.
     fn keep(&mut self, index: usize, method: &str, params: &Value) {
-        let full = self.notes >= MAX_EARLY_TURN_NOTES;
+        if method == "turn/started" || self.turns.get(index).is_none_or(|turn| turn.ended) {
+            return;
+        }
+        let full = self.full(value_memory(params));
+        let kept = if method == "turn/completed" {
+            self.kept_copy(params)
+        } else {
+            Value::Null
+        };
         let Some(turn) = self.turns.get_mut(index) else {
             return;
         };
-        if turn.ended || method == "turn/started" {
-            return;
-        }
-        let size = value_memory(params);
-        if method == "turn/completed" {
+        let kept = if method == "turn/completed" {
             turn.ended = true;
-        } else if full || self.bytes + size > MAX_EARLY_TURN_BYTES {
+            kept
+        } else if full {
             turn.lost += 1;
             turn.lost_at.get_or_insert(turn.notes.len());
             return;
-        }
+        } else {
+            params.clone()
+        };
+        let size = value_memory(&kept);
         turn.bytes += size;
-        turn.notes.push((method.to_owned(), params.clone()));
+        turn.notes.push((method.to_owned(), kept));
         self.notes += 1;
         self.bytes += size;
     }
@@ -1266,6 +1315,25 @@ impl EarlyTurns {
     fn take_all(&mut self) -> Vec<EarlyTurn> {
         std::mem::take(self).turns
     }
+}
+
+/// A small copy of a `turn/started` or `turn/completed`: the thread, the turn
+/// ID, its status, and its error value cut to [`SMALL_ERROR_BYTES`]. The
+/// parser reads only these members of the two notifications.
+fn small_turn_note(params: &Value) -> Value {
+    let turn = params.get("turn");
+    let member = |name: &str| turn.and_then(|turn| turn.get(name)).cloned();
+    let error = member("error").unwrap_or(Value::Null);
+    let copy = json!({
+        "threadId": params.get("threadId").cloned().unwrap_or(Value::Null),
+        "turn": {
+            "id": member("id").unwrap_or(Value::Null),
+            "items": [],
+            "status": member("status").unwrap_or(Value::Null),
+            "error": bound_value(error, SMALL_ERROR_BYTES),
+        },
+    });
+    bound_value(copy, SMALL_NOTE_BYTES)
 }
 
 /// The Codex turn of a notification: `turnId`, or `turn.id`.
@@ -1331,6 +1399,9 @@ struct State {
     late_turns: HashMap<u64, LateTurn>,
     /// The late Codex turns, by thread, for the life of a late record.
     late_codex: Vec<LateCodexTurn>,
+    /// A late guard can have ended: a late result came, or a late turn
+    /// ended. `start_turn` waits for this.
+    late_changed: bool,
     late: LateLimits,
     /// A start status of a bus came.
     bus_status: bool,
@@ -1350,6 +1421,7 @@ impl State {
             interrupts: Vec::new(),
             late_turns: HashMap::new(),
             late_codex: Vec::new(),
+            late_changed: false,
             late: LateLimits {
                 guard: late_limit,
                 record: late_limit * 10,
@@ -1458,14 +1530,43 @@ impl State {
         };
         if method == "turn/completed" {
             late.guard_until = None;
+            self.late_changed = true;
         }
         true
     }
 
-    /// `true`: a turn of the driver `key` did not end, or its thread has a
-    /// late `turn/start` with no result or a late turn that did not end, each
-    /// at most the request limit. A `turn/start` now would steer that turn
-    /// (#10).
+    /// Until when the late guard of `thread` holds: a late `turn/start` with
+    /// no result, or a late turn that did not end, each at most the request
+    /// limit. A record whose turn is known, late and ended holds no guard.
+    /// `None` when no guard holds. A `turn/start` now would steer the late
+    /// turn (#10).
+    fn late_guard(&mut self, thread: &SessionId) -> Option<Instant> {
+        let now = Instant::now();
+        let guard = self.late.guard;
+        self.late_codex.retain(|late| now < late.drop_until);
+        let ended = |vendor: &str| {
+            self.late_codex.iter().any(|late| {
+                late.thread == *thread && late.vendor == vendor && late.guard_until.is_none()
+            })
+        };
+        let records = self
+            .late_turns
+            .values()
+            .filter(|late| late.thread == *thread)
+            .filter(|late| !late.started.as_deref().is_some_and(ended))
+            .map(|late| late.since + guard);
+        let turns = self
+            .late_codex
+            .iter()
+            .filter(|late| late.thread == *thread)
+            .filter_map(|late| late.guard_until);
+        records.chain(turns).filter(|until| now < *until).max()
+    }
+
+    /// `true`: a turn of the driver `key` did not end, or the late guard of
+    /// its thread holds. (`AppServer::claim_turn` checks the two parts one
+    /// by one.)
+    #[cfg(test)]
     fn has_turn(&mut self, key: MemberKey) -> bool {
         let Some(member) = self.members.get(&key) else {
             return false;
@@ -1476,15 +1577,7 @@ impl State {
         let Some(thread) = member.thread.clone() else {
             return false;
         };
-        let now = Instant::now();
-        let guard = self.late.guard;
-        self.late_codex.retain(|late| now < late.drop_until);
-        self.late_turns
-            .values()
-            .any(|late| late.thread == thread && now.duration_since(late.since) < guard)
-            || self.late_codex.iter().any(|late| {
-                late.thread == thread && late.guard_until.is_some_and(|until| now < until)
-            })
+        self.late_guard(&thread).is_some()
     }
 
     /// The open late record of `thread`: a late `turn/start` with no result
@@ -1548,8 +1641,10 @@ impl State {
     /// again at its `turn/started` (an orphan). The one exception: a later
     /// `turn/start` of the driver that holds the thread steered the turn (its
     /// result named it first). Then it is the turn of that `prompt`, and it
-    /// runs on.
+    /// runs on. A turn that the parser took as a turn that Codex started
+    /// alone gets its interrupt, and its end reaches the parser.
     fn late_result(&mut self, late: LateTurn, result: Result<Value, RpcError>) {
+        self.late_changed = true;
         let Some(vendor) = result_turn(&result) else {
             return;
         };
@@ -1558,7 +1653,15 @@ impl State {
         }
         let holder = self.threads.get(&late.thread).copied();
         if let Some(member) = holder.and_then(|key| self.members.get_mut(&key)) {
-            if member.knows_turn(&vendor) {
+            // A later `turn/start` steered the turn, and its result named it.
+            if member.last_vendor_turn.as_deref() == Some(vendor.as_str()) {
+                return;
+            }
+            // The parser took the turn as a turn that Codex started alone
+            // (another turn took the late record). It gets its interrupt, and
+            // its end reaches the parser, so that its turn ends.
+            if member.parser.active_vendor_turn() == Some(vendor.as_str()) {
+                self.interrupts.push((late.thread, vendor));
                 return;
             }
             if let Some(early) = member.early.take(&vendor) {
@@ -1882,6 +1985,8 @@ struct Shared {
     ready: watch::Sender<Option<Result<(), HandshakeFailure>>>,
     /// Changes at each start status of a bus server.
     startup: watch::Sender<u64>,
+    /// Changes when a late guard can have ended (`State::late_changed`).
+    late_changes: watch::Sender<u64>,
     tasks: TaskCounter,
     options: CodexOptions,
 }
@@ -2035,6 +2140,9 @@ impl Shared {
             if let Some(late) = state.late_turns.remove(&id) {
                 // Nobody waits for it, but the turn can run in Codex.
                 state.late_result(late, result);
+                let late_changed = std::mem::take(&mut state.late_changed);
+                drop(state);
+                self.signal(false, late_changed);
                 return;
             }
             tracing::debug!(id, "a Codex response with no open request");
@@ -2056,11 +2164,9 @@ impl Shared {
         };
         state.trim_early();
         let bus_status = std::mem::take(&mut state.bus_status);
+        let late_changed = std::mem::take(&mut state.late_changed);
         drop(state);
-        if bus_status {
-            self.startup
-                .send_modify(|count| *count = count.wrapping_add(1));
-        }
+        self.signal(bus_status, late_changed);
         // The caller can be gone: a time limit, or a dropped call.
         let _ = reply.send(answer);
     }
@@ -2078,6 +2184,9 @@ impl Shared {
         // A late turn reaches no driver: also a new driver that holds its
         // thread now.
         if state.drop_late(&thread, method, params) {
+            let late_changed = std::mem::take(&mut state.late_changed);
+            drop(state);
+            self.signal(false, late_changed);
             return;
         }
         let bound = state.threads.get(&thread).copied();
@@ -2115,9 +2224,19 @@ impl Shared {
             }
         }
         let bus_status = std::mem::take(&mut state.bus_status);
+        let late_changed = std::mem::take(&mut state.late_changed);
         drop(state);
+        self.signal(bus_status, late_changed);
+    }
+
+    /// Wakes the waits for a bus start status and for a late guard.
+    fn signal(&self, bus_status: bool, late_changed: bool) {
         if bus_status {
             self.startup
+                .send_modify(|count| *count = count.wrapping_add(1));
+        }
+        if late_changed {
+            self.late_changes
                 .send_modify(|count| *count = count.wrapping_add(1));
         }
     }
@@ -2259,6 +2378,7 @@ impl AppServer {
             exited: watch::Sender::new(None),
             ready: watch::Sender::new(None),
             startup: watch::Sender::new(0),
+            late_changes: watch::Sender::new(0),
             tasks: tasks.clone(),
             options,
         });
@@ -2471,7 +2591,9 @@ impl AppServer {
 
     /// `turn/start` for the driver `key`. Returns `TurnRunning` with no
     /// request when its turn did not end: a second `turn/start` would steer
-    /// the running turn (#10).
+    /// the running turn (#10). When only the late guard of its thread holds
+    /// (a late `turn/start` or a late turn, also of a driver that is gone),
+    /// it first waits for the guard to end, at most `late_wait`.
     pub(crate) async fn start_turn(
         &self,
         key: MemberKey,
@@ -2479,28 +2601,7 @@ impl AppServer {
         params: Value,
         limit: Duration,
     ) -> DriverResult<Result<TurnId, RpcError>> {
-        let thread = {
-            let mut state = self.shared.lock();
-            if state.exit.is_some() {
-                return Err(state.exit_error());
-            }
-            let Some(member) = state.members.get(&key) else {
-                return Err(DriverError::Protocol("the driver is shut down".into()));
-            };
-            let Some(thread) = member.thread.clone() else {
-                return Err(DriverError::NoSession);
-            };
-            if member.opening {
-                return Err(DriverError::NoSession);
-            }
-            if state.has_turn(key) {
-                return Err(DriverError::TurnRunning);
-            }
-            if let Some(member) = state.members.get_mut(&key) {
-                member.turn_requested = true;
-            }
-            thread
-        };
+        let thread = self.claim_turn(key).await?;
         let kind = PendingKind::Turn {
             member: key,
             thread,
@@ -2519,6 +2620,58 @@ impl AppServer {
             // The request guard made a late turn of it: the `TurnRunning`
             // guard of the thread stays until its result or its limit.
             Err(error) => Err(error),
+        }
+    }
+
+    /// Checks that the driver `key` can start a turn, and marks its
+    /// `turn/start` as sent. Waits for the late guard of the thread, at most
+    /// `late_wait`. Returns the thread.
+    async fn claim_turn(&self, key: MemberKey) -> DriverResult<SessionId> {
+        let mut changes = self.shared.late_changes.subscribe();
+        let mut exited = self.shared.exited.subscribe();
+        let deadline = tokio::time::Instant::now() + self.shared.options.late_wait;
+        loop {
+            let guard_until = {
+                let mut state = self.shared.lock();
+                if state.exit.is_some() {
+                    return Err(state.exit_error());
+                }
+                let Some(member) = state.members.get(&key) else {
+                    return Err(DriverError::Protocol("the driver is shut down".into()));
+                };
+                let Some(thread) = member.thread.clone() else {
+                    return Err(DriverError::NoSession);
+                };
+                if member.opening {
+                    return Err(DriverError::NoSession);
+                }
+                if member.has_turn() {
+                    return Err(DriverError::TurnRunning);
+                }
+                match state.late_guard(&thread) {
+                    None => {
+                        if let Some(member) = state.members.get_mut(&key) {
+                            member.turn_requested = true;
+                        }
+                        return Ok(thread);
+                    }
+                    Some(until) => until,
+                }
+            };
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::debug!("the late guard of a Codex thread did not end in time");
+                return Err(DriverError::TurnRunning);
+            }
+            // Wake at a change, at the end of the guard, at the limit, or at
+            // the exit of the process.
+            let guard_end = now + guard_until.saturating_duration_since(Instant::now());
+            let wake = guard_end.min(deadline);
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep_until(wake) => {}
+                _ = exited.wait_for(Option::is_some) => {}
+            }
         }
     }
 
@@ -3470,6 +3623,7 @@ mod tests {
             exited: watch::Sender::new(None),
             ready: watch::Sender::new(None),
             startup: watch::Sender::new(0),
+            late_changes: watch::Sender::new(0),
             tasks: TaskCounter::default(),
             options: CodexOptions::default(),
         });
@@ -3679,6 +3833,7 @@ mod tests {
             exited: watch::Sender::new(None),
             ready: watch::Sender::new(None),
             startup: watch::Sender::new(0),
+            late_changes: watch::Sender::new(0),
             tasks: TaskCounter::default(),
             options,
         });
@@ -4239,5 +4394,268 @@ mod tests {
             *shared.ready.borrow(),
             Some(Err(HandshakeFailure::Timeout(limit))) if limit == Duration::from_secs(2)
         ));
+    }
+
+    /// A member bound to the thread `thread`, with its events open.
+    fn member_on(shared: &Arc<Shared>, thread: &str) -> (MemberKey, Arc<EventQueue>) {
+        let (key, queue) = add(shared);
+        let mut state = shared.lock();
+        state.bind_thread(key, &SessionId::from(thread)).unwrap();
+        let member = state.members.get_mut(&key).unwrap();
+        member.opening = false;
+        member.queue.lock().hold_from = None;
+        (key, queue)
+    }
+
+    /// Review of PR #157, P2-2: the late guard of one thread does not block
+    /// the other members of the process: not a late `turn/start` with no
+    /// result, and not a late turn that did not end.
+    #[test]
+    fn the_late_guard_of_a_thread_leaves_the_other_members_alone() {
+        let (shared, _lines) = shared();
+        let (key, _) = member_on_t(&shared);
+        let (other, _) = member_on(&shared, "k");
+        let (p1, _, _answer) = waiting_turn(&shared, key);
+        end_call(&shared, p1);
+        assert!(shared.lock().has_turn(key));
+        assert!(!shared.lock().has_turn(other));
+        turn_result(&shared, p1, "v1");
+        turn_started(&shared, "v1");
+        assert!(shared.lock().has_turn(key));
+        assert!(!shared.lock().has_turn(other));
+    }
+
+    /// Review of PR #157, P2-2 and P3-3: a late turn that ended before it
+    /// became known holds no guard, and the guard of a late `turn/start` with
+    /// no result ends when its turn ended.
+    #[test]
+    fn a_late_turn_that_ended_holds_no_guard() {
+        // The turn ended in the early buffer before the call ended.
+        let (server, _lines) = shared();
+        let (key, _) = member_on_t(&server);
+        let (p1, _, _answer) = waiting_turn(&server, key);
+        turn_started(&server, "v1");
+        turn_completed(&server, "v1", "completed");
+        end_call(&server, p1);
+        assert!(!server.lock().has_turn(key));
+        turn_result(&server, p1, "v1");
+        assert!(!server.lock().has_turn(key));
+        // The turn starts and ends after the call ended, before its result
+        // (order B).
+        let (shared, _lines) = shared();
+        let (key, _) = member_on_t(&shared);
+        let (p1, _, _answer) = waiting_turn(&shared, key);
+        end_call(&shared, p1);
+        turn_started(&shared, "v1");
+        assert!(shared.lock().has_turn(key));
+        turn_completed(&shared, "v1", "interrupted");
+        assert!(!shared.lock().has_turn(key));
+        // A known late turn that is marked again as ended loses its guard.
+        let mut state = shared.lock();
+        let thread = SessionId::from("t");
+        state.mark_late(&thread, "v2".into(), false);
+        assert!(state.late_guard(&thread).is_some());
+        state.mark_late(&thread, "v2".into(), true);
+        assert!(state.late_guard(&thread).is_none());
+    }
+
+    /// Review of PR #157, P2-2: the process keeps two late turns at the same
+    /// time, on two threads and on one thread, and at most
+    /// `MAX_LATE_CODEX_TURNS` in all.
+    #[test]
+    fn the_process_keeps_many_late_turns_up_to_its_cap() {
+        let (shared, _lines) = shared();
+        let mut state = shared.lock();
+        let t = SessionId::from("t");
+        let k = SessionId::from("k");
+        state.mark_late(&t, "a".into(), false);
+        state.mark_late(&k, "b".into(), false);
+        state.mark_late(&t, "c".into(), false);
+        assert!(state.is_late(&t, "a") && state.is_late(&k, "b") && state.is_late(&t, "c"));
+        assert!(!state.is_late(&k, "a"));
+        for index in 0..MAX_LATE_CODEX_TURNS + 6 {
+            state.mark_late(&k, format!("x{index}"), false);
+        }
+        assert_eq!(state.late_codex.len(), MAX_LATE_CODEX_TURNS);
+        // The oldest ones went first.
+        assert!(!state.is_late(&t, "a"));
+        assert!(state.is_late(&k, &format!("x{}", MAX_LATE_CODEX_TURNS + 5)));
+    }
+
+    /// Review of PR #157, P2-2: the early buffer keeps at most
+    /// `MAX_EARLY_TURNS` turns.
+    #[test]
+    fn the_early_buffer_keeps_at_most_four_turns() {
+        let (shared, _lines) = shared();
+        let (key, _) = member_on_t(&shared);
+        let (_p, _, _answer) = waiting_turn(&shared, key);
+        for index in 0..MAX_EARLY_TURNS + 2 {
+            let vendor = format!("v{index}");
+            turn_started(&shared, &vendor);
+            turn_completed(&shared, &vendor, "completed");
+        }
+        assert_eq!(
+            shared.lock().members[&key].early.turns.len(),
+            MAX_EARLY_TURNS
+        );
+    }
+
+    /// Review of PR #157, P2-2: the 1 MiB bound of the early buffer, with
+    /// large deltas. The drops at the end of the buffer (the turn still runs
+    /// at the result) start the episode at the replay: the interrupt, then
+    /// the marker with its cause, and the turn ends `Failed`.
+    #[test]
+    fn large_deltas_meet_the_byte_bound_and_drops_at_the_end_count() {
+        let (shared, mut lines) = shared();
+        let (key, queue) = member_on_t(&shared);
+        let (p, _, mut answer) = waiting_turn(&shared, key);
+        turn_started(&shared, "v");
+        let big = "y".repeat(300 * 1024);
+        for _ in 0..5 {
+            turn_delta(&shared, "v", &big);
+        }
+        {
+            let state = shared.lock();
+            let early = &state.members[&key].early;
+            assert!(early.bytes <= MAX_EARLY_TURN_BYTES, "{}", early.bytes);
+            assert_eq!(early.notes, 4);
+            assert_eq!(early.turns[0].lost, 2);
+        }
+        turn_result(&shared, p, "v");
+        let turn = answer_turn(&mut answer);
+        assert_eq!(interrupted(&mut lines), ["v"]);
+        turn_completed(&shared, "v", "interrupted");
+        let got = shape(&take(&queue));
+        let texts = got
+            .iter()
+            .filter(|event| event.starts_with("text "))
+            .count();
+        assert_eq!(texts, 3);
+        assert_eq!(
+            got[got.len() - 2],
+            "error Codex sent too many notifications before the turn/start result: 2 events \
+             were dropped and 0 text parts were joined"
+        );
+        assert_eq!(got[got.len() - 1], format!("end {turn} Failed"));
+    }
+
+    /// Review of PR #157, P3-2: over the bound, the early buffer keeps a
+    /// small copy of `turn/started` and `turn/completed`, and the turn still
+    /// starts and ends for the supervisor.
+    #[test]
+    fn the_kept_turn_notes_over_the_bound_are_small_copies() {
+        let (shared, _lines) = shared();
+        let (key, queue) = member_on_t(&shared);
+        let (p, _, mut answer) = waiting_turn(&shared, key);
+        let huge = "e".repeat(2 * MAX_EARLY_TURN_BYTES);
+        note(
+            &shared,
+            "turn/started",
+            &json!({ "threadId": "t", "turn": { "id": "v", "items": [], "status": "inProgress", "error": { "message": huge } } }),
+        );
+        note(
+            &shared,
+            "turn/completed",
+            &json!({ "threadId": "t", "turn": { "id": "v", "items": [], "status": "failed", "error": { "message": huge, "codexErrorInfo": "other", "additionalDetails": null } } }),
+        );
+        {
+            let state = shared.lock();
+            let early = &state.members[&key].early;
+            assert!(early.bytes <= 2 * SMALL_NOTE_BYTES, "{}", early.bytes);
+        }
+        turn_result(&shared, p, "v");
+        let turn = answer_turn(&mut answer);
+        let got = shape(&take(&queue));
+        assert_eq!(got.first(), Some(&format!("start {turn}")));
+        assert_eq!(got.last(), Some(&format!("end {turn} Failed")));
+    }
+
+    /// Review of PR #157, P3-1: a turn that Codex started alone ended in the
+    /// early buffer and took the late record. The real late turn then goes
+    /// to the parser; its late result interrupts it, and its end reaches the
+    /// parser, so that the thread has no turn after it.
+    #[test]
+    fn a_late_turn_that_the_parser_took_gets_its_interrupt() {
+        let (shared, mut lines) = shared();
+        let (key, _queue) = member_on_t(&shared);
+        let (p1, _, _answer) = waiting_turn(&shared, key);
+        end_call(&shared, p1);
+        let (p2, _, mut answer) = waiting_turn(&shared, key);
+        turn_started(&shared, "alone");
+        turn_completed(&shared, "alone", "completed");
+        turn_result(&shared, p2, "v2");
+        answer_turn(&mut answer);
+        turn_started(&shared, "v2");
+        turn_completed(&shared, "v2", "completed");
+        turn_started(&shared, "v1");
+        assert!(shared.lock().members[&key].parser.has_turn());
+        let _ = interrupted(&mut lines);
+        turn_result(&shared, p1, "v1");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        turn_completed(&shared, "v1", "interrupted");
+        assert!(!shared.lock().members[&key].parser.has_turn());
+    }
+
+    /// Review of PR #157, P2-2: the default limits fit in the limits of the
+    /// supervisor, with a margin. The readiness check (`codex login status`,
+    /// `CHECK_LIMIT` of `cli_env::service`) takes at most 10 s of
+    /// `START_LIMIT`.
+    #[test]
+    fn the_default_limits_fit_in_the_limits_of_the_supervisor() {
+        use crate::supervisor::actor::{PROMPT_LIMIT, START_LIMIT};
+        let options = CodexOptions::default();
+        let margin = Duration::from_secs(5);
+        let readiness = Duration::from_secs(10);
+        let start =
+            readiness + options.handshake_timeout + Duration::from_secs(1) + options.start_timeout;
+        assert!(start + margin <= START_LIMIT, "{start:?}");
+        assert!(options.thread_timeout < options.start_timeout);
+        let prompt = options.late_wait + options.request_timeout;
+        assert!(prompt + Duration::from_secs(1) < PROMPT_LIMIT, "{prompt:?}");
+    }
+
+    /// Review of PR #157, P2-1: a prompt that waits for the late guard sends
+    /// its `turn/start` soon after the late turn ends, not at the end of the
+    /// guard (the request limit).
+    #[tokio::test]
+    async fn the_end_of_a_late_turn_wakes_a_prompt_that_waits() {
+        let options = CodexOptions {
+            request_timeout: Duration::from_secs(30),
+            late_wait: Duration::from_secs(10),
+            ..CodexOptions::default()
+        };
+        let (shared, mut lines) = shared_with(options);
+        let (key, _queue) = member_on_t(&shared);
+        shared
+            .lock()
+            .mark_late(&SessionId::from("t"), "v1".into(), false);
+        let server = AppServer {
+            shared: Arc::clone(&shared),
+            pid: 0,
+        };
+        let input = InputId::new_v7();
+        let call = server.start_turn(key, &input, json!({}), Duration::from_secs(30));
+        tokio::pin!(call);
+        // The prompt waits: no `turn/start` goes out.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut call)
+                .await
+                .is_err()
+        );
+        assert!(lines.try_recv().is_err());
+        turn_completed(&shared, "v1", "interrupted");
+        let begin = Instant::now();
+        let sent = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut call => panic!("the call ended"),
+                line = lines.recv() => line,
+            }
+        })
+        .await;
+        assert!(
+            matches!(sent, Ok(Some(WriterMessage::Line(line))) if line.contains("turn/start")),
+            "no turn/start in time"
+        );
+        assert!(begin.elapsed() < Duration::from_secs(2));
     }
 }
