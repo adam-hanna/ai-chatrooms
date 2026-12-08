@@ -171,14 +171,49 @@ impl Harness {
     }
 
     /// Waits until each member is `idle` and has nothing pending.
+    ///
+    /// The hub commits a claim (`in_turn`) before the actor sets `running`,
+    /// so the snapshot alone can show `idle` with nothing pending while a
+    /// member holds a claimed delivery. The wait thus also reads the store:
+    /// no delivery of the room is `pending` or `in_turn`, and no turn row of
+    /// an agent is `running`.
     async fn wait_at_rest(&self, core: &Core, room: &RoomId) {
-        self.eventually("each member is idle with nothing pending", async || {
-            let snapshot = get_room_with(core, room.clone()).await.unwrap();
-            snapshot.members.iter().all(|member| {
-                member.name == "human"
-                    || (member.state == MemberState::Idle && member.pending_deliveries == 0)
-            })
-        })
+        self.eventually(
+            "each member is idle, no delivery is open and no turn runs",
+            async || {
+                let snapshot = get_room_with(core, room.clone()).await.unwrap();
+                let idle = snapshot.members.iter().all(|member| {
+                    member.name == "human"
+                        || (member.state == MemberState::Idle && member.pending_deliveries == 0)
+                });
+                if !idle {
+                    return false;
+                }
+                for message in messages(core, room).await {
+                    let deliveries = core.store().deliveries(room, message.seq).await.unwrap();
+                    if deliveries.iter().any(|delivery| {
+                        matches!(
+                            delivery.state,
+                            DeliveryState::Pending | DeliveryState::InTurn
+                        )
+                    }) {
+                        return false;
+                    }
+                }
+                for member in &snapshot.members {
+                    let turns = core
+                        .store()
+                        .supervisor()
+                        .turns_of(&member.id)
+                        .await
+                        .unwrap();
+                    if turns.iter().any(|turn| turn.state == TurnState::Running) {
+                        return false;
+                    }
+                }
+                true
+            },
+        )
         .await;
     }
 
@@ -292,6 +327,17 @@ async fn reviewer_waits(core: &Core, room: &RoomId, reviewer: &MemberId) -> bool
             .unwrap()
             .iter()
             .any(|turn| turn.state == TurnState::Running)
+}
+
+/// The token of a bus URL: its last path segment.
+fn token_of(url: &str) -> &str {
+    url.rsplit('/').next().unwrap()
+}
+
+/// The path of a bus URL, with the token: all after `host:port`.
+fn path_of(url: &str) -> &str {
+    let rest = url.strip_prefix("http://").unwrap();
+    &rest[rest.find('/').unwrap()..]
 }
 
 /// The texts of each `prompt` of a member, in order.
@@ -679,7 +725,9 @@ async fn a_kill_in_a_turn_and_a_relaunch_lose_no_message() {
     assert_log(&core, &room, &ids, |seq| u32::from(seq == 4)).await;
 
     // Each agent resumed the session of the first run, with a new bus URL.
-    // The old URL does not work on the new bus.
+    // The old token does not work on the new bus: the test sends it to the
+    // address of the new bus, and the bus answers `404` (an unknown token).
+    let new_addr = core.bus().unwrap().local_addr();
     for (name, id) in [(IMPL, &impl_id), (REVIEWER, &reviewer_id)] {
         let calls = h2.control(name).calls(id);
         assert_eq!(
@@ -695,28 +743,238 @@ async fn a_kill_in_a_turn_and_a_relaunch_lose_no_message() {
             .unwrap()
             .bus_url
             .clone();
-        assert_ne!(new_url.expose(), old_urls[name].expose(), "{name}");
+        assert_ne!(
+            token_of(new_url.expose()),
+            token_of(old_urls[name].expose()),
+            "{name}"
+        );
+        let old_token_on_new_bus = format!("http://{new_addr}{}", path_of(old_urls[name].expose()));
         let old = call_over_http(
-            old_urls[name].expose(),
+            &old_token_on_new_bus,
             "send",
-            json!({"to": ["human"], "body": "an old URL"}),
+            json!({"to": ["human"], "body": "an old token"}),
         )
         .await;
-        assert!(old.is_err(), "{name}: {old:?}");
+        let error = old.expect_err("the new bus refuses the old token");
+        assert!(error.message.contains("404"), "{name}: {error}");
     }
     // The message of the killed turn is delivered again: the first prompt of
-    // the new reviewer driver carries #4.
+    // the new reviewer driver carries #4, in the exact shape of PRD 7.4.
     let reviewer_prompts = prompts(&h2.b, &reviewer_id);
-    assert!(
-        reviewer_prompts[0].contains(&format!("#4 from \"{IMPL}\", result>>>\n{}", RESULTS[1])),
-        "{}",
-        reviewer_prompts[0]
+    assert_turn_input(
+        &reviewer_prompts[0],
+        REVIEWER,
+        &[Item {
+            seq: 4,
+            from: IMPL,
+            kind: MessageKind::Result,
+            body: RESULTS[1],
+        }],
     );
     assert_eq!(messages(&core, &room).await.len(), 7, "no old URL posted");
     h2.shut_down(&core).await;
     for fake in [&h.a, &h.b] {
         assert_eq!(fake.violations(), Vec::<String>::new());
     }
+}
+
+/// Waits until the member runs a turn: its delivery of `seq` is `in_turn`
+/// and it has a `turns` row in `running`. The hub commits `in_turn` before
+/// the actor reads the claim, so the turn row is the sign that the turn runs.
+async fn wait_turn_runs(h: &Harness, core: &Core, room: &RoomId, seq: i64, member: &MemberId) {
+    h.eventually(&format!("the turn of #{seq} runs"), async || {
+        find_delivery(core, room, seq, member).await.map(|d| d.0) == Some(DeliveryState::InTurn)
+            && core
+                .store()
+                .supervisor()
+                .turns_of(member)
+                .await
+                .unwrap()
+                .iter()
+                .any(|turn| turn.state == TurnState::Running)
+    })
+    .await;
+}
+
+/// One turn at a time (PRD 7.4): a message that arrives while its member
+/// runs a turn waits, and the member gets it in its next turn. The fake
+/// driver records a `prompt` during a running turn as a violation (and
+/// panics), so a supervisor that starts a second turn fails here (review of
+/// PR #160, P1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_for_a_busy_member_waits_for_its_next_turn() {
+    let dir = data_dir();
+    let repo = repo(dir.path());
+    let h = Harness::new(dir.path());
+    let busy = turn(vec![
+        FakeStep::Wait("busy".to_owned()),
+        send(REVIEWER, RESULTS[0], MessageKind::Result),
+    ]);
+    h.scripts(
+        FakeScript {
+            turns: vec![busy, turn(Vec::new())],
+            ..FakeScript::default()
+        },
+        FakeScript::default(),
+    );
+    let core = h.start().await;
+    let (room, ids) = create_room(&core, &repo).await;
+    let impl_id = ids[IMPL].clone();
+    h.wait_at_rest(&core, &room).await;
+
+    assert_eq!(post_task(&core, &room).await, 1);
+    wait_turn_runs(&h, &core, &room, 1, &impl_id).await;
+    // A second message for `impl` while its turn runs.
+    const SECOND: &str = "Also export the credit notes.";
+    let draft = MessageDraft {
+        to: vec![IMPL.to_owned()],
+        body: SECOND.to_owned(),
+        kind: None,
+        reply_to: None,
+    };
+    let second = post_message_with(&core, room.clone(), draft)
+        .await
+        .unwrap()
+        .seq;
+    assert_eq!(second, 2);
+    h.eventually("the second message waits", async || {
+        get_room_with(&core, room.clone())
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.id == impl_id && m.pending_deliveries == 1)
+    })
+    .await;
+    assert_eq!(
+        prompts(&h.a, &impl_id).len(),
+        2,
+        "no prompt while the turn runs"
+    );
+
+    h.a.release("busy");
+    h.eventually("the second message is done", async || {
+        find_delivery(&core, &room, second, &impl_id)
+            .await
+            .map(|d| d.0)
+            == Some(DeliveryState::Done)
+    })
+    .await;
+    h.wait_at_rest(&core, &room).await;
+    // The second message came in the next turn, alone.
+    let impl_prompts = prompts(&h.a, &impl_id);
+    assert_eq!(
+        impl_prompts.len(),
+        3,
+        "the first turn and two delivery turns"
+    );
+    assert_turn_input(
+        &impl_prompts[2],
+        IMPL,
+        &[Item {
+            seq: second,
+            from: "human",
+            kind: MessageKind::Message,
+            body: SECOND,
+        }],
+    );
+    assert_eq!(h.a.violations(), Vec::<String>::new());
+    h.shut_down(&core).await;
+}
+
+/// A kill while both agents are in a turn (review of PR #160, P2-1): `impl`
+/// waits after its `send` of #4, and `reviewer` waits in its turn of #4. The
+/// recovery counts one attempt for each `in_turn` delivery (PRD 7.4: "the app
+/// restarts mid-turn"; design 4.4), and each agent gets its message again.
+/// Nothing is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_while_both_agents_are_in_a_turn_counts_one_attempt_for_each() {
+    let dir = data_dir();
+    let repo = repo(dir.path());
+    let h = Harness::new(dir.path());
+    let impl_second = turn(vec![
+        send(REVIEWER, RESULTS[1], MessageKind::Result),
+        FakeStep::Wait("impl after its send".to_owned()),
+    ]);
+    let reviewer_second = turn(vec![FakeStep::Wait("reviewer".to_owned())]);
+    h.scripts(
+        FakeScript {
+            turns: vec![
+                turn(vec![send(REVIEWER, RESULTS[0], MessageKind::Result)]),
+                impl_second,
+            ],
+            ..FakeScript::default()
+        },
+        reviewer_script(vec![review_turn(REVIEWS[0]), reviewer_second]),
+    );
+    let core = h.start().await;
+    let (room, ids) = create_room(&core, &repo).await;
+    let (impl_id, reviewer_id) = (ids[IMPL].clone(), ids[REVIEWER].clone());
+    h.wait_at_rest(&core, &room).await;
+    post_task(&core, &room).await;
+    wait_turn_runs(&h, &core, &room, 3, &impl_id).await;
+    wait_turn_runs(&h, &core, &room, 4, &reviewer_id).await;
+    tokio::time::timeout(WAIT, core.abort())
+        .await
+        .expect("the abort waits for each task of the core");
+    drop(core);
+
+    // The relaunch. Each agent ends its turn with no send.
+    let h2 = Harness::new(dir.path());
+    h2.scripts(FakeScript::default(), FakeScript::default());
+    let core = h2.start().await;
+    h2.wait_at_rest(&core, &room).await;
+
+    let log = messages(&core, &room).await;
+    assert_eq!(
+        log.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        [1, 2, 3, 4],
+        "nothing is lost, and no message comes twice"
+    );
+    assert_eq!(
+        delivery(&core, &room, 1, &impl_id).await,
+        (DeliveryState::Done, 0)
+    );
+    assert_eq!(
+        delivery(&core, &room, 2, &reviewer_id).await,
+        (DeliveryState::Done, 0)
+    );
+    assert_eq!(
+        delivery(&core, &room, 3, &impl_id).await,
+        (DeliveryState::Done, 1)
+    );
+    assert_eq!(
+        delivery(&core, &room, 4, &reviewer_id).await,
+        (DeliveryState::Done, 1)
+    );
+    // The first prompt of each new driver carries its message again.
+    assert_turn_input(
+        &prompts(&h2.a, &impl_id)[0],
+        IMPL,
+        &[Item {
+            seq: 3,
+            from: REVIEWER,
+            kind: MessageKind::Task,
+            body: REVIEWS[0],
+        }],
+    );
+    assert_turn_input(
+        &prompts(&h2.b, &reviewer_id)[0],
+        REVIEWER,
+        &[Item {
+            seq: 4,
+            from: IMPL,
+            kind: MessageKind::Result,
+            body: RESULTS[1],
+        }],
+    );
+    // The kill ran no shutdown step on the old drivers.
+    for (fake, id) in [(&h.a, &impl_id), (&h.b, &reviewer_id)] {
+        assert!(!fake.calls(id).contains(&FakeCall::Shutdown));
+        assert_eq!(fake.live_tasks(), 0);
+        assert_eq!(fake.violations(), Vec::<String>::new());
+    }
+    h2.shut_down(&core).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -781,6 +1039,11 @@ async fn a_member_that_needs_a_login_takes_its_message_after_retry() {
         delivery(&core, &room, 2, &reviewer_id).await.0 == DeliveryState::Done
     })
     .await;
+    // A login error does not count an attempt (PRD 7.4).
+    assert_eq!(
+        delivery(&core, &room, 2, &reviewer_id).await,
+        (DeliveryState::Done, 0)
+    );
     h.wait_at_rest(&core, &room).await;
     let reviewer_prompts = prompts(&h.b, &reviewer_id);
     assert_eq!(reviewer_prompts.len(), 2, "the first turn and the message");
@@ -802,10 +1065,20 @@ async fn a_member_that_needs_a_login_takes_its_message_after_retry() {
 // Source check (the notes of PR #83 for this issue)
 // ---------------------------------------------------------------------------
 
+/// `NotImplemented` is in the pattern of a match arm: it comes before the
+/// `=>` of the line. An arm that returns the variant (`_ => Err(..)`) is not.
+fn names_it_in_a_pattern(line: &str) -> bool {
+    match (line.find("NotImplemented"), line.find("=>")) {
+        (Some(name), Some(arrow)) => name < arrow,
+        _ => false,
+    }
+}
+
 /// The `NotImplemented` variants of wave 0 are permanent, and no code may
 /// return them now that M1 is complete. Outside test code and comments, each
 /// line that names one is its definition (`StoreError`, `ProcessError`,
-/// `BusError`) or a match pattern (`=>` on the line).
+/// `BusError`) or a match pattern (`NotImplemented` before the `=>` of the
+/// line).
 #[test]
 fn no_code_outside_tests_makes_a_not_implemented_value() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -830,7 +1103,7 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
             }
             if line == "NotImplemented," || line == "NotImplemented(&'static str)," {
                 definitions += 1;
-            } else if !line.contains("=>") {
+            } else if !names_it_in_a_pattern(line) {
                 found.push(format!("{}:{}: {line}", path.display(), index + 1));
             }
         }
@@ -841,4 +1114,20 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
         Vec::<String>::new(),
         "code that makes NotImplemented"
     );
+}
+
+/// The rule of the source check itself: a pattern passes, and an arm that
+/// returns the variant does not (review of PR #160, P2-3).
+#[test]
+fn the_source_check_refuses_an_arm_that_returns_not_implemented() {
+    assert!(names_it_in_a_pattern(
+        "| StoreError::NotImplemented) => CommandError::from(other),"
+    ));
+    assert!(names_it_in_a_pattern(
+        "StoreError::NotImplemented => ErrorKind::Unavailable,"
+    ));
+    assert!(!names_it_in_a_pattern(
+        "_ => Err(StoreError::NotImplemented),"
+    ));
+    assert!(!names_it_in_a_pattern("Err(StoreError::NotImplemented)"));
 }
