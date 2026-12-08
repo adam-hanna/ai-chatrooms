@@ -73,11 +73,12 @@
 use std::collections::HashMap;
 use std::fmt;
 
+pub use super::turn_input::TurnNote;
 use crate::cli_env::ProviderError;
 use crate::drivers::{DriverError, DriverEvent, DriverResult, ErrorKind, StopReason};
 use crate::hub::TurnBatch;
 use crate::model::{
-    InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, SessionId, TurnId,
+    InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, Seq, SessionId, TurnId,
 };
 use crate::store::InputOutcome;
 
@@ -139,6 +140,10 @@ struct Turn {
     /// `BeginTurn` was given.
     begun: bool,
     early_end: Option<EarlyEnd>,
+    /// The `seq` of each message of the batch (empty for a first turn).
+    seqs: Vec<Seq>,
+    /// The driver sent `Error { kind: OutputLost }` for this turn.
+    output_lost: bool,
 }
 
 /// The state of one member actor.
@@ -183,6 +188,13 @@ pub struct Machine {
     /// last turn. A late `ToolResult` goes to the turn of its tool call
     /// (PRD 6.1).
     tools: HashMap<String, TurnId>,
+    /// The messages of the last turn whose output the driver lost
+    /// (`ErrorKind::OutputLost`, issue #170). A batch with one of them gets
+    /// [`TurnNote::OutputLost`]. A turn that ends `Completed` or
+    /// `Interrupted` removes its messages. The list holds the messages of one
+    /// batch at most, and lives only in memory: after a restart of the core
+    /// the input comes again with no note.
+    lost_output: Vec<Seq>,
 }
 
 impl fmt::Debug for Machine {
@@ -248,6 +260,7 @@ impl Machine {
             claim: None,
             want_claim: false,
             tools: HashMap::new(),
+            lost_output: Vec::new(),
         }
     }
 
@@ -326,9 +339,10 @@ pub enum Effect {
     /// `HubHandle::claim_deliveries` with this input. The answer is
     /// [`Input::Claimed`], a failure is [`Input::EffectFailed`].
     Claim(InputId),
-    /// `prompt` with the turn input of the batch (`render_turn_input` with a
-    /// new `TurnMarker`). The result is [`Input::Prompted`].
-    Prompt(InputId, TurnBatch),
+    /// `prompt` with the turn input of the batch (`render_turn_input_with`
+    /// with a new `TurnMarker` and the note). The result is
+    /// [`Input::Prompted`].
+    Prompt(InputId, TurnBatch, TurnNote),
     FinishInputs {
         inputs: Vec<InputId>,
         turn: Option<TurnId>,
@@ -662,10 +676,11 @@ impl fmt::Debug for Effect {
                 .debug_tuple("Claim")
                 .field(&SafeId(input.as_str()))
                 .finish(),
-            Effect::Prompt(input, batch) => f
+            Effect::Prompt(input, batch, note) => f
                 .debug_tuple("Prompt")
                 .field(&SafeId(input.as_str()))
                 .field(&RedactedBatch(batch))
+                .field(note)
                 .finish(),
             Effect::FinishInputs {
                 inputs,
@@ -1079,6 +1094,8 @@ impl Machine {
                     id: None,
                     begun: false,
                     early_end: None,
+                    seqs: Vec::new(),
+                    output_lost: false,
                 });
                 self.call = Some(Call::Prompt(input.clone()));
                 out.push(Effect::PromptFirstTurn(input));
@@ -1162,16 +1179,24 @@ impl Machine {
         if self.state == MemberState::Idle && self.call.is_none() && self.driver {
             self.state = MemberState::Running;
             self.want_claim = false;
+            let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
+            let note = if seqs.iter().any(|seq| self.lost_output.contains(seq)) {
+                TurnNote::OutputLost
+            } else {
+                TurnNote::Plain
+            };
             self.turn = Some(Turn {
                 input: input.clone(),
                 first: false,
                 id: None,
                 begun: false,
                 early_end: None,
+                seqs,
+                output_lost: false,
             });
             self.call = Some(Call::Prompt(input.clone()));
             self.set_status(out);
-            out.push(Effect::Prompt(input, batch));
+            out.push(Effect::Prompt(input, batch, note));
         } else {
             // The member left `idle` while the claim was open. The deliveries
             // did not reach a turn, so no attempt is counted.
@@ -1375,6 +1400,7 @@ impl Machine {
         if !turn.first && stop != StopReason::Failed {
             self.restarts = 0;
         }
+        self.keep_lost_output(&turn, stop);
         if turn.first {
             // A failed first turn still made the session durable: the member
             // is `idle` (design 4.2).
@@ -1522,6 +1548,17 @@ impl Machine {
                 self.transcript(event, out);
                 self.enter_error(MemberErrorKind::LoginNeeded, message, false, out);
             }
+            DriverEvent::Error {
+                kind: ErrorKind::OutputLost,
+                ..
+            } => {
+                // The driver stops the process: the turn ends `Failed`, and
+                // its messages get the note at their next turn.
+                if let Some(turn) = self.turn.as_mut().filter(|turn| !turn.first) {
+                    turn.output_lost = true;
+                }
+                self.transcript(event, out);
+            }
             DriverEvent::Error { .. }
             | DriverEvent::TextDelta { .. }
             | DriverEvent::ToolCall { .. }
@@ -1574,11 +1611,23 @@ impl Machine {
 
     // ---- failures ----
 
+    /// Issue #170: the messages of a turn whose output the driver lost get
+    /// the note at their next turn. A turn that ends `Completed` or
+    /// `Interrupted` handled its messages, so they need no note again.
+    fn keep_lost_output(&mut self, turn: &Turn, stop: StopReason) {
+        if turn.output_lost && stop == StopReason::Failed {
+            self.lost_output.clone_from(&turn.seqs);
+        } else if stop != StopReason::Failed {
+            self.lost_output.retain(|seq| !turn.seqs.contains(seq));
+        }
+    }
+
     /// Ends the open turn: `EndTurn` when it began, and the retry of its input.
     fn abort_turn(&mut self, stop: StopReason, count_attempt: bool, out: &mut Vec<Effect>) {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        self.keep_lost_output(&turn, stop);
         if turn.begun
             && let Some(id) = &turn.id
         {
@@ -1911,7 +1960,7 @@ mod tests {
             run(m, Input::Claimed(claim.clone(), Some(batch()))),
             vec![
                 Effect::SetStatus(status(MemberState::Running)),
-                Effect::Prompt(claim.clone(), batch())
+                Effect::Prompt(claim.clone(), batch(), TurnNote::Plain)
             ]
         );
         assert_eq!(run(m, Input::Prompted(claim.clone(), Ok(turn(id)))), vec![]);
@@ -1929,6 +1978,120 @@ mod tests {
         let mut m = idle_resumed();
         run_turn(&mut m, input(1), "t1");
         m
+    }
+
+    /// The note of the `Prompt` effect in `effects`.
+    fn prompt_note(effects: &[Effect]) -> Option<TurnNote> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Prompt(_, _, note) => Some(*note),
+            _ => None,
+        })
+    }
+
+    fn output_lost() -> Input {
+        Input::Driver(DriverEvent::Error {
+            message: "The driver could not read a line of the turn.".to_owned(),
+            kind: ErrorKind::OutputLost,
+            recoverable: false,
+        })
+    }
+
+    /// Issue #170: a turn whose output the driver lost ends `Failed` with
+    /// one counted attempt, the member resumes the same session, and the
+    /// next turn with its messages gets the note. The note stays over a
+    /// prompt that the dying driver refuses, and ends with a completed turn.
+    /// A turn that failed for another cause gives no note.
+    #[test]
+    fn a_lost_output_gives_the_note_to_the_retry_of_its_messages() {
+        let mut m = running_resumed();
+        let effects = run(&mut m, output_lost());
+        assert!(
+            matches!(effects.as_slice(), [Effect::Transcript(_)]),
+            "{effects:?}"
+        );
+        let effects = run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: retry(true),
+        }));
+        assert_eq!(effects.last(), Some(&Effect::Claim(input(2))));
+        // The hub answers the claim before the `Exited` of the driver: the
+        // prompt goes to the dying driver, with the note, and is refused.
+        let effects = run(&mut m, Input::Claimed(input(2), Some(batch())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::OutputLost));
+        let effects = run(
+            &mut m,
+            Input::Prompted(input(2), Err(DriverError::Exited { code: None })),
+        );
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![input(2)],
+            turn: None,
+            outcome: retry(false),
+        }));
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        // The resume of the same session, then the retry with the note.
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        assert_eq!(effects.last(), Some(&Effect::Claim(input(3))));
+        let effects = run(&mut m, Input::Claimed(input(3), Some(batch())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::OutputLost));
+        run(&mut m, Input::Prompted(input(3), Ok(turn("t2"))));
+        run(&mut m, started("t2"));
+        let effects = run(
+            &mut m,
+            completed("t2", StopReason::Completed, vec![input(3)]),
+        );
+        assert_eq!(effects.last(), Some(&Effect::Claim(input(4))));
+        // The completed turn handled the messages: no note again.
+        let effects = run(&mut m, Input::Claimed(input(4), Some(batch())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        run(&mut m, Input::Prompted(input(4), Ok(turn("t3"))));
+        run(&mut m, started("t3"));
+        // A turn that fails with no lost output gives no note.
+        run(&mut m, completed("t3", StopReason::Failed, vec![input(4)]));
+        let effects = run(&mut m, Input::Claimed(input(5), Some(batch())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+    }
+
+    /// Issue #170: the note goes only to a batch with a message of the lost
+    /// turn. An `Exited` that ends the lost turn (no `TurnCompleted` first)
+    /// keeps the messages too.
+    #[test]
+    fn the_note_goes_only_to_a_batch_with_a_lost_message() {
+        let mut m = running_resumed();
+        run(&mut m, output_lost());
+        let effects = run(&mut m, exited());
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: retry(true),
+        }));
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        assert_eq!(effects.last(), Some(&Effect::Claim(input(2))));
+        let mut other = batch();
+        other.items[0].seq = 7;
+        let effects = run(&mut m, Input::Claimed(input(2), Some(other.clone())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        run(&mut m, Input::Prompted(input(2), Ok(turn("t2"))));
+        run(&mut m, started("t2"));
+        run(
+            &mut m,
+            completed("t2", StopReason::Completed, vec![input(2)]),
+        );
+        let mut both = batch();
+        both.items.extend(other.items);
+        let effects = run(&mut m, Input::Claimed(input(3), Some(both)));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::OutputLost));
+        // A lost output in a first turn gives no note: it has no message.
+        let mut m = prompting_first_turn();
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        run(&mut m, started("t1"));
+        run(&mut m, output_lost());
+        run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
+        let effects = run(&mut m, Input::Claimed(input(2), Some(batch())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
     }
 
     /// Each input after a shutdown gives only `Log`, and `Shutdown` gives
@@ -3021,11 +3184,14 @@ mod tests {
             },
         ];
         let mut texts = vec![
-            format!("{:?}", Effect::Prompt(input(1), hostile.clone())),
+            format!(
+                "{:?}",
+                Effect::Prompt(input(1), hostile.clone(), TurnNote::Plain)
+            ),
             format!("{:?}", Input::Claimed(input(1), Some(hostile.clone()))),
             format!(
                 "{:?}",
-                Input::EffectFailed(Effect::Prompt(input(1), hostile.clone()))
+                Input::EffectFailed(Effect::Prompt(input(1), hostile.clone(), TurnNote::Plain))
             ),
         ];
         for event in events {
@@ -3289,7 +3455,7 @@ mod tests {
                 Effect::Resume(SessionId::from(token)),
                 Effect::PromptFirstTurn(id.clone()),
                 Effect::Claim(id.clone()),
-                Effect::Prompt(id.clone(), secret_batch(token)),
+                Effect::Prompt(id.clone(), secret_batch(token), TurnNote::Plain),
                 Effect::FinishInputs {
                     inputs: vec![id.clone()],
                     turn: Some(turn_id.clone()),
@@ -3759,7 +3925,7 @@ mod tests {
             }),
             Effect::Start,
             Effect::Resume(session("s0")),
-            Effect::Prompt(input(1), batch()),
+            Effect::Prompt(input(1), batch(), TurnNote::Plain),
             Effect::PromptFirstTurn(input(1)),
             Effect::DropDriver,
             Effect::ShutdownDriver,
@@ -4072,7 +4238,7 @@ mod tests {
         let mut prompts = 0;
         loop {
             let effects = run(&mut m, Input::Claimed(claim.clone(), Some(batch())));
-            let Some(Effect::Prompt(prompt, _)) = effects.last().cloned() else {
+            let Some(Effect::Prompt(prompt, ..)) = effects.last().cloned() else {
                 panic!("no prompt: {effects:?}");
             };
             prompts += 1;
@@ -4163,7 +4329,7 @@ mod tests {
     fn an_exit_during_the_call_wins_over_turn_running() {
         let mut m = idle_resumed();
         let effects = run(&mut m, Input::Claimed(input(1), Some(batch())));
-        assert!(matches!(effects.last(), Some(Effect::Prompt(id, _)) if *id == input(1)));
+        assert!(matches!(effects.last(), Some(Effect::Prompt(id, ..)) if *id == input(1)));
         assert_eq!(run(&mut m, exited()), vec![]);
         let effects = step(
             &mut m,
@@ -4206,7 +4372,7 @@ mod tests {
         let mut prompts = 0;
         loop {
             let effects = run(&mut m, Input::Claimed(claim.clone(), Some(batch())));
-            let Some(Effect::Prompt(prompt, _)) = effects.last().cloned() else {
+            let Some(Effect::Prompt(prompt, ..)) = effects.last().cloned() else {
                 panic!("no prompt: {effects:?}");
             };
             prompts += 1;
@@ -4648,7 +4814,7 @@ mod tests {
                             inputs.push_back(ready("s1"));
                             inputs.push_back(Input::Started(Ok(session("s1"))));
                         }
-                        Effect::PromptFirstTurn(id) | Effect::Prompt(id, _) if turns > 10 => {
+                        Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) if turns > 10 => {
                             panic!("too many turns at {id}");
                         }
                         Effect::PromptFirstTurn(id) => {
@@ -4658,7 +4824,7 @@ mod tests {
                             inputs.push_back(started(&t));
                             inputs.push_back(completed(&t, StopReason::Completed, vec![id]));
                         }
-                        Effect::Prompt(id, batch) => {
+                        Effect::Prompt(id, batch, _) => {
                             turns += 1;
                             prompts.push(batch.items.iter().map(|item| item.seq).collect());
                             let t = format!("t{turns}");
@@ -4857,7 +5023,7 @@ mod tests {
                                 });
                                 cli_turn = None;
                             }
-                            Effect::PromptFirstTurn(id) | Effect::Prompt(id, _) => {
+                            Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) => {
                                 launches += 1;
                                 call = Some(Call::Prompt(id));
                             }
@@ -5272,7 +5438,7 @@ mod tests {
                         self.cli_turn = None;
                         self.queue.clear();
                     }
-                    Effect::PromptFirstTurn(id) | Effect::Prompt(id, _) => {
+                    Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) => {
                         assert!(self.driver_live && self.driver_ready, "{effect:?}");
                         // One turn at a time.
                         assert!(

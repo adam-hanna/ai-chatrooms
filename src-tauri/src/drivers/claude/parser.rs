@@ -43,7 +43,11 @@
 //!   content. A known line with an unknown shape is [`Parsed::Invalid`], never
 //!   a guessed value. A line that the parser refuses as a whole (not JSON, not
 //!   an object, too long, too many values) is [`Parsed::Lost`]: it can be the
-//!   `result` of the turn, so the driver must know of it (#140).
+//!   `result` of the turn, so the driver must know of it (#140). For a line
+//!   that is too long or has too many values, the parser first reads its
+//!   start ([`StreamParser::on_lost_line`], #170): a known type that is not
+//!   `result` is not lost, and a `result` whose start tells the stop reason
+//!   ends the turn.
 //!
 //! No log line of this module holds a value of a line.
 
@@ -88,6 +92,234 @@ const INTERRUPT_REASONS: &[&str] = &["aborted_tools", "aborted_streaming"];
 /// an alias of the CLI, not a model name.
 const DEFAULT_MODEL_VALUE: &str = "default";
 
+/// The bytes of the start of a lost line that the driver keeps and reads
+/// (issue #170). The reader reads the rest of the line and drops it.
+pub const LOST_LINE_PREFIX_BYTES: usize = 8 * 1024;
+
+/// The line types that `protocol::read_map` knows, but `result`. A lost line
+/// of one of these types is not the end of the turn.
+const KNOWN_TYPES: &[&str] = &[
+    "system",
+    "stream_event",
+    "assistant",
+    "user",
+    "control_response",
+    "control_request",
+    "rate_limit_event",
+    "command_lifecycle",
+];
+
+/// The top-level fields that [`scan_lost_prefix`] found in the start of a
+/// lost line. A field is `None` when the start does not hold its whole value.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LostPrefix {
+    /// `type`.
+    pub kind: Option<String>,
+    pub subtype: Option<String>,
+    /// `Some(None)`: `terminal_reason` is `null`.
+    pub terminal_reason: Option<Option<String>>,
+    pub is_error: Option<bool>,
+    /// The key `local_command` is in the start.
+    pub local_command: bool,
+    /// A key that the scan reads came two times: the scan stopped, and the
+    /// line is not known.
+    pub conflict: bool,
+}
+
+impl LostPrefix {
+    /// The stop reason of a lost `result` by the order of PRD 6.1, when the
+    /// start holds each field that the order needs: `terminal_reason`, then
+    /// `is_error`, then `terminal_reason: "completed"`. `None`: not known.
+    fn stop(&self) -> Option<StopReason> {
+        if self.conflict || self.local_command {
+            return None;
+        }
+        // `terminal_reason` comes first in the order: with no value of it,
+        // the turn can be an interrupt.
+        let reason = self.terminal_reason.as_ref()?.as_deref();
+        if reason.is_some_and(|reason| INTERRUPT_REASONS.contains(&reason)) {
+            return Some(StopReason::Interrupted);
+        }
+        if self.is_error? {
+            return Some(StopReason::Failed);
+        }
+        Some(if reason == Some("completed") {
+            StopReason::Completed
+        } else {
+            StopReason::Failed
+        })
+    }
+}
+
+/// Reads the top-level `type`, `subtype`, `terminal_reason`, `is_error` and
+/// the key `local_command` from the start of a lost line (issue #170). The
+/// scan is bounded by the length of `prefix`: it reads the bytes in one pass
+/// with no recursion, keeps no value but these, and stops at the first byte
+/// that is not JSON or at the end of the start. A value that the start cuts is not read.
+/// No log line holds a value of the line.
+pub fn scan_lost_prefix(prefix: &[u8]) -> LostPrefix {
+    let mut facts = LostPrefix::default();
+    let mut scan = Scan {
+        bytes: prefix,
+        at: 0,
+    };
+    // `None`: the start ended or is not JSON. The facts so far stay.
+    let _ = scan.object(&mut facts);
+    facts
+}
+
+/// A bounded reader of the start of one JSON object.
+struct Scan<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Scan<'a> {
+    fn space(&mut self) {
+        while self
+            .bytes
+            .get(self.at)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.at += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.space();
+        self.bytes.get(self.at).copied()
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        (self.peek()? == byte).then(|| self.at += 1)
+    }
+
+    /// A whole string, with its quotes, not decoded.
+    fn raw_string(&mut self) -> Option<&'a [u8]> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        let start = self.at;
+        self.at += 1;
+        loop {
+            match *self.bytes.get(self.at)? {
+                b'\\' => self.at += 2,
+                b'"' => {
+                    self.at += 1;
+                    return self.bytes.get(start..self.at);
+                }
+                _ => self.at += 1,
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        serde_json::from_slice(self.raw_string()?).ok()
+    }
+
+    /// A number or a literal. It must end before the end of the start.
+    fn scalar(&mut self) -> Option<&'a [u8]> {
+        self.space();
+        let start = self.at;
+        while !matches!(
+            *self.bytes.get(self.at)?,
+            b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+        ) {
+            self.at += 1;
+        }
+        (self.at > start).then(|| &self.bytes[start..self.at])
+    }
+
+    /// Skips one whole value.
+    fn skip(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'"' => {
+                self.raw_string()?;
+            }
+            b'{' | b'[' => {
+                let mut depth = 0_usize;
+                loop {
+                    match *self.bytes.get(self.at)? {
+                        b'"' => {
+                            self.raw_string()?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                self.at += 1;
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.at += 1;
+                }
+            }
+            _ => {
+                self.scalar()?;
+            }
+        }
+        Some(())
+    }
+
+    fn object(&mut self, facts: &mut LostPrefix) -> Option<()> {
+        self.expect(b'{')?;
+        if self.peek()? == b'}' {
+            return Some(());
+        }
+        loop {
+            let key = self.raw_string()?;
+            self.expect(b':')?;
+            match key {
+                b"\"type\"" => set(&mut facts.kind, self.string()?, &mut facts.conflict)?,
+                b"\"subtype\"" => {
+                    set(&mut facts.subtype, self.string()?, &mut facts.conflict)?;
+                }
+                b"\"is_error\"" => {
+                    let value = match self.scalar()? {
+                        b"true" => true,
+                        b"false" => false,
+                        _ => return None,
+                    };
+                    set(&mut facts.is_error, value, &mut facts.conflict)?;
+                }
+                b"\"terminal_reason\"" => {
+                    let value = if self.peek()? == b'"' {
+                        Some(self.string()?)
+                    } else if self.scalar()? == b"null" {
+                        None
+                    } else {
+                        return None;
+                    };
+                    set(&mut facts.terminal_reason, value, &mut facts.conflict)?;
+                }
+                b"\"local_command\"" => {
+                    facts.local_command = true;
+                    self.skip()?;
+                }
+                _ => self.skip()?,
+            }
+            match self.peek()? {
+                b',' => self.at += 1,
+                _ => return Some(()),
+            }
+        }
+    }
+}
+
+/// Sets a field of the scan one time. A second value is a conflict: the scan
+/// stops (`None`).
+fn set<T>(slot: &mut Option<T>, value: T, conflict: &mut bool) -> Option<()> {
+    if slot.is_some() {
+        *conflict = true;
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
+}
+
 /// One result of [`StreamParser::on_line`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parsed {
@@ -106,9 +338,10 @@ pub enum Parsed {
     /// The parser refused the whole line: it is not JSON, not a JSON object,
     /// longer than [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES), or
     /// holds more than [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES)
-    /// values. Its type is not known, so it can be the `result` of the
-    /// running turn: the driver arms its lost-line timer (#140). The text of
-    /// the error holds no content.
+    /// values, and its start does not tell that it is not the `result`
+    /// ([`StreamParser::on_lost_line`]). It can be the `result` of the
+    /// running turn: the driver arms its lost-line timer (#140, #170). The
+    /// text of the error holds no content.
     Lost(ProtocolError),
     /// The line gives nothing.
     Ignore,
@@ -376,7 +609,7 @@ impl StreamParser {
                     }
                     self.on_inbound(read.inbound, &mut out);
                 }
-                Err(error) => self.on_error(error, line.len(), &mut out),
+                Err(error) => self.on_error(error, line, &mut out),
             }
         }
         if out.is_empty() {
@@ -396,7 +629,8 @@ impl StreamParser {
         id
     }
 
-    fn on_error(&mut self, error: ProtocolError, bytes: usize, out: &mut Vec<Parsed>) {
+    fn on_error(&mut self, error: ProtocolError, line: &str, out: &mut Vec<Parsed>) {
+        let bytes = line.len();
         match error {
             ProtocolError::Shape { what, .. } => {
                 debug!(%error, "claude: a known line has an unknown shape");
@@ -423,12 +657,15 @@ impl StreamParser {
                 debug!(%error, bytes, "claude: refused a line that is too large");
                 out.push(Parsed::Invalid(error));
             }
+            // The whole line is refused, but it is JSON as far as the
+            // parse read it: its start can tell its type (#170).
+            ProtocolError::TooManyValues { .. } | ProtocolError::TooLong { .. } => {
+                debug!(%error, bytes, "claude: refused a whole line; its start is read");
+                out.extend(self.on_lost_line(line.as_bytes(), error));
+            }
             // The whole line is refused, and its type is not known: it can
             // be the `result` of the turn. The driver sees the loss (#140).
-            ProtocolError::TooManyValues { .. }
-            | ProtocolError::TooLong { .. }
-            | ProtocolError::NotJson
-            | ProtocolError::NotObject => {
+            ProtocolError::NotJson | ProtocolError::NotObject => {
                 debug!(%error, bytes, "claude: refused a whole line");
                 out.push(Parsed::Lost(error));
             }
@@ -574,13 +811,7 @@ impl StreamParser {
             return;
         }
         if compaction_open {
-            out.push(Parsed::Event(DriverEvent::Error {
-                message: "The CLI did not end a compaction. The driver hid the text and the \
-                          tool calls of the turn after the compaction started."
-                    .to_owned(),
-                kind: ErrorKind::Other,
-                recoverable: true,
-            }));
+            out.push(Parsed::Event(compaction_not_ended()));
         }
         if result.is_local_command() {
             // The reply to a slash command is not a turn (PRD 6.1). The driver
@@ -629,6 +860,85 @@ impl StreamParser {
         self.finish_turn(stop, &uuids, out);
     }
 
+    /// A line that the driver could not read whole (issue #170): longer than
+    /// [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES), or with more than
+    /// [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES) values. `prefix`
+    /// is the start of the line; the parser reads at most
+    /// [`LOST_LINE_PREFIX_BYTES`] of it with [`scan_lost_prefix`]. `error` is
+    /// the cause of the loss.
+    ///
+    /// - A known type that is not `result`: the line is not the end of the
+    ///   turn. `[Parsed::Ignore]`; its events are lost.
+    /// - A `result` whose start holds each field of the order of PRD 6.1:
+    ///   the turn ends with that stop reason, as for a readable `result`
+    ///   (with no `Usage`, and with no steered input of
+    ///   `user_message_uuids`). A failed turn gets an `Error` with no text of
+    ///   the line.
+    /// - Each other line (no `type` in the start, an unknown type, a
+    ///   `result` that the start does not decide, a key two times, the key
+    ///   `local_command`): `[Parsed::Lost(error)]`.
+    pub fn on_lost_line(&mut self, prefix: &[u8], error: ProtocolError) -> Vec<Parsed> {
+        let prefix = &prefix[..prefix.len().min(LOST_LINE_PREFIX_BYTES)];
+        let facts = scan_lost_prefix(prefix);
+        let mut out = Vec::new();
+        match facts.kind.as_deref() {
+            _ if facts.conflict => out.push(Parsed::Lost(error)),
+            Some("result") => match facts.stop() {
+                Some(stop) => self.on_lost_result(&facts, stop, &mut out),
+                None => {
+                    debug!(%error, "claude: a lost result line; its start does not tell the end");
+                    out.push(Parsed::Lost(error));
+                }
+            },
+            Some(kind) if KNOWN_TYPES.contains(&kind) => {
+                debug!(%error, kind, "claude: dropped a line that is not the end of the turn");
+            }
+            _ => out.push(Parsed::Lost(error)),
+        }
+        if out.is_empty() {
+            out.push(Parsed::Ignore);
+        }
+        out
+    }
+
+    /// A `result` that the driver could not read whole, with a stop reason
+    /// from its start (issue #170).
+    fn on_lost_result(&mut self, facts: &LostPrefix, stop: StopReason, out: &mut Vec<Parsed>) {
+        // Any `result` ends a compaction.
+        let compaction_open = std::mem::take(&mut self.compacting);
+        if self.turn.is_none() {
+            debug!("claude: ignored a lost result with no running turn");
+            return;
+        }
+        debug!(
+            ?stop,
+            "claude: a result line too large to read; its start ends the turn"
+        );
+        if compaction_open {
+            out.push(Parsed::Event(compaction_not_ended()));
+        }
+        if stop == StopReason::Failed {
+            let message = if facts.is_error == Some(true) {
+                format!(
+                    "The turn failed ({}).",
+                    plain_name(facts.subtype.as_deref().unwrap_or("no subtype"))
+                )
+            } else {
+                let reason = facts.terminal_reason.clone().flatten();
+                format!(
+                    "The turn ended with the reason {}.",
+                    plain_name(reason.as_deref().unwrap_or("none"))
+                )
+            };
+            out.push(Parsed::Event(DriverEvent::Error {
+                message,
+                kind: ErrorKind::Other,
+                recoverable: false,
+            }));
+        }
+        self.finish_turn(stop, &[], out);
+    }
+
     /// Ends the running turn. `uuids` are the `user_message_uuids` of the
     /// `result`: a steered input that the turn took also when no
     /// `command_lifecycle` event said so.
@@ -651,6 +961,17 @@ impl StreamParser {
             stop,
             inputs,
         }));
+    }
+}
+
+/// The `Error` of a `result` that comes while a compaction is open.
+fn compaction_not_ended() -> DriverEvent {
+    DriverEvent::Error {
+        message: "The CLI did not end a compaction. The driver hid the text and the tool calls \
+                  of the turn after the compaction started."
+            .to_owned(),
+        kind: ErrorKind::Other,
+        recoverable: true,
     }
 }
 
@@ -2340,6 +2661,155 @@ mod tests {
             "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}}}",
             "y".repeat(MAX_LINE_BYTES)
         );
+        // Its start tells a known type that is not `result` (#170): not lost.
+        assert_eq!(parser.on_line(&line), [Parsed::Ignore]);
+        // The same line with `type` after the long text: the start does not
+        // tell the type, so the line is lost.
+        let late = format!(
+            "{{\"event\":{{\"text\":\"{}\"}},\"type\":\"stream_event\"}}",
+            "y".repeat(MAX_LINE_BYTES)
+        );
+        assert_eq!(
+            parser.on_line(&late),
+            [Parsed::Lost(ProtocolError::TooLong {
+                bytes: late.len(),
+                limit: MAX_LINE_BYTES
+            })]
+        );
+        assert!(parser.running_turn().is_some());
+    }
+
+    /// Issue #170: the scan of the start of a lost line reads the top-level
+    /// fields only, and only whole values.
+    #[test]
+    fn the_scan_of_a_lost_start_reads_only_whole_top_level_values() {
+        let facts = scan_lost_prefix(
+            br#" { "a": {"type": "x", "b": [1, "]}", {"c": null}]}, "type" : "result",
+                "subtype":"su\u0063cess", "is_error": false, "terminal_reason": null, "n": -1.5e3,
+                "result": "long"#,
+        );
+        assert_eq!(
+            facts,
+            LostPrefix {
+                kind: Some("result".to_owned()),
+                subtype: Some("success".to_owned()),
+                terminal_reason: Some(None),
+                is_error: Some(false),
+                local_command: false,
+                conflict: false,
+            }
+        );
+        // A value that the end of the start cuts is not read.
+        for cut in [
+            r#"{"type":"res"#,
+            r#"{"type":"result","is_error":tr"#,
+            r#"{"type":"result","is_error":true"#,
+            r#"{"type":"result","terminal_reason":"comp"#,
+        ] {
+            let facts = scan_lost_prefix(cut.as_bytes());
+            assert!(
+                facts.stop().is_none() && facts.kind.as_deref() != Some("res"),
+                "{cut}: {facts:?}"
+            );
+        }
+        // Not JSON, not an object, or a key two times: nothing known.
+        assert_eq!(scan_lost_prefix(b"[1,2]"), LostPrefix::default());
+        assert_eq!(scan_lost_prefix(b"not json"), LostPrefix::default());
+        let twice = scan_lost_prefix(br#"{"type":"assistant","type":"result","#);
+        assert!(twice.conflict, "{twice:?}");
+        // A nested `type` is not the type of the line.
+        let nested = scan_lost_prefix(br#"{"message":{"type":"result"},"x":"#);
+        assert_eq!(nested.kind, None);
+    }
+
+    /// The stop reason from the start of a lost `result` follows the order
+    /// of PRD 6.1. A start that does not hold a field that the order needs
+    /// gives no stop reason.
+    #[test]
+    fn the_stop_of_a_lost_result_follows_the_order_of_prd_6_1() {
+        let cases: &[(&str, Option<StopReason>)] = &[
+            (
+                r#""terminal_reason":"aborted_tools","x":"#,
+                Some(StopReason::Interrupted),
+            ),
+            (
+                r#""is_error":true,"terminal_reason":"aborted_streaming","x":"#,
+                Some(StopReason::Interrupted),
+            ),
+            (
+                r#""is_error":true,"terminal_reason":"completed","x":"#,
+                Some(StopReason::Failed),
+            ),
+            (
+                r#""is_error":false,"terminal_reason":"completed","x":"#,
+                Some(StopReason::Completed),
+            ),
+            (
+                r#""is_error":false,"terminal_reason":"max_turns","x":"#,
+                Some(StopReason::Failed),
+            ),
+            (
+                r#""is_error":false,"terminal_reason":null,"x":"#,
+                Some(StopReason::Failed),
+            ),
+            // `is_error` with no `terminal_reason`: an interrupt is possible.
+            (r#""is_error":true,"x":"#, None),
+            (r#""is_error":false,"x":"#, None),
+            (r#""terminal_reason":"completed","x":"#, None),
+            // A slash command reply is never a lost line in M1: not known.
+            (
+                r#""is_error":false,"terminal_reason":"completed","local_command":"c","x":"#,
+                None,
+            ),
+        ];
+        for (fields, stop) in cases {
+            let start = format!(r#"{{"type":"result",{fields}"#);
+            assert_eq!(scan_lost_prefix(start.as_bytes()).stop(), *stop, "{start}");
+        }
+    }
+
+    /// Issue #170: an oversize `result` with a readable start ends the turn
+    /// with the stop reason of its start, and a failed one gets an `Error`
+    /// with no text of the line. An oversize `result` that the start does
+    /// not decide is lost. With no running turn a lost `result` gives
+    /// nothing.
+    #[test]
+    fn an_oversize_result_with_a_readable_start_ends_the_turn() {
+        let long = "r".repeat(MAX_LINE_BYTES);
+        let too_long = |fields: &str| format!(r#"{{"type":"result",{fields},"result":"{long}"}}"#);
+        let (mut parser, turn_id) = running();
+        let parsed = parser.on_line(&too_long(
+            r#""is_error":false,"terminal_reason":"completed""#,
+        ));
+        assert_eq!(
+            parsed,
+            [Parsed::Event(DriverEvent::TurnCompleted {
+                turn_id,
+                stop: StopReason::Completed,
+                inputs: vec![InputId::from("in-1")],
+            })]
+        );
+        let (mut parser, turn_id) = running();
+        let parsed = parser.on_line(&too_long(
+            r#""subtype":"error_during_execution","is_error":true,"terminal_reason":"api_error""#,
+        ));
+        assert_eq!(
+            parsed,
+            [
+                Parsed::Event(DriverEvent::Error {
+                    message: "The turn failed (error_during_execution).".to_owned(),
+                    kind: ErrorKind::Other,
+                    recoverable: false,
+                }),
+                Parsed::Event(DriverEvent::TurnCompleted {
+                    turn_id,
+                    stop: StopReason::Failed,
+                    inputs: vec![InputId::from("in-1")],
+                }),
+            ]
+        );
+        let (mut parser, _) = running();
+        let line = too_long(r#""is_error":false"#);
         assert_eq!(
             parser.on_line(&line),
             [Parsed::Lost(ProtocolError::TooLong {
@@ -2348,6 +2818,29 @@ mod tests {
             })]
         );
         assert!(parser.running_turn().is_some());
+        let mut idle = StreamParser::new();
+        let line = too_long(r#""is_error":false,"terminal_reason":"completed""#);
+        assert_eq!(idle.on_line(&line), [Parsed::Ignore]);
+        // The start that the driver gives (the reader keeps only it) reads
+        // the same.
+        let (mut parser, _) = running();
+        let parsed = parser.on_lost_line(
+            &line.as_bytes()[..LOST_LINE_PREFIX_BYTES],
+            ProtocolError::TooLong {
+                bytes: line.len(),
+                limit: MAX_LINE_BYTES,
+            },
+        );
+        assert!(
+            matches!(
+                parsed.as_slice(),
+                [Parsed::Event(DriverEvent::TurnCompleted {
+                    stop: StopReason::Completed,
+                    ..
+                })]
+            ),
+            "{parsed:?}"
+        );
     }
 
     #[test]

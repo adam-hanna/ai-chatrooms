@@ -305,7 +305,24 @@ on_mcp_status() {
               -e "s|http://127.0.0.1:[0-9]*/mcp/TOKEN|$url|g"
 }
 
+# A line of more than 32 MiB (MAX_LINE_BYTES of the driver): an
+# `assistant` line, or a `result` that ends the turn as completed. The long
+# text comes after the fields that tell the type (issue #170).
+oversize_assistant() {
+    printf '{"type":"assistant","message":{"id":"msg_big","role":"assistant","content":[{"type":"text","text":"'
+    head -c 33554500 /dev/zero | tr '\000' 'a'
+    printf '"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
+}
+
+oversize_result() {
+    printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"session_id":"%s","result":"' "$session"
+    head -c 33554500 /dev/zero | tr '\000' 'r'
+    printf '"}\n'
+}
+
+users=0
 on_user() {
+    users=$((users + 1))
     case "$scenario" in
         exit_mid_turn)
             replay | sed -n '1,5p'
@@ -320,6 +337,25 @@ on_user() {
         lost_result_cut)
             replay | sed '$d'
             replay | sed -n '$p' | cut -c1-40
+            ;;
+        lost_second_result)
+            # The first turn is normal; each later turn loses its `result`.
+            if [ "$users" -eq 1 ]; then
+                replay
+            else
+                replay | sed '$d'
+                replay | sed -n '$p' | cut -c1-40
+            fi
+            ;;
+        oversize_event_then_slow_result)
+            replay | sed '$d'
+            oversize_assistant
+            sleep 1
+            replay | sed -n '$p'
+            ;;
+        oversize_result)
+            replay | sed '$d'
+            oversize_result
             ;;
         init_other_session)
             replay | sed 's/"session_id":"[^"]*"/"session_id":"00000000-0000-4000-8000-000000000000"/'
