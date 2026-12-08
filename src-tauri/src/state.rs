@@ -1268,8 +1268,20 @@ mod tests {
             matches!(&install, crate::model::ProviderInstall::Installed { version, .. } if version == "fake-cli 1.0"),
             "{install:?}"
         );
-        let rows = core.store().process_log().all_children().await.unwrap();
-        assert!(!rows.is_empty(), "no CLI run is a recorded child");
+        // The manager writes the end of a row best effort, after the run
+        // returned: poll until each row ended, as `assert_no_open_child` does.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let rows = loop {
+            let rows = core.store().process_log().all_children().await.unwrap();
+            if !rows.is_empty() && rows.iter().all(|row| row.ended_at.is_some()) {
+                break rows;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the CLI runs are not ended recorded children: {rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         for row in &rows {
             assert_eq!(row.owner, "provider:p", "{row:?}");
             assert!(row.pid.is_some(), "{row:?}");
