@@ -1092,32 +1092,36 @@ impl SignalChild {
         assert!(platform::signal(&self.identity, platform::Signal::Term));
     }
 
-    /// Waits for the exit of the child, and reads each line up to the end of
-    /// its output.
-    fn wait(&mut self) -> (std::process::ExitStatus, Vec<String>) {
+    /// Waits for the exit of the child. Returns its status and the time of
+    /// the exit, from `try_wait`. It does not wait for the end of the output:
+    /// on macOS, a process that another test thread spawns at the same time
+    /// can inherit the write end of the pipe and keep it open.
+    fn wait(&mut self) -> (std::process::ExitStatus, std::time::Instant) {
         let deadline = std::time::Instant::now() + WAIT;
-        let status = loop {
+        loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
+                return (status, std::time::Instant::now());
             }
             assert!(
                 std::time::Instant::now() < deadline,
                 "the child did not end"
             );
             std::thread::sleep(RECHECK);
-        };
-        let mut rest = Vec::new();
+        }
+    }
+
+    /// `true` when a line of the child contains `text`. It reads until that
+    /// line, the end of the output, or `limit`, whichever comes first.
+    fn output_has(&self, text: &str, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match self.lines.recv_timeout(left) {
-                Ok(line) => rest.push(line),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("the output of the child did not end")
-                }
+                Ok(line) if line.contains(text) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
             }
         }
-        (status, rest)
     }
 
     fn assert_gone(identity: &ProcessIdentity, what: &str) {
@@ -1165,12 +1169,10 @@ fn an_exit_signal_runs_the_shutdown_of_the_core() {
         SignalMode::Graceful,
     );
     child.signal_term();
-    let (status, rest) = child.wait();
+    let (status, _) = child.wait();
     assert_eq!(status.code(), Some(128 + 15), "{status:?}");
-    assert!(
-        rest.iter().any(|line| line.contains("SHUTDOWN DONE")),
-        "{rest:?}"
-    );
+    // The child prints the line before its exit.
+    assert!(child.output_has("SHUTDOWN DONE", WAIT));
     SignalChild::assert_gone(&child.watchdog, "the watchdog");
     SignalChild::assert_gone(&child.sleeper, "the child of the core");
     let wal = child.dir.path().join(format!("{DATABASE_FILE}-wal"));
@@ -1206,17 +1208,14 @@ fn a_hung_app_ends_after_the_limit_of_the_graceful_end() {
     );
     let started = std::time::Instant::now();
     child.signal_term();
-    let (status, rest) = child.wait();
-    let took = started.elapsed();
+    let (status, exited) = child.wait();
+    let took = exited - started;
     assert_eq!(status.code(), Some(128 + 15), "{status:?}");
     assert!(
         took >= ai_chatrooms::process::GRACEFUL_EXIT_LIMIT,
         "the hard end came after {took:?}, before the limit"
     );
-    assert!(
-        !rest.iter().any(|line| line.contains("SHUTDOWN DONE")),
-        "{rest:?}"
-    );
+    assert!(!child.output_has("SHUTDOWN DONE", Duration::from_millis(500)));
     SignalChild::assert_gone(&child.sleeper, "the child of the core");
     SignalChild::assert_gone(&child.watchdog, "the watchdog");
 }
@@ -1232,13 +1231,13 @@ fn a_second_signal_ends_a_hung_app_at_once() {
     let mut child = SignalChild::start("a_second_signal_ends_a_hung_app_at_once", SignalMode::Hung);
     let started = std::time::Instant::now();
     child.signal_term();
-    // The request of the first signal runs, and it changes nothing. Then
-    // the second signal comes: a signal sent while the first one is still
-    // pending would merge with it.
+    // The second signal comes during the graceful end: after the request of
+    // the first one ran (and changed nothing).
     child.wait_for_line("EXIT REQUESTED");
     child.signal_term();
-    let (status, _) = child.wait();
-    let took = started.elapsed();
+    // The time of the exit, not of the end of the output (see `wait`).
+    let (status, exited) = child.wait();
+    let took = exited - started;
     assert_eq!(status.code(), Some(128 + 15), "{status:?}");
     assert!(
         took < ai_chatrooms::process::GRACEFUL_EXIT_LIMIT,
@@ -1261,8 +1260,8 @@ fn signal_child(dir: PathBuf, mode: SignalMode) {
     runtime.block_on(async move {
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         ai_chatrooms::process::set_exit_request(move |code| {
-            // The parent sends a second signal only after this line: two
-            // pending signals of one kind merge into one.
+            // The second-signal test sends its second signal after this
+            // line, during the graceful end.
             println!("EXIT REQUESTED");
             let _ = exit_tx.send(code);
         });
@@ -1400,4 +1399,36 @@ async fn a_failed_watchdog_start_gives_a_fixed_text_with_no_path() {
         "{error}"
     );
     assert!(!error.contains("no-such-app"), "{error}");
+}
+
+/// Review round 1 of PR #162, P2: the later-start delete takes only marked
+/// folders. An unmarked `scratch.old-x` folder stays with its file, and a
+/// link `scratch.old-y` to a marked folder out of the data directory does not
+/// lead to a delete of that folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmarked_or_linked_old_scratch_folder_stays() {
+    let dir = data_dir();
+    let unmarked = dir.path().join(format!("{SCRATCH_DIR}.old-x"));
+    std::fs::create_dir_all(&unmarked).unwrap();
+    std::fs::write(unmarked.join("keep.txt"), "user data").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("marked");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join(SCRATCH_MARKER), "").unwrap();
+    std::fs::write(target.join("keep.txt"), "user data").unwrap();
+    let link = dir.path().join(format!("{SCRATCH_DIR}.old-y"));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let h = Harness::new(dir.path());
+    let core = h.start().await;
+    assert!(unmarked.join("keep.txt").is_file());
+    assert!(target.join("keep.txt").is_file());
+    assert!(target.join(SCRATCH_MARKER).is_file());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    shut_down(&core, &h).await;
 }

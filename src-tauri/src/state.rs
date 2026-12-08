@@ -941,11 +941,22 @@ async fn prepare_scratch_root(root: &Path) -> Result<()> {
                 })?;
                 // The failed delete can have removed the marker before it
                 // stopped: mark the folder again, so that a later start
-                // deletes it.
-                if let Err(error) =
-                    tokio::fs::write(aside.join(SCRATCH_MARKER), b"made by AI Chatrooms\n").await
-                {
-                    tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                // deletes it. `write_private_file` does not follow a link,
+                // and a marker that is still there is kept.
+                let marker = aside.join(SCRATCH_MARKER);
+                let marked = tokio::task::spawn_blocking(move || {
+                    platform::write_private_file(&marker, b"made by AI Chatrooms\n")
+                })
+                .await;
+                match marked {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                    }
                 }
             }
         }
