@@ -56,17 +56,69 @@ const MAX_OPEN_TOOLS: usize = 1024;
 /// late message of an ended turn gives no event and no error.
 const MAX_ENDED_TURNS: usize = 64;
 
+/// The most stale turns that the parser keeps. Above the limit, the oldest
+/// one is forgotten (it counts as ended).
+const MAX_STALE_TURNS: usize = 64;
+
+/// A Codex turn that the parser ended by force (or that started while another
+/// turn was active and then was ended by force), and that Codex has not ended
+/// yet. Codex can still run it: a `turn/start` now would steer it (#10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleTurn {
+    /// `turn.id` of Codex.
+    pub vendor: String,
+    /// Codex sent `turn/started` for it. Codex refuses `turn/interrupt` before
+    /// that.
+    pub started: bool,
+}
+
 /// The state of one thread: the turn in progress, the inputs of that turn,
-/// and the tool items that wait for their result.
+/// the tool items that wait for their result, and the stale turns.
 ///
-/// Recovery rule for the driver. An `Err` of [`ThreadParser::on_notification`]
-/// keeps the state, but two cases leave a turn that no later notification can
-/// end: a `turn/completed` of the active turn that the parser cannot read, and
-/// a `turn/started` of another turn while a turn is active. Then
-/// [`ThreadParser::is_blocked`] is true. After each `Err`, the driver checks
-/// it, and if it is true, sends the events of
-/// [`ThreadParser::fail_active_turn`]. The driver also calls
-/// `fail_active_turn` when the process exits or a turn passes its time limit.
+/// A turn that the parser ends by force can still run in Codex. The parser
+/// keeps each such Codex turn as a stale turn ([`StaleTurn`]) until Codex ends
+/// it, and tells the driver what to interrupt. A `turn/started` of another
+/// turn while a turn is active is kept: when the active turn ends in the
+/// normal way, that turn becomes the active turn; when the driver ends the
+/// active turn by force, it becomes a stale turn.
+///
+/// Rules for the driver (issue #106; also on #67):
+///
+/// 1. `prompt` guard. If [`ThreadParser::has_turn`], return `TurnRunning`.
+///    Also keep a flag of your own from the send of `turn/start` until its
+///    result: `has_turn` is `false` in that window. If only stale turns
+///    remain ([`ThreadParser::is_busy`] and not `has_turn`), do rule 3, then
+///    wait for notifications until `is_busy` is `false`, with a time limit.
+///    At the limit, call [`ThreadParser::forget_stale_turns`] and continue. A
+///    `turn/start` result that names a stale or ended turn is `Err`: return
+///    it as the error of `prompt`.
+/// 2. Recovery after an error. An `Err` of
+///    [`ThreadParser::on_notification`] keeps the state, but a
+///    `turn/completed` of the active turn that the parser cannot read, or of
+///    the waiting turn with no `turn/started`, or a `turn/started` of a third
+///    turn while the active turn and a kept turn run, leaves a turn that no
+///    later notification can end. Then [`ThreadParser::is_blocked`] is true. After
+///    each `Err`, if `is_blocked`, send the events of
+///    [`ThreadParser::fail_active_turn`], then do rule 3.
+/// 3. Interrupts. After `fail_active_turn`, and after each
+///    `on_notification`, send `turn/interrupt`
+///    ([`super::protocol::turn_interrupt_params`]) for each ID of
+///    [`ThreadParser::take_interrupts`]. When that request fails (for
+///    example `no active turn to interrupt`), call
+///    [`ThreadParser::forget_stale_turn`]. When it succeeds, Codex ends the
+///    turn with `turn/completed`, and the parser forgets the turn then.
+/// 4. Time limit of a turn. Call `fail_active_turn`, send its events, then
+///    rule 3.
+/// 5. Process exit. For each thread: `fail_active_turn`, send its events,
+///    then `forget_stale_turns` (the process took its turns with it), then
+///    `Exited`.
+/// 6. The driver leaves (`shutdown`, or a drop of the driver) while the
+///    process runs on for other threads. Call `fail_active_turn`: the active
+///    turn, the waiting turn and a turn that started during the active turn
+///    become stale turns. Send `turn/interrupt` for each ID of
+///    `take_interrupts`. Keep each stale turn that did not start (its
+///    `turn/started` comes later) as an orphan of the process: when its
+///    `turn/started` comes, send `turn/interrupt` for it too.
 pub struct ThreadParser {
     next_turn_id: TurnIdSource,
     /// A turn that `turn/start` returned and that has no `turn/started` yet.
@@ -82,6 +134,10 @@ pub struct ThreadParser {
     last_context_tokens: Option<u64>,
     /// The Codex IDs of the last ended turns, oldest first.
     ended: VecDeque<String>,
+    /// A Codex turn that started while the active turn has no end yet.
+    next: Option<String>,
+    /// The stale turns, oldest first, with a flag: `turn/interrupt` was taken.
+    stale: Vec<(StaleTurn, bool)>,
     /// A protocol error left a turn that only `fail_active_turn` ends.
     blocked: bool,
 }
@@ -109,6 +165,8 @@ impl std::fmt::Debug for ThreadParser {
             .field("waiting", &self.expected.as_ref().map(|turn| &turn.id))
             .field("in_compaction", &self.in_compaction)
             .field("blocked", &self.blocked)
+            .field("next", &self.next.is_some())
+            .field("stale", &self.stale.len())
             .finish_non_exhaustive()
     }
 }
@@ -130,6 +188,8 @@ impl ThreadParser {
             in_compaction: false,
             last_context_tokens: None,
             ended: VecDeque::new(),
+            next: None,
+            stale: Vec::new(),
             blocked: false,
         }
     }
@@ -146,11 +206,65 @@ impl ThreadParser {
         self.expected.as_ref().map(|turn| &turn.id)
     }
 
+    /// The Codex ID of the turn between the `turn/start` result and
+    /// `turn/started`.
+    pub fn waiting_vendor_turn(&self) -> Option<&str> {
+        self.expected.as_ref().map(|turn| turn.vendor.as_str())
+    }
+
     /// True from the `turn/start` result until the end of the turn: an active
     /// turn, or a turn that waits for `turn/started`. This is the `TurnRunning`
-    /// guard of `prompt`: a second `turn/start` steers the turn (#10).
+    /// guard of `prompt`: a second `turn/start` steers the turn (#10). It is
+    /// `false` between the send of `turn/start` and its result: the driver
+    /// keeps its own flag for that window (rule 1 of [`ThreadParser`]).
     pub fn has_turn(&self) -> bool {
         self.active.is_some() || self.expected.is_some()
+    }
+
+    /// [`Self::has_turn`], or a stale turn: Codex can still run a turn of this
+    /// thread, so a `turn/start` now would steer it (#10).
+    pub fn is_busy(&self) -> bool {
+        self.has_turn() || !self.stale.is_empty()
+    }
+
+    /// The stale turns, oldest first.
+    pub fn stale_turns(&self) -> Vec<StaleTurn> {
+        self.stale.iter().map(|(turn, _)| turn.clone()).collect()
+    }
+
+    /// The Codex turn IDs to send `turn/interrupt` for now: each stale turn
+    /// that started in Codex, one time each. A stale turn whose `turn/started`
+    /// comes later is in a later call.
+    pub fn take_interrupts(&mut self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (turn, taken) in &mut self.stale {
+            if turn.started && !*taken {
+                *taken = true;
+                ids.push(turn.vendor.clone());
+            }
+        }
+        ids
+    }
+
+    /// `turn/interrupt` of a stale turn failed: the parser forgets that turn.
+    /// It counts as ended.
+    pub fn forget_stale_turn(&mut self, vendor: &str) {
+        if let Some(position) = self
+            .stale
+            .iter()
+            .position(|(turn, _)| turn.vendor == vendor)
+        {
+            self.stale.remove(position);
+            self.remember_ended(vendor);
+        }
+    }
+
+    /// The time limit of rule 1, or a process exit: the parser forgets each
+    /// stale turn. They count as ended.
+    pub fn forget_stale_turns(&mut self) {
+        for (turn, _) in std::mem::take(&mut self.stale) {
+            self.remember_ended(&turn.vendor);
+        }
     }
 
     /// True when a protocol error left a turn that only
@@ -170,13 +284,18 @@ impl ThreadParser {
     /// - No turn gives no event.
     ///
     /// It clears the active turn, the waiting turn, the compaction flag and
-    /// the blocked flag. A later notification of an ended Codex turn gives no
-    /// event. A late `ToolResult` of a tool item of that turn is still an
-    /// event.
+    /// the blocked flag. The Codex turns can still run: each one becomes a
+    /// stale turn (also a turn that started while the active turn ran). Then
+    /// send `turn/interrupt` for each ID of [`Self::take_interrupts`] (rule 3
+    /// of [`ThreadParser`]).
+    ///
+    /// A later notification of such a turn gives no event, except the events
+    /// that belong to the session: a `ToolResult` of an open tool call,
+    /// `Usage`, `Compacted`, and an `Error` of kind `LoginNeeded`.
     pub fn fail_active_turn(&mut self) -> Vec<DriverEvent> {
         let mut events = Vec::with_capacity(3);
         if let Some(turn) = self.active.take() {
-            self.remember_ended(&turn.vendor);
+            self.make_stale(&turn.vendor, true);
             events.push(DriverEvent::TurnCompleted {
                 turn_id: turn.id,
                 stop: StopReason::Failed,
@@ -184,7 +303,7 @@ impl ThreadParser {
             });
         }
         if let Some(turn) = self.expected.take() {
-            self.remember_ended(&turn.vendor);
+            self.make_stale(&turn.vendor, false);
             events.push(DriverEvent::TurnStarted {
                 turn_id: turn.id.clone(),
             });
@@ -193,6 +312,9 @@ impl ThreadParser {
                 stop: StopReason::Failed,
                 inputs: turn.inputs,
             });
+        }
+        if let Some(next) = self.next.take() {
+            self.make_stale(&next, true);
         }
         self.in_compaction = false;
         self.blocked = false;
@@ -226,7 +348,7 @@ impl ThreadParser {
                 what: "the turn/start result",
                 reason: "no `turn.id`",
             })?;
-        if self.ended.iter().any(|ended| ended == vendor) {
+        if self.is_ended(vendor) || self.is_stale(vendor) {
             return Err(ProtocolError::Shape {
                 what: "the turn/start result",
                 reason: "the turn already ended",
@@ -281,6 +403,15 @@ impl ThreadParser {
     fn turn_started(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
         const WHAT: &str = "turn/started";
         let vendor = turn_id_member(params, WHAT)?;
+        if let Some((turn, _)) = self
+            .stale
+            .iter_mut()
+            .find(|(turn, _)| turn.vendor == vendor)
+        {
+            // `take_interrupts` gives it now.
+            turn.started = true;
+            return Ok(Vec::new());
+        }
         if self.is_ended(vendor) {
             return Ok(Vec::new());
         }
@@ -288,13 +419,26 @@ impl ThreadParser {
             if active.vendor == vendor {
                 return Ok(Vec::new());
             }
-            // Codex runs another turn. The parser cannot tell how the active
-            // turn ended: only `fail_active_turn` ends it.
-            self.blocked = true;
-            return Err(ProtocolError::Shape {
-                what: WHAT,
-                reason: "a turn started while another turn is active",
-            });
+            // Codex runs another turn while the active turn has no end yet.
+            // Keep it: it becomes the active turn when the active turn ends.
+            match self.next.as_deref() {
+                None => {
+                    tracing::debug!("turn/started of another turn while a turn is active");
+                    self.next = Some(vendor.to_owned());
+                    return Ok(Vec::new());
+                }
+                Some(next) if next == vendor => return Ok(Vec::new()),
+                Some(_) => {
+                    // A third turn: the parser keeps it as a stale turn, and
+                    // only `fail_active_turn` ends the other two.
+                    self.make_stale(vendor, true);
+                    self.blocked = true;
+                    return Err(ProtocolError::Shape {
+                        what: WHAT,
+                        reason: "a third turn started while two turns run",
+                    });
+                }
+            }
         }
         let turn = match self.expected.take() {
             Some(expected) if expected.vendor == vendor => expected,
@@ -325,6 +469,19 @@ impl ThreadParser {
                 return Err(error);
             }
         };
+        if let Some(position) = self
+            .stale
+            .iter()
+            .position(|(turn, _)| turn.vendor == vendor)
+        {
+            // Codex ended a stale turn: forget it.
+            self.stale.remove(position);
+            self.remember_ended(vendor);
+            return Ok(Vec::new());
+        }
+        if self.next.as_deref() == Some(vendor) {
+            return self.kept_turn_completed(vendor, params);
+        }
         if self.is_ended(vendor) {
             return Ok(Vec::new());
         }
@@ -383,7 +540,72 @@ impl ThreadParser {
             stop,
             inputs: active.inputs,
         });
+        // A turn that started during the active turn is the active turn now.
+        if let Some(vendor) = self.next.take() {
+            let turn = match self.expected.take() {
+                Some(expected) if expected.vendor == vendor => expected,
+                other => {
+                    self.expected = other;
+                    Turn {
+                        vendor,
+                        id: (self.next_turn_id)(),
+                        inputs: Vec::new(),
+                        final_error: None,
+                    }
+                }
+            };
+            events.push(DriverEvent::TurnStarted {
+                turn_id: turn.id.clone(),
+            });
+            self.active = Some(turn);
+        }
         Ok(events)
+    }
+
+    /// `turn/completed` of the turn that started during the active turn: it
+    /// ended first. When it is the waiting turn, its `TurnId` starts and ends
+    /// now, with the true status and its inputs.
+    fn kept_turn_completed(
+        &mut self,
+        vendor: &str,
+        params: &Value,
+    ) -> Result<Vec<DriverEvent>, ProtocolError> {
+        const WHAT: &str = "turn/completed";
+        let waiting = self
+            .expected
+            .as_ref()
+            .is_some_and(|turn| turn.vendor == vendor);
+        let stop = match params["turn"].get("status").and_then(Value::as_str) {
+            Some("completed") => Some(StopReason::Completed),
+            Some("interrupted") => Some(StopReason::Interrupted),
+            Some("failed") => Some(StopReason::Failed),
+            _ => None,
+        };
+        let (Some(stop), true) = (stop, waiting) else {
+            if waiting {
+                // Only `fail_active_turn` ends the waiting turn now.
+                self.blocked = true;
+                return Err(ProtocolError::shape(WHAT, "no known `turn.status`"));
+            }
+            self.next = None;
+            self.remember_ended(vendor);
+            return Ok(Vec::new());
+        };
+        self.next = None;
+        self.remember_ended(vendor);
+        let Some(turn) = self.expected.take() else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![
+            DriverEvent::TurnStarted {
+                turn_id: turn.id.clone(),
+            },
+            DriverEvent::TurnCompleted {
+                turn_id: turn.id,
+                stop,
+                inputs: turn.inputs,
+            },
+        ])
     }
 
     fn text_delta(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
@@ -555,6 +777,15 @@ impl ThreadParser {
             .and_then(Value::as_bool)
             .ok_or(ProtocolError::shape(WHAT, "no `willRetry`"))?;
         let message = redact_bus_url(message);
+        let kind = error_kind(error.get("codexErrorInfo"), recoverable);
+        let turn = params.get("turnId").and_then(Value::as_str);
+        if kind == ErrorKind::Other
+            && turn.is_some_and(|turn| self.is_ended(turn) || self.is_stale(turn))
+        {
+            // An error of a turn that ended: it does not go to the next turn.
+            tracing::debug!("an error of a turn that ended");
+            return Ok(Vec::new());
+        }
         if !recoverable {
             let turn = params.get("turnId").and_then(Value::as_str);
             if let Some(active) = self.active.as_mut()
@@ -564,7 +795,7 @@ impl ThreadParser {
             }
         }
         Ok(vec![DriverEvent::Error {
-            kind: error_kind(error.get("codexErrorInfo"), recoverable),
+            kind,
             message,
             recoverable,
         }])
@@ -578,6 +809,37 @@ impl ThreadParser {
 
     fn is_ended(&self, vendor_turn: &str) -> bool {
         self.ended.iter().any(|ended| ended == vendor_turn)
+    }
+
+    fn is_stale(&self, vendor_turn: &str) -> bool {
+        self.stale
+            .iter()
+            .any(|(turn, _)| turn.vendor == vendor_turn)
+    }
+
+    /// Keeps a Codex turn that the parser ended by force. A turn that is
+    /// already stale keeps its flags; `started` only goes from `false` to
+    /// `true`.
+    fn make_stale(&mut self, vendor: &str, started: bool) {
+        if let Some((turn, _)) = self
+            .stale
+            .iter_mut()
+            .find(|(turn, _)| turn.vendor == vendor)
+        {
+            turn.started |= started;
+            return;
+        }
+        if self.stale.len() >= MAX_STALE_TURNS {
+            let (oldest, _) = self.stale.remove(0);
+            self.remember_ended(&oldest.vendor);
+        }
+        self.stale.push((
+            StaleTurn {
+                vendor: vendor.to_owned(),
+                started,
+            },
+            false,
+        ));
     }
 
     fn remember_ended(&mut self, vendor_turn: &str) {
@@ -1265,14 +1527,10 @@ mod tests {
 
     #[test]
     fn the_fixtures_hold_no_personal_data() {
-        let email = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]{2,}").unwrap();
-        let home = regex::Regex::new(r"/(Users|home)/").unwrap();
         let plan = regex::Regex::new(r#""(planType|plan_type)":"([^"]*)""#).unwrap();
         let host = regex::Regex::new(r#""serverName":"([^"]*)""#).unwrap();
         let ids = regex::Regex::new(r#""(chatgptAccountId|accountId|installationId)":"([^"]*)""#)
             .unwrap();
-        let secret =
-            regex::Regex::new(r"(sk-[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]{16,}|Bearer )").unwrap();
         let mut files = 0;
         for version in TESTED_VERSIONS {
             let dir = version_dir_in(&fixtures_root(), version).unwrap();
@@ -1282,9 +1540,10 @@ mod tests {
                     let text = fs::read_to_string(&path).unwrap();
                     let at = path.display();
                     files += 1;
-                    assert!(email.find(&text).is_none(), "{at}: an e-mail address");
-                    assert!(home.find(&text).is_none(), "{at}: a home directory");
-                    assert!(secret.find(&text).is_none(), "{at}: a credential");
+                    // The same patterns as for the joined deltas.
+                    if let Some(kind) = personal_data_in(&text) {
+                        panic!("{at}: {kind}");
+                    }
                     for found in plan.captures_iter(&text) {
                         assert_eq!(&found[2], "PLAN", "{at}: a plan name");
                     }
@@ -1865,18 +2124,52 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_turn_started_gives_one_event_and_another_turn_is_an_error() {
+    fn a_repeated_turn_started_gives_one_event_and_another_turn_waits_for_the_active_turn() {
         let mut parser = running();
         assert_eq!(
             parser.on_notification("turn/started", &started("v1")),
             Ok(vec![])
         );
-        assert!(
-            parser
-                .on_notification("turn/started", &started("v2"))
-                .is_err()
+        // Kept, with no event and no block (#106, P2-1).
+        assert_eq!(
+            parser.on_notification("turn/started", &started("v2")),
+            Ok(vec![])
         );
+        assert!(!parser.is_blocked());
         assert_eq!(parser.active_vendor_turn(), Some("v1"));
+        // Its delta has no turn yet.
+        assert_eq!(
+            parser.on_notification("item/agentMessage/delta", &delta("v2", "early")),
+            Ok(vec![])
+        );
+        // The end of the active turn starts it.
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v1", "completed", Value::Null)),
+            Ok(vec![
+                DriverEvent::TurnCompleted {
+                    turn_id: turn("turn-1"),
+                    stop: StopReason::Completed,
+                    inputs: vec![input("in-1")],
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: turn("turn-2")
+                },
+            ])
+        );
+        assert_eq!(parser.active_vendor_turn(), Some("v2"));
+        assert_eq!(
+            parser.on_notification("item/agentMessage/delta", &delta("v2", "x")),
+            Ok(vec![DriverEvent::TextDelta { text: "x".into() }])
+        );
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v2", "completed", Value::Null)),
+            Ok(vec![DriverEvent::TurnCompleted {
+                turn_id: turn("turn-2"),
+                stop: StopReason::Completed,
+                inputs: vec![],
+            }])
+        );
+        assert!(!parser.is_busy());
     }
 
     #[test]
@@ -2390,15 +2683,6 @@ mod tests {
             assert!(parser.is_blocked(), "{params}");
             assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
         }
-        // Another turn starts while a turn is active.
-        let mut parser = running();
-        assert!(
-            parser
-                .on_notification("turn/started", &started("v2"))
-                .is_err()
-        );
-        assert!(parser.is_blocked());
-        assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
         // The waiting turn ends with no turn/started.
         let mut parser = counter_parser();
         parser
@@ -2435,6 +2719,339 @@ mod tests {
         let mut idle = counter_parser();
         assert!(idle.on_notification("turn/completed", &json!({})).is_err());
         assert!(!idle.is_blocked());
+    }
+
+    fn error_of(vendor: &str, info: Value) -> Value {
+        json!({ "turnId": vendor, "willRetry": false,
+            "error": { "message": "m", "codexErrorInfo": info } })
+    }
+
+    fn stale(vendor: &str, started: bool) -> StaleTurn {
+        StaleTurn {
+            vendor: vendor.into(),
+            started,
+        }
+    }
+
+    /// Review of #100, P2-1: a turn that started while another turn ran is
+    /// not lost at a forced end. It becomes a stale turn and gets
+    /// `turn/interrupt`, and the next `prompt` waits for its end.
+    #[test]
+    fn a_forced_end_keeps_each_codex_turn_as_stale_until_codex_ends_it() {
+        let mut parser = running();
+        parser
+            .on_notification("turn/started", &started("v2"))
+            .unwrap();
+        assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
+        assert!(!parser.has_turn());
+        assert!(parser.is_busy());
+        assert_eq!(parser.stale_turns(), [stale("v1", true), stale("v2", true)]);
+        assert_eq!(parser.take_interrupts(), ["v1", "v2"]);
+        assert!(parser.take_interrupts().is_empty(), "one time each");
+
+        // The late messages of a stale turn give no event, but the events
+        // of the session.
+        assert_eq!(
+            parser.on_notification("item/agentMessage/delta", &delta("v2", "x")),
+            Ok(vec![])
+        );
+        assert_eq!(
+            parser.on_notification("error", &error_of("v2", json!("other"))),
+            Ok(vec![])
+        );
+        assert!(matches!(
+            parser
+                .on_notification("error", &error_of("v1", json!("unauthorized")))
+                .unwrap()
+                .as_slice(),
+            [DriverEvent::Error {
+                kind: ErrorKind::LoginNeeded,
+                ..
+            }]
+        ));
+        assert!(matches!(
+            parser
+                .on_notification("thread/tokenUsage/updated", &usage(5, json!(100)))
+                .unwrap()
+                .as_slice(),
+            [DriverEvent::Usage { .. }]
+        ));
+        // A `turn/start` result that names a stale turn steered it: `Err`.
+        assert!(
+            parser
+                .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } }))
+                .is_err()
+        );
+        assert!(!parser.has_turn());
+
+        // Codex ends `v2`; the interrupt of `v1` failed.
+        assert_eq!(
+            parser.on_notification(
+                "turn/completed",
+                &completed("v2", "interrupted", Value::Null)
+            ),
+            Ok(vec![])
+        );
+        assert_eq!(parser.stale_turns(), [stale("v1", true)]);
+        parser.forget_stale_turn("v1");
+        assert!(!parser.is_busy());
+        // A late message of a forgotten turn gives no event and no error.
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v1", "completed", Value::Null)),
+            Ok(vec![])
+        );
+        // The next turn works.
+        let next = parser
+            .on_turn_start_result(&input("in-3"), &json!({ "turn": { "id": "v3" } }))
+            .unwrap();
+        assert_eq!(
+            parser.on_notification("turn/started", &started("v3")),
+            Ok(vec![DriverEvent::TurnStarted { turn_id: next }])
+        );
+    }
+
+    /// Review of #100, P2-2: the Codex ID of a waiting turn, and its
+    /// interrupt only after its `turn/started`.
+    #[test]
+    fn a_waiting_turn_that_ends_by_force_gets_its_interrupt_after_turn_started() {
+        let mut parser = counter_parser();
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        assert_eq!(parser.waiting_vendor_turn(), Some("v1"));
+        assert_eq!(parser.fail_active_turn().len(), 2);
+        assert_eq!(parser.waiting_vendor_turn(), None);
+        assert_eq!(parser.stale_turns(), [stale("v1", false)]);
+        // Codex refuses `turn/interrupt` before `turn/started`.
+        assert!(parser.take_interrupts().is_empty());
+        assert_eq!(
+            parser.on_notification("turn/started", &started("v1")),
+            Ok(vec![])
+        );
+        assert_eq!(parser.take_interrupts(), ["v1"]);
+        assert_eq!(
+            parser.on_notification(
+                "turn/completed",
+                &completed("v1", "interrupted", Value::Null)
+            ),
+            Ok(vec![])
+        );
+        assert!(!parser.is_busy());
+    }
+
+    #[test]
+    fn forget_stale_turns_frees_the_thread_and_the_stale_list_has_a_limit() {
+        let mut parser = running();
+        parser.fail_active_turn();
+        parser.forget_stale_turns();
+        assert!(!parser.is_busy());
+        assert!(
+            parser
+                .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v1" } }))
+                .is_err(),
+            "a forgotten stale turn counts as ended"
+        );
+
+        let mut parser = counter_parser();
+        for n in 0..=MAX_STALE_TURNS {
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": format!("w{n}") } }))
+                .unwrap();
+            parser.fail_active_turn();
+        }
+        let stale = parser.stale_turns();
+        assert_eq!(stale.len(), MAX_STALE_TURNS);
+        assert_eq!(stale[0].vendor, "w1", "the oldest is forgotten");
+    }
+
+    /// A kept turn that is the waiting turn ends first: its turn starts and
+    /// ends with the true status and its inputs. A third turn blocks.
+    #[test]
+    fn a_kept_waiting_turn_that_ends_first_gives_its_status_and_a_third_turn_blocks() {
+        let mut parser = counter_parser();
+        parser
+            .on_notification("turn/started", &started("v1"))
+            .unwrap();
+        let waiting = parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v2" } }))
+            .unwrap();
+        parser
+            .on_notification("turn/started", &started("v2"))
+            .unwrap();
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v2", "completed", Value::Null)),
+            Ok(vec![
+                DriverEvent::TurnStarted {
+                    turn_id: waiting.clone()
+                },
+                DriverEvent::TurnCompleted {
+                    turn_id: waiting,
+                    stop: StopReason::Completed,
+                    inputs: vec![input("in-1")],
+                },
+            ])
+        );
+        assert_eq!(parser.active_vendor_turn(), Some("v1"));
+
+        // A third turn while the active turn and a kept turn run.
+        let mut parser = running();
+        parser
+            .on_notification("turn/started", &started("v2"))
+            .unwrap();
+        assert!(
+            parser
+                .on_notification("turn/started", &started("v3"))
+                .is_err()
+        );
+        assert!(parser.is_blocked());
+        assert_eq!(parser.fail_active_turn(), [failed("turn-1", &["in-1"])]);
+        assert_eq!(
+            parser.stale_turns(),
+            [stale("v3", true), stale("v1", true), stale("v2", true)]
+        );
+    }
+
+    /// Review of #158, P3-6: four more rules of the stale and kept turns.
+    #[test]
+    fn the_rules_of_ended_kept_and_evicted_turns_hold() {
+        // An `Error` of kind `Other` of a turn that ended in the normal way
+        // gives no event; `LoginNeeded` still does.
+        let mut parser = running();
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        assert_eq!(
+            parser.on_notification("error", &error_of("v1", json!("other"))),
+            Ok(vec![])
+        );
+        assert_eq!(
+            parser
+                .on_notification("error", &error_of("v1", json!("unauthorized")))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A kept waiting turn that ended first counts as ended.
+        let mut parser = counter_parser();
+        parser
+            .on_notification("turn/started", &started("v1"))
+            .unwrap();
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v2" } }))
+            .unwrap();
+        // A repeated `turn/started` of the kept turn is no third turn.
+        for _ in 0..2 {
+            assert_eq!(
+                parser.on_notification("turn/started", &started("v2")),
+                Ok(vec![])
+            );
+            assert!(!parser.is_blocked());
+        }
+        assert_eq!(
+            parser
+                .on_notification("turn/completed", &completed("v2", "completed", Value::Null))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v2", "completed", Value::Null)),
+            Ok(vec![])
+        );
+        assert!(
+            parser
+                .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } }))
+                .is_err()
+        );
+
+        // A stale turn that the limit removes counts as ended.
+        let mut parser = counter_parser();
+        for n in 0..=MAX_STALE_TURNS {
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": format!("w{n}") } }))
+                .unwrap();
+            parser.fail_active_turn();
+        }
+        assert!(
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": "w0" } }))
+                .is_err()
+        );
+    }
+
+    /// Review of #100, P2-4: the memory of a turn that ended in the normal
+    /// way, and its limit.
+    #[test]
+    fn a_turn_that_ended_normally_is_remembered() {
+        let mut parser = running();
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        assert!(
+            parser
+                .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v1" } }))
+                .is_err()
+        );
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v1", "completed", Value::Null)),
+            Ok(vec![])
+        );
+        assert_eq!(
+            parser.on_notification("item/agentMessage/delta", &delta("v1", "late")),
+            Ok(vec![])
+        );
+        assert!(!parser.is_busy());
+
+        // More than one ended turn is remembered (fails with a limit of 1).
+        let mut parser = counter_parser();
+        for vendor in ["a", "b"] {
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": vendor } }))
+                .unwrap();
+            parser
+                .on_notification("turn/started", &started(vendor))
+                .unwrap();
+            parser
+                .on_notification(
+                    "turn/completed",
+                    &completed(vendor, "completed", Value::Null),
+                )
+                .unwrap();
+        }
+        assert!(
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": "a" } }))
+                .is_err()
+        );
+
+        // The limit: the oldest of more than `MAX_ENDED_TURNS` is forgotten.
+        let mut parser = counter_parser();
+        for n in 0..=MAX_ENDED_TURNS {
+            let vendor = format!("e{n}");
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": vendor } }))
+                .unwrap();
+            parser
+                .on_notification("turn/started", &started(&vendor))
+                .unwrap();
+            parser
+                .on_notification(
+                    "turn/completed",
+                    &completed(&vendor, "completed", Value::Null),
+                )
+                .unwrap();
+        }
+        assert!(
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": "e1" } }))
+                .is_err()
+        );
+        assert!(
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": "e0" } }))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3023,10 +3640,34 @@ mod tests {
             let mut held: HashMap<TurnId, Vec<InputId>> = HashMap::new();
             let mut prompted: Option<InputId> = None;
             let mut inputs = 0;
+            // The turns of the parser that Codex already ended. Codex sends
+            // `turn/completed` one time: the end of this test does not send it
+            // again, so a turn that a missing block leaves stays stuck.
+            let mut codex_ended: HashSet<&str> = HashSet::new();
             for step in &steps {
+                if let Step::Completed { vendor, with_id, .. } = step {
+                    let vendor = VENDORS[*vendor];
+                    for ours in [parser.active_vendor_turn(), parser.waiting_vendor_turn()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        // With no ID, it is the end of the turn that runs.
+                        if (!*with_id || ours == vendor)
+                            && let Some(known) = VENDORS.iter().find(|known| **known == ours)
+                        {
+                            codex_ended.insert(known);
+                        }
+                    }
+                }
                 match step {
                     Step::Prompt => {
                         if !parser.has_turn() && prompted.is_none() {
+                            // Rule 1: only stale turns remain. The wait ends
+                            // at its time limit in this model.
+                            if parser.is_busy() {
+                                parser.forget_stale_turns();
+                            }
+                            prop_assert!(!parser.is_busy());
                             inputs += 1;
                             prompted = Some(InputId::from(format!("in-{inputs}")));
                         }
@@ -3050,19 +3691,87 @@ mod tests {
                         let Some((method, params)) = notification_of(step) else { continue };
                         match parser.on_notification(method, &params) {
                             Ok(more) => events.extend(more),
-                            // The recovery rule of `ThreadParser`.
+                            // Rule 2 of `ThreadParser`.
                             Err(_) if parser.is_blocked() => events.extend(parser.fail_active_turn()),
                             Err(_) => {}
                         }
                     }
                 }
+                // Rule 3: each other interrupt fails, so both paths run.
+                for (n, vendor) in parser.take_interrupts().into_iter().enumerate() {
+                    if n % 2 == 1 {
+                        parser.forget_stale_turn(&vendor);
+                    }
+                }
             }
-            // The driver can always end what is left.
-            events.extend(parser.fail_active_turn());
+            prop_assert!(!parser.is_blocked());
+            // No forced end: Codex ends what is left in the normal way.
+            for _ in 0..4 {
+                if let Some(vendor) = parser.active_vendor_turn().map(str::to_owned) {
+                    if codex_ended.contains(vendor.as_str()) {
+                        break;
+                    }
+                    let done = parser
+                        .on_notification("turn/completed", &completed(&vendor, "completed", Value::Null));
+                    prop_assert!(done.is_ok(), "{done:?}");
+                    events.extend(done.unwrap_or_default());
+                } else if let Some(vendor) = parser.waiting_vendor_turn().map(str::to_owned) {
+                    if codex_ended.contains(vendor.as_str()) {
+                        break;
+                    }
+                    for (method, params) in [
+                        ("turn/started", started(&vendor)),
+                        ("turn/completed", completed(&vendor, "completed", Value::Null)),
+                    ] {
+                        let more = parser.on_notification(method, &params);
+                        prop_assert!(more.is_ok(), "{more:?}");
+                        events.extend(more.unwrap_or_default());
+                    }
+                } else {
+                    break;
+                }
+            }
             prop_assert!(!parser.has_turn());
             prop_assert!(!parser.is_blocked());
             prop_assert_eq!(parser.active_turn(), None);
             prop_assert_eq!(parser.waiting_turn(), None);
+            // Rule 1 at its time limit, then one new turn with valid
+            // messages ends with its input.
+            parser.forget_stale_turns();
+            prop_assert!(!parser.is_busy());
+            let new_input = InputId::from("in-new");
+            let new_turn = parser.on_turn_start_result(&new_input, &json!({ "turn": { "id": "vz" } }));
+            prop_assert!(new_turn.is_ok(), "{new_turn:?}");
+            let new_turn = new_turn.unwrap_or_else(|_| turn("none"));
+            held.insert(new_turn.clone(), vec![new_input.clone()]);
+            let mut new_events = Vec::new();
+            for (method, params) in [
+                ("turn/started", started("vz")),
+                ("item/agentMessage/delta", delta("vz", "y")),
+                ("turn/completed", completed("vz", "completed", Value::Null)),
+            ] {
+                let more = parser.on_notification(method, &params);
+                prop_assert!(more.is_ok(), "{more:?}");
+                new_events.extend(more.unwrap_or_default());
+            }
+            prop_assert_eq!(
+                new_events,
+                vec![
+                    DriverEvent::TurnStarted { turn_id: new_turn.clone() },
+                    DriverEvent::TextDelta { text: "y".into() },
+                    DriverEvent::TurnCompleted {
+                        turn_id: new_turn.clone(),
+                        stop: StopReason::Completed,
+                        inputs: vec![new_input],
+                    },
+                ]
+            );
+            events.push(DriverEvent::TurnStarted { turn_id: new_turn.clone() });
+            events.push(DriverEvent::TurnCompleted {
+                turn_id: new_turn,
+                stop: StopReason::Completed,
+                inputs: vec![InputId::from("in-new")],
+            });
             assert_each_completion_has_a_start(&events);
             // Each turn that a result named ends one time, with its inputs.
             let mut ended: HashMap<&TurnId, Vec<InputId>> = HashMap::new();
