@@ -12,6 +12,7 @@ pub mod drivers;
 pub mod error;
 pub mod events;
 pub mod hub;
+pub mod instance;
 pub mod logging;
 pub mod model;
 pub mod process;
