@@ -16,6 +16,18 @@ export const PARSE_DEADLINE_MS = 200;
 /** The count of results that the cache keeps. */
 export const CACHE_SIZE = 300;
 
+/**
+ * The longest time from the start of a worker to its `{ ready: true }`. A
+ * worker that is not ready then counts as a worker that failed to load.
+ */
+export const LOAD_DEADLINE_MS = 5_000;
+
+/**
+ * After this count of workers in a row that fail to load, the runner makes no
+ * more workers. Each job then gets the reason `error` at once (plain text).
+ */
+export const MAX_LOAD_FAILURES = 3;
+
 /** Runs the parse of a source (the text after `normalizeLines`). */
 export type ParseRunner = {
   run(source: string): ParseOutcome | Promise<ParseOutcome>;
@@ -40,17 +52,27 @@ type Job = { id: number; source: string; resolve: (outcome: ParseOutcome) => voi
  * loaded; the time limit of a job starts when the job is posted to a ready
  * worker. At the time limit the runner terminates the worker, gives the
  * reason `time`, and starts a new worker for the next jobs. A worker that
- * fails gives the reason `error` for its job.
+ * fails during a job gives the reason `error` for that job.
+ *
+ * A worker that fails before it is ready (an error, or no `ready` before
+ * `LOAD_DEADLINE_MS`) gives the reason `error` to each waiting job. The
+ * runner does not start a new worker until the next job comes. After
+ * `MAX_LOAD_FAILURES` such workers in a row, the runner makes no more workers.
+ * Thus a worker that cannot load never makes a loop of new workers, and each
+ * body shows as plain text.
  */
 export function workerRunner(
   makeWorker: () => WorkerPort,
   deadlineMs: number = PARSE_DEADLINE_MS,
+  loadDeadlineMs: number = LOAD_DEADLINE_MS,
 ): { run(source: string): Promise<ParseOutcome> } {
   const queue: Job[] = [];
   let worker: WorkerPort | null = null;
   let ready = false;
   let current: Job | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let loadTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadFailures = 0;
   let nextId = 1;
 
   const finish = (outcome: ParseOutcome) => {
@@ -64,13 +86,35 @@ export function workerRunner(
   };
 
   const restart = () => {
+    if (loadTimer !== null) {
+      clearTimeout(loadTimer);
+      loadTimer = null;
+    }
     worker?.terminate();
     worker = null;
     ready = false;
   };
 
+  /** Gives the reason `error` to each waiting job. */
+  const failAll = () => {
+    for (const job of queue.splice(0)) {
+      job.resolve({ kind: "plain", reason: "error" });
+    }
+  };
+
+  /** A worker did not load. No job was posted to it, so `current` is null. */
+  const loadFailed = () => {
+    restart();
+    loadFailures += 1;
+    failAll();
+  };
+
   const pump = () => {
     if (worker === null) {
+      if (loadFailures >= MAX_LOAD_FAILURES) {
+        failAll();
+        return;
+      }
       start();
     }
     if (!ready || current !== null || worker === null) {
@@ -91,16 +135,33 @@ export function workerRunner(
   };
 
   function start(): void {
-    const made = makeWorker();
+    let made: WorkerPort;
+    try {
+      made = makeWorker();
+    } catch {
+      // For example, a `new Worker` that the content security policy refuses.
+      loadFailures += 1;
+      failAll();
+      return;
+    }
     worker = made;
     ready = false;
+    loadTimer = setTimeout(() => {
+      loadTimer = null;
+      loadFailed();
+    }, loadDeadlineMs);
     made.listen(
       (data) => {
         if (worker !== made) {
           return;
         }
         if (isReady(data)) {
+          if (loadTimer !== null) {
+            clearTimeout(loadTimer);
+            loadTimer = null;
+          }
           ready = true;
+          loadFailures = 0;
           pump();
           return;
         }
@@ -112,6 +173,10 @@ export function workerRunner(
       },
       () => {
         if (worker !== made) {
+          return;
+        }
+        if (!ready) {
+          loadFailed();
           return;
         }
         restart();

@@ -13,6 +13,7 @@ import {
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { MessageKind } from "../../bindings/MessageKind";
+import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
 import { textsOf } from "../markdown/pipeline";
@@ -248,7 +249,7 @@ export function Composer(props: {
     } catch (reason) {
       if (current()) {
         // Show the text of the core. Decide on nothing in it.
-        setError(toCoreError(reason).message);
+        setError(errorText(toCoreError(reason)));
         setTimedOut(false);
         setUnanswered(null);
       }

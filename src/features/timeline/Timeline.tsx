@@ -14,6 +14,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { RoutingState } from "../../bindings/RoutingState";
+import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
 import { Markdown, PlainBody } from "../markdown/Markdown";
@@ -369,7 +370,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
       keepAnchor.current = true;
       setWindowStart(0);
     } catch (reason) {
-      setOlderError(toCoreError(reason).message);
+      setOlderError(errorText(toCoreError(reason)));
     } finally {
       setLoadingOlder(false);
     }

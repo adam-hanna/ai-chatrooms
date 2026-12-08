@@ -10,6 +10,8 @@ import { CHECKING_TEXT, Composer } from "../composer/Composer";
 import { Markdown } from "./Markdown";
 import { type ParseOutcome, parseSource } from "./pipeline";
 import {
+  LOAD_DEADLINE_MS,
+  MAX_LOAD_FAILURES,
   outcomeFor,
   PARSE_DEADLINE_MS,
   type ParseRunner,
@@ -58,6 +60,24 @@ class FakePort implements WorkerPort {
   }
 }
 
+/**
+ * A worker that cannot load, as the built worker of round 4 P0 1 did: its
+ * script throws before it posts `{ ready: true }`. The error event comes
+ * after `listen` returns, as in a browser.
+ */
+class FailingPort extends FakePort {
+  /** When false, the port does not fail: a runner that loops then stops, and the test fails. */
+  constructor(private readonly fails: boolean) {
+    super();
+  }
+  override listen(onMessage: (data: unknown) => void, onError: () => void): void {
+    super.listen(onMessage, onError);
+    if (this.fails) {
+      queueMicrotask(onError);
+    }
+  }
+}
+
 function ports(): { make: () => WorkerPort; made: FakePort[] } {
   const made: FakePort[] = [];
   return {
@@ -69,6 +89,8 @@ function ports(): { make: () => WorkerPort; made: FakePort[] } {
     },
   };
 }
+
+const ERROR: ParseOutcome = { kind: "plain", reason: "error" };
 
 describe("workerRunner", () => {
   test("a job waits for the worker to load, and gets its answer", async () => {
@@ -117,6 +139,7 @@ describe("workerRunner", () => {
   });
 
   test("a worker that fails gives the reason error, and a new worker starts", async () => {
+    vi.useFakeTimers();
     const { make, made } = ports();
     const runner = workerRunner(make);
     const result = runner.run("a");
@@ -125,6 +148,94 @@ describe("workerRunner", () => {
     await expect(result).resolves.toEqual({ kind: "plain", reason: "error" });
     void runner.run("b");
     expect(made).toHaveLength(2);
+  });
+
+  test("a worker that fails before it is ready gives error to each waiting job and starts no new worker at once (round 4 P0 1)", async () => {
+    vi.useFakeTimers();
+    const { make, made } = ports();
+    const runner = workerRunner(make);
+    const first = runner.run("a");
+    const second = runner.run("b");
+    made[0]?.fail();
+    await expect(first).resolves.toEqual(ERROR);
+    await expect(second).resolves.toEqual(ERROR);
+    expect(made[0]?.terminated).toBe(true);
+    expect(made).toHaveLength(1);
+    // The next job starts a new worker. It may load.
+    const third = runner.run("c");
+    expect(made).toHaveLength(2);
+    made[1]?.ready();
+    made[1]?.answer(parseSource("c"));
+    await expect(third).resolves.toEqual(parseSource("c"));
+  });
+
+  test(`after ${MAX_LOAD_FAILURES} workers in a row that fail to load, the runner makes no more workers`, async () => {
+    vi.useFakeTimers();
+    const { make, made } = ports();
+    const runner = workerRunner(make);
+    for (let index = 0; index < MAX_LOAD_FAILURES; index += 1) {
+      const job = runner.run(`job ${index}`);
+      made[index]?.fail();
+      await expect(job).resolves.toEqual(ERROR);
+    }
+    expect(made).toHaveLength(MAX_LOAD_FAILURES);
+    // Each later job gets the reason error at once, with no new worker.
+    await expect(runner.run("later")).resolves.toEqual(ERROR);
+    await expect(runner.run("later 2")).resolves.toEqual(ERROR);
+    expect(made).toHaveLength(MAX_LOAD_FAILURES);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("a worker that loads resets the count of load failures", async () => {
+    vi.useFakeTimers();
+    const { make, made } = ports();
+    const runner = workerRunner(make);
+    for (let index = 0; index < MAX_LOAD_FAILURES - 1; index += 1) {
+      const job = runner.run(`fail ${index}`);
+      made.at(-1)?.fail();
+      await expect(job).resolves.toEqual(ERROR);
+    }
+    const loaded = runner.run("loads");
+    made.at(-1)?.ready();
+    // A failure during a job is not a load failure.
+    made.at(-1)?.fail();
+    await expect(loaded).resolves.toEqual(ERROR);
+    for (let index = 0; index < MAX_LOAD_FAILURES - 1; index += 1) {
+      const job = runner.run(`fail again ${index}`);
+      made.at(-1)?.fail();
+      await expect(job).resolves.toEqual(ERROR);
+    }
+    const count = made.length;
+    void runner.run("still makes a worker");
+    expect(made).toHaveLength(count + 1);
+  });
+
+  test("a worker that is not ready at the load time limit counts as a load failure", async () => {
+    vi.useFakeTimers();
+    const { make, made } = ports();
+    const runner = workerRunner(make);
+    const job = runner.run("a");
+    vi.advanceTimersByTime(LOAD_DEADLINE_MS - 1);
+    expect(made[0]?.terminated).toBe(false);
+    vi.advanceTimersByTime(1);
+    await expect(job).resolves.toEqual(ERROR);
+    expect(made[0]?.terminated).toBe(true);
+    // A late ready of the old worker changes nothing.
+    made[0]?.ready();
+    expect(made[0]?.posted).toEqual([]);
+    expect(made).toHaveLength(1);
+  });
+
+  test("a worker that cannot be made gives error to each waiting job", async () => {
+    let calls = 0;
+    const runner = workerRunner(() => {
+      calls += 1;
+      throw new Error("refused");
+    });
+    for (let index = 0; index < MAX_LOAD_FAILURES + 2; index += 1) {
+      await expect(runner.run(`job ${index}`)).resolves.toEqual(ERROR);
+    }
+    expect(calls).toBe(MAX_LOAD_FAILURES);
   });
 
   test("an answer of the wrong shape or for another job is ignored", () => {
@@ -257,5 +368,57 @@ describe("the composer with a worker", () => {
     expect(runner.jobs.map((job) => job.source)).toEqual(["@i", "@impl x"]);
     await settle(() => runner.jobs[1]?.end(parseSource("@impl x")));
     expect(screen.getByText("To: impl.")).not.toBeNull();
+  });
+});
+
+describe("a worker that cannot load (round 4 P0 1)", () => {
+  const impl = member("m-impl", { name: "impl" });
+
+  function failingRunner(): { made: FakePort[]; runner: ParseRunner } {
+    const made: FakePort[] = [];
+    const runner = workerRunner(() => {
+      // Not more than 50 failures, so that a runner that loops cannot hang the test.
+      const port = new FailingPort(made.length < 50);
+      made.push(port);
+      return port;
+    });
+    return { made, runner };
+  }
+
+  test("the body shows as plain text with the note, and few workers start", async () => {
+    vi.useFakeTimers();
+    const { made, runner } = failingRunner();
+    setParseRunner(runner);
+    const body = "**bold** text and more";
+    const { container } = render(<Markdown body={body} />);
+    await settle(() => vi.advanceTimersByTime(2_000));
+    expect(container.querySelector("strong")).toBeNull();
+    expect(container.querySelector(".md-note")?.textContent).toBe(
+      "Formatting was not applied: the message could not be formatted.",
+    );
+    expect(container.querySelector("pre.md-plain")?.textContent).toBe(body);
+    expect(made.length).toBeLessThanOrEqual(MAX_LOAD_FAILURES);
+  });
+
+  test("the composer finds the names in the plain text and sends", async () => {
+    vi.useFakeTimers();
+    const { made, runner } = failingRunner();
+    setParseRunner(runner);
+    const onSend = vi.fn((_draft: { to: string[] }) => Promise.resolve());
+    render(<Composer members={[HUMAN, impl]} disabled={false} onSend={onSend} />);
+    const box = screen.getByLabelText("Message");
+    for (const value of ["@impl", "@impl go", "@impl go now"]) {
+      await settle(() => {
+        fireEvent.change(box, { target: { value } });
+        vi.advanceTimersByTime(10);
+      });
+    }
+    await settle(() => vi.advanceTimersByTime(2_000));
+    expect(screen.getByText("To: impl.")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", false);
+    fireEvent.keyDown(box, { key: "Enter" });
+    await settle();
+    expect(onSend.mock.calls[0]?.[0].to).toEqual(["impl"]);
+    expect(made.length).toBeLessThanOrEqual(MAX_LOAD_FAILURES);
   });
 });

@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { isHidden, isRefused } from "./hubCharacters";
 import { lineNesting, MARKDOWN_LIMITS, plainReason } from "./limits";
 import { RENDER_BUDGET } from "./pipeline";
-import { CACHE_SIZE, PARSE_DEADLINE_MS } from "./runner";
+import { CACHE_SIZE, LOAD_DEADLINE_MS, MAX_LOAD_FAILURES, PARSE_DEADLINE_MS } from "./runner";
 
 function nesting(line: string): number {
   return lineNesting(line, 0);
@@ -60,6 +60,19 @@ describe("the values of the limits (round 3 P3 1)", () => {
     expect(RENDER_BUDGET).toEqual({ maxDepth: 32, maxNodes: 2000, maxCells: 600, maxText: 40_000 });
     expect(PARSE_DEADLINE_MS).toBe(200);
     expect(CACHE_SIZE).toBe(300);
+    expect(LOAD_DEADLINE_MS).toBe(5_000);
+    expect(MAX_LOAD_FAILURES).toBe(3);
+  });
+
+  test("an HTML opener (`<!`, `<?`) weighs 20 more than other markup (round 4 P3 1)", () => {
+    // Each `<!x ` counts 1 for `<` and 20 for the opener: 95 openers count
+    // 1996 with the line, 96 count 2017. With a weight of 1, 96 count 193.
+    for (const opener of ["<!", "<?"]) {
+      expect(plainReason(`${opener}x `.repeat(95))).toBeNull();
+      expect(plainReason(`${opener}x `.repeat(96))).toBe("markup");
+    }
+    // The same count of `<` with no opener is not a risk.
+    expect(plainReason("<x ".repeat(96))).toBeNull();
   });
 
   test("an emphasis character weighs 2", () => {
