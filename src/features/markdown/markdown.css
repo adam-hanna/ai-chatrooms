@@ -1,0 +1,211 @@
+/*
+ * The Markdown of a message body (src/features/markdown/Markdown.tsx).
+ *
+ * A body is untrusted text. The rule: the human can see each character that
+ * the agents read, in the message of that body. Thus:
+ *
+ * - No rule here hides or clips text: no overflow: hidden or clip, no
+ *   display: none, no fixed height, no font size or color from the body.
+ * - Long words, addresses and code lines wrap (overflow-wrap: anywhere).
+ * - A table scrolls to the side in its own box (.md-table), and the box
+ *   takes the keyboard focus. A shadow at an edge shows that more of the
+ *   table is to that side (macOS hides scroll bars until a scroll), and
+ *   WebKit shows a scroll bar that does not hide. A cell wraps a long unit,
+ *   also one made with no-break spaces.
+ * - An ordered list shows the numbers of the source as text (.md-number).
+ * - Each level of a list or a quote adds a small indent. limits.ts allows at
+ *   most 8 levels, so the deepest text is at most about 10em from the edge.
+ * - A horizontal rule is a short dashed line, so that it cannot look like the
+ *   edge of a message.
+ *
+ * The timeline body box (timeline.css) scrolls if something is still wider or
+ * taller than the box, so that nothing leaves the message.
+ */
+
+.md {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md p,
+.md ul,
+.md ol,
+.md blockquote,
+.md pre,
+.md-table {
+  margin: 0 0 var(--space-2);
+}
+
+.md ul {
+  padding-inline-start: 1.25em;
+}
+
+/*
+ * An ordered list shows the number of each item as the source writes it
+ * (render.tsx), as text in the item: no list marker, so that no number is
+ * made again from the first one, and no long number is cut at the left edge.
+ */
+.md ol.md-ordered {
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.md li.md-numbered {
+  display: flex;
+  gap: 0.4em;
+  align-items: baseline;
+}
+
+.md .md-number {
+  flex: none;
+  max-width: 50%;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.md .md-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.md .md-item > :last-child {
+  margin-bottom: 0;
+}
+
+.md blockquote {
+  margin-inline: 0;
+  padding-inline-start: 0.5em;
+  border-inline-start: 3px solid var(--color-border);
+  color: var(--color-muted);
+}
+
+.md code {
+  padding: 0 2px;
+  background: var(--color-surface-muted);
+  border-radius: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+/* Code wraps, so that a long line cannot go out of view. */
+.md pre,
+.md-plain {
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-muted);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+}
+
+.md-plain {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+.md-note {
+  font-size: 0.87rem;
+  font-style: italic;
+  color: var(--color-muted);
+}
+
+.md-heading {
+  font-weight: 700;
+}
+
+/* A short dashed line in the middle: not the edge of a message. */
+.md hr {
+  width: 40%;
+  margin: var(--space-3) auto;
+  border: 0;
+  border-top: 2px dashed var(--color-border);
+}
+
+.md-table {
+  max-width: 100%;
+  overflow-x: auto;
+  /*
+   * Scroll shadows: the two "local" layers move with the content and cover
+   * the two "scroll" layers at the ends. A shadow shows only at a side that
+   * has more content.
+   */
+  background:
+    linear-gradient(to right, var(--color-bg) 30%, transparent) left center / 2.5em 100% no-repeat
+    local,
+    linear-gradient(to left, var(--color-bg) 30%, transparent) right center / 2.5em 100% no-repeat
+    local,
+    radial-gradient(farthest-side at 0 50%, rgb(0 0 0 / 0.3), transparent) left center / 1em 100%
+    no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgb(0 0 0 / 0.3), transparent) right center / 1em
+    100% no-repeat scroll;
+}
+
+/* A scroll bar that does not hide (WebKit). */
+.md-table::-webkit-scrollbar {
+  height: 8px;
+}
+
+.md-table::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 4px;
+}
+
+.md table {
+  border-collapse: collapse;
+}
+
+.md th,
+.md td {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border);
+  text-align: start;
+  vertical-align: top;
+  /*
+   * A cell wraps a unit that is wider than the box, also a unit of no-break
+   * spaces. The minimum width keeps a cell from one letter for each line.
+   */
+  overflow-wrap: anywhere;
+  min-width: 6ch;
+}
+
+.md .md-align-left {
+  text-align: left;
+}
+
+.md .md-align-center {
+  text-align: center;
+}
+
+.md .md-align-right {
+  text-align: right;
+}
+
+.md-link {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+}
+
+.md-address,
+.md-image {
+  color: var(--color-muted);
+}
+
+.md-address {
+  unicode-bidi: isolate;
+}
+
+.md input[type="checkbox"] {
+  width: auto;
+  margin: 0 var(--space-1) 0 0;
+  vertical-align: middle;
+}
