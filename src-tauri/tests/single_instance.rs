@@ -20,7 +20,7 @@ use ai_chatrooms::drivers::fake::{FakeControl, FakeProvider, FakeScript, FakeSte
 use ai_chatrooms::events::{EventSink, RecordingSink};
 use ai_chatrooms::hub::PostOrigin;
 use ai_chatrooms::instance::{
-    FOCUS_FILE, InstanceError, InstanceLock, LOCK_FILE, ask_focus, serve_focus,
+    self, Claim, FOCUS_FILE, InstanceError, InstanceLock, LOCK_FILE, ask_focus, serve_focus,
 };
 use ai_chatrooms::model::{
     DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom, ProviderId, RoomId,
@@ -206,6 +206,19 @@ async fn a_new_core_starts_after_the_shutdown_and_after_the_abort() {
 /// Set in the child process of the kill test: the data directory.
 const LOCK_CHILD: &str = "AICHATROOMS_INSTANCE_LOCK_CHILD";
 
+/// Kills and reaps the child of the kill test when the test fails before
+/// its own kill (issue #167). The child is a process of this test only.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// A copy of the app that dies by `SIGKILL` leaves its lock file, but not its
 /// lock: the next start works. The test runs again in a child process of
 /// this binary, which takes the lock, and kills only that child.
@@ -220,19 +233,21 @@ fn the_lock_of_a_killed_copy_does_not_stop_the_next_start() {
     }
     use std::io::BufRead;
     let dir = tempfile::tempdir().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "the_lock_of_a_killed_copy_does_not_stop_the_next_start",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(LOCK_CHILD, dir.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let mut child = KillOnDrop(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_lock_of_a_killed_copy_does_not_stop_the_next_start",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(LOCK_CHILD, dir.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
     let (lines_tx, lines_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines() {
@@ -255,9 +270,9 @@ fn the_lock_of_a_killed_copy_does_not_stop_the_next_start() {
         InstanceLock::acquire(dir.path()),
         Err(InstanceError::AlreadyRunning)
     ));
-    let target = platform::facts(child.id()).unwrap().identity();
+    let target = platform::facts(child.0.id()).unwrap().identity();
     assert!(platform::signal(&target, Signal::Kill));
-    child.wait().unwrap();
+    child.0.wait().unwrap();
     assert_ne!(platform::check(&target), IdentityCheck::Same);
     // The file stays; the lock does not.
     assert!(dir.path().join(LOCK_FILE).is_file());
@@ -323,4 +338,100 @@ async fn the_lock_comes_before_the_store_opens() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("another copy of the app"), "{error}");
+}
+
+/// Issue #167: a symbolic link in place of the lock file is refused, also a
+/// link to a missing file. The target is not locked, changed or made.
+#[test]
+fn a_symbolic_link_in_place_of_the_lock_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"keep").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::os::unix::fs::symlink(&target, data.join(LOCK_FILE)).unwrap();
+    assert!(matches!(
+        InstanceLock::acquire(&data),
+        Err(InstanceError::Io(_))
+    ));
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+    let missing = dir.path().join("missing");
+    std::fs::remove_file(data.join(LOCK_FILE)).unwrap();
+    std::os::unix::fs::symlink(&missing, data.join(LOCK_FILE)).unwrap();
+    assert!(matches!(
+        InstanceLock::acquire(&data),
+        Err(InstanceError::Io(_))
+    ));
+    assert!(!missing.exists());
+}
+
+/// Issue #167: the lock makes a missing data directory with mode 0700, and
+/// does not change the mode of a directory that exists.
+#[test]
+fn a_new_data_directory_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let nested = dir.path().join("a").join("b");
+    let lock = InstanceLock::acquire(&nested).unwrap();
+    assert_eq!(mode(&nested), 0o700);
+    assert_eq!(mode(&dir.path().join("a")), 0o700);
+    drop(lock);
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _lock = InstanceLock::acquire(&shared).unwrap();
+    assert_eq!(mode(&shared), 0o755);
+}
+
+/// Issue #167: the core keeps the focus server of `claim`. At the shutdown
+/// it stops answering and removes the focus file, and the next claim is
+/// the first copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_shutdown_closes_the_focus_server_of_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let claim = instance::claim(dir.path(), move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    let Claim::First {
+        lock,
+        focus: Some(focus),
+    } = claim
+    else {
+        panic!("the first claim is not First with a focus server: {claim:?}");
+    };
+    let (provider, fake) = FakeProvider::new(FAKE);
+    let core = Core::start_with(
+        config(dir.path(), &provider)
+            .with_instance_lock(lock)
+            .with_focus_server(focus),
+    )
+    .await
+    .unwrap();
+    fake.hold_core_token(core.weak_token());
+    assert!(matches!(
+        instance::claim(dir.path(), || {}).await.unwrap(),
+        Claim::Second { focused: true }
+    ));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(WAIT, core.shutdown()).await.unwrap();
+    assert!(!dir.path().join(FOCUS_FILE).exists());
+    assert!(!ask_focus(dir.path()).await);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    match instance::claim(dir.path(), || {}).await.unwrap() {
+        Claim::First { focus, .. } => {
+            if let Some(focus) = focus {
+                focus.close();
+            }
+        }
+        second @ Claim::Second { .. } => panic!("the lock is still held: {second:?}"),
+    }
+    stop(&core, &fake).await;
 }

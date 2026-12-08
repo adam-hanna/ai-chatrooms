@@ -36,7 +36,9 @@ use crate::drivers::DriverFactory;
 use crate::error::{Error, Result};
 use crate::events::{self, EventSink, TauriSink};
 use crate::hub::{HubHandle, SupervisorLink, spawn_hub};
-use crate::instance::{self, Claim, InstanceError, InstanceLock};
+use crate::instance::{
+    self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
+};
 use crate::model::MemberId;
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
@@ -89,8 +91,12 @@ pub struct Core {
     /// wait for the first one.
     shut_down: tokio::sync::Mutex<bool>,
     /// The single-instance lock of the data directory (`instance.rs`).
-    /// `shutdown` and `abort` release it, as the end of the process does.
+    /// `abort` releases it, as the end of the process does. `shutdown`
+    /// releases it only when each step ended in time.
     instance: std::sync::Mutex<Option<InstanceLock>>,
+    /// The focus server of the app (`instance::serve_focus`). `shutdown`
+    /// closes it first, and `abort` stops its listener.
+    focus: std::sync::Mutex<Option<FocusServer>>,
 }
 
 /// The work that `Core::abort` has not done yet.
@@ -268,6 +274,9 @@ pub struct CoreConfig {
     /// The single-instance lock that the caller already holds. `None`:
     /// `start_with` takes it.
     pub instance_lock: Option<InstanceLock>,
+    /// The focus server that the caller started with the lock. The core
+    /// keeps it and closes it at the start of the shutdown.
+    pub focus_server: Option<FocusServer>,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -302,14 +311,25 @@ impl CoreConfig {
             processes: ProcessMode::NoWatchdog,
             supervisor: SupervisorOptions::default(),
             instance_lock: None,
+            focus_server: None,
         }
     }
 
     /// The single-instance lock of the data directory, taken by the caller
-    /// (the app takes it first, to answer a second start).
+    /// (the app takes it first, to answer a second start). `start_with`
+    /// fails when it is the lock of another directory.
     #[must_use]
     pub fn with_instance_lock(mut self, lock: InstanceLock) -> Self {
         self.instance_lock = Some(lock);
+        self
+    }
+
+    /// The focus server that the caller started together with the lock
+    /// (`instance::claim`). `start_with` fails when it serves another
+    /// directory.
+    #[must_use]
+    pub fn with_focus_server(mut self, server: FocusServer) -> Self {
+        self.focus_server = Some(server);
         self
     }
 
@@ -365,12 +385,33 @@ impl Core {
             processes,
             supervisor,
             instance_lock,
+            focus_server,
         } = config;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
+            if let Some(focus) = &focus_server {
+                focus.stop();
+            }
             return Err(Error::Startup(format!(
                 "the data directory {} is not an absolute path",
                 data_dir.display()
+            )));
+        }
+        // A lock or a focus server of another directory is an error of the
+        // caller: it would leave this directory with no guard.
+        let foreign_lock = instance_lock
+            .as_ref()
+            .is_some_and(|lock| lock.path() != data_dir.join(LOCK_FILE));
+        let foreign_focus = focus_server
+            .as_ref()
+            .is_some_and(|focus| focus.file() != data_dir.join(FOCUS_FILE));
+        if foreign_lock || foreign_focus {
+            if let Some(focus) = &focus_server {
+                focus.stop();
+            }
+            return Err(Error::Startup(format!(
+                "the single-instance lock is not for the data directory {}",
+                shown_path(&data_dir)
             )));
         }
 
@@ -382,32 +423,51 @@ impl Core {
                 .map_err(|error| instance_error(&data_dir, &error))?,
         };
 
-        // 1. The store.
-        let path = data_dir.join(DATABASE_FILE);
-        tracing::info!(database = %path.display(), "opening the store");
-        let store = Store::open(&path).await?;
-        match Self::start_parts(
-            name,
-            version,
-            &data_dir,
-            store.clone(),
-            factories,
-            events,
-            providers,
-            processes,
-            supervisor,
-        )
-        .await
-        {
+        let started = async {
+            // 1. The store.
+            let path = data_dir.join(DATABASE_FILE);
+            tracing::info!(database = %path.display(), "opening the store");
+            let store = Store::open(&path).await?;
+            match Self::start_parts(
+                name,
+                version,
+                &data_dir,
+                store.clone(),
+                factories,
+                events,
+                providers,
+                processes,
+                supervisor,
+            )
+            .await
+            {
+                Ok(core) => Ok(core),
+                Err(error) => {
+                    store.close().await;
+                    Err(error)
+                }
+            }
+        }
+        .await;
+        match started {
             Ok(core) => {
                 *core
                     .instance
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+                *core
+                    .focus
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = focus_server;
                 Ok(core)
             }
             Err(error) => {
-                store.close().await;
+                // The focus file goes before the lock: after the release it
+                // can belong to the next copy.
+                if let Some(focus) = focus_server {
+                    focus.close();
+                }
+                drop(lock);
                 Err(error)
             }
         }
@@ -545,6 +605,7 @@ impl Core {
             }),
             shut_down: tokio::sync::Mutex::new(false),
             instance: std::sync::Mutex::new(None),
+            focus: std::sync::Mutex::new(None),
         }
     }
 
@@ -561,6 +622,14 @@ impl Core {
     /// A step that does not end in the time that is left is given up, and the
     /// next step runs. It is safe to call two times: the second call returns
     /// when the first one is done.
+    ///
+    /// Before step 1, the focus server stops and its file goes: a second
+    /// start of the app now gets no answer and shows a status. After step 3,
+    /// the single-instance lock is released only when each step ended in
+    /// time. After a step that was given up, a child, a task or the store
+    /// can still use the data directory, so the lock stays until the end of
+    /// the process (or `abort`). The app exits directly after the shutdown,
+    /// so this costs nothing (issue #167).
     pub async fn shutdown(&self) {
         let mut done = self.shut_down.lock().await;
         if *done {
@@ -569,6 +638,8 @@ impl Core {
         let deadline = Instant::now() + CORE_SHUTDOWN_LIMIT;
         let reserve = deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline);
         tracing::info!("the core stops");
+        self.close_focus();
+        let mut in_time = true;
 
         // 1. The supervisor and its actors.
         if tokio::time::timeout_at(reserve, self.supervisors.shutdown())
@@ -576,6 +647,7 @@ impl Core {
             .is_err()
         {
             tracing::warn!("the supervisor did not stop in time");
+            in_time = false;
         }
 
         // 2. Each child that is still alive.
@@ -587,6 +659,7 @@ impl Core {
                 .is_err()
             {
                 tracing::warn!("the child processes did not stop in time");
+                in_time = false;
             }
         }
 
@@ -598,12 +671,14 @@ impl Core {
                 .is_err()
         {
             tracing::warn!("the bus server did not stop in time");
+            in_time = false;
         }
         if tokio::time::timeout_at(tasks_end, self.hub.shutdown())
             .await
             .is_err()
         {
             tracing::warn!("the hub did not stop in time");
+            in_time = false;
         }
         {
             // The hub task and the manager task end now. A task that ended
@@ -620,6 +695,7 @@ impl Core {
                 } else {
                     tracing::warn!("a task of the core did not end in time; it is aborted");
                     stop.tasks[index].abort();
+                    in_time = false;
                     index += 1;
                 }
             }
@@ -629,11 +705,31 @@ impl Core {
             .is_err()
         {
             tracing::warn!("the store did not close in time");
+            in_time = false;
         } else {
             tracing::info!("the store is closed");
         }
-        self.release_instance();
+        if in_time {
+            self.release_instance();
+        } else {
+            tracing::warn!(
+                "a shutdown step did not end in time: the data directory stays locked until the process ends"
+            );
+        }
         *done = true;
+    }
+
+    /// Stops the focus server and removes its file (`instance.rs`). The lock
+    /// is still held at this time.
+    fn close_focus(&self) {
+        let focus = self
+            .focus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(focus) = focus {
+            focus.close();
+        }
     }
 
     /// Releases the single-instance lock: a new core can start on the data
@@ -721,7 +817,16 @@ impl Core {
         if let Some(bus) = &self.bus {
             bus.stop().await;
         }
-        // As after a real kill: the lock ends with the process.
+        // As after a real kill: the focus listener and the lock end with the
+        // process. The focus file stays, as after a kill.
+        let focus = self
+            .focus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(focus) = focus {
+            focus.stop();
+        }
         self.release_instance();
     }
 
@@ -882,6 +987,13 @@ where
 /// manage a [`CoreState`]. `providers` comes from the entry point of the app
 /// (`setup` in `lib.rs`): the login shell of the user.
 pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
+    // The soft limit of open files is 256 for an app that Finder starts
+    // (issue #167). Each agent holds pipes and bus connections.
+    match platform::raise_open_file_limit() {
+        Ok(Some((old, new))) => tracing::info!(old, new, "the open file limit is raised"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "cannot raise the open file limit"),
+    }
     // Read the variable here, once. Never log the environment.
     let override_value = std::env::var_os(data_dir::DATA_DIR_VAR);
     let resolved = data_dir::resolve(override_value, Build::CURRENT, || {
@@ -895,13 +1007,18 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         Err(error) => return fail(app, &error),
     };
     // One copy of the app for each data directory: a second start brings the
-    // window of the first copy to the front and exits (issue #78).
+    // window of the first copy to the front and exits (issue #78). When the
+    // first copy does not answer (it stops, or it is busy), this copy shows a
+    // status and opens nothing (issue #167).
     let window_app = app.clone();
-    let lock = match instance::claim(&dir, move || focus_main_window(&window_app)).await {
-        Ok(Claim::First { lock, .. }) => lock,
-        Ok(Claim::Second { .. }) => {
+    let (lock, focus) = match instance::claim(&dir, move || focus_main_window(&window_app)).await {
+        Ok(Claim::First { lock, focus }) => (lock, focus),
+        Ok(Claim::Second { focused: true }) => {
             app.exit(0);
             return;
+        }
+        Ok(Claim::Second { focused: false }) => {
+            return fail(app, &second_copy_error(&dir));
         }
         Err(error) => return fail(app, &instance_error(&dir, &error)),
     };
@@ -924,7 +1041,20 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     )
     .with_watchdog(executable)
     .with_instance_lock(lock);
+    let config = match focus {
+        Some(focus) => config.with_focus_server(focus),
+        None => config,
+    };
     launch(app, config).await;
+}
+
+/// The status of a second start that the first copy did not answer.
+fn second_copy_error(data_dir: &Path) -> Error {
+    Error::Startup(format!(
+        "another copy of the app uses the data directory {} and did not answer. \
+         Wait until it stops, or quit it, then start the app again",
+        shown_path(data_dir)
+    ))
 }
 
 /// Brings the main window to the front: a second start of the app asked
@@ -1205,6 +1335,71 @@ mod tests {
         });
         wait_for_scan(&supervisors).await.unwrap();
         manager.await.unwrap();
+    }
+
+    /// Issue #167: a shutdown with a step that did not end in time keeps the
+    /// single-instance lock until `abort` (the end of the process); the
+    /// focus server stops and its file goes at the start of the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_with_a_late_step_keeps_the_lock_and_closes_the_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = InstanceLock::acquire(dir.path()).unwrap();
+        let focus = instance::serve_focus(dir.path(), || {}).await.unwrap();
+        // The idle task never ends: the shutdown gives it up.
+        let core = core(dir.path(), idle_task()).await;
+        *core.instance.lock().unwrap() = Some(lock);
+        *core.focus.lock().unwrap() = Some(focus);
+        assert!(dir.path().join(FOCUS_FILE).is_file());
+        tokio::time::timeout(CORE_SHUTDOWN_LIMIT * 2, core.shutdown())
+            .await
+            .unwrap();
+        assert!(!dir.path().join(FOCUS_FILE).exists());
+        assert!(!instance::ask_focus(dir.path()).await);
+        assert!(matches!(
+            InstanceLock::acquire(dir.path()),
+            Err(InstanceError::AlreadyRunning)
+        ));
+        abort_in_time(&core).await;
+        let _again = InstanceLock::acquire(dir.path()).unwrap();
+    }
+
+    /// Issue #167: a lock or a focus server of another directory stops the
+    /// startup before the store opens.
+    #[tokio::test]
+    async fn a_lock_of_another_directory_fails_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let config = |lock: Option<InstanceLock>, focus: Option<FocusServer>| {
+            let mut config = CoreConfig::new(
+                "n",
+                "v",
+                dir.path(),
+                Vec::new(),
+                Arc::new(RecordingSink::new()) as Arc<dyn EventSink>,
+                crate::cli_env::ProviderOptions::for_fake_providers(Default::default(), &[]),
+            );
+            config.instance_lock = lock;
+            config.focus_server = focus;
+            config
+        };
+        let lock = InstanceLock::acquire(other.path()).unwrap();
+        let error = Core::start_with(config(Some(lock), None))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("not for the data directory"), "{error}");
+        let focus = instance::serve_focus(other.path(), || {}).await.unwrap();
+        let error = Core::start_with(config(None, Some(focus)))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("not for the data directory"), "{error}");
+        assert!(!dir.path().join(DATABASE_FILE).exists());
+        // The focus server of the other directory stopped; its file stays.
+        assert!(other.path().join(FOCUS_FILE).is_file());
+        assert!(!instance::ask_focus(other.path()).await);
     }
 
     #[tokio::test]
