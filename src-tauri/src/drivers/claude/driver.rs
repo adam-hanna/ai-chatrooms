@@ -1125,6 +1125,15 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                 tracing::debug!(%error, "claude: a stdout line is lost");
                 state.line_lost();
             }
+            // A line of events that was too large to read (#170): it is not
+            // the `result`, and the turn runs, as a readable event shows.
+            Parsed::LostEvents => {
+                if state.parser.running_turn().is_some() {
+                    state.line_dropped = false;
+                    state.last_event = Some(Instant::now());
+                    state.silence_warned = false;
+                }
+            }
             Parsed::Ignore => {}
         }
     }
@@ -2611,6 +2620,39 @@ mod tests {
         on_stdout_line(&shared, &delta_line("text"));
         on_stdout_line(&shared, &result_line());
         assert_eq!(outbox_kinds(&shared), ["error false", "text", "end Failed"]);
+    }
+
+    /// Review round 1 of PR #180, P3-3: a cut line of a type that gives
+    /// events disarms the timer of an earlier lost line, as its readable
+    /// form does. A cut line of another known type (`control_response`) does
+    /// not: it can come after a lost `result`.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_line_of_events_disarms_an_earlier_lost_line() {
+        let limits = short_limits();
+        let cut = |start: &str| Line {
+            bytes: start.as_bytes().to_vec(),
+            cut: true,
+            total: MAX_LINE_BYTES + 1,
+        };
+        for (start, disarms) in [
+            (r#"{"type":"assistant","message":{"content":"aa"#, true),
+            (r#"{"type":"user","message":{"content":"aa"#, true),
+            (r#"{"type":"stream_event","event":{"text":"aa"#, true),
+            (r#"{"type":"control_response","response":{"x":"aa"#, false),
+        ] {
+            let (shared, _events, _stops) = turn_state(64);
+            on_stdout_line(&shared, "lost");
+            assert!(shared.lock().line_dropped);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            on_line_bytes(&shared, &cut(start));
+            assert_eq!(!shared.lock().line_dropped, disarms, "{start}");
+            let expected = if disarms {
+                Timer::Silence
+            } else {
+                Timer::LostLine
+            };
+            assert_eq!(timer_kind(&shared, &limits), Some(expected), "{start}");
+        }
     }
 
     /// Issue #170: a cut line keeps only its start, and the start decides.

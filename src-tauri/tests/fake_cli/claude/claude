@@ -306,18 +306,24 @@ on_mcp_status() {
 }
 
 # A line of more than 32 MiB (MAX_LINE_BYTES of the driver): an
-# `assistant` line, or a `result` that ends the turn as completed. The long
-# text comes after the fields that tell the type (issue #170).
+# `assistant` line, or a `result` that ends the turn as completed (issue
+# #170).
 oversize_assistant() {
     printf '{"type":"assistant","message":{"id":"msg_big","role":"assistant","content":[{"type":"text","text":"'
     head -c 33554500 /dev/zero | tr '\000' 'a'
     printf '"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
 }
 
+# The `result` line of bus/mcp-echo in the field order of the CLI: `type`
+# comes after the long `result` text, and `terminal_reason` and `is_error`
+# before it (docs/drivers.md, "The order of the fields of a `result` line").
 oversize_result() {
-    printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"session_id":"%s","result":"' "$session"
+    line=$(sed -n '$p' "$fixtures/bus/mcp-echo/stdout.jsonl")
+    before=$(printf '%s\n' "$line" | sed 's/"result":".*//')
+    after=$(printf '%s\n' "$line" | sed 's/.*"result":"[^"]*"//')
+    printf '%s"result":"' "$before"
     head -c 33554500 /dev/zero | tr '\000' 'r'
-    printf '"}\n'
+    printf '"%s\n' "$after"
 }
 
 users=0

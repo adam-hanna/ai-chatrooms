@@ -191,9 +191,10 @@ pub struct Machine {
     /// The messages of the last turn whose output the driver lost
     /// (`ErrorKind::OutputLost`, issue #170). A batch with one of them gets
     /// [`TurnNote::OutputLost`]. A turn that ends `Completed` or
-    /// `Interrupted` removes its messages. The list holds the messages of one
-    /// batch at most, and lives only in memory: after a restart of the core
-    /// the input comes again with no note.
+    /// `Interrupted` removes its messages. A `Start` (a new session) clears
+    /// the list: the note is true only in the same session. The list holds
+    /// the messages of one batch at most, and lives only in memory: after a
+    /// restart of the core the input comes again with no note.
     lost_output: Vec<Seq>,
 }
 
@@ -951,6 +952,11 @@ impl Machine {
         });
         self.call = Some(Call::Launch { resume });
         self.driver = true;
+        if !resume {
+            // The note says that the earlier work is in the session. A new
+            // session has none of it, so its turns get no note (#170).
+            self.lost_output.clear();
+        }
         out.push(match &self.open_session {
             Some(session) => Effect::Resume(session.clone()),
             None => Effect::Start,
@@ -2051,6 +2057,36 @@ mod tests {
         // A turn that fails with no lost output gives no note.
         run(&mut m, completed("t3", StopReason::Failed, vec![input(4)]));
         let effects = run(&mut m, Input::Claimed(input(5), Some(batch())));
+        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+    }
+
+    /// Review round 1 of PR #180, P2-2: the note is true only in the same
+    /// session. A resume that fails with `UnknownSession` starts a new
+    /// session, and the retry there gets no note.
+    #[test]
+    fn a_new_session_drops_the_note() {
+        let mut m = running_resumed();
+        run(&mut m, output_lost());
+        run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
+        let effects = run(&mut m, exited());
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        let effects = run(
+            &mut m,
+            Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned()))),
+        );
+        assert!(effects.contains(&Effect::EndSession), "{effects:?}");
+        assert_eq!(effects.last(), Some(&Effect::Start));
+        run(&mut m, Input::Started(Ok(session("s1"))));
+        let effects = run(&mut m, ready("s1"));
+        let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+            panic!("{effects:?}");
+        };
+        run(&mut m, Input::Prompted(first.clone(), Ok(turn("t2"))));
+        run(&mut m, started("t2"));
+        run(&mut m, completed("t2", StopReason::Completed, vec![first]));
+        assert_eq!(m.state(), MemberState::Idle);
+        // The claim `in-2` of the failed turn stayed open over the restart.
+        let effects = run(&mut m, Input::Claimed(input(2), Some(batch())));
         assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
     }
 

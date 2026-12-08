@@ -96,13 +96,17 @@ const DEFAULT_MODEL_VALUE: &str = "default";
 /// (issue #170). The reader reads the rest of the line and drops it.
 pub const LOST_LINE_PREFIX_BYTES: usize = 8 * 1024;
 
-/// The line types that `protocol::read_map` knows, but `result`. A lost line
-/// of one of these types is not the end of the turn.
-const KNOWN_TYPES: &[&str] = &[
+/// The line types that give events of the turn. A lost line of one of these
+/// types is not the end of the turn, and it shows that the turn runs, as its
+/// readable form does: [`Parsed::LostEvents`].
+const EVENT_TYPES: &[&str] = &["stream_event", "assistant", "user"];
+
+/// The other line types that `protocol::read_map` knows, but `result`. A lost
+/// line of one of these types is not the end of the turn. It does not show
+/// that the turn runs: a `control_response` or a `command_lifecycle` line
+/// can come after the `result`.
+const OTHER_TYPES: &[&str] = &[
     "system",
-    "stream_event",
-    "assistant",
-    "user",
     "control_response",
     "control_request",
     "rate_limit_event",
@@ -335,6 +339,11 @@ pub enum Parsed {
     /// A line of a known type with an unknown shape. The text of the error
     /// holds no content, so the driver can log it.
     Invalid(ProtocolError),
+    /// A line of a type that gives events (`assistant`, `user`,
+    /// `stream_event`) was too large to read (#170). Its events are lost. It
+    /// is not the `result`, and it shows that the turn runs, as an event
+    /// does: the driver disarms its lost-line timer.
+    LostEvents,
     /// The parser refused the whole line: it is not JSON, not a JSON object,
     /// longer than [`MAX_LINE_BYTES`](super::protocol::MAX_LINE_BYTES), or
     /// holds more than [`MAX_LINE_VALUES`](super::protocol::MAX_LINE_VALUES)
@@ -867,8 +876,15 @@ impl StreamParser {
     /// [`LOST_LINE_PREFIX_BYTES`] of it with [`scan_lost_prefix`]. `error` is
     /// the cause of the loss.
     ///
-    /// - A known type that is not `result`: the line is not the end of the
-    ///   turn. `[Parsed::Ignore]`; its events are lost.
+    /// - A type that gives events: `[Parsed::LostEvents]`; its events are
+    ///   lost.
+    /// - Another known type that is not `result`: the line is not the end of
+    ///   the turn. `[Parsed::Ignore]`.
+    /// - A `result`: a top-level `type` of `result`, or no `type` in the
+    ///   start and a top-level `terminal_reason`. Only a `result` line has a
+    ///   top-level `terminal_reason`, and the CLI writes `type` after the
+    ///   long `result` text (`docs/drivers.md`, "The order of the fields of
+    ///   a `result` line").
     /// - A `result` whose start holds each field of the order of PRD 6.1:
     ///   the turn ends with that stop reason, as for a readable `result`
     ///   (with no `Usage`, and with no steered input of
@@ -881,7 +897,12 @@ impl StreamParser {
         let prefix = &prefix[..prefix.len().min(LOST_LINE_PREFIX_BYTES)];
         let facts = scan_lost_prefix(prefix);
         let mut out = Vec::new();
-        match facts.kind.as_deref() {
+        // The CLI writes `type` after the long text of a `result` (#170).
+        let kind = match facts.kind.as_deref() {
+            None if facts.terminal_reason.is_some() => Some("result"),
+            kind => kind,
+        };
+        match kind {
             _ if facts.conflict => out.push(Parsed::Lost(error)),
             Some("result") => match facts.stop() {
                 Some(stop) => self.on_lost_result(&facts, stop, &mut out),
@@ -890,7 +911,11 @@ impl StreamParser {
                     out.push(Parsed::Lost(error));
                 }
             },
-            Some(kind) if KNOWN_TYPES.contains(&kind) => {
+            Some(kind) if EVENT_TYPES.contains(&kind) => {
+                debug!(%error, kind, "claude: dropped a line that is not the end of the turn");
+                out.push(Parsed::LostEvents);
+            }
+            Some(kind) if OTHER_TYPES.contains(&kind) => {
                 debug!(%error, kind, "claude: dropped a line that is not the end of the turn");
             }
             _ => out.push(Parsed::Lost(error)),
@@ -1542,6 +1567,7 @@ mod tests {
             }
             let line = match parsed {
                 Parsed::Ignore => continue,
+                Parsed::LostEvents => "lost events".to_owned(),
                 Parsed::Init(init) => format!(
                     "init{}{}",
                     if init.first { " first" } else { "" },
@@ -2661,8 +2687,9 @@ mod tests {
             "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}}}",
             "y".repeat(MAX_LINE_BYTES)
         );
-        // Its start tells a known type that is not `result` (#170): not lost.
-        assert_eq!(parser.on_line(&line), [Parsed::Ignore]);
+        // Its start tells a type of events (#170): not lost, and the turn
+        // runs.
+        assert_eq!(parser.on_line(&line), [Parsed::LostEvents]);
         // The same line with `type` after the long text: the start does not
         // tell the type, so the line is lost.
         let late = format!(
@@ -2677,6 +2704,105 @@ mod tests {
             })]
         );
         assert!(parser.running_turn().is_some());
+    }
+
+    /// Review round 1 of PR #180, P2-1: each recorded `result` line with a
+    /// `result` text, made longer than `MAX_LINE_BYTES` by its text. In the
+    /// field order of the CLI, `type` comes after the text, and
+    /// `terminal_reason` and `is_error` come before it: the start decides the
+    /// turn with the stop reason of the readable line. Two lines have no
+    /// `terminal_reason` before the text, and are lost: the old sorted
+    /// recording of #3 (`stdout.jsonl`), and a slash command reply.
+    #[test]
+    fn each_recorded_result_made_oversize_ends_the_turn_by_its_start() {
+        let root = fixture("");
+        let mut decided = 0;
+        let mut lost = 0;
+        for path in files_below(&root) {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            for raw in read_lines(&path) {
+                let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(text) = value["result"]
+                    .as_str()
+                    .filter(|_| value["type"] == "result")
+                else {
+                    continue;
+                };
+                let old = format!("\"result\":{}", serde_json::to_string(text).unwrap());
+                assert!(raw.contains(&old), "{}", path.display());
+                let long = raw.replacen(
+                    &old,
+                    &format!("\"result\":\"{}\"", "r".repeat(MAX_LINE_BYTES)),
+                    1,
+                );
+                // The stop reason of the readable line.
+                let (mut parser, _) = running();
+                let expected = parser
+                    .on_line(&raw)
+                    .into_iter()
+                    .find_map(|parsed| match parsed {
+                        Parsed::Event(DriverEvent::TurnCompleted { stop, .. }) => Some(stop),
+                        _ => None,
+                    });
+                let start = &long.as_bytes()[..LOST_LINE_PREFIX_BYTES];
+                let error = ProtocolError::TooLong {
+                    bytes: long.len(),
+                    limit: MAX_LINE_BYTES,
+                };
+                // The whole line (the parser) and its start (the reader of
+                // the driver) give the same results.
+                let (mut whole, _) = running();
+                let (mut part, _) = running();
+                let from_whole = whole.on_line(&long);
+                assert_eq!(
+                    render(&from_whole),
+                    render(&part.on_lost_line(start, error.clone()))
+                );
+                let got = from_whole.iter().find_map(|parsed| match parsed {
+                    Parsed::Event(DriverEvent::TurnCompleted { stop, .. }) => Some(*stop),
+                    _ => None,
+                });
+                // A start with no `terminal_reason` (the sorted recording,
+                // and a slash command reply) does not decide.
+                let text_at = raw.find(&old).unwrap();
+                let reason_first = raw
+                    .find("\"terminal_reason\"")
+                    .is_some_and(|at| at < text_at);
+                if !reason_first {
+                    assert_eq!(from_whole, [Parsed::Lost(error)], "{}", path.display());
+                    lost += 1;
+                } else {
+                    let type_at = long.find("\"type\":\"result\"").unwrap();
+                    assert!(type_at > LOST_LINE_PREFIX_BYTES, "{}", path.display());
+                    assert_eq!(got, expected, "{}", path.display());
+                    assert!(got.is_some(), "{}", path.display());
+                    decided += 1;
+                }
+            }
+        }
+        assert_eq!((decided, lost), (16, 2));
+    }
+
+    /// Only a `result` line has a top-level `terminal_reason` in the
+    /// recorded output, so a start with one and no `type` is a `result`.
+    #[test]
+    fn only_a_recorded_result_line_has_a_top_level_terminal_reason() {
+        for path in files_below(&fixture("")) {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            for raw in read_lines(&path) {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+                    && map.contains_key("terminal_reason")
+                {
+                    assert_eq!(map["type"], "result", "{}", path.display());
+                }
+            }
+        }
     }
 
     /// Issue #170: the scan of the start of a lost line reads the top-level

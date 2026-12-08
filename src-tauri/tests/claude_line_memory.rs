@@ -558,12 +558,11 @@ fn the_memory_of_one_line_has_its_bound() {
     assert!(route_from_account(&payload["account"]).is_ok());
     assert!(!models_from_initialize(payload).unwrap().is_empty());
     // A line that keeps too many values is refused as a whole (#140). Its
-    // start tells a known type that is not `result`, so it is not a lost
-    // line (#170). The same line with its `type` after the start is lost.
+    // start tells a type of events, so it is not a lost line (#170). The same line with its `type` after the start is lost.
     assert!(
         matches!(
             find("50 000 bad blocks").parsed.as_slice(),
-            [Parsed::Ignore]
+            [Parsed::LostEvents]
         ),
         "{:?}",
         find("50 000 bad blocks").parsed
