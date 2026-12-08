@@ -57,6 +57,8 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `init_no_bus` | The `system/init` of the turn lists no MCP server. |
 | `init_unreadable_server` | The `system/init` of the turn lists the bus and a second entry with no `status`. |
 | `init_unreadable` | The `system/init` of the turn has a session ID of 300 bytes, which the parser refuses. |
+| `init_unreadable_hold` | `init_unreadable`, and the script ignores `SIGTERM`, so that the process lives until the stop procedure kills it. |
+| `close_stdin` | The script closes its stdin before the `mcp_status` reply, waits 1 s, and exits with code 0. The next write of the driver finds a broken pipe. |
 | `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background in a process group of its own (`perl` `setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. It writes `ORPHAN <pid>` to the record and exits with code 1. |
 | `stray_then_slow_result` | A line that is not JSON early in the turn, the rest of the turn, 1 s of silence, then the `result`. The turn must complete. |
 | `many_deltas_exit` | The turn of `many_deltas` with its `result`, then an exit with code 0 at once. |

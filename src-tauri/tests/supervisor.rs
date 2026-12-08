@@ -293,6 +293,10 @@ struct DriverKnobs {
     /// until the actor took it, and sets `exit_taken`.
     exit_in_stall: AtomicBool,
     exit_taken: AtomicBool,
+    /// `prompt` does not reach the fake: the process exits before the turn
+    /// begins (`Exited`, then `DriverError::Exited`), as after a failed check
+    /// of a real driver (issue #150).
+    exit_before_turn: AtomicU32,
     violations: Mutex<Vec<String>>,
 }
 
@@ -424,6 +428,10 @@ impl AgentDriver for TestDriver {
         if take_one(&self.knobs.hang_prompts) {
             let _flag = DropFlag(Arc::clone(&self.dropped));
             std::future::pending::<()>().await;
+        }
+        if take_one(&self.knobs.exit_before_turn) {
+            exit_and_wait(&self.events, &self.knobs).await;
+            return Err(DriverError::Exited { code: Some(1) });
         }
         let stall = take_one(&self.knobs.stall_prompts);
         let result = self.inner.prompt(input).await;
@@ -1571,6 +1579,71 @@ async fn exits_of_an_idle_member_restart_it_until_the_limit() {
     // Retry resets the count.
     h.supervisor.retry(a.clone()).await.unwrap();
     h.wait_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
+
+/// Issue #150: the process exits after the driver took the prompt and before
+/// the turn began. The agent never got the message, so no attempt counts.
+/// Three such exits use the three automatic restarts; the next prompt runs,
+/// and the message is `done` with no attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exits_before_the_turn_began_count_no_attempt() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.factory.knobs.exit_before_turn.store(3, Ordering::SeqCst);
+    let seq = h.post(&room.id, "a", "do it").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    let delivery = h.delivery(&room.id, seq, a).await;
+    assert_eq!(
+        delivery.attempts, 0,
+        "an exit before the turn counts no attempt"
+    );
+    assert_eq!(h.factory.knobs.exit_before_turn.load(Ordering::SeqCst), 0);
+    let resumes = h
+        .calls(a)
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Resume(_)))
+        .count();
+    assert_eq!(resumes, 3);
+    h.wait_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
+
+/// Issue #150: a driver that always exits before its turn begins costs no
+/// attempt, and the restart bound still ends the loop in `error`. Retry then
+/// starts again, and the message runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_driver_that_always_exits_before_the_turn_ends_in_error_with_no_attempt() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let many = 100;
+    h.factory
+        .knobs
+        .exit_before_turn
+        .store(many, Ordering::SeqCst);
+    let seq = h.post(&room.id, "a", "do it").await;
+    h.wait_state(a, MemberState::Error).await;
+    assert_eq!(
+        h.status(a).await.error.unwrap().kind,
+        MemberErrorKind::ProcessExited
+    );
+    h.hub_round_trip().await;
+    let delivery = h.delivery(&room.id, seq, a).await;
+    assert_eq!(
+        (delivery.state, delivery.attempts),
+        (DeliveryState::Pending, 0)
+    );
+    // One prompt, and one after each of the three automatic restarts.
+    let prompts = many - h.factory.knobs.exit_before_turn.load(Ordering::SeqCst);
+    assert_eq!(prompts, 4);
+    h.factory.knobs.exit_before_turn.store(0, Ordering::SeqCst);
+    h.supervisor.retry(a.clone()).await.unwrap();
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
     h.finish().await;
 }
 
