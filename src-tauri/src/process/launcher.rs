@@ -2,13 +2,15 @@
 //! that the core reads before the program runs (`docs/design.md`, section
 //! 6, "Watched launcher"; issue #141).
 //!
-//! The login-shell probe and the CLI runs of `cli_env` start their program
-//! through it. The program starts as `/bin/sh -c '<script>' sh <program>
-//! <args>`, in a new session or a new process group, with stdin a pipe from
-//! the core. The script waits for `go <its pid>`, starts a watcher that
-//! kills its own process group when the pipe gives end of file (the core
-//! died), and then runs the program with `exec`, so the pid and the start
-//! time stay the same. Each signal of this module goes through
+//! The login-shell probe of `cli_env` starts its shell through it. The probe
+//! is not a recorded child (owner decision, issue #141): it must keep each
+//! daemon of an rc file. The CLI runs of a refresh are recorded children of
+//! `ProcessSpawner`. The program starts as `/bin/sh -c '<script>' sh
+//! <program> <args>`, in a new session, with stdin a pipe from the core. The
+//! script waits for `go <its pid>`, starts a watcher that kills its own
+//! process group when the pipe gives end of file (the core died), and then
+//! runs the program with `exec`, so the pid and the start time stay the
+//! same. Each signal of this module goes through
 //! `platform.rs` with an identity or with the handle that is not reaped (I2).
 
 use std::path::Path;
@@ -35,18 +37,6 @@ pub(crate) const LEADER_POLL: Duration = Duration::from_millis(100);
 
 /// The interval of the check that the leader still runs, during a stop.
 const STOP_POLL: Duration = Duration::from_millis(2);
-
-/// How the child of the watched launcher is cut off from the core. The
-/// launcher cannot be built without one: the watcher kills its own process
-/// group, which must never be the group of the core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Isolation {
-    /// A new session (`setsid`): no signal of the terminal of the core reaches
-    /// the child, and an interactive shell cannot stop the core.
-    Session,
-    /// A new process group.
-    Group,
-}
 
 /// The script of the watched launcher. Its stdin is a pipe from the core.
 ///
@@ -84,9 +74,12 @@ pub(crate) struct Launcher {
 }
 
 impl Launcher {
-    /// The launcher of `program`, in a new session or a new process group,
-    /// with a piped stdin and `kill_on_drop`.
-    pub(crate) fn new(program: &Path, isolation: Isolation) -> Self {
+    /// The launcher of `program`, in a new session (`setsid`), with a piped
+    /// stdin and `kill_on_drop`. The watcher kills its own process group,
+    /// which thus is never the group of the core. No signal of the terminal
+    /// of the core reaches the program, and an interactive shell cannot stop
+    /// the core.
+    pub(crate) fn new(program: &Path) -> Self {
         let mut command = Command::new("/bin/sh");
         command
             .arg("-c")
@@ -95,10 +88,7 @@ impl Launcher {
             .arg(program)
             .stdin(Stdio::piped())
             .kill_on_drop(true);
-        match isolation {
-            Isolation::Session => platform::new_session(&mut command),
-            Isolation::Group => platform::new_process_group(&mut command),
-        }
+        platform::new_session(&mut command);
         Self { command }
     }
 
@@ -127,20 +117,6 @@ impl Launcher {
 
     pub(crate) fn env_remove(&mut self, name: impl AsRef<std::ffi::OsStr>) -> &mut Self {
         self.command.env_remove(name);
-        self
-    }
-
-    /// Only these variables, no variable of the core.
-    pub(crate) fn env_exactly<'a>(
-        &mut self,
-        vars: impl IntoIterator<Item = (&'a std::ffi::OsStr, &'a std::ffi::OsStr)>,
-    ) -> &mut Self {
-        self.command.env_clear().envs(vars);
-        self
-    }
-
-    pub(crate) fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
-        self.command.current_dir(dir);
         self
     }
 
@@ -178,10 +154,14 @@ impl Launcher {
     /// A text for the log: the start failed, or the identity was not found
     /// or not valid (with the exit status of the launcher).
     pub(crate) async fn spawn(mut self) -> Result<Watched, String> {
-        let mut child = self
-            .command
-            .spawn()
-            .map_err(|error| format!("cannot start /bin/sh: {error}"))?;
+        // The spawn lock: no pipe of another spawn (the watchdog pipe, the
+        // stdout of an agent or of a CLI run) leaks into the launcher between
+        // the two calls that make a pipe on macOS.
+        let spawned = {
+            let _guard = super::watchdog::spawn_lock();
+            self.command.spawn()
+        };
+        let mut child = spawned.map_err(|error| format!("cannot start /bin/sh: {error}"))?;
         let pid = child.id().unwrap_or_default();
         let identity = match child.stdin.take() {
             Some(watch) => parked_identity(pid).await.map(|facts| (facts, watch)),
@@ -459,8 +439,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn exported_shell_functions_do_not_replace_the_builtins_of_the_launcher() {
+        // bash, which is `/bin/sh` on macOS, imports `BASH_FUNC_<name>%%`. A
+        // `read` that returns at once would end the launcher before `go`, and
+        // a `kill` that does nothing would keep the watcher from its kill.
+        let mut launcher = Launcher::new(Path::new("/bin/echo"));
+        launcher
+            .arg("ran")
+            .env("BASH_FUNC_read%%", "() { return 0; }")
+            .env("BASH_FUNC_kill%%", "() { return 0; }")
+            .stdout(Stdio::piped());
+        let mut watched = launcher.spawn().await.unwrap();
+        let mut stdout = watched.child.stdout.take().unwrap();
+        let mut text = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut text)
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), watched.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        watched.release().await;
+        assert_eq!(text, "ran\n");
+        assert!(status.success(), "{status:?}");
+    }
+
+    #[tokio::test]
     async fn a_released_watch_keeps_the_program_and_a_stop_ends_it() {
-        let mut launcher = Launcher::new(Path::new("/bin/sleep"), Isolation::Group);
+        let mut launcher = Launcher::new(Path::new("/bin/sleep"));
         launcher.arg("30");
         let mut watched = launcher.spawn().await.unwrap();
         let mut started = Started::default();
@@ -498,7 +504,7 @@ pub(crate) mod tests {
             .unwrap_or(50);
         let mut started = Started::default();
         for round in 0..rounds {
-            let mut launcher = Launcher::new(Path::new("/bin/sh"), Isolation::Group);
+            let mut launcher = Launcher::new(Path::new("/bin/sh"));
             launcher.arg("-c").arg(FORK_LOOP).stdout(Stdio::piped());
             let mut watched = launcher.spawn().await.unwrap();
             started.0.push(watched.leader);
@@ -537,7 +543,7 @@ pub(crate) mod tests {
             "/bin/sleep 600 & echo $! > '{}'; exit 3",
             job_file.display()
         );
-        let mut launcher = Launcher::new(Path::new("/bin/sh"), Isolation::Group);
+        let mut launcher = Launcher::new(Path::new("/bin/sh"));
         launcher.arg("-c").arg(&program);
         let mut watched = launcher.spawn().await.unwrap();
         let mut started = Started::default();
@@ -624,7 +630,7 @@ pub(crate) mod tests {
         // The program runs `exec` three times. The core reads the identity of
         // the parked launcher, before any `exec` of the program.
         for _ in 0..40 {
-            let mut launcher = Launcher::new(Path::new("/bin/sh"), Isolation::Group);
+            let mut launcher = Launcher::new(Path::new("/bin/sh"));
             launcher.args([
                 "-c",
                 "exec /bin/sh -c 'exec /bin/sh -c \"exec /bin/sleep 30\"'",

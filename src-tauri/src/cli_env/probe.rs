@@ -44,9 +44,7 @@ use tokio::process::{Child, ChildStdout};
 use tokio::time::Instant;
 
 use super::{ProbeError, ProbeOptions, ProbeReport};
-use crate::process::launcher::{
-    GoneSince, Isolation, KILL_WAIT, LEADER_POLL, Launcher, Watched, describe,
-};
+use crate::process::launcher::{GoneSince, KILL_WAIT, LEADER_POLL, Launcher, Watched, describe};
 use crate::process::platform;
 
 /// The most bytes of the environment between the markers. A larger output
@@ -193,7 +191,7 @@ fn probe_launcher(
     marker: &str,
     test_build: bool,
 ) -> Launcher {
-    let mut launcher = Launcher::new(shell, Isolation::Session);
+    let mut launcher = Launcher::new(shell);
     launcher
         .args(["-l", "-i", "-c"])
         .arg(probe_command(marker))
