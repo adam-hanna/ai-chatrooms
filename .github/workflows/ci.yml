@@ -72,38 +72,92 @@ jobs:
     runs-on: ubuntu-24.04
     # A step that hangs ends the job, not after the default of 6 hours.
     timeout-minutes: 30
+    env:
+      # The system packages that Tauri needs.
+      APT_PACKAGES: >-
+        libwebkit2gtk-4.1-dev
+        build-essential
+        curl
+        wget
+        file
+        libxdo-dev
+        libssl-dev
+        libayatana-appindicator3-dev
+        librsvg2-dev
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install the system packages that Tauri needs
-        # Normal runs take 1 minute. A slow mirror took 17 to 20 minutes and
-        # then passed, and one hung for 22 minutes. Each try (the update and
-        # the install together) has 9 minutes, and one retry follows. apt
-        # keeps the partial downloads in its cache, so the retry continues
-        # them on a new connection. Before the retry, `dpkg --configure -a`
-        # finishes the packages that a stopped try left unpacked. Its error
-        # does not stop the step: the retry then gives the real error. The step
-        # limit stops a hang, and the job limit (30 minutes) still has room
-        # for the checks (about 10 minutes with a cold cache).
-        timeout-minutes: 19
+      # The cache holds the .deb files that one install downloaded. The key
+      # has the runner image version and the package list. A new image thus
+      # gets a new cache, and the cached files always fit the packages that
+      # the image has.
+      - name: Make the key of the apt cache
+        id: apt-key
         run: |
+          list=$(printf '%s' "$APT_PACKAGES" | sha256sum | cut -c1-16)
+          echo "key=apt-debs-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
+          # The .deb files of the last install from the mirror.
+          echo "APT_DEBS=$HOME/apt-debs" >> "$GITHUB_ENV"
+
+      - name: Restore the apt cache
+        id: apt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.APT_DEBS }}
+          key: ${{ steps.apt-key.outputs.key }}
+
+      - name: Install the system packages that Tauri needs
+        id: apt
+        # With a cache hit, apt installs the cached .deb files and does not
+        # connect to the mirror. This takes less than 1 minute. When that
+        # fails, the step continues with the mirror.
+        #
+        # From the mirror, normal runs take 1 minute. A slow mirror took 17 to
+        # 20 minutes and then passed, and one hung for 22 minutes. Each try
+        # (the update and the install together) has 9 minutes, and one retry
+        # follows. apt keeps the partial downloads in its cache, so the retry
+        # continues them on a new connection. Before the retry,
+        # `dpkg --configure -a` finishes the packages that a stopped try left
+        # unpacked. Its error does not stop the step: the retry then gives the
+        # real error. The step limit stops a hang, and the job limit (30
+        # minutes) still has room for the checks (about 10 minutes with a cold
+        # cache).
+        timeout-minutes: 19
+        env:
+          CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ]; then
+            if sudo timeout 180 apt-get install -y --no-download "$APT_DEBS"/*.deb; then
+              echo "Installed the packages from the apt cache"
+              exit 0
+            fi
+            echo "The install from the apt cache failed: use the mirror"
+            sudo dpkg --configure -a || true
+          fi
+          # Remove the old .deb files, so that the cache gets only the files
+          # of this install.
+          sudo apt-get clean
           install() {
-            sudo timeout 540 sh -c 'apt-get update && apt-get install -y \
-              libwebkit2gtk-4.1-dev \
-              build-essential \
-              curl \
-              wget \
-              file \
-              libxdo-dev \
-              libssl-dev \
-              libayatana-appindicator3-dev \
-              librsvg2-dev'
+            sudo timeout 540 sh -c "apt-get update && apt-get install -y $APT_PACKAGES"
           }
           install || {
             echo "apt did not complete in 9 minutes or failed: one retry"
             sudo dpkg --configure -a || true
             install
           }
+          mkdir -p "$APT_DEBS"
+          if cp /var/cache/apt/archives/*.deb "$APT_DEBS"/; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Save directly after the install, so that a failure in a later step
+      # does not lose the cache.
+      - name: Save the apt cache
+        if: steps.apt-cache.outputs.cache-hit != 'true' && steps.apt.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.APT_DEBS }}
+          key: ${{ steps.apt-key.outputs.key }}
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
