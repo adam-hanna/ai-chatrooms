@@ -54,6 +54,9 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `hang_turn`, `ignore_term` | A turn that starts and never ends. `ignore_term` also ignores `SIGTERM`. |
 | `silent_turn` | A turn that prints no line at all. |
 | `lost_result_cut` | A turn whose `result` line is cut to 40 bytes, so it is not JSON. |
+| `lost_second_result` | The first turn of the process is normal. Each later turn is a `lost_result_cut` turn. |
+| `oversize_event_then_slow_result` | A turn with an `assistant` line of more than 32 MiB after its other lines, 1 s of silence, then the `result`. The turn must complete. |
+| `oversize_result` | A turn whose `result` line has more than 32 MiB: the recorded `result` line of `bus/mcp-echo` with a long `result` text, in the field order of the CLI (`type` after the text). Its start tells that the turn completed. |
 | `init_other_session`, `init_other_server` | The `system/init` of the turn has another session ID, or a second MCP server. |
 | `init_no_bus` | The `system/init` of the turn lists no MCP server. |
 | `init_unreadable_server` | The `system/init` of the turn lists the bus and a second entry with no `status`. |

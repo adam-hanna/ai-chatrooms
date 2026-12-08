@@ -557,14 +557,25 @@ fn the_memory_of_one_line_has_its_bound() {
     let payload = reply.outcome.as_ref().unwrap();
     assert!(route_from_account(&payload["account"]).is_ok());
     assert!(!models_from_initialize(payload).unwrap().is_empty());
-    // A line that keeps too many values is refused as a whole, and the
-    // refusal shows: the driver sees it as a lost line (#140).
+    // A line that keeps too many values is refused as a whole (#140). Its
+    // start tells a type of events, so it is not a lost line (#170). The same line with its `type` after the start is lost.
     assert!(
         matches!(
             find("50 000 bad blocks").parsed.as_slice(),
-            [Parsed::Lost(ProtocolError::TooManyValues { .. })]
+            [Parsed::LostEvents]
         ),
         "{:?}",
         find("50 000 bad blocks").parsed
+    );
+    let untyped = format!(
+        r#"{{"message":{{"id":"m","content":[{}]}},"type":"assistant"}}"#,
+        vec!["0"; 50_000].join(",")
+    );
+    assert!(
+        matches!(
+            StreamParser::new().on_line(&untyped).as_slice(),
+            [Parsed::Lost(ProtocolError::TooManyValues { .. })]
+        ),
+        "the line with its type after the start is not lost"
     );
 }
