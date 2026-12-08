@@ -19,6 +19,10 @@
 //!   of PRD 6.1.
 //! - `prompt` returns when the CLI has the input, and returns `TurnRunning` if
 //!   a turn runs.
+//! - `TurnStarted` comes before the CLI can have the input of a prompt, and at
+//!   the latest before the `Exited` that follows it. `prompt` returns
+//!   `DriverError::Exited` only when no CLI got the input. The supervisor
+//!   counts an attempt at an exit only when the turn began (issue #150).
 //! - `shutdown` is graceful, has a limit, and is safe to call two times.
 //! - The supervisor can drop the future of a call (a time limit, a shutdown).
 //!   After that, the only valid call is `shutdown`, and `shutdown` must then
@@ -108,7 +112,8 @@ pub struct DriverContext {
     pub env: Arc<AgentEnv>,
     /// Starts each child process (`docs/design.md`, section 4.5).
     pub spawner: Arc<dyn ProcessSpawner>,
-    /// Mode 0700, owned by the app, one for each member.
+    /// Owned by the app, one for each member, in the scratch root of the
+    /// core (mode 0700, `docs/design.md`, section 4.4).
     pub scratch_dir: PathBuf,
     /// The sender of the event channel. The supervisor holds the receiver.
     pub events: mpsc::Sender<DriverEvent>,

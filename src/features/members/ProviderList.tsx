@@ -1,7 +1,7 @@
 import { type JSX, memo, useId } from "react";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { providerReasons, providerShortStatus } from "../setup/providerText";
-import { credentialLabel, installFacts, shortenHome } from "./memberText";
+import { credentialLabel, installFacts } from "./memberText";
 
 /**
  * The providers below the cards (PRD 11.4, PRD 5 (e)): for each provider the
@@ -32,12 +32,7 @@ export const ProviderList = memo(function ProviderList(props: {
 function ProviderItem(props: { status: ProviderStatus }): JSX.Element {
   const { status } = props;
   const facts = installFacts(status.install);
-  // The reasons can name the configured path. Give them the short path.
-  const reasons = providerReasons(
-    status.install.state === "configured_path_missing"
-      ? { ...status, install: { ...status.install, path: shortenHome(status.install.path) } }
-      : status,
-  );
+  const reasons = providerReasons(status);
   return (
     <li
       className={status.usable ? "members-provider" : "members-provider members-provider-unusable"}

@@ -6,6 +6,14 @@
 //! stop procedure (`stop.rs`), the watchdog (`watchdog.rs`) and the startup
 //! sweep (`sweep.rs`) together cover each exit path of the core.
 //!
+//! The short children of `cli_env` (the login-shell probe and the CLI runs of
+//! a refresh) start through the watched launcher of `launcher.rs`, not through
+//! [`ProcessSpawner`]: they have no record. The probe stays so (owner
+//! decision, issue #141): the end of a recorded child stops its descendants
+//! and its group (I1), and the probe must keep each daemon of an rc file. The
+//! CLI runs become recorded children in a follow-up of #141. The watcher
+//! stops each launched program when the core dies.
+//!
 //! All platform-specific process code is in `platform.rs`. It is the only file
 //! of the crate with `unsafe` code or a `cfg` on the target OS.
 //!
@@ -17,9 +25,12 @@
 //! `HubCommand`, `DriverEvent`) holds message bodies and tool inputs. Log such
 //! a value only at debug level.
 //!
-//! Wave 0 (#56) gives [`ProcessManager`] a plain body: a new process group,
-//! `kill_on_drop`, a group kill in [`ChildControl::stop`], no watchdog and an
-//! empty sweep. Issue #68 ("Process cleanup") replaces it.
+//! [`ProcessManager`] records each child in `child_processes`, tells the
+//! watchdog, stops a child with the stop procedure, and runs the startup
+//! sweep (issue #68). The exit hooks stop the children on a panic that ends
+//! the process and on `SIGTERM`, `SIGINT` and `SIGHUP`; with an exit request
+//! ([`set_exit_request`], the app gives `AppHandle::exit`) a signal first asks
+//! for a graceful end, so that `Core::shutdown` runs (issue #74).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -32,13 +43,15 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 use crate::cli_env::AgentEnv;
 
+mod group;
+pub mod launcher;
 mod manager;
 pub mod platform;
 pub mod stop;
 pub mod sweep;
 pub mod watchdog;
 
-pub use manager::{ChildControl, LiveChild, ProcessManager};
+pub use manager::{ChildControl, GRACEFUL_EXIT_LIMIT, LiveChild, ProcessManager, set_exit_request};
 pub use platform::{IdentityCheck, ProcessFacts, ProcessIdentity, Signal};
 pub use stop::{Graceful, StopReport, StopTarget};
 pub use sweep::SweepReport;

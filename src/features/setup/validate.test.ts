@@ -148,7 +148,7 @@ describe("validate", () => {
       providers,
     );
     expect(result.errors).toEqual([
-      { field: { kind: "agentName", key: 1 }, message: 'Another agent has the name "x".' },
+      { field: { kind: "agentName", key: 1 }, text: 'Another agent has the name "x".' },
     ]);
   });
 
@@ -165,9 +165,7 @@ describe("validate", () => {
 
   test("a room with no agent is an error", () => {
     const result = validate(draft({ agents: [] }), providers);
-    expect(result.errors).toEqual([
-      { field: { kind: "agents" }, message: "Add one agent or more." },
-    ]);
+    expect(result.errors).toEqual([{ field: { kind: "agents" }, text: "Add one agent or more." }]);
   });
 
   test("an empty repository path is an error", () => {

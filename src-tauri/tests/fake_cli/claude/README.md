@@ -1,6 +1,6 @@
 # Fake `claude` for the driver tests
 
-`claude` in this directory is a POSIX shell script. The tests of `tests/claude_driver.rs` start it in place of the real Claude Code CLI. No test starts the real CLI.
+`claude` in this directory is a POSIX shell script. The tests of `tests/claude_driver.rs` and `tests/m1_claude_e2e.rs` start it in place of the real Claude Code CLI. No test starts the real CLI.
 
 ## What it checks
 
@@ -20,6 +20,7 @@ At each start in the stream mode, the script checks its own arguments and enviro
 | Variable | Use |
 | --- | --- |
 | `FAKE_CLAUDE_SCENARIO` | The behaviour. Default `normal`. |
+| `FAKE_CLAUDE_SCENARIOS` | A file with one scenario on each line. Each start of a stream process takes the first line and removes it, so each start of one member can do something else. With no file, or with no line left, `FAKE_CLAUDE_SCENARIO` applies. The record gets `SCENARIO <name>` for each line taken. Processes can start at the same time: a lock directory (`<file>.lock`, made with `mkdir`) makes the read and the rewrite one step, so each line goes to exactly one start. |
 | `FAKE_CLAUDE_RECORD` | A file. The script adds `ARGS <arguments>`, `MCP <file content>`, `IN <stdin line>` for each stdin line, `FAIL <reason>` and `EOF`. |
 | `FAKE_CLAUDE_AUTH_JSON` | The stdout of `claude auth status --json`. |
 | `FAKE_CLAUDE_AUTH_CODE` | The exit code of `claude auth status --json`. |
@@ -57,6 +58,8 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `init_no_bus` | The `system/init` of the turn lists no MCP server. |
 | `init_unreadable_server` | The `system/init` of the turn lists the bus and a second entry with no `status`. |
 | `init_unreadable` | The `system/init` of the turn has a session ID of 300 bytes, which the parser refuses. |
+| `init_unreadable_hold` | `init_unreadable`, and the script ignores `SIGTERM`, so that the process lives until the stop procedure kills it. |
+| `close_stdin` | The script closes its stdin before the `mcp_status` reply, waits 1 s, and exits with code 0. The next write of the driver finds a broken pipe. |
 | `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background in a process group of its own (`perl` `setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. It writes `ORPHAN <pid>` to the record and exits with code 1. |
 | `stray_then_slow_result` | A line that is not JSON early in the turn, the rest of the turn, 1 s of silence, then the `result`. The turn must complete. |
 | `many_deltas_exit` | The turn of `many_deltas` with its `result`, then an exit with code 0 at once. |

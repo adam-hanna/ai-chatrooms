@@ -1,6 +1,7 @@
 import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { FullAutoBadge, FullAutoWarning } from "./FullAuto";
 import { providerReasons, providerShortStatus } from "./providerText";
@@ -189,7 +190,7 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
           <p id={`${id}-errors-title`}>Correct these fields:</p>
           <ul>
             {errors.map((error) => (
-              <li key={`${fieldId(error.field)}-${error.message}`}>{error.message}</li>
+              <li key={`${fieldId(error.field)}-${error.text}`}>{error.text}</li>
             ))}
           </ul>
         </section>
@@ -214,7 +215,7 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
             />
             {roomNameError !== undefined && (
               <p className="field-error" id={`${id}-room-name-error`}>
-                {roomNameError.message}
+                {roomNameError.text}
               </p>
             )}
           </div>
@@ -258,7 +259,7 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
             </p>
             {repoPathError !== undefined && (
               <p className="field-error" id={`${id}-repo-path-error`}>
-                {repoPathError.message}
+                {repoPathError.text}
               </p>
             )}
           </div>
@@ -275,12 +276,12 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
           </div>
           {props.providersError !== null && (
             <p className="field-error" role="alert">
-              The providers could not be read: {props.providersError.message}
+              The providers could not be read: {errorText(props.providersError)}
             </p>
           )}
           {refreshError !== null && (
             <p className="field-error" role="alert">
-              The refresh failed: {refreshError.message}
+              The refresh failed: {errorText(refreshError)}
             </p>
           )}
           {providers.length === 0 && props.providersError === null && (
@@ -302,8 +303,8 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
               index={index}
               idPrefix={`${id}-agent-${agent.key}`}
               providers={providers}
-              nameError={errorOf({ kind: "agentName", key: agent.key })?.message ?? null}
-              providerError={errorOf({ kind: "agentProvider", key: agent.key })?.message ?? null}
+              nameError={errorOf({ kind: "agentName", key: agent.key })?.text ?? null}
+              providerError={errorOf({ kind: "agentProvider", key: agent.key })?.text ?? null}
               canRemove={draft.agents.length > 1}
               onChange={(change) => updateAgent(agent.key, change)}
               onRemove={() => removeAgent(agent.key)}
@@ -319,7 +320,7 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
           </button>
           {agentsError !== undefined && (
             <p className="field-error" id={`${id}-agents-error`}>
-              {agentsError.message}
+              {agentsError.text}
             </p>
           )}
         </section>
@@ -331,7 +332,7 @@ export function SetupForm(props: SetupFormProps): JSX.Element {
             {submitError.kind === "invalid"
               ? "The core refused the room: "
               : "The room was not created: "}
-            {submitError.message}
+            {errorText(submitError)}
           </div>
         )}
         <button type="submit" className="primary" disabled={submitting}>

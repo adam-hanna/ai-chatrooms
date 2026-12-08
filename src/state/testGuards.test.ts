@@ -20,6 +20,29 @@
 // A test helper is a module that a test file or the setup file imports, and
 // that the app (from `src/main.tsx`) does not import. The rules find them by
 // the import graph, not by a name.
+//
+// Two more rules are for the code of the app (each file that is not a test
+// file or a helper). A text of the core can hold a home directory, and with it
+// the name of the user account (issue #147):
+//
+// 4. Only src/core/errors.ts and src/core/coreText.ts read the property
+//    `message`. Each other part shows the text of a core error through
+//    `errorText`, which gives each home directory as `~`. Errors of the form
+//    have a `text`, not a `message`, so that the rule needs no exception.
+// 5. Each read of `install.path` (the path of a CLI) is the whole argument of
+//    `shortenHome(…)`.
+//
+// Rule 4 is about the property `message`, not about a variable with the name
+// `message` (a `MessageView`): a spread (`...message.to`) is not a read.
+//
+// Not found by rules 4 and 5: a destructuring (`const { message } = error`),
+// an alias of the object (`const i = status.install; i.path`), and a text of
+// the whole error (`String(error)`, `${error}`).
+//
+// The text of an `error` activity (`member://activity`) is also a text of the
+// core. The reducer shortens it, and `ACTIVITY_TEXT_SOURCE` in
+// src/state/reducer.ts makes each new activity kind name the source of its
+// text (src/state/reducer.test.ts tests each kind).
 
 import { describe, expect, test } from "vitest";
 import viteConfig from "../../vite.config.ts?raw";
@@ -319,6 +342,30 @@ function usesNode(text: string): boolean {
   );
 }
 
+/** The files of the app that may read `message`: they make a `CoreError` or give its text. */
+const MESSAGE_READERS = new Set(["/src/core/errors.ts", "/src/core/coreText.ts"]);
+
+/**
+ * The reads of the property `message` in a file: `.message`, `?.message` and
+ * `["message"]`. Not a spread of a variable (`...message.to`): the dot of a
+ * read has no `..` before it (review round 1 of PR #148, P1-1).
+ */
+function messageReads(text: string): string[] {
+  return [
+    ...(code(text).match(/(?<!\.\.)\??\.\s*message\b/g) ?? []),
+    ...(text.match(/\[\s*["'`]message["'`]\s*\]/g) ?? []),
+  ];
+}
+
+/** The reads of `install.path` in a file that are not the whole argument of `shortenHome(…)`. */
+function rawInstallPaths(text: string): string[] {
+  return (
+    code(text)
+      .replace(/\bshortenHome\(\s*[\w$.?]*\binstall\s*\??\.\s*path\s*\)/g, "")
+      .match(/\binstall\s*\??\.\s*path\b/g) ?? []
+  );
+}
+
 describe("the rules", () => {
   test("a call in a comment does not count, and a string with // or /* hides no code", () => {
     expect(callsFailOnConsoleErrors("/*\nfailOnConsoleErrors();\n*/")).toBe(false);
@@ -471,6 +518,34 @@ describe("the rules", () => {
     expect([...testHelpers(files, [])].sort()).toEqual(["/src/zz/later.ts", "/src/zz/pause.ts"]);
   });
 
+  test("the message rule finds each read of message, and not messages or a comment (issue #147)", () => {
+    expect(messageReads("<p>{props.error.message}</p>")).toEqual([".message"]);
+    expect(messageReads("const text = error?.message ?? '';")).toEqual(["?.message"]);
+    expect(messageReads("show(error. message)")).toEqual([". message"]);
+    expect(messageReads('show(error["message"])')).toEqual(['["message"]']);
+    expect(messageReads("room.messages.length")).toEqual([]);
+    expect(messageReads("// error.message\nconst a = 'x.message';")).toEqual([]);
+    expect(messageReads("errorText(error)")).toEqual([]);
+    // A spread of a variable with the name message is not a read (review round 1 of PR #148).
+    expect(messageReads("[...message.to.filter((id) => id !== HUMAN)]")).toEqual([]);
+    expect(messageReads("const next = { ...message, seq };")).toEqual([]);
+    expect(messageReads("f(... message)")).toEqual([]);
+    expect(messageReads("[...rows, error.message]")).toEqual([".message"]);
+  });
+
+  test("the path rule accepts only the whole argument of shortenHome (issue #147)", () => {
+    expect(rawInstallPaths("shortenHome(status.install.path)")).toEqual([]);
+    // \u0024 is "$": these are template strings in the scanned code.
+    expect(rawInstallPaths("`\u0024{shortenHome(install.path)} (not found)`")).toEqual([]);
+    expect(rawInstallPaths("`at \u0024{status.install.path}.`")).toEqual(["install.path"]);
+    expect(rawInstallPaths("<dd>{install?.path}</dd>")).toEqual(["install?.path"]);
+    expect(rawInstallPaths("shortenHome(install.path + suffix)")).toEqual(["install.path"]);
+    expect(rawInstallPaths("shortenHome(status.install.path), status.install.path")).toEqual([
+      "install.path",
+    ]);
+    expect(rawInstallPaths("status.install.state")).toEqual([]);
+  });
+
   test("the setup files come from vite.config.ts", () => {
     expect(setupFiles(viteConfig)).toEqual(["/src/testSetup.ts"]);
   });
@@ -522,5 +597,46 @@ describe("the test files and the test helpers of the UI", () => {
       .map(([path, text]) => [path, clockWaits(text)] as const)
       .filter(([, waits]) => waits.length > 0);
     expect(waiting).toEqual([]);
+  });
+});
+
+describe("the texts of the core in the app (issue #147)", () => {
+  const helpers = testHelpers(sources, setupFiles(viteConfig));
+  const app = Object.entries(sources).filter(
+    ([path]) => !isTest(path) && !helpers.has(path) && !path.startsWith("/src/bindings/"),
+  );
+
+  test("the scan finds the parts that show core errors and paths", () => {
+    const paths = app.map(([path]) => path);
+    for (const part of [
+      "/src/App.tsx",
+      "/src/features/room/RoomView.tsx",
+      "/src/features/setup/SetupForm.tsx",
+      "/src/features/setup/providerText.ts",
+      "/src/features/members/MemberCard.tsx",
+      "/src/features/members/memberText.ts",
+    ]) {
+      expect(paths).toContain(part);
+    }
+    expect(paths).not.toContain("/src/state/fakeCore.ts");
+  });
+
+  test("only errors.ts and coreText.ts read message: the app shows a core error through errorText", () => {
+    // The scan sees the reads of the two files that may read message.
+    for (const reader of MESSAGE_READERS) {
+      expect(messageReads(sources[reader] ?? "").length, reader).toBeGreaterThan(0);
+    }
+    const reads = app
+      .filter(([path]) => !MESSAGE_READERS.has(path))
+      .map(([path, text]) => [path, messageReads(text)] as const)
+      .filter(([, found]) => found.length > 0);
+    expect(reads).toEqual([]);
+  });
+
+  test("each install path that the app shows goes through shortenHome", () => {
+    const raw = app
+      .map(([path, text]) => [path, rawInstallPaths(text)] as const)
+      .filter(([, found]) => found.length > 0);
+    expect(raw).toEqual([]);
   });
 });
