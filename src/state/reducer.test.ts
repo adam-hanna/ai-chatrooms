@@ -626,6 +626,30 @@ describe("member://activity", () => {
     expect(text.endsWith("END")).toBe(true);
   });
 
+  test("an error text also keeps only the newest characters (issue #168)", () => {
+    const long = "a".repeat(ACTIVITY_TEXT_LIMIT);
+    const state = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "text", { text: long })) },
+      { type: "event", event: activityEvent(activity("impl", "error", { text: "END" })) },
+    );
+    const text = state.room?.activity.impl?.text ?? "";
+    expect(text.length).toBe(ACTIVITY_TEXT_LIMIT);
+    expect(text.endsWith("a\nEND")).toBe(true);
+    // An error text longer than the limit alone is cut too.
+    const alone = run(
+      loaded(),
+      { type: "event", event: activityEvent(activity("impl", "turn_started")) },
+      {
+        type: "event",
+        event: activityEvent(activity("impl", "error", { text: `${long}TAIL` })),
+      },
+    );
+    const aloneText = alone.room?.activity.impl?.text ?? "";
+    expect(aloneText.length).toBe(ACTIVITY_TEXT_LIMIT);
+    expect(aloneText.endsWith("TAIL")).toBe(true);
+  });
+
   test("activity of another room is ignored", () => {
     const before = loaded();
     const after = reduce(before, {
