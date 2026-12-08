@@ -112,7 +112,8 @@ pub struct DriverContext {
     pub env: Arc<AgentEnv>,
     /// Starts each child process (`docs/design.md`, section 4.5).
     pub spawner: Arc<dyn ProcessSpawner>,
-    /// Mode 0700, owned by the app, one for each member.
+    /// Owned by the app, one for each member, in the scratch root of the
+    /// core (mode 0700, `docs/design.md`, section 4.4).
     pub scratch_dir: PathBuf,
     /// The sender of the event channel. The supervisor holds the receiver.
     pub events: mpsc::Sender<DriverEvent>,
