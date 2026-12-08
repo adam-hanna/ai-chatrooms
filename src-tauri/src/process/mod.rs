@@ -72,7 +72,7 @@ pub trait ProcessSpawner: Send + Sync {
 #[derive(Clone)]
 pub struct ChildSpec {
     /// A member ID, or `provider:<provider id>` for a process that more than
-    /// one member uses.
+    /// one member uses or for a CLI run of a refresh.
     pub owner: String,
     /// The full path of the executable.
     pub program: PathBuf,
