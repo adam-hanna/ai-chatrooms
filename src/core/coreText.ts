@@ -46,19 +46,44 @@ export function shortenHome(path: string): string {
 // after a character that cannot be in a path name (so also after `file://`, a
 // bracket, a comma or an angle bracket), and not after a letter, a digit, `.`,
 // `~` or `-`. The account name ends at a character that cannot be in it (also
-// `=` and `&`, which start the value of a query). `/Users/Shared` is not a
-// home, but `/Users/Shared-zed` is.
+// `=` and `&`, which start the value of a query).
+//
+// Each form has a list of folders of the system that are not the home of a
+// user (`NOT_A_HOME`): `/Users/Shared` (macOS), `/home/linuxbrew` (Homebrew on
+// Linux), and `C:\Users\Public`, `Default`, `Default User` and `All Users`
+// (Windows). A name that only starts with one of them is a home:
+// `/Users/Shared-zed` is one. The list belongs to the form of the path, so it
+// needs no guess of the platform (issue #168).
 //
 // Not found (rare): a home path right after a letter (`-C/Users/name` in an
 // argument of git), other cases of `/Users` (`/users`, `/USERS`: `/users/42`
 // is also a web route), slashes with a backslash before them (JSON), and a
 // name with a curly apostrophe stops at the next space.
+//
+// Changed but not a home (rare): a web route that starts with `/home/` after
+// a space, for example `GET /home/dashboard`. Only the core knows the real
+// home directory; the text alone cannot tell the route from an account with
+// that name.
 const NAME_CHAR = String.raw`[^/\\\s"'\`()[\]{}<>,;:|=&]`;
-const NAME = String.raw`(?!Shared(?:[/\\]|[.?!…]*(?!${NAME_CHAR})))${NAME_CHAR}+`;
+const NOT_A_HOME = {
+  mac: ["Shared"],
+  linux: ["linuxbrew"],
+  windows: ["Public", "Default", "All Users"],
+} as const;
+
+/** The account name of a home, with no folder of `notAHome`. */
+function name(notAHome: readonly string[]): string {
+  const folders = notAHome.join("|");
+  return String.raw`(?!(?:${folders})(?:[/\\]|[.?!…]*(?!${NAME_CHAR})))${NAME_CHAR}+`;
+}
+
 const HOME_IN_TEXT = [
-  new RegExp(String.raw`(^|[^\w.~-])(?:(?:\/System)?\/Volumes\/[^/\n]+)?\/Users\/(${NAME})`, "g"),
-  new RegExp(String.raw`(^|[^\w.~-])\/home\/(${NAME})`, "g"),
-  new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${NAME})`, "g"),
+  new RegExp(
+    String.raw`(^|[^\w.~-])(?:(?:\/System)?\/Volumes\/[^/\n]+)?\/Users\/(${name(NOT_A_HOME.mac)})`,
+    "g",
+  ),
+  new RegExp(String.raw`(^|[^\w.~-])\/home\/(${name(NOT_A_HOME.linux)})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${name(NOT_A_HOME.windows)})`, "g"),
 ];
 
 /**

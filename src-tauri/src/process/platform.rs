@@ -357,9 +357,23 @@ pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     file.flush()
 }
 
+/// Makes the directory `path` and each missing parent with mode 0700 (less
+/// the bits of the umask). A directory that exists keeps its mode: the data
+/// directory can be any folder (`AICHATROOMS_DATA_DIR`), and the app does
+/// not change the mode of a folder that it did not make.
+pub fn create_private_dir_all(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
 /// Opens the lock file `path` for reading and writing, and makes it with
 /// mode 0600 when it does not exist. An older file with a wider mode gets
-/// mode 0600 (best effort: the owner can change it).
+/// mode 0600 (best effort: the owner can change it). A symbolic link at
+/// `path` is refused (`O_NOFOLLOW`), also a link to a missing file: the
+/// lock never locks, changes or makes a file at another place.
 pub fn open_private_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = std::fs::OpenOptions::new()
@@ -368,11 +382,56 @@ pub fn open_private_lock_file(path: &std::path::Path) -> std::io::Result<std::fs
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     if file.metadata()?.permissions().mode() & 0o077 != 0 {
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(file)
+}
+
+/// The soft limit of open files that the core asks for at startup. An app
+/// that Finder starts gets a soft limit of 256 on macOS, and each agent
+/// holds pipes, a bus connection and database files. 10240 is `OPEN_MAX` of
+/// macOS, the highest value that `setrlimit` takes there.
+pub const OPEN_FILE_TARGET: u64 = 10_240;
+
+/// The new soft limit of open files for the limits `soft` and `hard`, or
+/// `None` when the soft limit is already high enough. It never lowers a
+/// limit and never goes above `hard`.
+pub fn open_file_limit_target(soft: u64, hard: u64) -> Option<u64> {
+    let target = OPEN_FILE_TARGET.min(hard);
+    (soft < target).then_some(target)
+}
+
+/// Raises the soft limit of open files of this process to
+/// [`OPEN_FILE_TARGET`] (at most the hard limit). Child processes get the
+/// new limit. Gives the old and the new soft limit, or `None` when no change
+/// was necessary.
+///
+/// # Errors
+///
+/// Returns the error of `getrlimit` or `setrlimit`.
+#[allow(unsafe_code)]
+pub fn raise_open_file_limit() -> std::io::Result<Option<(u64, u64)>> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the call to write.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let old = limit.rlim_cur;
+    let Some(target) = open_file_limit_target(old, limit.rlim_max) else {
+        return Ok(None);
+    };
+    limit.rlim_cur = target;
+    // SAFETY: `limit` is a valid `rlimit`; `setrlimit` only reads it.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some((old, target)))
 }
 
 /// The login shell of the account of the core, from the user database
@@ -796,6 +855,23 @@ mod tests {
         let shell = account_shell().expect("the account has a shell");
         assert!(shell.is_absolute(), "{}", shell.display());
         assert!(shell.exists(), "{}", shell.display());
+    }
+
+    /// Issue #167: the soft limit goes up to the target, never above the
+    /// hard limit, and never down.
+    #[test]
+    fn the_open_file_limit_only_goes_up_and_stays_under_the_hard_limit() {
+        assert_eq!(
+            open_file_limit_target(256, u64::MAX),
+            Some(OPEN_FILE_TARGET)
+        );
+        assert_eq!(open_file_limit_target(256, 1024), Some(1024));
+        assert_eq!(open_file_limit_target(1024, 1024), None);
+        assert_eq!(open_file_limit_target(1_048_576, u64::MAX), None);
+        // The process keeps a soft limit of at least the target, or the
+        // hard limit.
+        raise_open_file_limit().unwrap();
+        assert_eq!(raise_open_file_limit().unwrap(), None);
     }
 
     #[test]
