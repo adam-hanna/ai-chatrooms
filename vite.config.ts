@@ -1,4 +1,5 @@
 import react from "@vitejs/plugin-react";
+import type { Plugin, Rolldown } from "vite";
 import { defineConfig } from "vitest/config";
 
 // `pnpm dev:app` (scripts/tauri-dev.mjs) sets this variable to a free port, so
@@ -15,8 +16,48 @@ function devPort(value: string | undefined): number {
 
 const DEV_PORT = devPort(process.env.AICHATROOMS_DEV_PORT);
 
+// The Markdown parse runs in a Web Worker (src/features/markdown/runner.ts),
+// and a worker has no `document`. micromark imports
+// decode-named-character-reference. The `browser` entry of that package
+// (`index.dom.js`) calls `document.createElement` when it loads, so the worker
+// fails before it can parse. This resolver replaces that entry with `index.js`,
+// which uses a table and no DOM. It applies to each module: in the build, in
+// the worker build, and in the dependencies that the dev server bundles.
+// `pnpm build` then runs scripts/check-parse-worker.mjs, which loads the built
+// worker with no `document`.
+const DOM_ENTRY = /[\\/]decode-named-character-reference[\\/]index\.dom\.js$/;
+
+const noDomEntities = {
+  name: "no-dom-entities",
+  async resolveId(
+    this: Rolldown.PluginContext,
+    source: string,
+    importer: string | undefined,
+    options: Parameters<Rolldown.PluginContext["resolve"]>[2],
+  ) {
+    if (source !== "decode-named-character-reference") {
+      return null;
+    }
+    const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+    if (resolved === null || !DOM_ENTRY.test(resolved.id)) {
+      return resolved;
+    }
+    return { ...resolved, id: resolved.id.replace(/index\.dom\.js$/, "index.js") };
+  },
+};
+
+function noDomEntitiesPlugin(): Plugin {
+  return { ...noDomEntities, enforce: "pre" };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), noDomEntitiesPlugin()],
+  worker: {
+    plugins: () => [noDomEntitiesPlugin()],
+  },
+  optimizeDeps: {
+    rolldownOptions: { plugins: [noDomEntities] },
+  },
   // Keep the Rust compiler output visible in `pnpm tauri dev`.
   clearScreen: false,
   server: {
