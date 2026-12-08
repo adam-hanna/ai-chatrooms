@@ -244,25 +244,25 @@ fn shapes() -> Vec<Shape> {
         shape(
             "tool input, many scalars",
             move || tool_input(&zeros(2_000_000)),
-            3.5,
+            2.0,
             1.5,
         ),
         shape(
             "tool input, many scalars, unused pad",
             move || tool_input_unused_pad(&zeros(2_000_000)),
-            3.5,
+            2.0,
             1.5,
         ),
         shape(
             "tool input, many strings",
             || tool_input(&vec![r#""ab""#; 1_000_000].join(",")),
-            2.5,
+            2.0,
             1.5,
         ),
         shape(
             "tool input, many escaped strings",
             || tool_input(&vec![r#""a\nb\"c""#; 1_000_000].join(",")),
-            2.5,
+            2.0,
             1.5,
         ),
         shape(
@@ -271,8 +271,8 @@ fn shapes() -> Vec<Shape> {
                 let lists = format!("{}0{}", "[".repeat(120), "]".repeat(120));
                 tool_input(&vec![lists.as_str(); 4000].join(","))
             },
-            1.0,
-            1.0,
+            2.5,
+            2.5,
         ),
         shape(
             "tool input, many keys",
@@ -383,6 +383,35 @@ fn shapes() -> Vec<Shape> {
                 )
             },
             7.5,
+            0.1,
+        ),
+        // Mixed shapes (review of PR #158): each list growth holds its old
+        // block and its new block at the same time, and the count includes
+        // both.
+        shape(
+            "config/read, 32 000 names, then 131 072 numbers",
+            move || {
+                let servers: Vec<String> = (0..32_000).map(|i| format!(r#""s{i}":0"#)).collect();
+                format!(
+                    r#"{{"id":2,"result":{{"config":{{"mcp_servers":{{{}}}}},"data":[{}]}}}}"#,
+                    servers.join(","),
+                    zeros(131_072)
+                )
+            },
+            6.5,
+            0.1,
+        ),
+        shape(
+            "tool input of 3 MiB, 5 000 blocks, then 131 072 numbers",
+            move || {
+                format!(
+                    r#"{{"method":"item/completed","params":{{"turnId":"v","item":{{"type":"mcpToolCall","id":"c","arguments":"{}","result":{{"content":[{}],"content":[{}]}}}}}}}}"#,
+                    "x".repeat(3 * MIB),
+                    vec![r#"{"type":"text","text":"a"}"#; 5000].join(","),
+                    zeros(131_072)
+                )
+            },
+            8.5,
             0.1,
         ),
         // IDs over the limit are refused. Only an escape makes `serde_json`
@@ -590,6 +619,8 @@ fn the_memory_of_one_line_has_its_bound() {
         "model list, numbers, unused pad",
         "tool result, many text blocks",
         "config/read, 100 000 servers",
+        "config/read, 32 000 names, then 131 072 numbers",
+        "tool input of 3 MiB, 5 000 blocks, then 131 072 numbers",
     ] {
         if !is_over_budget(find(name)) {
             failures.push(format!("{name}: not over the budget"));
