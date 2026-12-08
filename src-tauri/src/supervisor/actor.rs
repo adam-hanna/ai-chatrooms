@@ -75,7 +75,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::MemberCommand;
 use super::card::{first_turn_text, render_instructions};
 use super::machine::{Effect, Input, Machine, SafeId, TranscriptItem, driver_error_name, step};
-use super::turn_input::{TurnMarker, redact_marker_with, render_turn_input};
+use super::turn_input::{TurnMarker, redact_marker_with, render_turn_input_with};
 use crate::bus_mcp::{BusEndpoints, MemberRef};
 use crate::cli_env::{ProviderError, ProviderService};
 use crate::drivers::{
@@ -833,9 +833,9 @@ impl Actor {
                 });
                 self.begin_prompt(input, text).await;
             }
-            Effect::Prompt(input, batch) => match TurnMarker::random() {
+            Effect::Prompt(input, batch, note) => match TurnMarker::random() {
                 Ok(marker) => {
-                    let text = render_turn_input(&batch, &marker);
+                    let text = render_turn_input_with(&batch, &marker, note);
                     self.last_prompt = Some(LastPrompt {
                         input: input.clone(),
                         trigger: TurnTrigger::Delivery,
@@ -1445,6 +1445,7 @@ impl Actor {
                 self.flush_text().await;
                 let kind_text = match kind {
                     ErrorKind::LoginNeeded => "login_needed",
+                    ErrorKind::OutputLost => "output_lost",
                     ErrorKind::Other => "other",
                 };
                 let payload = json!({
@@ -1920,7 +1921,7 @@ mod tests {
             }],
             roster: None,
         };
-        let text = render_turn_input(&batch, &marker);
+        let text = super::super::turn_input::render_turn_input(&batch, &marker);
         assert!(text.contains(marker.as_str()));
         let stored = redact_marker_with(&text, &marker);
         assert!(!stored.contains(marker.as_str()), "{stored}");

@@ -25,8 +25,14 @@
 //! Steps 1 to 5 are one call of `stop_tree` with `Graceful::No`: each of its
 //! signals follows an identity check. The sweep reads only the rows of the
 //! app database.
+//!
+//! Before the steps, the sweep deletes each row that ended more than
+//! [`ENDED_ROW_RETENTION`] ago (issue #169). Each start of an agent and each
+//! CLI run of a refresh adds a row, so with no prune the table grows with no
+//! limit. An open row always stays.
 
 use std::fmt::Write as _;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::platform::{self, IdentityCheck, ProcessIdentity};
 use super::stop::{Graceful, StopTarget, stop_tree};
@@ -87,8 +93,30 @@ fn core_is_dead(row: &ChildRow) -> bool {
     })
 }
 
-/// Runs the sweep on each open row of a core that is dead.
+/// How long a row that ended stays in `child_processes`. The rows are a
+/// record for the log only after their end; a week keeps them for a bug
+/// report.
+pub const ENDED_ROW_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Deletes the rows that ended more than [`ENDED_ROW_RETENTION`] ago. A
+/// failure only goes to the log.
+async fn prune(log: &ProcessLog) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(ENDED_ROW_RETENTION);
+    let before = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+    match log.prune_ended(before).await {
+        Ok(0) => {}
+        Ok(pruned) => tracing::info!(pruned, "the startup sweep deleted old ended rows"),
+        Err(error) => tracing::warn!(%error, "the startup sweep cannot delete old ended rows"),
+    }
+}
+
+/// Deletes the old ended rows, then runs the sweep on each open row of a
+/// core that is dead.
 pub(super) async fn sweep(log: &ProcessLog) -> SweepReport {
+    prune(log).await;
     let rows = match log.open_children().await {
         Ok(rows) => rows,
         Err(error) => {
@@ -249,5 +277,40 @@ mod tests {
                 ..SweepReport::default()
             }
         );
+    }
+
+    /// Issue #169: the sweep deletes the rows that ended before the
+    /// retention. A row that ended later and an open row stay.
+    #[tokio::test]
+    async fn the_sweep_deletes_only_the_old_ended_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join(crate::store::DATABASE_FILE))
+            .await
+            .unwrap();
+        let log = store.process_log();
+        let old = log.record_spawning("provider:p", "old").await.unwrap();
+        log.record_ended(&old, EndReason::Exited).await.unwrap();
+        let recent = log.record_spawning("provider:p", "recent").await.unwrap();
+        log.record_ended(&recent, EndReason::Exited).await.unwrap();
+        // An open row of this core: the sweep does not touch it.
+        let me = platform::facts(std::process::id()).unwrap().identity();
+        let open = log
+            .record_spawning("member-1", &marker_for(&me, "ab"))
+            .await
+            .unwrap();
+        let retention = i64::try_from(ENDED_ROW_RETENTION.as_millis()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let ended_at = i64::try_from(now.as_millis()).unwrap() - retention - 60_000;
+        log.set_ended_at(&old, ended_at).await.unwrap();
+        let report = sweep(&log).await;
+        assert_eq!(
+            report,
+            SweepReport {
+                alive_core: 1,
+                ..SweepReport::default()
+            }
+        );
+        assert_eq!(log.all_ids().await.unwrap(), vec![recent, open]);
+        store.close().await;
     }
 }
