@@ -14,6 +14,9 @@
 //! - A broken stdin at a prompt: `TurnStarted` went out before the write (the
 //!   driver duty of design 2.2), so the exit counts one attempt, and the
 //!   member restarts.
+//! - A lost `result` line (issue #170): the driver stops the process, the
+//!   member resumes the same session, and the message comes again with the
+//!   note of PRD 7.4. One attempt counts.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -32,6 +35,7 @@ use ai_chatrooms::model::{
     TurnState,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
+use ai_chatrooms::supervisor::turn_input::OUTPUT_LOST_NOTE;
 use tokio::sync::watch;
 
 /// The longest real time that a test waits for one condition.
@@ -66,6 +70,7 @@ fn fake_cli() -> PathBuf {
 struct Harness {
     dir: tempfile::TempDir,
     sink: Arc<Sink>,
+    limits: Limits,
 }
 
 impl Harness {
@@ -82,7 +87,28 @@ impl Harness {
                 events: Mutex::new(Vec::new()),
                 progress: watch::Sender::new(0),
             }),
+            // A short grace before the kill of a process that ignores
+            // `SIGTERM`, but long enough that the next prompt comes while it
+            // lives.
+            limits: Limits {
+                stop_grace: Duration::from_millis(1500),
+                ..Limits::default()
+            },
         }
+    }
+
+    /// The same harness with this limit of a lost line.
+    fn with_lost_line(mut self, lost_line: Duration) -> Self {
+        self.limits.lost_line = lost_line;
+        self
+    }
+
+    /// The user messages that the processes read from their stdin, in order.
+    fn user_messages(&self) -> Vec<String> {
+        self.record()
+            .into_iter()
+            .filter(|line| line.starts_with("IN ") && line.contains(r#""type":"user""#))
+            .collect()
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -130,12 +156,7 @@ impl Harness {
             cli_paths: BTreeMap::from([(ProviderId::from(PROVIDER_ID), fake_cli())]),
             check_cli: false,
         };
-        // A short grace before the kill of a process that ignores `SIGTERM`,
-        // but long enough that the next prompt comes while it lives.
-        let limits = Limits {
-            stop_grace: Duration::from_millis(1500),
-            ..Limits::default()
-        };
+        let limits = self.limits.clone();
         let config = CoreConfig::new(
             "test",
             "0",
@@ -362,6 +383,45 @@ async fn a_broken_stdin_at_a_prompt_counts_one_attempt_and_restarts() {
     assert_eq!(
         turn_states(&core, &member).await,
         [TurnState::Failed, TurnState::Failed, TurnState::Completed]
+    );
+    h.shut_down(&core).await;
+}
+
+/// Issue #170: the first process runs the first turn, then loses the
+/// `result` line of the message turn. After `lost_line` with no output the
+/// driver stops it (`OutputLost`). The member resumes the same session, and
+/// the second process gets the message again, now with the note of PRD 7.4.
+/// The lost turn counts one attempt; the refused prompt to the dying process
+/// counts none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_result_resumes_the_session_and_sends_the_note() {
+    let h =
+        Harness::new(&["lost_second_result", "normal"]).with_lost_line(Duration::from_millis(300));
+    let core = h.start().await;
+    let (room, member) = h.room_with_message(&core).await;
+
+    let attempts = h.wait_done(&core, &room, &member).await;
+    assert_eq!(attempts, 1, "the lost turn counts one attempt");
+
+    // One restart: a resume of the same session.
+    let starts = h.starts();
+    assert_eq!(starts.len(), 2, "{starts:#?}");
+    assert!(starts[0].contains("--session-id"), "{}", starts[0]);
+    assert!(starts[1].contains("--resume"), "{}", starts[1]);
+    // The first turn, the message, then the message again with the note.
+    let users = h.user_messages();
+    assert_eq!(users.len(), 3, "{users:#?}");
+    assert!(users[1].contains(BODY), "{}", users[1]);
+    assert!(!users[1].contains(OUTPUT_LOST_NOTE), "{}", users[1]);
+    assert!(users[2].contains(BODY), "{}", users[2]);
+    assert!(users[2].contains(OUTPUT_LOST_NOTE), "{}", users[2]);
+    assert_eq!(
+        turn_states(&core, &member).await,
+        [
+            TurnState::Completed,
+            TurnState::Failed,
+            TurnState::Completed
+        ]
     );
     h.shut_down(&core).await;
 }

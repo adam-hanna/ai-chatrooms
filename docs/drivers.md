@@ -300,6 +300,12 @@ The `result` event marks the end of a turn in both process models. For a good tu
 - `duration_ms` is for one turn. `duration_api_ms` and `total_cost_usd` are totals for the session: they also grew from turn to turn across `--resume` in new processes. `result_index` counts the turns of one process.
 - A turn that got SIGKILL has no `result` event. Its usage is lost. This confirms vibe-code.
 
+##### The order of the fields of a `result` line
+
+The example above shows the fields in a readable order. The CLI writes them in another order (PR #180, review round 1). In each `result` line of the 2.1.335 recordings except the sorted `stdout.jsonl` of #3 (16 lines with a `result` text), the order starts `duration_api_ms`, `stop_reason`, `session_id`, `total_cost_usd`, `usage`, `modelUsage`, `permission_denials`, `terminal_reason`, `fast_mode_state`, `fast_mode_disabled_reason`, `subagent_stats`, `safety_stops`, `is_error`, `num_turns`, `subtype`, `api_error_status`, `result`, and `type` comes after `result`. A `result` with no `result` text (an interrupt) has `type` at a position from 16 to 17. A slash command reply starts with `is_error` and has no `terminal_reason`. Only a `result` line has a top-level `terminal_reason` (each line of each recording). In each other line type, `type` is the first key in nearly all lines.
+
+What this means for the driver (#170): a `result` with a long text has `terminal_reason` and `is_error` before the text, and `type` after it. The driver reads only the start of a line that is too long, so it takes a start with a top-level `terminal_reason` and no `type` as a `result`. Not tested: whether the order is the same on other CLI versions; whether a long `permission_denials` or `modelUsage` can move `terminal_reason` past the start (8 KiB).
+
 Results that are not a good turn:
 
 | Case | stdout | stderr | Exit code |
