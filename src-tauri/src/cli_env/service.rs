@@ -1588,31 +1588,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cli_that_runs_exec_again_is_not_stopped_before_its_end() {
+    async fn a_cli_that_runs_exec_again_gives_the_output_of_the_last_program() {
         // A CLI is often a script that runs `exec` (`#!/usr/bin/env node`).
-        // A process inside `execve` has no facts for a moment: the end of
-        // the run must not count that moment as the exit of the CLI.
+        // `exec` keeps the pid and the pipes, so the run gets the output and
+        // the exit code of the last program of the chain, and its row ends.
+        // One run is sufficient. An earlier form of this test ran 30 times to
+        // find a moment inside `execve` in which the process has no facts.
+        // The review of PR #165 did not find such a moment (11.5 million
+        // checks of `proc_pidinfo` against 600 `exec` calls), so a repeat
+        // only gave a test that cannot fail (issue #169).
         let fixture = Fixture::new().await;
         let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
         let last = fixture.path("bin/chain-3");
-        script(&last, "echo 'chain 1.0'\n");
+        script(&last, "echo 'chain 1.0'\nexit 3\n");
         let middle = fixture.path("bin/chain-2");
         script(&middle, &format!("exec '{}'\n", last.display()));
         let cli = fixture.path("bin/chain-1");
         script(&cli, &format!("exec '{}'\n", middle.display()));
-        for round in 0..30 {
-            let output = fixture
-                .run(&cli, &["--version"], &env, Duration::from_secs(10))
-                .await
-                .unwrap();
-            assert_eq!(
-                output.exit.code,
-                Some(0),
-                "round {round}: {:?}",
-                output.exit
-            );
-            assert_eq!(first_line(&output), "chain 1.0", "round {round}");
-        }
+        let output = fixture
+            .run(&cli, &["--version"], &env, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(output.exit.code, Some(3), "{:?}", output.exit);
+        assert_eq!(first_line(&output), "chain 1.0");
         fixture.assert_no_open_child().await;
     }
 
