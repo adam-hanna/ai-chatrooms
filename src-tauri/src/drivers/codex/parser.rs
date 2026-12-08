@@ -112,6 +112,13 @@ pub struct StaleTurn {
 /// 5. Process exit. For each thread: `fail_active_turn`, send its events,
 ///    then `forget_stale_turns` (the process took its turns with it), then
 ///    `Exited`.
+/// 6. The driver leaves (`shutdown`, or a drop of the driver) while the
+///    process runs on for other threads. Call `fail_active_turn`: the active
+///    turn, the waiting turn and a turn that started during the active turn
+///    become stale turns. Send `turn/interrupt` for each ID of
+///    `take_interrupts`. Keep each stale turn that did not start (its
+///    `turn/started` comes later) as an orphan of the process: when its
+///    `turn/started` comes, send `turn/interrupt` for it too.
 pub struct ThreadParser {
     next_turn_id: TurnIdSource,
     /// A turn that `turn/start` returned and that has no `turn/started` yet.
@@ -2901,6 +2908,75 @@ mod tests {
         assert_eq!(
             parser.stale_turns(),
             [stale("v3", true), stale("v1", true), stale("v2", true)]
+        );
+    }
+
+    /// Review of #158, P3-6: four more rules of the stale and kept turns.
+    #[test]
+    fn the_rules_of_ended_kept_and_evicted_turns_hold() {
+        // An `Error` of kind `Other` of a turn that ended in the normal way
+        // gives no event; `LoginNeeded` still does.
+        let mut parser = running();
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        assert_eq!(
+            parser.on_notification("error", &error_of("v1", json!("other"))),
+            Ok(vec![])
+        );
+        assert_eq!(
+            parser
+                .on_notification("error", &error_of("v1", json!("unauthorized")))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A kept waiting turn that ended first counts as ended.
+        let mut parser = counter_parser();
+        parser
+            .on_notification("turn/started", &started("v1"))
+            .unwrap();
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v2" } }))
+            .unwrap();
+        // A repeated `turn/started` of the kept turn is no third turn.
+        for _ in 0..2 {
+            assert_eq!(
+                parser.on_notification("turn/started", &started("v2")),
+                Ok(vec![])
+            );
+            assert!(!parser.is_blocked());
+        }
+        assert_eq!(
+            parser
+                .on_notification("turn/completed", &completed("v2", "completed", Value::Null))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            parser.on_notification("turn/completed", &completed("v2", "completed", Value::Null)),
+            Ok(vec![])
+        );
+        assert!(
+            parser
+                .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } }))
+                .is_err()
+        );
+
+        // A stale turn that the limit removes counts as ended.
+        let mut parser = counter_parser();
+        for n in 0..=MAX_STALE_TURNS {
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": format!("w{n}") } }))
+                .unwrap();
+            parser.fail_active_turn();
+        }
+        assert!(
+            parser
+                .on_turn_start_result(&input("in"), &json!({ "turn": { "id": "w0" } }))
+                .is_err()
         );
     }
 
