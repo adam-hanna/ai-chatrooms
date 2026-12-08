@@ -87,29 +87,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The cache holds the .deb files that one install downloaded. The key
-      # has the runner image version and the package list. A new image thus
-      # gets a new cache, and the cached files always fit the packages that
-      # the image has.
+      # The cache holds the package lists and the .deb files of one install
+      # from the mirror. The key has the runner image version and the package
+      # list. A new image thus gets a new cache. With the same image and the
+      # same lists, apt makes the same plan again, and each file of that plan
+      # is in the cache. The image lists alone are not sufficient: with them,
+      # apt made a plan that needed files that the cache did not have.
       - name: Make the key of the apt cache
         id: apt-key
         run: |
           list=$(printf '%s' "$APT_PACKAGES" | sha256sum | cut -c1-16)
-          echo "key=apt-debs-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
-          # The .deb files of the last install from the mirror.
-          echo "APT_DEBS=$HOME/apt-debs" >> "$GITHUB_ENV"
+          echo "key=apt-cache-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
+          echo "APT_CACHE=$HOME/apt-cache" >> "$GITHUB_ENV"
 
       - name: Restore the apt cache
         id: apt-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.APT_DEBS }}
+          path: ${{ env.APT_CACHE }}
           key: ${{ steps.apt-key.outputs.key }}
 
       - name: Install the system packages that Tauri needs
         id: apt
-        # With a cache hit, apt installs the cached .deb files and does not
-        # connect to the mirror. This takes less than 1 minute. When that
+        # With a cache hit, apt uses the cached lists and .deb files and does
+        # not connect to the mirror. This takes less than 1 minute. When that
         # fails, the step continues with the mirror.
         #
         # From the mirror, normal runs take 1 minute. A slow mirror took 17 to
@@ -126,8 +127,16 @@ jobs:
         env:
           CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
         run: |
+          lists=/var/lib/apt/lists
+          archives=/var/cache/apt/archives
+          from_cache() {
+            sudo find "$lists" -maxdepth 1 -type f ! -name lock -delete &&
+              sudo cp "$APT_CACHE"/lists/* "$lists"/ &&
+              sudo cp "$APT_CACHE"/debs/*.deb "$archives"/ &&
+              sudo timeout 180 apt-get install -y --no-download $APT_PACKAGES
+          }
           if [ "$CACHE_HIT" = true ]; then
-            if sudo timeout 180 apt-get install -y --no-download "$APT_DEBS"/*.deb; then
+            if from_cache; then
               echo "Installed the packages from the apt cache"
               exit 0
             fi
@@ -145,8 +154,10 @@ jobs:
             sudo dpkg --configure -a || true
             install
           }
-          mkdir -p "$APT_DEBS"
-          if cp /var/cache/apt/archives/*.deb "$APT_DEBS"/; then
+          # A failure to copy the files only skips the save.
+          if mkdir -p "$APT_CACHE"/lists "$APT_CACHE"/debs &&
+            find "$lists" -maxdepth 1 -type f ! -name lock -exec cp -t "$APT_CACHE"/lists {} + &&
+            cp "$archives"/*.deb "$APT_CACHE"/debs/; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -156,7 +167,7 @@ jobs:
         if: steps.apt-cache.outputs.cache-hit != 'true' && steps.apt.outputs.save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.APT_DEBS }}
+          path: ${{ env.APT_CACHE }}
           key: ${{ steps.apt-key.outputs.key }}
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
