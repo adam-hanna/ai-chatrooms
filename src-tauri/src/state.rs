@@ -1207,6 +1207,80 @@ mod tests {
         manager.await.unwrap();
     }
 
+    /// Review round 1 of PR #165, P3-4 (issue #169): `start_with` gives the
+    /// process manager of the core to `ProviderService::start_with`. Each CLI
+    /// run of the first refresh is thus a recorded child: it has a row with
+    /// the owner of its provider, and the row ended. A spawner that records
+    /// nothing (for example the launcher) leaves no row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cli_runs_of_the_startup_are_recorded_children_of_the_core() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        use crate::cli_env::{Probe, ProviderOptions};
+        use crate::drivers::ProviderDescriptor;
+        use crate::drivers::fake::FakeProvider;
+        use crate::model::ProviderId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli = bin.join("aichatrooms-fake-cli-core");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'fake-cli 1.0' ;;\n--help) echo 'Usage: fake' ;;\n*) exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        platform::set_mode(&cli, 0o755).unwrap();
+        let (provider, _control) = FakeProvider::with_descriptor(ProviderDescriptor {
+            id: ProviderId::from("p"),
+            display_name: "Fake CLI",
+            executable_name: "aichatrooms-fake-cli-core",
+            version_args: &["--version"],
+            help_args: &["--help"],
+            required_flags: &[],
+            undeclared_flags: &[],
+            route_variables: &[],
+            login_command: "fake-cli login",
+        });
+        let env = BTreeMap::from([
+            (OsString::from("PATH"), bin.into_os_string()),
+            (
+                OsString::from("HOME"),
+                dir.path().join("home").into_os_string(),
+            ),
+        ]);
+        let config = CoreConfig::new(
+            "n",
+            "v",
+            dir.path().join("data"),
+            vec![provider as Arc<dyn DriverFactory>],
+            Arc::new(RecordingSink::new()) as Arc<dyn EventSink>,
+            ProviderOptions {
+                probe: Probe::Given(env),
+                cli_paths: BTreeMap::new(),
+                check_cli: true,
+            },
+        );
+        let core = Core::start_with(config).await.unwrap();
+        let install = core.providers().statuses()[0].install.clone();
+        assert!(
+            matches!(&install, crate::model::ProviderInstall::Installed { version, .. } if version == "fake-cli 1.0"),
+            "{install:?}"
+        );
+        let rows = core.store().process_log().all_children().await.unwrap();
+        assert!(!rows.is_empty(), "no CLI run is a recorded child");
+        for row in &rows {
+            assert_eq!(row.owner, "provider:p", "{row:?}");
+            assert!(row.pid.is_some(), "{row:?}");
+            assert!(row.ended_at.is_some(), "{row:?}");
+        }
+        tokio::time::timeout(CORE_SHUTDOWN_LIMIT * 2, core.shutdown())
+            .await
+            .unwrap();
+        abort_in_time(&core).await;
+    }
+
     #[tokio::test]
     async fn set_failed_gives_a_startup_error() {
         let state = CoreState::new();

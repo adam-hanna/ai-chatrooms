@@ -191,6 +191,57 @@ impl ProcessLog {
             .collect())
     }
 
+    /// Deletes each row that ended before `before` (issue #169). A row with
+    /// no `ended_at` (a live child, or a child of a core that crashed) stays:
+    /// the sweep needs it. Returns the count of deleted rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn prune_ended(&self, before: UnixMillis) -> StoreResult<u64> {
+        let result =
+            sqlx::query("DELETE FROM child_processes WHERE ended_at IS NOT NULL AND ended_at < ?")
+                .bind(before)
+                .execute(&self.writer)
+                .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Sets `ended_at` of a row. Tests of the prune make an old row with it.
+    #[cfg(test)]
+    pub(crate) async fn set_ended_at(&self, id: &str, ended_at: UnixMillis) -> StoreResult<()> {
+        let result = sqlx::query("UPDATE child_processes SET ended_at = ? WHERE id = ?")
+            .bind(ended_at)
+            .bind(id)
+            .execute(&self.writer)
+            .await?;
+        found(result.rows_affected(), id)
+    }
+
+    /// Each row, open or ended, in the order of the records.
+    #[cfg(test)]
+    pub(crate) async fn all_children(&self) -> StoreResult<Vec<ChildRow>> {
+        let rows = sqlx::query(
+            "SELECT id, owner, marker, pid, pgid, started_at_us, executable, descendants_json, \
+               recorded_at, ended_at, end_reason \
+             FROM child_processes ORDER BY recorded_at, rowid",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(child_from_row).collect()
+    }
+
+    /// The ID of each row, open or ended, in the order of the records.
+    #[cfg(test)]
+    pub(crate) async fn all_ids(&self) -> StoreResult<Vec<String>> {
+        Ok(self
+            .all_children()
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    }
+
     /// Writes the heartbeat time to `app_meta`.
     ///
     /// # Errors
@@ -516,5 +567,24 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(open, vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]);
+    }
+
+    /// Issue #169: the prune deletes only the rows that ended before the
+    /// time it gets. An open row stays.
+    #[tokio::test]
+    async fn the_prune_deletes_only_the_rows_that_ended_before_the_time() {
+        let (_dir, _store, log) = open().await;
+        let ended = log.record_spawning("provider:p", "m-1").await.unwrap();
+        log.record_ended(&ended, EndReason::Exited).await.unwrap();
+        let open = log.record_spawning("member-1", "m-2").await.unwrap();
+        // The row ended after the time 0: it stays.
+        assert_eq!(log.prune_ended(0).await.unwrap(), 0);
+        assert_eq!(
+            log.all_ids().await.unwrap(),
+            vec![ended.clone(), open.clone()]
+        );
+        let later = rows::now_millis() + 1;
+        assert_eq!(log.prune_ended(later).await.unwrap(), 1);
+        assert_eq!(log.all_ids().await.unwrap(), vec![open]);
     }
 }
