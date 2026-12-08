@@ -17,7 +17,11 @@
 //!   finds the lock held sends the key to that port; the first copy brings
 //!   its window to the front, and the second copy exits. The key comes from
 //!   the data directory, so only a process that can read that directory can
-//!   ask. A focus request changes nothing else.
+//!   ask. A focus request changes nothing else. The core keeps the
+//!   [`FocusServer`]; at the start of `Core::shutdown` it stops the listener
+//!   and removes the file. A second start that gets no answer (the first
+//!   copy stops, or does not answer) shows a status and does not open the
+//!   store.
 //!
 //! The guard is for each data directory, not for the machine: dev runs in
 //! two worktrees use two data directories and run at the same time.
@@ -98,15 +102,18 @@ pub enum InstanceError {
 }
 
 impl InstanceLock {
-    /// Takes the lock of `data_dir` (it makes the directory if it does not
-    /// exist). It does not wait.
+    /// Takes the lock of `data_dir` (it makes the directory with mode 0700 if
+    /// it does not exist). It does not wait. A symbolic link in place of the
+    /// lock file is refused.
     ///
     /// # Errors
     ///
     /// [`InstanceError::AlreadyRunning`] when another open file holds the
     /// lock, also one of this process.
     pub fn acquire(data_dir: &Path) -> Result<Self, InstanceError> {
-        std::fs::create_dir_all(data_dir)?;
+        // Mode 0700 for a new directory: it holds the database and the
+        // focus key (issue #167).
+        platform::create_private_dir_all(data_dir)?;
         let path = data_dir.join(LOCK_FILE);
         // Mode 0600: `flock` works on a read-only descriptor, so a process
         // that can read the file could hold the lock.
@@ -125,10 +132,13 @@ impl InstanceLock {
 }
 
 /// The focus server of the first copy. It runs until [`FocusServer::stop`]
-/// or the end of the process; a drop does not stop it.
+/// or the end of the process; a drop does not stop it. The core keeps it,
+/// and `Core::shutdown` calls [`FocusServer::close`] first: a copy that
+/// stops does not answer a focus request (issue #167).
 #[derive(Debug)]
 pub struct FocusServer {
     addr: SocketAddr,
+    file: PathBuf,
     task: JoinHandle<()>,
 }
 
@@ -138,9 +148,26 @@ impl FocusServer {
         self.addr
     }
 
-    /// Stops the listener.
+    /// The path of the focus file that this server wrote.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Stops the listener. The focus file stays.
     pub fn stop(&self) {
         self.task.abort();
+    }
+
+    /// Stops the listener and removes the focus file. Call it only while
+    /// this process holds the lock of the data directory: after the release,
+    /// the file can belong to the next copy.
+    pub fn close(&self) {
+        self.stop();
+        match std::fs::remove_file(&self.file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "cannot remove the focus file"),
+        }
     }
 }
 
@@ -163,7 +190,8 @@ pub async fn serve_focus(
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
     let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let path = data_dir.join(FOCUS_FILE);
+    let file = data_dir.join(FOCUS_FILE);
+    let path = file.clone();
     let content = format!("{} {key}\n", addr.port());
     tokio::task::spawn_blocking(move || {
         match std::fs::remove_file(&path) {
@@ -205,7 +233,7 @@ pub async fn serve_focus(
             });
         }
     });
-    Ok(FocusServer { addr, task })
+    Ok(FocusServer { addr, file, task })
 }
 
 /// Reads one request line and answers it. `true` for the right key.
