@@ -392,7 +392,7 @@ mod tests {
         .await
         .unwrap();
         assert!(ask_focus(dir.path()).await);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_for_count(&count, 1).await, 1);
         // A wrong key changes nothing.
         let content = std::fs::read_to_string(dir.path().join(FOCUS_FILE)).unwrap();
         let port = content.split_whitespace().next().unwrap();
@@ -413,6 +413,21 @@ mod tests {
         .await
         .unwrap();
         (server, count)
+    }
+
+    /// Waits until `count` is `want`, for at most `FOCUS_LIMIT`, and gives
+    /// the last value. The server writes its answer before it calls
+    /// `on_focus`, so the answer can reach the client before the count
+    /// changes (issue #179).
+    async fn wait_for_count(count: &AtomicUsize, want: usize) -> usize {
+        let deadline = tokio::time::Instant::now() + FOCUS_LIMIT;
+        loop {
+            let value = count.load(Ordering::SeqCst);
+            if value == want || tokio::time::Instant::now() >= deadline {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// `true` when the server closes `stream` within `limit`.
@@ -445,7 +460,7 @@ mod tests {
             matches!(second, Claim::Second { focused: true }),
             "{second:?}"
         );
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_for_count(&count, 1).await, 1);
         // The lock is held until its drop.
         assert!(matches!(
             InstanceLock::acquire(dir.path()),
@@ -505,7 +520,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_for_count(&count, 1).await, 1);
         server.stop();
     }
 
