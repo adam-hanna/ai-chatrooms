@@ -98,10 +98,14 @@ describe("the shell", () => {
     render(<App api={core.api} />);
     await settle(() => core.listen());
     await waitForCall(core, "appInfo");
-    await settle(() => core.reject("appInfo", { kind: "startup", message: "disk full" }));
+    await settle(() =>
+      core.reject("appInfo", { kind: "startup", message: "disk full at /Users/someone/data" }),
+    );
     const alert = (await settledScreen()).getByRole("alert");
     expect(alert.textContent).toContain("The core did not start");
-    expect(alert.textContent).toContain("disk full");
+    // A home directory shows as ~ (issue #147).
+    expect(alert.textContent).toContain("disk full at ~/data");
+    expect(alert.textContent).not.toContain("someone");
   });
 
   test("a failed read of the rooms shows its error and Try again reads again", async () => {
@@ -111,11 +115,12 @@ describe("the shell", () => {
     await waitForCall(core, "listRooms");
     await settle(() => {
       core.resolve("appInfo", INFO);
-      core.reject("listRooms", { kind: "database", message: "locked" });
+      core.reject("listRooms", { kind: "database", message: "/home/someone/db is locked" });
     });
     const alert = (await settledScreen()).getByRole("alert");
     expect(alert.textContent).toContain("The rooms could not be read.");
-    expect(alert.textContent).toContain("locked");
+    expect(alert.textContent).toContain("~/db is locked");
+    expect(alert.textContent).not.toContain("someone");
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     await waitForCall(core, "listRooms");
     expect(screen.getByRole("status").textContent).toBe("Reading the rooms…");

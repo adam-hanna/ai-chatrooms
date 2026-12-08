@@ -2,6 +2,7 @@
 // They decide on the fields of `ProviderStatus`, never on its `id`.
 
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { shortenHome } from "../../core/coreText";
 
 /** A short status for the option of a select. */
 export function providerShortStatus(status: ProviderStatus): string {
@@ -45,7 +46,9 @@ export function providerReasons(status: ProviderStatus): string[] | null {
       reasons.push("The CLI was not found. Install it, then click Refresh.");
       break;
     case "configured_path_missing":
-      reasons.push(`The CLI was not found at the configured path ${status.install.path}.`);
+      reasons.push(
+        `The CLI was not found at the configured path ${shortenHome(status.install.path)}.`,
+      );
       break;
     case "installed":
       break;
