@@ -58,6 +58,14 @@
 #   FAKE_CODEX_RUNAWAY   The text deltas of a `runaway` turn. Default: 2000.
 #   FAKE_CODEX_SILENT    A method that gets no answer.
 #   FAKE_CODEX_SILENT_ONCE  A method that gets no answer the first time.
+#   FAKE_CODEX_STEER     When set, a `turn/start` on a thread with a started
+#                        turn that runs steers that turn, as Codex does (#10):
+#                        the result names the running turn, and nothing else
+#                        comes.
+#   FAKE_CODEX_INTERRUPT_DELAY  The seconds from the result of a good
+#                        `turn/interrupt` to its `turn/completed`. The turn
+#                        runs (and a `turn/start` steers it) until then.
+#                        Default: 0 (the end comes at once).
 #   FAKE_CODEX_SLOW      The seconds before the late answers of `slow`,
 #                        `startfirst` and `startlate`. Default: 3.
 #
@@ -80,8 +88,10 @@
 # interrupt), startdone (`turn/started` and a delta, then the result, a delta and
 # the end), startexit (`turn/started` and a delta, then the fake exits with
 # code 3 before the result), pair (the turn waits) and pair2 (completes the
-# two turns, with their events mixed). Each of slow, startfirst and startlate
-# then runs until an interrupt.
+# two turns, with their events mixed), stuck (`turn/started`, a delta and a
+# `turn/completed` that the driver cannot read, then the turn runs on until an
+# interrupt). Each of slow, startfirst and startlate then runs until an
+# interrupt.
 
 set -u
 dir=${FAKE_CODEX_DIR:?FAKE_CODEX_DIR is not set}
@@ -131,6 +141,9 @@ silent=${FAKE_CODEX_SILENT:-}
 runaway=${FAKE_CODEX_RUNAWAY:-2000}
 slow_seconds=${FAKE_CODEX_SLOW:-3}
 silent_once=${FAKE_CODEX_SILENT_ONCE:-}
+steer=${FAKE_CODEX_STEER:-}
+interrupt_delay=${FAKE_CODEX_INTERRUPT_DELAY:-0}
+ending=
 count=0
 ghost_done=
 pair_thread=
@@ -362,8 +375,19 @@ turn_interrupt() {
 	*" $target_thread=$target "*)
 		running=$(printf '%s\n' "$running" | sed "s# $target_thread=$target##")
 		send "{\"id\":$id,\"result\":{}}"
-		completed "$target_thread" "$target" interrupted null
 		printf '%s\n' "$target" >>"$dir/interrupted"
+		if [ "$interrupt_delay" = 0 ]; then
+			completed "$target_thread" "$target" interrupted null
+		else
+			# The turn ends later. A `turn/start` steers it until the end
+			# (the marker file comes before the end).
+			ending="$ending $target_thread=$target"
+			(
+				/bin/sleep "$interrupt_delay"
+				: >"$dir/ended-$target"
+				completed "$target_thread" "$target" interrupted null
+			) &
+		fi
 		;;
 	*)
 		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}"
@@ -374,6 +398,14 @@ turn_interrupt() {
 turn_start() {
 	thread=$(field "$line" threadId)
 	text=$(field "$line" text)
+	if [ -n "$steer" ]; then
+		for entry in $running $ending; do
+			if [ "${entry%%=*}" = "$thread" ] && [ ! -e "$dir/ended-${entry#*=}" ]; then
+				send "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"${entry#*=}\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"inProgress\",\"error\":null}}}"
+				return
+			fi
+		done
+	fi
 	count=$((count + 1))
 	turn="turn-$$-$count"
 	case "${text%% *}" in
@@ -464,6 +496,12 @@ turn_start() {
 		started "$thread" "$turn"
 		delta "$thread" "$turn" "before"
 		completed "$thread" "$turn" weird null
+		;;
+	stuck)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "before"
+		send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$thread\",\"turn\":{\"id\":\"$turn\",\"items\":[],\"status\":\"weird\",\"error\":null}},\"emittedAtMs\":1}"
+		keep_running "$thread" "$turn"
 		;;
 	request)
 		started "$thread" "$turn"
