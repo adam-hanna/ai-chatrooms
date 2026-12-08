@@ -211,6 +211,12 @@ pub enum CompactionCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     LoginNeeded,
+    /// The driver could not read the output of the running turn, and stopped
+    /// the process to recover it (issue #170). The turn ends `Failed`, and
+    /// `Exited` follows. The supervisor sends the input of the turn again in
+    /// the same session, with a note that the output of the earlier turn was
+    /// lost (PRD 7.4). Always `recoverable: false`.
+    OutputLost,
     Other,
 }
 

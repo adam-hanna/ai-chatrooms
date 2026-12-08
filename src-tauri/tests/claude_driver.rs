@@ -1268,7 +1268,7 @@ async fn a_malformed_and_an_over_long_line_do_not_break_the_turn() {
     driver.shutdown().await.unwrap();
     let text = logs.text();
     assert!(
-        text.contains("claude: ignored a stdout line that is too long"),
+        text.contains("claude: a stdout line is too long; only its start is read"),
         "the stdout bound is not in the log"
     );
     assert!(
@@ -1453,7 +1453,11 @@ async fn a_cut_result_line_ends_the_turn_after_the_lost_line_limit() {
     let got = until(&mut events, is_exited).await;
     let n = got.len();
     assert!(
-        matches!(&got[n - 3], DriverEvent::Error { message, recoverable: false, .. } if message.contains("could not read a line")),
+        matches!(&got[n - 3], DriverEvent::Error {
+            message,
+            kind: ErrorKind::OutputLost,
+            recoverable: false,
+        } if message.contains("could not read a line")),
         "{got:?}"
     );
     assert_eq!(
@@ -1471,6 +1475,100 @@ async fn a_cut_result_line_ends_the_turn_after_the_lost_line_limit() {
         "{got:?}"
     );
     assert_gone(child).await;
+    driver.shutdown().await.unwrap();
+}
+
+/// Issue #170: an `assistant` line of more than 32 MiB, then 1 s of
+/// silence, then the `result`. The start of the long line tells its type, so
+/// it arms no lost-line timer (300 ms here), and the turn completes with no
+/// error.
+#[tokio::test]
+async fn an_oversize_line_that_is_not_the_result_arms_no_timer() {
+    let rig = Rig::new().await;
+    let limits = Limits {
+        lost_line: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "oversize_event_then_slow_result",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    next(&mut events).await;
+    let child = rig.live_child();
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        matches!(
+            got.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    assert!(
+        !got.iter().any(|e| matches!(e, DriverEvent::Error { .. })),
+        "{got:?}"
+    );
+    assert_eq!(platform::check(&child), IdentityCheck::Same);
+    driver.shutdown().await.unwrap();
+}
+
+/// Issue #170: a `result` line of more than 32 MiB whose start holds
+/// `is_error` and `terminal_reason` ends the turn by PRD 6.1, with no stop of
+/// the process. The next prompt runs on the same process.
+#[tokio::test]
+async fn an_oversize_result_with_a_readable_start_ends_the_turn() {
+    let rig = Rig::new().await;
+    let limits = Limits {
+        lost_line: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory_with_limits(limits),
+            "oversize_result",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    next(&mut events).await;
+    let child = rig.live_child();
+    let turn_id = driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(
+        got.last(),
+        Some(&DriverEvent::TurnCompleted {
+            turn_id,
+            stop: StopReason::Completed,
+            inputs: vec![InputId::from("i1")],
+        }),
+        "{got:?}"
+    );
+    assert!(
+        !got.iter().any(|e| matches!(e, DriverEvent::Error { .. })),
+        "{got:?}"
+    );
+    // No stop: wait past the lost-line limit, then prompt again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(platform::check(&child), IdentityCheck::Same);
+    driver.prompt(input("i2", "again")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        matches!(
+            got.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     driver.shutdown().await.unwrap();
 }
 

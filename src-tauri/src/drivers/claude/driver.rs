@@ -56,12 +56,12 @@ use tokio::time::Instant;
 
 use super::launch::{self, Launch, LaunchFiles, SessionArg};
 use super::parser::{
-    InitInfo, Parsed, RouteProblem, ServerState, StreamParser, bus_status, models_from_initialize,
-    route_from_account, split_mcp_servers,
+    InitInfo, LOST_LINE_PREFIX_BYTES, Parsed, RouteProblem, ServerState, StreamParser, bus_status,
+    models_from_initialize, route_from_account, split_mcp_servers,
 };
 use super::protocol::{
-    ControlBody, ControlFailure, MAX_ERROR_BYTES, MAX_LINE_BYTES, control_request, plain_name,
-    redact_bus_urls, truncate, user_message,
+    ControlBody, ControlFailure, MAX_ERROR_BYTES, MAX_LINE_BYTES, ProtocolError, control_request,
+    plain_name, redact_bus_urls, truncate, user_message,
 };
 use crate::bus_mcp::SERVER_NAME;
 use crate::cli_env::AgentEnv;
@@ -130,18 +130,12 @@ pub struct Limits {
     pub silence_warning: Duration,
     /// After the driver could not read a stdout line of a running turn, and
     /// no later line gave an event or a request (the lost line can be the
-    /// `result`), a silence of this time ends the turn: `Error`, a stop of
-    /// the process, `TurnCompleted { Failed }` and `Exited` (PR #91, notes
-    /// for #66).
+    /// `result`), a silence of this time ends the turn: `Error { kind:
+    /// OutputLost }`, a stop of the process, `TurnCompleted { Failed }` and
+    /// `Exited` (PR #91, #170). The supervisor then resumes the session and
+    /// sends the input again with a note. A turn with later lines has no
+    /// other limit: it gets only the silence warning of PRD 8.6 (#170).
     pub lost_line: Duration,
-    /// A turn that lost a line, also when later events disarmed the short
-    /// timer, ends after this time with no stdout line (#140). A background
-    /// task of the CLI can print lines after a lost `result`: they disarm the
-    /// short timer, and without this bound the turn could wait for ever.
-    /// Interim rule, only for a turn that lost a line: it goes beyond PRD 8.6
-    /// and waits for a decision of the owner and for the recording of #76
-    /// (what comes after a `result` while a background task runs).
-    pub lost_line_cap: Duration,
     /// The most bytes that the lines kept from the drain after the exit hold
     /// together. The default is [`MAX_DRAIN_BYTES`].
     pub drain_bytes: usize,
@@ -167,7 +161,6 @@ impl Default for Limits {
             write: Duration::from_secs(10),
             silence_warning: Duration::from_secs(30 * 60),
             lost_line: Duration::from_secs(5 * 60),
-            lost_line_cap: Duration::from_secs(60 * 60),
             drain_bytes: MAX_DRAIN_BYTES,
             exit_drain: Duration::from_secs(1),
             exit_wait: Duration::from_secs(5),
@@ -250,9 +243,6 @@ struct State {
     /// later line of the turn gave an event or a request: the lost line can
     /// be the `result`.
     line_dropped: bool,
-    /// The running turn lost a line at some time. Later events do not clear
-    /// it: it arms [`Limits::lost_line_cap`] (#140).
-    line_lost_in_turn: bool,
     /// A permission request of the CLI (`can_use_tool`, M3) waits in the
     /// running turn.
     cli_request_open: bool,
@@ -335,7 +325,6 @@ impl State {
         self.last_event = Some(Instant::now());
         self.silence_warned = false;
         self.line_dropped = false;
-        self.line_lost_in_turn = false;
         self.cli_request_open = false;
         self.init_seen = false;
     }
@@ -347,7 +336,6 @@ impl State {
         self.turn_error_sent = false;
         self.silence_warned = false;
         self.line_dropped = false;
-        self.line_lost_in_turn = false;
         self.cli_request_open = false;
         self.init_seen = false;
     }
@@ -356,7 +344,6 @@ impl State {
     fn line_lost(&mut self) {
         if self.parser.running_turn().is_some() {
             self.line_dropped = true;
-            self.line_lost_in_turn = true;
         }
     }
 
@@ -853,11 +840,9 @@ struct Reader {
 enum Timer {
     /// PRD 8.6: a warning after a silence, no stop.
     Silence,
-    /// A line of the turn was lost, and the CLI is silent: end the turn.
+    /// A line of the turn was lost, and the CLI is silent: stop the process,
+    /// so that the supervisor resumes the session (#170).
     LostLine,
-    /// The turn lost a line earlier, and the CLI is silent for a long time:
-    /// end the turn (#140, interim rule).
-    LostLineCap,
 }
 
 /// The earliest timer of the running turn.
@@ -865,13 +850,11 @@ fn next_timer(state: &State, limits: &Limits) -> Option<(Instant, Timer)> {
     if state.closed || !state.ready || state.parser.running_turn().is_none() {
         return None;
     }
-    let lost = match (state.line_dropped, state.line_lost_in_turn, state.last_line) {
+    // Only a lost line that no later line showed to be no `result` arms a
+    // stop. Each other turn gets only the warning of PRD 8.6 (#170).
+    let lost = match (state.line_dropped, state.last_line) {
         _ if state.turn_error_sent => None,
-        (true, _, Some(last)) => Some((last + limits.lost_line, Timer::LostLine)),
-        // A permission request that waits is not a silent turn (PRD 8.6).
-        (false, true, Some(last)) if !state.cli_request_open => {
-            Some((last + limits.lost_line_cap, Timer::LostLineCap))
-        }
+        (true, Some(last)) => Some((last + limits.lost_line, Timer::LostLine)),
         _ => None,
     };
     let silence = match state.last_event {
@@ -1027,9 +1010,23 @@ fn on_line_bytes(shared: &Shared, line: &Line) {
         tracing::debug!(
             bytes = line.total,
             limit = MAX_LINE_BYTES,
-            "claude: ignored a stdout line that is too long"
+            "claude: a stdout line is too long; only its start is read"
         );
-        mark_dropped(shared);
+        // The reader kept only the start of the line. Its type tells if the
+        // line can be the `result` (#170).
+        let mut state = shared.lock();
+        state.last_line = Some(Instant::now());
+        if state.closed {
+            return;
+        }
+        let parsed = state.parser.on_lost_line(
+            &line.bytes,
+            ProtocolError::TooLong {
+                bytes: line.total,
+                limit: MAX_LINE_BYTES,
+            },
+        );
+        on_parsed(&mut state, parsed);
         return;
     }
     match std::str::from_utf8(&line.bytes) {
@@ -1059,7 +1056,13 @@ fn on_stdout_line(shared: &Shared, line: &str) {
     if state.closed {
         return;
     }
-    for parsed in state.parser.on_line(line) {
+    let parsed = state.parser.on_line(line);
+    on_parsed(&mut state, parsed);
+}
+
+/// Acts on the results of the parser for one line.
+fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
+    for parsed in parsed {
         match parsed {
             Parsed::Event(DriverEvent::TurnCompleted {
                 turn_id,
@@ -1070,7 +1073,7 @@ fn on_stdout_line(shared: &Shared, line: &str) {
                     .into_iter()
                     .map(|wire| state.input_of(wire))
                     .collect();
-                let stop = verdict_of_turn(&mut state, stop);
+                let stop = verdict_of_turn(state, stop);
                 state.end_turn();
                 state.push(DriverEvent::TurnCompleted {
                     turn_id,
@@ -1086,7 +1089,7 @@ fn on_stdout_line(shared: &Shared, line: &str) {
                 state.line_dropped = false;
                 state.push(event);
             }
-            Parsed::Init(info) => check_init(&mut state, &info),
+            Parsed::Init(info) => check_init(state, &info),
             Parsed::Control(reply) => match state.pending.remove(&reply.request_id) {
                 Some(waiter) => {
                     let _ = waiter.send(reply.outcome);
@@ -1121,6 +1124,15 @@ fn on_stdout_line(shared: &Shared, line: &str) {
             Parsed::Lost(error) => {
                 tracing::debug!(%error, "claude: a stdout line is lost");
                 state.line_lost();
+            }
+            // A line of events that was too large to read (#170): it is not
+            // the `result`, and the turn runs, as a readable event shows.
+            Parsed::LostEvents => {
+                if state.parser.running_turn().is_some() {
+                    state.line_dropped = false;
+                    state.last_event = Some(Instant::now());
+                    state.silence_warned = false;
+                }
             }
             Parsed::Ignore => {}
         }
@@ -1238,36 +1250,23 @@ fn on_timer(shared: &Shared, limits: &Limits, timer: Timer) {
             // After `push`: the warning is not an event that ends the silence.
             state.silence_warned = true;
         }
-        Timer::LostLineCap => {
-            tracing::warn!(
-                limit = %show(limits.lost_line_cap),
-                "claude: a turn that lost a line is silent too long; the process is stopped"
-            );
-            state.turn_error_sent = true;
-            state.push(DriverEvent::Error {
-                message: format!(
-                    "The turn lost a line, and the CLI gave no output for {} after its \
-                     last line. The driver stopped the CLI.",
-                    show(limits.lost_line_cap)
-                ),
-                kind: ErrorKind::Other,
-                recoverable: false,
-            });
-            state.request_stop();
-        }
         Timer::LostLine => {
             tracing::warn!(
                 limit = %show(limits.lost_line),
-                "claude: a line of the turn was lost and the CLI is silent; the process is stopped"
+                "claude: a line of the turn was lost and the CLI is silent; the process is \
+                 stopped, and the session resumes"
             );
             state.turn_error_sent = true;
+            // `OutputLost`: the supervisor resumes the session and sends the
+            // input again with a note (#170).
             state.push(DriverEvent::Error {
                 message: format!(
                     "The driver could not read a line of the turn, and the CLI gave no \
-                     output for {} after it. The driver stopped the CLI.",
+                     output for {} after it. The driver stopped the CLI. The session \
+                     resumes, and the input comes again.",
                     show(limits.lost_line)
                 ),
-                kind: ErrorKind::Other,
+                kind: ErrorKind::OutputLost,
                 recoverable: false,
             });
             state.request_stop();
@@ -1339,15 +1338,18 @@ fn exit_message(stderr: &StderrFacts, code: Option<i32>) -> String {
 struct Line {
     /// At most the limit of the reader.
     bytes: Vec<u8>,
-    /// The line was longer than the limit. `bytes` holds its start.
+    /// The line was longer than the limit. `bytes` holds only its start, at
+    /// most [`LOST_LINE_PREFIX_BYTES`] (#170).
     cut: bool,
     /// The length of the whole line.
     total: usize,
 }
 
-/// Reads lines and keeps at most `max` bytes of each line. `next` is cancel
-/// safe: its only await is `fill_buf`, and the bytes of a line that is not
-/// complete stay in the reader.
+/// Reads lines and keeps at most `max` bytes of each line. Of a line longer
+/// than `max` it keeps only the start ([`LOST_LINE_PREFIX_BYTES`]), reads
+/// the rest to the line end, and drops it (#170). `next` is cancel safe: its
+/// only await is `fill_buf`, and the bytes of a line that is not complete
+/// stay in the reader.
 struct LineReader<R> {
     inner: BufReader<R>,
     max: usize,
@@ -1378,9 +1380,18 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
                 Some(at) => (&chunk[..at], at + 1, true),
                 None => (chunk, chunk.len(), false),
             };
-            let room = self.max.saturating_sub(self.buf.len());
+            // A line over the limit keeps no more bytes.
+            let room = if self.total > self.max {
+                0
+            } else {
+                self.max.saturating_sub(self.buf.len())
+            };
             self.buf.extend_from_slice(&part[..part.len().min(room)]);
             self.total = self.total.saturating_add(part.len());
+            if self.total > self.max && self.buf.len() > LOST_LINE_PREFIX_BYTES {
+                self.buf.truncate(LOST_LINE_PREFIX_BYTES);
+                self.buf.shrink_to_fit();
+            }
             self.inner.consume(used);
             if end {
                 return Ok(Some(self.take()));
@@ -1979,6 +1990,26 @@ mod tests {
         assert!(lines.next().await.unwrap().is_none());
     }
 
+    /// Issue #170: of a line over the limit the reader keeps only the start,
+    /// and reads the line to its end.
+    #[tokio::test]
+    async fn the_line_reader_keeps_only_the_start_of_a_cut_line() {
+        let max = 3 * LOST_LINE_PREFIX_BYTES;
+        let long: Vec<u8> = (0..5 * LOST_LINE_PREFIX_BYTES)
+            .map(|n| b'a' + u8::try_from(n % 26).unwrap())
+            .collect();
+        let mut input = long.clone();
+        input.extend_from_slice(b"\nnext\n");
+        let mut lines = LineReader::new(input.as_slice(), max);
+        let line = lines.next().await.unwrap().unwrap();
+        assert!(line.cut);
+        assert_eq!(line.total, long.len());
+        assert_eq!(line.bytes, &long[..LOST_LINE_PREFIX_BYTES]);
+        assert!(line.bytes.capacity() <= 2 * LOST_LINE_PREFIX_BYTES);
+        let next = lines.next().await.unwrap().unwrap();
+        assert_eq!((next.bytes.as_slice(), next.cut), (&b"next"[..], false));
+    }
+
     #[test]
     fn an_exit_message_names_the_code_and_the_last_stderr_line() {
         let mut facts = StderrFacts::default();
@@ -2334,52 +2365,34 @@ mod tests {
         assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
     }
 
-    /// #140: a turn that lost a line and had later events (a background task
-    /// can print them after a lost `result`) still ends after
-    /// `lost_line_cap` with no stdout line. A permission request that waits
-    /// keeps the turn (PRD 8.6).
+    /// Issue #170: no stop after 60 minutes, or after any time. A turn that
+    /// lost a line and then printed more lines (a background task can print
+    /// them after a lost `result`) gets only the silence warning of PRD 8.6,
+    /// as each other turn, and the process lives.
     #[tokio::test(start_paused = true)]
-    async fn a_turn_that_lost_a_line_ends_at_the_long_cap() {
-        let limits = Limits {
-            silence_warning: Duration::from_secs(1800),
-            lost_line: Duration::from_secs(300),
-            lost_line_cap: Duration::from_secs(3600),
-            ..Limits::default()
-        };
+    async fn a_turn_with_later_lines_is_never_stopped() {
+        let limits = Limits::default();
         let (shared, _events, mut stops) = turn_state(64);
         on_stdout_line(&shared, "lost");
+        mark_dropped(&shared);
         on_stdout_line(&shared, &delta_line("a background task"));
         assert!(!shared.lock().line_dropped);
-        assert!(shared.lock().line_lost_in_turn);
-        // The silence warning comes first; it stops nothing.
-        tokio::time::advance(limits.silence_warning).await;
-        on_timer(&shared, &limits, Timer::Silence);
-        assert!(stops.try_recv().is_err());
-        let last_line = shared.lock().last_line.unwrap();
-        assert_eq!(
-            next_timer(&shared.lock(), &limits),
-            Some((last_line + limits.lost_line_cap, Timer::LostLineCap))
-        );
-        tokio::time::advance(limits.lost_line_cap - limits.silence_warning).await;
-        on_timer(&shared, &limits, Timer::LostLineCap);
-        assert!(stops.try_recv().is_ok(), "the process is stopped");
-        assert!(matches!(
-            shared.lock().outbox.back(),
-            Some((_, DriverEvent::Error { recoverable: false, message, .. }))
-                if message.contains("lost a line")
-        ));
-        // A permission request that waits keeps the turn.
-        let (shared, _events, _stops) = turn_state(64);
-        on_stdout_line(&shared, "lost");
-        on_stdout_line(
-            &shared,
-            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool"}}"#,
-        );
-        assert_eq!(timer_kind(&shared, &limits), None);
-        // A turn that lost no line has no cap.
-        let (shared, _events, _stops) = turn_state(64);
-        on_stdout_line(&shared, &delta_line("work"));
         assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_secs(60 * 60)).await;
+            if timer_kind(&shared, &limits) == Some(Timer::Silence) {
+                on_timer(&shared, &limits, Timer::Silence);
+            }
+            on_timer(&shared, &limits, Timer::LostLine);
+            assert!(
+                stops.try_recv().is_err(),
+                "a turn with later lines is stopped"
+            );
+        }
+        // One warning, no error that ends the turn, and no timer is left.
+        assert_eq!(outbox_kinds(&shared), ["text", "error true"]);
+        assert_eq!(timer_kind(&shared, &limits), None);
+        assert!(!shared.lock().turn_error_sent);
     }
 
     fn init_with_servers(servers: &str) -> String {
@@ -2609,68 +2622,88 @@ mod tests {
         assert_eq!(outbox_kinds(&shared), ["error false", "text", "end Failed"]);
     }
 
-    /// Mutant B2: the long timer of a turn that lost a line does not stay for
-    /// the next turn. PRD 8.6 holds for each normal turn.
+    /// Review round 1 of PR #180, P3-3: a cut line of a type that gives
+    /// events disarms the timer of an earlier lost line, as its readable
+    /// form does. A cut line of another known type (`control_response`) does
+    /// not: it can come after a lost `result`.
     #[tokio::test(start_paused = true)]
-    async fn the_long_timer_ends_with_its_turn() {
+    async fn a_cut_line_of_events_disarms_an_earlier_lost_line() {
         let limits = short_limits();
-        let (shared, _events, _stops) = turn_state(64);
-        on_stdout_line(&shared, "lost");
-        on_stdout_line(&shared, &delta_line("more"));
-        assert!(shared.lock().line_lost_in_turn);
-        on_stdout_line(&shared, &result_line());
-        {
-            let mut state = shared.lock();
-            assert!(!state.line_lost_in_turn);
-            let wire = InputId::from("wire-2");
-            state.parser.on_prompt(&wire).unwrap();
-            state.begin_turn(InputId::from("input-2"), wire);
-        }
-        on_stdout_line(&shared, &init_line());
-        tokio::time::advance(limits.silence_warning).await;
-        on_timer(&shared, &limits, Timer::Silence);
-        assert_eq!(next_timer(&shared.lock(), &limits), None);
-        // Also when a turn starts with no end of the last one.
-        shared.lock().line_lost_in_turn = true;
-        {
-            let mut state = shared.lock();
-            state.begin_turn(InputId::from("input-3"), InputId::from("wire-3"));
-            assert!(!state.line_lost_in_turn);
+        let cut = |start: &str| Line {
+            bytes: start.as_bytes().to_vec(),
+            cut: true,
+            total: MAX_LINE_BYTES + 1,
+        };
+        for (start, disarms) in [
+            (r#"{"type":"assistant","message":{"content":"aa"#, true),
+            (r#"{"type":"user","message":{"content":"aa"#, true),
+            (r#"{"type":"stream_event","event":{"text":"aa"#, true),
+            (r#"{"type":"control_response","response":{"x":"aa"#, false),
+        ] {
+            let (shared, _events, _stops) = turn_state(64);
+            on_stdout_line(&shared, "lost");
+            assert!(shared.lock().line_dropped);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            on_line_bytes(&shared, &cut(start));
+            assert_eq!(!shared.lock().line_dropped, disarms, "{start}");
+            let expected = if disarms {
+                Timer::Silence
+            } else {
+                Timer::LostLine
+            };
+            assert_eq!(timer_kind(&shared, &limits), Some(expected), "{start}");
         }
     }
 
-    /// Mutant L: a cut line or a line that is not UTF-8 (`mark_dropped`)
-    /// arms the long timer too.
+    /// Issue #170: a cut line keeps only its start, and the start decides.
+    /// A known type that is not `result` arms nothing. A `result` with a
+    /// readable start ends the turn with no stop. A start with no known type
+    /// arms the lost-line timer, which ends the turn with `OutputLost`.
     #[tokio::test(start_paused = true)]
-    async fn mark_dropped_arms_the_long_timer() {
+    async fn a_cut_line_is_judged_by_its_start() {
         let limits = short_limits();
-        let (shared, _events, _stops) = turn_state(64);
-        mark_dropped(&shared);
-        on_stdout_line(&shared, &delta_line("more"));
-        tokio::time::advance(limits.silence_warning).await;
-        on_timer(&shared, &limits, Timer::Silence);
-        assert_eq!(timer_kind(&shared, &limits), Some(Timer::LostLineCap));
-    }
-
-    /// Mutant F: the long timer fires one time.
-    #[tokio::test(start_paused = true)]
-    async fn the_long_timer_fires_one_time() {
-        let limits = short_limits();
+        let cut = |start: &str| Line {
+            bytes: start.as_bytes().to_vec(),
+            cut: true,
+            total: MAX_LINE_BYTES + 1,
+        };
+        // A known type that is not `result`.
         let (shared, _events, mut stops) = turn_state(64);
-        on_stdout_line(&shared, "lost");
-        on_stdout_line(&shared, &delta_line("more"));
-        tokio::time::advance(limits.silence_warning).await;
-        on_timer(&shared, &limits, Timer::Silence);
-        tokio::time::advance(limits.lost_line_cap).await;
-        on_timer(&shared, &limits, Timer::LostLineCap);
-        assert!(stops.try_recv().is_ok());
-        assert_ne!(timer_kind(&shared, &limits), Some(Timer::LostLineCap));
-        on_timer(&shared, &limits, Timer::LostLineCap);
-        let errors = outbox_kinds(&shared)
-            .iter()
-            .filter(|kind| *kind == "error false")
-            .count();
-        assert_eq!(errors, 1);
+        on_line_bytes(
+            &shared,
+            &cut(r#"{"type":"assistant","message":{"content":"aaaa"#),
+        );
+        assert!(!shared.lock().line_dropped);
+        assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
+        // A `result` with a readable start.
+        on_line_bytes(
+            &shared,
+            &cut(r#"{"type":"result","is_error":false,"terminal_reason":"completed","result":"aa"#),
+        );
+        assert_eq!(outbox_kinds(&shared), ["end Completed"]);
+        assert!(stops.try_recv().is_err());
+        // A start with no type: the timer stops the process with
+        // `OutputLost`, one time.
+        let (shared, _events, mut stops) = turn_state(64);
+        on_line_bytes(&shared, &cut(r#"{"result":"aaaa"#));
+        assert!(shared.lock().line_dropped);
+        tokio::time::advance(limits.lost_line).await;
+        on_timer(&shared, &limits, Timer::LostLine);
+        assert!(stops.try_recv().is_ok(), "the process is stopped");
+        assert!(matches!(
+            shared.lock().outbox.back(),
+            Some((
+                _,
+                DriverEvent::Error {
+                    kind: ErrorKind::OutputLost,
+                    recoverable: false,
+                    ..
+                }
+            ))
+        ));
+        assert_ne!(timer_kind(&shared, &limits), Some(Timer::LostLine));
+        on_timer(&shared, &limits, Timer::LostLine);
+        assert_eq!(outbox_kinds(&shared), ["error false"]);
     }
 
     /// P3-4: `read_stdout` uses the drain cap of its limits, and the default

@@ -87,8 +87,30 @@ impl fmt::Debug for TurnMarker {
     }
 }
 
+/// The line that tells the agent that the app lost the output of its last
+/// turn, and that the messages of that turn come again (PRD 7.4, issue #170).
+/// It follows the first line (and the roster line, when there is one).
+pub const OUTPUT_LOST_NOTE: &str = "[note] The app could not read the output of your last turn, \
+     so it sends its messages again. Your work of that turn is in your session. Continue it, \
+     and do not start again. Do not send again a message that you already sent.";
+
+/// What the turn input adds to the messages of its batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnNote {
+    /// The messages only.
+    Plain,
+    /// [`OUTPUT_LOST_NOTE`]: the batch has a message of a turn whose output
+    /// the driver lost (`ErrorKind::OutputLost`).
+    OutputLost,
+}
+
 /// The text of the turn input of one batch.
 pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
+    render_turn_input_with(batch, marker, TurnNote::Plain)
+}
+
+/// The text of the turn input of one batch, with the note.
+pub fn render_turn_input_with(batch: &TurnBatch, marker: &TurnMarker, note: TurnNote) -> String {
     let marker = unique_marker(batch, marker);
     let mut text = String::new();
     let count = batch.items.len();
@@ -103,6 +125,10 @@ pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
     if let Some(roster) = &batch.roster {
         text.push('\n');
         text.push_str(&roster_line(roster));
+    }
+    if note == TurnNote::OutputLost {
+        text.push('\n');
+        text.push_str(OUTPUT_LOST_NOTE);
     }
     for item in &batch.items {
         let _ = write!(
@@ -367,6 +393,11 @@ mod tests {
         const FOOTER: &str =
             "Reply with the send tool. If no reply is needed, end your turn without sending.";
 
+        /// PRD 7.4: the note line of an input whose earlier output was lost.
+        const NOTE: &str = "[note] The app could not read the output of your last turn, so it \
+            sends its messages again. Your work of that turn is in your session. Continue it, and \
+            do not start again. Do not send again a message that you already sent.";
+
         /// PRD 7.4: the characters that a quoted string writes as `\u{hex}`.
         pub(super) const MUST_ESCAPE: &[(u32, u32)] = &[
             (0x0000, 0x001F),
@@ -403,6 +434,8 @@ mod tests {
             pub(super) room: String,
             pub(super) recipient: String,
             pub(super) roster: Option<Vec<RosterEntry>>,
+            /// The note line of a lost output.
+            pub(super) note: bool,
             pub(super) items: Vec<TurnItem>,
         }
 
@@ -553,6 +586,7 @@ mod tests {
                 }
                 roster = Some(entries);
             }
+            let note = r.try_literal(&format!("\n{NOTE}"));
             let mut items = Vec::new();
             for _ in 0..count {
                 r.literal("\n\n<<<")?;
@@ -618,6 +652,7 @@ mod tests {
                 room,
                 recipient,
                 roster,
+                note,
                 items,
             })
         }
@@ -679,6 +714,54 @@ mod tests {
         let expected = prd_example();
         assert!(expected.contains("#43 from \"human\" (the human)>>>"));
         assert_eq!(render_turn_input(&example_batch(), &marker()), expected);
+    }
+
+    /// Issue #170: the note of a lost output is the line of PRD 7.4. It
+    /// follows the first line and the roster line, and the rest of the input
+    /// does not change.
+    #[test]
+    fn the_note_of_a_lost_output_follows_the_first_lines() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md"
+        );
+        let prd = std::fs::read_to_string(path).unwrap();
+        let section = prd.split("### 7.4 Delivery lifecycle").nth(1).unwrap();
+        let section = section.split("### 7.5").next().unwrap();
+        assert!(
+            section.contains(&format!("`{OUTPUT_LOST_NOTE}`")),
+            "PRD 7.4 does not give the note line"
+        );
+        let mut batch = example_batch();
+        for roster in [
+            None,
+            Some(vec![RosterEntry {
+                name: "impl".into(),
+                role: "implementer".into(),
+                kind: MemberKind::Agent,
+            }]),
+        ] {
+            batch.roster = roster;
+            let plain = render_turn_input(&batch, &marker());
+            let noted = render_turn_input_with(&batch, &marker(), TurnNote::OutputLost);
+            let head_end = plain.find("\n\n").unwrap();
+            let expected = format!(
+                "{}\n{OUTPUT_LOST_NOTE}{}",
+                &plain[..head_end],
+                &plain[head_end..]
+            );
+            assert_eq!(noted, expected);
+            assert_eq!(
+                render_turn_input_with(&batch, &marker(), TurnNote::Plain),
+                plain
+            );
+            let parsed = parse(&noted).unwrap_or_else(|e| panic!("{e}\n{noted:?}"));
+            assert!(parsed.note);
+            assert_eq!(parsed.items, batch.items);
+            assert!(!parse(&plain).unwrap().note);
+            // The redacted copy keeps the note.
+            assert!(redact_marker_with(&noted, &marker()).contains(OUTPUT_LOST_NOTE));
+        }
     }
 
     #[test]
