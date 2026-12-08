@@ -479,19 +479,9 @@ impl Core {
         // 8. and 9. The manager reads the rooms and starts the actors before
         // it handles its first command. The answer to one command thus means
         // that each actor runs (`core://ready` after the actors, step 10).
-        let scan = core.supervisors.retry(MemberId::from(""));
-        match tokio::time::timeout(SUPERVISOR_SCAN_LIMIT, scan).await {
-            Err(_) => {
-                tracing::warn!("the supervisor did not answer in time; the startup continues");
-            }
-            Ok(Err(SupervisorError::Stopped)) => {
-                // The manager task ended in its scan: no member can start.
-                core.shutdown().await;
-                return Err(Error::Startup(
-                    "the supervisor stopped during the startup".to_owned(),
-                ));
-            }
-            Ok(_) => {}
+        if let Err(error) = wait_for_scan(&core.supervisors).await {
+            core.shutdown().await;
+            return Err(error);
         }
         Ok(core)
     }
@@ -579,7 +569,6 @@ impl Core {
             // The hub task and the manager task end now. A task that ended
             // leaves the list, so that `abort` does not wait for it again.
             // The wait ends before the deadline: the store keeps its time.
-            let tasks_end = deadline.checked_sub(STORE_RESERVE).unwrap_or(deadline);
             let mut stop = self.stop.lock().await;
             let mut index = 0;
             while index < stop.tasks.len() {
@@ -925,9 +914,12 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
 /// It deletes an old root only when the root holds [`SCRATCH_MARKER`]; a
 /// folder with the same name that the app did not make stops the startup,
 /// and the error names it. When a marked root cannot be deleted, it is moved
-/// aside, and the startup continues.
+/// aside (`scratch.old-<id>`), and the startup continues. A later start
+/// deletes each marked folder that an earlier start moved aside, best
+/// effort.
 async fn prepare_scratch_root(root: &Path) -> Result<()> {
     let shown = shown_path(root);
+    remove_moved_aside(root).await;
     match tokio::fs::symlink_metadata(root).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         // `symlink_metadata`: a link is not a directory, so it is never
@@ -936,12 +928,36 @@ async fn prepare_scratch_root(root: &Path) -> Result<()> {
             if let Err(error) = tokio::fs::remove_dir_all(root).await {
                 let aside =
                     root.with_file_name(format!("{SCRATCH_DIR}.old-{}", MemberId::new_v7()));
-                tracing::warn!(%error, root = %shown, "cannot empty the scratch root; it is moved aside");
+                tracing::warn!(
+                    %error,
+                    root = %shown,
+                    aside = %shown_path(&aside),
+                    "cannot empty the scratch root; it is moved aside"
+                );
                 tokio::fs::rename(root, &aside).await.map_err(|error| {
                     Error::Startup(format!(
                         "cannot empty the scratch root {shown}: {error}. Delete it, then start again"
                     ))
                 })?;
+                // The failed delete can have removed the marker before it
+                // stopped: mark the folder again, so that a later start
+                // deletes it. `write_private_file` does not follow a link,
+                // and a marker that is still there is kept.
+                let marker = aside.join(SCRATCH_MARKER);
+                let marked = tokio::task::spawn_blocking(move || {
+                    platform::write_private_file(&marker, b"made by AI Chatrooms\n")
+                })
+                .await;
+                match marked {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot mark the moved-aside scratch root");
+                    }
+                }
             }
         }
         Ok(_) => {
@@ -965,6 +981,61 @@ async fn prepare_scratch_root(root: &Path) -> Result<()> {
     .map_err(|error| Error::Startup(format!("cannot make the scratch root {shown}: {error}")))?
     .map_err(|error| Error::Startup(format!("cannot make the scratch root {shown}: {error}")))?;
     Ok(())
+}
+
+/// Deletes each folder `scratch.old-*` next to `root` that holds
+/// [`SCRATCH_MARKER`]: a scratch root that an earlier start moved aside. It
+/// holds the launch folders of old agents (instruction texts, dead member
+/// tokens). A folder that cannot be deleted stays, with a log line.
+async fn remove_moved_aside(root: &Path) {
+    let Some(parent) = root.parent() else {
+        return;
+    };
+    let prefix = format!("{SCRATCH_DIR}.old-");
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let marked = entry.file_name().to_string_lossy().starts_with(&prefix)
+            && tokio::fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            && path.join(SCRATCH_MARKER).is_file();
+        if !marked {
+            continue;
+        }
+        match tokio::fs::remove_dir_all(&path).await {
+            Ok(()) => tracing::info!(folder = %shown_path(&path), "an old scratch root is deleted"),
+            Err(error) => {
+                tracing::warn!(%error, folder = %shown_path(&path), "cannot delete an old scratch root");
+            }
+        }
+    }
+}
+
+/// Waits until the supervisor manager has read the rooms and started the
+/// actors: the manager does this before it handles its first command, so the
+/// answer to one command (a `Retry` of no member) means that each actor runs
+/// (step 8 of `docs/design.md`, section 4.4).
+///
+/// # Errors
+///
+/// [`Error::Startup`] when the manager stopped (its task ended in the scan):
+/// no member could start. A manager that does not answer in
+/// [`SUPERVISOR_SCAN_LIMIT`] gives only a log line.
+async fn wait_for_scan(supervisors: &SupervisorHandle) -> Result<()> {
+    let scan = supervisors.retry(MemberId::from(""));
+    match tokio::time::timeout(SUPERVISOR_SCAN_LIMIT, scan).await {
+        Err(_) => {
+            tracing::warn!("the supervisor did not answer in time; the startup continues");
+            Ok(())
+        }
+        Ok(Err(SupervisorError::Stopped)) => Err(Error::Startup(
+            "the supervisor stopped during the startup".to_owned(),
+        )),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// A path for a text that the UI shows: the home directory is `~`, so that
@@ -1017,6 +1088,27 @@ mod tests {
         assert_eq!(waiter.await.unwrap().unwrap(), "n");
         assert!(state.current().is_some());
         assert!(state.current().unwrap().bus().is_none());
+    }
+
+    /// Review round 2 of PR #149, P3: a manager that stopped (its task ended
+    /// in its scan) fails the start; an answer means that the actors run.
+    #[tokio::test]
+    async fn a_stopped_supervisor_at_the_scan_fails_the_start() {
+        let (supervisors, rx) = supervisor_channel();
+        drop(rx);
+        let error = wait_for_scan(&supervisors).await.unwrap_err();
+        assert!(error.to_string().contains("supervisor stopped"), "{error}");
+
+        let (supervisors, mut rx) = supervisor_channel();
+        let manager = tokio::spawn(async move {
+            if let Some(crate::supervisor::SupervisorCommand::Retry { member, reply }) =
+                rx.recv().await
+            {
+                let _ = reply.send(Err(SupervisorError::UnknownMember(member)));
+            }
+        });
+        wait_for_scan(&supervisors).await.unwrap();
+        manager.await.unwrap();
     }
 
     #[tokio::test]
