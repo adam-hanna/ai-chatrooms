@@ -121,9 +121,7 @@ for (const script of verify) {
 console.log("\n== check: the verification steps did not change the tree");
 const changed = changedPaths(before, treeState());
 if (changed.length > 0) {
-  console.error(
-    "check: a verification step changed these files. A check must only read the tree.",
-  );
+  console.error("check: a verification step changed these files. A check must only read the tree.");
   for (const path of changed) {
     console.error(`  ${path}`);
   }
