@@ -28,7 +28,7 @@ use ai_chatrooms::model::{
 };
 use ai_chatrooms::process::platform::{self, IdentityCheck, Signal};
 use ai_chatrooms::state::{Core, CoreConfig, SCRATCH_DIR};
-use ai_chatrooms::store::Store;
+use ai_chatrooms::store::{DATABASE_FILE, Store};
 
 const WAIT: Duration = Duration::from_secs(30);
 const RECHECK: Duration = Duration::from_millis(25);
@@ -289,5 +289,38 @@ async fn a_second_start_asks_the_first_copy_for_the_focus() {
     assert!(ask_focus(dir.path()).await);
     assert!(ask_focus(dir.path()).await);
     assert_eq!(count.load(Ordering::SeqCst), 2);
-    task.abort();
+    task.stop();
+}
+
+/// Review round 1 of PR #159, P2-1: the lock file has mode 0600, so another
+/// user cannot hold the lock through a read-only descriptor. An older file
+/// with a wider mode gets mode 0600.
+#[test]
+fn the_lock_file_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOCK_FILE);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let lock = InstanceLock::acquire(dir.path()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    drop(lock);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _lock = InstanceLock::acquire(dir.path()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+}
+
+/// Review round 1 of PR #159, P2-3: the lock comes before the store. With
+/// the lock held and a file that is not SQLite in place of the database, a
+/// second core gets the "another copy" error, not a store error: it never
+/// opened (or migrated) the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lock_comes_before_the_store_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let _lock = InstanceLock::acquire(dir.path()).unwrap();
+    std::fs::write(dir.path().join(DATABASE_FILE), [0xffu8; 4096]).unwrap();
+    let (provider, _fake) = FakeProvider::new(FAKE);
+    let error = Core::start_with(config(dir.path(), &provider))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("another copy of the app"), "{error}");
 }

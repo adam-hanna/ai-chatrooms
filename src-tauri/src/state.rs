@@ -36,7 +36,7 @@ use crate::drivers::DriverFactory;
 use crate::error::{Error, Result};
 use crate::events::{self, EventSink, TauriSink};
 use crate::hub::{HubHandle, SupervisorLink, spawn_hub};
-use crate::instance::{self, InstanceError, InstanceLock};
+use crate::instance::{self, Claim, InstanceError, InstanceLock};
 use crate::model::MemberId;
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
@@ -901,22 +901,15 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     };
     // One copy of the app for each data directory: a second start brings the
     // window of the first copy to the front and exits (issue #78).
-    let lock = match InstanceLock::acquire(&dir) {
-        Ok(lock) => lock,
-        Err(InstanceError::AlreadyRunning) => {
-            tracing::info!("another copy of the app uses this data directory; it gets the focus");
-            if !instance::ask_focus(&dir).await {
-                tracing::info!("the other copy did not answer; this copy exits");
-            }
+    let window_app = app.clone();
+    let lock = match instance::claim(&dir, move || focus_main_window(&window_app)).await {
+        Ok(Claim::First { lock, .. }) => lock,
+        Ok(Claim::Second { .. }) => {
             app.exit(0);
             return;
         }
         Err(error) => return fail(app, &instance_error(&dir, &error)),
     };
-    let window_app = app.clone();
-    if let Err(error) = instance::serve_focus(&dir, move || focus_main_window(&window_app)).await {
-        tracing::warn!(%error, "no focus requests: a second start cannot bring this window to the front");
-    }
     // The watchdog is this binary with `--watchdog` (`main.rs`).
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
