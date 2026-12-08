@@ -203,23 +203,29 @@ impl Harness {
     }
 
     /// Waits until the delivery of the message is `done` and the member is
-    /// idle. Returns the attempts of the delivery.
+    /// idle. Returns the attempts of the delivery. Fails at once when the
+    /// member is in `error` or the delivery is `failed`: neither ends by
+    /// itself, so the test says why it stops instead of waiting for its limit.
     async fn wait_done(&self, core: &Core, room: &RoomId, member: &MemberId) -> u32 {
         self.eventually("the message is done and the member is idle", async || {
-            let done = core
-                .store()
-                .deliveries(room, 1)
-                .await
-                .unwrap()
+            let delivery = core.store().deliveries(room, 1).await.unwrap();
+            let (state, attempts) = delivery
                 .first()
-                .is_some_and(|delivery| delivery.state == DeliveryState::Done);
-            let idle = get_room_with(core, room.clone())
-                .await
-                .unwrap()
-                .members
-                .iter()
-                .any(|m| m.id == *member && m.state == MemberState::Idle);
-            done && idle
+                .map(|delivery| (delivery.state, delivery.attempts))
+                .unwrap();
+            let snapshot = get_room_with(core, room.clone()).await.unwrap();
+            let view = snapshot.members.iter().find(|m| m.id == *member).unwrap();
+            if view.state == MemberState::Error || state == DeliveryState::Failed {
+                panic!(
+                    "the test cannot end: the member is {:?} ({:?}), and the delivery is \
+                     {state:?} with {attempts} attempts; member states {:?}; record: {:#?}",
+                    view.state,
+                    view.error.as_ref().map(|error| error.kind),
+                    member_states(&self.sink, member),
+                    self.record()
+                );
+            }
+            state == DeliveryState::Done && view.state == MemberState::Idle
         })
         .await;
         core.store().deliveries(room, 1).await.unwrap()[0].attempts
@@ -358,4 +364,61 @@ async fn a_broken_stdin_at_a_prompt_counts_one_attempt_and_restarts() {
         [TurnState::Failed, TurnState::Failed, TurnState::Completed]
     );
     h.shut_down(&core).await;
+}
+
+/// `FAKE_CLAUDE_SCENARIOS` with 20 processes that start at the same time
+/// (review of PR #163, P2-1): each line goes to exactly one start, and no
+/// line is lost. The test starts the fake CLI directly. Each process takes
+/// its line, notes it in the record, and then stops at the check of its
+/// arguments (it gets none).
+#[test]
+fn concurrent_starts_take_each_scenario_line_exactly_one_time() {
+    const STARTS: usize = 20;
+    for round in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let scenarios = dir.path().join("scenarios.txt");
+        let record = dir.path().join("record.txt");
+        let lines: Vec<String> = (0..STARTS).map(|n| format!("scenario-{n}")).collect();
+        std::fs::write(&scenarios, format!("{}\n", lines.join("\n"))).unwrap();
+        let children: Vec<std::process::Child> = (0..STARTS)
+            .map(|_| {
+                std::process::Command::new(fake_cli())
+                    .arg("--no-such-flag")
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("FAKE_CLAUDE_SCENARIOS", &scenarios)
+                    .env("FAKE_CLAUDE_RECORD", &record)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            // Each start stops at the check of its arguments (code 97).
+            assert_eq!(child.wait().unwrap().code(), Some(97), "round {round}");
+        }
+        let mut taken: Vec<String> = std::fs::read_to_string(&record)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("SCENARIO ").map(str::to_owned))
+            .collect();
+        taken.sort();
+        let mut expected = lines.clone();
+        expected.sort();
+        assert_eq!(
+            taken, expected,
+            "round {round}: each line goes to one start"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&scenarios).unwrap(),
+            "",
+            "round {round}"
+        );
+        assert!(
+            !dir.path().join("scenarios.txt.lock").exists(),
+            "round {round}"
+        );
+    }
 }
