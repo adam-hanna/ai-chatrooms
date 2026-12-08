@@ -1021,7 +1021,14 @@ async fn a_stale_turn_that_codex_does_not_end_fails_the_next_prompt_after_late_w
         "{error:?}"
     );
     assert_eq!(harness.requests("turn/start").len(), 2);
-    assert_eq!(harness.requests("turn/interrupt").len(), 1);
+    // The forced end, then the result that names the stale turn: the input
+    // steered it, so it gets its interrupt again.
+    let deadline = Instant::now() + LIMIT;
+    while harness.requests("turn/interrupt").len() < 2 {
+        assert!(Instant::now() < deadline, "{:?}", harness.methods());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(harness.requests("turn/interrupt").len(), 2);
     assert!(events.try_recv().is_err());
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;

@@ -159,8 +159,8 @@ pub const ENTRY_COST: usize = 96;
 /// 10 s in `cli_env`), `create` and `start` (or `resume`) together end in
 /// `10 s + handshake_timeout + 1 s + start_timeout` (54 s; the supervisor
 /// waits 60 s for all three), `prompt` in `request_timeout` (20 s; the
-/// supervisor waits 30 s; with the wait for a late guard, `late_wait +
-/// request_timeout`, 28 s), and `shutdown` in `3 × stop_grace + 0.5 s` (3.5 s;
+/// supervisor waits 30 s; with the wait for the late guard and the stale
+/// turns of the thread, `late_wait + request_timeout`, 28 s), and `shutdown` in `3 × stop_grace + 0.5 s` (3.5 s;
 /// the supervisor waits 4 s).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexOptions {
@@ -1807,6 +1807,7 @@ impl State {
         };
         member.turn_requested = false;
         let ours = vendor.clone().filter(|_| !late);
+        let mut steered = None;
         let answer = match result {
             Err(error) => Err(Failure::Rpc(error)),
             Ok(value) => match vendor {
@@ -1819,19 +1820,28 @@ impl State {
                 Some(_) if late => Err(Failure::Protocol(
                     "the turn/start result names a late turn that the driver interrupted".into(),
                 )),
-                // A result that names a turn that already ended is an error.
+                // A result that names a turn that the parser keeps as ended
+                // or stale is an error. The input steered that turn (#10), so
+                // Codex runs it now with the input: it gets `turn/interrupt`,
+                // as a late turn does (rule 1 of `ThreadParser`).
                 Some(vendor) => {
-                    member.last_vendor_turn = Some(vendor);
+                    member.last_vendor_turn = Some(vendor.clone());
                     match member.parser.on_turn_start_result(input, &value) {
                         Ok(turn) => {
                             member.queue.prompted(turn.clone());
                             Ok(Answer::Turn(turn))
                         }
-                        Err(error) => Err(Failure::Protocol(error.to_string())),
+                        Err(error) => {
+                            steered = Some(vendor);
+                            Err(Failure::Protocol(error.to_string()))
+                        }
                     }
                 }
             },
         };
+        if let Some(vendor) = steered {
+            self.interrupts.push((thread.clone(), vendor));
+        }
         // The turns that started before this result. The one that the result
         // names is the turn of `prompt`: its notifications go to the parser
         // in their order. Else, when a late `turn/start` of the thread has no
@@ -2065,7 +2075,8 @@ struct Shared {
     ready: watch::Sender<Option<Result<(), HandshakeFailure>>>,
     /// Changes at each start status of a bus server.
     startup: watch::Sender<u64>,
-    /// Changes when a late guard can have ended (`State::guard_changed`).
+    /// Changes when a guard of `start_turn` can have ended: the late guard,
+    /// or a stale turn (`State::guard_changed`).
     guard_changes: watch::Sender<u64>,
     tasks: TaskCounter,
     options: CodexOptions,
@@ -2317,7 +2328,8 @@ impl Shared {
         self.signal(bus_status, guard_changed);
     }
 
-    /// Wakes the waits for a bus start status and for a late guard.
+    /// Wakes the waits for a bus start status and for a guard of
+    /// `start_turn` (the late guard, or a stale turn).
     fn signal(&self, bus_status: bool, guard_changed: bool) {
         if bus_status {
             self.startup
@@ -5061,6 +5073,9 @@ mod tests {
         assert_eq!(begin.elapsed(), Duration::from_secs(2));
         assert!(!shared.lock().members[&key].parser.is_busy());
         turn_result(&shared, id, "v1");
+        // The input steered the stale turn: it gets `turn/interrupt` again
+        // (review of PR #177, P2-1).
+        assert_eq!(interrupted(&mut lines), ["v1"]);
         let result = call.await;
         assert!(
             matches!(&result, Err(DriverError::Protocol(text)) if text.contains("already ended")),
