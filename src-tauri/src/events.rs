@@ -531,14 +531,15 @@ where
             Ok(Err(error)) => error,
             Err(_) => "the send panicked".to_owned(),
         };
+        // The debt first: a reader of the notice then sees the debt.
+        if let Some(lanes) = shared.lock().as_mut() {
+            lanes.send_failed(&taken);
+        }
         failures += 1;
         if failures == 1 {
             notice(Notice::SendStallStarted { event: name, error });
         } else {
             tracing::debug!(event = name, %error, failures, "Tauri cannot send an event to the webview");
-        }
-        if let Some(lanes) = shared.lock().as_mut() {
-            lanes.send_failed(&taken);
         }
     }
 }
