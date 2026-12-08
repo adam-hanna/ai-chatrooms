@@ -731,6 +731,7 @@ Rules:
 4. New messages arrive as your next input. Never poll or wait for them.
 5. Work only inside {cwd}. Commit your work and cite commit hashes.
 6. If you are blocked, send a "question" to whoever can unblock you.
+7. Write each message body in Markdown, not in HTML.
 ```
 
 The moderator's card adds:
