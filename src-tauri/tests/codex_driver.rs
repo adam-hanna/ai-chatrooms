@@ -1076,6 +1076,31 @@ async fn a_usage_limit_and_a_429_give_rate_limited_with_the_reset_time() {
     }
 }
 
+/// Review round 1 of PR #235, P2-1: a reset time in the past is not given.
+/// The supervisor counts no attempt for `RateLimited`, so a past wake time
+/// would retry at once.
+#[tokio::test]
+async fn a_reset_time_in_the_past_is_not_given() {
+    // 2001-09-09: a full window whose reset time is in the past.
+    let harness = Harness::new(&[("FAKE_CODEX_RESETS_AT", "1000000000")]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (_, _, got) = turn(&mut driver, &mut events, "ratelimit").await;
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+    let kinds: Vec<ErrorKind> = got
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::Error {
+                kind: kind @ ErrorKind::RateLimited { .. },
+                ..
+            } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [ErrorKind::RateLimited { resets_at: None }]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 #[tokio::test]
 async fn a_malformed_line_and_a_line_over_the_limit_are_skipped() {
     let options = CodexOptions {

@@ -85,18 +85,41 @@ const LOGIN_TEXTS: &[&str] = &[
     "Login reached its time limit",
 ];
 
-/// The texts of a failed `result` that name a rate or usage limit (#217).
-/// The parser compares them with no regard to case, anywhere in the text. Not
-/// tested: no recording has a turn at a limit. They come from the vendor
-/// documentation and from vibe-code (`docs/drivers.md`, "Claude Code:
-/// expired login and rate limits").
+/// The texts of a failed `result` that name a rate or usage limit that a
+/// wait ends (#217). The parser compares them in lower case, anywhere in the
+/// text, with a typographic apostrophe read as `'`. Not tested: no recording
+/// has a turn at a limit. Source: the vendor page `code.claude.com/docs/en/
+/// errors` ("Usage limits", and the throttles), and the old form
+/// `usage limit reached|<unix seconds>` of vibe-code (`docs/drivers.md`,
+/// "Claude Code: expired login and rate limits"). A text with no window name
+/// (for example "limit reached") is not in the list: `Context limit reached`
+/// is a context error, and a wait does not end it.
 const LIMIT_TEXTS: &[&str] = &[
-    "usage limit",
-    "rate limit",
-    "hit your limit",
-    "limit reached",
+    "you've hit your session limit",
+    "you've hit your weekly limit",
+    "you've hit your opus limit",
+    "you've hit your sonnet limit",
+    "you've hit your limit",
+    "usage limit reached",
+    "server is temporarily limiting requests",
+    "request rejected (429)",
+    "rate limit reached",
+    "rate_limit_error",
     "too many requests",
     "api error: 429",
+];
+
+/// The texts of a failed `result` that a wait does not end, also with status
+/// 429 or a refused `rate_limit_event` (#217, review round 1 of PR #235):
+/// spend limits, budgets and usage credits (the user must act), and the
+/// context errors (`Context limit reached`, `Prompt is too long`). The same
+/// vendor page. Such a turn is `Other`, so that its delivery can fail.
+const NOT_LIMIT_TEXTS: &[&str] = &[
+    "spend limit",
+    "budget",
+    "credit",
+    "context limit",
+    "prompt is too long",
 ];
 
 /// The `status` values of a `rate_limit_event` that permit requests (vendor
@@ -743,6 +766,11 @@ impl StreamParser {
     /// Its `TurnCompleted` lists no input, unless the CLI takes a steered
     /// input or the written prompt into it.
     fn start_cli_turn(&mut self, id: TurnId) -> TurnId {
+        // A limit mark belongs to the turn that runs: an event that came
+        // between two turns does not mark the next one (review round 1 of
+        // PR #235, P3-2). The CLI sends its event after the request of the
+        // turn, so after the start (`docs/drivers.md`, "`rate_limit_event`").
+        self.limit = None;
         self.turn = Some(Turn {
             id: id.clone(),
             inputs: Vec::new(),
@@ -985,6 +1013,12 @@ impl StreamParser {
             return;
         };
         if ALLOWED_STATUSES.contains(&status) {
+            self.limit = None;
+        } else if info.error_code.is_some() {
+            // `credits_required`: the subscription has no included usage
+            // left, and a wait does not end it (vendor documentation). The
+            // `result` of the turn judges it.
+            debug!("claude: a rate_limit_event refused a request with an error code");
             self.limit = None;
         } else {
             debug!("claude: a rate_limit_event refused a request");
@@ -1274,8 +1308,9 @@ fn reset_in_text(text: &str) -> Option<UnixMillis> {
 /// request in this turn.
 ///
 /// The kind (#217): `LoginNeeded` for a login text at the start of `result`;
-/// else `RateLimited` for the limit mark, for `api_error_status` 429, or for
-/// a limit text ([`LIMIT_TEXTS`]); else `Other`. The reset time comes from
+/// else `Other` for a text of [`NOT_LIMIT_TEXTS`]; else `RateLimited` for the
+/// limit mark, for `api_error_status` 429, or for a limit text
+/// ([`LIMIT_TEXTS`]); else `Other`. The reset time comes from
 /// the `rate_limit_event`, else from the text.
 fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) -> DriverEvent {
     let text = result.result.as_deref().unwrap_or_default();
@@ -1285,9 +1320,10 @@ fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) 
         .any(|login| text.trim_start().starts_with(login))
     {
         ErrorKind::LoginNeeded
-    } else if limit.is_some()
-        || result.api_error_status == Some(STATUS_TOO_MANY_REQUESTS)
-        || names_limit(text)
+    } else if !names_any(text, NOT_LIMIT_TEXTS)
+        && (limit.is_some()
+            || result.api_error_status == Some(STATUS_TOO_MANY_REQUESTS)
+            || names_any(text, LIMIT_TEXTS))
     {
         ErrorKind::RateLimited {
             resets_at: limit.flatten().or_else(|| reset_in_text(text)),
@@ -1310,10 +1346,11 @@ fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) 
     }
 }
 
-/// True when `text` names a rate or usage limit ([`LIMIT_TEXTS`]).
-fn names_limit(text: &str) -> bool {
-    let text = text.to_lowercase();
-    LIMIT_TEXTS.iter().any(|limit| text.contains(limit))
+/// True when `text` holds one of `texts` (lower case; a typographic
+/// apostrophe counts as `'`).
+fn names_any(text: &str, texts: &[&str]) -> bool {
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    texts.iter().any(|part| text.contains(part))
 }
 
 /// Why `account` does not show the subscription route.
@@ -3128,6 +3165,34 @@ mod tests {
             let parsed = feed(&mut parser, api_error.clone());
             assert_eq!(failed_with(&parsed, &turn), ErrorKind::Other, "{status}");
         }
+        // Review round 1 of PR #235, P3-2: an event between two turns does
+        // not mark the next turn; the start of a turn clears the mark.
+        let (mut parser, _) = running();
+        feed(&mut parser, result_line(json!({})));
+        feed(&mut parser, rate_limit_event("rejected", Some(1)));
+        let turn = parser.on_prompt_started(&InputId::from("in-2")).unwrap();
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "api_error_status": 500, "result": "API Error: 500"})),
+        );
+        assert_eq!(failed_with(&parsed, &turn), ErrorKind::Other);
+        // `credits_required`: a wait does not end it, so no mark.
+        let (mut parser, turn) = running();
+        let mut event = rate_limit_event("rejected", Some(1));
+        event["rate_limit_info"]["errorCode"] = json!("credits_required");
+        feed(&mut parser, event);
+        let parsed = feed(&mut parser, api_error.clone());
+        assert_eq!(failed_with(&parsed, &turn), ErrorKind::Other);
+        // A refused event, then a result that names a context error: `Other`.
+        let (mut parser, turn) = running();
+        feed(&mut parser, rate_limit_event("rejected", Some(1)));
+        let parsed = feed(
+            &mut parser,
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "result": "Context limit reached · /compact or /clear to continue"})),
+        );
+        assert_eq!(failed_with(&parsed, &turn), ErrorKind::Other);
         // A turn that completes takes the mark: the next failed turn is not
         // a limit.
         let (mut parser, _) = running();
@@ -3210,7 +3275,32 @@ mod tests {
                 json!({"result": "You've hit your limit · resets 3pm"}),
                 None,
             ),
-            (json!({"result": "5-hour limit reached ∙ resets 3am"}), None),
+            // The texts of the vendor page `code.claude.com/docs/en/errors`.
+            (
+                json!({"result": "You've hit your session limit · resets 3:45pm"}),
+                None,
+            ),
+            (
+                json!({"result": "You\u{2019}ve hit your weekly limit · resets Mon 9am"}),
+                None,
+            ),
+            (
+                json!({"result": "You've hit your Opus limit · resets 5pm"}),
+                None,
+            ),
+            (
+                json!({"result": "You've hit your Sonnet limit · resets 5pm"}),
+                None,
+            ),
+            (
+                json!({"result": "API Error: Request rejected (429) · try again later"}),
+                None,
+            ),
+            (
+                json!({"result": "API Error: Server is temporarily limiting requests"}),
+                None,
+            ),
+            (json!({"result": "Usage limit reached · wrapping up"}), None),
             (
                 json!({"result": "API Error: 429 {\"type\":\"rate_limit_error\"}"}),
                 None,
@@ -3263,6 +3353,42 @@ mod tests {
                 ErrorKind::Other,
             ),
             (json!({"result": "the model failed"}), ErrorKind::Other),
+            // Review round 1 of PR #235, P1-1: errors that a wait does not
+            // end are `Other`, also with status 429, so that the delivery
+            // can fail. The texts of the vendor errors page.
+            (
+                json!({"result": "Context limit reached · /compact or /clear to continue"}),
+                ErrorKind::Other,
+            ),
+            (
+                json!({"result": "Context limit reached · /clear to continue"}),
+                ErrorKind::Other,
+            ),
+            (json!({"result": "Prompt is too long"}), ErrorKind::Other),
+            (
+                json!({"result": "Prompt is too long · automatic compaction failed: x"}),
+                ErrorKind::Other,
+            ),
+            (
+                json!({"result": "Error: tool output limit reached"}),
+                ErrorKind::Other,
+            ),
+            (
+                json!({"api_error_status": 429, "result": "API Error: spend limit reached"}),
+                ErrorKind::Other,
+            ),
+            (
+                json!({"api_error_status": 429, "result": "You've hit your monthly spend limit"}),
+                ErrorKind::Other,
+            ),
+            (
+                json!({"result": "This request exceeds your group's budget"}),
+                ErrorKind::Other,
+            ),
+            (
+                json!({"result": "Credit balance is too low"}),
+                ErrorKind::Other,
+            ),
         ] {
             let (mut parser, turn) = running();
             let mut line = result_line(json!({"is_error": true, "terminal_reason": "api_error"}));

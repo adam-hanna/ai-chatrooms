@@ -209,6 +209,10 @@ pub struct RateLimitInfo {
     pub status: Option<String>,
     /// `resetsAt`: the reset time in unix seconds.
     pub resets_at: Option<u64>,
+    /// `errorCode`, for example `credits_required`: a refusal that a wait
+    /// does not end (vendor documentation). `None` when absent or
+    /// unreadable.
+    pub error_code: Option<String>,
 }
 
 /// The capability of `system/init` that tells that a user message with a
@@ -739,7 +743,7 @@ const LINE: Keep = Keep::Object(&[
     ("api_error_status", S),
     (
         "rate_limit_info",
-        Keep::Object(&[("status", S), ("resetsAt", S)]),
+        Keep::Object(&[("status", S), ("resetsAt", S), ("errorCode", S)]),
     ),
     (
         "response",
@@ -1745,11 +1749,13 @@ fn parse_rate_limit_event(map: &Map<String, Value>, problems: &mut Problems) -> 
         return RateLimitInfo {
             status: None,
             resets_at: None,
+            error_code: None,
         };
     };
     RateLimitInfo {
         status: soft(info.opt_str("status"), problems).map(str::to_owned),
         resets_at: soft(info.opt_u64("resetsAt"), problems),
+        error_code: soft(info.opt_str("errorCode"), problems).map(str::to_owned),
     }
 }
 

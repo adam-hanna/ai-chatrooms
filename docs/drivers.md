@@ -3195,12 +3195,14 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 | --- | --- | --- | --- |
 | A `rate_limit_event` whose `status` is not `allowed` or `allowed_warning` (the vendor documentation names `rejected`), then a failed `result` of the same turn | Vendor documentation (Agent SDK, `SDKRateLimitEvent`) | `resetsAt` of the event (unix seconds), in milliseconds | Not tested. Each recorded event has `status: "allowed"`. |
 | A failed `result` with `api_error_status: 429` | Vendor documentation (`SDKResultMessage`: the HTTP status of the API error that ended the turn) | From an earlier refused event, else `None` | Not tested |
-| A failed `result` whose text names a limit: `usage limit`, `rate limit`, `hit your limit`, `limit reached`, `too many requests`, `api error: 429` (no regard to case) | vibe-code and the vendor texts | From an earlier refused event, else from the old form `...limit reached\|<unix seconds>`, else `None` | Not tested |
+| A failed `result` whose text names a limit (lower case, anywhere): `you've hit your session limit`, `you've hit your weekly limit`, `you've hit your opus limit`, `you've hit your sonnet limit`, `you've hit your limit`, `usage limit reached`, `server is temporarily limiting requests`, `request rejected (429)`, `rate limit reached`, `rate_limit_error`, `too many requests`, `api error: 429` | The vendor page `code.claude.com/docs/en/errors` ("Usage limits", and the throttles), read on 9 Dec 2026. The old form `usage limit reached\|<unix seconds>` from vibe-code. | From an earlier refused event, else from the old form, else `None` | Not tested |
 
-- The last `rate_limit_event` sets the state: a refused one marks a limit, and a later allowed one clears the mark. Each `result` takes the mark. A turn that completes ignores it.
+- Not a limit, also with status 429 or a refused event: a text that names a spend limit, a budget, usage credits or the context (`spend limit`, `budget`, `credit`, `context limit`, `prompt is too long`; the same vendor page). A wait does not end these errors: for example `Context limit reached · /compact or /clear to continue`, `Prompt is too long`, `You've hit your monthly spend limit`, `Credit balance is too low`. The turn gets `Other`, so that its delivery can fail. A text with no window name, for example `limit reached` alone, is not a limit text (review round 1 of PR #235).
+- The last `rate_limit_event` sets the state: a refused one marks a limit, and a later allowed one clears the mark. The start of a turn clears the mark, and each `result` takes it. A turn that completes ignores it. Each recording has the event after the start of its turn (after the first API request).
+- A status that is not `allowed` or `allowed_warning` marks a limit (design-m2 6.5), also an unknown status. A `rejected` event with `isUsingOverage: true` also marks a limit: the vendor documentation does not say that the CLI then still serves requests. If it does, an unrelated failure of that turn (for example a 529) gets `RateLimited`. Not tested; #230 can check it.
 - A login text at the start of `result` stays `LoginNeeded`, also with status 429.
 - The vendor documentation also gives `error: "rate_limit"` on an `assistant` message. The driver does not read it: a refused event or the `result` tells the same.
-- With `errorCode: "credits_required"`, the subscription has no included usage left (vendor documentation). The status is `rejected`, so the driver gives `RateLimited`. Not tested.
+- With an `errorCode` (the vendor documentation names `credits_required`: the subscription has no included usage left, and the session cannot continue until the user buys usage credits), a refused event marks no limit: a wait does not end it. The `result` of the turn judges it. Not tested.
 - The driver logs no value of these lines.
 
 ##### Codex: the signals
@@ -3301,6 +3303,7 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 
 - `resets_at`: the server keeps the reset time of the last `account/rateLimits/updated` (it has no thread ID; the account is the same for each thread of the process). It is the latest `resetsAt` of the windows `primary` and `secondary` with `usedPercent` 100 or more, in milliseconds. A notification with no full window clears it, and a time in the past is not given. Else `resets_at` is `None`, and the supervisor uses its backoff. Reason: a 429 can come from a short limit that no window shows, and the reset of a 7-day window that is not full would hold the member for days. Not tested at a limit.
 - The parse keeps only `usedPercent` and `resetsAt` of each window, never `planType` ("Never log").
+- The text match is the full phrase `exceeded retry limit, last status: 429`, not a part of it such as `limit` or `429`. No other text of a Codex error gives `RateLimited`.
 - A limit error of a turn that ended (or of a stale turn) gives no event, as an `Other` error does. Only `LoginNeeded` belongs to the session.
 - The queue budget (design 2.2) keeps the first `RateLimited` error of an overflow episode in its own slot, as it keeps the first `LoginNeeded`.
 
