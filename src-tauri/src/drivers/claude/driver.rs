@@ -329,6 +329,18 @@ impl State {
         self.init_seen = false;
     }
 
+    /// The facts of a new turn that the parser started (#195), with no input
+    /// of the supervisor.
+    fn begin_parser_turn(&mut self) {
+        self.turn_inputs.clear();
+        self.turn_error_sent = false;
+        self.last_event = Some(Instant::now());
+        self.silence_warned = false;
+        self.line_dropped = false;
+        self.cli_request_open = false;
+        self.init_seen = false;
+    }
+
     /// The facts of a turn that ended.
     fn end_turn(&mut self) {
         self.wire_inputs.clear();
@@ -1064,6 +1076,16 @@ fn on_stdout_line(shared: &Shared, line: &str) {
 fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
     for parsed in parsed {
         match parsed {
+            // No event goes out before `SessionReady` (design 2.2). Only a
+            // turn gives events, and a turn before the session is ready is not
+            // expected (#195): the start fails, and the process stops.
+            Parsed::Event(event) if !state.ready => {
+                if matches!(event, DriverEvent::TurnStarted { .. }) {
+                    tracing::warn!("claude: the CLI started a turn before the session was ready");
+                    state.fatal = Some("The CLI started a turn before the session was ready.");
+                    state.request_stop();
+                }
+            }
             Parsed::Event(DriverEvent::TurnCompleted {
                 turn_id,
                 stop,
@@ -1080,6 +1102,15 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     stop,
                     inputs,
                 });
+            }
+            // The parser started a turn that `prompt` did not start: a turn
+            // that the CLI started by itself (#195), or a steered input that
+            // runs as a turn of its own (M3). It gets the facts of a new turn,
+            // with no input of the supervisor. Its `system/init` comes after
+            // this event in the same results.
+            Parsed::Event(DriverEvent::TurnStarted { turn_id }) => {
+                state.begin_parser_turn();
+                state.push(DriverEvent::TurnStarted { turn_id });
             }
             Parsed::Event(event) => {
                 // A later event of the turn shows that the lost line was not
@@ -1686,7 +1717,7 @@ impl ClaudeDriver {
         // The `uuid` of the message is a UUIDv4, as in each spike.
         let wire = InputId::from(new_v4()?);
         let line = user_message(&wire, &input.text);
-        let (turn_id, target) = {
+        let started = {
             let mut state = session.shared.lock();
             if !state.ready || state.closed {
                 return Err(DriverError::NoSession);
@@ -1709,12 +1740,27 @@ impl ClaudeDriver {
                 tracing::debug!(member = %self.member, "claude: a prompt after the exit is refused");
                 return Err(DriverError::Exited { code: info.code });
             }
-            let turn_id = state.parser.on_prompt(&wire)?;
-            state.begin_turn(input.id.clone(), wire);
-            let target = state.push(DriverEvent::TurnStarted {
-                turn_id: turn_id.clone(),
-            });
-            (turn_id, target)
+            match state.parser.on_prompt(&wire) {
+                Ok(turn_id) => {
+                    state.begin_turn(input.id.clone(), wire);
+                    let target = state.push(DriverEvent::TurnStarted {
+                        turn_id: turn_id.clone(),
+                    });
+                    Ok((turn_id, target))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let (turn_id, target) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // A turn runs that the CLI started by itself (#195). Its
+                // `TurnStarted` is in the outbox: send it before the refusal,
+                // so that the supervisor reads that turn first (design 2.2).
+                tracing::debug!(member = %self.member, "claude: a prompt while a turn of the CLI runs is refused");
+                session.shared.flush().await;
+                return Err(error);
+            }
         };
         session.shared.turn_started.notify_one();
         // `TurnStarted` goes out before the CLI has the input, so it comes
@@ -2800,6 +2846,59 @@ mod tests {
             next_request: 0,
         });
         (driver, receiver, requests, exit_tx)
+    }
+
+    /// #195: a `system/init` with no running turn starts a turn that the CLI
+    /// started by itself, with the facts of a new turn. A prompt while it
+    /// runs returns `TurnRunning`, writes nothing to stdin, and its return
+    /// comes after the `TurnStarted` of that turn is in the channel (design
+    /// 2.2). The turn ends with no input, and the next prompt runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_while_a_turn_of_the_cli_runs_is_refused_after_its_turn_started() {
+        let (mut driver, mut events, requests, _exit) =
+            driver_with_session(true, Limits::default());
+        let Some(mut requests) = requests else {
+            unreachable!()
+        };
+        let shared = driver
+            .session
+            .as_ref()
+            .map(|session| Arc::clone(&session.shared))
+            .unwrap();
+        // The init is not flushed by a reader: only the prompt sends it.
+        on_stdout_line(&shared, &init_line());
+        on_stdout_line(&shared, &delta_line("the task ended"));
+        assert!(shared.lock().init_seen);
+        assert!(events.try_recv().is_err(), "nothing is flushed yet");
+        let result = driver
+            .prompt(TurnInput {
+                id: InputId::from("i1"),
+                text: "hello".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::TurnRunning)),
+            "{result:?}"
+        );
+        assert!(requests.try_recv().is_err(), "nothing on stdin");
+        let Ok(DriverEvent::TurnStarted { turn_id }) = events.try_recv() else {
+            panic!("no TurnStarted before the refusal");
+        };
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DriverEvent::TextDelta { .. })
+        ));
+        on_stdout_line(&shared, &result_line());
+        shared.flush().await;
+        assert_eq!(
+            events.try_recv().ok(),
+            Some(DriverEvent::TurnCompleted {
+                turn_id,
+                stop: StopReason::Completed,
+                inputs: Vec::new(),
+            })
+        );
+        assert!(shared.lock().parser.running_turn().is_none());
     }
 
     /// #153: after a stop request, `prompt` gives `Exited` and sends no

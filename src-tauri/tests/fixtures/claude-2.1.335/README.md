@@ -27,6 +27,7 @@ Before you add or change a file here, read it. The repository is public. A file 
 | `turn-control/steer-tool/` | #5 | A second user message while a tool runs. One turn answers both. |
 | `turn-control/steer-text/` | #5 | A second user message while text streams. It runs as the next turn. |
 | `turn-control/steer-priority-now/` | #5 | A second user message with `"priority":"now"`. It stops the turn. |
+| `turn-control/cli-turn/` | #195 | A turn that starts a background `sleep 8`, then the turn that the CLI starts by itself when the task ends. Recorded on 8 Dec 2026 through the Claude driver. `meta.json` lists the changes to the recording. |
 | `context/auto-long-lived/` | #6 | Two failed automatic compactions, then one good automatic compaction. |
 | `context/manual-long-lived/` | #6 | Two turns, `/compact <keep>`, one more turn. |
 

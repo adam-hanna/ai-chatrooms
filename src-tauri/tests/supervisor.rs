@@ -3673,3 +3673,182 @@ async fn the_finishes_at_shutdown_stop_at_their_limit() {
     );
     h.finish().await;
 }
+
+// ---------------------------------------------------------------------------
+// Turns that the CLI starts by itself (issue #195; design 2.2, 4.2)
+// ---------------------------------------------------------------------------
+
+/// The activity kinds of one turn, in order.
+fn activity_of_turn(h: &Harness, member: &MemberId, turn: &TurnId) -> Vec<ActivityKind> {
+    h.sink
+        .activity(member)
+        .iter()
+        .filter(|activity| activity.turn_id.as_ref() == Some(turn))
+        .map(|activity| activity.kind)
+        .collect()
+}
+
+/// A turn that the CLI starts while the member is idle: the member is
+/// `running` until its end, its bus call posts as the member, its events reach
+/// the store and the UI, and a delivery that arrives meanwhile waits for its
+/// end (PRD 7.4). The turn finishes no delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_the_cli_starts_runs_alone_and_a_delivery_waits_for_it() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a", "b"]).await;
+    let a = &ids["a"];
+    let b = &ids["b"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.wait_state(b, MemberState::Idle).await;
+    let steps = vec![
+        FakeStep::Text("the task ended".to_owned()),
+        send("b", "from a turn of the CLI"),
+        wait("cli"),
+    ];
+    assert!(h.fake.cli_turn(a, turn(steps)).await);
+    h.wait_state(a, MemberState::Running).await;
+    // The bus call of the turn posts as the member `a`.
+    h.eventually("the message of the CLI turn", async || {
+        h.store
+            .messages(&room.id, Some(0), 100, Some(a))
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.body == "from a turn of the CLI")
+    })
+    .await;
+    let sent = h
+        .store
+        .messages(&room.id, Some(0), 100, Some(a))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| message.body == "from a turn of the CLI")
+        .unwrap();
+    assert_eq!(sent.from, *a);
+    assert_eq!(sent.to, std::slice::from_ref(b));
+    // PRD 7.1: a turn with no input message gives depth 1.
+    assert_eq!(sent.depth, 1);
+    // A message for `a` waits: no prompt, the delivery stays pending.
+    let seq = h.post(&room.id, "a", "while the CLI turn runs").await;
+    h.hub_round_trip().await;
+    assert_eq!(h.prompts(a).len(), 1, "only the first turn is prompted");
+    assert_eq!(
+        h.delivery(&room.id, seq, a).await.state,
+        DeliveryState::Pending
+    );
+    h.fake.release("cli");
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+    assert_eq!(h.prompts(a).len(), 2);
+    // The `turns` row of the CLI turn: trigger `cli`, no input, completed.
+    let turns = h.store.supervisor().turns_of(a).await.unwrap();
+    let cli = turns
+        .iter()
+        .find(|row| row.trigger == TurnTrigger::Cli)
+        .unwrap();
+    assert_eq!(cli.state, TurnState::Completed);
+    assert_eq!(cli.input, "");
+    let rows = h.store.supervisor().turn_events(&cli.id).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        [
+            TurnEventKind::Text,
+            TurnEventKind::ToolCall,
+            TurnEventKind::ToolResult,
+        ]
+    );
+    // The UI got the activity of the turn.
+    let kinds = activity_of_turn(&h, a, &cli.id);
+    assert_eq!(kinds.first(), Some(&ActivityKind::TurnStarted));
+    assert_eq!(kinds.last(), Some(&ActivityKind::TurnCompleted));
+    assert!(kinds.contains(&ActivityKind::ToolCall));
+    let states = h.sink.states(a);
+    assert!(
+        states.ends_with(&[
+            MemberState::Running,
+            MemberState::Idle,
+            MemberState::Running,
+            MemberState::Idle
+        ]),
+        "{states:?}"
+    );
+    h.finish().await;
+}
+
+/// The process exits during a turn of the CLI: the turn ends `failed`, the
+/// session resumes, and a delivery that waited runs with no attempt counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exit_during_a_turn_of_the_cli_counts_no_attempt() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    assert!(h.fake.cli_turn(a, turn(vec![wait("never")])).await);
+    h.wait_state(a, MemberState::Running).await;
+    let seq = h.post(&room.id, "a", "while the CLI turn runs").await;
+    h.hub_round_trip().await;
+    assert!(h.fake.exit(a, Some(1)));
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+    assert!(
+        h.calls(a)
+            .iter()
+            .any(|call| matches!(call, FakeCall::Resume(_))),
+        "the session resumes"
+    );
+    let turns = h.store.supervisor().turns_of(a).await.unwrap();
+    let cli = turns
+        .iter()
+        .find(|row| row.trigger == TurnTrigger::Cli)
+        .unwrap();
+    assert_eq!(cli.state, TurnState::Failed);
+    h.finish().await;
+}
+
+/// The race of issue #195: the CLI starts a turn while the supervisor
+/// prompts. The driver refuses the input with `TurnRunning` after the
+/// `TurnStarted` of the CLI turn, and the actor gives that event to the
+/// machine first. The input returns with no attempt, the driver stays (no
+/// restart), and the input runs after the end of the CLI turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_during_a_turn_of_the_cli_returns_its_input_with_no_restart() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.faults.hold_claim.store(true, Ordering::SeqCst);
+    let seq = h.post(&room.id, "a", "claimed before the CLI turn").await;
+    h.eventually("the held claim", async || {
+        h.faults.held.lock().unwrap().is_some()
+    })
+    .await;
+    // The actor waits for the claim: the `TurnStarted` of the CLI turn stays
+    // in the channel, and the prompt comes first.
+    assert!(h.fake.cli_turn(a, turn(vec![wait("cli")])).await);
+    let (member, input, reply) = h.faults.held.lock().unwrap().take().unwrap();
+    let answer = h.hub.claim_deliveries(member, input).await;
+    assert!(answer.as_ref().unwrap().is_some());
+    let _ = reply.send(answer);
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Pending)
+        .await;
+    assert_eq!(
+        h.prompts(a).len(),
+        2,
+        "the first turn and the refused input"
+    );
+    assert_eq!(h.status(a).await.state, MemberState::Running);
+    h.fake.release("cli");
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+    assert_eq!(h.prompts(a).len(), 3);
+    assert!(
+        !h.calls(a)
+            .iter()
+            .any(|call| matches!(call, FakeCall::Resume(_))),
+        "no restart: {:?}",
+        h.calls(a)
+    );
+    assert_eq!(h.factory.violations(), Vec::<String>::new());
+    h.finish().await;
+}

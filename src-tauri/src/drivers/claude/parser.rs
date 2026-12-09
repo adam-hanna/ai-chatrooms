@@ -399,6 +399,9 @@ pub struct StreamParser {
     compacting: bool,
     /// The problems that `on_line` did not give as `Parsed::Invalid`.
     dropped_problems: u64,
+    /// The driver wrote a slash command, and its `result` did not come yet
+    /// ([`StreamParser::on_command`]). Its `system/init` starts no turn.
+    command_pending: bool,
 }
 
 impl StreamParser {
@@ -457,6 +460,13 @@ impl StreamParser {
             return Err(DriverError::TurnRunning);
         }
         Ok(self.start_turn(input.clone()))
+    }
+
+    /// Records that the driver writes a slash command (M3: `/compact`), which
+    /// is not a turn (PRD 6.1). Its `system/init` then starts no turn, and its
+    /// `result` ends the command. M1 writes no slash command.
+    pub fn on_command(&mut self) {
+        self.command_pending = true;
     }
 
     /// Forgets the steered inputs that the CLI cancelled, for example those of
@@ -628,10 +638,21 @@ impl StreamParser {
     }
 
     fn start_turn(&mut self, input: InputId) -> TurnId {
+        let id = self.start_cli_turn();
+        if let Some(turn) = self.turn.as_mut() {
+            turn.inputs.push(input);
+        }
+        id
+    }
+
+    /// Starts a turn with no input: a turn that the CLI started by itself.
+    /// Its `TurnCompleted` lists no input, unless the `result` names a
+    /// steered input that waits.
+    fn start_cli_turn(&mut self) -> TurnId {
         let id = TurnId::new_v7();
         self.turn = Some(Turn {
             id: id.clone(),
-            inputs: vec![input],
+            inputs: Vec::new(),
             tool_uses: HashSet::new(),
             context_tokens: None,
         });
@@ -645,8 +666,10 @@ impl StreamParser {
                 debug!(%error, "claude: a known line has an unknown shape");
                 let result_of_turn = what == RESULT_LINE && self.turn.is_some();
                 if what == RESULT_LINE {
-                    // Any `result` ends a compaction.
+                    // Any `result` ends a compaction, and a slash command
+                    // when no turn runs.
                     self.compacting = false;
+                    self.command_pending &= self.turn.is_some();
                 }
                 out.push(Parsed::Invalid(error));
                 if result_of_turn {
@@ -727,12 +750,22 @@ impl StreamParser {
         let first = self.session_id.is_none();
         let session_id = SessionId::from(init.session_id);
         self.session_id = Some(session_id.clone());
-        // A CLI with no `command_lifecycle` events: a steered input that waits
-        // starts the next turn.
-        if self.turn.is_none() && !self.queued.is_empty() {
-            let input = self.queued.remove(0);
-            let turn_id = self.start_turn(input);
-            out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+        // The CLI sends one init at the start of each turn. With no running
+        // turn, it starts a turn that the driver did not prompt.
+        if self.turn.is_none() {
+            if !self.queued.is_empty() {
+                // A CLI with no `command_lifecycle` events: a steered input
+                // that waits starts the next turn.
+                let input = self.queued.remove(0);
+                let turn_id = self.start_turn(input);
+                out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+            } else if !self.command_pending {
+                // A turn that the CLI started by itself, with no input (issue
+                // #195): Claude Code 2.1.335 starts one when a background
+                // task ends (`system/task_notification`, then this init).
+                let turn_id = self.start_cli_turn();
+                out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+            }
         }
         out.push(Parsed::Init(InitInfo {
             session_id,
@@ -816,6 +849,8 @@ impl StreamParser {
         // Any `result` ends a compaction.
         let compaction_open = std::mem::take(&mut self.compacting);
         if self.turn.is_none() {
+            // The reply of a slash command, or a stray result.
+            self.command_pending = false;
             debug!("claude: ignored a result with no running turn");
             return;
         }
@@ -932,6 +967,7 @@ impl StreamParser {
         // Any `result` ends a compaction.
         let compaction_open = std::mem::take(&mut self.compacting);
         if self.turn.is_none() {
+            self.command_pending = false;
             debug!("claude: ignored a lost result with no running turn");
             return;
         }
@@ -1455,6 +1491,9 @@ mod tests {
 
         /// What the driver does when it writes the line to stdin.
         fn write(&mut self, input: &Input) {
+            if let Input::User { slash: true, .. } = input {
+                self.parser.on_command();
+            }
             if let Input::User { id, slash: false } = input {
                 if self.parser.running_turn().is_some() {
                     self.parser.on_steer(id).unwrap();
@@ -1756,7 +1795,13 @@ mod tests {
                             turn_id, inputs, ..
                         }) => {
                             assert_eq!(open.take().as_ref(), Some(turn_id), "{}", dir.display());
-                            assert!(!inputs.is_empty(), "{}", dir.display());
+                            // Only a turn that the CLI started by itself has
+                            // no input (issue #195).
+                            assert!(
+                                !inputs.is_empty() || dir.ends_with("turn-control/cli-turn"),
+                                "{}",
+                                dir.display()
+                            );
                         }
                         Parsed::Event(
                             DriverEvent::TextDelta { .. } | DriverEvent::ToolCall { .. },
@@ -2065,6 +2110,59 @@ mod tests {
                 "usage context=7617 window=None in=7617 out=19",
                 "end t2 completed [cff11ad8-c047-46fc-a40b-75759f413570]",
             ],
+        );
+    }
+
+    /// Issue #195: when a background task ends, Claude Code 2.1.335 starts a
+    /// turn by itself (`system/task_notification`, then `system/init` ...
+    /// `result`). The parser starts a turn with no input at that init, with
+    /// its events, and ends it with no input.
+    #[test]
+    fn a_turn_that_the_cli_starts_by_itself_is_a_turn_with_no_input() {
+        let parsed = replay("turn-control/cli-turn");
+        assert_eq!(
+            render(&parsed),
+            [
+                "start t1",
+                "init first",
+                "call toolu_fixture01 Bash",
+                "result toolu_fixture01 ok",
+                "text \"started\"",
+                "usage context=41101 window=None in=81914 out=109",
+                "end t1 completed [00000000-0000-4000-8000-000000000001]",
+                "start t2",
+                "init",
+                "text \"The background `sleep 8` finished with exit code 0.\"",
+                "usage context=41507 window=None in=41507 out=20",
+                "end t2 completed []",
+            ]
+        );
+    }
+
+    /// A slash command of the driver (M3: `/compact`) is not a turn: its init
+    /// starts no turn. Its `result` ends the command, and a later init with
+    /// no running turn is a turn that the CLI started by itself (#195).
+    #[test]
+    fn a_slash_command_starts_no_turn_and_its_result_ends_it() {
+        let init = json!({"type": "system", "subtype": "init", "session_id": "s"});
+        let mut parser = StreamParser::new();
+        parser.on_command();
+        let mut out = feed(&mut parser, init.clone());
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "result", "subtype": "success", "is_error": false,
+                "num_turns": 0, "local_command": {}, "session_id": "s"}),
+        ));
+        assert!(parser.running_turn().is_none());
+        out.extend(feed(&mut parser, init));
+        assert!(parser.running_turn().is_some());
+        assert_eq!(
+            render(&out),
+            [
+                "init first route-signal-bad",
+                "start t1",
+                "init route-signal-bad"
+            ]
         );
     }
 
@@ -2784,7 +2882,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((decided, lost), (16, 2));
+        assert_eq!((decided, lost), (18, 2));
     }
 
     /// Only a `result` line has a top-level `terminal_reason` in the
@@ -3419,7 +3517,9 @@ mod tests {
                 "apiKeySource": source, "served_by_anthropic": served,
                 "mcp_servers": [{"name": "room", "status": "connected", "source": "dynamic"}]})
         };
-        let mut parser = StreamParser::new();
+        // In a running turn: an init with no running turn starts a turn that
+        // the CLI started by itself (issue #195).
+        let (mut parser, _) = running();
         let parsed = feed(&mut parser, init("none", true));
         assert_eq!(
             parsed,
@@ -3495,7 +3595,8 @@ mod tests {
             &mut parser,
             result_line(json!({"user_message_uuids": ["in-3"]})),
         ));
-        // No input waits: a `system/init` starts no turn.
+        // No input waits: a `system/init` starts a turn that the CLI
+        // started by itself, with no input (issue #195).
         out.extend(feed(&mut parser, init));
         assert_eq!(
             render(&out),
@@ -3504,6 +3605,7 @@ mod tests {
                 "start t2",
                 "init first route-signal-bad",
                 "end t2 completed [in-3]",
+                "start t3",
                 "init route-signal-bad",
             ]
         );

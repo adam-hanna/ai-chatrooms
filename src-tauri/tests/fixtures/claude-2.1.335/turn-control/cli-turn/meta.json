@@ -1,0 +1,16 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "recorded": "2026-12-08",
+  "what": "Issue #195. One prompted turn starts `sleep 8` with the Bash tool and `run_in_background: true`, and ends. When the task ends, the CLI starts a turn by itself: `system/task_updated`, `system/task_notification`, `system/background_tasks_changed`, then `system/init` ... `result/success`, with no user message and no `command_lifecycle` line.",
+  "program": "claude",
+  "launch": "The Claude driver of the app (`drivers/claude`), through the live test harness of issue #76, with `--model haiku` and `--effort low`. Two model turns.",
+  "changes": [
+    "The two control replies before the turn (`initialize`, `mcp_status`) are removed: they hold facts of the account.",
+    "The `rate_limit_event` line is removed: it holds facts of the account.",
+    "Each UUID is replaced by `00000000-0000-4000-8000-<n>`, in the order of its first use. The `msg_`, `req_` and `toolu_` IDs and the task and run IDs are replaced in the same way.",
+    "The home directory is `<home>`. The temporary working directory is `/private/tmp/aichatrooms-live-fixture`. The user ID and the process ID in two paths are `<uid>` and `<pid>`."
+  ],
+  "stdin_lines": 1,
+  "stdout_lines": 44
+}

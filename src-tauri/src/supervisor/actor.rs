@@ -1063,12 +1063,33 @@ impl Actor {
         }
     }
 
+    /// Each event that is in the channel when a driver call ends goes to the
+    /// machine before the result of the call (design 2.2, issue #195): an
+    /// event that the driver sent before its call returned thus comes first.
+    /// For example the `TurnStarted` of a turn that the CLI started by itself
+    /// comes before `Prompted(Err(TurnRunning))` of the input that the driver
+    /// refused because of that turn. It also runs for a call that ends at its
+    /// first poll. At most the capacity of the channel.
+    fn take_sent_events(&mut self) {
+        let Some(events) = self.events.as_mut() else {
+            return;
+        };
+        for _ in 0..EVENT_CHANNEL_CAPACITY {
+            match events.try_recv() {
+                Ok(event) => self.ready.push_back(Input::Driver(event)),
+                // Empty: nothing more. Closed: the next `recv` sees it.
+                Err(_) => break,
+            }
+        }
+    }
+
     /// The result of a driver call. A call that the actor dropped poisons
     /// the driver (design 2.2, "A dropped call"): after it the actor calls
     /// nothing on that driver but `shutdown`. The machine gets the result,
     /// and then `Exited`, so that it drops the driver and starts again or
     /// goes to `error` by its own rules.
     fn call_ended(&mut self, end: CallEnd) {
+        self.take_sent_events();
         self.ready.push_back(end.input);
         if end.dropped && self.driver.is_some() && !self.poisoned {
             tracing::warn!(member = %self.id(), "a driver call did not end in its limit; the driver is dropped");
@@ -1304,11 +1325,19 @@ impl Actor {
         &mut self.turn_logs[index]
     }
 
-    async fn begin_turn(&mut self, turn: TurnId, input: InputId) {
+    /// Writes the `turns` row. `input` is `None` for a turn that the CLI
+    /// started by itself: its trigger is `cli`, with no input text (#195).
+    async fn begin_turn(&mut self, turn: TurnId, input: Option<InputId>) {
         self.flush_text().await;
-        let (trigger, stored) = match self.last_prompt.take() {
-            Some(prompt) if prompt.input == input => (prompt.trigger, prompt.stored),
-            other => {
+        let (trigger, stored) = match (&input, self.last_prompt.take()) {
+            (None, other) => {
+                self.last_prompt = other;
+                (TurnTrigger::Cli, String::new())
+            }
+            (Some(input), Some(prompt)) if prompt.input == *input => {
+                (prompt.trigger, prompt.stored)
+            }
+            (Some(_), other) => {
                 self.last_prompt = other;
                 (TurnTrigger::Delivery, String::new())
             }

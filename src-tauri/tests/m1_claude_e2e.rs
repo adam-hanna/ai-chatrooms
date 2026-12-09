@@ -17,6 +17,9 @@
 //! - A lost `result` line (issue #170): the driver stops the process, the
 //!   member resumes the same session, and the message comes again with the
 //!   note of PRD 7.4. One attempt counts.
+//! - A turn that the CLI starts by itself (issue #195): the recorded lines of
+//!   `turn-control/cli-turn`. The turn reaches the store and the UI, and it
+//!   finishes no delivery.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -31,8 +34,8 @@ use ai_chatrooms::drivers::claude::driver::Limits;
 use ai_chatrooms::drivers::claude::factory::{PROVIDER_ID, new_factory_with_limits};
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
-    DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom, ProviderId, RoomId,
-    TurnState,
+    ActivityKind, DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom,
+    ProviderId, RoomId, TurnEventKind, TurnState, TurnTrigger,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use ai_chatrooms::supervisor::turn_input::OUTPUT_LOST_NOTE;
@@ -423,6 +426,78 @@ async fn a_lost_result_resumes_the_session_and_sends_the_note() {
             TurnState::Completed
         ]
     );
+    h.shut_down(&core).await;
+}
+
+/// Issue #195: after the delivery turn, its background task ends and the CLI
+/// starts a turn by itself (the recorded lines of `turn-control/cli-turn`).
+/// The driver reports the turn, the member is `running` until its end, and
+/// the turn gets its `turns` row (trigger `cli`), its transcript and its UI
+/// activity. It finishes no delivery and needs no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_the_cli_starts_by_itself_reaches_the_store_and_the_ui() {
+    let h = Harness::new(&["cli_turn"]);
+    let core = h.start().await;
+    let (room, member) = h.room_with_message(&core).await;
+    assert_eq!(h.wait_done(&core, &room, &member).await, 0);
+    h.eventually("the turn of the CLI ended", async || {
+        let turns = core.store().supervisor().turns_of(&member).await.unwrap();
+        let snapshot = get_room_with(&core, room.clone()).await.unwrap();
+        let view = snapshot.members.iter().find(|m| m.id == member).unwrap();
+        turns.len() == 3 && turns[2].state != TurnState::Running && view.state == MemberState::Idle
+    })
+    .await;
+    let turns = core.store().supervisor().turns_of(&member).await.unwrap();
+    assert_eq!(
+        turns.iter().map(|turn| turn.trigger).collect::<Vec<_>>(),
+        [TurnTrigger::Start, TurnTrigger::Delivery, TurnTrigger::Cli]
+    );
+    let cli = &turns[2];
+    assert_eq!(cli.state, TurnState::Completed);
+    assert_eq!(cli.input, "");
+    assert!(cli.usage.is_some(), "the usage of the turn is stored");
+    let rows = core
+        .store()
+        .supervisor()
+        .turn_events(&cli.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        [TurnEventKind::Text]
+    );
+    assert_eq!(
+        rows[0].payload["text"],
+        "The background `sleep 8` finished with exit code 0."
+    );
+    let activity: Vec<ActivityKind> = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::Activity(activity) if activity.turn_id.as_ref() == Some(&cli.id) => {
+                Some(activity.kind)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(activity.first(), Some(&ActivityKind::TurnStarted));
+    assert_eq!(activity.last(), Some(&ActivityKind::TurnCompleted));
+    assert_eq!(
+        member_states(&h.sink, &member),
+        [
+            MemberState::Starting,
+            MemberState::Idle,
+            MemberState::Running,
+            MemberState::Idle,
+            MemberState::Running,
+            MemberState::Idle
+        ]
+    );
+    // One process: no restart.
+    assert_eq!(h.starts().len(), 1, "{:#?}", h.starts());
     h.shut_down(&core).await;
 }
 

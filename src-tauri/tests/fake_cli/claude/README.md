@@ -73,6 +73,7 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `malformed` | A line that is not JSON and a line of more than 32 MiB before the turn. |
 | `route_change` | The `system/init` of the turn shows an API key. |
 | `many_deltas` | A turn with 600 text deltas. |
+| `cli_turn` | The recording `turn-control/cli-turn` (issue #195). Each user message gets its prompted turn, which starts a background task. After the second user message (the first delivery), the script waits 0.2 s and prints the turn that the CLI starts by itself when the task ends. |
 | `stderr_noise` | 3000 stderr lines that hold the bus URL, before the replies. |
 
 ## `help-2.1.335.reconstructed.txt`
