@@ -284,7 +284,7 @@ text_enum!(CredentialState {
 });
 
 /// What started a turn: the column `turns.trigger` (PRD 10). M1 writes
-/// `Start` and `Delivery`.
+/// `Start`, `Delivery` and `Cli`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnTrigger {
@@ -293,6 +293,9 @@ pub enum TurnTrigger {
     Compact,
     Handoff,
     Human,
+    /// The CLI started the turn by itself, with no input of the supervisor,
+    /// for example when a background task of the agent ended (issue #195).
+    Cli,
 }
 text_enum!(TurnTrigger {
     Start => "start",
@@ -300,6 +303,7 @@ text_enum!(TurnTrigger {
     Compact => "compact",
     Handoff => "handoff",
     Human => "human",
+    Cli => "cli",
 });
 
 /// The state of a turn: the column `turns.state` (PRD 10).

@@ -1,0 +1,2 @@
+{"type":"user","message":{"role":"user","content":"Use the Bash tool with run_in_background set to true to run the command `sleep 6`. Do not wait for it. Reply with the word started."},"uuid":"00000000-0000-4000-8000-000000000001"}
+{"type":"user","message":{"role":"user","content":"Reply with the word second."},"uuid":"00000000-0000-4000-8000-000000000036"}

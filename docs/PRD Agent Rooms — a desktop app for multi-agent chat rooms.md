@@ -413,6 +413,7 @@ What the spikes changed, and the rules that each driver and the supervisor must 
 - **A session is durable only after its first turn starts.** Claude Code creates the transcript file in the first turn (#3). Codex creates the rollout file in the first turn, and `thread/resume` of a thread with no turn fails (#8). The supervisor must not record a session as resumable before the first `TurnStarted`.
 - **The Claude session ID is made by the driver** and passed with `--session-id`. An ID is spent when the CLI creates the transcript file. After a failed start, the driver tries `--resume <id>` first. If the CLI reports `No conversation found with session ID`, the driver starts again with `--session-id <id>` (#3). The Codex thread ID is made by the server (#8).
 - **`prompt` starts one turn, and the supervisor never calls it while a turn runs.** Neither CLI enforces one turn at a time. A second `turn/start` on Codex does not fail: it steers the active turn (#10). A second user message on Claude Code waits in a queue and then runs (#5). Two resumes of one Claude session at the same time make a branch in the transcript (#3).
+- **A turn that the CLI starts by itself is a turn of the member (#195).** Claude Code 2.1.335 starts a turn with no user message when a background task of the agent ends: `system/task_notification`, then `system/init` ... `result`. The driver reports it with `TurnStarted`, its events, and a `TurnCompleted` with no inputs. A `prompt` while it runs returns `TurnRunning`. The supervisor treats the member as busy until the end of that turn (section 7.4).
 - **The turn ID of a Claude turn is made by the driver.** The Claude stream has no turn ID (#3). The Codex turn ID is `turn.id` (#8).
 - **`steer` does not stop work in progress.** On Claude Code the model gets the steered message at the next tool boundary of the running turn. If the turn has no later tool boundary, the CLI holds the message and runs it as a new turn directly after the running turn (#5). On Codex the model gets the message when the model request or the tool call in progress ends, in the same turn (#10). The driver always uses `turn/steer` on Codex, with `expectedTurnId`. To change the work of an agent at once, the supervisor calls `interrupt` and then `prompt`.
 - **`TurnInput.id` and `TurnCompleted.inputs` are new (proposed).** A turn that takes a steered message gives one `TurnCompleted` for two inputs. A steered message that Claude Code holds gets a turn of its own. `inputs` tells the supervisor which inputs the completed turn answered, so that it can set the correct deliveries to `done` (section 7.4). The Claude driver puts the ID in `uuid` of the user message and reads `command_lifecycle` events or `user_message_uuids` of the `result` (#5). On Codex each accepted steer is in the active turn (#10).
@@ -581,7 +582,7 @@ Every message is stored once in its room's log and is visible to every member. R
 | `kind` | enum | `message`, `task`, `result`, `question`, `fyi`, `system`. |
 | `body` | markdown text | Capped at 32 KB. Larger content goes in a file and the message names the path. |
 | `reply_to` | seq, optional | The message this answers. |
-| `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. A message from an agent in a turn with no input message, such as its first turn, gets 1. |
+| `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. A message from an agent in a turn with no input message gets the depth of the last turn of that agent that had input messages (its highest input depth, plus one), or 1 when the agent had no such turn, such as in its first turn. A turn that the CLI starts by itself is a turn with no input message, so a background task does not reset the depth. |
 | `urgent` | boolean | Human only. Requests steering into a running turn. |
 
 ### 7.2 Routing rules
@@ -623,6 +624,7 @@ Rules that come from the spikes:
 
 - **The supervisor enforces one turn at a time.** It calls `prompt` only when the member is `idle`. Neither CLI refuses a second turn: Codex steers the active turn with it, and Claude Code puts it in a queue (#5, #10).
 - **A steered delivery is `in_turn`.** It becomes `done` when a `TurnCompleted` lists its input in `inputs` (section 6.1). This is normally the running turn. On Claude Code it can be a turn that the CLI starts directly after the running turn, when that turn had no later tool boundary (#5). The driver reports that turn with `TurnStarted` and `TurnCompleted`, and the member stays `running`.
+- **A turn that the CLI starts by itself also holds the member (#195).** The member is `running` until that turn ends, and a delivery that arrives meanwhile waits for it. The turn has no input: it delivers nothing, and its failure counts no attempt of any delivery.
 - **A stop returns steered deliveries that did not start to `pending`.** This does not count as an attempt.
 - **After a crash in a turn on Codex, the agent sees the messages of that turn two times.** The prompt of the killed turn stays in the thread, and the delivery is sent again (#8).
 
@@ -928,7 +930,7 @@ CREATE TABLE turns (
   id             TEXT PRIMARY KEY,
   member_id      TEXT NOT NULL REFERENCES members(id),
   session_id     TEXT NOT NULL REFERENCES sessions(id),
-  trigger        TEXT NOT NULL,         -- start | delivery | compact | handoff | human
+  trigger        TEXT NOT NULL,         -- start | delivery | compact | handoff | human | cli
   state          TEXT NOT NULL,         -- running | completed | interrupted | failed
   input          TEXT NOT NULL,
   context_tokens INTEGER,

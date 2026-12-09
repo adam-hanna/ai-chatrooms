@@ -59,7 +59,7 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | Bus tools | `--strict-mcp-config --mcp-config <file>`, file mode 0600. Check `mcp_servers` in `system/init` or `mcp_status`. (#4) | `config.mcp_servers.<name>` on `thread/start`: `{"url", "required": true}`. (#9) |
 | Bus tool allowance | `--allowedTools mcp__room` (#4) | `"default_tools_approval_mode": "approve"` in the bus entry (#9) |
 | MCP isolation | `--strict-mcp-config` on each start (#4) | `config/read {cwd}`, then `{"enabled": false}` for each server name and `"features.apps": false`, on each `thread/start` and `thread/resume`. Then check the started servers. (#9) |
-| Protocol card | `--append-system-prompt <text>` or `--append-system-prompt-file <file>` on each process start (#4, #6) | `developerInstructions` on `thread/start` and on each `thread/resume` (#9, #11) |
+| Protocol card | `--append-system-prompt <text>` or `--append-system-prompt-file <file>` on each process start, with `--system-prompt-snapshot off` (#4, #6, #196) | `developerInstructions` on `thread/start` and on each `thread/resume` (#9, #11) |
 | Permission requests | `--permission-prompt-tool stdio`: `can_use_tool` control request, answered with a control response. Fallback: `--permission-prompt-tool mcp__<server>__<tool>`. (#7) | `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`, answered with `{"decision":"accept"}` or `{"decision":"decline"}`. (#12) |
 | Context usage | Last `assistant` event: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `get_context_usage`: `totalTokens`, `maxTokens`. (#6) | `thread/tokenUsage/updated`: `tokenUsage.last.totalTokens`, `tokenUsage.modelContextWindow`. (#11) |
 | Subscription route | `account` in the `initialize` reply. `claude auth status --json`. (#32) | `account/read`. `codex login status`. (#32) |
@@ -69,7 +69,7 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | `DriverEvent` | Claude Code | Codex |
 | --- | --- | --- |
 | `SessionReady` | After the checks at the start (route, `mcp_status`). The first `system/init` confirms `session_id`. (#3, #4) | The `thread/start` result, or the `thread/resume` result (#8) |
-| `TurnStarted` | When the driver writes the user message. The driver makes the turn ID. Also when the CLI starts a steered message as a new turn (`command_lifecycle` `started` and a new `system/init`). (#3, #5) | `turn/started` (`turn.id`). Not for the turn of a `thread/compact/start`. (#8, #11) |
+| `TurnStarted` | At the `command_lifecycle` `started` line of the user message that the driver wrote (#201, see "A turn of the CLI at the write of a prompt"). The driver makes the turn ID when it writes the message. Also when the CLI starts a steered message as a new turn (`command_lifecycle` `started` and a new `system/init`), and at a `system/init` with no running turn (a turn that the CLI starts by itself, #195). (#3, #5) | `turn/started` (`turn.id`). Not for the turn of a `thread/compact/start`. (#8, #11) |
 | `TextDelta` | `stream_event` with `content_block_delta` and `text_delta`. Not the `assistant` event, and not an `assistant` event of a `/compact` step. (#3, #6) | `item/agentMessage/delta` (#8) |
 | `ToolCall` | `assistant` with a `tool_use` block. One event for each block: remove duplicates by `message.id`. (#3, #4) | `item/started` with `commandExecution`, `fileChange` or `mcpToolCall`. The name of an MCP tool is `mcp__<server>__<tool>`. A command that the sandbox blocked has no item. (#8, #9, #12) |
 | `ToolResult` | `user` with a `tool_result` block. `ok` is `!is_error`. `content` is a string, a list of text blocks, or a list of `tool_reference` blocks. (#3, #4) | `item/completed` of the same item. It can arrive after `turn/completed`. (#8, #10) |
@@ -102,6 +102,7 @@ Neither session stores these settings in full. A driver that leaves one out gets
 | `--mcp-config <file>` | A resume without it has no bus (#4) |
 | `--allowedTools mcp__room` | A rule lives in the process only (#4, #7) |
 | `--append-system-prompt <card>` | The card survives a compaction only if the process that compacts has it (#4, #6) |
+| `--system-prompt-snapshot off` | With the default `on`, a resume uses the system prompt of the first request and ignores a changed card (#4, #196) |
 | `--permission-mode <mode>` | A resume with no flag starts in `default` (#7) |
 | `--permission-prompt-tool stdio` | With no route, the CLI denies each action that needs a request (#7) |
 | `--model`, `--effort` | A live change holds for the process. A later process was not tested. (#5) |
@@ -113,6 +114,7 @@ Neither session stores these settings in full. A driver that leaves one out gets
 | `config.mcp_servers.<name>.enabled: false` for each name of `config/read`, and `"features.apps": false` | A resume with no `config` loads the servers of the user and `codex_apps` (#9) |
 | `developerInstructions` | After a compaction, Codex writes the card again only if the process got it (#9) |
 | `approvalPolicy` and `sandbox` | After a plain resume, the approval policy is the last value and the sandbox is the value of `thread/start` (#12) |
+| `config.projects."<cwd>".trust_level: "trusted"` | Without it, `thread/start` on Full auto writes a trust entry to the user's `config.toml` (#194) |
 | `model`, and the effort (`config.model_reasoning_effort`, or `effort` on the next `turn/start`) | The thread keeps the last values, also bad values (#10) |
 | The "Always allow" rules that the app keeps | `acceptForSession` is gone after a resume on a new process (#12) |
 
@@ -192,7 +194,7 @@ Where two spikes disagree, the PRD uses the more careful version.
 | 6.2 Bus tools | `--mcp-config <json>` | Use `--strict-mcp-config --mcp-config <file>`, not inline JSON (owner decision: the URL holds the member token). The file is `{"mcpServers":{"room":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<token>"}}}`, mode 0600. The two flags are necessary on each start, also on `--resume`. A server that fails to connect does not stop the process: the driver must check `mcp_servers` in `system/init` or the `mcp_status` control reply. (#4) |
 | 6.2 Bus tools, PRD 9 | The tools are `send`, `members`, `read_log`, ... | The agent sees each tool as `mcp__room__<tool>`. By default the CLI defers MCP tools: the agent calls the built-in `ToolSearch` before the first use of each tool. `ENABLE_TOOL_SEARCH=false` in the environment of the child removed this step. (#4) |
 | 6.2, last paragraph | "a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would" | With `--strict-mcp-config` (decided), no server of `.mcp.json`, of the user file, of a plugin or of claude.ai loads. Without the flag, `claude -p` starts each `.mcp.json` server with no approval, and lists the claude.ai connectors of the login. `CLAUDE.md`, skills and plugins still load with the flag. (#4) |
-| 6.2 Protocol card, 8.2 | `--append-system-prompt`. "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True with a condition. The CLI records the system prompt one time for each session and ignores a different text on `--resume`. The record ends at a compaction, and the next request makes a new record from the flags of its process. Thus the driver passes the same card on each start. To change the card of a live session, add `--system-prompt-snapshot off`, or send the change as a turn. `--append-system-prompt-file <file>` works also and has no argument size limit. (#4) |
+| 6.2 Protocol card, 8.2 | `--append-system-prompt`. "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True with a condition. The CLI records the system prompt one time for each session and ignores a different text on `--resume`. The record ends at a compaction, and the next request makes a new record from the flags of its process. Thus the driver passes the card on each start, with `--system-prompt-snapshot off`, so that a changed card on a resume replaces the first card (#196). Without `off`, a changed card has no effect until a compaction. `--append-system-prompt-file <file>` works also and has no argument size limit. (#4) |
 | 6.4 Permission presets | Ask: provider default. Edit in worktree: accept-edits mode. Full auto: bypass mode. | In `default`, `acceptEdits` and `dontAsk`, a bus tool call is refused unless a rule allows it. `--allowedTools mcp__room` allows all tools of the server. `bypassPermissions` needs no rule. In `plan` mode, each MCP tool call is refused, also with a rule: a member in plan mode cannot use the bus. (#4) |
 | 4, F3 (adopt a session) | "attaches the bus tools, and sends the protocol card as the session's next turn" | Works. A session that started with no MCP server got the `room` server at `--resume`, and the card as a turn was in effect in the next turn. (#4) |
 | 6.2 Interrupt | "SIGINT, or the SDK's interrupt control request." | Both stop the turn (10 of 10 runs each) and give a `result` with `terminal_reason` `aborted_tools` or `aborted_streaming`. They are not equal: after SIGINT the process exits with code 0, also the long-lived process. Only the control request `{"type":"control_request","request_id":"...","request":{"subtype":"interrupt"}}` keeps the process and the session for the next turn. (#5) |
@@ -323,7 +325,7 @@ In the long-lived model, the spike wrote the first user message immediately afte
 | Observed | `DriverEvent` | Notes |
 | --- | --- | --- |
 | `system/init` | `SessionReady { session_id }` | Use `session_id`. In a long-lived process, send `SessionReady` for the first one only. |
-| The driver writes the user message (long-lived) or starts the process (per turn). `system/status` with `status:"requesting"` comes soon after. | `TurnStarted` | The stream has no event that is a clear turn start in each mode. `system/status` shows only with `--include-partial-messages`. The driver must make the turn ID itself: the stream has none. |
+| The driver writes the user message (long-lived) or starts the process (per turn). `system/status` with `status:"requesting"` comes soon after. | `TurnStarted` | Spike #3 (messages with no `uuid`): the stream has no event that is a clear turn start in each mode. `system/status` shows only with `--include-partial-messages`. The driver must make the turn ID itself: the stream has none. **Changed by #201:** the app driver writes each message with a `uuid` and sends `TurnStarted` at the `command_lifecycle` `started` line of that `uuid`, not at the write (see "A turn of the CLI at the write of a prompt"). |
 | `stream_event` with `event.type:"content_block_delta"` and `delta.type:"text_delta"` | `TextDelta { text }` | Needs `--include-partial-messages`. |
 | `assistant` with a `text` block | `TextDelta` only when partial messages are off | With partial messages on, the text is a duplicate of the deltas. |
 | `assistant` with a `tool_use` block (`id`, `name`, `input`) | `ToolCall { id, name, input }` | |
@@ -960,10 +962,31 @@ Results:
 - **After compaction, the card stays only if the next start passes it again.** The record ends at a compaction. The first request after the compaction makes a new record from the flags of that process. In S4, that process had no card flag, so the new record held no card, and a later resume with a card flag could not put it back. After the second compaction, the process had the card flag, and the new record held the card.
 - The replies after the compaction do not prove the system prompt. The summary of the compaction is a user message, and it held the name `Zephyr-7`, although no turn of the conversation said it. Thus the agent said `Zephyr-7` also when the system prompt held no card, and also when it held card B. The `api-request-shape` lines are the evidence here.
 - **Rule for the driver: pass the same `--append-system-prompt` text on each start of a session.** It costs nothing while the record is in use, and it puts the card into the new record after a compaction. To change the card of a live session (for example, a new roster), start the next process with the new text and `--system-prompt-snapshot off`, or send the change as a turn. Not tested: what a later start with the default (`on`) does after one start with `off`.
+- **Decision (#196): the driver passes `--system-prompt-snapshot off` on each start and each resume.** The driver gives the full launch settings on each start (PRD 6.2), and the card of a resume can be different from the card of the first start (a new roster, room brief or member prompt). With the default `on`, the CLI ignores that change. The live check below confirms this on the driver path.
 - **`--append-system-prompt-file <file>` works.** The help text of `--bare` names it. The card is not a secret, but a file has no size limit from the arguments.
 - **Argument size.** `getconf ARG_MAX` is 1,048,576 on this machine. A start with a card of 100 kB and of 900 kB in `--append-system-prompt` worked (no turn was run). A card of 1.1 MB failed in the spawn: `Argument list too long (os error 7)`. The same 1.1 MB text in `--append-system-prompt-file` worked: `get_context_usage` reported a system prompt of about 444,000 tokens. The limit is for all arguments and the environment together. A protocol card with a brief is far below it, but the file form removes the limit.
 - **Long-lived process.** The spike tested the card flags with one process for each step. In a long-lived process, a compaction occurs in a process that has the flag. The spike did not test that case, and it did not test automatic compaction. #6 owns compaction.
 - `/compact` as a prompt works in headless mode. The stream has `system/status` (`"status":"compacting"`), then `system/status` (`"compact_result":"success"`), `system/init`, `system/compact_boundary` with `compact_metadata: {trigger: "manual", pre_tokens, post_tokens, cumulative_dropped_tokens, duration_ms}`, two `user` events, and a `result` with `num_turns: 0`. This is input for #6.
+
+#### Live check of `--system-prompt-snapshot` through the driver (#196)
+
+Claude Code 2.1.335, 2026-12-08, model `haiku`, effort `low`, subscription login. The launch path of the live tests (PR #193, `src-tauri/tests/live_common/`): a `git init` temporary directory, the real bus, `--append-system-prompt-file`, and no `--bare`. Four turns in total.
+
+`claude --help` of 2.1.335 shows the flag as `--system-prompt-snapshot <on|off>` (choices `"on"`, `"off"`). The default is `on`, "except under --bare outside cloud and background sessions".
+
+Card A and card B are `You are a test agent. Keep each reply short.` and the line `The unique word of your instructions is <word>.` Each check: start with card A, one turn ("Reply with the word ok."), shut down the driver. Then a new driver resumes the session with card B, and one turn asks for the unique word of the system prompt.
+
+| Mode (on the start and on the resume) | Card A word | Card B word | Reply after the resume |
+| --- | --- | --- | --- |
+| Default (no flag, thus `on`) | `albatross` | `quokka` | `albatross`: the CLI ignored card B |
+| `--system-prompt-snapshot off` | `pelican` | `wombat` | `wombat`: card B replaced card A |
+
+Results:
+
+- The finding of spike #4 is true on the driver path with `--append-system-prompt-file`: with the default, a resume keeps the card of the first request.
+- With `off` on each start, the card of the resume is in effect at once.
+- Not tested: the prompt cache. With `off`, the CLI builds the system prompt again for each request. When the parts of the system prompt do not change, the cache prefix stays the same, but the check did not measure `cache_read_input_tokens`.
+- A session that started with `on` (for example an adopted session, PRD 4, F3) and resumes with `off` also takes the new card: spike #4, session S1, row 4.
 
 #### An adopted session: the card as a turn
 
@@ -1171,6 +1194,31 @@ The second message is a normal user message line on stdin (#3). With a `uuid` on
 - Not tested: a steer message while the model streams text in a turn that later calls a tool; images; two steer messages in one turn.
 
 `Capabilities.steer` is `true` for the long-lived process, with these semantics: taken at the next tool boundary, or run as the next turn when the turn has no later tool boundary.
+
+#### A turn of the CLI at the write of a prompt (#201)
+
+Recorded on 9 Dec 2026 with 2.1.335, `--model haiku`, `--effort low`, through the driver of the live test harness of #76 (fixture `turn-control/prompt-race`, three model turns, one run). The first message started `sleep 6` with the Bash tool in the background. When the record of stdout held the `system/task_updated` line of the end of the task, the test wrote the second message (with a `uuid`) at once. The stdout lines from the end of the task:
+
+```text
+system/task_updated
+system/task_notification
+system/background_tasks_changed
+command_lifecycle queued      (the second message)
+system/init                   (no user_message_uuids)
+... text of the turn of the CLI ("The background `sleep 6` finished ...")
+result/success                (no user_message_uuids)
+command_lifecycle started     (the second message)
+system/init                   (user_message_uuids: the second message)
+... text "second"
+result/success                (user_message_uuids: the second message)
+command_lifecycle completed   (the second message)
+```
+
+- The CLI started its own turn after it got the message (`queued` comes first), and did not take the message into that turn: the turn had no tool boundary. It ran the message as the next turn.
+- The `started` line of the message comes before the `system/init` of its turn, as in each other recording of a message with a `uuid`. The init of a turn also lists `user_message_uuids` (the init of the turn of the CLI has none), but the driver does not depend on it.
+- The driver of #76 (before #195) took the turn of the CLI as the turn of the message, and reported no event for the real turn of the message. That is the message loss of the review round 2 of PR #199.
+- The driver now starts the turn of a written message only at its `started` line (design 5.4). A `system/init` before that line is a turn of the CLI.
+- Not recorded: the CLI takes the written message into its own turn at a tool boundary. The steer of a tool turn ("Steer" above) shows that order for a message that the driver wrote while a turn ran. The driver handles it: `started` while that turn runs, or the `uuid` in `user_message_uuids` of its `result`, adds the message to that turn.
 
 #### Model and effort at launch
 
@@ -1569,6 +1617,7 @@ Both models can do the permission round trip. The MCP route is the only one that
 | #10 | Turn control: interrupt, steer, model and effort | Pass on `codex app-server`. `turn/interrupt` stopped the turn in 11 of 11 runs with an active turn. `turn/steer` works. Model and effort change on `turn/start`. See "Turn control (#10)". Cautions: a command that the agent started stays alive after an interrupt, an interrupt before `turn/started` fails, and the stream does not report the model or the effort of a turn. | codex-cli 0.158.0 | 2026-12-03 |
 | #11 | Context: compaction, context usage | Pass on `codex app-server`, with one limit. `thread/compact/start` works and the context becomes smaller. It accepts no keep-instructions. The usage notification is `thread/tokenUsage/updated`. A compaction that Codex starts shows as a `contextCompaction` item in a normal turn. On `codex exec`, the stream shows no compaction and no context size. See "Context: compaction and context usage (#11)". Not tested: the default threshold of automatic compaction, a large thread. | codex-cli 0.158.0 | 2026-12-03 |
 | #12 | Permissions: approval round trip, presets | Pass on `codex app-server`: allow, deny and a wait of 310 s work on the subscription login. `codex exec` has no approval round trip. The sandbox of a thread persists across `thread/resume` and `codex exec resume`. The "Edit in worktree" preset does not fit in full. See "Permissions (#12)". | codex-cli 0.158.0 | 2026-12-03 |
+| #194 | Project trust write on Full auto | Fixed. `thread/start` with a sandbox that can write the working directory writes a trust entry to the user's `~/.codex/config.toml` when no layer gives the directory a trust level. A trust level for the working directory in the thread `config` stops the write. Full auto stays the same: no request, no sandbox. See "Project trust (#194)". | codex-cli 0.158.0 | 2026-12-08 |
 
 ### Capabilities (PRD 6.1)
 
@@ -2815,7 +2864,7 @@ Each candidate on `codex exec` (same marker test):
 
 - This confirms the vibe-code notes for 0.158.0: `-c 'mcp_servers={}'` merges, and `-c mcp_servers.<name>.enabled=false` disables one server.
 - `--ignore-user-config` also stops the server of the project. The reason: the trust of a project is in the user's `config.toml`, and with the flag the project is not trusted. A trust entry in another layer (for example `/etc/codex/config.toml`) is not tested.
-- `-c 'projects."<path>".trust_level="trusted"'` when the process starts did not trust the project (tested by hand, not a step of the spike binary). The same key in the `config` of `thread/start` did.
+- `-c 'projects."<path>".trust_level="trusted"'` when the process starts did not trust the project (tested by hand, not a step of the spike binary). The same key in the `config` of `thread/start` did. It also stops the trust write of #194 (see "Project trust (#194)").
 
 How to get the names with no server start:
 
@@ -2925,7 +2974,7 @@ Compaction on this stream: `thread/compact/start` returned `{}`. Then `turn/star
 #### Not tested
 
 - A marker server at the user level together with a real model turn (see "Limits of this proof").
-- A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test.
+- (Tested later by #194: two real turns in threads whose trust came from the thread `config` completed, one of them in a project with `.codex/config.toml`. The probable cause above is thus the invalid marker entry.) A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test.
 - `codex_apps` on `codex exec` (no startup event on that stream).
 - MCP servers of plugins, the system and managed configuration layers.
 - `bearer_token_env_var`, `http_headers`, `env_http_headers`, `http_headers_helper`, and OAuth for an HTTP server.
@@ -2937,6 +2986,41 @@ Compaction on this stream: `thread/compact/start` returned `{}`. Then `turn/star
 - `thread/fork`, `model_instructions_file`, a card that is larger than a few sentences.
 - More than two threads on one process.
 - CLI 0.163.0, which vibe-code tested, is newer than the installed 0.158.0.
+
+### Project trust (#194)
+
+The live tests of #76 (PR #193) found that a Codex member on Full auto in a new git directory changed the user's `~/.codex/config.toml`: `thread/start` made the file 119 bytes larger. The size fits one `[projects."<dir>"] trust_level = "trusted"` entry. This breaks PRD 4, F6 and PRD 12: the app never writes to the settings files of a CLI.
+
+**The cause, from the source of 0.158.0** (`codex-rs/app-server/src/request_processors/thread_processor.rs`, `thread_start_task`). Codex calls `set_project_trust_level(codex_home, <git root or cwd>, Trusted)` when all of these are true:
+
+1. The request has `cwd`.
+2. No configuration layer gives a trust level to the working directory or to its git root (`config.active_project.trust_level` is none).
+3. The configuration is not "projectless".
+4. The effective permissions can write the working directory: `danger-full-access`, or a sandbox that can write the working directory (`workspace-write`). `read-only` cannot. This is why the earlier spikes with `read-only` saw no write.
+
+Only `thread/start` has this code. `thread/resume` does not. No configuration key or flag turns the write off. The thread `config` is a configuration layer, so a trust level in it makes condition 2 false.
+
+**The fix.** The driver sends `"projects": {"<cwd>": {"trust_level": "trusted"}}` in the thread `config` of each `thread/start` and each `thread/resume`. The key is the working directory as one map key, never a dotted path. Codex looks up the working directory first (its canonical and its original spelling), then the git root, so the original path is sufficient.
+
+**Live test** (2026-12-08, codex-cli 0.158.0, ChatGPT login, model `gpt-5.6-luna`, effort low, new `git init` directories outside the repository). Each run recorded the size and the modification time of `~/.codex/config.toml` before and after. No run read the file.
+
+| Run | Sent | `config.toml` | Result |
+| --- | --- | --- | --- |
+| 1 | `thread/start` with `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, and the trust in `config`. No turn. | Same size and time | The result reported `never` and `{"type":"dangerFullAccess"}`. |
+| 2 | The same, then one turn: "touch a file outside the working directory". | Same size and time | `turn/completed` with `completed`. The file outside the working directory exists. No approval request. |
+| 3 | `thread/resume` of run 2 on a new process, with the same settings. No turn. | Same size and time | `never` and `dangerFullAccess`. |
+| 4 | As run 2, in a project with `.codex/config.toml` (`model_reasoning_effort = "low"`). | Same size and time | `completed`, the file outside exists, no request, no `error` notification. |
+| 5 | The driver with this fix: `codex_1_start_on_an_empty_directory` (no turn) and `codex_2_one_turn_sends_to_the_bus` (one turn) of `live_codex` (PR #193). | Same size and time | Both passed. The turn called the bus tool `send` and ended `Completed`. |
+
+The control (no trust in `config`) was not run again, because it writes to the user's file. The live test of #76 is that control.
+
+**Changes of behaviour.**
+
+- The working directory is trusted only in the thread. Codex loads the project layers (`.codex/config.toml`, hooks, rules) as before the fix.
+- A trust level of the user for the same working directory has a lower priority than the thread `config`. A user who marked the working directory `untrusted` gets a trusted thread. Before the fix, such a directory stayed untrusted. A trust level for the git root only is not used, because the working directory entry comes first.
+- Not tested: a working directory that is a subdirectory of the git root. The lookup code says that the working directory entry is found first.
+- Not tested: CLI versions other than 0.158.0. The source on `main` of 2026-12-08 has the same code.
+- M3 must decide the trust for the other presets. Edit in worktree (`workspace-write`) also causes the write. Ask (`read-only`) does not. The driver now sends the trust for each preset; M1 maps only Full auto.
 
 ## Gemini CLI (ACP)
 

@@ -59,16 +59,52 @@ function tsItems(): TsItem[] {
   return items;
 }
 
+// `TS`, `ts_rs::TS` or `::ts_rs::TS` as one entry of a derive list. A bare
+// `TS` is the derive of a file with `use ts_rs::TS;`.
+const TS_DERIVE_ENTRY = /(?:^|[\s,])(?:(?:::\s*)?ts_rs\s*::\s*)?TS(?=[\s,]|$)/;
+
+/** The count of ts_rs::TS derives in one source, in any form. */
+function tsDerivesIn(source: string): number {
+  return [...source.matchAll(/derive\(([^)]*)\)/g)].filter((match) =>
+    TS_DERIVE_ENTRY.test(match[1] ?? ""),
+  ).length;
+}
+
 function tsDeriveCount(): number {
   let count = 0;
   for (const source of Object.values(rustSources)) {
-    count += [...source.matchAll(/derive\([^)]*ts_rs::TS/g)].length;
+    count += tsDerivesIn(source);
   }
   return count;
 }
 
 test("the Rust sources have types with TypeScript bindings", () => {
   expect(tsItems().length).toBeGreaterThan(0);
+});
+
+test("the derive count finds each form of a ts_rs::TS derive", () => {
+  const derives = [
+    "#[cfg_attr(test, derive(ts_rs::TS), ts(export))]",
+    "#[derive(Debug, ts_rs::TS)]",
+    "use ts_rs::TS;\n#[derive(Debug, TS)]",
+    "use ts_rs::TS;\n#[cfg_attr(test, derive(TS))]",
+    "#[derive(TS, Clone)]",
+    // Issue #190: a path from the crate root.
+    "#[derive(Debug, ::ts_rs::TS)]",
+    "#[cfg_attr(test, derive(:: ts_rs :: TS), ts(export))]",
+  ];
+  for (const source of derives) {
+    expect(tsDerivesIn(source), source).toBe(1);
+  }
+  const others = [
+    "#[derive(Debug, Serialize)]",
+    "#[derive(TSX)]",
+    "#[derive(MyTS)]",
+    "#[derive(other::TS)]",
+  ];
+  for (const source of others) {
+    expect(tsDerivesIn(source), source).toBe(0);
+  }
 });
 
 test("each ts_rs::TS derive is in the form that these tests read", () => {

@@ -94,6 +94,7 @@ informat=""
 outformat=""
 allowed=""
 card=""
+snapshot=""
 strict=0
 print=0
 verbose=0
@@ -110,6 +111,7 @@ for arg in "$@"; do
         --output-format) outformat="$arg" ;;
         --allowedTools) allowed="$arg" ;;
         --append-system-prompt-file) card="$arg" ;;
+        --system-prompt-snapshot) snapshot="$arg" ;;
     esac
     # A variadic flag takes each value up to the next flag.
     case "$prev2" in
@@ -150,6 +152,7 @@ if [ -n "$session" ]; then
     [ "$partial" = 1 ] || fail "--include-partial-messages is missing"
     [ -n "$mcp" ] || fail "--mcp-config is missing"
     [ -n "$card" ] || fail "--append-system-prompt-file is missing"
+    [ "$snapshot" = off ] || fail "--system-prompt-snapshot is not off"
     [ "$mode" = bypassPermissions ] || fail "the permission mode is not bypassPermissions"
     [ "$allowed" = mcp__room ] || fail "--allowedTools is not mcp__room"
 fi
@@ -221,6 +224,12 @@ fi
 
 turn_file="$fixtures/stdout.jsonl"
 [ "$scenario" = tool ] && turn_file="$fixtures/bus/mcp-echo/stdout.jsonl"
+[ "$scenario" = cli_turn ] && turn_file="$fixtures/turn-control/cli-turn/stdout.jsonl"
+case "$scenario" in
+    prompt_race|prompt_race_exit|prompt_joined)
+        turn_file="$fixtures/turn-control/prompt-race/stdout.jsonl"
+        ;;
+esac
 recorded=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$turn_file")
 
 # The recorded turn, with the session ID of this process. The real CLI with
@@ -326,9 +335,39 @@ oversize_result() {
     printf '"%s\n' "$after"
 }
 
+# The `uuid` of a user message line (the last `"uuid"` key of the line).
+user_uuid() {
+    printf '%s\n' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'
+}
+
+# A `command_lifecycle` line, as Claude Code 2.1.335 sends for a user message
+# with a `uuid` (capability `msg_lifecycle_v1`, issue #201).
+lifecycle() {
+    printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s","uuid":"00000000-0000-4000-8000-0000000000ff","session_id":"%s"}\n' "$1" "$2" "$session"
+}
+
+# The lines FROM to TO of the recording `turn-control/prompt-race`, with the
+# `uuid` of its second prompt replaced by the `uuid` of this message.
+race_lines() {
+    replay | sed -n "$1,$2p" | sed "s/00000000-0000-4000-8000-000000000036/$uuid/g"
+}
+
 users=0
 on_user() {
     users=$((users + 1))
+    uuid=$(user_uuid "$1")
+    # The real CLI sends `queued` and `started` before the turn of a message
+    # with a `uuid`. The scenarios of recorded runs with lifecycle lines
+    # replay their own.
+    case "$scenario" in
+        cli_turn|prompt_race|prompt_race_exit|prompt_joined) ;;
+        *)
+            if [ -n "$uuid" ]; then
+                lifecycle "$uuid" queued
+                lifecycle "$uuid" started
+            fi
+            ;;
+    esac
     case "$scenario" in
         exit_mid_turn)
             replay | sed -n '1,5p'
@@ -339,6 +378,15 @@ on_user() {
             replay | sed -n '1,5p'
             ;;
         silent_turn)
+            ;;
+        close_stdin_after_turn)
+            # The turn, then the script closes its stdin: the next write of
+            # the driver finds a broken pipe. Stay alive for 1 s, then exit.
+            replay
+            exec 0<&-
+            /bin/sleep 1
+            note "EOF"
+            exit 0
             ;;
         lost_result_cut)
             replay | sed '$d'
@@ -426,6 +474,55 @@ on_user() {
             done
             replay | sed -n '6,$p'
             exit 0
+            ;;
+        cli_turn)
+            # The recording of issue #195: the prompted turn starts a
+            # background task. After the second user message (the first
+            # delivery), the task ends and the CLI starts a turn by itself:
+            # the lines from `system/task_updated` to the end.
+            split=$(grep -n '"subtype":"task_updated"' "$turn_file" | cut -d: -f1)
+            replay | sed -n "1,$((split - 1))p" \
+                | sed "s/00000000-0000-4000-8000-000000000001/$uuid/g"
+            if [ "$users" -eq 2 ]; then
+                sleep 0.2
+                replay | sed -n "$split,\$p"
+            fi
+            ;;
+        prompt_race|prompt_race_exit|prompt_joined)
+            # The recording of issue #201. The first message gets the first
+            # turn of the recording (lines 1 to 30), with its `uuid`. Each
+            # later message gets the race: the lines from the end of the
+            # background task, as if the CLI started its own turn in the
+            # moment of the write.
+            if [ "$users" -eq 1 ]; then
+                replay | sed -n '1,30p' \
+                    | sed "s/00000000-0000-4000-8000-000000000001/$uuid/g"
+                return
+            fi
+            case "$scenario" in
+                prompt_race)
+                    # The recorded order: the turn of the CLI, then
+                    # `started` and the turn of the message.
+                    race_lines 31 59
+                    ;;
+                prompt_race_exit)
+                    # The turn of the message starts, then the CLI exits.
+                    race_lines 31 52
+                    printf 'Error: fake crash in the turn of the prompt\n' >&2
+                    exit 1
+                    ;;
+                prompt_joined)
+                    # Not recorded: the CLI takes the message into its own
+                    # turn at a tool boundary, as a steered message
+                    # (`docs/drivers.md`, "Steer"). `started` comes in that
+                    # turn, with no new `system/init`, and its `result` lists
+                    # the message.
+                    race_lines 31 46
+                    race_lines 48 48
+                    race_lines 47 47 | sed "s/^{/{\"user_message_uuids\":[\"$uuid\"],/"
+                    race_lines 59 59
+                    ;;
+            esac
             ;;
         many_deltas)
             replay | sed -n '1,4p'

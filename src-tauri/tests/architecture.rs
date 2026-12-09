@@ -28,9 +28,11 @@
 //!    file `tests.rs` or in a directory `tests`, a file that starts with
 //!    `#![cfg(test)]` or `#![cfg(all(test, ..))]`, the file of a test module
 //!    (`#[cfg(test)] mod name;`, also in an inline module, a `mod name;` in an
-//!    inline test module, and each module in such a file), and an item or
-//!    block with `#[cfg(test)]`, `#[cfg(all(test, ..))]` or the same inner
-//!    attribute. The app thus always runs the CLI checks.
+//!    inline test module, and each module in such a file; a file is test
+//!    code only when each declaration of it is), and an item or block with
+//!    `#[cfg(test)]`, `#[cfg(all(test, ..))]` or the same inner attribute
+//!    directly after its `{`. The check refuses a `path` attribute, because
+//!    it does not follow one. The app thus always runs the CLI checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,6 +109,13 @@ static INLINE_MODULE: LazyLock<Regex> =
 /// `mod name;` with its outer attributes: a module in a file of its own.
 static MODULE_FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;").unwrap()
+});
+
+/// A `path` attribute, also in a `cfg_attr`: `#[path = ".."]`,
+/// `#![path = ".."]`, `#[cfg_attr(test, path = "..")]`. The lexer blanks the
+/// string, so `path =` in code is the attribute.
+static PATH_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"#\s*!?\s*\[\s*(?:path\s*=|cfg_attr\s*\([^\]]*\bpath\s*=)").unwrap()
 });
 
 /// An outer `cfg` attribute and its condition.
@@ -536,7 +545,14 @@ fn test_regions(code: &str) -> Vec<std::ops::Range<usize>> {
             }
             _ => false,
         });
-        if let Some(open) = open {
+        // An inner attribute stands directly after its `{`, after other inner
+        // attributes only. Else it is not an attribute of the block, for
+        // example text in a `stringify!` (issue #190).
+        if let Some(open) = open
+            && FILE_INNER_ATTRIBUTES
+                .find(&code[open + 1..inner.start()])
+                .is_some_and(|start| start.end() == inner.start() - open - 1)
+        {
             regions.push(open..close_of(code, open).unwrap_or(code.len()));
         }
     }
@@ -677,8 +693,29 @@ fn module_dir(file: &str) -> String {
 /// `#[cfg(test)] mod name;` (also `cfg(all(test, ..))`), and for each
 /// `mod name;` in test code (for example in `#[cfg(test)] mod testing { .. }`),
 /// and then each module that such a file declares. A declaration in an
-/// inline module `a` names the file `a/name.rs`.
-fn test_module_files(files: &[(String, String)]) -> Vec<String> {
+/// inline module `a` names the file `a/name.rs`. A file is test code only
+/// when each declaration that names it is test code: a file that the app
+/// also declares (for example with `#[cfg(not(test))] mod name;`) is app
+/// code.
+///
+/// The check does not follow a `path` attribute. It returns an error that
+/// names each file with one (issue #190): the module file is then unknown.
+fn test_module_files(files: &[(String, String)]) -> Result<Vec<String>, String> {
+    let with_path: Vec<String> = files
+        .iter()
+        .filter_map(|(file, source)| {
+            let code = lex(source).code;
+            let hit = PATH_ATTRIBUTE.find(&code)?;
+            Some(format!("{file}: line {}", line_at(&code, hit.start())))
+        })
+        .collect();
+    if !with_path.is_empty() {
+        return Err(format!(
+            "a `path` attribute: the check of the test seams cannot follow it. \
+             Use the default module file:\n{}",
+            with_path.join("\n")
+        ));
+    }
     let declarations: Vec<(String, Vec<(bool, String)>)> = files
         .iter()
         .map(|(file, source)| {
@@ -701,24 +738,37 @@ fn test_module_files(files: &[(String, String)]) -> Vec<String> {
             (file.clone(), modules)
         })
         .collect();
+    // Each module file that a declaration names, with the declaring file and
+    // the test flag of the declaration.
+    let mut named: Vec<(String, &str, bool)> = Vec::new();
+    for (file, modules) in &declarations {
+        let dir = module_dir(file);
+        for (is_test, name) in modules {
+            for path in [format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")] {
+                named.push((path, file.as_str(), *is_test));
+            }
+        }
+    }
+    // A file is test code when each declaration of it is a test declaration
+    // or is in a file that is test code. The set only grows, so the loop
+    // ends.
     let mut found: Vec<String> = Vec::new();
     loop {
         let before = found.len();
-        for (file, modules) in &declarations {
-            let file_is_test = found.contains(file);
-            let dir = module_dir(file);
-            for (is_test, name) in modules {
-                if *is_test || file_is_test {
-                    for path in [format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")] {
-                        if !found.contains(&path) {
-                            found.push(path);
-                        }
-                    }
-                }
+        for (path, _, _) in &named {
+            if found.contains(path) {
+                continue;
+            }
+            let all_test = named
+                .iter()
+                .filter(|(other, _, _)| other == path)
+                .all(|(_, file, is_test)| *is_test || found.iter().any(|f| f == *file));
+            if all_test {
+                found.push(path.clone());
             }
         }
         if found.len() == before {
-            return found;
+            return Ok(found);
         }
     }
 }
@@ -816,7 +866,7 @@ fn only_process_platform_rs_has_platform_code() {
 #[test]
 fn the_test_seams_of_cli_env_occur_only_in_test_code() {
     let files = rust_files(&src_dir());
-    let test_modules = test_module_files(&files);
+    let test_modules = test_module_files(&files).unwrap_or_else(|error| panic!("{error}"));
     let mut errors = Vec::new();
     for (file, source) in &files {
         if test_modules.contains(file) {
@@ -1049,6 +1099,10 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         // Issue #119: an inner `any(test, ..)` can hold in the app.
         format!("#![cfg(any(test, debug_assertions))]\nfn run() {{ {app} }}"),
         format!("fn run() {{}}\nmod tests {{ #![cfg(any(test, unix))] fn t() {{ {app} }} }}"),
+        // Issue #190 (review of PR #186, P3-2): an inner attribute that is
+        // not directly after its `{` is not an attribute of the block.
+        format!("mod app {{ fn run() {{ {app} }} const S: &str = stringify!(#![cfg(test)]); }}"),
+        format!("fn run() {{ {app} let _ = stringify!(#![cfg(test)]); }}"),
     ];
     for hit in &hits {
         assert!(!seam_uses("state.rs", hit).is_empty(), "{hit}");
@@ -1069,6 +1123,10 @@ fn the_seam_check_permits_cli_env_and_test_code_only() {
         ),
         format!("#![cfg(all(test, unix))]\nfn helper() {{ {app} }}"),
         format!("#![allow(dead_code)]\n#![cfg(all(unix, test))]\nfn helper() {{ {app} }}"),
+        // Issue #190: other inner attributes and a comment can come first.
+        format!(
+            "fn run() {{}}\nmod tests {{\n    //! Tests.\n    #![allow(dead_code)]\n    #![cfg(test)]\n    fn t() {{ {app} }}\n}}"
+        ),
         "// for_fake_providers".to_owned(),
         "\"check_cli: false\"".to_owned(),
     ];
@@ -1112,7 +1170,7 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
         ),
         (
             "supervisor/actor.rs".to_owned(),
-            "#[cfg(test)]\n#[path = \"x\"]\nmod helpers;\nmod real;\n".to_owned(),
+            "#[cfg(test)]\n#[allow(dead_code)]\nmod helpers;\nmod real;\n".to_owned(),
         ),
         (
             "lib.rs".to_owned(),
@@ -1131,7 +1189,7 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
             "#[cfg(test)]\nmod testing {\n    mod helpers;\n    mod more { mod deep; }\n}\nmod tests { #![cfg(test)] mod inner_file; }\nmod app { mod real_file; }\n".to_owned(),
         ),
     ];
-    let found = test_module_files(&files);
+    let found = test_module_files(&files).unwrap();
     for expected in [
         "supervisor/actor_tests.rs",
         "supervisor/actor/helpers.rs",
@@ -1154,6 +1212,73 @@ fn a_test_module_in_a_file_of_its_own_is_test_code() {
         !found.iter().any(|file| file.ends_with("/actor.rs")),
         "{found:?}"
     );
+}
+
+/// Issue #190 (review of PR #186, P3-1): a module file is test code only
+/// when each declaration of it is. A file that the app also declares is app
+/// code, and so is each module that it declares.
+#[test]
+fn a_module_file_that_the_app_also_declares_is_app_code() {
+    let files = vec![
+        (
+            "lib.rs".to_owned(),
+            "#[cfg(test)]\nmod imp;\n#[cfg(not(test))]\nmod imp;\n#[cfg(test)]\nmod only_test;\n"
+                .to_owned(),
+        ),
+        ("imp.rs".to_owned(), "mod below;\n".to_owned()),
+        // A test module file and an app module file declare the same file.
+        (
+            "hub/mod.rs".to_owned(),
+            "#[cfg(test)]\nmod support;\nmod shared;\n".to_owned(),
+        ),
+        ("hub/support.rs".to_owned(), "mod deep;\n".to_owned()),
+        ("hub/shared.rs".to_owned(), "mod deep;\n".to_owned()),
+    ];
+    let found = test_module_files(&files).unwrap();
+    for app in ["imp.rs", "imp/below.rs", "hub/shared.rs"] {
+        assert!(!found.iter().any(|file| file == app), "{app}: {found:?}");
+    }
+    assert!(found.iter().any(|file| file == "only_test.rs"), "{found:?}");
+    assert!(
+        found.iter().any(|file| file == "hub/support.rs"),
+        "{found:?}"
+    );
+    // `hub/support/deep.rs` and `hub/shared/deep.rs` are two files.
+    assert!(
+        found.iter().any(|file| file == "hub/support/deep.rs"),
+        "{found:?}"
+    );
+    assert!(
+        !found.iter().any(|file| file == "hub/shared/deep.rs"),
+        "{found:?}"
+    );
+}
+
+/// Issue #190 (review of PR #186, P3-1): the check does not follow a `path`
+/// attribute, so it refuses each one, also in a `cfg_attr`. A `path` in a
+/// string or a comment is not an attribute.
+#[test]
+fn a_path_attribute_on_a_module_is_refused() {
+    let hits = [
+        "#[cfg(test)]\n#[path = \"x.rs\"]\nmod helpers;\n",
+        "#[path=\"x\"] mod a { mod b; }\n",
+        "#[cfg_attr(test, path = \"x.rs\")]\nmod helpers;\n",
+        "#![path = \"x\"]\n",
+    ];
+    for hit in hits {
+        let files = vec![("lib.rs".to_owned(), hit.to_owned())];
+        let error = test_module_files(&files).unwrap_err();
+        assert!(error.contains("lib.rs: line "), "{hit}: {error}");
+    }
+    let misses = [
+        "// #[path = \"x\"]\nmod a;\n",
+        "const P: &str = \"#[path = x]\";\nmod a;\n",
+        "fn f(path: &str) { let path = path; }\n",
+    ];
+    for miss in misses {
+        let files = vec![("lib.rs".to_owned(), miss.to_owned())];
+        assert!(test_module_files(&files).is_ok(), "{miss}");
+    }
 }
 
 // ---------------------------------------------------------------------------

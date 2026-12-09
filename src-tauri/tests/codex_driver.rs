@@ -93,7 +93,12 @@ impl Harness {
     }
 
     fn context(&self) -> (DriverContext, mpsc::Receiver<DriverEvent>) {
-        let (events, receiver) = mpsc::channel(256);
+        self.context_with(256)
+    }
+
+    /// A context whose event channel holds `capacity` events.
+    fn context_with(&self, capacity: usize) -> (DriverContext, mpsc::Receiver<DriverEvent>) {
+        let (events, receiver) = mpsc::channel(capacity);
         let spawner: Arc<dyn ProcessSpawner> = self.manager.clone();
         let ctx = DriverContext {
             member: MemberId::new_v7(),
@@ -401,6 +406,14 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
         assert_eq!(params["model"], "fake-model-b");
         assert_eq!(config["model_reasoning_effort"], "low");
         assert_eq!(params["cwd"], cfg.cwd.to_str().unwrap());
+        // The trust of the working directory is in the thread only, so
+        // Codex writes none to the user's `config.toml` (#194).
+        let mut trust = serde_json::Map::new();
+        trust.insert(
+            cfg.cwd.to_str().unwrap().to_owned(),
+            json!({ "trust_level": "trusted" }),
+        );
+        assert_eq!(config["projects"], serde_json::Value::Object(trust));
     }
     // The bus URL is on stdin only, never in the arguments of the process.
     let pid = harness.pids()[1];
@@ -729,6 +742,104 @@ async fn prompt_in_a_running_turn_returns_turn_running_and_shutdown_ends_it() {
     ));
     assert!(platform::facts(harness.pids()[0]).is_some());
     keeper.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// Issue #200: Codex starts a turn alone, and the supervisor prompts before
+/// it has the `TurnStarted` of that turn. `prompt` returns `TurnRunning` only
+/// after that `TurnStarted` is in the channel, so the supervisor sees a turn
+/// of the CLI and keeps the driver (design 2.2, 4.2). The channel holds one
+/// event, so the forwarder holds the `TurnStarted` while the `TurnCompleted`
+/// of the first turn waits in the channel: a `prompt` that does not wait for
+/// the forwarder returns before the `TurnStarted`.
+#[tokio::test]
+async fn a_prompt_in_a_turn_that_codex_started_alone_returns_turn_running_after_its_turn_started() {
+    let harness = Harness::new(&[("FAKE_CODEX_SLOW", "2")]).await;
+    let (ctx, mut events) = harness.context_with(1);
+    let mut driver = harness.factory.create(ctx).await.unwrap();
+    driver.start(&harness.config()).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let first = input("alone");
+    let first_id = first.id.clone();
+    let first_turn = driver.prompt(first).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::TurnStarted {
+            turn_id: first_turn.clone()
+        }
+    );
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::TextDelta { .. }
+    ));
+    // The `TurnCompleted` of the first turn is in the channel. The parser
+    // made it together with the `TurnStarted` of the turn of Codex, so that
+    // turn runs in the parser now, and its `TurnStarted` waits in the queue.
+    let deadline = Instant::now() + LIMIT;
+    while events.is_empty() {
+        assert!(Instant::now() < deadline, "no TurnCompleted in time");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The supervisor reads the events while the call is pending, and at the
+    // end of the call it takes each event in the channel before the result
+    // (design 2.2).
+    let mut seen = Vec::new();
+    let result = {
+        let refused = driver.prompt(input("second"));
+        tokio::pin!(refused);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut refused => break result,
+                Some(event) = events.recv() => seen.push(event),
+            }
+        }
+    };
+    assert!(
+        matches!(result, Err(DriverError::TurnRunning)),
+        "{result:?}"
+    );
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    let Some(DriverEvent::TurnCompleted {
+        turn_id,
+        stop,
+        inputs,
+    }) = seen.first()
+    else {
+        panic!("no TurnCompleted first: {seen:?}");
+    };
+    assert_eq!(
+        (turn_id, *stop, inputs),
+        (&first_turn, StopReason::Completed, &vec![first_id])
+    );
+    let Some(DriverEvent::TurnStarted { turn_id: alone }) = seen.get(1) else {
+        panic!("no TurnStarted before TurnRunning: {seen:?}");
+    };
+    let alone = alone.clone();
+    assert_ne!(alone, first_turn);
+    // No `turn/start` went out for the refused input.
+    assert_eq!(harness.requests("turn/start").len(), 1);
+
+    // The turn of Codex ends with no input, and the driver stays usable.
+    let rest = until(&mut events, is_completed).await;
+    seen.extend(rest);
+    assert_eq!(text_of(&seen), "ALONE");
+    assert_eq!(
+        completed_of(&seen[2..]),
+        (alone, StopReason::Completed, Vec::new())
+    );
+    let (input_id, turn_id, after) = turn(&mut driver, &mut events, "plain").await;
+    assert_eq!(
+        completed_of(&after),
+        (turn_id, StopReason::Completed, vec![input_id])
+    );
+    driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }
 

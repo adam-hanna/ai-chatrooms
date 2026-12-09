@@ -559,8 +559,9 @@ struct Actor {
     /// A call of the driver was dropped: only `shutdown` is valid on it.
     poisoned: bool,
     /// The machine gets `Exited` for the poisoned driver after the step of
-    /// the result of the dropped call ([`Actor::poison_exit`]).
-    poison_exit: bool,
+    /// the result of the dropped call ([`Actor::poison_exit`]): the count of
+    /// inputs that leave the queue before it, the last one is the result.
+    poison_exit: Option<usize>,
     /// A launch issued a bus token that no revoke has ended.
     bus_issued: bool,
     /// The open session row and its vendor session, when the actor knows
@@ -668,7 +669,7 @@ pub(crate) async fn run_actor(
         bus_issued: false,
         session_row,
         poisoned: false,
-        poison_exit: false,
+        poison_exit: None,
         last_prompt: None,
         turn_logs: VecDeque::new(),
         text: None,
@@ -714,7 +715,7 @@ impl Actor {
         self.ready.push_back(Input::Begin);
         loop {
             loop {
-                let Some(input) = self.ready.pop_front() else {
+                let Some(input) = self.next_ready() else {
                     break;
                 };
                 self.step(input).await;
@@ -929,7 +930,23 @@ impl Actor {
             },
             Effect::BeginTurn { turn, input } => self.begin_turn(turn, input).await,
             Effect::EndTurn { turn, stop } => self.end_turn(turn, stop).await,
+            Effect::MarkCliTurn(turn) => match self.supervisor_store.mark_cli_turn(&turn).await {
+                Ok(()) => self.effect_ok("MarkCliTurn"),
+                Err(error) => self.effect_failed(Effect::MarkCliTurn(turn), &error),
+            },
             Effect::Transcript(item) => self.transcript(item).await,
+            Effect::MemberWarning(text) => {
+                self.flush_text().await;
+                self.flush_activity();
+                self.send_activity(
+                    None,
+                    ActivityKind::Error,
+                    Activity {
+                        text: Some(text),
+                        ..Activity::default()
+                    },
+                );
+            }
             Effect::DropDriver => self.drop_driver().await,
             Effect::ShutdownDriver => {
                 // The next startup recovers a finish that waits for its
@@ -1063,18 +1080,52 @@ impl Actor {
         }
     }
 
+    /// Each event that is in the channel when a driver call ends goes to the
+    /// machine before the result of the call (design 2.2, issue #195): an
+    /// event that the driver sent before its call returned thus comes first.
+    /// For example the `TurnStarted` of a turn that the CLI started by itself
+    /// comes before `Prompted(Err(TurnRunning))` of the input that the driver
+    /// refused because of that turn. It also runs for a call that ends at its
+    /// first poll. At most the capacity of the channel.
+    fn take_sent_events(&mut self) {
+        let Some(events) = self.events.as_mut() else {
+            return;
+        };
+        for _ in 0..EVENT_CHANNEL_CAPACITY {
+            match events.try_recv() {
+                Ok(event) => self.ready.push_back(Input::Driver(event)),
+                // Empty: nothing more. Closed: the next `recv` sees it.
+                Err(_) => break,
+            }
+        }
+    }
+
     /// The result of a driver call. A call that the actor dropped poisons
     /// the driver (design 2.2, "A dropped call"): after it the actor calls
     /// nothing on that driver but `shutdown`. The machine gets the result,
     /// and then `Exited`, so that it drops the driver and starts again or
     /// goes to `error` by its own rules.
     fn call_ended(&mut self, end: CallEnd) {
+        self.take_sent_events();
         self.ready.push_back(end.input);
         if end.dropped && self.driver.is_some() && !self.poisoned {
             tracing::warn!(member = %self.id(), "a driver call did not end in its limit; the driver is dropped");
             self.poisoned = true;
-            self.poison_exit = true;
+            // The drained events come first: the `Exited` follows the step
+            // of the result, not the step of the first event (review round 1
+            // of PR #199, P2-1).
+            self.poison_exit = Some(self.ready.len());
         }
+    }
+
+    /// The next input of the queue. It counts the inputs before the
+    /// `Exited` of a poisoned driver.
+    fn next_ready(&mut self) -> Option<Input> {
+        let input = self.ready.pop_front()?;
+        if let Some(count) = self.poison_exit.as_mut() {
+            *count = count.saturating_sub(1);
+        }
+        Some(input)
     }
 
     /// The `Exited` of a poisoned driver, for the input after the result of
@@ -1087,7 +1138,11 @@ impl Actor {
     /// the result gave: the machine then returns that batch with no counted
     /// attempt (review round 3, P2-1).
     fn poison_exit(&mut self) -> Option<Input> {
-        if !std::mem::take(&mut self.poison_exit) || !self.poisoned {
+        if self.poison_exit != Some(0) {
+            return None;
+        }
+        self.poison_exit = None;
+        if !self.poisoned {
             return None;
         }
         Some(Input::Driver(DriverEvent::Exited { code: None }))
@@ -1304,11 +1359,19 @@ impl Actor {
         &mut self.turn_logs[index]
     }
 
-    async fn begin_turn(&mut self, turn: TurnId, input: InputId) {
+    /// Writes the `turns` row. `input` is `None` for a turn that the CLI
+    /// started by itself: its trigger is `cli`, with no input text (#195).
+    async fn begin_turn(&mut self, turn: TurnId, input: Option<InputId>) {
         self.flush_text().await;
-        let (trigger, stored) = match self.last_prompt.take() {
-            Some(prompt) if prompt.input == input => (prompt.trigger, prompt.stored),
-            other => {
+        let (trigger, stored) = match (&input, self.last_prompt.take()) {
+            (None, other) => {
+                self.last_prompt = other;
+                (TurnTrigger::Cli, String::new())
+            }
+            (Some(input), Some(prompt)) if prompt.input == *input => {
+                (prompt.trigger, prompt.stored)
+            }
+            (Some(_), other) => {
                 self.last_prompt = other;
                 (TurnTrigger::Delivery, String::new())
             }
@@ -1541,7 +1604,7 @@ impl Actor {
     fn flush_activity(&mut self) {
         if let Some((turn, text, _)) = self.activity.take() {
             self.send_activity(
-                turn,
+                Some(turn),
                 ActivityKind::Text,
                 Activity {
                     text: Some(text),
@@ -1554,14 +1617,16 @@ impl Actor {
     /// Emits one activity, after the joined text that waits.
     fn emit(&mut self, turn: TurnId, kind: ActivityKind, activity: Activity) {
         self.flush_activity();
-        self.send_activity(turn, kind, activity);
+        self.send_activity(Some(turn), kind, activity);
     }
 
-    fn send_activity(&self, turn: TurnId, kind: ActivityKind, activity: Activity) {
+    /// Sends one activity. `turn` is `None` for a warning on the member with
+    /// no turn (`Effect::MemberWarning`).
+    fn send_activity(&self, turn: Option<TurnId>, kind: ActivityKind, activity: Activity) {
         self.ctx.events.emit(UiEvent::Activity(ActivityEvent {
             room_id: self.room.id.clone(),
             member_id: self.member.id.clone(),
-            turn_id: Some(turn),
+            turn_id: turn,
             kind,
             text: activity.text,
             tool: activity.tool,
@@ -1739,7 +1804,9 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::OpenSession { .. } => "OpenSession",
         Effect::BeginTurn { .. } => "BeginTurn",
         Effect::EndTurn { .. } => "EndTurn",
+        Effect::MarkCliTurn(_) => "MarkCliTurn",
         Effect::Transcript(_) => "Transcript",
+        Effect::MemberWarning(_) => "MemberWarning",
         Effect::DropDriver => "DropDriver",
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
@@ -1861,7 +1928,7 @@ mod tests {
             events: Some(events),
             pending: None,
             poisoned: false,
-            poison_exit: false,
+            poison_exit: None,
             bus_issued: false,
             session_row: None,
             last_prompt: None,
@@ -1897,6 +1964,40 @@ mod tests {
             Some(Input::Prompted(id, Err(DriverError::Exited { code: None }))) if *id == input
         ));
         assert!(fake.violations().is_empty());
+    }
+
+    /// Review round 1 of PR #199, P2-1: with events in the channel at the
+    /// time limit of a call, the `Exited` of the poisoned driver comes after
+    /// the step of the result, not after the step of the first event. This
+    /// loop is the inner loop of `run`, with no `step`.
+    #[tokio::test]
+    async fn the_poisoned_exit_follows_the_result_also_after_drained_events() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        actor.events = Some(rx);
+        for text in ["e1", "e2"] {
+            tx.try_send(DriverEvent::TextDelta { text: text.into() })
+                .unwrap();
+        }
+        actor.ready.push_back(Input::Wake);
+        actor.call_ended(CallEnd::dropped(Input::Prompted(
+            InputId::from("in-1"),
+            Err(DriverError::Timeout(Duration::from_secs(30))),
+        )));
+        let mut order = Vec::new();
+        while let Some(input) = actor.next_ready() {
+            order.push(match input {
+                Input::Driver(DriverEvent::TextDelta { text }) => text,
+                Input::Driver(DriverEvent::Exited { .. }) => "Exited".to_owned(),
+                Input::Prompted(..) => "Prompted".to_owned(),
+                Input::Wake => "Wake".to_owned(),
+                _ => "other".to_owned(),
+            });
+            if let Some(exit) = actor.poison_exit() {
+                actor.ready.push_front(exit);
+            }
+        }
+        assert_eq!(order, ["Wake", "e1", "e2", "Prompted", "Exited"]);
     }
 
     #[test]

@@ -90,8 +90,11 @@
 # code 3 before the result), pair (the turn waits) and pair2 (completes the
 # two turns, with their events mixed), stuck (`turn/started`, a delta and a
 # `turn/completed` that the driver cannot read, then the turn runs on until an
-# interrupt). Each of slow, startfirst and startlate then runs until an
-# interrupt.
+# interrupt), alone (`turn/started` and a delta; then Codex starts a turn
+# alone while the turn runs: `turn/started` of a new turn, the end of the
+# first turn and a delta of the new turn; the new turn ends `completed` after
+# FAKE_CODEX_SLOW, in the background). Each of slow, startfirst and startlate
+# then runs until an interrupt.
 
 set -u
 dir=${FAKE_CODEX_DIR:?FAKE_CODEX_DIR is not set}
@@ -551,6 +554,18 @@ turn_start() {
 		big=$(printf '%1500000s' '' | tr ' ' z)
 		delta "$thread" "$turn" "$big"
 		completed "$thread" "$turn" completed null
+		;;
+	alone)
+		started "$thread" "$turn"
+		delta "$thread" "$turn" "before "
+		alone="alone-$$-$count"
+		started "$thread" "$alone"
+		completed "$thread" "$turn" completed null
+		delta "$thread" "$alone" "ALONE"
+		(
+			/bin/sleep "$slow_seconds"
+			completed "$thread" "$alone" completed null
+		) &
 		;;
 	pair)
 		started "$thread" "$turn"

@@ -1297,14 +1297,16 @@ fn thread_params(
             "default_tools_approval_mode": "approve",
         }),
     );
+    let cwd = cwd_text(&cfg.cwd)?;
     let mut config = Map::new();
     config.insert("features.apps".into(), json!(false));
     config.insert("mcp_servers".into(), Value::Object(servers));
     if let Some(effort) = cfg.effort {
         config.insert("model_reasoning_effort".into(), json!(effort_value(effort)));
     }
+    config.insert("projects".into(), project_trust(cwd));
     let mut params = Map::new();
-    params.insert("cwd".into(), json!(cwd_text(&cfg.cwd)?));
+    params.insert("cwd".into(), json!(cwd));
     params.insert("approvalPolicy".into(), json!(approval_policy));
     params.insert("sandbox".into(), json!(sandbox));
     params.insert("developerInstructions".into(), json!(cfg.instructions));
@@ -1316,6 +1318,23 @@ fn thread_params(
     }
     params.insert("config".into(), Value::Object(config));
     Ok(params)
+}
+
+/// The trust of the working directory for the thread `config` only (#194).
+///
+/// On `thread/start` with a sandbox that can write the working directory
+/// (Full auto: `danger-full-access`), Codex writes
+/// `[projects."<git root or cwd>"] trust_level = "trusted"` to the user's
+/// `~/.codex/config.toml` when no configuration layer gives the directory a
+/// trust level. The app never writes to the settings files of a CLI (PRD 4,
+/// F6; PRD 12). A trust level for the working directory in the thread
+/// `config` stops the write, and the thread is trusted as before. The entry
+/// lives in the thread only. It overrides a trust level of the user for the
+/// same directory (`docs/drivers.md`, "Project trust (#194)").
+fn project_trust(cwd: &str) -> Value {
+    let mut projects = Map::new();
+    projects.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
+    Value::Object(projects)
 }
 
 /// `approvalPolicy` and `sandbox` of a preset (PRD 6.4; #12). M1 maps only
@@ -2285,9 +2304,32 @@ mod tests {
                         "mail": { "enabled": false },
                         "github": { "enabled": false },
                     },
+                    "projects": {
+                        "/work/repo": { "trust_level": "trusted" },
+                    },
                 },
             })
         );
+    }
+
+    #[test]
+    fn the_working_directory_is_trusted_in_the_thread_config_only() {
+        // #194: with no trust level for the directory, Codex writes one to
+        // the user's `config.toml`. The key is the whole path, one map key,
+        // also when the path has dots or quotes (not a dotted TOML path).
+        let mut cfg = config();
+        cfg.cwd = PathBuf::from("/work/a.b/\"q\" dir");
+        let thread = SessionId::from("t");
+        for params in [
+            thread_start_params(&cfg, &[]).unwrap(),
+            thread_resume_params(&cfg, &thread, &[]).unwrap(),
+        ] {
+            assert_eq!(
+                params["config"]["projects"],
+                json!({ "/work/a.b/\"q\" dir": { "trust_level": "trusted" } })
+            );
+            assert_eq!(params["cwd"], "/work/a.b/\"q\" dir");
+        }
     }
 
     #[test]

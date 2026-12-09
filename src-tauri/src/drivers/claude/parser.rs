@@ -5,10 +5,10 @@
 //! The driver (issue #66) owns one [`StreamParser`] for each process:
 //!
 //! 1. Before it writes a user message, it calls [`StreamParser::on_prompt`]
-//!    and gets the turn ID. It sends `TurnStarted` with that ID before the
-//!    events of the turn: hold the lock of the parser from `on_prompt` until
-//!    the line is written and `TurnStarted` is sent. It writes the line of
-//!    [`user_message`](super::protocol::user_message) with the input ID.
+//!    and gets the turn ID. It writes the line of
+//!    [`user_message`](super::protocol::user_message) with the input ID as
+//!    the `uuid`. The turn starts later: the parser gives its `TurnStarted`
+//!    at the `command_lifecycle` `started` line of that `uuid` (issue #201).
 //! 2. For each stdout line, it calls [`StreamParser::on_line`] and handles
 //!    each [`Parsed`] value in order.
 //! 3. When the process exits, it calls [`StreamParser::on_exit`].
@@ -372,6 +372,14 @@ pub struct InitInfo {
     pub mcp_servers: Option<Vec<McpServer>>,
 }
 
+/// A prompt that the driver wrote and whose turn did not start (issue #201).
+#[derive(Debug)]
+struct WrittenPrompt {
+    input: InputId,
+    /// The turn ID that [`StreamParser::on_prompt`] returned.
+    turn: TurnId,
+}
+
 /// The turn that runs.
 #[derive(Debug)]
 struct Turn {
@@ -399,6 +407,12 @@ pub struct StreamParser {
     compacting: bool,
     /// The problems that `on_line` did not give as `Parsed::Invalid`.
     dropped_problems: u64,
+    /// The driver wrote a slash command, and its `result` did not come yet
+    /// ([`StreamParser::on_command`]). Its `system/init` starts no turn.
+    command_pending: bool,
+    /// The prompt that the driver wrote and whose turn did not start
+    /// ([`StreamParser::written_prompt`]).
+    written: Option<WrittenPrompt>,
 }
 
 impl StreamParser {
@@ -421,22 +435,55 @@ impl StreamParser {
         &self.queued
     }
 
-    /// Starts a turn for `input` and makes its ID. Call it before the user
-    /// message is written. Returns `TurnRunning` when a turn runs: the
-    /// supervisor never causes this.
+    /// The inputs of the running turn, in order. Empty with no running turn.
+    pub fn running_inputs(&self) -> &[InputId] {
+        self.turn.as_ref().map_or(&[], |turn| &turn.inputs)
+    }
+
+    /// The input of the prompt that the driver wrote and whose turn did not
+    /// start (issue #201). The CLI can start a turn of its own between the
+    /// write and the start of the turn of the prompt: then this input waits
+    /// while that turn runs.
+    pub fn written_prompt(&self) -> Option<&InputId> {
+        self.written.as_ref().map(|written| &written.input)
+    }
+
+    /// Records a prompt for `input` and makes the ID of its turn. Call it
+    /// before the user message with the `uuid` `input` is written. The turn
+    /// does not start here (issue #201): the CLI can start a turn of its own
+    /// in the moment of the write, and only the `command_lifecycle` lines
+    /// tell the two turns apart. The turn of the prompt starts, and the
+    /// parser gives its `TurnStarted` with the returned ID:
     ///
-    /// `on_prompt` refuses in two states. Each one has an end that the CLI
+    /// - at the `command_lifecycle` `started` line of `input`, with no
+    ///   running turn (each recording: `queued`, `started`, then the
+    ///   `system/init` of the turn);
+    /// - at a `system/init` with no running turn that does not list the
+    ///   capability `msg_lifecycle_v1`: such a CLI sends no `started` line.
+    ///
+    /// A `system/init` with no running turn before the `started` line is a
+    /// turn that the CLI started by itself (recording
+    /// `turn-control/prompt-race`). The prompt then waits. When the CLI takes
+    /// the prompt into that turn (`started` while it runs, or the `uuid` in
+    /// `user_message_uuids` of its `result`), that turn lists `input` in its
+    /// `TurnCompleted`, and the turn of the returned ID never starts.
+    ///
+    /// Returns `TurnRunning` when a turn runs: the supervisor never causes
+    /// this.
+    ///
+    /// `on_prompt` refuses in three states. Each one has an end that the CLI
     /// sends and an end that the driver can always make:
     ///
     /// | State | The CLI ends it with | The driver ends it with |
     /// | --- | --- | --- |
     /// | A turn runs ([`running_turn`](Self::running_turn)) | the `result` line of the turn, also an unreadable one or a slash command reply | [`on_exit`](Self::on_exit), after it stops the process (for example at the time limit of the turn) |
     /// | A steered input waits ([`queued_inputs`](Self::queued_inputs)) | `command_lifecycle` `started` or `cancelled` of the input, `user_message_uuids` of a `result`, the next `system/init` with no running turn | [`clear_queued`](Self::clear_queued), [`on_cancelled`](Self::on_cancelled), [`on_exit`](Self::on_exit) |
+    /// | A written prompt waits ([`written_prompt`](Self::written_prompt)) | `command_lifecycle` `started` of the input (then a turn runs), `user_message_uuids` of a `result` | [`on_exit`](Self::on_exit) |
     ///
     /// Thus, after any lines and calls, at most two calls (`clear_queued`,
-    /// then `on_exit` if a turn still runs) make the next `on_prompt` succeed.
-    /// A compaction ([`is_compacting`](Self::is_compacting)) does not block a
-    /// prompt.
+    /// then `on_exit` if a turn still runs or a prompt waits) make the next
+    /// `on_prompt` succeed. A compaction
+    /// ([`is_compacting`](Self::is_compacting)) does not block a prompt.
     ///
     /// Also returns `TurnRunning` while a steered input waits
     /// ([`queued_inputs`](Self::queued_inputs) is not empty): the CLI runs that
@@ -453,10 +500,33 @@ impl StreamParser {
     /// supervisor. Do not call `clear_queued` while the CLI can still run the
     /// input: its reply then becomes text of the next turn of the parser.
     pub fn on_prompt(&mut self, input: &InputId) -> DriverResult<TurnId> {
-        if self.turn.is_some() || !self.queued.is_empty() {
+        if self.turn.is_some() || !self.queued.is_empty() || self.written.is_some() {
             return Err(DriverError::TurnRunning);
         }
-        Ok(self.start_turn(input.clone()))
+        let turn = TurnId::new_v7();
+        self.written = Some(WrittenPrompt {
+            input: input.clone(),
+            turn: turn.clone(),
+        });
+        Ok(turn)
+    }
+
+    /// A prompt whose turn starts at once: a user message with no `uuid`,
+    /// which gets no `command_lifecycle` lines (the recordings of the spikes).
+    /// The driver always writes a `uuid`, so only tests use it.
+    #[cfg(test)]
+    pub(crate) fn on_prompt_started(&mut self, input: &InputId) -> DriverResult<TurnId> {
+        if self.turn.is_some() || !self.queued.is_empty() || self.written.is_some() {
+            return Err(DriverError::TurnRunning);
+        }
+        Ok(self.start_turn(TurnId::new_v7(), input.clone()))
+    }
+
+    /// Records that the driver writes a slash command (M3: `/compact`), which
+    /// is not a turn (PRD 6.1). Its `system/init` then starts no turn, and its
+    /// `result` ends the command. M1 writes no slash command.
+    pub fn on_command(&mut self) {
+        self.command_pending = true;
     }
 
     /// Forgets the steered inputs that the CLI cancelled, for example those of
@@ -627,11 +697,30 @@ impl StreamParser {
         out
     }
 
-    fn start_turn(&mut self, input: InputId) -> TurnId {
-        let id = TurnId::new_v7();
+    fn start_turn(&mut self, id: TurnId, input: InputId) -> TurnId {
+        let id = self.start_cli_turn(id);
+        if let Some(turn) = self.turn.as_mut() {
+            turn.inputs.push(input);
+        }
+        id
+    }
+
+    /// Starts the turn of the written prompt with the ID that `on_prompt`
+    /// returned, and gives its `TurnStarted`.
+    fn start_written_turn(&mut self, out: &mut Vec<Parsed>) {
+        if let Some(written) = self.written.take() {
+            let turn_id = self.start_turn(written.turn, written.input);
+            out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+        }
+    }
+
+    /// Starts a turn with no input: a turn that the CLI started by itself.
+    /// Its `TurnCompleted` lists no input, unless the CLI takes a steered
+    /// input or the written prompt into it.
+    fn start_cli_turn(&mut self, id: TurnId) -> TurnId {
         self.turn = Some(Turn {
             id: id.clone(),
-            inputs: vec![input],
+            inputs: Vec::new(),
             tool_uses: HashSet::new(),
             context_tokens: None,
         });
@@ -645,8 +734,10 @@ impl StreamParser {
                 debug!(%error, "claude: a known line has an unknown shape");
                 let result_of_turn = what == RESULT_LINE && self.turn.is_some();
                 if what == RESULT_LINE {
-                    // Any `result` ends a compaction.
+                    // Any `result` ends a compaction, and a slash command
+                    // when no turn runs.
                     self.compacting = false;
+                    self.command_pending &= self.turn.is_some();
                 }
                 out.push(Parsed::Invalid(error));
                 if result_of_turn {
@@ -727,12 +818,29 @@ impl StreamParser {
         let first = self.session_id.is_none();
         let session_id = SessionId::from(init.session_id);
         self.session_id = Some(session_id.clone());
-        // A CLI with no `command_lifecycle` events: a steered input that waits
-        // starts the next turn.
-        if self.turn.is_none() && !self.queued.is_empty() {
-            let input = self.queued.remove(0);
-            let turn_id = self.start_turn(input);
-            out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+        // The CLI sends one init at the start of each turn. With no running
+        // turn, it starts a turn that the driver did not prompt.
+        if self.turn.is_none() {
+            if !self.queued.is_empty() {
+                // A CLI with no `command_lifecycle` events: a steered input
+                // that waits starts the next turn.
+                let input = self.queued.remove(0);
+                let turn_id = self.start_turn(TurnId::new_v7(), input);
+                out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+            } else if self.written.is_some() && !init.msg_lifecycle {
+                // A CLI with no `command_lifecycle` lines: the written prompt
+                // starts the next turn.
+                self.start_written_turn(out);
+            } else if !self.command_pending {
+                // A turn that the CLI started by itself, with no input (issue
+                // #195): Claude Code 2.1.335 starts one when a background
+                // task ends (`system/task_notification`, then this init). A
+                // written prompt waits for its `started` line: the CLI wrote
+                // this init before it started the prompt (issue #201,
+                // recording `turn-control/prompt-race`).
+                let turn_id = self.start_cli_turn(TurnId::new_v7());
+                out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
+            }
         }
         out.push(Parsed::Init(InitInfo {
             session_id,
@@ -790,6 +898,26 @@ impl StreamParser {
     fn on_lifecycle(&mut self, lifecycle: CommandLifecycle, out: &mut Vec<Parsed>) {
         let input = InputId::from(lifecycle.command_uuid);
         match lifecycle.state {
+            LifecycleState::Started
+                if self
+                    .written
+                    .as_ref()
+                    .is_some_and(|written| written.input == input) =>
+            {
+                match self.turn.as_mut() {
+                    // The CLI started its own turn before the prompt, and
+                    // takes the prompt into it at a tool boundary, as a
+                    // steered input (issue #201). The turn of the returned ID
+                    // never starts.
+                    Some(turn) => {
+                        if let Some(written) = self.written.take() {
+                            turn.inputs.push(written.input);
+                        }
+                    }
+                    // The turn of the prompt starts (issue #201).
+                    None => self.start_written_turn(out),
+                }
+            }
             LifecycleState::Started => {
                 let Some(position) = self.queued.iter().position(|queued| *queued == input) else {
                     return;
@@ -802,7 +930,7 @@ impl StreamParser {
                     // The steered input waited for the end of the last turn
                     // and now runs as a turn of its own.
                     None => {
-                        let turn_id = self.start_turn(input);
+                        let turn_id = self.start_turn(TurnId::new_v7(), input);
                         out.push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
                     }
                 }
@@ -816,6 +944,8 @@ impl StreamParser {
         // Any `result` ends a compaction.
         let compaction_open = std::mem::take(&mut self.compacting);
         if self.turn.is_none() {
+            // The reply of a slash command, or a stray result.
+            self.command_pending = false;
             debug!("claude: ignored a result with no running turn");
             return;
         }
@@ -932,6 +1062,7 @@ impl StreamParser {
         // Any `result` ends a compaction.
         let compaction_open = std::mem::take(&mut self.compacting);
         if self.turn.is_none() {
+            self.command_pending = false;
             debug!("claude: ignored a lost result with no running turn");
             return;
         }
@@ -965,8 +1096,8 @@ impl StreamParser {
     }
 
     /// Ends the running turn. `uuids` are the `user_message_uuids` of the
-    /// `result`: a steered input that the turn took also when no
-    /// `command_lifecycle` event said so.
+    /// `result`: a steered input, or the written prompt, that the turn took
+    /// also when no `command_lifecycle` event said so.
     fn finish_turn(&mut self, stop: StopReason, uuids: &[String], out: &mut Vec<Parsed>) {
         let Some(turn) = self.turn.take() else {
             return;
@@ -979,6 +1110,8 @@ impl StreamParser {
             }
             if let Some(position) = self.queued.iter().position(|queued| *queued == input) {
                 inputs.push(self.queued.remove(position));
+            } else if let Some(written) = self.written.take_if(|written| written.input == input) {
+                inputs.push(written.input);
             }
         }
         out.push(Parsed::Event(DriverEvent::TurnCompleted {
@@ -1379,10 +1512,14 @@ mod tests {
 
     /// One line that the spike wrote to stdin.
     enum Input {
-        /// A user message. A slash command starts no turn.
+        /// A user message. A slash command starts no turn. A message with a
+        /// `uuid` gets `command_lifecycle` lines: its turn starts at its
+        /// `started` line (issue #201). A message with no `uuid` starts its
+        /// turn at the write.
         User {
             id: InputId,
             slash: bool,
+            uuid: bool,
         },
         Control {
             request_id: String,
@@ -1396,6 +1533,7 @@ mod tests {
             vec![Input::User {
                 id: InputId::from("input-1"),
                 slash: text.starts_with('/'),
+                uuid: false,
             }]
         };
         let path = [dir.join("stdin.jsonl"), dir.join("stdin.txt")]
@@ -1426,6 +1564,7 @@ mod tests {
                     slash: value["message"]["content"]
                         .as_str()
                         .is_some_and(|text| text.starts_with('/')),
+                    uuid: value["uuid"].is_string(),
                 },
                 Some("control_request") => Input::Control {
                     request_id: value["request_id"].as_str().unwrap().to_owned(),
@@ -1455,11 +1594,22 @@ mod tests {
 
         /// What the driver does when it writes the line to stdin.
         fn write(&mut self, input: &Input) {
-            if let Input::User { id, slash: false } = input {
+            if let Input::User { slash: true, .. } = input {
+                self.parser.on_command();
+            }
+            if let Input::User {
+                id,
+                slash: false,
+                uuid,
+            } = input
+            {
                 if self.parser.running_turn().is_some() {
                     self.parser.on_steer(id).unwrap();
+                } else if *uuid {
+                    // The parser gives `TurnStarted` at the `started` line.
+                    self.parser.on_prompt(id).unwrap();
                 } else {
-                    let turn_id = self.parser.on_prompt(id).unwrap();
+                    let turn_id = self.parser.on_prompt_started(id).unwrap();
                     self.out
                         .push(Parsed::Event(DriverEvent::TurnStarted { turn_id }));
                 }
@@ -1661,7 +1811,7 @@ mod tests {
     /// A parser with one running turn for the input `in-1`.
     fn running() -> (StreamParser, TurnId) {
         let mut parser = StreamParser::new();
-        let turn = parser.on_prompt(&InputId::from("in-1")).unwrap();
+        let turn = parser.on_prompt_started(&InputId::from("in-1")).unwrap();
         (parser, turn)
     }
 
@@ -1756,7 +1906,15 @@ mod tests {
                             turn_id, inputs, ..
                         }) => {
                             assert_eq!(open.take().as_ref(), Some(turn_id), "{}", dir.display());
-                            assert!(!inputs.is_empty(), "{}", dir.display());
+                            // Only a turn that the CLI started by itself has
+                            // no input (issues #195, #201).
+                            assert!(
+                                !inputs.is_empty()
+                                    || dir.ends_with("turn-control/cli-turn")
+                                    || dir.ends_with("turn-control/prompt-race"),
+                                "{}",
+                                dir.display()
+                            );
                         }
                         Parsed::Event(
                             DriverEvent::TextDelta { .. } | DriverEvent::ToolCall { .. },
@@ -2065,6 +2223,254 @@ mod tests {
                 "usage context=7617 window=None in=7617 out=19",
                 "end t2 completed [cff11ad8-c047-46fc-a40b-75759f413570]",
             ],
+        );
+    }
+
+    /// Issue #195: when a background task ends, Claude Code 2.1.335 starts a
+    /// turn by itself (`system/task_notification`, then `system/init` ...
+    /// `result`). The parser starts a turn with no input at that init, with
+    /// its events, and ends it with no input.
+    #[test]
+    fn a_turn_that_the_cli_starts_by_itself_is_a_turn_with_no_input() {
+        let parsed = replay("turn-control/cli-turn");
+        assert_eq!(
+            render(&parsed),
+            [
+                "start t1",
+                "init first",
+                "call toolu_fixture01 Bash",
+                "result toolu_fixture01 ok",
+                "text \"started\"",
+                "usage context=41101 window=None in=81914 out=109",
+                "end t1 completed [00000000-0000-4000-8000-000000000001]",
+                "start t2",
+                "init",
+                "text \"The background `sleep 8` finished with exit code 0.\"",
+                "usage context=41507 window=None in=41507 out=20",
+                "end t2 completed []",
+            ]
+        );
+    }
+
+    /// Issue #201, recording `turn-control/prompt-race`: the driver writes a
+    /// prompt in the moment when the CLI starts a turn by itself. The CLI
+    /// sends `queued` for the prompt, then the init of its own turn, its
+    /// `result` with no `user_message_uuids`, then `started` of the prompt
+    /// and the turn of the prompt. The parser gives the turn of the CLI with
+    /// no input, and then the turn of the prompt with the ID that
+    /// `on_prompt` returned.
+    #[test]
+    fn a_turn_of_the_cli_at_a_prompt_comes_first_and_the_prompt_waits() {
+        let dir = fixture("turn-control/prompt-race");
+        let inputs = stdin_inputs(&dir);
+        let mut replay = Replay::new(read_lines(&dir.join("stdout.jsonl")));
+        let mut returned = None;
+        for entry in json_lines(&dir.join("timeline.jsonl")) {
+            let index = usize::try_from(entry["line"].as_u64().unwrap() - 1).unwrap();
+            match entry["dir"].as_str().unwrap() {
+                "in" if index == 1 => {
+                    let Input::User { id, .. } = &inputs[index] else {
+                        panic!("stdin line 2 is a user message");
+                    };
+                    assert!(replay.parser.running_turn().is_none());
+                    returned = Some(replay.parser.on_prompt(id).unwrap());
+                }
+                "in" => replay.write(&inputs[index]),
+                _ => replay.read(index),
+            }
+        }
+        let parsed = replay.finish();
+        assert_eq!(
+            render(&parsed),
+            [
+                "start t1",
+                "init first",
+                "call toolu_fixture01 Bash",
+                "result toolu_fixture01 ok",
+                "text \"started\"",
+                "usage context=41115 window=None in=81928 out=113",
+                "end t1 completed [00000000-0000-4000-8000-000000000001]",
+                "start t2",
+                "init",
+                "text \"The background `sleep 6` finished with exit code 0.\"",
+                "usage context=41537 window=None in=41537 out=20",
+                "end t2 completed []",
+                "start t3",
+                "init",
+                "text \"second\"",
+                "usage context=41590 window=None in=41590 out=3",
+                "end t3 completed [00000000-0000-4000-8000-000000000036]",
+            ]
+        );
+        // The turn of the prompt has the ID that `on_prompt` returned.
+        let last_start = events(&parsed)
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                DriverEvent::TurnStarted { turn_id } => Some(turn_id),
+                _ => None,
+            });
+        assert_eq!(last_start, returned);
+    }
+
+    /// Issue #201: the other orders of a written prompt and a turn of the
+    /// CLI, made from the lines of `turn-control/prompt-race`.
+    ///
+    /// - The CLI takes the prompt into its own turn at a tool boundary:
+    ///   `started` comes while that turn runs, with no new init. That turn
+    ///   lists the input, and the turn of the returned ID never starts.
+    /// - The same with no `started` line: the `uuid` in
+    ///   `user_message_uuids` of the `result` tells it.
+    /// - A CLI with no `msg_lifecycle_v1` capability: the next init with no
+    ///   running turn starts the turn of the prompt, as before #201.
+    /// - The probe of the review round 2 of PR #199: the whole turn of the
+    ///   CLI, then `started` and the turn of the prompt.
+    #[test]
+    fn a_written_prompt_starts_only_at_its_started_line() {
+        let lines = json_lines(&fixture("turn-control/prompt-race").join("stdout.jsonl"));
+        let wire = "00000000-0000-4000-8000-000000000036";
+        let find = |pick: &dyn Fn(&Value) -> bool, from: usize| -> usize {
+            from + lines[from..].iter().position(pick).unwrap()
+        };
+        let task = find(&|line| line["subtype"] == "task_updated", 0);
+        let cli_init = find(&|line| line["subtype"] == "init", task);
+        let cli_result = find(&|line| line["type"] == "result", cli_init);
+        let started = find(&|line| line["state"] == "started", cli_result);
+        let prompt_result = find(&|line| line["type"] == "result", started);
+        let run = |lines: &[Value]| -> (Vec<String>, Option<TurnId>, StreamParser) {
+            let mut parser = StreamParser::new();
+            let returned = parser.on_prompt(&InputId::from(wire)).unwrap();
+            let mut out = Vec::new();
+            for line in lines {
+                out.extend(parser.on_line(&line.to_string()));
+            }
+            let last_start = events(&out)
+                .into_iter()
+                .rev()
+                .find_map(|event| match event {
+                    DriverEvent::TurnStarted { turn_id } => Some(turn_id),
+                    _ => None,
+                });
+            (
+                render(&out),
+                last_start.filter(|id| *id == returned),
+                parser,
+            )
+        };
+        let ends = |rendered: &[String]| -> Vec<String> {
+            rendered
+                .iter()
+                .filter(|line| line.starts_with("start") || line.starts_with("end"))
+                .cloned()
+                .collect()
+        };
+
+        // The recorded order, from the end of the task.
+        let (rendered, returned, parser) = run(&lines[task..]);
+        assert_eq!(
+            ends(&rendered),
+            [
+                "start t1",
+                "end t1 completed []",
+                "start t2",
+                &format!("end t2 completed [{wire}]")
+            ]
+        );
+        assert!(
+            returned.is_some(),
+            "the turn of the prompt has the returned ID"
+        );
+        assert!(parser.written_prompt().is_none());
+
+        // Taken into the turn of the CLI: `started` before its `result`, and
+        // the `result` lists the prompt.
+        let mut joined: Vec<Value> = lines[task..cli_result].to_vec();
+        joined.push(lines[started].clone());
+        let mut result = lines[cli_result].clone();
+        result["user_message_uuids"] = json!([wire]);
+        joined.push(result.clone());
+        let (rendered, returned, parser) = run(&joined);
+        assert_eq!(
+            ends(&rendered),
+            ["start t1", &format!("end t1 completed [{wire}]")]
+        );
+        assert!(
+            returned.is_none(),
+            "the turn of the returned ID never starts"
+        );
+        assert!(parser.written_prompt().is_none());
+        assert!(parser.running_turn().is_none());
+
+        // The same with no `started` line.
+        let mut joined: Vec<Value> = lines[task..cli_result].to_vec();
+        joined.push(result);
+        let (rendered, _, parser) = run(&joined);
+        assert_eq!(
+            ends(&rendered),
+            ["start t1", &format!("end t1 completed [{wire}]")]
+        );
+        assert!(parser.written_prompt().is_none());
+
+        // A turn of the CLI that does not take the prompt keeps it waiting,
+        // and blocks the next prompt.
+        let (rendered, _, mut parser) = run(&lines[task..=cli_result]);
+        assert_eq!(ends(&rendered), ["start t1", "end t1 completed []"]);
+        assert_eq!(parser.written_prompt(), Some(&InputId::from(wire)));
+        assert!(matches!(
+            parser.on_prompt(&InputId::from("other")),
+            Err(DriverError::TurnRunning)
+        ));
+        parser.on_exit(None);
+        assert!(parser.written_prompt().is_none());
+
+        // A CLI with no `msg_lifecycle_v1`: the init starts the prompt.
+        let mut old: Vec<Value> = lines[cli_init..=prompt_result]
+            .iter()
+            .filter(|line| line["type"] != "command_lifecycle")
+            .cloned()
+            .collect();
+        for line in &mut old {
+            if line["subtype"] == "init" {
+                line.as_object_mut().unwrap().remove("capabilities");
+            }
+        }
+        let (rendered, _, _) = run(&old);
+        assert_eq!(
+            ends(&rendered),
+            [
+                "start t1",
+                &format!("end t1 completed [{wire}]"),
+                "start t2",
+                "end t2 completed []",
+            ],
+            "with no lifecycle lines the parser cannot tell the two turns apart"
+        );
+    }
+
+    /// A slash command of the driver (M3: `/compact`) is not a turn: its init
+    /// starts no turn. Its `result` ends the command, and a later init with
+    /// no running turn is a turn that the CLI started by itself (#195).
+    #[test]
+    fn a_slash_command_starts_no_turn_and_its_result_ends_it() {
+        let init = json!({"type": "system", "subtype": "init", "session_id": "s"});
+        let mut parser = StreamParser::new();
+        parser.on_command();
+        let mut out = feed(&mut parser, init.clone());
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "result", "subtype": "success", "is_error": false,
+                "num_turns": 0, "local_command": {}, "session_id": "s"}),
+        ));
+        assert!(parser.running_turn().is_none());
+        out.extend(feed(&mut parser, init));
+        assert!(parser.running_turn().is_some());
+        assert_eq!(
+            render(&out),
+            [
+                "init first route-signal-bad",
+                "start t1",
+                "init route-signal-bad"
+            ]
         );
     }
 
@@ -2784,7 +3190,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((decided, lost), (16, 2));
+        assert_eq!((decided, lost), (21, 2));
     }
 
     /// Only a `result` line has a top-level `terminal_reason` in the
@@ -3159,7 +3565,7 @@ mod tests {
         // it, also after the prompt.
         let mut parser = StreamParser::new();
         feed(&mut parser, status(Some("compacting"), None));
-        parser.on_prompt(&InputId::from("in-1")).unwrap();
+        parser.on_prompt_started(&InputId::from("in-1")).unwrap();
         assert!(parser.is_compacting());
         assert_eq!(feed(&mut parser, text_delta("SUMMARY")), [Parsed::Ignore]);
         feed(&mut parser, status(None, Some("success")));
@@ -3173,7 +3579,7 @@ mod tests {
         feed(&mut parser, status(Some("compacting"), None));
         parser.on_exit(None);
         assert!(!parser.is_compacting());
-        parser.on_prompt(&InputId::from("in-2")).unwrap();
+        parser.on_prompt_started(&InputId::from("in-2")).unwrap();
         assert_eq!(render(&feed(&mut parser, text_delta("c"))), ["text \"c\""]);
     }
 
@@ -3210,7 +3616,7 @@ mod tests {
             ]
         );
         assert!(!parser.is_compacting());
-        parser.on_prompt(&InputId::from("in-2")).unwrap();
+        parser.on_prompt_started(&InputId::from("in-2")).unwrap();
         assert_eq!(render(&feed(&mut parser, text_delta("x"))), ["text \"x\""]);
 
         // A failed turn: two errors, the compaction one first.
@@ -3274,7 +3680,7 @@ mod tests {
         assert!(parser.running_turn().is_none());
         assert_eq!(parser.queued_inputs(), [InputId::from("b")]);
         assert!(matches!(
-            parser.on_prompt(&InputId::from("c")),
+            parser.on_prompt_started(&InputId::from("c")),
             Err(DriverError::TurnRunning)
         ));
         // The waiting input starts its own turn, which ends normally.
@@ -3291,7 +3697,7 @@ mod tests {
             render(&out),
             ["start t1", "text \"for b\"", "end t1 completed [b]"]
         );
-        parser.on_prompt(&InputId::from("c")).unwrap();
+        parser.on_prompt_started(&InputId::from("c")).unwrap();
 
         // `clear_queued` returns the waiting inputs in order, and empties the
         // queue (review of PR #124, P3-4).
@@ -3308,7 +3714,7 @@ mod tests {
         );
         assert!(parser.queued_inputs().is_empty());
         assert!(parser.clear_queued().is_empty());
-        parser.on_prompt(&InputId::from("q3")).unwrap();
+        parser.on_prompt_started(&InputId::from("q3")).unwrap();
 
         // An input that the CLI cancelled no longer blocks a prompt.
         let (mut parser, _) = running();
@@ -3319,7 +3725,7 @@ mod tests {
         );
         parser.on_cancelled(&[InputId::from("d")]);
         assert!(parser.queued_inputs().is_empty());
-        parser.on_prompt(&InputId::from("e")).unwrap();
+        parser.on_prompt_started(&InputId::from("e")).unwrap();
     }
 
     #[test]
@@ -3419,7 +3825,9 @@ mod tests {
                 "apiKeySource": source, "served_by_anthropic": served,
                 "mcp_servers": [{"name": "room", "status": "connected", "source": "dynamic"}]})
         };
-        let mut parser = StreamParser::new();
+        // In a running turn: an init with no running turn starts a turn that
+        // the CLI started by itself (issue #195).
+        let (mut parser, _) = running();
         let parsed = feed(&mut parser, init("none", true));
         assert_eq!(
             parsed,
@@ -3455,10 +3863,10 @@ mod tests {
             parser.on_steer(&InputId::from("s")),
             Err(DriverError::Protocol(_))
         ));
-        let turn = parser.on_prompt(&InputId::from("a")).unwrap();
+        let turn = parser.on_prompt_started(&InputId::from("a")).unwrap();
         assert_eq!(parser.running_turn(), Some(&turn));
         assert!(matches!(
-            parser.on_prompt(&InputId::from("b")),
+            parser.on_prompt_started(&InputId::from("b")),
             Err(DriverError::TurnRunning)
         ));
         parser.on_steer(&InputId::from("b")).unwrap();
@@ -3472,7 +3880,7 @@ mod tests {
         assert!(parser.queued_inputs().is_empty());
         assert!(parser.session_id().is_none());
         // Each turn gets a new ID.
-        let next = parser.on_prompt(&InputId::from("c")).unwrap();
+        let next = parser.on_prompt_started(&InputId::from("c")).unwrap();
         assert_ne!(next, turn);
     }
 
@@ -3495,7 +3903,8 @@ mod tests {
             &mut parser,
             result_line(json!({"user_message_uuids": ["in-3"]})),
         ));
-        // No input waits: a `system/init` starts no turn.
+        // No input waits: a `system/init` starts a turn that the CLI
+        // started by itself, with no input (issue #195).
         out.extend(feed(&mut parser, init));
         assert_eq!(
             render(&out),
@@ -3504,6 +3913,7 @@ mod tests {
                 "start t2",
                 "init first route-signal-bad",
                 "end t2 completed [in-3]",
+                "start t3",
                 "init route-signal-bad",
             ]
         );
@@ -3667,7 +4077,7 @@ mod tests {
         for line in &lines {
             parser.on_line(line);
         }
-        parser.on_prompt(&InputId::from("in")).unwrap();
+        parser.on_prompt_started(&InputId::from("in")).unwrap();
         for line in &lines {
             parser.on_line(line);
         }
@@ -3820,11 +4230,17 @@ mod tests {
 
         /// #109: after any lines and calls, the driver always has a way to the
         /// next prompt: at most two calls (`clear_queued`, then `on_exit` if a
-        /// turn runs). A turn also ends with no call, at its `result` line.
-        /// After the prompt and `end_compaction`, text is text.
+        /// turn runs or a written prompt waits). A turn also ends with no
+        /// call, at its `result` line, and a written prompt starts at its
+        /// `started` line (#201). After the prompt, its `started` line and
+        /// `end_compaction`, text is text.
         #[test]
         fn a_prompt_is_always_reachable(steps in proptest::collection::vec(step(), 0..40)) {
             let new = InputId::from("new");
+            let started = |input: &InputId| {
+                json!({"type": "command_lifecycle", "command_uuid": input.as_str(),
+                    "state": "started"}).to_string()
+            };
 
             // With driver calls only.
             let mut parser = run_steps(&steps);
@@ -3832,19 +4248,29 @@ mod tests {
             if parser.on_prompt(&new).is_err() {
                 parser.clear_queued();
                 calls += 1;
-                if parser.running_turn().is_some() {
+                if parser.running_turn().is_some() || parser.written_prompt().is_some() {
                     parser.on_exit(None);
                     calls += 1;
                 }
                 prop_assert!(parser.on_prompt(&new).is_ok());
             }
             prop_assert!(calls <= 2);
+            prop_assert_eq!(parser.written_prompt(), Some(&new));
+            let begin = parser.on_line(&started(&new));
+            prop_assert_eq!(render(&begin), ["start t1"]);
+            prop_assert_eq!(parser.running_inputs(), std::slice::from_ref(&new));
             parser.end_compaction();
             let text = parser.on_line(&text_delta("visible").to_string());
             prop_assert_eq!(render(&text), ["text \"visible\""]);
 
-            // With no exit: the `result` line of the CLI ends a running turn.
+            // With no exit: the `started` line of the CLI starts a written
+            // prompt (or takes it into the running turn), and the `result`
+            // line ends a running turn.
             let mut parser = run_steps(&steps);
+            if let Some(input) = parser.written_prompt().cloned() {
+                parser.on_line(&started(&input));
+                prop_assert!(parser.written_prompt().is_none());
+            }
             if parser.running_turn().is_some() {
                 parser.on_line(&result_line(json!({})).to_string());
                 prop_assert!(parser.running_turn().is_none());
