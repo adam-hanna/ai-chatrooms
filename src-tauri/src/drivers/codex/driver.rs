@@ -9,12 +9,15 @@
 //! 2. `model/list`: the model and the effort must be in the list (PRD 6.3).
 //! 3. `config/read {cwd}`: the names of the configured MCP servers (#9). The
 //!    driver reads only the names, and never logs the result.
-//! 4. `thread/start` or `thread/resume` with the full settings of the codec:
+//! 4. Before `thread/resume`: `thread/unsubscribe` until Codex has not
+//!    loaded the thread (#205). A thread that is still loaded in the shared
+//!    process keeps its old `config` at a resume.
+//! 5. `thread/start` or `thread/resume` with the full settings of the codec:
 //!    the bus entry, `{"enabled": false}` for each name, `"features.apps":
 //!    false`, the card, the approval policy and the sandbox (`docs/drivers.md`,
 //!    "Send again on each start and resume"). The thread must use the model
 //!    provider `openai` (#32).
-//! 5. `mcpServerStatus/list {threadId}`: only the bus started, and it is
+//! 6. `mcpServerStatus/list {threadId}`: only the bus started, and it is
 //!    connected (#9).
 //!
 //! M1 implements `capabilities`, `list_models`, `start`, `resume`, `prompt`
@@ -30,7 +33,7 @@ use super::factory::LOGIN_COMMAND;
 use super::protocol::{
     self, McpCheckFailure, McpStartupState, McpStatusPages, RouteProblem, RpcError, method,
 };
-use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey};
+use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL};
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
     ModelInfo, SessionSummary, StartCheck, TurnInput,
@@ -47,6 +50,16 @@ const SUBSCRIPTION_PROVIDER: &str = "openai";
 /// The error text of `thread/resume` for an unknown thread, or for a thread
 /// with no turn (#8).
 const NO_ROLLOUT: &str = "no rollout found for thread id";
+
+/// The error text of `thread/resume` for a thread that unloads (#205). The
+/// driver unloads the thread again and sends the resume again.
+const THREAD_CLOSING: &str = "is closing; retry thread/resume";
+
+/// The most resumes that get [`THREAD_CLOSING`] before the driver stops.
+const MAX_CLOSING_RETRIES: usize = 3;
+
+/// The error text of `thread/unsubscribe` for a thread ID that is not valid.
+const INVALID_THREAD_ID: &str = "invalid thread id";
 
 /// The error text of `thread/start` when the bus did not start (#9).
 const BUS_FAILED: &str = "required MCP servers failed to initialize";
@@ -401,7 +414,7 @@ fn check_model(cfg: &LaunchConfig, models: &[ModelInfo]) -> DriverResult<()> {
     Ok(())
 }
 
-/// Steps 3 to 5 of the module documentation. Returns the thread ID.
+/// Steps 3 to 6 of the module documentation. Returns the thread ID.
 async fn open_checked_thread(
     server: &AppServer,
     key: MemberKey,
@@ -432,7 +445,8 @@ async fn open_checked_thread(
 
 /// `config/read`, then `thread/start` or `thread/resume` with each name
 /// disabled. When a server was removed between the two requests, the start
-/// fails: the driver reads the names again one time (#9).
+/// fails: the driver reads the names again one time (#9). Before a resume,
+/// the thread must not be loaded (#205).
 async fn open_thread(
     server: &AppServer,
     key: MemberKey,
@@ -441,6 +455,10 @@ async fn open_thread(
     options: &CodexOptions,
 ) -> DriverResult<Value> {
     let mut retried = false;
+    let mut closing_retries = 0;
+    if let Some(id) = resume {
+        unload_thread(server, id, options).await?;
+    }
     loop {
         let names = {
             // The full configuration of the user: read the names only, and
@@ -476,9 +494,42 @@ async fn open_thread(
                 );
                 retried = true;
             }
+            Err(error)
+                if closing_retries < MAX_CLOSING_RETRIES
+                    && error.message.contains(THREAD_CLOSING) =>
+            {
+                // Codex unloads the thread now. Its last step comes after
+                // `thread/closed` and the answer `notLoaded`: pause, then
+                // wait until the thread is not loaded.
+                tracing::debug!("a Codex thread unloads; the driver resumes it again");
+                closing_retries += 1;
+                if let Some(id) = resume {
+                    server.close_thread(key);
+                    tokio::time::sleep(UNLOAD_POLL).await;
+                    unload_thread(server, id, options).await?;
+                }
+            }
             Err(error) => return Err(open_error(method, error, resume)),
         }
     }
+}
+
+/// [`AppServer::unload_thread`] in the request limit (#205).
+async fn unload_thread(
+    server: &AppServer,
+    thread: &SessionId,
+    options: &CodexOptions,
+) -> DriverResult<()> {
+    server
+        .unload_thread(thread, options.request_timeout)
+        .await?
+        .map_err(|error| {
+            if error.message.contains(INVALID_THREAD_ID) {
+                DriverError::UnknownSession(thread.to_string())
+            } else {
+                DriverError::Protocol(format!("{} failed: {error}", method::THREAD_UNSUBSCRIBE))
+            }
+        })
 }
 
 /// The error of a failed `thread/start` or `thread/resume`. The codec removed

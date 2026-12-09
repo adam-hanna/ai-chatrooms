@@ -2466,6 +2466,12 @@ Summary for #19:
 - A rate limit. The spike hit none: `usedPercent` stayed 0.
 - Old CLI builds, and CLI 0.163.0, which vibe-code tested.
 
+#### A failed turn with no error text (#206)
+
+The live tests of #76 (PR #193) saw Codex turns that ended `turn/completed` with `status: "failed"`, `error: null`, and no `error` notification before it: one turn of `codex_3_mcp_isolation`, after an `ok` bus call. The driver then sent only `TurnCompleted { Failed }`, and the UI showed no reason. The driver now also sends `Error { kind: Other, message: "Codex ended the turn as failed and gave no error text", recoverable: false }` before the end of such a turn. A failed turn that had an `error` notification or a `turn.error` gets no second error.
+
+In the same run of #76, `live_room` (Claude `impl`, Codex `reviewer`) had three Codex turns that failed in 94, 484 and 571 ms with no usage after the kill and relaunch of the core, and their error texts were not recorded. On 2026-12-09 `live_room` ran again with the error recording and the fix of #205 (PR #208): it passed (11 turns, no failed delivery). The failure did not occur again, so its cause is not known. Because the reviewer is the only Codex member in that scenario, the relaunch gives it a new process, and the loaded-thread bug of #205 cannot be shown to be the cause.
+
 ### Permissions (#12)
 
 Tested on 3 December 2026 with codex-cli 0.158.0 on macOS, on the subscription login (ChatGPT plan). The spike binary is `spikes/codex/src/bin/spike-codex-12.rs` (`spike-codex-12`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/codex-12-*` (not in git). Scrubbed recordings are in `spikes/fixtures/codex-0.158.0/approval-*/` and `exec-sandbox-blocked/`. The spike spent 30 real turns, all with `gpt-6-luna` and the effort `low`.
@@ -3021,6 +3027,31 @@ The control (no trust in `config`) was not run again, because it writes to the u
 - Not tested: a working directory that is a subdirectory of the git root. The lookup code says that the working directory entry is found first.
 - Not tested: CLI versions other than 0.158.0. The source on `main` of 2026-12-08 has the same code.
 - M3 must decide the trust for the other presets. Edit in worktree (`workspace-write`) also causes the write. Ask (`read-only`) does not. The driver now sends the trust for each preset; M1 maps only Full auto.
+
+### Loaded threads (#205)
+
+The live test `codex_6_resume_of_a_loaded_thread` of #76 (PR #193) found that `thread/resume` of a thread that the process still has loaded keeps the old `config`. Two Codex members shared one process. The first member shut down and resumed its thread with a new bus URL (a new member token). `thread/resume` took 20 s (the driver waited the request limit for a bus start status that never came), and the next bus `send` failed: Codex still used the old URL with the revoked token. So a restart of one Codex member, while other Codex members keep the process, gave a member with no bus.
+
+**The protocol, from the schema (`codex app-server generate-json-schema`) and the source of 0.158.0** (`codex-rs/app-server/src/request_processors/thread_lifecycle.rs`, `thread_processor.rs`, `tests/suite/v2/thread_unsubscribe.rs`):
+
+- `thread/unsubscribe {threadId}` ends the subscription of the connection to the thread. The result is `{"status": "notLoaded" | "notSubscribed" | "unsubscribed"}`. `notLoaded`: the process has not loaded the thread. `notSubscribed`: the thread is loaded, but the connection is not subscribed (for example, it unloads now).
+- A thread with no subscription and no active turn unloads after `thread_unload_delay_secs` (a root key of `config.toml`; default 60; "zero unloads immediately"; read at the start of the server). Codex then sends `thread/closed {threadId}` and `thread/status/changed` with `notLoaded`. A thread with a running turn stays loaded until the turn ends.
+- While a thread unloads, `thread/resume` fails with `thread <id> is closing; retry thread/resume after the thread is closed`.
+- An ID that is not a thread ID gives the error `invalid thread id: ...`.
+- No request changes the MCP servers or the developer instructions of a loaded thread. `thread/settings/update` has no `config` and no `developerInstructions` (its members: `approvalPolicy`, `approvalsReviewer`, `collaborationMode`, `cwd`, `disabledPluginIds`, `effort`, `model`, `multiAgentMode`, `permissions`, `personality`, `sandboxPolicy`, `serviceTier`, `summary`).
+
+**The fix.** The shared process starts as `codex app-server -c thread_unload_delay_secs=0`. A driver that leaves sends `thread/unsubscribe` for its thread (`shutdown`, a drop, a failed start). Before each `thread/resume`, the driver sends `thread/unsubscribe` until the result is `notLoaded`, at most the request limit. The resume thus always loads the thread with the full `config` of the request.
+
+Two facts of 0.158.0 that the fix depends on. Check them again for each new Codex version:
+
+- **The order of the requests of one thread.** Codex runs `turn/start`, `turn/interrupt`, `thread/unsubscribe` and `thread/resume` of one thread in the order of the requests, and answers each one before it starts the next one (`serialization: thread_id` in `app-server-protocol/src/protocol/common.rs`, `request_serialization_queues` in `message_processor.rs`). So the result of a late `turn/start` comes before the `notLoaded` answer of a later `thread/unsubscribe`, and the driver interrupts that turn before the resume. With another order, the driver could forget a late turn that still runs, with no error.
+- **The key `thread_unload_delay_secs`.** The driver checks no flag of `codex app-server` (`help_args` is empty). If a later Codex ignores the key, the delay is 60 s again, and each resume of a loaded thread on a shared process fails with `Timeout` after the request limit (20 s). That failure is safe (no resume with the old `config`), but the member does not start until the thread unloads. `docs/design.md`, section 2.2, has the rules for the orphan turns and the late `turn/start` requests of the thread.
+
+**Live test** (2026-12-09, codex-cli 0.158.0, ChatGPT login, `gpt-5.6-luna`, effort low): `codex_6_resume_of_a_loaded_thread` with this fix. 2 turns.
+
+- `thread/resume` on the same process took 30 ms (before: 20 s). Codex sent the start statuses `room=starting` and `room=ready`.
+- The bus `send` after the resume worked with the new token (before: it failed).
+- The agent did not know the new instructions. This is not a part of this bug. #9 (section "Bus attach, MCP isolation and protocol card") found the same on a resume on a new process: the thread history keeps the card of `thread/start`, and a new `developerInstructions` on `thread/resume` has an effect only after the next compaction. The driver sends the card on each resume, as before.
 
 ## Gemini CLI (ACP)
 

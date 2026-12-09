@@ -1904,14 +1904,19 @@ async fn a_turn_that_starts_before_its_result_reaches_the_supervisor_in_order() 
 
 /// Round 4, P2-1, order G: after a prompt `Timeout`, the supervisor drops
 /// the driver, and a new driver resumes the same thread on the same process
-/// (the Retry path). The late turn starts while the new driver holds the
-/// thread: it is interrupted, and none of its events reach the new driver.
+/// (the Retry path). Since #205 the new driver first unloads the thread
+/// (`thread/unsubscribe`). As in Codex, the thread stays loaded while the
+/// late turn runs, and with no subscription the client does not see its
+/// `turn/started`: the unload interrupts the orphan turn again at each check
+/// until it ends and the thread unloads. Only then does the resume go out,
+/// and none of the events of the late turn reach the new driver.
 #[tokio::test]
 async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
-    // The fake answers `slowresume` after 2 s, and starts its turn after the
-    // next `thread/resume` result. The limit of each request is 1.5 s, so
-    // the requests of the new driver that wait behind the late result end
-    // in time.
+    // The fake answers `slowresume` after 2 s. The interrupt at the late
+    // result fails (the turn did not start, #10). The turn starts after the
+    // first `thread/unsubscribe` of the thread, so only the interrupt at a
+    // later check of the unload can end it. The limit of each request is 1.5 s, so the requests of the new
+    // driver that wait behind the late result end in time.
     let short = CodexOptions {
         request_timeout: Duration::from_millis(1500),
         ..options()
@@ -1930,14 +1935,35 @@ async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
         next(&mut events).await,
         DriverEvent::SessionReady { .. }
     ));
+    // The late turn got `turn/interrupt` (the second one: the first one
+    // failed), and the thread unloaded, before the resume.
+    let interrupted = harness.interrupted();
+    assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+    let lines = harness.stdin();
+    let late_interrupts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line["method"] == "turn/interrupt" && line["params"]["turnId"] == interrupted[0]
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert!(late_interrupts.len() >= 2, "{late_interrupts:?}");
+    let resume = lines
+        .iter()
+        .rposition(|line| line["method"] == "thread/resume")
+        .unwrap();
+    let unload = lines
+        .iter()
+        .rposition(|line| line["method"] == "thread/unsubscribe")
+        .unwrap();
+    assert!(late_interrupts[1] < unload && unload < resume);
     // The first prompt at once after the resume works (the Retry path of
-    // the review of PR #157): it waits for the late guard of the thread. The
-    // interrupt at the late result fails (the turn did not start, #10); the
-    // one at its `turn/started` ends it.
+    // the review of PR #157): the unload ended the late guard of the
+    // thread.
     let next_input = input("hello");
     let prompt_input = next_input.id.clone();
     let turn_id = driver.prompt(next_input).await.unwrap();
-    harness.wait_interrupted(1).await;
     let got = until(&mut events, is_completed).await;
     let starts: Vec<&TurnId> = got
         .iter()
@@ -2296,4 +2322,217 @@ fn no_source_line_writes_the_codex_configuration() {
         }
     }
     assert!(files > 10);
+}
+
+/// The member token of a restarted member (#205). It differs from [`TOKEN`].
+const NEW_TOKEN: &str = "beefcafe0123456789abcdef0123456789abcdef0123456789abcdef00d00d00";
+
+/// The settings of a restarted member: a new bus URL and a new protocol card.
+fn new_config(harness: &Harness) -> LaunchConfig {
+    LaunchConfig {
+        instructions: "the NEW protocol card of the room".into(),
+        bus_url: BusUrl::new(format!("http://127.0.0.1:1/mcp/{NEW_TOKEN}")),
+        ..harness.config()
+    }
+}
+
+/// The `threadId` of each `thread/unsubscribe` that the fake read.
+fn unsubscribed(harness: &Harness) -> Vec<String> {
+    harness
+        .requests("thread/unsubscribe")
+        .iter()
+        .filter_map(|line| line["params"]["threadId"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The threads that the fake resumed while they were loaded (with the old
+/// `config`, as Codex 0.158.0).
+fn loaded_resumes(harness: &Harness) -> Vec<String> {
+    std::fs::read_to_string(harness.dir.path().join("loaded-resumes"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A member restarts while another member keeps the shared process (#205).
+/// The old driver unsubscribes its thread at its shutdown, the new driver
+/// makes sure that the thread is not loaded, and the resume loads it with
+/// the new bus URL and the new protocol card. The resume does not wait for a
+/// bus start status that never comes.
+#[tokio::test]
+async fn a_resume_on_the_same_process_loads_the_thread_with_the_new_settings() {
+    let harness = Harness::new(&[]).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (mut old, mut old_events, thread) = started(&harness).await;
+    let (_, _, got) = turn(&mut old, &mut old_events, "plain one").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    old.shutdown().await.unwrap();
+    drop(old);
+    // The shutdown unsubscribed the thread.
+    let deadline = Instant::now() + LIMIT;
+    while !unsubscribed(&harness).contains(&thread.to_string()) {
+        assert!(Instant::now() < deadline, "{:?}", harness.methods());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (mut driver, mut events) = harness.driver().await;
+    let begin = Instant::now();
+    driver.resume(&new_config(&harness), &thread).await.unwrap();
+    // Without the unload, the resume waits `request_timeout` (10 s) for a bus
+    // start status.
+    assert!(
+        begin.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        begin.elapsed()
+    );
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert!(loaded_resumes(&harness).is_empty());
+    let resumes = harness.requests("thread/resume");
+    let resume = resumes.last().unwrap().to_string();
+    assert!(resume.contains(NEW_TOKEN));
+    assert!(resume.contains("the NEW protocol card of the room"));
+    // The process runs with no unload delay.
+    let args = std::fs::read_to_string(harness.dir.path().join("args")).unwrap();
+    assert_eq!(args.trim(), "app-server -c thread_unload_delay_secs=0");
+    assert_eq!(harness.pids().len(), 1);
+    let (_, _, got) = turn(&mut driver, &mut events, "plain two").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// A dropped driver (no `shutdown`) also unsubscribes its thread (#205).
+#[tokio::test]
+async fn a_dropped_driver_unsubscribes_its_thread() {
+    let harness = Harness::new(&[]).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (old, _old_events, thread) = started(&harness).await;
+    drop(old);
+    let deadline = Instant::now() + LIMIT;
+    while !unsubscribed(&harness).contains(&thread.to_string()) {
+        assert!(Instant::now() < deadline, "{:?}", harness.methods());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    keeper.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// A resume of a thread that unloads later than the answer of
+/// `thread/unsubscribe` waits until Codex has not loaded the thread (#205).
+#[tokio::test]
+async fn a_resume_waits_until_the_thread_is_not_loaded() {
+    let harness = Harness::new(&[("FAKE_CODEX_UNLOAD", "late")]).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (old, _old_events, thread) = started(&harness).await;
+    // A replay of a restart in one step: the drop and the resume follow at
+    // once.
+    drop(old);
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&new_config(&harness), &thread).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert!(loaded_resumes(&harness).is_empty());
+    // `unsubscribed`, `notSubscribed` and `thread/closed`, then `notLoaded`.
+    assert_eq!(unsubscribed(&harness).len(), 3, "{:?}", harness.methods());
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// A `thread/resume` that fails with "is closing" (the thread unloads at the
+/// time of the resume) is sent again after the unload (#205).
+#[tokio::test]
+async fn a_resume_of_a_thread_that_closes_is_sent_again() {
+    let harness = Harness::new(&[("FAKE_CODEX_UNLOAD", "closing")]).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (mut old, _old_events, thread) = started(&harness).await;
+    old.shutdown().await.unwrap();
+    drop(old);
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&new_config(&harness), &thread).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert_eq!(harness.requests("thread/resume").len(), 2);
+    assert!(loaded_resumes(&harness).is_empty());
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// With no `thread/unsubscribe` in Codex, a resume fails: it never resumes a
+/// thread that can be loaded with the old settings (#205).
+#[tokio::test]
+async fn a_resume_fails_when_the_thread_cannot_be_unloaded() {
+    let harness = Harness::new(&[("FAKE_CODEX_UNLOAD", "unknown")]).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (mut old, _old_events, thread) = started(&harness).await;
+    old.shutdown().await.unwrap();
+    drop(old);
+    let (mut driver, _events) = harness.driver().await;
+    let error = driver
+        .resume(&new_config(&harness), &thread)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriverError::Protocol(text) if text.contains("thread/unsubscribe")),
+        "{error:?}"
+    );
+    assert!(harness.requests("thread/resume").is_empty());
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// P3-4 of the review of PR #208: a member restarts while the other member
+/// of the process runs a turn. The unload and the resume act on the thread
+/// of the restarted member only: the turn of the other member runs on, gets
+/// no `turn/interrupt`, and its events reach its driver.
+#[tokio::test]
+async fn a_restart_leaves_the_running_turn_of_the_other_member_alone() {
+    let harness = Harness::new(&[]).await;
+    let (mut keeper, mut keeper_events, _) = started(&harness).await;
+    let keeper_turn = keeper.prompt(input("hang")).await.unwrap();
+    assert_eq!(
+        next(&mut keeper_events).await,
+        DriverEvent::TurnStarted {
+            turn_id: keeper_turn.clone()
+        }
+    );
+    let (mut old, _old_events, thread) = started(&harness).await;
+    old.shutdown().await.unwrap();
+    drop(old);
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&new_config(&harness), &thread).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert!(harness.interrupted().is_empty());
+    assert!(loaded_resumes(&harness).is_empty());
+    let (_, _, got) = turn(&mut driver, &mut events, "plain after").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    // The turn of the keeper still runs, and its text reached the keeper.
+    let text = until(&mut keeper_events, |event| {
+        matches!(event, DriverEvent::TextDelta { .. })
+    })
+    .await;
+    assert_eq!(text_of(&text), "working");
+    assert!(harness.interrupted().is_empty());
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
 }

@@ -32,6 +32,9 @@ pub(crate) const LOGIN_COMMAND: &str = "codex login";
 /// `docs/drivers.md`, "Variables to remove", the rows for Codex.
 const ROUTE_VARIABLES: &[&str] = &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"];
 
+/// The arguments of the shared process (#205).
+const UNLOAD_ARGS: &[&str] = &["app-server", "-c", "thread_unload_delay_secs=0"];
+
 /// Makes the factory of the Codex driver. `state.rs` calls it.
 pub fn new_factory() -> Arc<dyn DriverFactory> {
     new_factory_with(CodexOptions::default())
@@ -46,7 +49,8 @@ pub fn new_factory_with(options: CodexOptions) -> Arc<CodexFactory> {
             executable_name: "codex",
             version_args: &["--version"],
             // No flag check: the check for Codex is the `initialize` reply
-            // (PRD 13). The driver passes no flag but `app-server`.
+            // (PRD 13). The driver passes no flag but `app-server` and one
+            // `-c` setting (#205).
             help_args: &[],
             required_flags: &[],
             undeclared_flags: &[],
@@ -105,7 +109,10 @@ impl CodexFactory {
                         program: ctx.executable.clone(),
                         // The bus URL never goes in the arguments: it goes on
                         // stdin, in the `config` of each thread (PRD 12).
-                        args: vec!["app-server".into()],
+                        // Codex unloads a thread with no subscription as soon
+                        // as it is idle, so that a resume loads the new
+                        // `config` (#205). The default is 60 s.
+                        args: UNLOAD_ARGS.iter().map(|arg| (*arg).into()).collect(),
                         env: Arc::clone(&ctx.env),
                         extra_env: Vec::new(),
                         cwd: process_dir(&ctx.scratch_dir),

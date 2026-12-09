@@ -68,6 +68,25 @@
 #                        Default: 0 (the end comes at once).
 #   FAKE_CODEX_SLOW      The seconds before the late answers of `slow`,
 #                        `startfirst` and `startlate`. Default: 3.
+#   FAKE_CODEX_UNLOAD    `thread/unsubscribe` of a loaded thread (#205):
+#                        now (default): the result `unsubscribed`, then
+#                        `thread/closed`, as Codex with
+#                        `thread_unload_delay_secs = 0` and an idle thread;
+#                        late: the first one gives `unsubscribed` and the
+#                        thread stays loaded, the second one gives
+#                        `notSubscribed` and then `thread/closed`; closing:
+#                        as now, and the first `thread/resume` after an
+#                        unload fails with `is closing`; unknown: the fake
+#                        does not know the method.
+#
+# The fake keeps the loaded threads. `thread/start` and `thread/resume` load a
+# thread, and `thread/unsubscribe` unloads it. As in Codex, a thread with a
+# turn that runs (or an accepted `slowresume` turn that did not start) stays
+# loaded: the unsubscribe answers `unsubscribed`, then `notSubscribed`, and
+# the thread unloads (`thread/closed`) when its last turn ends. The fake sends
+# no notification of a thread with no subscription. A `thread/resume` of a loaded
+# thread keeps the old `config`, as Codex 0.158.0 does (#205): the fake writes
+# the thread ID to `loaded-resumes` and sends no start status.
 #
 # Each `thread/start` and `thread/resume` writes the bus URL to stderr, plain
 # and in the JSON form, as a Codex log line can.
@@ -84,8 +103,10 @@
 # (`turn/started` and a delta at once, the result after FAKE_CODEX_SLOW),
 # startlate (after FAKE_CODEX_SLOW, `turn/started` and a delta, then the
 # result), slowresume (the result after FAKE_CODEX_SLOW; `turn/started` and a
-# delta come after the next `thread/resume` result, and the turn runs until an
-# interrupt), startdone (`turn/started` and a delta, then the result, a delta and
+# delta come after the next `thread/unsubscribe` of its thread (with no
+# subscription, the client does not see them) or after the next
+# `thread/resume` result; an interrupt before the start fails, as in Codex
+# (#10); the turn runs until an interrupt), startdone (`turn/started` and a delta, then the result, a delta and
 # the end), startexit (`turn/started` and a delta, then the fake exits with
 # code 3 before the result), pair (the turn waits) and pair2 (completes the
 # two turns, with their events mixed), stuck (`turn/started`, a delta and a
@@ -135,6 +156,7 @@ app-server) ;;
 esac
 
 printf '%s\n' "$$" >>"$dir/pids"
+printf '%s\n' "$*" >>"$dir/args"
 
 account=${FAKE_CODEX_ACCOUNT:-chatgpt}
 servers=${FAKE_CODEX_SERVERS-mail github}
@@ -146,6 +168,15 @@ slow_seconds=${FAKE_CODEX_SLOW:-3}
 silent_once=${FAKE_CODEX_SILENT_ONCE:-}
 steer=${FAKE_CODEX_STEER:-}
 interrupt_delay=${FAKE_CODEX_INTERRUPT_DELAY:-0}
+unload=${FAKE_CODEX_UNLOAD:-now}
+# The loaded threads with no subscription, as words.
+unsubscribed=
+# The loaded threads, as words.
+loaded=
+# A thread that unloads in the mode late.
+closing=
+# The mode closing: the next `thread/resume` fails.
+closing_resume=
 ending=
 count=0
 ghost_done=
@@ -231,7 +262,101 @@ server_statuses() {
 }
 
 thread_status() {
+	is_unsubscribed "$1" && return 0
 	send "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"$1\",\"status\":{\"type\":\"$2\"}},\"emittedAtMs\":1}"
+}
+
+is_loaded() {
+	case " $loaded " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# The words of the list $1 without the word $2.
+without() {
+	new=
+	for word in $1; do
+		if [ "$word" != "$2" ]; then
+			new="$new $word"
+		fi
+	done
+	printf '%s' "$new"
+}
+
+unload() {
+	loaded=$(without "$loaded" "$1")
+	unsubscribed=$(without "$unsubscribed" "$1")
+}
+
+is_unsubscribed() {
+	case " $unsubscribed " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# A turn of the thread $1 runs, or an accepted turn of it did not start.
+busy() {
+	case " $running " in
+	*" $1="*) return 0 ;;
+	esac
+	for entry in $ending; do
+		if [ "${entry%%=*}" = "$1" ] && [ ! -e "$dir/ended-${entry#*=}" ]; then
+			return 0
+		fi
+	done
+	[ "$resume_thread" = "$1" ]
+}
+
+closed() {
+	send "{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"$1\"},\"emittedAtMs\":1}"
+	thread_status "$1" notLoaded
+}
+
+# The thread $1 has no subscription and no turn: it unloads.
+maybe_unload() {
+	if is_unsubscribed "$1" && ! busy "$1"; then
+		unload "$1"
+		closed "$1"
+	fi
+}
+
+thread_unsubscribe() {
+	thread=$(field "$line" threadId)
+	if [ "$unload" = unknown ]; then
+		send "{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}"
+		return
+	fi
+	if ! is_loaded "$thread"; then
+		send "{\"id\":$id,\"result\":{\"status\":\"notLoaded\"}}"
+		return
+	fi
+	if busy "$thread"; then
+		status=notSubscribed
+		if ! is_unsubscribed "$thread"; then
+			unsubscribed="$unsubscribed $thread"
+			status=unsubscribed
+		fi
+		send "{\"id\":$id,\"result\":{\"status\":\"$status\"}}"
+		return
+	fi
+	if [ "$unload" = late ] && [ "$closing" != "$thread" ]; then
+		closing=$thread
+		send "{\"id\":$id,\"result\":{\"status\":\"unsubscribed\"}}"
+		return
+	fi
+	status=unsubscribed
+	if [ "$closing" = "$thread" ]; then
+		status=notSubscribed
+		closing=
+	fi
+	unload "$thread"
+	send "{\"id\":$id,\"result\":{\"status\":\"$status\"}}"
+	closed "$thread"
+	if [ "$unload" = closing ]; then
+		closing_resume=1
+	fi
 }
 
 thread_open() {
@@ -249,6 +374,19 @@ thread_open() {
 		esac
 		if [ -n "${FAKE_CODEX_RESUME_OTHER:-}" ]; then
 			thread="other-$thread"
+		fi
+		# A resume subscribes the connection again.
+		unsubscribed=$(without "$unsubscribed" "$thread")
+		if [ -n "$closing_resume" ]; then
+			closing_resume=
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"thread $thread is closing; retry thread/resume after the thread is closed\"}}"
+			return
+		fi
+		if is_loaded "$thread"; then
+			# Codex keeps the old config: no start status.
+			printf '%s\n' "$thread" >>"$dir/loaded-resumes"
+			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+			return
 		fi
 		send '{"method":"deprecationNotice","params":{"summary":"full history in the thread/resume result is deprecated"},"emittedAtMs":1}'
 		if [ "$mcp" = exitonstart ]; then
@@ -284,6 +422,7 @@ thread_open() {
 		fi
 		;;
 	esac
+	loaded="$loaded $thread"
 	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
@@ -338,24 +477,31 @@ mcp_list() {
 
 started() {
 	thread_status "$1" active
+	is_unsubscribed "$1" && return 0
 	send "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"inProgress\",\"error\":null}},\"emittedAtMs\":1}"
 }
 
 delta() {
+	is_unsubscribed "$1" && return 0
 	send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$2\",\"itemId\":\"msg-$2\",\"delta\":\"$3\"},\"emittedAtMs\":1}"
 }
 
 usage() {
+	is_unsubscribed "$1" && return 0
 	send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$2\",\"tokenUsage\":{\"total\":{\"totalTokens\":2000,\"inputTokens\":1800,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1500,\"inputTokens\":1400,\"cachedInputTokens\":0,\"outputTokens\":100,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
 }
 
 error_note() {
+	is_unsubscribed "$1" && return 0
 	send "{\"method\":\"error\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$2\",\"willRetry\":$3,\"error\":{\"message\":\"$4\",\"codexErrorInfo\":$5,\"additionalDetails\":null}},\"emittedAtMs\":1}"
 }
 
 completed() {
 	thread_status "$1" idle
-	send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"$3\",\"error\":$4}},\"emittedAtMs\":1}"
+	if ! is_unsubscribed "$1"; then
+		send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$1\",\"turn\":{\"id\":\"$2\",\"items\":[],\"status\":\"$3\",\"error\":$4}},\"emittedAtMs\":1}"
+	fi
+	maybe_unload "$1"
 }
 
 plain_turn() {
@@ -633,10 +779,22 @@ while IFS= read -r line; do
 	mcpServerStatus/list) mcp_list ;;
 	turn/start) turn_start ;;
 	turn/interrupt) turn_interrupt ;;
+	thread/unsubscribe) thread_unsubscribe ;;
 	"") ;;
 	*)
 		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"unknown method\"}}"
 		;;
 	esac
+	# The accepted `slowresume` turn starts after the first
+	# `thread/unsubscribe` of its thread, so the client sees no
+	# `turn/started`.
+	if [ "$method" = thread/unsubscribe ] && [ -n "$resume_turn" ] &&
+		[ "$(field "$line" threadId)" = "$resume_thread" ]; then
+		started "$resume_thread" "$resume_turn"
+		delta "$resume_thread" "$resume_turn" "LATE"
+		keep_running "$resume_thread" "$resume_turn"
+		resume_thread=
+		resume_turn=
+	fi
 done
 exit 0
