@@ -448,10 +448,10 @@ async fn claude_6_recordings() {
     println!("LIVE claude: lines of the background turn: {kinds:?}");
     let kinds: Vec<String> = raw()[at_result..].iter().map(|l| kind(l)).collect();
     println!("LIVE claude: lines after its result (35 s): {kinds:?}");
-    // A turn that the CLI starts by itself also counts. On 2.1.335 the CLI
-    // starts one when the background task ends, and the driver gives no
-    // event for it (recorded in `docs/drivers.md`).
-    let unseen = kinds
+    // On 2.1.335 the CLI starts a turn by itself when the background task
+    // ends. Since issue #195 the driver reports it: `TurnStarted`, its
+    // events, and `TurnCompleted` with no input. Each turn counts.
+    let results = kinds
         .iter()
         .filter(|kind| kind.starts_with("result/"))
         .count();
@@ -459,11 +459,17 @@ async fn claude_6_recordings() {
         .iter()
         .filter(|event| matches!(event, DriverEvent::TurnStarted { .. }))
         .count();
-    for _ in seen..unseen {
+    for _ in seen..results {
         rig.count_turn();
     }
-    if stop_of(&later).is_none() && seen > 0 {
-        let _ = until(&mut events, TURN_LIMIT, is_turn_end).await;
+    if seen > 0 && stop_of(&later).is_none() {
+        later.extend(until(&mut events, TURN_LIMIT, is_turn_end).await);
+    }
+    assert_eq!(seen, results, "a TurnStarted for each turn of the CLI");
+    for event in &later {
+        if let DriverEvent::TurnCompleted { inputs, .. } = event {
+            assert!(inputs.is_empty(), "a turn of the CLI lists no input");
+        }
     }
     driver.shutdown().await.unwrap();
     rig.finish("claude_6_recordings").await;

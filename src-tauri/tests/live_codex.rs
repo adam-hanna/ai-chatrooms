@@ -10,11 +10,9 @@
 //! that model (for example the cheapest one). Each test uses the effort
 //! `low` when the model has it.
 //!
-//! Warning: on codex-cli 0.158.0 the first test changed the user's
-//! `~/.codex/config.toml` at `thread/start` with the Full auto preset
-//! (`docs/drivers.md`, "Live tests (#76)"). The settings check of each test
-//! then fails. Do not run these tests again until the driver prevents the
-//! change.
+//! Before issue #194, `thread/start` with the Full auto preset changed the
+//! user's `~/.codex/config.toml` (`docs/drivers.md`, "Live tests (#76)"). The
+//! settings check of each test catches it if it comes back.
 
 mod live_common;
 

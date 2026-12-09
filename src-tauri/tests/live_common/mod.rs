@@ -838,8 +838,24 @@ impl Drop for Rig {
     /// A failed test stops each child that is left, so that no process of
     /// the test outlives it.
     fn drop(&mut self) {
+        self.note_processes();
         if !self.manager.live_children().is_empty() {
             self.manager.stop_all_blocking(Duration::from_secs(3));
+        }
+        // A driver that a failed test dropped can leave its process to a
+        // stop task that never runs, because the runtime of the test ends.
+        // The runtime then waits for the process for ever (seen in the run of
+        // 2026-12-09). Kill each process of the test that is still alive: the
+        // identity check makes sure that it is the same process.
+        let seen = self
+            .seen
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default();
+        for identity in &seen {
+            if platform::check(identity) == IdentityCheck::Same {
+                platform::signal(identity, Signal::Kill);
+            }
         }
     }
 }

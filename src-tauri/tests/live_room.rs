@@ -25,10 +25,10 @@ use ai_chatrooms::commands::{
 };
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::{claude, codex};
-use ai_chatrooms::events::EventSink;
+use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
-    DeliveryState, Effort, MemberId, MemberState, MessageDraft, MessageKind, MessageView, NewAgent,
-    NewRoom, ProviderId, RoomId, TurnState,
+    ActivityKind, DeliveryState, Effort, MemberId, MemberState, MessageDraft, MessageKind,
+    MessageView, NewAgent, NewRoom, ProviderId, RoomId, TurnState,
 };
 use ai_chatrooms::process::platform;
 use ai_chatrooms::process::{ProcessIdentity, ProcessManager};
@@ -150,14 +150,15 @@ fn log_lines(log: &[MessageView], names: &BTreeMap<MemberId, String>) -> Vec<Str
 /// The room is at rest: each agent is idle with nothing pending, no delivery
 /// is open, and no turn runs. A member in `error` or a `failed` delivery
 /// fails the test at once.
-async fn at_rest(core: &Core, room: &RoomId) -> bool {
+async fn at_rest(core: &Core, room: &RoomId, sink: &Sink) -> bool {
     let snapshot = get_room_with(core, room.clone()).await.unwrap();
     for member in &snapshot.members {
         assert!(
             member.state != MemberState::Error,
-            "{} is in error: {:?}",
+            "{} is in error: {:?}; errors: {:?}",
             member.name,
-            member.error.as_ref().map(|error| error.kind)
+            member.error.as_ref().map(|error| error.kind),
+            error_texts(sink)
         );
     }
     if !snapshot.members.iter().all(|member| {
@@ -170,8 +171,9 @@ async fn at_rest(core: &Core, room: &RoomId) -> bool {
         for delivery in core.store().deliveries(room, message.seq).await.unwrap() {
             assert!(
                 delivery.state != DeliveryState::Failed,
-                "the delivery of #{} failed",
-                message.seq
+                "the delivery of #{} failed; errors: {:?}",
+                message.seq,
+                error_texts(sink)
             );
             if delivery.state != DeliveryState::Done {
                 return false;
@@ -190,6 +192,25 @@ async fn at_rest(core: &Core, room: &RoomId) -> bool {
         }
     }
     true
+}
+
+/// The texts of the `Error` activity events, cut to 300 characters, with
+/// each bus token replaced. They tell why a turn failed.
+fn error_texts(sink: &Sink) -> Vec<String> {
+    sink.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::Activity(activity) if activity.kind == ActivityKind::Error => activity.text,
+            _ => None,
+        })
+        .map(|text| {
+            let text: String = text.chars().take(300).collect();
+            match text.find("/mcp/") {
+                Some(at) => format!("{}/mcp/<token>", &text[..at]),
+                None => text,
+            }
+        })
+        .collect()
 }
 
 /// The delivery of `seq` to `member` is `in_turn`, and the member has a
@@ -276,7 +297,7 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
             break;
         }
         // A member in error fails the test at once.
-        let _ = at_rest(&core, &room).await;
+        let _ = at_rest(&core, &room, &sink).await;
         assert!(
             Instant::now() < deadline,
             "no turn of the first review in {KILL_LIMIT:?}; log {:?}",
@@ -333,7 +354,8 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
                     || (m.from == reviewer_id && m.to == [impl_id.clone()])
             })
             .count();
-        if between >= 6 && at_rest(&core, &room).await {
+        let rest = at_rest(&core, &room, &sink).await;
+        if between >= 6 && rest {
             break;
         }
         assert!(
@@ -345,7 +367,7 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
     }
     // Wait a short time for a late message, then read the end state.
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(at_rest(&core, &room).await);
+    assert!(at_rest(&core, &room, &sink).await);
     let log = messages(&core, &room).await;
     println!("LIVE room: final log {:?}", log_lines(&log, &names));
 
