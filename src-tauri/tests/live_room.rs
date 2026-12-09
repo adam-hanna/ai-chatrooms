@@ -84,6 +84,8 @@ fn agent(name: &str, provider: &str, prompt: &str) -> NewAgent {
         model,
         effort: Some(Effort::Low),
         prompt: prompt.to_owned(),
+        is_moderator: false,
+        worktree: false,
     }
 }
 
@@ -257,6 +259,8 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
             agent(IMPL, claude::factory::PROVIDER_ID, IMPL_PROMPT),
             agent(REVIEWER, REVIEWER_PROVIDER, REVIEWER_PROMPT),
         ],
+        base_branch: None,
+        settings: Default::default(),
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();

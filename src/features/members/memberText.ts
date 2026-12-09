@@ -168,6 +168,8 @@ export function errorHint(kind: MemberErrorKind): string {
       return "The CLI did not pass the start check. Update the CLI, then click Retry.";
     case "process_exited":
       return "The process of the agent stopped. Click Retry to start it again.";
+    case "worktree_failed":
+      return "The app could not make the git worktree of the agent. Correct the repository, then click Retry.";
     case "other":
       return "Click Retry to try again.";
     default:

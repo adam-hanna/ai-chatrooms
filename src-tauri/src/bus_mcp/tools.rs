@@ -510,6 +510,15 @@ pub(super) mod testing {
                 state: RoomState::Running,
                 next_seq: 1,
                 created_at: 1_700_000_000_000,
+                base_branch: None,
+                settings: Default::default(),
+                pause_reason: None,
+                quiet: false,
+                read_seq: 0,
+                turns_used: 0,
+                roster_rev: 0,
+                brief_rev: 0,
+                close_proposal: None,
             };
             let human = member(&room, "human", MemberKind::Human);
             let implementer = member(&room, "impl", MemberKind::Agent);
@@ -605,6 +614,10 @@ pub(super) mod testing {
             }),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 
@@ -879,7 +892,7 @@ mod tests {
             "unknown member \"reviwer\"; members are: impl, reviewer, human",
             "the body is empty",
             "the body has 40112 bytes; the limit is 32768. Put the content in a file and send the path",
-            "only the human can send to all; name the members",
+            "only the human and the moderator can send to all; name the members",
             "reply_to 99 is not a message of this room",
             "invalid arguments: the body has the control character U+001B at byte 0; remove it",
             system_text.as_str(),

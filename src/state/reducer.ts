@@ -339,6 +339,9 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
     case "core://resync":
       // The controller reads each snapshot again. The event itself changes no state.
       return state;
+    case "room://event":
+      // M2 wave 0 (#213): the timeline of room events comes in a later issue.
+      return state;
   }
 }
 

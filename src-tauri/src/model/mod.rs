@@ -1,19 +1,25 @@
 //! Shared types: IDs, enums, rows and the payload types of the UI boundary
-//! (`docs/design.md`, sections 2.1 and 8.1).
+//! (`docs/design.md`, sections 2.1 and 8.1; `docs/design-m2.md`, section 3).
 //!
 //! This module holds data and no logic. It imports nothing from the crate, so
 //! that each other module can import it. It knows nothing about SQL, Tauri or a
 //! provider.
 
 mod enums;
+mod events;
 mod ids;
 mod rows;
+mod settings;
 mod view;
+mod worktree;
 
 pub use enums::*;
+pub use events::*;
 pub use ids::*;
 pub use rows::*;
+pub use settings::*;
 pub use view::*;
+pub use worktree::*;
 
 /// The largest body of a message, in bytes (PRD 7.1).
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
@@ -35,3 +41,15 @@ pub const HUMAN_MEMBER_NAME: &str = "human";
 
 /// The reserved name that means each agent of the room (PRD 9).
 pub const ALL_MEMBERS: &str = "all";
+
+/// The longest note of a route and the longest reason of a dismiss, in
+/// characters (`docs/design-m2.md`, section 5.4).
+pub const MAX_NOTE_CHARS: usize = 280;
+
+/// The most active agents of one room (`docs/design-m2.md`, section 10).
+pub const MAX_ROOM_AGENTS: usize = 12;
+
+/// The default and the range of `CatchUp.count` for `LastMessages`
+/// (`docs/design-m2.md`, section 5.7).
+pub const DEFAULT_CATCH_UP_COUNT: u32 = 20;
+pub const MAX_CATCH_UP_COUNT: u32 = 50;

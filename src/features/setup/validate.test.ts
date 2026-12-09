@@ -3,6 +3,7 @@
 import { describe, expect, test } from "vitest";
 import modelSource from "../../../src-tauri/src/model/mod.rs?raw";
 import { provider } from "../../state/testing";
+import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import {
   type AgentDraft,
   ALL_MEMBERS,
@@ -118,9 +119,22 @@ describe("validate", () => {
           model: "m1",
           effort: "high",
           prompt: "",
+          isModerator: false,
+          worktree: false,
         },
-        { name: "rev", role: "", provider: "a", model: null, effort: null, prompt: "Review." },
+        {
+          name: "rev",
+          role: "",
+          provider: "a",
+          model: null,
+          effort: null,
+          prompt: "Review.",
+          isModerator: false,
+          worktree: false,
+        },
       ],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
     });
   });
 

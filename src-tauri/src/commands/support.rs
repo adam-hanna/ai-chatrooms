@@ -174,7 +174,7 @@ mod tests {
         );
         assert_eq!(
             store_error("test", StoreError::NotImplemented).kind,
-            ErrorKind::Unavailable
+            ErrorKind::Internal
         );
     }
 

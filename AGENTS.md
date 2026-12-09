@@ -11,18 +11,19 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 ## Current state
 
-The application scaffold exists (issue #49). It has no product behaviour yet:
+Milestones M0 and M1 (PRD 13) are complete. The core runs a room of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools `send`, `members` and `read_log`, process cleanup, and the React UI of one room. Milestone M2 is in progress.
 
-- `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below. `hub/`, `supervisor/`, `drivers/`, `bus_mcp/` and `worktree.rs` are empty and say what goes in them.
-- `store/` opens SQLite in WAL mode in the data directory (see "Data directory" below) and runs the migrations in `src-tauri/migrations/` at start. It has one write connection and a read-only pool. The first migration creates only `app_meta`. The PRD 10 schema comes in `0002_m1_core.sql` (`docs/design.md`, section 3.1).
-- `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`. A panic in the startup task makes the startup fail. It does not leave the UI waiting.
-- One command (`app_info`) and one event (`core://ready`) show the pattern. The UI listens first, then calls the command, because an event sent before the UI listens is lost.
+- `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below.
+- `store/` opens SQLite in WAL mode in the data directory (see "Data directory" below) and runs the migrations in `src-tauri/migrations/` at start. It has one write connection and a read-only pool.
+- `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`.
 - `src/` is the React UI. `src/core/` has the typed wrappers for commands and events. The UI calls the core only through them.
 - `src/bindings/` holds the TypeScript types that `ts-rs` generates from the Rust types. Do not edit them. `pnpm bindings` writes them, and CI fails when the committed files differ from the Rust types.
 
-Milestone M0 (PRD 13) is complete. The PRD holds the results of each spike. Milestone M1 is next.
+The engineering design for M1 is `docs/design.md`. It fixes the module map, the shared types, the driver trait, the store API, the actor layout and the UI boundary.
 
-The engineering design for M1 is `docs/design.md`. It fixes the module map, the shared types, the driver trait, the store API, the actor layout and the UI boundary. Read it before you write M1 code. Its code blocks are the contract between the M1 issues: change a contract only together with that document, in the same PR. Each M1 issue lists the files that it owns. Do not edit a file that your issue does not own.
+The engineering design for M2 is `docs/design-m2.md`. It changes the M1 contracts that its section 13 lists, and its section 15 holds the decisions of the owner. Read it before you write M2 code. The M2 contracts (types, migration, stubs and hand-off points) are in the code since issue #213. A stub returns a `NotImplemented` error until the issue that owns its file builds it.
+
+The code blocks of each design are the contract between the issues of its milestone: change a contract only together with that document, in the same PR. Each issue lists the files that it owns. Do not edit a file that your issue does not own.
 
 The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
 
@@ -137,7 +138,7 @@ src-tauri/src/
   model/        shared types
   cli_env/      login-shell probe, CLI discovery, provider status
   process/      start and stop of child processes, watchdog, startup sweep
-  worktree.rs
+  worktree/     git worktrees of the agents (M2)
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
   state.rs      startup, recovery, shutdown
@@ -175,7 +176,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - A stop of a turn also cancels each steered message that has not started (PRD 6.1).
 - The app keeps each "Always allow" rule itself. The app never writes to the settings files of the user or of a CLI (PRD 4, F6, PRD 12).
 - Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
-- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). Interim rule for M1 only: M1 has no approvals tray, so each agent runs on Full auto and the UI shows the warning badge (PRD 13, M1).
+- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). Interim rule for M1 and M2: they have no approvals tray, so each agent runs on Full auto and the UI shows the warning badge. M3 adds the tray (PRD 13, M1; `docs/design-m2.md`, decision 1).
 - The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
 - Database changes are migrations from day one. Do not edit or rename a migration after it is merged into `develop`. Add a new one ("Parallel work" above).
 

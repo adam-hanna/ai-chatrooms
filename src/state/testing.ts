@@ -7,6 +7,7 @@ import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { CoreEvent } from "../core/events";
+import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 
 export const ROOM_ID = "room-1";
 
@@ -19,6 +20,14 @@ export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
     state: "running",
     lastSeq: 0,
     createdAt: 1,
+    baseBranch: null,
+    settings: DEFAULT_ROOM_SETTINGS,
+    pauseReason: null,
+    quiet: false,
+    needsRouting: 0,
+    readSeq: 0,
+    closeProposal: null,
+    hasModerator: false,
     ...change,
   };
 }
@@ -40,6 +49,12 @@ export function member(id: string, change: Partial<MemberView> = {}): MemberView
     route: "subscription",
     pendingDeliveries: 0,
     removed: false,
+    isModerator: false,
+    hold: null,
+    cwd: null,
+    worktreePath: null,
+    branch: null,
+    joinedSeq: 0,
     ...change,
   };
 }
@@ -70,6 +85,7 @@ export function message(seq: number, change: Partial<MessageView> = {}): Message
     routingState: "addressed",
     failedFor: [],
     createdAt: seq,
+    decision: null,
     ...change,
   };
 }

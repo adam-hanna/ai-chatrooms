@@ -172,7 +172,8 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
 /// visible character, has no row of more than 8 hidden characters plus 1
 /// for each line feed in the row, and has at most 64 more hidden characters
 /// than visible characters (`docs/design.md`, section 5.3); each name
-/// of `to` is a member or `all`, and only the human sends to `all`; `reply_to`
+/// of `to` is a member or `all`, and only the human and an active moderator
+/// send to `all` (`docs/design-m2.md`, section 5.3); `reply_to`
 /// is a `seq` of the room.
 ///
 /// Each name of `to` loses one leading `@`. The match is exact: a name in
@@ -865,7 +866,8 @@ fn resolve_names(
     for raw in names {
         let name = raw.strip_prefix('@').unwrap_or(raw);
         if name == ALL_MEMBERS {
-            if sender.kind != MemberKind::Human {
+            let moderator = sender.is_moderator && sender.removed_at.is_none();
+            if sender.kind != MemberKind::Human && !moderator {
                 return Err(HubError::AllNotAllowed);
             }
             active
@@ -926,6 +928,15 @@ pub(super) mod fixtures {
             state: RoomState::Running,
             next_seq: last_seq + 1,
             created_at: 0,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
         }
     }
 
@@ -948,6 +959,10 @@ pub(super) mod fixtures {
             status: MemberStatus::new(MemberState::Idle),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 
@@ -1426,9 +1441,32 @@ mod tests {
             assert!(matches!(error, HubError::AllNotAllowed));
             assert_eq!(
                 error.to_string(),
-                "only the human can send to all; name the members"
+                "only the human and the moderator can send to all; name the members"
             );
         }
+    }
+
+    #[test]
+    fn the_moderator_can_send_to_all_and_does_not_get_its_own_message() {
+        let mut roster = roster();
+        for member in &mut roster {
+            member.is_moderator = member.name == "impl";
+        }
+        let checked = validate_draft(
+            &draft(&["all"], "hi"),
+            &room(10),
+            &named(&roster, "impl"),
+            &roster,
+        )
+        .unwrap();
+        let names: Vec<&str> = checked
+            .addressees()
+            .iter()
+            .map(|to| roster.iter().find(|m| m.id == to.id).unwrap().name.as_str())
+            .collect();
+        assert!(!names.is_empty());
+        assert!(!names.contains(&"impl"), "{names:?}");
+        assert!(!names.contains(&HUMAN_MEMBER_NAME), "{names:?}");
     }
 
     #[test]
@@ -1580,6 +1618,8 @@ mod tests {
             model: None,
             effort: None,
             prompt: String::new(),
+            is_moderator: false,
+            worktree: false,
         }
     }
 
@@ -1589,6 +1629,8 @@ mod tests {
             brief: "Refactor billing.".into(),
             repo_path: dir.to_string_lossy().into_owned(),
             agents: names.iter().map(|name| new_agent(name)).collect(),
+            base_branch: None,
+            settings: Default::default(),
         }
     }
 

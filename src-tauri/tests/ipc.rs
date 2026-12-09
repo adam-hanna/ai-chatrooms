@@ -29,9 +29,10 @@ use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{self, AppInfo, READ_MESSAGES_LIMIT};
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
+use ai_chatrooms::error::{CommandError, ErrorKind};
 use ai_chatrooms::events::{
     CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED, MESSAGE_APPENDED,
-    PROVIDERS_CHANGED, ROOM_CHANGED, TauriSink, UiEvent,
+    PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_EVENT, TauriSink, UiEvent,
 };
 use ai_chatrooms::hub::{
     HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, SupervisorLink, spawn_hub,
@@ -40,8 +41,10 @@ use ai_chatrooms::model::{
     ActivityEvent, ActivityKind, Effort, InputId, LaunchEnv, MAX_DELIVERY_ATTEMPTS, Member,
     MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
     MessageDraft, MessageKind, MessageView, NewRoom, PermissionPreset, PostReceipt, ProviderId,
-    Room, RoomId, RoomSnapshot, RoomState, RoomSummary, Route, RoutingState, StopReason, TurnId,
+    Room, RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState, RoomSummary, Route,
+    RoutingState, StopReason, TurnId,
 };
+use ai_chatrooms::model::{CatchUp, DecisionDraft, NewMember, RoomAction, RoomPatch, TemplateId};
 use ai_chatrooms::state::{self, Core, CoreParts, CoreState};
 use ai_chatrooms::store::{self, HubWriter, InputOutcome, NewMessage, Store, StoreError};
 use ai_chatrooms::supervisor::{SupervisorCommand, SupervisorError, supervisor_channel};
@@ -526,6 +529,15 @@ fn room_row(id: &str, name: &str, brief: &str, repo: Option<&str>, created_at: i
         state: RoomState::Running,
         next_seq: 1,
         created_at,
+        base_branch: None,
+        settings: Default::default(),
+        pause_reason: None,
+        quiet: false,
+        read_seq: 0,
+        turns_used: 0,
+        roster_rev: 0,
+        brief_rev: 0,
+        close_proposal: None,
     }
 }
 
@@ -547,6 +559,10 @@ fn human_row(id: &str, room: &str) -> Member {
         status: MemberStatus::new(MemberState::Idle),
         joined_seq: 0,
         removed_at: None,
+        worktree_path: None,
+        branch: None,
+        catch_up: Default::default(),
+        seen: Default::default(),
     }
 }
 
@@ -568,6 +584,10 @@ fn agent_row(id: &str, name: &str, role: &str, status: MemberStatus) -> Member {
         status,
         joined_seq: 0,
         removed_at: None,
+        worktree_path: None,
+        branch: None,
+        catch_up: Default::default(),
+        seen: Default::default(),
     }
 }
 
@@ -626,6 +646,7 @@ async fn seed(writer: &mut HubWriter) {
             message: "Log in to the fake CLI.".into(),
         }),
         route: None,
+        hold: None,
     };
     let impl_status = MemberStatus {
         route: Some(Route::Subscription),
@@ -826,6 +847,10 @@ fn build_core(
             }
             None => drop(supervisor_rx),
         }
+        let git = Arc::new(ai_chatrooms::worktree::Git::new(
+            providers.env(),
+            ai_chatrooms::process::ProcessManager::without_watchdog(store.process_log()),
+        ));
         let parts = CoreParts::new(
             "AI Chatrooms test",
             "0.0.0",
@@ -834,7 +859,8 @@ fn build_core(
             supervisors,
             providers,
             events,
-        );
+        )
+        .with_git(git);
         (Arc::new(Core::from_parts(parts)), writer)
     });
     (core, writer, dir)
@@ -850,6 +876,27 @@ fn valid_args(command: &str) -> Value {
         "read_messages" => json!({ "roomId": ROOM, "afterSeq": null, "limit": null }),
         "post_message" => json!({ "roomId": ROOM, "draft": draft_json() }),
         "retry_member" => json!({ "memberId": REVIEWER }),
+        // M2 (docs/design-m2.md, section 11.1).
+        "add_member" => json!({ "roomId": ROOM, "member": {
+            "agent": new_room_spec()["agents"][0].clone(),
+            "catchUp": { "kind": "none", "count": 0 }
+        } }),
+        "answer_close" => json!({ "roomId": ROOM, "accept": false }),
+        "continue_message" => json!({ "roomId": ROOM, "seq": 1 }),
+        "decide_message" => json!({ "roomId": ROOM, "seq": 1,
+            "decision": { "action": "dismiss", "reason": "done" } }),
+        "delete_template" | "get_template" => json!({ "id": "t1" }),
+        "delete_worktree" => json!({ "memberId": REVIEWER, "force": false }),
+        "inspect_repo" => json!({ "path": "/repo" }),
+        "list_models" => json!({ "provider": FAKE, "refresh": false }),
+        "list_templates" => json!({}),
+        "mark_room_read" => json!({ "roomId": ROOM, "seq": 1 }),
+        "read_room_events" => json!({ "roomId": ROOM, "afterId": null, "limit": null }),
+        "remove_member" | "worktree_status" => json!({ "memberId": REVIEWER }),
+        "room_template" => json!({ "roomId": ROOM }),
+        "save_template" => json!({ "name": "t", "spec": new_room_spec(), "replace": false }),
+        "set_room_state" => json!({ "roomId": ROOM, "action": "pause" }),
+        "update_room" => json!({ "roomId": ROOM, "patch": { "brief": "b", "settings": null } }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -1106,6 +1153,150 @@ fn the_handler_build_rs_and_commands_ts_have_the_same_commands() {
         typed, handler,
         "a command has no `call<T>` wrapper in src/core/commands.ts"
     );
+}
+
+/// M2 wave 0 (issue #213): each new command calls its body, and the body
+/// gives the answer of its stub. A stub of the hub or the store rejects with
+/// `internal`. Each later M2 issue changes the case of its command here.
+#[test]
+fn each_m2_command_gives_the_answer_of_wave_0() {
+    let harness = Harness::with(HubMode::Real, None);
+    let core = &*harness.core;
+    let room = || RoomId::from(ROOM);
+    let reviewer = || MemberId::from(REVIEWER);
+    let not_built = |name: &str, answer: Result<(), CommandError>| {
+        let error = answer.expect_err(name);
+        assert_eq!(error.kind, ErrorKind::Internal, "{name}: {error:?}");
+        assert!(
+            error.message.contains("not implemented"),
+            "{name}: {error:?}"
+        );
+    };
+    let mut spec: NewRoom = serde_json::from_value(new_room_spec()).unwrap();
+    // The check of a template reads the repository path.
+    spec.repo_path = harness.dir.path().to_string_lossy().into_owned();
+    harness.block_on(async {
+        let patch = RoomPatch {
+            brief: Some("b".into()),
+            settings: None,
+        };
+        not_built(
+            "update_room",
+            commands::update_room_with(core, room(), patch)
+                .await
+                .map(drop),
+        );
+        not_built(
+            "set_room_state",
+            commands::set_room_state_with(core, room(), RoomAction::Pause)
+                .await
+                .map(drop),
+        );
+        let member = NewMember {
+            agent: spec.agents[0].clone(),
+            catch_up: CatchUp::default(),
+        };
+        not_built(
+            "add_member",
+            commands::add_member_with(core, room(), member)
+                .await
+                .map(drop),
+        );
+        not_built(
+            "remove_member",
+            commands::remove_member_with(core, reviewer()).await,
+        );
+        not_built(
+            "mark_room_read",
+            commands::mark_room_read_with(core, room(), 1).await,
+        );
+        let decision = DecisionDraft::Dismiss {
+            reason: "done".into(),
+        };
+        not_built(
+            "decide_message",
+            commands::decide_message_with(core, room(), 1, decision)
+                .await
+                .map(drop),
+        );
+        not_built(
+            "continue_message",
+            commands::continue_message_with(core, room(), 1)
+                .await
+                .map(drop),
+        );
+        not_built(
+            "answer_close",
+            commands::answer_close_with(core, room(), true)
+                .await
+                .map(drop),
+        );
+        not_built(
+            "read_room_events",
+            commands::read_room_events_with(core, room(), None, None)
+                .await
+                .map(drop),
+        );
+        not_built(
+            "list_templates",
+            commands::list_templates_with(core).await.map(drop),
+        );
+        let id = TemplateId::from("t1");
+        not_built(
+            "get_template",
+            commands::get_template_with(core, id.clone())
+                .await
+                .map(drop),
+        );
+        not_built(
+            "delete_template",
+            commands::delete_template_with(core, id).await,
+        );
+        not_built(
+            "save_template",
+            commands::save_template_with(core, "t".into(), spec.clone(), false)
+                .await
+                .map(drop),
+        );
+        // `save_template` checks the spec before the store.
+        let mut bad = spec.clone();
+        bad.agents.clear();
+        let error = commands::save_template_with(core, "t".into(), bad, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+
+        // `room_template` reads the store only.
+        let template = commands::room_template_with(core, room()).await.unwrap();
+        assert_eq!(template.name, "billing");
+        let names: Vec<&str> = template.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["impl", "reviewer"]);
+
+        // The git stubs: a folder is not a repository, and a member of M1 has
+        // no worktree.
+        let repo = commands::inspect_repo_with(core, "/repo".into())
+            .await
+            .unwrap();
+        assert!(!repo.is_git);
+        assert!(repo.error.is_some());
+        for answer in [
+            commands::worktree_status_with(core, reviewer())
+                .await
+                .map(drop),
+            commands::delete_worktree_with(core, reviewer(), false).await,
+        ] {
+            let error = answer.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+            assert!(error.message.contains("has no worktree"), "{error:?}");
+        }
+
+        // The harness has no supervisor task. The manager answers
+        // `NotImplemented` (tests/supervisor.rs).
+        let error = commands::list_models_with(core, ProviderId::from(FAKE), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,8 +1818,11 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
     let messages = harness
         .block_on(store.messages(&RoomId::from(ROOM), None, 10, None))
         .unwrap();
+    let members = harness
+        .block_on(store.members(&RoomId::from(ROOM)))
+        .unwrap();
     vec![
-        UiEvent::RoomChanged(RoomSummary::from_room(&room)),
+        UiEvent::RoomChanged(RoomSummary::from_room(&room, &members, 0)),
         UiEvent::MemberChanged(MemberView::from_member(&member, 1)),
         UiEvent::MessageAppended(MessageView::from_message(
             &messages[1],
@@ -1636,6 +1830,13 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
         )),
         UiEvent::Activity(sample_activity(0)),
         UiEvent::ProvidersChanged(harness.core.providers().statuses()),
+        UiEvent::RoomEvent(RoomEventView {
+            id: 1,
+            room_id: RoomId::from(ROOM),
+            at_seq: 2,
+            kind: RoomEventKind::BriefChanged,
+            created_at: 7,
+        }),
     ]
 }
 
@@ -1647,6 +1848,7 @@ fn payload_json(event: &UiEvent) -> Value {
         UiEvent::MessageAppended(message) => serde_json::to_value(message),
         UiEvent::Activity(activity) => serde_json::to_value(activity),
         UiEvent::ProvidersChanged(providers) => serde_json::to_value(providers),
+        UiEvent::RoomEvent(event) => serde_json::to_value(event),
     }
     .unwrap()
 }
@@ -1659,6 +1861,7 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
         MESSAGE_APPENDED,
         MEMBER_ACTIVITY,
         PROVIDERS_CHANGED,
+        ROOM_EVENT,
     ];
     let (harness, mut listeners) = Harness::listening(HubMode::Stopped, None, |app| {
         kinds
@@ -1688,7 +1891,8 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
             MEMBER_CHANGED,
             MESSAGE_APPENDED,
             MEMBER_ACTIVITY,
-            PROVIDERS_CHANGED
+            PROVIDERS_CHANGED,
+            ROOM_EVENT
         ])
     );
 
@@ -1964,7 +2168,10 @@ fn a_snapshot_and_the_later_events_give_the_state_that_the_commands_read() {
         emitted += 1;
 
         let room = store.room(&room_id).await.unwrap().unwrap();
-        sink.emit(UiEvent::RoomChanged(RoomSummary::from_room(&room)));
+        let members = store.members(&room_id).await.unwrap();
+        sink.emit(UiEvent::RoomChanged(RoomSummary::from_room(
+            &room, &members, 0,
+        )));
         sink.emit(UiEvent::ProvidersChanged(
             harness.core.providers().statuses(),
         ));
@@ -2099,6 +2306,14 @@ impl Gate {
             state: RoomState::Running,
             last_seq: 0,
             created_at: 0,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            needs_routing: 0,
+            read_seq: 0,
+            close_proposal: None,
+            has_moderator: false,
         };
         sink.emit(UiEvent::RoomChanged(room));
         self.inside.recv_timeout(LIMIT).unwrap();
@@ -2288,7 +2503,7 @@ fn events_during_a_read_applied_after_the_snapshot_give_the_state_of_the_command
                 .claim_deliveries(impl_id.clone(), input.clone())
                 .await
                 .unwrap()
-                .is_some()
+                .is_batch()
             {
                 hub.finish_inputs(
                     impl_id.clone(),
@@ -2391,7 +2606,7 @@ fn hub_step(harness: &Harness, step: usize) {
             .claim_deliveries(impl_id.clone(), input.clone())
             .await
             .unwrap()
-            .is_some()
+            .is_batch()
         {
             hub.finish_inputs(
                 impl_id.clone(),

@@ -122,7 +122,7 @@ impl CommandError {
             StoreError::NotFound(_) => ErrorKind::NotFound,
             StoreError::Conflict(_) => ErrorKind::Invalid,
             StoreError::HubWriterTaken => ErrorKind::Internal,
-            StoreError::NotImplemented => ErrorKind::Unavailable,
+            StoreError::NotImplemented => ErrorKind::Internal,
         };
         Self::new(kind, message)
     }
@@ -155,7 +155,19 @@ impl From<HubError> for CommandError {
             | HubError::InvalidArguments(_)
             | HubError::NoRecipient
             | HubError::KindNotAllowed(_)
-            | HubError::InvalidRoom(_) => Self::new(ErrorKind::Invalid, message),
+            | HubError::InvalidRoom(_)
+            | HubError::DuplicateSend { .. }
+            | HubError::NotModerator
+            | HubError::NotUndecided { .. }
+            | HubError::AlreadyDecided { .. }
+            | HubError::NoRouteTarget
+            | HubError::UnknownSeq(_)
+            | HubError::NoteTooLong { .. }
+            | HubError::CloseProposalOpen(_)
+            | HubError::InvalidRoomState { .. }
+            | HubError::TurnBudgetReached { .. }
+            | HubError::InvalidSettings(_) => Self::new(ErrorKind::Invalid, message),
+            HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
         }
     }
 }
@@ -163,8 +175,9 @@ impl From<HubError> for CommandError {
 impl From<SupervisorError> for CommandError {
     fn from(error: SupervisorError) -> Self {
         let kind = match error {
-            SupervisorError::Stopped => ErrorKind::Unavailable,
+            SupervisorError::Stopped | SupervisorError::Provider(_) => ErrorKind::Unavailable,
             SupervisorError::UnknownMember(_) => ErrorKind::NotFound,
+            SupervisorError::NotImplemented => ErrorKind::Internal,
         };
         Self::new(kind, error.to_string())
     }

@@ -1,11 +1,21 @@
-//! The reads of the store (`docs/design.md`, section 3.3). Any task can call
-//! them. Each one is one read on the read pool.
+//! The reads of the store (`docs/design.md`, section 3.3;
+//! `docs/design-m2.md`, section 4.2). Any task can call them. Each one is one
+//! read on the read pool.
+//!
+//! The M2 reads of wave 0 (#213) that return [`StoreError::NotImplemented`]
+//! are stubs with their final signatures. Issue #215 writes them. The reads
+//! that an M1 flow calls (the post, the claim, `list_rooms`, `get_room`,
+//! `read_messages`) are complete, so that the M1 behaviour stays.
 
 use super::rows::{
-    self, delivery_columns, delivery_message_columns, member_columns, message_columns, room_columns,
+    self, decision_columns, delivery_columns, delivery_message_columns, member_columns,
+    message_columns, room_columns,
 };
-use super::{Store, StoreResult};
-use crate::model::{Delivery, DeliveryState, Member, MemberId, Message, Room, RoomId, Seq};
+use super::{Store, StoreError, StoreResult};
+use crate::model::{
+    Delivery, DeliveryState, Member, MemberId, Message, Room, RoomEvent, RoomId, RoutingDecision,
+    Seq, UnixMillis,
+};
 
 /// A room with its members and the pending count of each member, as one
 /// read transaction saw them ([`Store::room_snapshot`]).
@@ -283,6 +293,172 @@ impl Store {
     }
 }
 
+/// The M2 reads (`docs/design-m2.md`, section 4.2).
+impl Store {
+    /// The routing decisions of the messages with `first <= seq <= last`, in
+    /// `seq` order. `read_messages` fills `MessageView.decision` with one
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn decisions(
+        &self,
+        room: &RoomId,
+        first: Seq,
+        last: Seq,
+    ) -> StoreResult<Vec<RoutingDecision>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            decision_columns!(),
+            " FROM routing_decisions WHERE room_id = ? AND seq BETWEEN ? AND ? ORDER BY seq"
+        ))
+        .bind(room.as_str())
+        .bind(first)
+        .bind(last)
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(rows::decision_from_row).collect()
+    }
+
+    /// The room events with `id > after_id`, in order, at most `limit`.
+    /// `after_id: None` gives the last `limit` events.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn room_events(
+        &self,
+        room: &RoomId,
+        after_id: Option<i64>,
+        limit: u32,
+    ) -> StoreResult<Vec<RoomEvent>> {
+        let _ = (room, after_id, limit);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Each message in `needs_routing` of each room, with its time of
+    /// creation: the escalation timer reads it at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn undecided(&self) -> StoreResult<Vec<(RoomId, Seq, UnixMillis)>> {
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The count of messages of the room in `needs_human`
+    /// (`RoomSummary.needsRouting`). It reads the index `messages_undecided`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn needs_human_count(&self, room: &RoomId) -> StoreResult<u32> {
+        let count: i64 = sqlx::query_scalar(NEEDS_HUMAN_COUNT)
+            .bind(room.as_str())
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(rows::count(u64::try_from(count).unwrap_or(0)))
+    }
+
+    /// The messages of a member in the room with `created_at >= since`,
+    /// newest first, at most 200: the duplicate check of PRD 7.5.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn recent_messages_of(
+        &self,
+        room: &RoomId,
+        from: &MemberId,
+        since: UnixMillis,
+    ) -> StoreResult<Vec<Message>> {
+        let rows = sqlx::query(RECENT_MESSAGES_OF)
+            .bind(room.as_str())
+            .bind(from.as_str())
+            .bind(since)
+            .fetch_all(&self.reader)
+            .await?;
+        rows.iter().map(rows::message_from_row).collect()
+    }
+
+    /// The members of the room with a delivery `in_turn`: the taken turn
+    /// slots (PRD 7.5). It reads the index `deliveries_in_turn`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn turn_slots(&self, room: &RoomId) -> StoreResult<Vec<MemberId>> {
+        let ids: Vec<String> = sqlx::query_scalar(TURN_SLOTS)
+            .bind(room.as_str())
+            .fetch_all(&self.reader)
+            .await?;
+        Ok(ids.into_iter().map(MemberId).collect())
+    }
+
+    /// The start time of each turn of the member with `started_at >= since`,
+    /// oldest first: the turn rate of PRD 7.5. It reads the index
+    /// `turns_by_member`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn turn_starts(
+        &self,
+        member: &MemberId,
+        since: UnixMillis,
+    ) -> StoreResult<Vec<UnixMillis>> {
+        let starts = sqlx::query_scalar(TURN_STARTS)
+            .bind(member.as_str())
+            .bind(since)
+            .fetch_all(&self.reader)
+            .await?;
+        Ok(starts)
+    }
+
+    /// The catch-up: the last `count` messages of the room with
+    /// `seq < before`, in `seq` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn messages_before(
+        &self,
+        room: &RoomId,
+        before: Seq,
+        count: u32,
+    ) -> StoreResult<Vec<Message>> {
+        let _ = (room, before, count);
+        Err(StoreError::NotImplemented)
+    }
+}
+
+/// The query of [`Store::needs_human_count`]. The states are literals, not
+/// parameters: SQLite uses the partial index `messages_undecided` only when
+/// the query text holds its condition (`IN` of the index is not implied by
+/// `=`). A test checks the text and the plan.
+const NEEDS_HUMAN_COUNT: &str = "SELECT COUNT(*) FROM messages WHERE room_id = ? \
+     AND routing_state IN ('needs_routing', 'needs_human') AND routing_state = 'needs_human'";
+
+/// The query of [`Store::turn_slots`]. The state is a literal for the
+/// partial index `deliveries_in_turn`, as in [`NEEDS_HUMAN_COUNT`].
+const TURN_SLOTS: &str = "SELECT DISTINCT recipient FROM deliveries \
+     WHERE room_id = ? AND state = 'in_turn' ORDER BY recipient";
+
+/// The query of [`Store::recent_messages_of`]. It reads the index
+/// `messages_by_sender`: the duplicate check runs it on each post, so it must
+/// not walk the messages of the room. A test checks the plan.
+const RECENT_MESSAGES_OF: &str = concat!(
+    "SELECT ",
+    message_columns!(),
+    " FROM messages m WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
+     ORDER BY m.created_at DESC LIMIT 200"
+);
+
+/// The query of [`Store::turn_starts`].
+const TURN_STARTS: &str =
+    "SELECT started_at FROM turns WHERE member_id = ? AND started_at >= ? ORDER BY started_at";
+
 /// [`Store::room_snapshot`] awaits it after the read of the room and before
 /// the other reads. Outside the tests it does nothing.
 #[cfg(not(test))]
@@ -559,6 +735,7 @@ mod tests {
             state: MemberState::Running,
             error: None,
             route: Some(Route::Subscription),
+            hold: None,
         };
         writer.set_member_status(&a.id, &status).await.unwrap();
         let supervisor = store.supervisor();
@@ -658,7 +835,11 @@ mod tests {
             ),
             (
                 "set_room_state",
-                not_implemented(&writer.set_room_state(&room.id, RoomState::Running).await),
+                not_implemented(
+                    &writer
+                        .set_room_state(&room.id, RoomState::Running, None)
+                        .await,
+                ),
             ),
             (
                 "set_member_status",
@@ -951,6 +1132,96 @@ mod tests {
             "{text}"
         );
         assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{text}");
+    }
+
+    /// The query plan of a query with these parameters.
+    async fn plan_of(store: &Store, query: &str, binds: &[&str]) -> Vec<String> {
+        let text = format!("EXPLAIN QUERY PLAN {query}");
+        let mut plan = sqlx::query(sqlx::AssertSqlSafe(text));
+        for bind in binds {
+            plan = plan.bind(*bind);
+        }
+        plan.fetch_all(&store.reader)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| rows::get_text(row, "detail").unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_m2_reads_use_their_indexes() {
+        let (_dir, store, _writer) = open().await;
+        for (query, index) in [
+            (NEEDS_HUMAN_COUNT, "messages_undecided"),
+            (TURN_SLOTS, "deliveries_in_turn"),
+            (TURN_STARTS, "turns_by_member"),
+            (RECENT_MESSAGES_OF, "messages_by_sender"),
+        ] {
+            let plan = plan_of(
+                &store,
+                query,
+                &["x", "y", "0"][..query.matches('?').count()],
+            )
+            .await;
+            let text = plan.join("\n");
+            assert!(
+                plan.iter().any(|step| step.contains(index)),
+                "{query}: {text}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{query}: {text}"
+            );
+        }
+        // The literals of the partial indexes are the texts of the enums.
+        assert!(
+            NEEDS_HUMAN_COUNT.contains(&format!("'{}'", crate::model::RoutingState::NeedsHuman))
+        );
+        assert!(TURN_SLOTS.contains(&format!("'{}'", DeliveryState::InTurn)));
+    }
+
+    #[tokio::test]
+    async fn the_m2_reads_of_the_m1_flows_give_the_rows() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let (h, a) = (human(&room), agent(&room, "impl"));
+        writer
+            .create_room(&room, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        let first = draft(&room, &h, &[&a]);
+        writer
+            .append_message(&first, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let mut second = draft(&room, &h, &[]);
+        second.routing_state = crate::model::RoutingState::NeedsHuman;
+        writer.append_message(&second, &[]).await.unwrap();
+
+        assert_eq!(store.needs_human_count(&room.id).await.unwrap(), 1);
+        let recent = store.recent_messages_of(&room.id, &h.id, 0).await.unwrap();
+        let mut seqs: Vec<_> = recent.iter().map(|m| m.seq).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, [1, 2]);
+        assert!(
+            store
+                .recent_messages_of(&room.id, &a.id, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.turn_slots(&room.id).await.unwrap().is_empty());
+        writer
+            .claim_deliveries(&a.id, &crate::model::InputId::from("i1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.turn_slots(&room.id).await.unwrap(),
+            std::slice::from_ref(&a.id)
+        );
+        assert!(store.turn_starts(&a.id, 0).await.unwrap().is_empty());
+        assert!(store.decisions(&room.id, 1, 2).await.unwrap().is_empty());
     }
 
     #[tokio::test]

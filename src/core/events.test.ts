@@ -3,6 +3,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { type CoreEvent, EVENTS, onCoreEvent, onMemberChanged, onRoomChanged } from "./events";
 
 const ROOM: RoomSummary = {
@@ -13,6 +14,14 @@ const ROOM: RoomSummary = {
   state: "running",
   lastSeq: 0,
   createdAt: 1,
+  baseBranch: null,
+  settings: DEFAULT_ROOM_SETTINGS,
+  pauseReason: null,
+  quiet: false,
+  needsRouting: 0,
+  readSeq: 0,
+  closeProposal: null,
+  hasModerator: false,
 };
 
 const MEMBER: MemberView = {
@@ -30,6 +39,12 @@ const MEMBER: MemberView = {
   route: "subscription",
   pendingDeliveries: 0,
   removed: false,
+  isModerator: false,
+  hold: null,
+  cwd: "/repo",
+  worktreePath: null,
+  branch: null,
+  joinedSeq: 0,
 };
 
 beforeEach(() => {

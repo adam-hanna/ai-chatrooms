@@ -17,4 +17,12 @@ model: string | null,
 /**
  * `None`: the default of the CLI.
  */
-effort: Effort | null, prompt: string, };
+effort: Effort | null, prompt: string, 
+/**
+ * At most one agent of a room is the moderator.
+ */
+isModerator: boolean, 
+/**
+ * The agent works in its own git worktree (PRD 8.7).
+ */
+worktree: boolean, };

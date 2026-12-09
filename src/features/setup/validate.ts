@@ -4,6 +4,7 @@
 import type { Effort } from "../../bindings/Effort";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 
 /** The longest member name (`MAX_NAME_LEN` in `src-tauri/src/model/mod.rs`). */
 export const MAX_NAME_LEN = 24;
@@ -150,8 +151,13 @@ export function validate(
           model: model.length === 0 ? null : model,
           effort: agent.effort === "" ? null : agent.effort,
           prompt: agent.prompt.trim(),
+          // M2 adds them. The wizard of M2 replaces this form.
+          isModerator: false,
+          worktree: false,
         };
       }),
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
     },
   };
 }

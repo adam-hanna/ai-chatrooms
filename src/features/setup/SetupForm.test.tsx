@@ -5,6 +5,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settledScreen } from "../../state/testingDom";
+import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import { SetupForm } from "./SetupForm";
 
 failOnConsoleErrors();
@@ -284,9 +285,22 @@ describe("submit", () => {
           model: null,
           effort: null,
           prompt: "Write the code.",
+          isModerator: false,
+          worktree: false,
         },
-        { name: "rev", role: "", provider: "b", model: "model-x", effort: "low", prompt: "" },
+        {
+          name: "rev",
+          role: "",
+          provider: "b",
+          model: "model-x",
+          effort: "low",
+          prompt: "",
+          isModerator: false,
+          worktree: false,
+        },
       ],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
     });
   });
 

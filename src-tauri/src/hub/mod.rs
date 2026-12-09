@@ -6,22 +6,31 @@
 //! deliveries or routing rows. The hub waits only for the store. It signals
 //! the supervisor through [`SupervisorLink`], which never blocks.
 //!
-//! This file is the contract. Issue #59 writes `validate.rs` and `routing.rs`.
-//! Issue #64 writes `actor.rs`. Provider names stay out of this module.
+//! This file is the contract (`docs/design.md`, section 4.1;
+//! `docs/design-m2.md`, section 5). `actor.rs` holds the loop, the dispatch
+//! and the post and claim flows. The M2 parts each have one file:
+//! `lifecycle.rs`, `moderation.rs`, `guardrails.rs` and `batch.rs`, with the
+//! hooks of `docs/design-m2.md`, section 5.2. Provider names stay out of this
+//! module.
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    InputId, MemberId, MemberKind, MemberStatus, MessageDraft, MessageKind, NewRoom, PostReceipt,
-    RoomId, RoomSnapshot, Seq, TurnId,
+    DecisionDraft, Hold, InputId, MemberId, MemberKind, MemberStatus, MemberView, MessageDraft,
+    MessageKind, NewMember, NewRoom, PostReceipt, RoomAction, RoomId, RoomPatch, RoomSnapshot,
+    RoomState, RoomSummary, RoutingState, Seq, TurnId,
 };
 use crate::store::{InputOutcome, StoreError};
 
 pub mod actor;
+pub mod batch;
+pub mod guardrails;
+pub mod lifecycle;
+pub mod moderation;
 pub mod routing;
 pub mod validate;
 
-pub use actor::spawn_hub;
+pub use actor::{HubOptions, spawn_hub, spawn_hub_with};
 
 /// The capacity of the command channel of the hub.
 pub const HUB_CHANNEL_CAPACITY: usize = 256;
@@ -44,7 +53,7 @@ pub enum HubCommand {
     ClaimDeliveries {
         member: MemberId,
         input: InputId,
-        reply: Reply<Option<TurnBatch>>,
+        reply: Reply<Claim>,
     },
     FinishInputs {
         member: MemberId,
@@ -61,6 +70,83 @@ pub enum HubCommand {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+    // M2 (`docs/design-m2.md`, section 5.2).
+    UpdateRoom {
+        room: RoomId,
+        patch: RoomPatch,
+        reply: Reply<RoomSummary>,
+    },
+    SetRoomState {
+        room: RoomId,
+        action: RoomAction,
+        reply: Reply<RoomSummary>,
+    },
+    AddMember {
+        room: RoomId,
+        member: NewMember,
+        reply: Reply<MemberView>,
+    },
+    RemoveMember {
+        member: MemberId,
+        reply: Reply<()>,
+    },
+    /// A route or a dismiss, from the bus (the moderator) or the UI (the
+    /// human).
+    Decide {
+        origin: PostOrigin,
+        room: RoomId,
+        seq: Seq,
+        decision: DecisionDraft,
+        reply: Reply<PostReceipt>,
+    },
+    /// The human delivers a `capped` message at depth 0.
+    Continue {
+        room: RoomId,
+        seq: Seq,
+        reply: Reply<PostReceipt>,
+    },
+    /// `close_room` of the moderator.
+    ProposeClose {
+        member: MemberId,
+        summary: String,
+        reply: Reply<PostReceipt>,
+    },
+    AnswerClose {
+        room: RoomId,
+        accept: bool,
+        reply: Reply<RoomSummary>,
+    },
+    MarkRead {
+        room: RoomId,
+        seq: Seq,
+        reply: Reply<()>,
+    },
+}
+
+/// The answer to a claim (`docs/design-m2.md`, section 5.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// The claimed deliveries, as one turn input.
+    Batch(TurnBatch),
+    /// Nothing to claim, or the room is closed, or the member is removed.
+    Nothing,
+    /// A guardrail or a pause holds the deliveries of the member.
+    Held(Hold),
+}
+
+impl Claim {
+    /// `true` for [`Claim::Batch`].
+    pub fn is_batch(&self) -> bool {
+        matches!(self, Self::Batch(_))
+    }
+
+    /// The batch of [`Claim::Batch`], else `None`.
+    pub fn into_batch(self) -> Option<TurnBatch> {
+        match self {
+            Self::Batch(batch) => Some(batch),
+            Self::Nothing | Self::Held(_) => None,
+        }
+    }
 }
 
 /// Who sends. The bus derives `Member` from the token. The UI command gives
@@ -79,8 +165,14 @@ pub struct TurnBatch {
     /// In `seq` order.
     pub items: Vec<TurnItem>,
     /// `Some` only when the roster changed since the last turn of the
-    /// recipient. M1: always `None`.
+    /// recipient (`roster_rev > seen.roster`, `docs/design-m2.md`, section
+    /// 7.1).
     pub roster: Option<Vec<RosterEntry>>,
+    /// `Some` only when the brief changed since the last turn of the
+    /// recipient (`brief_rev > seen.brief`).
+    pub brief: Option<String>,
+    /// The count of items that need routing, for the first line.
+    pub needs_routing: u32,
 }
 
 /// One message of a [`TurnBatch`].
@@ -92,6 +184,20 @@ pub struct TurnItem {
     pub kind: MessageKind,
     pub reply_to: Option<Seq>,
     pub body: String,
+    /// The routing label of the header (`docs/design-m2.md`, section 7.2).
+    pub routing: ItemRouting,
+}
+
+/// The routing label of one message of a turn input.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ItemRouting {
+    /// No label.
+    #[default]
+    Plain,
+    /// A delivery of rule 4 to the moderator. `again`: the second time.
+    NeedsRouting { again: bool },
+    /// The moderator routed the message to the recipient.
+    RoutedBy { name: String, note: Option<String> },
 }
 
 /// One member of the roster line of a turn input.
@@ -100,14 +206,20 @@ pub struct RosterEntry {
     pub name: String,
     pub role: String,
     pub kind: MemberKind,
+    pub is_moderator: bool,
 }
 
 /// The link from the hub to the supervisor. Each method returns at once.
 pub trait SupervisorLink: Send + Sync {
-    /// A new agent member exists in a running room.
+    /// A new agent member exists in a room that is not closed. Also each
+    /// agent of a reopened room.
     fn member_added(&self, member: MemberId);
     /// The member can have pending deliveries.
     fn wake(&self, member: MemberId);
+    /// Stop the actor of the member. `end_session`: the member is removed,
+    /// so its session row ends. A closed room keeps its session rows for the
+    /// reopen.
+    fn stop_member(&self, member: MemberId, end_session: bool);
 }
 
 /// An error of a hub command. The `Display` text is the text that an agent
@@ -128,7 +240,7 @@ pub enum HubError {
         "the body has {bytes} bytes; the limit is {limit}. Put the content in a file and send the path"
     )]
     BodyTooLarge { bytes: usize, limit: usize },
-    #[error("only the human can send to all; name the members")]
+    #[error("only the human and the moderator can send to all; name the members")]
     AllNotAllowed,
     #[error("reply_to {0} is not a message of this room")]
     UnknownReplyTo(Seq),
@@ -159,6 +271,39 @@ pub enum HubError {
     /// The hub task stopped.
     #[error("the room cannot store the message now; try one more time")]
     Stopped,
+    // M2 (`docs/design-m2.md`, section 5.11).
+    /// The duplicate send guardrail (PRD 7.5).
+    #[error("you sent the same message to the same members {seconds} s ago; do not send it again")]
+    DuplicateSend { seconds: u64 },
+    #[error("only the moderator can route or dismiss a message")]
+    NotModerator,
+    /// The message is not `needs_routing` or `needs_human`, and has no
+    /// decision.
+    #[error("message #{seq} needs no routing now (it is {state})")]
+    NotUndecided { seq: Seq, state: RoutingState },
+    /// `by` is the name of the member that decided.
+    #[error("message #{seq} is already decided by \"{by}\"")]
+    AlreadyDecided { seq: Seq, by: String },
+    #[error("name at least one member other than you and the sender")]
+    NoRouteTarget,
+    #[error("#{0} is not a message of this room")]
+    UnknownSeq(Seq),
+    #[error("the note has more than {limit} characters")]
+    NoteTooLong { limit: usize },
+    #[error("a close proposal is open (#{0}); wait for the human")]
+    CloseProposalOpen(Seq),
+    #[error("the room is {state}; this action is not possible now")]
+    InvalidRoomState { state: RoomState },
+    #[error("the turn budget of {budget} turns is used; raise it in the room settings")]
+    TurnBudgetReached { budget: u32 },
+    /// A room setting out of its range. The text names the field and its
+    /// range.
+    #[error("{0}")]
+    InvalidSettings(String),
+    /// The step is not written yet: the stubs of the M2 contracts (#213).
+    /// The variant is permanent, as `StoreError::NotImplemented`.
+    #[error("the hub step {0} is not implemented")]
+    NotImplemented(&'static str),
 }
 
 /// The handle of the hub task. Clones send to the same task.
@@ -218,7 +363,8 @@ impl HubHandle {
     }
 
     /// Sets each `pending` delivery of the member to `in_turn` with this
-    /// input. `None` when nothing is pending or the room is not `running`.
+    /// input. [`Claim::Nothing`] when nothing is pending or the room is
+    /// closed, [`Claim::Held`] when a guardrail or a pause holds them.
     ///
     /// # Errors
     ///
@@ -227,7 +373,7 @@ impl HubHandle {
         &self,
         member: MemberId,
         input: InputId,
-    ) -> Result<Option<TurnBatch>, HubError> {
+    ) -> Result<Claim, HubError> {
         self.request(|reply| HubCommand::ClaimDeliveries {
             member,
             input,
@@ -274,6 +420,141 @@ impl HubHandle {
             reply,
         })
         .await
+    }
+
+    /// Changes the brief or the settings of a room.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn update_room(
+        &self,
+        room: RoomId,
+        patch: RoomPatch,
+    ) -> Result<RoomSummary, HubError> {
+        self.request(|reply| HubCommand::UpdateRoom { room, patch, reply })
+            .await
+    }
+
+    /// Pauses, resumes, closes or reopens a room.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn set_room_state(
+        &self,
+        room: RoomId,
+        action: RoomAction,
+    ) -> Result<RoomSummary, HubError> {
+        self.request(|reply| HubCommand::SetRoomState {
+            room,
+            action,
+            reply,
+        })
+        .await
+    }
+
+    /// Adds an agent to a room that is not closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn add_member(
+        &self,
+        room: RoomId,
+        member: NewMember,
+    ) -> Result<MemberView, HubError> {
+        self.request(|reply| HubCommand::AddMember {
+            room,
+            member,
+            reply,
+        })
+        .await
+    }
+
+    /// Removes an agent from its room.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn remove_member(&self, member: MemberId) -> Result<(), HubError> {
+        self.request(|reply| HubCommand::RemoveMember { member, reply })
+            .await
+    }
+
+    /// Routes or dismisses a message that needs routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn decide(
+        &self,
+        origin: PostOrigin,
+        room: RoomId,
+        seq: Seq,
+        decision: DecisionDraft,
+    ) -> Result<PostReceipt, HubError> {
+        self.request(|reply| HubCommand::Decide {
+            origin,
+            room,
+            seq,
+            decision,
+            reply,
+        })
+        .await
+    }
+
+    /// Delivers a `capped` message at depth 0 (the command `Continue`; the
+    /// name `continue` is a keyword of Rust).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn continue_message(&self, room: RoomId, seq: Seq) -> Result<PostReceipt, HubError> {
+        self.request(|reply| HubCommand::Continue { room, seq, reply })
+            .await
+    }
+
+    /// Posts the close proposal of the moderator.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn propose_close(
+        &self,
+        member: MemberId,
+        summary: String,
+    ) -> Result<PostReceipt, HubError> {
+        self.request(|reply| HubCommand::ProposeClose {
+            member,
+            summary,
+            reply,
+        })
+        .await
+    }
+
+    /// Accepts or declines the open close proposal of a room.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn answer_close(&self, room: RoomId, accept: bool) -> Result<RoomSummary, HubError> {
+        self.request(|reply| HubCommand::AnswerClose {
+            room,
+            accept,
+            reply,
+        })
+        .await
+    }
+
+    /// Moves the read `seq` of the human forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn mark_read(&self, room: RoomId, seq: Seq) -> Result<(), HubError> {
+        self.request(|reply| HubCommand::MarkRead { room, seq, reply })
+            .await
     }
 
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or
@@ -391,6 +672,14 @@ mod tests {
                 state: RoomState::Running,
                 last_seq: 0,
                 created_at: 0,
+                base_branch: None,
+                settings: Default::default(),
+                pause_reason: None,
+                quiet: false,
+                needs_routing: 0,
+                read_seq: 0,
+                close_proposal: None,
+                has_moderator: false,
             },
             members: Vec::new(),
         };
@@ -405,7 +694,7 @@ mod tests {
                     }
                     HubCommand::ClaimDeliveries { reply, .. } => {
                         seen.push("claim_deliveries");
-                        reply.send(Ok(None)).unwrap();
+                        reply.send(Ok(Claim::Nothing)).unwrap();
                     }
                     HubCommand::FinishInputs { outcome, reply, .. } => {
                         assert_eq!(
@@ -422,9 +711,7 @@ mod tests {
                         reply.send(()).unwrap();
                         break;
                     }
-                    HubCommand::Post { .. } | HubCommand::SetMemberStatus { .. } => {
-                        panic!("not sent by this test")
-                    }
+                    _ => panic!("not sent by this test"),
                 }
             }
             seen
@@ -434,13 +721,15 @@ mod tests {
             brief: String::new(),
             repo_path: "/repo".into(),
             agents: Vec::new(),
+            base_branch: None,
+            settings: Default::default(),
         };
         assert_eq!(hub.create_room(spec).await.unwrap(), expected);
         assert_eq!(
             hub.claim_deliveries(MemberId::from("m"), InputId::from("i"))
                 .await
                 .unwrap(),
-            None
+            Claim::Nothing
         );
         hub.finish_inputs(
             MemberId::from("m"),
@@ -488,7 +777,7 @@ mod tests {
             ),
             (
                 HubError::AllNotAllowed,
-                "only the human can send to all; name the members",
+                "only the human and the moderator can send to all; name the members",
             ),
             (
                 HubError::UnknownReplyTo(99),
@@ -510,5 +799,185 @@ mod tests {
         for (error, text) in cases {
             assert_eq!(error.to_string(), text);
         }
+    }
+
+    #[test]
+    fn the_error_texts_are_the_texts_of_design_m2_5_11() {
+        let cases: [(HubError, &str); 11] = [
+            (
+                HubError::DuplicateSend { seconds: 12 },
+                "you sent the same message to the same members 12 s ago; do not send it again",
+            ),
+            (
+                HubError::NotModerator,
+                "only the moderator can route or dismiss a message",
+            ),
+            (
+                HubError::NotUndecided {
+                    seq: 4,
+                    state: RoutingState::Addressed,
+                },
+                "message #4 needs no routing now (it is addressed)",
+            ),
+            (
+                HubError::AlreadyDecided {
+                    seq: 4,
+                    by: "lead".into(),
+                },
+                "message #4 is already decided by \"lead\"",
+            ),
+            (
+                HubError::NoRouteTarget,
+                "name at least one member other than you and the sender",
+            ),
+            (HubError::UnknownSeq(9), "#9 is not a message of this room"),
+            (
+                HubError::NoteTooLong { limit: 280 },
+                "the note has more than 280 characters",
+            ),
+            (
+                HubError::CloseProposalOpen(7),
+                "a close proposal is open (#7); wait for the human",
+            ),
+            (
+                HubError::InvalidRoomState {
+                    state: RoomState::Closed,
+                },
+                "the room is closed; this action is not possible now",
+            ),
+            (
+                HubError::TurnBudgetReached { budget: 25 },
+                "the turn budget of 25 turns is used; raise it in the room settings",
+            ),
+            (
+                HubError::InvalidSettings("depthCap must be 1 to 100".into()),
+                "depthCap must be 1 to 100",
+            ),
+        ];
+        for (error, text) in cases {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    /// Each M2 method sends its command, and the caller gets the reply.
+    #[tokio::test]
+    async fn each_m2_method_sends_its_command() {
+        use crate::model::{CatchUp, DecisionDraft, NewAgent, ProviderId, RoomPatch};
+
+        let (hub, mut rx) = HubHandle::channel(16);
+        let answerer = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(command) = rx.recv().await {
+                let name = match command {
+                    HubCommand::UpdateRoom { reply, .. } => {
+                        drop(reply.send(Err(HubError::NotImplemented("update_room"))));
+                        "update_room"
+                    }
+                    HubCommand::SetRoomState { reply, .. } => {
+                        drop(reply.send(Err(HubError::NotImplemented("set_room_state"))));
+                        "set_room_state"
+                    }
+                    HubCommand::AddMember { reply, .. } => {
+                        drop(reply.send(Err(HubError::NotImplemented("add_member"))));
+                        "add_member"
+                    }
+                    HubCommand::RemoveMember { reply, .. } => {
+                        drop(reply.send(Ok(())));
+                        "remove_member"
+                    }
+                    HubCommand::Decide { reply, .. } => {
+                        drop(reply.send(Err(HubError::NotModerator)));
+                        "decide"
+                    }
+                    HubCommand::Continue { reply, .. } => {
+                        drop(reply.send(Err(HubError::UnknownSeq(3))));
+                        "continue"
+                    }
+                    HubCommand::ProposeClose { reply, .. } => {
+                        drop(reply.send(Err(HubError::CloseProposalOpen(2))));
+                        "propose_close"
+                    }
+                    HubCommand::AnswerClose { reply, .. } => {
+                        drop(reply.send(Err(HubError::NotImplemented("answer_close"))));
+                        "answer_close"
+                    }
+                    HubCommand::MarkRead { reply, .. } => {
+                        drop(reply.send(Ok(())));
+                        "mark_read"
+                    }
+                    HubCommand::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        break;
+                    }
+                    _ => panic!("not sent by this test"),
+                };
+                seen.push(name);
+            }
+            seen
+        });
+        let room = RoomId::from("r");
+        let patch = RoomPatch {
+            brief: None,
+            settings: None,
+        };
+        assert!(hub.update_room(room.clone(), patch).await.is_err());
+        assert!(
+            hub.set_room_state(room.clone(), RoomAction::Pause)
+                .await
+                .is_err()
+        );
+        let member = NewMember {
+            agent: NewAgent {
+                name: "a".into(),
+                role: String::new(),
+                provider: ProviderId::from("p"),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                is_moderator: false,
+                worktree: false,
+            },
+            catch_up: CatchUp::default(),
+        };
+        assert!(hub.add_member(room.clone(), member).await.is_err());
+        hub.remove_member(MemberId::from("m")).await.unwrap();
+        let decision = DecisionDraft::Dismiss {
+            reason: "no".into(),
+        };
+        assert!(matches!(
+            hub.decide(
+                PostOrigin::Member(MemberId::from("m")),
+                room.clone(),
+                1,
+                decision
+            )
+            .await,
+            Err(HubError::NotModerator)
+        ));
+        assert!(matches!(
+            hub.continue_message(room.clone(), 3).await,
+            Err(HubError::UnknownSeq(3))
+        ));
+        assert!(matches!(
+            hub.propose_close(MemberId::from("m"), "done".into()).await,
+            Err(HubError::CloseProposalOpen(2))
+        ));
+        assert!(hub.answer_close(room.clone(), true).await.is_err());
+        hub.mark_read(room, 4).await.unwrap();
+        hub.shutdown().await;
+        assert_eq!(
+            answerer.await.unwrap(),
+            [
+                "update_room",
+                "set_room_state",
+                "add_member",
+                "remove_member",
+                "decide",
+                "continue",
+                "propose_close",
+                "answer_close",
+                "mark_read"
+            ]
+        );
     }
 }

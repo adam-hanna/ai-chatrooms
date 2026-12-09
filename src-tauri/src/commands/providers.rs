@@ -6,10 +6,10 @@
 
 use tauri::State;
 
-use super::support::ready;
+use super::support::{ready, supervisor_error};
 
 use crate::error::CommandError;
-use crate::model::ProviderStatus;
+use crate::model::{ModelOption, ProviderId, ProviderStatus};
 use crate::state::{Core, CoreState};
 
 /// Returns the status of each provider. With `refresh: true` it finds and
@@ -46,4 +46,48 @@ pub async fn list_providers_with(
     } else {
         providers.statuses()
     })
+}
+
+/// Returns the models of a provider for the agent form (PRD 6.3, 11.6). With
+/// `refresh: true` the supervisor reads them again.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn list_models(
+    core: State<'_, CoreState>,
+    provider: ProviderId,
+    refresh: bool,
+) -> Result<Vec<ModelOption>, CommandError> {
+    list_models_with(&*ready(&core, "list_models").await?, provider, refresh).await
+}
+
+/// The body of [`list_models`]. Only the supervisor calls a driver
+/// (`docs/design-m2.md`, section 6.6).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn list_models_with(
+    core: &Core,
+    provider: ProviderId,
+    refresh: bool,
+) -> Result<Vec<ModelOption>, CommandError> {
+    const COMMAND: &str = "list_models";
+    tracing::debug!(command = COMMAND, provider = %provider, refresh, "command");
+    let models = core
+        .supervisors()
+        .list_models(provider, refresh)
+        .await
+        .map_err(|error| supervisor_error(COMMAND, error))?;
+    Ok(models
+        .into_iter()
+        .map(|model| ModelOption {
+            id: model.id,
+            display_name: model.display_name,
+            is_default: model.is_default,
+            effort_levels: model.effort_levels,
+        })
+        .collect())
 }

@@ -301,7 +301,7 @@ CREATE INDEX room_events_by_room ON room_events(room_id, id);
 
 CREATE TABLE templates (
   id        TEXT PRIMARY KEY NOT NULL,
-  name      TEXT NOT NULL UNIQUE,
+  name      TEXT NOT NULL UNIQUE COLLATE NOCASE,  -- unique with the ASCII case folded
   spec_json TEXT NOT NULL,              -- a NewRoom
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -314,6 +314,8 @@ CREATE INDEX messages_undecided ON messages(room_id, seq)
 CREATE INDEX deliveries_in_turn ON deliveries(room_id, recipient) WHERE state = 'in_turn';
 -- Turns of a member in the last hour (the turn rate guardrail). Design 3.3 asked for it.
 CREATE INDEX turns_by_member ON turns(member_id, started_at);
+-- The recent messages of a sender (the duplicate check, on each post). Added by #213.
+CREATE INDEX messages_by_sender ON messages(room_id, from_member, created_at);
 
 -- M1 had no moderator, so each needs_routing message of M1 waits for the human.
 UPDATE messages SET routing_state = 'needs_human' WHERE routing_state = 'needs_routing';
@@ -479,14 +481,14 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
 | `lifecycle::{update_room, set_room_state, add_member, remove_member, mark_read}` | `lifecycle.rs` | the dispatch | `NotImplemented` |
 | `moderation::{decide, continue_capped, propose_close, answer_close}` | `moderation.rs` | the dispatch | `NotImplemented` |
 | `moderation::after_post(room, message)` (deadline for rule 4) | `moderation.rs` | the `Post` flow | nothing |
-| `moderation::after_finish(member, inputs)` (re-flag) | `moderation.rs` | `FinishInputs` | nothing |
-| `moderation::rearm_room(room)`, `moderation::moderator_removed(room, member)` | `moderation.rs` | `lifecycle.rs` (reopen, remove) | nothing |
-| `moderation::on_deadline()` | `moderation.rs` | the timer branch of the loop | nothing |
+| `moderation::after_finish(member, inputs, outcome, after)` (re-flag) | `moderation.rs` | `FinishInputs` | nothing |
+| `moderation::rearm_room(room)`, `moderation::moderator_removed(room, member, after)` | `moderation.rs` | `lifecycle.rs` (reopen, remove) | nothing |
+| `moderation::on_deadline()` | `moderation.rs` | the timer branch of the loop | removes each due deadline, so that the loop does not call it again at once |
 | `guardrails::{depth_capped, check_duplicate, claim_gate, is_quiet}` | `guardrails.rs` | the `Post` and claim flows, `lifecycle.rs` | M1 behaviour (`false`, `Ok`, `Open`, `false`) |
-| `batch::build(member, room, claimed) -> TurnBatch` | `batch.rs` | the claim flow | the M1 batch |
+| `batch::build(member, room, roster, input, claimed) -> TurnBatch` (sync: `roster` is read before the claim, so no step that can fail comes between the commit of the claim and its answer) | `batch.rs` | the claim flow | the M1 batch |
 | `batch::finish_revs(member, inputs, outcome)` (section 7.1) | `batch.rs` | `FinishInputs` | nothing |
 
-`HubHandle` gets one method for each new command, with the same name in snake case. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. A deadline is one step, as a command is. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
+`HubHandle` gets one method for each new command, with the same name in snake case. `Continue` is the exception: its method is `continue_message`, because `continue` is a keyword. `Claim` has the helpers `is_batch` and `into_batch`. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. A deadline is one step, as a command is. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
 
 ### 5.3 Routing rules (PRD 7.2)
 
@@ -719,6 +721,8 @@ pub enum ErrorKind { LoginNeeded, OutputLost, Other,
 ### 6.6 The model list (PRD 6.3, 11.6)
 
 The agent form needs the models of each provider. Only the supervisor calls a driver (AGENTS.md), so `list_models` is a supervisor command. `supervisor/models.rs`: for a `ListModels`, the manager runs one task (in its `JoinSet`, with a core token) that calls `providers.ready(provider)`, makes a driver with the member ID `models:<provider id>` and its own scratch directory, calls `list_models`, then `shutdown`, all in `Limits::start`. The manager keeps each list for 10 minutes; `refresh: true` reads again. Two requests for one provider share one task.
+
+The hook (wave 0, #213), so that #223 edits only `models.rs`: the manager holds a `models::ModelLists` and calls three methods. `request(ctx, provider, refresh, reply) -> Option<ModelTask>` answers from the cache or keeps the reply, and returns a task when none runs for that provider. The manager spawns that task in its `JoinSet` with a core token, as `TaskEnd::Models(ModelsDone)` with the owner `Owner::Models(provider)`. `on_task_end(done)` gets the result, and `on_task_failed(provider)` gets a panic or an abort. The wave 0 `request` answers `NotImplemented` and returns no task.
 
 ## 7. Turn input and protocol card
 
@@ -1052,6 +1056,25 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 | 4.2 "The turn input" and the card | Section 7 |
 | 5.2 tools | Section 8 |
 | 8.1, 8.2, 8.3 | Section 11 |
+
+**Adjustments of the contracts issue (#213).** The wave 0 issue found these gaps and closed them in the code and in this document:
+
+- The command error kind of each `NotImplemented` (`HubError`, `SupervisorError`, `StoreError`) is `internal`. M1 mapped `StoreError::NotImplemented` to `unavailable`.
+- The kind of `SupervisorError::Provider` is `unavailable`. `WorktreeError` maps to `invalid` (`NotARepo`, `BranchExists`, `PathTaken`, `Dirty`, `InUse`), `unavailable` (`GitNotFound`, `Timeout`) or `internal` (`Git`).
+- Wave 0 writes these store methods for real, because M1 flows or the M2 views read them at once: `decisions`, `needs_human_count`, `recent_messages_of`, `turn_slots`, `turn_starts`, `add_turn_used`, and `set_room_state(room, state, reason)`. `needs_human_count` repeats the condition of the partial index `messages_undecided` in its text: SQLite does not infer `IN (..)` from `=`.
+- `Git::new(env, spawner)` makes the runner. `Core::git()` gives it to the commands, and `SupervisorDeps.git` and the `ActorContext` of each member carry it. `WorktreePlan::of_member(room, member)` gives the plan of a member from its row.
+- Until #221, the machine logs `ClaimHeld`, `Stop` and `Timer` as stray inputs. `ClaimHeld` also closes the claim as `Claimed(None)` does, so that the member can claim again. The actor maps `Claim` to these inputs, and `MemberLink::stop(end_session)` sets a level-triggered stop flag beside the inbox.
+- `save_template` checks the spec with `validate_new_room`, so the repository path must exist at save time.
+- The M1 source check `no_code_outside_tests_makes_a_not_implemented_value` (`tests/m1_scenario.rs`) has a list of the files with M2 stubs. Each later issue removes its file from that list.
+- The UI keeps the defaults and the ranges of the room settings in `src/features/roomSettings/limits.ts`. A test compares them with `model/settings.rs`.
+- Review round 1 of PR #232:
+  - The hook of `list_models` is in `models.rs` (section 6.6), not in `manager.rs`, which #221 owns.
+  - The migration adds `messages_by_sender ON messages(room_id, from_member, created_at)` (section 4.1). The duplicate check reads it on each post. Without it, a post read each message of the room.
+  - `templates.name` has `COLLATE NOCASE`: the database refuses a name that differs only in the ASCII case. A name that differs only in a non-ASCII case passes the column, so #215 also folds the full case in `save_template`.
+  - `AllNotAllowed` has the text of 5.11 now, and `validate_draft` accepts `all` from an active moderator (rule 3), so #219 does not edit `hub/mod.rs` or `validate.rs`.
+  - After the commit of a claim step (`pause_for_budget`), no step can fail: the hub reads before the write and logs a failed room event. #219 and #220 keep this rule in each new flow.
+  - A hook that a file of another issue calls has `#[allow(dead_code)]`, not `#[expect(dead_code)]`: an unfulfilled `expect` fails the build of the caller, which does not own the file. The owner of the file removes the `allow`.
+  - The stub files of each issue are in their own `const` in `tests/m1_scenario.rs`. An issue makes only its own list empty.
 
 ## 14. PRD changes proposed
 

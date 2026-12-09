@@ -13,6 +13,7 @@ import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { CoreEvent } from "../core/events";
+import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { createCoreController } from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
 import {
@@ -571,7 +572,14 @@ async function run(seed: number, mode: Mode): Promise<string[]> {
       ) {
         name = "createRoom";
         void h.controller
-          .createRoom({ name: "R", brief: "", repoPath: "/x", agents: [] })
+          .createRoom({
+            name: "R",
+            brief: "",
+            repoPath: "/x",
+            agents: [],
+            baseBranch: null,
+            settings: DEFAULT_ROOM_SETTINGS,
+          })
           .catch(() => undefined);
       }
     } else if (pick < 0.18) {

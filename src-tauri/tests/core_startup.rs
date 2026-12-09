@@ -183,8 +183,12 @@ async fn room(
                 model: None,
                 effort: None,
                 prompt: prompt_of(name),
+                is_moderator: false,
+                worktree: false,
             })
             .collect(),
+        base_branch: None,
+        settings: Default::default(),
     };
     let snapshot = core.hub().create_room(spec).await.unwrap();
     let ids = snapshot

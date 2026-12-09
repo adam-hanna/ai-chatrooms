@@ -13,6 +13,7 @@ import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import { CoreError } from "../core/errors";
 import { type CoreEvent, EVENTS } from "../core/events";
+import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { type CoreController, createCoreController, READ_LIMIT } from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
 import {
@@ -953,7 +954,14 @@ describe("each drop rule", () => {
     core.resolve("listProviders", []);
     core.resolve("listRooms", []);
     await flush();
-    const created = controller.createRoom({ name: "Room", brief: "", repoPath: "/x", agents: [] });
+    const created = controller.createRoom({
+      name: "Room",
+      brief: "",
+      repoPath: "/x",
+      agents: [],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
+    });
     // The change of impl to idle is lost, and the resync arrives.
     core.emit({ name: EVENTS.coreResync, payload: { lost: 1 } });
     core.resolve("createRoom", snapshot([HUMAN, member("impl", { state: "starting" })]));
@@ -977,7 +985,14 @@ describe("each drop rule", () => {
     core.resolve("listProviders", []);
     core.resolve("listRooms", []);
     await flush();
-    const created = controller.createRoom({ name: "Room", brief: "", repoPath: "/x", agents: [] });
+    const created = controller.createRoom({
+      name: "Room",
+      brief: "",
+      repoPath: "/x",
+      agents: [],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
+    });
     void controller.resync(); // its list_rooms is served before the commit
     await flush();
     core.emit(roomChanged(summary())); // the commit; held
@@ -1003,7 +1018,14 @@ describe("each drop rule", () => {
     core.resolve("listProviders", []);
     core.resolve("listRooms", []);
     await flush();
-    const created = controller.createRoom({ name: "Room", brief: "", repoPath: "/x", agents: [] });
+    const created = controller.createRoom({
+      name: "Room",
+      brief: "",
+      repoPath: "/x",
+      agents: [],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
+    });
     // A focus starts a resync. The list makes the room active, and its room
     // read answers before create_room does.
     void controller.resync();
@@ -1025,7 +1047,14 @@ describe("each drop rule", () => {
     core.resolve("listProviders", []);
     core.resolve("listRooms", [summary()]);
     // A new room becomes active while the read of room-1 waits.
-    const created = controller.createRoom({ name: "Two", brief: "", repoPath: "/x", agents: [] });
+    const created = controller.createRoom({
+      name: "Two",
+      brief: "",
+      repoPath: "/x",
+      agents: [],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
+    });
     core.resolve("createRoom", { room: summary({ id: "room-2", name: "Two" }), members: [] });
     await created;
     expect(controller.getState().activeRoomId).toBe("room-2");
@@ -1207,7 +1236,14 @@ describe("older pages (loadOlder)", () => {
     core.resolve("readMessages", messages(4, 6));
     await older;
     const two = summary({ id: "room-2", name: "Two" });
-    const created = controller.createRoom({ name: "Two", brief: "", repoPath: "/x", agents: [] });
+    const created = controller.createRoom({
+      name: "Two",
+      brief: "",
+      repoPath: "/x",
+      agents: [],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
+    });
     core.resolve("createRoom", { room: two, members: [] });
     await created;
     const inTwo = (seq: number) => message(seq, { roomId: "room-2" });

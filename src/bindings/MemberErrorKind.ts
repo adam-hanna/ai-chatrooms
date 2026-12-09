@@ -4,4 +4,4 @@
  * The kind of the error of a member in the state `error` (`docs/design.md`,
  * section 7).
  */
-export type MemberErrorKind = "login_needed" | "provider_not_found" | "start_check_failed" | "process_exited" | "other";
+export type MemberErrorKind = "login_needed" | "provider_not_found" | "start_check_failed" | "process_exited" | "other" | "worktree_failed";

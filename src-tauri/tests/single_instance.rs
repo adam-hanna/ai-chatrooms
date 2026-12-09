@@ -113,7 +113,11 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
                 model: None,
                 effort: None,
                 prompt: String::new(),
+                is_moderator: false,
+                worktree: false,
             }],
+            base_branch: None,
+            settings: Default::default(),
         })
         .await
         .unwrap();

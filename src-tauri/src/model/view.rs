@@ -1,8 +1,10 @@
-//! The payload types of the UI boundary (`docs/design.md`, section 8.1).
+//! The payload types of the UI boundary (`docs/design.md`, section 8.1;
+//! `docs/design-m2.md`, section 3.5).
 //!
 //! `ts-rs` generates a TypeScript type from each type here into
 //! `src/bindings/`. Each struct has camelCase fields. An enum value is
-//! snake_case text. An integer is a `number`.
+//! snake_case text. An integer is a `number`. A field that M2 added to an M1
+//! type has `#[serde(default)]`, so that an M1 value still reads.
 //!
 //! The `from_*` functions map a row to its view. They copy fields and hold no
 //! rule, so that the hub and the commands make the same view.
@@ -10,9 +12,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CredentialState, Effort, Member, MemberError, MemberId, MemberKind, MemberState, Message,
-    MessageKind, PermissionPreset, ProviderId, Room, RoomId, RoomState, Route, RoutingState, Seq,
-    StopReason, TurnId, UnixMillis,
+    CatchUp, CredentialState, DecisionAction, Effort, Hold, Member, MemberError, MemberId,
+    MemberKind, MemberState, Message, MessageKind, PauseReason, PermissionPreset, ProviderId, Room,
+    RoomId, RoomSettings, RoomState, Route, RoutingDecision, RoutingState, Seq, StopReason,
+    TemplateId, TurnId, UnixMillis,
 };
 
 /// A room as the UI shows it in a list.
@@ -28,11 +31,34 @@ pub struct RoomSummary {
     /// The `seq` of the last message, or 0 when the room has none.
     pub last_seq: Seq,
     pub created_at: UnixMillis,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub settings: RoomSettings,
+    /// `Some` only when the room is paused.
+    #[serde(default)]
+    pub pause_reason: Option<PauseReason>,
+    #[serde(default)]
+    pub quiet: bool,
+    /// The count of messages in `needs_human`.
+    #[serde(default)]
+    pub needs_routing: u32,
+    /// The last `seq` that the human saw. Unread is `last_seq - read_seq`.
+    #[serde(default)]
+    pub read_seq: Seq,
+    /// The `seq` of an open close proposal.
+    #[serde(default)]
+    pub close_proposal: Option<Seq>,
+    /// The room has an active moderator.
+    #[serde(default)]
+    pub has_moderator: bool,
 }
 
 impl RoomSummary {
-    /// The summary of a room row.
-    pub fn from_room(room: &Room) -> Self {
+    /// The summary of a room row. `members` is the roster of the room (a
+    /// removed member does not count), and `needs_routing` the count of its
+    /// messages in `needs_human` (`Store::needs_human_count`).
+    pub fn from_room(room: &Room, members: &[Member], needs_routing: u32) -> Self {
         Self {
             id: room.id.clone(),
             name: room.name.clone(),
@@ -41,6 +67,16 @@ impl RoomSummary {
             state: room.state,
             last_seq: room.next_seq - 1,
             created_at: room.created_at,
+            base_branch: room.base_branch.clone(),
+            settings: room.settings,
+            pause_reason: room.pause_reason,
+            quiet: room.quiet,
+            needs_routing,
+            read_seq: room.read_seq,
+            close_proposal: room.close_proposal,
+            has_moderator: members
+                .iter()
+                .any(|member| member.is_moderator && member.removed_at.is_none()),
         }
     }
 }
@@ -65,8 +101,24 @@ pub struct MemberView {
     /// The count of deliveries to this member in `pending`.
     pub pending_deliveries: u32,
     /// The member left the room. `get_room` also returns a removed member,
-    /// so that the UI can show the name of each sender. M1 removes no member.
+    /// so that the UI can show the name of each sender.
     pub removed: bool,
+    #[serde(default)]
+    pub is_moderator: bool,
+    /// Set only when `state` is `held`.
+    #[serde(default)]
+    pub hold: Option<Hold>,
+    /// The working directory of the agent.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// `Some`: the worktree is on.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The last `seq` of the room when the member joined.
+    #[serde(default)]
+    pub joined_seq: Seq,
 }
 
 impl MemberView {
@@ -87,6 +139,12 @@ impl MemberView {
             route: member.status.route,
             pending_deliveries,
             removed: member.removed_at.is_some(),
+            is_moderator: member.is_moderator,
+            hold: member.status.hold,
+            cwd: member.cwd.clone(),
+            worktree_path: member.worktree_path.clone(),
+            branch: member.branch.clone(),
+            joined_seq: member.joined_seq,
         }
     }
 }
@@ -111,10 +169,14 @@ pub struct MessageView {
     /// The recipients whose delivery is `failed`. The UI shows "not delivered".
     pub failed_for: Vec<MemberId>,
     pub created_at: UnixMillis,
+    /// The routing decision about the message, when it has one.
+    #[serde(default)]
+    pub decision: Option<RoutingDecisionView>,
 }
 
 impl MessageView {
-    /// The view of a message row with the recipients whose delivery failed.
+    /// The view of a message row with the recipients whose delivery failed,
+    /// and no decision. Add the decision with [`Self::with_decision`].
     pub fn from_message(message: &Message, failed_for: Vec<MemberId>) -> Self {
         Self {
             room_id: message.room_id.clone(),
@@ -129,6 +191,41 @@ impl MessageView {
             routing_state: message.routing_state,
             failed_for,
             created_at: message.created_at,
+            decision: None,
+        }
+    }
+
+    /// The view with this decision.
+    #[must_use]
+    pub fn with_decision(mut self, decision: Option<&RoutingDecision>) -> Self {
+        self.decision = decision.map(RoutingDecisionView::from_decision);
+        self
+    }
+}
+
+/// The decision under a message in the timeline (PRD 11.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingDecisionView {
+    /// A member ID.
+    pub decided_by: MemberId,
+    pub action: DecisionAction,
+    /// Member IDs.
+    pub to: Vec<MemberId>,
+    pub note: Option<String>,
+    pub decided_at: UnixMillis,
+}
+
+impl RoutingDecisionView {
+    /// The view of a decision row.
+    pub fn from_decision(decision: &RoutingDecision) -> Self {
+        Self {
+            decided_by: decision.decided_by.clone(),
+            action: decision.action,
+            to: decision.to.clone(),
+            note: decision.note.clone(),
+            decided_at: decision.decided_at,
         }
     }
 }
@@ -142,15 +239,21 @@ pub struct RoomSnapshot {
     pub members: Vec<MemberView>,
 }
 
-/// The input of `create_room`. A room template shares this type (PRD 10).
+/// The input of `create_room`. A room template shares this type (PRD 10):
+/// there `name` and `repo_path` are suggestions that the wizard fills in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct NewRoom {
     pub name: String,
     pub brief: String,
-    /// An absolute path of a directory. M1 runs each agent in it.
+    /// An absolute path of a directory. An agent with no worktree runs in it.
     pub repo_path: String,
+    /// The base of each worktree. `None`: `HEAD`.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub settings: RoomSettings,
     pub agents: Vec<NewAgent>,
 }
 
@@ -168,6 +271,92 @@ pub struct NewAgent {
     /// `None`: the default of the CLI.
     pub effort: Option<Effort>,
     pub prompt: String,
+    /// At most one agent of a room is the moderator.
+    #[serde(default)]
+    pub is_moderator: bool,
+    /// The agent works in its own git worktree (PRD 8.7).
+    #[serde(default)]
+    pub worktree: bool,
+}
+
+/// The input of `add_member` (PRD F2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct NewMember {
+    pub agent: NewAgent,
+    pub catch_up: CatchUp,
+}
+
+/// The input of `update_room`. `None`: no change of that part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RoomPatch {
+    pub brief: Option<String>,
+    pub settings: Option<RoomSettings>,
+}
+
+/// A routing decision of the moderator (bus tools `route` and `dismiss`) or
+/// of the human (`decide_message`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DecisionDraft {
+    /// `to` holds member names, or `all`.
+    Route {
+        to: Vec<String>,
+        note: Option<String>,
+    },
+    Dismiss {
+        reason: String,
+    },
+}
+
+/// A room template in a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateSummary {
+    pub id: TemplateId,
+    pub name: String,
+    pub agent_count: u32,
+    pub brief: String,
+}
+
+/// A room template: a name and a [`NewRoom`] (PRD 10, note 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RoomTemplate {
+    pub id: TemplateId,
+    pub name: String,
+    pub spec: NewRoom,
+}
+
+impl TemplateSummary {
+    /// The summary of a template.
+    pub fn from_template(template: &RoomTemplate) -> Self {
+        Self {
+            id: template.id.clone(),
+            name: template.name.clone(),
+            agent_count: u32::try_from(template.spec.agents.len()).unwrap_or(u32::MAX),
+            brief: template.spec.brief.clone(),
+        }
+    }
+}
+
+/// A model of a provider for the agent form (PRD 6.3, 11.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    /// The value for `NewAgent.model`.
+    pub id: String,
+    pub display_name: String,
+    pub is_default: bool,
+    /// Empty: the model has no effort setting.
+    pub effort_levels: Vec<Effort>,
 }
 
 /// A message to send. The UI sends it with `post_message`. The bus tool `send`
@@ -296,9 +485,14 @@ mod tests {
                     message: "log in".into(),
                 }),
                 route: Some(Route::Subscription),
+                hold: None,
             },
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 
@@ -312,7 +506,9 @@ mod tests {
                 "role": "implementer", "provider": "p1", "model": null, "effort": "high",
                 "permissionPreset": "full_auto", "state": "error",
                 "error": { "kind": "login_needed", "message": "log in" },
-                "route": "subscription", "pendingDeliveries": 2, "removed": false
+                "route": "subscription", "pendingDeliveries": 2, "removed": false,
+                "isModerator": false, "hold": null, "cwd": "/repo",
+                "worktreePath": null, "branch": null, "joinedSeq": 0
             })
         );
     }
@@ -335,13 +531,53 @@ mod tests {
             state: RoomState::Running,
             next_seq: 1,
             created_at: 5,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
         };
-        let value = serde_json::to_value(RoomSummary::from_room(&room)).unwrap();
+        let value = serde_json::to_value(RoomSummary::from_room(&room, &[], 3)).unwrap();
         assert_eq!(
             value,
             json!({ "id": "r1", "name": "n", "brief": "", "repoPath": null,
-                    "state": "running", "lastSeq": 0, "createdAt": 5 })
+                    "state": "running", "lastSeq": 0, "createdAt": 5,
+                    "baseBranch": null,
+                    "settings": serde_json::to_value(RoomSettings::default()).unwrap(),
+                    "pauseReason": null, "quiet": false, "needsRouting": 3,
+                    "readSeq": 0, "closeProposal": null, "hasModerator": false })
         );
+    }
+
+    #[test]
+    fn room_summary_has_a_moderator_only_when_one_is_active() {
+        let room = Room {
+            id: RoomId::from("r1"),
+            name: "n".into(),
+            brief: String::new(),
+            repo_path: None,
+            state: RoomState::Running,
+            next_seq: 1,
+            created_at: 5,
+            base_branch: None,
+            settings: RoomSettings::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
+        };
+        let mut moderator = member();
+        moderator.is_moderator = true;
+        assert!(RoomSummary::from_room(&room, &[member(), moderator.clone()], 0).has_moderator);
+        moderator.removed_at = Some(9);
+        assert!(!RoomSummary::from_room(&room, &[member(), moderator], 0).has_moderator);
     }
 
     #[test]
