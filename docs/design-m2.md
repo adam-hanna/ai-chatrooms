@@ -338,6 +338,10 @@ impl HubWriter {
     /// Startup. M1 rules, and: an `in_turn` delivery of a removed member goes to `failed`
     /// with no attempt; a member of a closed room keeps its state (`stopped`).
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport>;
+    /// M1, and: each `Retry` of a removed member sets `failed` with no attempt (section 5.7).
+    pub async fn finish_inputs(&mut self, member: &MemberId, inputs: &[InputId],
+                               turn: Option<&TurnId>, outcome: InputOutcome)
+        -> StoreResult<Vec<Delivery>>;
 
     /// M1 `append_message`, and: each delivery gets `needs_routing = 1` when the routing
     /// state of the draft is `NeedsRouting` (rule 4).
@@ -354,22 +358,27 @@ impl HubWriter {
     pub async fn update_room(&mut self, room: &RoomId, brief: Option<&str>,
                              settings: Option<&RoomSettings>) -> StoreResult<Room>;  // brief: brief_rev + 1
     pub async fn set_quiet(&mut self, room: &RoomId, quiet: bool) -> StoreResult<()>;
-    pub async fn set_read_seq(&mut self, room: &RoomId, seq: Seq) -> StoreResult<()>;  // never moves back
+    pub async fn set_read_seq(&mut self, room: &RoomId, seq: Seq) -> StoreResult<()>;  // never moves back, never past next_seq - 1
     pub async fn add_turn_used(&mut self, room: &RoomId) -> StoreResult<u32>;          // the new count
     pub async fn set_close_proposal(&mut self, room: &RoomId, seq: Option<Seq>) -> StoreResult<()>;
 
     // Members
-    /// Inserts the member with joined_seq = next_seq and roster_rev + 1.
+    /// Inserts the member with joined_seq = next_seq and roster_rev + 1. The store sets
+    /// `seen` to the revs of the room after the change: the first turn holds the whole
+    /// roster and the brief. `Conflict`: the name is taken (also by a removed member),
+    /// or a second active moderator.
     pub async fn add_member(&mut self, member: &Member) -> StoreResult<Room>;
     /// removed_at, roster_rev + 1, each `pending` delivery of the member to `failed`.
-    /// Returns the seq of each message whose delivery failed.
+    /// Returns the seq of each message whose delivery failed, in order. `Conflict`
+    /// when the member is removed.
     pub async fn remove_member(&mut self, member: &MemberId, at: UnixMillis) -> StoreResult<Vec<Seq>>;
     pub async fn set_seen(&mut self, member: &MemberId, seen: &ContextRevs) -> StoreResult<()>;
 
     // Routing
     /// One transaction: the decision row, the message routing_state, and for Route one
     /// `pending` delivery for each recipient with routed_by and route_note.
-    /// `Conflict` when the message is decided.
+    /// `Conflict` when the message is decided or not undecided, or when a recipient
+    /// has a delivery of the message (see section 13, #215).
     pub async fn decide(&mut self, decision: &RoutingDecision, recipients: &[MemberId],
                         new_state: RoutingState) -> StoreResult<Message>;
     pub async fn set_routing_state(&mut self, room: &RoomId, seq: Seq, from: RoutingState,
@@ -378,6 +387,7 @@ impl HubWriter {
     pub async fn release_capped(&mut self, room: &RoomId, seq: Seq, state: RoutingState,
                                 recipients: &[MemberId], needs_routing: bool) -> StoreResult<Message>;
     /// Re-flag: a `done` needs_routing delivery back to `pending` with reflagged = 1.
+    /// `false` also when the message is not undecided.
     pub async fn reflag(&mut self, room: &RoomId, seq: Seq, moderator: &MemberId) -> StoreResult<bool>;
     /// Closes the needs_routing deliveries of a decided message: `done`, no turn.
     pub async fn close_decided(&mut self, member: &MemberId) -> StoreResult<u32>;
@@ -392,10 +402,10 @@ impl Store {
     pub async fn decisions(&self, room: &RoomId, first: Seq, last: Seq) -> StoreResult<Vec<RoutingDecision>>;
     pub async fn room_events(&self, room: &RoomId, after_id: Option<i64>, limit: u32)
         -> StoreResult<Vec<RoomEvent>>;
-    pub async fn undecided(&self) -> StoreResult<Vec<(RoomId, Seq, UnixMillis)>>;   // needs_routing only
+    pub async fn undecided(&self) -> StoreResult<Vec<(RoomId, Seq, UnixMillis)>>;   // needs_routing only, also of closed rooms
     pub async fn needs_human_count(&self, room: &RoomId) -> StoreResult<u32>;
     pub async fn recent_messages_of(&self, room: &RoomId, from: &MemberId, since: UnixMillis)
-        -> StoreResult<Vec<Message>>;   // newest first, at most 200: the duplicate check
+        -> StoreResult<Vec<Message>>;   // newest first (then seq), at most 200: the duplicate check
     pub async fn turn_slots(&self, room: &RoomId) -> StoreResult<Vec<MemberId>>;   // in_turn recipients
     pub async fn turn_starts(&self, member: &MemberId, since: UnixMillis) -> StoreResult<Vec<UnixMillis>>;
     /// The catch-up: the last `count` messages before `before`, in seq order.
@@ -1075,6 +1085,19 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
   - After the commit of a claim step (`pause_for_budget`), no step can fail: the hub reads before the write and logs a failed room event. #219 and #220 keep this rule in each new flow.
   - A hook that a file of another issue calls has `#[allow(dead_code)]`, not `#[expect(dead_code)]`: an unfulfilled `expect` fails the build of the caller, which does not own the file. The owner of the file removes the `allow`.
   - The stub files of each issue are in their own `const` in `tests/m1_scenario.rs`. An issue makes only its own list empty.
+
+**Adjustments of the store issue (#215).** The store found these gaps and closed them in the code and in section 4.2:
+
+- `finish_inputs` with `Retry` of a removed member sets `failed` with no attempt. Section 5.7 asks for it, and only the store can do it in the transaction of the outcome.
+- `add_member` writes `seen` itself, with the revs of the room after `roster_rev + 1`. The hub cannot know them before the transaction.
+- `set_read_seq` never moves past the last message. `set_close_proposal(Some(seq))` gives `NotFound` when the room has no message `seq`.
+- `remove_member` gives `Conflict` for a removed member, and changes nothing.
+- `decide` and `append_reply` give `Conflict` when the message is not `needs_routing` or `needs_human`, also when it has no decision row (for example `capped`). `append_reply` also checks that the decision is `reply` and that `reply_to` of the draft is its message.
+- `reflag` returns `false` when the message is decided: `close_decided` closes that delivery at the next claim.
+- `undecided` gives the messages of closed rooms too. The hub leaves them out (section 5.4).
+- `recent_messages_of` sorts by `created_at`, then by `seq`, both newest first. Two messages in one millisecond thus have a fixed order, and a test checks it.
+- `save_template` trims the name in the command and refuses an empty name (`invalid`). The store compares the names with the full case folded (`to_uppercase().to_lowercase()`, so `ß` equals `SS`).
+- **Open for #219.** A human who routes a `needs_routing` message to the moderator: the moderator has a delivery of that message already, so `decide` gives `Conflict`. The hub must leave out a recipient that has a delivery of the message, or #219 changes `decide` to turn that delivery into a routed one. Either way, change this note.
 
 ## 14. PRD changes proposed
 

@@ -1143,7 +1143,7 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
 const M2_STUB_FILES: &[&[&str]] = &[STUBS_215, STUBS_218, STUBS_219, STUBS_223];
 
 /// Issue #215: the store.
-const STUBS_215: &[&str] = &["store/hub.rs", "store/read.rs", "store/templates.rs"];
+const STUBS_215: &[&str] = &[];
 
 /// Issue #218: the room lifecycle.
 const STUBS_218: &[&str] = &["hub/lifecycle.rs"];
