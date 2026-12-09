@@ -892,7 +892,7 @@ mod tests {
             "unknown member \"reviwer\"; members are: impl, reviewer, human",
             "the body is empty",
             "the body has 40112 bytes; the limit is 32768. Put the content in a file and send the path",
-            "only the human can send to all; name the members",
+            "only the human and the moderator can send to all; name the members",
             "reply_to 99 is not a message of this room",
             "invalid arguments: the body has the control character U+001B at byte 0; remove it",
             system_text.as_str(),

@@ -398,6 +398,9 @@ impl Hub {
 
     /// The summary of a room row, with its roster and its count of messages
     /// that wait for the human.
+    // `allow`, not `expect`: `lifecycle.rs` (#218) and `moderation.rs` (#219)
+    // call it, and must not edit this file to remove an `expect`.
+    #[allow(dead_code, reason = "the hub files of wave 2 call it (#218, #219)")]
     pub(super) async fn summary_of(&self, room: &Room) -> Result<RoomSummary, HubError> {
         let roster = self.store.members(&room.id).await?;
         let needs_human = self.store.needs_human_count(&room.id).await?;
@@ -762,8 +765,11 @@ impl Hub {
 
     /// `ClaimDeliveries`. When the caller dropped its reply before the
     /// answer, the deliveries go back to `pending` ([`Self::return_claim`]).
-    /// No `await` separates the commit of the claim from the answer, so an
-    /// error answer always means that nothing was claimed.
+    /// The only step between the commit of the claim and the answer that
+    /// awaits is `add_turn_used`, and its error is logged. So an error answer
+    /// always means that nothing was claimed. A claim whose caller is gone
+    /// keeps its count in `turns_used` (issue #220 decides if that is
+    /// correct for the budget).
     async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Claim>) {
         match self.claim_batch(member, input).await {
             Ok((Claim::Batch(batch), Some(undo), after)) => {
@@ -881,23 +887,35 @@ impl Hub {
     }
 
     /// The turn budget is used: the claim pauses the room
-    /// (`PauseReason::TurnBudget`, room event `Paused`).
+    /// (`PauseReason::TurnBudget`, room event `Paused`). The reads come
+    /// before the commit of the pause, and no step after it can fail: a
+    /// failed room event is logged. So the answer and `RoomChanged` always
+    /// agree with the committed state.
     async fn pause_for_budget(&mut self, room: &Room) -> Result<After, HubError> {
         let mut after = After::default();
         if room.state != RoomState::Running {
             return Ok(after);
         }
+        let members = self.store.members(&room.id).await?;
+        let needs_human = self.store.needs_human_count(&room.id).await?;
         let paused = self
             .writer
             .set_room_state(&room.id, RoomState::Paused, Some(PauseReason::TurnBudget))
             .await?;
+        // After the commit: no step that can fail.
         let kind = RoomEventKind::Paused {
             reason: PauseReason::TurnBudget,
         };
-        self.room_event(&room.id, kind, &mut after).await?;
+        if let Err(error) = self.room_event(&room.id, kind, &mut after).await {
+            tracing::warn!(room = %room.id, %error, "cannot write the room event of the budget pause");
+        }
         after
             .events
-            .push(UiEvent::RoomChanged(self.summary_of(&paused).await?));
+            .push(UiEvent::RoomChanged(RoomSummary::from_room(
+                &paused,
+                &members,
+                needs_human,
+            )));
         Ok(after)
     }
 
@@ -2474,6 +2492,64 @@ mod tests {
             Arc::clone(&h.events),
             Arc::new(SystemClock),
         )
+    }
+
+    /// A wall clock at a fixed time. It counts each wait for a time that is
+    /// due, which returns at once.
+    struct FixedClock {
+        due_waits: std::sync::atomic::AtomicU32,
+    }
+
+    impl crate::clock::WallClock for FixedClock {
+        fn now(&self) -> UnixMillis {
+            1_000
+        }
+
+        fn sleep_until(
+            &self,
+            at: UnixMillis,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            if at <= self.now() {
+                self.due_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(std::future::ready(()))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+    }
+
+    /// The stub rule of wave 0 (#213): `on_deadline` removes each due
+    /// deadline, so the loop waits for it one time and does not spin. The
+    /// next command still gets its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_due_deadline_fires_once_and_the_loop_still_answers() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let writer = h.stop().await;
+        let clock = Arc::new(FixedClock {
+            due_waits: std::sync::atomic::AtomicU32::new(0),
+        });
+        let mut hub = Hub::new(
+            writer,
+            h.store.clone(),
+            Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
+            Arc::clone(&h.events),
+            Arc::clone(&clock) as Arc<dyn crate::clock::WallClock>,
+        );
+        hub.deadlines.insert((500, room.id.clone(), 1));
+        let (handle, rx) = HubHandle::channel(8);
+        let task = tokio::spawn(hub.run(rx));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            clock.due_waits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the loop waited again for a deadline that fired"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("the hub answers after its deadline");
+        task.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

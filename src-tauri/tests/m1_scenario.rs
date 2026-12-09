@@ -1086,7 +1086,9 @@ fn names_it_in_a_pattern(line: &str) -> bool {
 ///
 /// M2 (issue #213) adds two definitions (`HubError`, `SupervisorError`) and
 /// the stubs of wave 0 in the files of [`M2_STUB_FILES`]. Each later M2 issue
-/// removes its file from the list when it builds the code.
+/// makes its own list empty (`&[]`) when it builds the code. It does not
+/// delete its `const` or edit [`M2_STUB_FILES`], so that two issues of one
+/// wave do not edit the same lines.
 #[test]
 fn no_code_outside_tests_makes_a_not_implemented_value() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1102,7 +1104,12 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
             continue;
         }
         let relative = path.strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
-        if relative.is_ok_and(|file| M2_STUB_FILES.iter().any(|stub| file == Path::new(stub))) {
+        if relative.is_ok_and(|file| {
+            M2_STUB_FILES
+                .iter()
+                .flat_map(|files| files.iter())
+                .any(|stub| file == Path::new(stub))
+        }) {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1131,16 +1138,21 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
     );
 }
 
-/// The files with the stubs of M2 wave 0 (issue #213), and the issue that
-/// builds each one.
-const M2_STUB_FILES: &[&str] = &[
-    "hub/lifecycle.rs",      // #218
-    "hub/moderation.rs",     // #219
-    "store/hub.rs",          // #215
-    "store/read.rs",         // #215
-    "store/templates.rs",    // #215
-    "supervisor/manager.rs", // #223 (list_models)
-];
+/// The files with the stubs of M2 wave 0 (issue #213), one list for each
+/// issue that builds them. An issue makes only its own list empty.
+const M2_STUB_FILES: &[&[&str]] = &[STUBS_215, STUBS_218, STUBS_219, STUBS_223];
+
+/// Issue #215: the store.
+const STUBS_215: &[&str] = &["store/hub.rs", "store/read.rs", "store/templates.rs"];
+
+/// Issue #218: the room lifecycle.
+const STUBS_218: &[&str] = &["hub/lifecycle.rs"];
+
+/// Issue #219: the moderator flow.
+const STUBS_219: &[&str] = &["hub/moderation.rs"];
+
+/// Issue #223: the model list.
+const STUBS_223: &[&str] = &["supervisor/models.rs"];
 
 /// The rule of the source check itself: a pattern passes, and an arm that
 /// returns the variant does not (review of PR #160, P2-3).

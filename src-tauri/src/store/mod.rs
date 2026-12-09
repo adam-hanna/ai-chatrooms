@@ -678,6 +678,27 @@ mod tests {
     ];
 
     #[tokio::test]
+    async fn a_template_name_is_unique_with_the_ascii_case_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let insert = "INSERT INTO templates (id, name, spec_json, created_at, updated_at) \
+                      VALUES (?, ?, '{}', 1, 1)";
+        sqlx::query(insert)
+            .bind("t1")
+            .bind("Review loop")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        let again = sqlx::query(insert)
+            .bind("t2")
+            .bind("REVIEW LOOP")
+            .execute(&store.writer)
+            .await;
+        assert!(again.is_err(), "{again:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn the_m2_migration_creates_each_table_and_column_of_the_design() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
@@ -705,7 +726,7 @@ mod tests {
         let indexes: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN \
              ('messages_undecided', 'deliveries_in_turn', 'turns_by_member', \
-              'room_events_by_room') ORDER BY name",
+              'room_events_by_room', 'messages_by_sender') ORDER BY name",
         )
         .fetch_all(&store.reader)
         .await
@@ -714,6 +735,7 @@ mod tests {
             indexes,
             [
                 "deliveries_in_turn",
+                "messages_by_sender",
                 "messages_undecided",
                 "room_events_by_room",
                 "turns_by_member"

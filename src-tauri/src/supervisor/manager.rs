@@ -10,6 +10,8 @@
 //! - At its start, the manager starts one actor for each agent member of each
 //!   room in `running`. A failed read is tried again after a backoff delay.
 //! - `MemberAdded` starts an actor, when the member has none.
+//! - `ListModels` goes to `models.rs` (`ModelLists`). A model task that it
+//!   returns runs in the `JoinSet`, and its end goes back to `models.rs`.
 //! - `Wake` and `Retry` set the signal of the actor and put the command in its
 //!   inbox with `try_send`: they never wait (`actor.rs`, "Signals").
 //! - `Shutdown` sends `Shutdown` to each actor at the same time, waits for the
@@ -39,10 +41,11 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 use super::actor::{
     ActorContext, ActorExit, Clock, Limits, MemberLink, TokioClock, backoff_delay, run_actor,
 };
+use super::models::{ModelLists, ModelsDone};
 use super::{MEMBER_INBOX_CAPACITY, SupervisorCommand, SupervisorDeps, SupervisorError};
 use crate::model::{
     InputId, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    RoomState,
+    ProviderId, RoomState,
 };
 use crate::state::CoreToken;
 use crate::store::InputOutcome;
@@ -109,6 +112,7 @@ pub fn spawn_supervisor_with(
         cleanups: Vec::new(),
         scan_due: None,
         scan_failures: 0,
+        models: ModelLists::default(),
     };
     tokio::spawn(manager.run(rx))
 }
@@ -117,12 +121,15 @@ pub fn spawn_supervisor_with(
 enum TaskEnd {
     Actor(MemberId, ActorExit),
     Cleanup(MemberId),
+    /// A model task of `models.rs` (`docs/design-m2.md`, section 6.6).
+    Models(ModelsDone),
 }
 
 /// The owner of a task of the `JoinSet`.
 enum Owner {
     Actor(MemberId),
     Cleanup(MemberId),
+    Models(ProviderId),
 }
 
 /// A member whose actor stopped by a panic.
@@ -146,6 +153,8 @@ struct Manager {
     /// The time of the next try of the startup scan.
     scan_due: Option<Duration>,
     scan_failures: u32,
+    /// The model lists (`models.rs`, issue #223).
+    models: ModelLists,
 }
 
 impl Manager {
@@ -176,9 +185,8 @@ impl Manager {
                     Some(SupervisorCommand::StopMember { member, end_session }) => {
                         self.stop_member(&member, end_session);
                     }
-                    Some(SupervisorCommand::ListModels { reply, .. }) => {
-                        // Issue #223 writes the model list (`models.rs`).
-                        let _ = reply.send(Err(SupervisorError::NotImplemented));
+                    Some(SupervisorCommand::ListModels { provider, refresh, reply }) => {
+                        self.list_models(provider, refresh, reply);
                     }
                 },
                 Some(joined) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
@@ -282,6 +290,28 @@ impl Manager {
         }
     }
 
+    /// Gives a `ListModels` to `models.rs`, and runs the task that it
+    /// returns in the `JoinSet`, with a core token.
+    fn list_models(
+        &mut self,
+        provider: ProviderId,
+        refresh: bool,
+        reply: super::models::ModelsReply,
+    ) {
+        let Some(task) = self
+            .models
+            .request(&self.ctx, provider.clone(), refresh, reply)
+        else {
+            return;
+        };
+        let token = self.token.clone();
+        let handle = self.tasks.spawn(async move {
+            let _token = token;
+            TaskEnd::Models(task.await)
+        });
+        self.owners.insert(handle.id(), Owner::Models(provider));
+    }
+
     fn retry(&mut self, member: MemberId) -> Result<(), SupervisorError> {
         if let Some((link, _)) = self.actors.get(&member) {
             if !link.retry() {
@@ -318,6 +348,15 @@ impl Manager {
                 tracing::debug!(member = %member, ?exit, "an actor task ended");
             }
             (_, Ok(TaskEnd::Cleanup(member))) => self.cleanup_ended(member),
+            (_, Ok(TaskEnd::Models(done))) => self.models.on_task_end(done),
+            (Some(Owner::Models(provider)), Err(error)) => {
+                tracing::warn!(
+                    provider = %provider,
+                    panic = error.is_panic(),
+                    "a model task stopped with no result"
+                );
+                self.models.on_task_failed(&provider);
+            }
             (Some(Owner::Actor(member)), Err(error)) => {
                 self.forget_actor(&member, task);
                 tracing::error!(

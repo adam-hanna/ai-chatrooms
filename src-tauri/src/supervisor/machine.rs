@@ -2684,6 +2684,20 @@ mod tests {
         assert_eq!(m.status(), status(MemberState::Running));
     }
 
+    /// The stub rule of wave 0 (#213): `ClaimHeld` closes the claim as
+    /// `Claimed(None)` does, so a later wake claims again.
+    #[test]
+    fn wave_0_claim_held_closes_the_claim_and_a_wake_claims_again() {
+        let mut m = idle_resumed();
+        let hold = Hold {
+            reason: crate::model::HoldReason::RoomBusy,
+            until: None,
+        };
+        assert_eq!(run(&mut m, Input::ClaimHeld(input(1), hold)), vec![]);
+        assert_eq!(run(&mut m, Input::Wake), vec![Effect::Claim(input(2))]);
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
     #[test]
     fn row_idle_claimed_none_gives_nothing() {
         let mut m = idle_resumed();

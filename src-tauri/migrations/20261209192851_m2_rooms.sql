@@ -38,7 +38,7 @@ CREATE INDEX room_events_by_room ON room_events(room_id, id);
 
 CREATE TABLE templates (
   id        TEXT PRIMARY KEY NOT NULL,
-  name      TEXT NOT NULL UNIQUE,
+  name      TEXT NOT NULL UNIQUE COLLATE NOCASE,  -- unique with the ASCII case folded
   spec_json TEXT NOT NULL,              -- a NewRoom
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -51,6 +51,8 @@ CREATE INDEX messages_undecided ON messages(room_id, seq)
 CREATE INDEX deliveries_in_turn ON deliveries(room_id, recipient) WHERE state = 'in_turn';
 -- Turns of a member in the last hour (the turn rate guardrail). Design 3.3 asked for it.
 CREATE INDEX turns_by_member ON turns(member_id, started_at);
+-- The recent messages of a sender (the duplicate check, on each post).
+CREATE INDEX messages_by_sender ON messages(room_id, from_member, created_at);
 
 -- M1 had no moderator, so each needs_routing message of M1 waits for the human.
 UPDATE messages SET routing_state = 'needs_human' WHERE routing_state = 'needs_routing';

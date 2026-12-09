@@ -373,17 +373,12 @@ impl Store {
         from: &MemberId,
         since: UnixMillis,
     ) -> StoreResult<Vec<Message>> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            message_columns!(),
-            " FROM messages m WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
-             ORDER BY m.seq DESC LIMIT 200"
-        ))
-        .bind(room.as_str())
-        .bind(from.as_str())
-        .bind(since)
-        .fetch_all(&self.reader)
-        .await?;
+        let rows = sqlx::query(RECENT_MESSAGES_OF)
+            .bind(room.as_str())
+            .bind(from.as_str())
+            .bind(since)
+            .fetch_all(&self.reader)
+            .await?;
         rows.iter().map(rows::message_from_row).collect()
     }
 
@@ -449,6 +444,16 @@ const NEEDS_HUMAN_COUNT: &str = "SELECT COUNT(*) FROM messages WHERE room_id = ?
 /// partial index `deliveries_in_turn`, as in [`NEEDS_HUMAN_COUNT`].
 const TURN_SLOTS: &str = "SELECT DISTINCT recipient FROM deliveries \
      WHERE room_id = ? AND state = 'in_turn' ORDER BY recipient";
+
+/// The query of [`Store::recent_messages_of`]. It reads the index
+/// `messages_by_sender`: the duplicate check runs it on each post, so it must
+/// not walk the messages of the room. A test checks the plan.
+const RECENT_MESSAGES_OF: &str = concat!(
+    "SELECT ",
+    message_columns!(),
+    " FROM messages m WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
+     ORDER BY m.created_at DESC LIMIT 200"
+);
 
 /// The query of [`Store::turn_starts`].
 const TURN_STARTS: &str =
@@ -1151,8 +1156,14 @@ mod tests {
             (NEEDS_HUMAN_COUNT, "messages_undecided"),
             (TURN_SLOTS, "deliveries_in_turn"),
             (TURN_STARTS, "turns_by_member"),
+            (RECENT_MESSAGES_OF, "messages_by_sender"),
         ] {
-            let plan = plan_of(&store, query, &["x", "0"][..query.matches('?').count()]).await;
+            let plan = plan_of(
+                &store,
+                query,
+                &["x", "y", "0"][..query.matches('?').count()],
+            )
+            .await;
             let text = plan.join("\n");
             assert!(
                 plan.iter().any(|step| step.contains(index)),
@@ -1190,7 +1201,9 @@ mod tests {
 
         assert_eq!(store.needs_human_count(&room.id).await.unwrap(), 1);
         let recent = store.recent_messages_of(&room.id, &h.id, 0).await.unwrap();
-        assert_eq!(recent.iter().map(|m| m.seq).collect::<Vec<_>>(), [2, 1]);
+        let mut seqs: Vec<_> = recent.iter().map(|m| m.seq).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, [1, 2]);
         assert!(
             store
                 .recent_messages_of(&room.id, &a.id, 0)

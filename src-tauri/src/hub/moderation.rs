@@ -84,7 +84,9 @@ impl Hub {
 
     /// At a reopen: adds the deadline of each undecided message of the room
     /// again (`Store::undecided`).
-    #[expect(dead_code, reason = "lifecycle.rs calls it at a reopen (#218)")]
+    // `allow`, not `expect`: #218 calls it from `lifecycle.rs` and must not
+    // edit this file (#219 owns it). #219 removes the attribute.
+    #[allow(dead_code, reason = "lifecycle.rs calls it at a reopen (#218)")]
     pub(super) async fn rearm_room(&mut self, room: &Room) -> Result<(), HubError> {
         let _ = room;
         Ok(())
@@ -92,7 +94,7 @@ impl Hub {
 
     /// At the remove of the moderator: each undecided message of the room
     /// goes to `needs_human` at once, and its deadline goes.
-    #[expect(dead_code, reason = "lifecycle.rs calls it at a remove (#218)")]
+    #[allow(dead_code, reason = "lifecycle.rs calls it at a remove (#218)")]
     pub(super) async fn moderator_removed(
         &mut self,
         room: &Room,

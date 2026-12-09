@@ -240,7 +240,7 @@ pub enum HubError {
         "the body has {bytes} bytes; the limit is {limit}. Put the content in a file and send the path"
     )]
     BodyTooLarge { bytes: usize, limit: usize },
-    #[error("only the human can send to all; name the members")]
+    #[error("only the human and the moderator can send to all; name the members")]
     AllNotAllowed,
     #[error("reply_to {0} is not a message of this room")]
     UnknownReplyTo(Seq),
@@ -777,7 +777,7 @@ mod tests {
             ),
             (
                 HubError::AllNotAllowed,
-                "only the human can send to all; name the members",
+                "only the human and the moderator can send to all; name the members",
             ),
             (
                 HubError::UnknownReplyTo(99),
