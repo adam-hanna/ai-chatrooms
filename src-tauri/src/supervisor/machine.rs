@@ -386,6 +386,12 @@ pub enum Effect {
     /// input text. The agent never got that prompt in this turn.
     MarkCliTurn(TurnId),
     Transcript(TranscriptItem),
+    /// A warning on the member with no turn (PRD 8.6, issue #201): the text
+    /// of a recoverable `Error` of the driver while the input of a prompt
+    /// waits for its turn (for example the silence warning of a written
+    /// prompt that the CLI did not start). The actor shows it as activity
+    /// with no turn ID. The text can hold driver text: never log it.
+    MemberWarning(String),
     /// `shutdown` of the driver with its limit, revoke its bus URL, drop it.
     /// With no driver (a failed `create`) it does nothing.
     DropDriver,
@@ -740,6 +746,7 @@ impl fmt::Debug for Effect {
                 .field(&SafeId(turn.as_str()))
                 .finish(),
             Effect::Transcript(item) => f.debug_tuple("Transcript").field(item).finish(),
+            Effect::MemberWarning(text) => write!(f, "MemberWarning(<{} bytes>)", text.len()),
             Effect::DropDriver => f.write_str("DropDriver"),
             Effect::EndSession => f.write_str("EndSession"),
             Effect::ShutdownDriver => f.write_str("ShutdownDriver"),
@@ -851,6 +858,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::MarkCliTurn(_) => "MarkCliTurn",
         Effect::EndTurn { .. } => "EndTurn",
         Effect::Transcript(_) => "Transcript",
+        Effect::MemberWarning(_) => "MemberWarning",
         Effect::DropDriver => "DropDriver",
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
@@ -1818,7 +1826,8 @@ impl Machine {
             Effect::BeginTurn { .. }
             | Effect::EndTurn { .. }
             | Effect::MarkCliTurn(_)
-            | Effect::Transcript(_) => {
+            | Effect::Transcript(_)
+            | Effect::MemberWarning(_) => {
                 // A record of the transcript. No member state and no delivery
                 // depends on it. The startup closes a turn row that stays open.
                 Self::log(out, format!("{name} failed; the record is lost"));
@@ -1920,6 +1929,21 @@ impl Machine {
             _ => self.current_turn(),
         };
         let Some(turn) = turn else {
+            // Issue #201 (review round 1 of PR #203, P2-1): the input of a
+            // prompt waits for its turn, and no turn runs. A recoverable
+            // `Error` (the silence warning of PRD 8.6 for a written prompt)
+            // is a warning on the member, shown as activity (design 7).
+            if let DriverEvent::Error {
+                message,
+                recoverable: true,
+                ..
+            } = &event
+                && self.turn.as_ref().is_some_and(|turn| !turn.begun)
+            {
+                Self::log(out, "a warning while the input waits for its turn");
+                out.push(Effect::MemberWarning(message.clone()));
+                return;
+            }
             Self::log(
                 out,
                 format!("{} with no turn is ignored", event_name(&event)),
@@ -3856,6 +3880,7 @@ mod tests {
                     turn: turn_id.clone(),
                     stop: StopReason::Failed,
                 },
+                Effect::MemberWarning(token.to_owned()),
             ];
             for event in events(token) {
                 list.push(Effect::Transcript(TranscriptItem {
@@ -5319,6 +5344,42 @@ mod tests {
         }
     }
 
+    /// Issue #201 (review round 1 of PR #203, P2-1): while the input of a
+    /// prompt waits for its turn and no turn runs, a recoverable `Error` (the
+    /// silence warning of a written prompt) is a warning on the member. Each
+    /// other error with no turn is still ignored, and an error in a running
+    /// turn stays in its transcript.
+    #[test]
+    fn a_warning_while_the_input_waits_for_its_turn_is_a_member_warning() {
+        let warning = |recoverable| {
+            Input::Driver(DriverEvent::Error {
+                message: "The turn gave no event for 30 min.".to_owned(),
+                kind: ErrorKind::Other,
+                recoverable,
+            })
+        };
+        let mut m = idle_resumed();
+        // No prompt waits: ignored.
+        assert_eq!(run(&mut m, warning(true)), vec![]);
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        assert_eq!(
+            run(&mut m, warning(true)),
+            vec![Effect::MemberWarning(
+                "The turn gave no event for 30 min.".to_owned()
+            )]
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        // An error that is not recoverable changes nothing here.
+        assert_eq!(run(&mut m, warning(false)), vec![]);
+        // In the turn, the warning goes to its transcript.
+        run(&mut m, started("t1"));
+        assert!(matches!(
+            &run(&mut m, warning(true))[..],
+            [Effect::Transcript(TranscriptItem { turn: t, .. })] if *t == turn("t1")
+        ));
+    }
+
     /// Issue #201 (P3-2 of the review round 2 of PR #199): after `Ok`, only
     /// a `TurnCompleted` that lists the input finishes it as done. The end
     /// of the returned turn with no input list is a fault of the driver:
@@ -6607,6 +6668,7 @@ mod tests {
                         );
                     }
                     Effect::Transcript(item) => assert!(self.begun.contains(&item.turn)),
+                    Effect::MemberWarning(_) => {}
                     Effect::DropDriver => {
                         self.driver_live = false;
                         self.driver_ready = false;
