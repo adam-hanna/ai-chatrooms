@@ -225,11 +225,10 @@ struct State {
     ready: bool,
     /// The session ID that each `system/init` must have.
     session_id: Option<SessionId>,
-    /// The `uuid` on stdin of each input of the running turn, and the input
-    /// of the supervisor.
+    /// The `uuid` on stdin of the last prompt, and the input of the
+    /// supervisor. It stays while the prompt waits for its turn (issue #201)
+    /// and while that turn runs.
     wire_inputs: HashMap<InputId, InputId>,
-    /// The inputs of the running turn, as the supervisor names them.
-    turn_inputs: Vec<InputId>,
     /// An `Error` event that ends the running turn went out already.
     turn_error_sent: bool,
     /// The time of the last event of the running turn, or of its prompt.
@@ -316,11 +315,20 @@ impl State {
         }
     }
 
-    /// The facts of a new turn.
-    fn begin_turn(&mut self, input: InputId, wire: InputId) {
+    /// The facts of a written prompt. Its turn starts at its
+    /// `command_lifecycle` `started` line (issue #201). The silence of PRD
+    /// 8.6 counts from the write.
+    fn note_prompt(&mut self, input: InputId, wire: InputId) {
         self.wire_inputs.clear();
-        self.wire_inputs.insert(wire, input.clone());
-        self.turn_inputs = vec![input];
+        self.wire_inputs.insert(wire, input);
+        self.last_event = Some(Instant::now());
+        self.silence_warned = false;
+    }
+
+    /// The facts of a new turn that the parser started: the turn of a
+    /// written prompt (issue #201), a turn that the CLI started by itself
+    /// (#195), or a steered input that runs as a turn of its own (M3).
+    fn begin_turn(&mut self) {
         self.turn_error_sent = false;
         self.last_event = Some(Instant::now());
         self.silence_warned = false;
@@ -329,22 +337,12 @@ impl State {
         self.init_seen = false;
     }
 
-    /// The facts of a new turn that the parser started (#195), with no input
-    /// of the supervisor.
-    fn begin_parser_turn(&mut self) {
-        self.turn_inputs.clear();
-        self.turn_error_sent = false;
-        self.last_event = Some(Instant::now());
-        self.silence_warned = false;
-        self.line_dropped = false;
-        self.cli_request_open = false;
-        self.init_seen = false;
-    }
-
-    /// The facts of a turn that ended.
+    /// The facts of a turn that ended. A written prompt that waits keeps its
+    /// `uuid` (issue #201).
     fn end_turn(&mut self) {
-        self.wire_inputs.clear();
-        self.turn_inputs.clear();
+        if self.parser.written_prompt().is_none() {
+            self.wire_inputs.clear();
+        }
         self.turn_error_sent = false;
         self.silence_warned = false;
         self.line_dropped = false;
@@ -362,6 +360,15 @@ impl State {
     /// The input of the supervisor for an input ID on stdin.
     fn input_of(&self, wire: InputId) -> InputId {
         self.wire_inputs.get(&wire).cloned().unwrap_or(wire)
+    }
+
+    /// The inputs of the running turn, as the supervisor names them.
+    fn running_inputs(&self) -> Vec<InputId> {
+        self.parser
+            .running_inputs()
+            .iter()
+            .map(|wire| self.input_of(wire.clone()))
+            .collect()
     }
 }
 
@@ -857,9 +864,14 @@ enum Timer {
     LostLine,
 }
 
-/// The earliest timer of the running turn.
+/// The earliest timer of the running turn, or of a written prompt whose turn
+/// did not start (issue #201: the silence warning of PRD 8.6 also covers a
+/// prompt that the CLI never starts).
 fn next_timer(state: &State, limits: &Limits) -> Option<(Instant, Timer)> {
-    if state.closed || !state.ready || state.parser.running_turn().is_none() {
+    if state.closed
+        || !state.ready
+        || (state.parser.running_turn().is_none() && state.parser.written_prompt().is_none())
+    {
         return None;
     }
     // Only a lost line that no later line showed to be no `result` arms a
@@ -1103,13 +1115,13 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     inputs,
                 });
             }
-            // The parser started a turn that `prompt` did not start: a turn
-            // that the CLI started by itself (#195), or a steered input that
-            // runs as a turn of its own (M3). It gets the facts of a new turn,
-            // with no input of the supervisor. Its `system/init` comes after
-            // this event in the same results.
+            // The parser started a turn: the turn of a written prompt at its
+            // `started` line (issue #201), a turn that the CLI started by
+            // itself (#195), or a steered input that runs as a turn of its
+            // own (M3). It gets the facts of a new turn. Its `system/init`
+            // comes after this event.
             Parsed::Event(DriverEvent::TurnStarted { turn_id }) => {
-                state.begin_parser_turn();
+                state.begin_turn();
                 state.push(DriverEvent::TurnStarted { turn_id });
             }
             Parsed::Event(event) => {
@@ -1331,7 +1343,7 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
                 recoverable: false,
             });
         }
-        let inputs = std::mem::take(&mut state.turn_inputs);
+        let inputs = state.running_inputs();
         state.push(DriverEvent::TurnCompleted {
             turn_id,
             stop: StopReason::Failed,
@@ -1740,19 +1752,21 @@ impl ClaudeDriver {
                 tracing::debug!(member = %self.member, "claude: a prompt after the exit is refused");
                 return Err(DriverError::Exited { code: info.code });
             }
+            // The turn does not start here: the parser gives its
+            // `TurnStarted` at the `command_lifecycle` `started` line of
+            // `wire` (issue #201). The CLI can start a turn of its own in the
+            // moment of this write; that turn is then a turn of the CLI, and
+            // the prompt waits.
             match state.parser.on_prompt(&wire) {
                 Ok(turn_id) => {
-                    state.begin_turn(input.id.clone(), wire);
-                    let target = state.push(DriverEvent::TurnStarted {
-                        turn_id: turn_id.clone(),
-                    });
-                    Ok((turn_id, target))
+                    state.note_prompt(input.id.clone(), wire);
+                    Ok(turn_id)
                 }
                 Err(error) => Err(error),
             }
         };
-        let (turn_id, target) = match started {
-            Ok(started) => started,
+        let turn_id = match started {
+            Ok(turn_id) => turn_id,
             Err(error) => {
                 // A turn runs that the CLI started by itself (#195). Its
                 // `TurnStarted` is in the outbox: send it before the refusal,
@@ -1762,10 +1776,8 @@ impl ClaudeDriver {
                 return Err(error);
             }
         };
+        // The reader arms the silence timer of the written prompt.
         session.shared.turn_started.notify_one();
-        // `TurnStarted` goes out before the CLI has the input, so it comes
-        // before each event of the turn.
-        session.shared.flush_to(target).await;
         if let Err(error) = session.write_line(line, self.limits.write).await {
             return Err(match error {
                 // The stdin pipe broke: the process is dying, or it closed
@@ -2173,7 +2185,7 @@ mod tests {
 
     fn init_line() -> String {
         format!(
-            r#"{{"type":"system","subtype":"init","session_id":"{SID}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":[{{"name":"room","status":"connected"}}]}}"#
+            r#"{{"type":"system","subtype":"init","session_id":"{SID}","apiKeySource":"none","served_by_anthropic":true,"mcp_servers":[{{"name":"room","status":"connected"}}],"capabilities":["msg_lifecycle_v1"]}}"#
         )
     }
 
@@ -2187,6 +2199,27 @@ mod tests {
         format!(
             r#"{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"result":"ok","session_id":"{SID}"}}"#
         )
+    }
+
+    fn lifecycle_line(wire: &str, state: &str) -> String {
+        format!(
+            r#"{{"type":"command_lifecycle","command_uuid":"{wire}","state":"{state}","session_id":"{SID}"}}"#
+        )
+    }
+
+    /// The driver writes a prompt, and the CLI starts its turn at the
+    /// `started` line (#201). The `TurnStarted` of the turn is taken out of
+    /// the outbox.
+    fn start_prompted_turn(state: &mut State, input: &str, wire: &str) {
+        let wire_id = InputId::from(wire);
+        state.parser.on_prompt(&wire_id).unwrap();
+        state.note_prompt(InputId::from(input), wire_id);
+        let parsed = state.parser.on_line(&lifecycle_line(wire, "started"));
+        on_parsed(state, parsed);
+        assert!(matches!(
+            state.outbox.pop_back(),
+            Some((_, DriverEvent::TurnStarted { .. }))
+        ));
     }
 
     /// A ready session with a running turn, its event receiver and the
@@ -2211,9 +2244,7 @@ mod tests {
         ));
         {
             let mut state = shared.lock();
-            let wire = InputId::from("wire-1");
-            state.parser.on_prompt(&wire).unwrap();
-            state.begin_turn(InputId::from("input-1"), wire);
+            start_prompted_turn(&mut state, "input-1", "wire-1");
         }
         // Each turn of the CLI starts with a `system/init`.
         on_stdout_line(&shared, &init_line());
@@ -2240,9 +2271,7 @@ mod tests {
         );
         {
             let mut state = shared.lock();
-            let wire = InputId::from("wire-1");
-            state.parser.on_prompt(&wire).unwrap();
-            state.begin_turn(InputId::from("input-1"), wire);
+            start_prompted_turn(&mut state, "input-1", "wire-1");
         }
         (shared, receiver, stops)
     }
@@ -2352,6 +2381,78 @@ mod tests {
         mark_dropped(&idle);
         assert!(!idle.lock().line_dropped);
         assert_eq!(timer_kind(&idle, &limits), None);
+    }
+
+    /// Issue #201: a written prompt has the silence timer of PRD 8.6 before
+    /// its turn starts. It keeps its `uuid` over a turn of the CLI, so that
+    /// a later turn that lists it names the input of the supervisor: the
+    /// turn of the CLI that takes it, or its own turn after `started`.
+    #[tokio::test(start_paused = true)]
+    async fn a_written_prompt_waits_over_a_turn_of_the_cli() {
+        let limits = short_limits();
+        for taken in [true, false] {
+            let (events, _receiver) = mpsc::channel(64);
+            let shared = Shared::new(
+                events,
+                State {
+                    ready: true,
+                    session_id: Some(SessionId::from(SID)),
+                    ..State::default()
+                },
+            );
+            {
+                let mut state = shared.lock();
+                let wire = InputId::from("wire-1");
+                state.parser.on_prompt(&wire).unwrap();
+                state.note_prompt(InputId::from("input-1"), wire);
+            }
+            assert_eq!(timer_kind(&shared, &limits), Some(Timer::Silence));
+            assert!(
+                outbox_kinds(&shared).is_empty(),
+                "no TurnStarted at the write"
+            );
+            // The CLI starts its own turn before `started` of the prompt.
+            on_stdout_line(&shared, &lifecycle_line("wire-1", "queued"));
+            on_stdout_line(&shared, &init_line());
+            if taken {
+                on_stdout_line(&shared, &lifecycle_line("wire-1", "started"));
+            }
+            on_stdout_line(&shared, &result_line());
+            if !taken {
+                on_stdout_line(&shared, &lifecycle_line("wire-1", "started"));
+                on_stdout_line(&shared, &init_line());
+                on_stdout_line(&shared, &result_line());
+            }
+            let marks: Vec<(String, Vec<InputId>)> = shared
+                .lock()
+                .outbox
+                .iter()
+                .filter_map(|(_, event)| match event {
+                    DriverEvent::TurnStarted { .. } => Some(("start".to_owned(), Vec::new())),
+                    DriverEvent::TurnCompleted { stop, inputs, .. } => {
+                        Some((format!("end {stop:?}"), inputs.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let input = vec![InputId::from("input-1")];
+            let expected = if taken {
+                vec![
+                    ("start".to_owned(), Vec::new()),
+                    ("end Completed".to_owned(), input),
+                ]
+            } else {
+                vec![
+                    ("start".to_owned(), Vec::new()),
+                    ("end Completed".to_owned(), Vec::new()),
+                    ("start".to_owned(), Vec::new()),
+                    ("end Completed".to_owned(), input),
+                ]
+            };
+            assert_eq!(marks, expected, "taken {taken}");
+            assert!(shared.lock().wire_inputs.is_empty());
+            assert_eq!(timer_kind(&shared, &limits), None);
+        }
     }
 
     /// PRD 8.6: a permission request that waits stops the warning. Another
@@ -2571,9 +2672,7 @@ mod tests {
             shared.lock().outbox.clear();
             {
                 let mut state = shared.lock();
-                let wire = InputId::from("wire-2");
-                state.parser.on_prompt(&wire).unwrap();
-                state.begin_turn(InputId::from("input-2"), wire);
+                start_prompted_turn(&mut state, "input-2", "wire-2");
             }
             if let Some(init) = second_init {
                 on_stdout_line(&shared, init);

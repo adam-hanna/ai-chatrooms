@@ -95,6 +95,9 @@ struct Measure {
 fn measure(name: &'static str, line: String) -> Measure {
     let mut parser = StreamParser::new();
     parser.on_prompt(&InputId::from("in-1")).unwrap();
+    // The turn of the prompt starts at its `started` line (issue #201).
+    parser.on_line(r#"{"type":"command_lifecycle","command_uuid":"in-1","state":"started"}"#);
+    assert!(parser.running_turn().is_some());
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
     let parsed = parser.on_line(&line);

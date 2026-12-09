@@ -935,6 +935,18 @@ impl Actor {
                 Err(error) => self.effect_failed(Effect::MarkCliTurn(turn), &error),
             },
             Effect::Transcript(item) => self.transcript(item).await,
+            Effect::MemberWarning(text) => {
+                self.flush_text().await;
+                self.flush_activity();
+                self.send_activity(
+                    None,
+                    ActivityKind::Error,
+                    Activity {
+                        text: Some(text),
+                        ..Activity::default()
+                    },
+                );
+            }
             Effect::DropDriver => self.drop_driver().await,
             Effect::ShutdownDriver => {
                 // The next startup recovers a finish that waits for its
@@ -1592,7 +1604,7 @@ impl Actor {
     fn flush_activity(&mut self) {
         if let Some((turn, text, _)) = self.activity.take() {
             self.send_activity(
-                turn,
+                Some(turn),
                 ActivityKind::Text,
                 Activity {
                     text: Some(text),
@@ -1605,14 +1617,16 @@ impl Actor {
     /// Emits one activity, after the joined text that waits.
     fn emit(&mut self, turn: TurnId, kind: ActivityKind, activity: Activity) {
         self.flush_activity();
-        self.send_activity(turn, kind, activity);
+        self.send_activity(Some(turn), kind, activity);
     }
 
-    fn send_activity(&self, turn: TurnId, kind: ActivityKind, activity: Activity) {
+    /// Sends one activity. `turn` is `None` for a warning on the member with
+    /// no turn (`Effect::MemberWarning`).
+    fn send_activity(&self, turn: Option<TurnId>, kind: ActivityKind, activity: Activity) {
         self.ctx.events.emit(UiEvent::Activity(ActivityEvent {
             room_id: self.room.id.clone(),
             member_id: self.member.id.clone(),
-            turn_id: Some(turn),
+            turn_id: turn,
             kind,
             text: activity.text,
             tool: activity.tool,
@@ -1792,6 +1806,7 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::EndTurn { .. } => "EndTurn",
         Effect::MarkCliTurn(_) => "MarkCliTurn",
         Effect::Transcript(_) => "Transcript",
+        Effect::MemberWarning(_) => "MemberWarning",
         Effect::DropDriver => "DropDriver",
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",

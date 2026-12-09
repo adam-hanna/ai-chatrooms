@@ -347,45 +347,44 @@ async fn a_refused_prompt_after_a_stop_request_counts_no_attempt_and_restarts() 
     h.shut_down(&core).await;
 }
 
-/// Each of the first two processes closes its stdin before the `mcp_status`
-/// reply. The first one breaks the first turn: the member restarts. The
-/// second one is a resume, so the member is idle and prompts the message:
-/// `TurnStarted` goes out, the write finds a broken pipe, and the prompt
-/// returns `Exited`. The turn began, so one attempt counts, and the member
-/// restarts again. The third process runs the message.
+/// The first process runs the first turn and then closes its stdin. The
+/// member prompts the message: the write finds a broken pipe, and the
+/// prompt returns `Exited`. The CLI did not get the line, so no
+/// `command_lifecycle` `started` line and no `TurnStarted` came (issue
+/// #201): no attempt counts, and the member resumes. The second process runs
+/// the message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_broken_stdin_at_a_prompt_counts_one_attempt_and_restarts() {
-    let h = Harness::new(&["close_stdin", "close_stdin", "normal"]);
+async fn a_broken_stdin_at_a_prompt_counts_no_attempt_and_restarts() {
+    let h = Harness::new(&["close_stdin_after_turn", "normal"]);
     let core = h.start().await;
     let (room, member) = h.room_with_message(&core).await;
 
     let attempts = h.wait_done(&core, &room, &member).await;
     assert_eq!(
-        attempts, 1,
-        "the prompt with a broken stdin counts one attempt"
+        attempts, 0,
+        "the prompt with a broken stdin never started, so it counts no attempt"
     );
 
-    // Two restarts, each one a resume of the session.
+    // One restart: a resume of the session.
     let starts = h.starts();
-    assert_eq!(starts.len(), 3, "{starts:#?}");
+    assert_eq!(starts.len(), 2, "{starts:#?}");
     assert!(starts[0].contains("--session-id"), "{}", starts[0]);
     assert!(starts[1].contains("--resume"), "{}", starts[1]);
-    assert!(starts[2].contains("--resume"), "{}", starts[2]);
-    // The member prompted the message two times: on the second process and
-    // on the third.
+    // The member prompted the message two times: on the first process and
+    // on the second.
     assert_eq!(
         prompts_of_messages(&h.sink, &member),
         2,
         "{:?}",
         member_states(&h.sink, &member)
     );
-    // Only the third process read a user message.
-    assert_eq!(h.user_lines(), 1, "{:#?}", h.record());
-    // The first turn and the first turn of the message failed at the exit.
-    // The second turn of the message completed.
+    // The first process read the first turn, the second one the message.
+    assert_eq!(h.user_lines(), 2, "{:#?}", h.record());
+    // The first turn completed. The first prompt of the message has no
+    // turn. The turn of the message completed.
     assert_eq!(
         turn_states(&core, &member).await,
-        [TurnState::Failed, TurnState::Failed, TurnState::Completed]
+        [TurnState::Completed, TurnState::Completed]
     );
     h.shut_down(&core).await;
 }
@@ -498,6 +497,95 @@ async fn a_turn_that_the_cli_starts_by_itself_reaches_the_store_and_the_ui() {
     );
     // One process: no restart.
     assert_eq!(h.starts().len(), 1, "{:#?}", h.starts());
+    h.shut_down(&core).await;
+}
+
+/// The triggers and the states of the `turns` rows of the member.
+async fn turn_rows(core: &Core, member: &MemberId) -> Vec<(TurnTrigger, TurnState)> {
+    core.store()
+        .supervisor()
+        .turns_of(member)
+        .await
+        .unwrap()
+        .iter()
+        .map(|turn| (turn.trigger, turn.state))
+        .collect()
+}
+
+/// Issue #201 (the known limit of design 5.4 before it): the CLI starts a
+/// turn by itself in the moment when the member prompts the message (the
+/// recording `turn-control/prompt-race`). That turn is a turn of the CLI: it
+/// does not finish the delivery. The message finishes at the end of its own
+/// turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_of_the_cli_at_a_prompt_does_not_finish_the_message() {
+    let h = Harness::new(&["prompt_race"]);
+    let core = h.start().await;
+    let (room, member) = h.room_with_message(&core).await;
+    assert_eq!(h.wait_done(&core, &room, &member).await, 0);
+    assert_eq!(
+        turn_rows(&core, &member).await,
+        [
+            (TurnTrigger::Start, TurnState::Completed),
+            (TurnTrigger::Cli, TurnState::Completed),
+            (TurnTrigger::Delivery, TurnState::Completed),
+        ]
+    );
+    let turns = core.store().supervisor().turns_of(&member).await.unwrap();
+    assert_eq!(turns[1].input, "", "the turn of the CLI has no input text");
+    assert!(turns[2].input.contains(BODY));
+    assert_eq!(h.starts().len(), 1, "{:#?}", h.starts());
+    h.shut_down(&core).await;
+}
+
+/// Issue #201, the loss that the fix closes: the same race, and then the
+/// process exits in the turn of the message. Before #201 the delivery was
+/// `done` at the end of the turn of the CLI, and nothing sent it again. Now
+/// the failed turn of the message counts one attempt, the member resumes,
+/// and the second process runs the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exit_in_the_turn_of_a_message_after_a_turn_of_the_cli_sends_it_again() {
+    let h = Harness::new(&["prompt_race_exit", "normal"]);
+    let core = h.start().await;
+    let (room, member) = h.room_with_message(&core).await;
+    assert_eq!(h.wait_done(&core, &room, &member).await, 1);
+    assert_eq!(
+        turn_rows(&core, &member).await,
+        [
+            (TurnTrigger::Start, TurnState::Completed),
+            (TurnTrigger::Cli, TurnState::Completed),
+            (TurnTrigger::Delivery, TurnState::Failed),
+            (TurnTrigger::Delivery, TurnState::Completed),
+        ]
+    );
+    let users = h.user_messages();
+    assert_eq!(users.len(), 3, "{users:#?}");
+    assert!(users[1].contains(BODY) && users[2].contains(BODY));
+    let starts = h.starts();
+    assert_eq!(starts.len(), 2, "{starts:#?}");
+    assert!(starts[1].contains("--resume"), "{}", starts[1]);
+    h.shut_down(&core).await;
+}
+
+/// Issue #201: the CLI takes the message into the turn that it started by
+/// itself. That turn lists the message, so the delivery is `done` at its
+/// end, and the member is `idle` with no second turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_of_the_cli_that_takes_the_message_finishes_it() {
+    let h = Harness::new(&["prompt_joined"]);
+    let core = h.start().await;
+    let (room, member) = h.room_with_message(&core).await;
+    assert_eq!(h.wait_done(&core, &room, &member).await, 0);
+    assert_eq!(
+        turn_rows(&core, &member).await,
+        [
+            (TurnTrigger::Start, TurnState::Completed),
+            (TurnTrigger::Cli, TurnState::Completed),
+        ]
+    );
+    let done = core.store().deliveries(&room, 1).await.unwrap();
+    let turns = core.store().supervisor().turns_of(&member).await.unwrap();
+    assert_eq!(done[0].turn_id.as_ref(), Some(&turns[1].id));
     h.shut_down(&core).await;
 }
 
