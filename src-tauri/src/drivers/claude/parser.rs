@@ -113,13 +113,34 @@ const LIMIT_TEXTS: &[&str] = &[
 /// 429 or a refused `rate_limit_event` (#217, review round 1 of PR #235):
 /// spend limits, budgets and usage credits (the user must act), and the
 /// context errors (`Context limit reached`, `Prompt is too long`). The same
-/// vendor page. Such a turn is `Other`, so that its delivery can fail.
+/// vendor page. On an organization with usage-based billing, a spend-limit
+/// text says `usage limit` in place of `spend limit` (#237). Such a turn is
+/// `Other`, so that its delivery can fail. A text of
+/// [`WINDOW_RESET_TEXTS`] wins over this list.
 const NOT_LIMIT_TEXTS: &[&str] = &[
     "spend limit",
+    "individual usage limit",
+    "monthly usage limit",
     "budget",
     "credit",
     "context limit",
     "prompt is too long",
+];
+
+/// The texts that name the reset of a plan window (#237, review round 2 of
+/// PR #235). The vendor page (`code.claude.com/docs/en/errors`, "You've hit
+/// your monthly spend limit") says: when a plan window ran out, the
+/// spend-limit text also says when that window resets, for example
+/// `· your session limit resets 3:45pm`, and access returns at that time.
+/// Such a text is a limit, also when it names a spend limit or a budget. The
+/// windows are those of "Usage limits": session, weekly, Opus and Sonnet. A
+/// bare `resets` is not in the list: the gateway text `spend limit reached ·
+/// resets Dec 1` needs the operator, so it stays `Other`.
+const WINDOW_RESET_TEXTS: &[&str] = &[
+    "your session limit resets",
+    "your weekly limit resets",
+    "your opus limit resets",
+    "your sonnet limit resets",
 ];
 
 /// The `status` values of a `rate_limit_event` that permit requests (vendor
@@ -1308,10 +1329,12 @@ fn reset_in_text(text: &str) -> Option<UnixMillis> {
 /// request in this turn.
 ///
 /// The kind (#217): `LoginNeeded` for a login text at the start of `result`;
-/// else `Other` for a text of [`NOT_LIMIT_TEXTS`]; else `RateLimited` for the
-/// limit mark, for `api_error_status` 429, or for a limit text
-/// ([`LIMIT_TEXTS`]); else `Other`. The reset time comes from
-/// the `rate_limit_event`, else from the text.
+/// else `RateLimited` for a text that names a plan-window reset
+/// ([`WINDOW_RESET_TEXTS`], #237); else `Other` for a text of
+/// [`NOT_LIMIT_TEXTS`]; else `RateLimited` for the limit mark, for
+/// `api_error_status` 429, or for a limit text ([`LIMIT_TEXTS`]); else
+/// `Other`. The reset time comes from the `rate_limit_event`, else from the
+/// text.
 fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) -> DriverEvent {
     let text = result.result.as_deref().unwrap_or_default();
     // The texts of the vendor are at the start of `result`.
@@ -1320,10 +1343,11 @@ fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) 
         .any(|login| text.trim_start().starts_with(login))
     {
         ErrorKind::LoginNeeded
-    } else if !names_any(text, NOT_LIMIT_TEXTS)
-        && (limit.is_some()
-            || result.api_error_status == Some(STATUS_TOO_MANY_REQUESTS)
-            || names_any(text, LIMIT_TEXTS))
+    } else if names_any(text, WINDOW_RESET_TEXTS)
+        || (!names_any(text, NOT_LIMIT_TEXTS)
+            && (limit.is_some()
+                || result.api_error_status == Some(STATUS_TOO_MANY_REQUESTS)
+                || names_any(text, LIMIT_TEXTS)))
     {
         ErrorKind::RateLimited {
             resets_at: limit.flatten().or_else(|| reset_in_text(text)),
@@ -3397,6 +3421,61 @@ mod tests {
             }
             let parsed = feed(&mut parser, line);
             assert_eq!(failed_with(&parsed, &turn), kind, "{fields}");
+        }
+    }
+
+    /// #237 (review round 2 of PR #235, P2-1): a spend-limit text that names
+    /// a plan-window reset is a limit, because access returns at the reset.
+    /// The same text with no window reset, and the gateway text with a bare
+    /// `resets`, stay `Other`. Each text is tried with the text only, with
+    /// status 429, and after a refused `rate_limit_event`.
+    #[test]
+    fn a_spend_limit_text_with_a_window_reset_is_a_limit() {
+        /// The kind of a failed turn with `text`: with no other signal, with
+        /// status 429, and after a refused event with a reset time.
+        fn kinds(text: &str) -> [ErrorKind; 3] {
+            let line = |status: Option<u64>| {
+                result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                    "api_error_status": status, "result": text}))
+            };
+            let (mut parser, turn) = running();
+            let text_only = failed_with(&feed(&mut parser, line(None)), &turn);
+            let (mut parser, turn) = running();
+            let status = failed_with(&feed(&mut parser, line(Some(429))), &turn);
+            let (mut parser, turn) = running();
+            feed(
+                &mut parser,
+                rate_limit_event("rejected", Some(1_900_000_000)),
+            );
+            let event = failed_with(&feed(&mut parser, line(None)), &turn);
+            [text_only, status, event]
+        }
+        let no_time = ErrorKind::RateLimited { resets_at: None };
+        let event_time = ErrorKind::RateLimited {
+            resets_at: Some(1_900_000_000_000),
+        };
+        // The three probe texts of the review, and the other windows.
+        for text in [
+            "You've hit your monthly spend limit · your session limit resets 3:45pm",
+            "You've hit your team's shared budget · your weekly limit resets Mon 12:00am",
+            "You've hit your individual usage limit · your session limit resets 3:45pm",
+            "You\u{2019}ve hit your org's monthly spend limit · your Opus limit resets 5pm",
+            "You've hit your individual spend limit · your Sonnet limit resets 5pm",
+        ] {
+            assert_eq!(kinds(text), [no_time, no_time, event_time], "{text}");
+        }
+        // No plan-window reset: a wait does not end these texts.
+        for text in [
+            "spend limit reached · resets Dec 1",
+            "spend limit reached (daily; resets 2026-08-09 00:00 UTC)",
+            "This request exceeds your group's budget. Ask your organization's admins \
+             to raise it, or try again after it resets on November 1 at 00:00 UTC.",
+            "You've hit your monthly spend limit · raise it at https://example.invalid",
+            "You've hit your team's shared budget · ask your admin to raise it",
+            "You've hit your individual usage limit",
+            "You've hit your org's monthly usage limit · visit https://example.invalid",
+        ] {
+            assert_eq!(kinds(text), [ErrorKind::Other; 3], "{text}");
         }
     }
 
