@@ -2466,6 +2466,12 @@ Summary for #19:
 - A rate limit. The spike hit none: `usedPercent` stayed 0.
 - Old CLI builds, and CLI 0.163.0, which vibe-code tested.
 
+#### A failed turn with no error text (#206)
+
+The live tests of #76 (PR #193) saw Codex turns that ended `turn/completed` with `status: "failed"`, `error: null`, and no `error` notification before it: one turn of `codex_3_mcp_isolation`, after an `ok` bus call. The driver then sent only `TurnCompleted { Failed }`, and the UI showed no reason. The driver now also sends `Error { kind: Other, message: "Codex ended the turn as failed and gave no error text", recoverable: false }` before the end of such a turn. A failed turn that had an `error` notification or a `turn.error` gets no second error.
+
+In the same run of #76, `live_room` (Claude `impl`, Codex `reviewer`) had three Codex turns that failed in 94, 484 and 571 ms with no usage after the kill and relaunch of the core, and their error texts were not recorded. On 2026-12-09 `live_room` ran again with the error recording and the fix of #205 (PR #208): it passed (11 turns, no failed delivery). The failure did not occur again, so its cause is not known. Because the reviewer is the only Codex member in that scenario, the relaunch gives it a new process, and the loaded-thread bug of #205 cannot be shown to be the cause.
+
 ### Permissions (#12)
 
 Tested on 3 December 2026 with codex-cli 0.158.0 on macOS, on the subscription login (ChatGPT plan). The spike binary is `spikes/codex/src/bin/spike-codex-12.rs` (`spike-codex-12`). `spikes/README.md` tells how to run each step. The raw logs are in `spikes/logs/codex-12-*` (not in git). Scrubbed recordings are in `spikes/fixtures/codex-0.158.0/approval-*/` and `exec-sandbox-blocked/`. The spike spent 30 real turns, all with `gpt-6-luna` and the effort `low`.

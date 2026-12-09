@@ -52,6 +52,10 @@ pub const SUMMARY_MAX_BYTES: usize = 4096;
 /// forgotten, and its late result gives no event.
 const MAX_OPEN_TOOLS: usize = 1024;
 
+/// The text of the `Error` event of a turn that Codex ended `failed` with no
+/// error text (#206).
+pub const FAILED_WITH_NO_TEXT: &str = "Codex ended the turn as failed and gave no error text";
+
 /// The most Codex turn IDs of ended turns that the parser keeps, so that a
 /// late message of an ended turn gives no event and no error.
 const MAX_ENDED_TURNS: usize = 64;
@@ -545,6 +549,14 @@ impl ThreadParser {
                     recoverable: false,
                 });
             }
+        } else if stop == StopReason::Failed && active.final_error.is_none() {
+            // A failed turn with no error text (live test of #76, #206): the
+            // UI must still show why the turn ended.
+            events.push(DriverEvent::Error {
+                kind: ErrorKind::Other,
+                message: FAILED_WITH_NO_TEXT.into(),
+                recoverable: false,
+            });
         }
         events.push(DriverEvent::TurnCompleted {
             turn_id: active.id,
@@ -2198,6 +2210,51 @@ mod tests {
                 .is_err()
         );
         assert_eq!(parser.active_vendor_turn(), Some("v1"));
+    }
+
+    /// #206: a turn that Codex ends `failed` with `error: null` and no
+    /// `error` notification gets an `Error` with a text, so that the UI
+    /// shows why it ended. A failed turn with an error text gets no second
+    /// error.
+    #[test]
+    fn a_failed_turn_with_no_error_text_gets_an_error_event() {
+        let mut parser = running();
+        let events = parser
+            .on_notification("turn/completed", &completed("v1", "failed", Value::Null))
+            .unwrap();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    DriverEvent::Error { kind: ErrorKind::Other, message, recoverable: false },
+                    DriverEvent::TurnCompleted { stop: StopReason::Failed, .. },
+                ] if message == FAILED_WITH_NO_TEXT
+            ),
+            "{events:?}"
+        );
+        // After an `error` notification, the end adds no error.
+        let mut parser = running();
+        let note = json!({ "threadId": "t", "turnId": "v1", "willRetry": false,
+            "error": { "message": "the model failed", "codexErrorInfo": "other" } });
+        assert_eq!(parser.on_notification("error", &note).unwrap().len(), 1);
+        let events = parser
+            .on_notification("turn/completed", &completed("v1", "failed", Value::Null))
+            .unwrap();
+        assert!(
+            matches!(&events[..], [DriverEvent::TurnCompleted { .. }]),
+            "{events:?}"
+        );
+        // A completed or interrupted turn with no error gets no error.
+        for status in ["completed", "interrupted"] {
+            let mut parser = running();
+            let events = parser
+                .on_notification("turn/completed", &completed("v1", status, Value::Null))
+                .unwrap();
+            assert!(
+                matches!(&events[..], [DriverEvent::TurnCompleted { .. }]),
+                "{events:?}"
+            );
+        }
     }
 
     #[test]
