@@ -401,6 +401,14 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
         assert_eq!(params["model"], "fake-model-b");
         assert_eq!(config["model_reasoning_effort"], "low");
         assert_eq!(params["cwd"], cfg.cwd.to_str().unwrap());
+        // The trust of the working directory is in the thread only, so
+        // Codex writes none to the user's `config.toml` (#194).
+        let mut trust = serde_json::Map::new();
+        trust.insert(
+            cfg.cwd.to_str().unwrap().to_owned(),
+            json!({ "trust_level": "trusted" }),
+        );
+        assert_eq!(config["projects"], serde_json::Value::Object(trust));
     }
     // The bus URL is on stdin only, never in the arguments of the process.
     let pid = harness.pids()[1];
