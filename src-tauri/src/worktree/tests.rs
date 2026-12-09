@@ -1,7 +1,9 @@
 //! Tests of the worktree manager (issue #216). Each test makes throwaway git
 //! repositories in a temporary folder, with a throwaway `HOME`,
 //! `GIT_CONFIG_NOSYSTEM=1` and an empty `GIT_CONFIG_GLOBAL`, so that the git
-//! configuration of the user has no effect.
+//! configuration of the user has no effect. `GIT_CEILING_DIRECTORIES` stops
+//! git at the temporary folder, so that a `TMPDIR` inside a repository never
+//! makes a test use that repository.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -18,6 +20,29 @@ use crate::store::{DATABASE_FILE, Store};
 
 /// A UUID v7 room ID.
 const ROOM_ID: &str = "019b0a3e-7c1d-7f00-8a2b-4c5d6e7f8a9b";
+
+/// A git runner with `vars` and `extra`. With `first_dir`, that folder comes
+/// first in its `PATH`.
+fn runner(
+    vars: &BTreeMap<OsString, OsString>,
+    manager: &Arc<ProcessManager>,
+    extra: &[(&str, &str)],
+    first_dir: Option<&Path>,
+) -> Git {
+    let mut vars = vars.clone();
+    for (name, value) in extra {
+        vars.insert(name.into(), value.into());
+    }
+    if let Some(first) = first_dir {
+        let path = vars.get(OsStr::new("PATH")).cloned().unwrap_or_default();
+        let dirs = std::iter::once(first.to_path_buf()).chain(std::env::split_paths(&path));
+        vars.insert("PATH".into(), std::env::join_paths(dirs).unwrap());
+    }
+    Git::new(
+        Arc::new(AgentEnv::from_vars(vars)),
+        Arc::clone(manager) as Arc<dyn ProcessSpawner>,
+    )
+}
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -48,6 +73,7 @@ impl Fixture {
             ("HOME", home.into_os_string()),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
             ("GIT_CONFIG_GLOBAL", global.into_os_string()),
+            ("GIT_CEILING_DIRECTORIES", root.clone().into_os_string()),
             ("GIT_AUTHOR_NAME", "Test".into()),
             ("GIT_AUTHOR_EMAIL", "test@example.invalid".into()),
             ("GIT_COMMITTER_NAME", "Test".into()),
@@ -58,14 +84,7 @@ impl Fixture {
         .collect();
         let store = Store::open(&root.join(DATABASE_FILE)).await.unwrap();
         let manager = ProcessManager::without_watchdog(store.process_log());
-        let mut git_vars = vars.clone();
-        for (name, value) in extra {
-            git_vars.insert(name.into(), value.into());
-        }
-        let git = Git::new(
-            Arc::new(AgentEnv::from_vars(git_vars)),
-            Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
-        );
+        let git = runner(&vars, &manager, extra, None);
         Self {
             _dir: dir,
             root,
@@ -76,15 +95,42 @@ impl Fixture {
         }
     }
 
-    /// Runs git directly (not through the manager), for the set-up and the
-    /// checks of a test. Returns stdout.
-    fn sh(&self, dir: &Path, args: &[&str]) -> String {
-        let program = find_git(
+    /// A git runner with the variables of the fixture and `extra`. With
+    /// `first_dir`, that folder comes first in its `PATH`.
+    fn runner(&self, extra: &[(&str, &str)], first_dir: Option<&Path>) -> Git {
+        runner(&self.vars, &self.manager, extra, first_dir)
+    }
+
+    /// The git of the tests.
+    fn real_git(&self) -> PathBuf {
+        find_git(
             self.vars.get(OsStr::new("PATH")).map(OsString::as_os_str),
             Path::new("/usr/bin/git"),
         )
-        .expect("git for the tests");
-        let output = std::process::Command::new(program)
+        .expect("git for the tests")
+    }
+
+    /// A `git` script in `<root>/fake-bin` that writes a line for each run to
+    /// `git.log` (the arguments, `GIT_OPTIONAL_LOCKS`, `GIT_TERMINAL_PROMPT`
+    /// and `GIT_DIR`), then runs the real git. When `git.hang` exists, it
+    /// sleeps in place of git. Returns the folder.
+    fn fake_git(&self) -> PathBuf {
+        let bin = self.root.join("fake-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$*\" \"${{GIT_OPTIONAL_LOCKS-unset}}\" \"${{GIT_TERMINAL_PROMPT-unset}}\" \"${{GIT_DIR-unset}}\" >> \"$0.log\"\nif [ -f \"$0.hang\" ]; then exec sleep 30; fi\nexec '{}' \"$@\"\n",
+            self.real_git().display()
+        );
+        let path = bin.join("git");
+        std::fs::write(&path, script).unwrap();
+        platform::set_mode(&path, 0o755).unwrap();
+        bin
+    }
+
+    /// Runs git directly (not through the manager), for the set-up and the
+    /// checks of a test. Returns stdout.
+    fn sh(&self, dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new(self.real_git())
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -531,4 +577,344 @@ fn the_worktree_list_is_parsed() {
     );
     assert_eq!(entries[1].branch.as_deref(), Some("aichatrooms/s/impl"));
     assert_eq!(entries[2].branch, None);
+    assert!(entries[2].prunable);
+    assert!(!entries[1].prunable);
+}
+
+/// The paths of `git worktree list` of a repository.
+fn listed(f: &Fixture, repo: &Path) -> Vec<String> {
+    f.sh(repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_missing_worktree_of_the_user_stays_listed() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    // A worktree of the user on a disk that is not mounted now.
+    let external = f.root.join("external");
+    std::fs::create_dir_all(&external).unwrap();
+    let user_wt = external.join("user-wt");
+    f.sh(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "user",
+            user_wt.to_str().unwrap(),
+        ],
+    );
+    std::fs::rename(&external, f.root.join("unmounted")).unwrap();
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    // Case 4: the user deleted the folder of the member.
+    std::fs::remove_dir_all(&plan.path).unwrap();
+    f.git.ensure(&plan, false).await.unwrap();
+    assert_eq!(f.current_branch(&plan.path), plan.branch);
+    assert!(listed(&f, &repo).contains(&user_wt.to_string_lossy().into_owned()));
+    // `remove` of a worktree whose folder is gone.
+    std::fs::remove_dir_all(&plan.path).unwrap();
+    f.git.remove(&plan, false).await.unwrap();
+    let paths = listed(&f, &repo);
+    assert!(
+        paths.contains(&user_wt.to_string_lossy().into_owned()),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.contains(&plan.path.to_string_lossy().into_owned()),
+        "{paths:?}"
+    );
+    assert!(f.branches(&repo).contains(&plan.branch));
+}
+
+#[tokio::test]
+async fn ensure_refuses_a_plain_folder_at_a_stale_entry() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    std::fs::remove_dir_all(&plan.path).unwrap();
+    std::fs::create_dir_all(&plan.path).unwrap();
+    assert_eq!(
+        f.git.ensure(&plan, false).await,
+        Err(WorktreeError::PathTaken(plan.path.clone()))
+    );
+    assert_eq!(
+        f.git.remove(&plan, true).await,
+        Err(WorktreeError::PathTaken(plan.path.clone()))
+    );
+    assert!(plan.path.is_dir());
+}
+
+#[tokio::test]
+async fn a_link_in_the_folder_of_the_app_is_refused() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let outside = f.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let status = std::process::Command::new("ln")
+        .arg("-s")
+        .arg(&outside)
+        .arg(repo.join(".aichatrooms"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let plan = f.plan(&repo, "impl", None);
+    assert_eq!(
+        f.git.ensure(&plan, true).await,
+        Err(WorktreeError::PathTaken(plan.path.clone()))
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!f.branches(&repo).contains(&plan.branch));
+}
+
+#[tokio::test]
+async fn a_path_outside_the_folder_of_the_app_is_refused() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let user_wt = f.root.join("user-wt");
+    f.sh(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "user",
+            user_wt.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(user_wt.join("draft.txt"), "uncommitted").unwrap();
+    // An old row that names a worktree of the user.
+    let row = WorktreePlan {
+        repo: repo.clone(),
+        path: user_wt.clone(),
+        branch: "aichatrooms/old/impl".to_owned(),
+        base: None,
+    };
+    assert_eq!(
+        f.git.remove(&row, true).await,
+        Err(WorktreeError::PathTaken(user_wt.clone()))
+    );
+    assert!(user_wt.join("draft.txt").is_file());
+    let climbs = WorktreePlan {
+        path: repo.join(".aichatrooms/worktrees/../../../user-wt"),
+        ..row.clone()
+    };
+    assert!(matches!(
+        f.git.remove(&climbs, true).await,
+        Err(WorktreeError::PathTaken(_))
+    ));
+    let deep = WorktreePlan {
+        path: repo.join(".aichatrooms/worktrees/a/b/c"),
+        ..row.clone()
+    };
+    assert!(matches!(
+        f.git.ensure(&deep, true).await,
+        Err(WorktreeError::PathTaken(_))
+    ));
+    // A branch that is not a branch of the app.
+    let mut other_branch = f.plan(&repo, "impl", None);
+    other_branch.branch = "main".to_owned();
+    assert!(matches!(
+        f.git.ensure(&other_branch, false).await,
+        Err(WorktreeError::Git { step: "plan", .. })
+    ));
+    assert!(user_wt.join("draft.txt").is_file());
+}
+
+#[tokio::test]
+async fn ensure_refuses_a_folder_inside_a_repository() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let inner = repo.join("src");
+    std::fs::create_dir_all(&inner).unwrap();
+    let plan = f.plan(&inner, "impl", None);
+    assert_eq!(
+        f.git.ensure(&plan, true).await,
+        Err(WorktreeError::NotARepo(inner.clone()))
+    );
+    assert!(!inner.join(".aichatrooms").exists());
+    assert!(!f.branches(&repo).contains(&plan.branch));
+    assert!(
+        !repo.join(".git/info/exclude").is_file() || {
+            let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+            !text.lines().any(|line| line == EXCLUDE_LINE)
+        }
+    );
+}
+
+/// Sets a smudge filter for each file of the repository.
+fn smudge(f: &Fixture, repo: &Path, command: &str, required: bool) {
+    f.sh(repo, &["config", "filter.test.smudge", command]);
+    f.sh(
+        repo,
+        &[
+            "config",
+            "filter.test.required",
+            if required { "true" } else { "false" },
+        ],
+    );
+}
+
+/// A repository whose files pass the filter `test` at each checkout.
+fn filtered_repo(f: &Fixture) -> PathBuf {
+    let repo = f.repo("repo");
+    f.commit(&repo, ".gitattributes", "* filter=test\n");
+    repo
+}
+
+#[tokio::test]
+async fn a_failed_add_leaves_no_branch_and_the_retry_works() {
+    let f = Fixture::new().await;
+    let repo = filtered_repo(&f);
+    smudge(&f, &repo, "false", true);
+    let plan = f.plan(&repo, "impl", None);
+    let error = f.git.ensure(&plan, true).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WorktreeError::Git {
+                step: "worktree add",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!f.branches(&repo).contains(&plan.branch));
+    assert!(!listed(&f, &repo).contains(&plan.path.to_string_lossy().into_owned()));
+    smudge(&f, &repo, "cat", true);
+    // The retry is again a first start: the member has no session row.
+    f.git.ensure(&plan, true).await.unwrap();
+    assert_eq!(f.current_branch(&plan.path), plan.branch);
+    f.assert_each_run_ended().await;
+}
+
+#[tokio::test]
+async fn an_add_over_its_limit_is_stopped_and_leaves_no_branch() {
+    let f = Fixture::new().await;
+    let repo = filtered_repo(&f);
+    smudge(&f, &repo, "sleep 5; cat", true);
+    let plan = f.plan(&repo, "impl", None);
+    let slow = f
+        .runner(&[], None)
+        .with_limits(Duration::from_millis(800), Duration::from_secs(10));
+    assert_eq!(
+        slow.ensure(&plan, true).await,
+        Err(WorktreeError::Timeout("worktree add"))
+    );
+    f.assert_each_run_ended().await;
+    assert!(!f.branches(&repo).contains(&plan.branch));
+    assert!(!listed(&f, &repo).contains(&plan.path.to_string_lossy().into_owned()));
+    smudge(&f, &repo, "cat", true);
+    // A half-made folder that git did not remove would give `PathTaken`.
+    f.git.ensure(&plan, true).await.unwrap();
+    assert_eq!(f.current_branch(&plan.path), plan.branch);
+}
+
+#[tokio::test]
+async fn a_run_over_its_limit_is_stopped() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let bin = f.fake_git();
+    std::fs::write(bin.join("git.hang"), "").unwrap();
+    let git = f
+        .runner(&[], Some(&bin))
+        .with_limits(Duration::from_secs(30), Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        git.status(&f.plan(&repo, "impl", None)).await,
+        Err(WorktreeError::Timeout("rev-parse"))
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(f.assert_each_run_ended().await, 1);
+    for row in f.store.process_log().all_children().await.unwrap() {
+        let pid = row.pid.expect("a started run has a pid");
+        assert!(platform::facts(pid).is_none(), "pid {pid} still runs");
+    }
+    let info = git.inspect(&repo).await;
+    assert!(!info.is_git);
+    assert_eq!(
+        info.error,
+        Some(WorktreeError::Timeout("rev-parse").to_string())
+    );
+}
+
+#[tokio::test]
+async fn each_read_takes_no_optional_lock_and_no_run_can_prompt() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let bin = f.fake_git();
+    let git = f.runner(&[("GIT_DIR", "/nonexistent/.git")], Some(&bin));
+    let plan = f.plan(&repo, "impl", None);
+    git.ensure(&plan, true).await.unwrap();
+    git.status(&plan).await.unwrap();
+    git.inspect(&repo).await;
+    git.remove(&plan, false).await.unwrap();
+    let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
+    let mut reads = 0;
+    let mut writes = 0;
+    for line in log.lines() {
+        let fields: Vec<&str> = line.rsplitn(4, '|').collect();
+        let [git_dir, prompt, locks, args] = fields.as_slice() else {
+            panic!("bad line: {line}");
+        };
+        assert_eq!((*prompt, *git_dir), ("0", "unset"), "{line}");
+        let write = [" worktree add ", " worktree remove "]
+            .iter()
+            .any(|command| args.contains(command));
+        if write {
+            writes += 1;
+            assert_eq!(*locks, "unset", "{line}");
+        } else {
+            reads += 1;
+            assert_eq!(*locks, "0", "{line}");
+        }
+    }
+    assert!(log.contains(" status --porcelain"), "{log}");
+    assert_eq!(writes, 2, "{log}");
+    assert!(reads > 8, "{log}");
+}
+
+#[test]
+fn parallel_calls_add_one_exclude_line() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || add_exclude_line(&path).unwrap())
+            })
+            .collect();
+        let added = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|added| *added)
+            .count();
+        assert_eq!(added, 1);
+        let text = std::fs::read_to_string(path.join("info/exclude")).unwrap();
+        assert_eq!(text, "/.aichatrooms/\n");
+    }
+}
+
+#[test]
+fn the_stub_git_of_macos_counts_as_no_git() {
+    // macOS has the stub and names `xcode-select` in its hint. Other systems
+    // have no stub.
+    let has_stub = platform::GIT_INSTALL_HINT.contains("xcode-select");
+    for text in [
+        "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools)",
+        "xcode-select: note: No developer tools were found, requesting install.",
+    ] {
+        assert_eq!(platform::git_stub_without_tools(text), has_stub, "{text}");
+    }
+    assert!(!platform::git_stub_without_tools(
+        "fatal: not a git repository (or any of the parent directories): .git"
+    ));
 }

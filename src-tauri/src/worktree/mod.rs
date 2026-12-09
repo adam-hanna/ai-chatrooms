@@ -64,6 +64,8 @@ pub struct Git {
     env: Arc<AgentEnv>,
     /// Each git run is a recorded child of the core.
     spawner: Arc<dyn ProcessSpawner>,
+    /// 30 s for `worktree add`, 10 s for each other run.
+    limits: git::Limits,
 }
 
 impl fmt::Debug for Git {
@@ -92,7 +94,22 @@ impl Git {
         } else {
             env
         };
-        Self { env, spawner }
+        Self {
+            env,
+            spawner,
+            limits: git::Limits::default(),
+        }
+    }
+
+    /// The same runner with other time limits, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        mut self,
+        add: std::time::Duration,
+        other: std::time::Duration,
+    ) -> Self {
+        self.limits = git::Limits { add, other };
+        self
     }
 
     /// The git state of a folder, for the wizard. It never fails: a failure

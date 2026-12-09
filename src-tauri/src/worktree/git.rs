@@ -2,27 +2,31 @@
 //!
 //! Each run is a recorded child of the spawner (owner [`GIT_OWNER`]), in `/`,
 //! with `-C <folder>`, the agent environment, `GIT_TERMINAL_PROMPT=0` and a
-//! time limit: [`ADD_LIMIT`] for `worktree add`, [`RUN_LIMIT`] for each other
-//! run. git output goes only to the error texts and to debug logs.
+//! time limit ([`Limits`]). Each run that only reads also gets
+//! `GIT_OPTIONAL_LOCKS=0`. git output goes only to the error texts and to
+//! debug logs.
+//!
+//! The manager changes only the git state of the plan: the worktree at its
+//! path (in `<repo>/.aichatrooms/worktrees/`), its branch (made by this
+//! manager) and the exclude line. It never runs a command that changes each
+//! worktree of the repository, such as `git worktree prune`.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+use super::plan::{APP_DIR, BRANCH_PREFIX};
 use super::{GIT_OWNER, Git, WorktreeError, WorktreePlan};
 use crate::model::{MemberId, RepoInfo, WorktreeStatus};
 use crate::process::launcher::PIPE_GRACE;
 use crate::process::platform;
 use crate::process::{ChildControl, ChildSpec, ExitInfo, GracefulSignal, ManagedChild};
 
-/// The time limit of `git worktree add`.
-pub(super) const ADD_LIMIT: Duration = Duration::from_secs(30);
-
-/// The time limit of each other git run.
-pub(super) const RUN_LIMIT: Duration = Duration::from_secs(10);
+/// The folder of the worktrees in [`APP_DIR`].
+const WORKTREES_DIR: &str = "worktrees";
 
 /// The git of the system when the `PATH` of the agents has none.
 const SYSTEM_GIT: &str = "/usr/bin/git";
@@ -36,6 +40,28 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
 /// The maximum characters of git output in an error text.
 const MAX_MESSAGE: usize = 400;
+
+/// The wait after the graceful signal when `worktree add` passes its limit.
+/// git removes its half-made worktree when it gets `SIGTERM`.
+const ADD_STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// The time limits of the git runs.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    /// `git worktree add`: 30 s.
+    pub(super) add: Duration,
+    /// Each other run: 10 s.
+    pub(super) other: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            add: Duration::from_secs(30),
+            other: Duration::from_secs(10),
+        }
+    }
+}
 
 /// The output of a git run that ended.
 #[derive(Debug)]
@@ -84,30 +110,38 @@ struct Run<'a> {
     dir: &'a Path,
     args: Vec<OsString>,
     step: &'static str,
-    limit: Duration,
     /// `GIT_OPTIONAL_LOCKS=0`: a read that does not refresh the index.
     read_only: bool,
+    /// `worktree add`: the longer limit and a grace at the stop.
+    add: bool,
 }
 
 impl<'a> Run<'a> {
-    fn new(dir: &'a Path, step: &'static str, args: &[&OsStr]) -> Self {
+    /// A run that only reads.
+    fn read(dir: &'a Path, step: &'static str, args: &[&OsStr]) -> Self {
         Self {
             dir,
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             step,
-            limit: RUN_LIMIT,
-            read_only: false,
+            read_only: true,
+            add: false,
         }
     }
 
-    fn limit(mut self, limit: Duration) -> Self {
-        self.limit = limit;
-        self
+    /// A run that changes the repository.
+    fn write(dir: &'a Path, step: &'static str, args: &[&OsStr]) -> Self {
+        Self {
+            read_only: false,
+            ..Self::read(dir, step, args)
+        }
     }
 
-    fn read_only(mut self) -> Self {
-        self.read_only = true;
-        self
+    /// `git worktree add`.
+    fn add(dir: &'a Path, args: &[&OsStr]) -> Self {
+        Self {
+            add: true,
+            ..Self::write(dir, "worktree add", args)
+        }
     }
 }
 
@@ -133,6 +167,11 @@ pub(super) fn find_git(path_var: Option<&OsStr>, fallback: &Path) -> Option<Path
 async fn run(git: &Git, run: Run<'_>) -> Result<Output, WorktreeError> {
     let program =
         find_git(git.env.get("PATH"), Path::new(SYSTEM_GIT)).ok_or(WorktreeError::GitNotFound)?;
+    let (limit, grace) = if run.add {
+        (git.limits.add, ADD_STOP_GRACE)
+    } else {
+        (git.limits.other, Duration::ZERO)
+    };
     let mut args = vec![OsString::from("-C"), run.dir.as_os_str().to_owned()];
     args.extend(run.args);
     let mut extra_env = vec![("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())];
@@ -170,7 +209,7 @@ async fn run(git: &Git, run: Run<'_>) -> Result<Output, WorktreeError> {
     // git reads no input.
     drop(stdin);
     let reads = async { tokio::try_join!(read_limited(stdout), read_limited(stderr)) };
-    let outcome = tokio::time::timeout(run.limit, collect(reads, &mut control)).await;
+    let outcome = tokio::time::timeout(limit, collect(reads, &mut control)).await;
     let result = match outcome {
         Ok(Ok((exit, (stdout, stderr)))) => Ok(Output {
             exit,
@@ -192,7 +231,7 @@ async fn run(git: &Git, run: Run<'_>) -> Result<Output, WorktreeError> {
             "a git run ended"
         ),
         Err(error) => {
-            let exit = control.stop(Duration::ZERO).await;
+            let exit = control.stop(grace).await;
             tracing::debug!(
                 step = run.step,
                 %error,
@@ -278,7 +317,7 @@ pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
     let shown = path.to_string_lossy().into_owned();
     let toplevel = match run(
         git,
-        Run::new(path, "rev-parse", &[os("rev-parse"), os("--show-toplevel")]),
+        Run::read(path, "rev-parse", &[os("rev-parse"), os("--show-toplevel")]),
     )
     .await
     {
@@ -301,7 +340,7 @@ pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
     let mut errors = Vec::new();
     match run(
         git,
-        Run::new(
+        Run::read(
             top,
             "symbolic-ref",
             &[os("symbolic-ref"), os("--quiet"), os("--short"), os("HEAD")],
@@ -317,7 +356,7 @@ pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
     }
     match run_ok(
         git,
-        Run::new(
+        Run::read(
             top,
             "for-each-ref",
             &[
@@ -349,11 +388,11 @@ pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
 }
 
 /// Tells if the checkout at `dir` has uncommitted changes, also untracked
-/// files. The run takes no optional lock.
+/// files.
 async fn dirty(git: &Git, dir: &Path) -> Result<bool, WorktreeError> {
     let output = run_ok(
         git,
-        Run::new(dir, "status", &[os("status"), os("--porcelain")]).read_only(),
+        Run::read(dir, "status", &[os("status"), os("--porcelain")]),
     )
     .await?;
     Ok(!output.stdout.trim().is_empty())
@@ -365,6 +404,8 @@ pub(super) struct Entry {
     pub(super) path: PathBuf,
     /// The short branch name. `None` for a detached HEAD or a bare entry.
     pub(super) branch: Option<String>,
+    /// git sees that the folder of the entry is gone.
+    pub(super) prunable: bool,
 }
 
 /// Parses the output of `git worktree list --porcelain`.
@@ -376,63 +417,27 @@ pub(super) fn parse_worktree_list(text: &str) -> Vec<Entry> {
             entries.extend(current.take());
             current = Some(Entry {
                 path: PathBuf::from(path),
-                branch: None,
+                ..Entry::default()
             });
-        } else if let Some(branch) = line.strip_prefix("branch ")
-            && let Some(entry) = current.as_mut()
-        {
-            let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-            entry.branch = Some(branch.to_owned());
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(branch) = line.strip_prefix("branch ") {
+                let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+                entry.branch = Some(branch.to_owned());
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                entry.prunable = true;
+            }
         }
     }
     entries.extend(current);
     entries
 }
 
-/// The repository of a plan: its common git directory, and the path of the
-/// worktree with the real path of the repository. `NotARepo` when git does
-/// not see a repository at `plan.repo`.
+/// The repository of a plan.
 struct Repo {
     common_dir: PathBuf,
-    /// The worktree path of the plan, with the real path of the repository,
+    /// The worktree path of the plan, under the real path of the repository,
     /// so that it compares with the paths that git prints.
     path: PathBuf,
-}
-
-async fn open_repo(git: &Git, plan: &WorktreePlan) -> Result<Repo, WorktreeError> {
-    let output = run(
-        git,
-        Run::new(
-            &plan.repo,
-            "rev-parse",
-            &[os("rev-parse"), os("--git-common-dir")],
-        ),
-    )
-    .await?;
-    if !output.success() {
-        return match output.error("rev-parse") {
-            WorktreeError::GitNotFound => Err(WorktreeError::GitNotFound),
-            error => {
-                tracing::debug!(%error, "the repository of a worktree is not a git repository");
-                Err(WorktreeError::NotARepo(plan.repo.clone()))
-            }
-        };
-    }
-    let common_dir = PathBuf::from(first_line(&output.stdout));
-    // A relative common directory is relative to the folder of `-C`.
-    let common_dir = if common_dir.is_absolute() {
-        common_dir
-    } else {
-        plan.repo.join(common_dir)
-    };
-    let path = match (
-        std::fs::canonicalize(&plan.repo),
-        plan.path.strip_prefix(&plan.repo),
-    ) {
-        (Ok(real), Ok(rest)) => real.join(rest),
-        _ => plan.path.clone(),
-    };
-    Ok(Repo { common_dir, path })
 }
 
 /// The real path of `path` when it exists, else `path`.
@@ -440,26 +445,152 @@ fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The entry of `git worktree list` for the path of the plan, if any.
-async fn entry_of(
-    git: &Git,
-    plan: &WorktreePlan,
-    repo: &Repo,
-) -> Result<Option<Entry>, WorktreeError> {
+/// Checks that the plan names a worktree of the app: the path is
+/// `<repo>/.aichatrooms/worktrees/<room>/<member>` with no symbolic link
+/// after `<repo>`, and the branch starts with `aichatrooms/`. Returns the
+/// path under `real_repo`. A path from an old row or a link in the
+/// repository thus never makes git write outside the folder of the app.
+fn check_layout(plan: &WorktreePlan, real_repo: &Path) -> Result<PathBuf, WorktreeError> {
+    let taken = || WorktreeError::PathTaken(plan.path.clone());
+    let rest = plan.path.strip_prefix(&plan.repo).map_err(|_| taken())?;
+    let parts: Vec<Component<'_>> = rest.components().collect();
+    let layout = matches!(
+        parts.as_slice(),
+        [
+            Component::Normal(app),
+            Component::Normal(worktrees),
+            Component::Normal(_),
+            Component::Normal(_),
+        ] if *app == APP_DIR && *worktrees == WORKTREES_DIR
+    );
+    if !layout {
+        return Err(taken());
+    }
+    let mut folder = real_repo.to_path_buf();
+    for part in &parts {
+        folder.push(part);
+        if std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(taken());
+        }
+    }
+    let branch_ok = plan
+        .branch
+        .strip_prefix(BRANCH_PREFIX)
+        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1);
+    if !branch_ok || plan.branch.starts_with('-') {
+        return Err(WorktreeError::Git {
+            step: "plan",
+            message: format!("{} is not a branch of the app", plan.branch),
+        });
+    }
+    Ok(folder)
+}
+
+/// Opens the repository of a plan. `NotARepo` when `plan.repo` is not the
+/// top-level folder of a repository: a folder inside a repository would put
+/// the worktrees where the exclude line does not hide them.
+async fn open_repo(git: &Git, plan: &WorktreePlan) -> Result<Repo, WorktreeError> {
+    let output = run(
+        git,
+        Run::read(
+            &plan.repo,
+            "rev-parse",
+            &[
+                os("rev-parse"),
+                os("--show-toplevel"),
+                os("--git-common-dir"),
+            ],
+        ),
+    )
+    .await?;
+    let not_a_repo = || WorktreeError::NotARepo(plan.repo.clone());
+    if !output.success() {
+        return match output.error("rev-parse") {
+            WorktreeError::GitNotFound => Err(WorktreeError::GitNotFound),
+            error => {
+                tracing::debug!(%error, "the repository of a worktree is not a git repository");
+                Err(not_a_repo())
+            }
+        };
+    }
+    let mut lines = output.stdout.lines();
+    let (Some(toplevel), Some(common_dir)) = (lines.next(), lines.next()) else {
+        return Err(not_a_repo());
+    };
+    let real_repo = std::fs::canonicalize(&plan.repo).map_err(|_| not_a_repo())?;
+    if real(Path::new(toplevel)) != real_repo {
+        tracing::debug!("the repository path of a worktree is not the top-level folder");
+        return Err(not_a_repo());
+    }
+    let common_dir = PathBuf::from(common_dir);
+    // A relative common directory is relative to the folder of `-C`.
+    let common_dir = if common_dir.is_absolute() {
+        common_dir
+    } else {
+        real_repo.join(common_dir)
+    };
+    let path = check_layout(plan, &real_repo)?;
+    Ok(Repo { common_dir, path })
+}
+
+/// Each worktree of the repository.
+async fn worktrees(git: &Git, plan: &WorktreePlan) -> Result<Vec<Entry>, WorktreeError> {
     let output = run_ok(
         git,
-        Run::new(
+        Run::read(
             &plan.repo,
             "worktree list",
             &[os("worktree"), os("list"), os("--porcelain")],
-        )
-        .read_only(),
+        ),
     )
     .await?;
+    Ok(parse_worktree_list(&output.stdout))
+}
+
+/// The entry of the path of the plan, if any.
+fn entry_at(entries: Vec<Entry>, repo: &Repo) -> Option<Entry> {
     let wanted = real(&repo.path);
-    Ok(parse_worktree_list(&output.stdout)
+    entries
         .into_iter()
-        .find(|entry| entry.path == repo.path || real(&entry.path) == wanted))
+        .find(|entry| entry.path == repo.path || real(&entry.path) == wanted)
+}
+
+/// Tells if the folder at the path of the plan is a working tree of its own
+/// (its top-level folder is the path itself), and not a plain folder at a
+/// stale entry, which git would see as a part of the main checkout.
+async fn is_own_worktree(git: &Git, repo: &Repo) -> Result<bool, WorktreeError> {
+    let output = run(
+        git,
+        Run::read(
+            &repo.path,
+            "rev-parse",
+            &[os("rev-parse"), os("--show-toplevel")],
+        ),
+    )
+    .await?;
+    Ok(output.success() && real(Path::new(first_line(&output.stdout))) == real(&repo.path))
+}
+
+/// The commit of a reference, or `None` when it does not exist.
+async fn commit_of(
+    git: &Git,
+    plan: &WorktreePlan,
+    reference: &str,
+) -> Result<Option<String>, WorktreeError> {
+    let spec = format!("{reference}^{{commit}}");
+    let output = run(
+        git,
+        Run::read(
+            &plan.repo,
+            "rev-parse",
+            &[os("rev-parse"), os("--verify"), os("--quiet"), os(&spec)],
+        ),
+    )
+    .await?;
+    Ok(output
+        .success()
+        .then(|| first_line(&output.stdout).to_owned())
+        .filter(|sha| !sha.is_empty()))
 }
 
 /// Tells if the local branch exists.
@@ -467,7 +598,7 @@ async fn branch_exists(git: &Git, plan: &WorktreePlan) -> Result<bool, WorktreeE
     let reference = format!("refs/heads/{}", plan.branch);
     let output = run(
         git,
-        Run::new(
+        Run::read(
             &plan.repo,
             "show-ref",
             &[
@@ -476,8 +607,7 @@ async fn branch_exists(git: &Git, plan: &WorktreePlan) -> Result<bool, WorktreeE
                 os("--quiet"),
                 os(&reference),
             ],
-        )
-        .read_only(),
+        ),
     )
     .await?;
     match output.exit.code {
@@ -487,9 +617,32 @@ async fn branch_exists(git: &Git, plan: &WorktreePlan) -> Result<bool, WorktreeE
     }
 }
 
+/// Removes the entry of the plan path only: `git worktree remove` accepts
+/// an entry whose folder is gone. Other entries of the repository stay.
+async fn remove_entry(
+    git: &Git,
+    repo: &Repo,
+    plan: &WorktreePlan,
+    force: bool,
+) -> Result<(), WorktreeError> {
+    let path = repo.path.as_os_str();
+    let args: &[&OsStr] = if force {
+        &[os("worktree"), os("remove"), os("--force"), path]
+    } else {
+        &[os("worktree"), os("remove"), path]
+    };
+    run_ok(git, Run::write(&plan.repo, "worktree remove", args)).await?;
+    Ok(())
+}
+
+/// One lock for each process: two `ensure` calls at the same time on one
+/// repository add one line.
+static EXCLUDE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Adds the line [`EXCLUDE_LINE`] to `<common dir>/info/exclude` when no
-/// line of the file has it.
+/// line of the file has it. The file is only appended to.
 pub(super) fn add_exclude_line(common_dir: &Path) -> std::io::Result<bool> {
+    let _guard = EXCLUDE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let info = common_dir.join("info");
     let file = info.join("exclude");
     let text = match std::fs::read_to_string(&file) {
@@ -526,23 +679,26 @@ pub(super) async fn ensure(
     // Before the first worktree folder exists, so that `git status` of the
     // main checkout never shows it.
     let common_dir = repo.common_dir.clone();
+    let exclude_error = |message: String| WorktreeError::Git {
+        step: "info/exclude",
+        message,
+    };
     tokio::task::spawn_blocking(move || add_exclude_line(&common_dir))
         .await
-        .map_err(|error| WorktreeError::Git {
-            step: "info/exclude",
-            message: error.to_string(),
-        })?
-        .map_err(|error| WorktreeError::Git {
-            step: "info/exclude",
-            message: error.to_string(),
-        })?;
+        .map_err(|error| exclude_error(error.to_string()))?
+        .map_err(|error| exclude_error(error.to_string()))?;
     let folder_exists = std::fs::symlink_metadata(&repo.path).is_ok();
-    let entry = entry_of(git, plan, &repo).await?;
+    let entry = entry_at(worktrees(git, plan).await?, &repo);
     if folder_exists {
-        // Case 1: the worktree is on its branch. Case 2: something else.
-        return match entry {
-            Some(entry) if entry.branch.as_deref() == Some(plan.branch.as_str()) => Ok(()),
-            _ => Err(WorktreeError::PathTaken(plan.path.clone())),
+        // Case 1: the worktree is on its branch, and the folder is that
+        // worktree. Case 2: something else.
+        let on_branch = entry.as_ref().is_some_and(|entry| {
+            !entry.prunable && entry.branch.as_deref() == Some(plan.branch.as_str())
+        });
+        return if on_branch && is_own_worktree(git, &repo).await? {
+            Ok(())
+        } else {
+            Err(WorktreeError::PathTaken(plan.path.clone()))
         };
     }
     let exists = branch_exists(git, plan).await?;
@@ -550,47 +706,112 @@ pub(super) async fn ensure(
         // Case 3.
         return Err(WorktreeError::BranchExists(plan.branch.clone()));
     }
-    // A folder that the user deleted leaves an entry: prune it first.
-    if entry.is_some() || exists {
+    // The user deleted the folder: git still lists it. Remove that entry
+    // only.
+    if entry.is_some() {
+        remove_entry(git, &repo, plan, true).await?;
+    }
+    let path = repo.path.as_os_str();
+    if exists {
+        // Case 4: the branch exists with no worktree.
         run_ok(
             git,
-            Run::new(&plan.repo, "worktree prune", &[os("worktree"), os("prune")]),
+            Run::add(
+                &plan.repo,
+                &[os("worktree"), os("add"), path, os(&plan.branch)],
+            ),
         )
         .await?;
+        tracing::debug!("a worktree is added on its branch");
+        return Ok(());
     }
-    let path = plan.path.as_os_str();
-    let add = if exists {
-        // Case 4: the branch exists with no worktree.
-        Run::new(
-            &plan.repo,
-            "worktree add",
-            &[os("worktree"), os("add"), path, os(&plan.branch)],
-        )
+    // Case 5: a new branch from the base.
+    let base = plan.base.as_deref().unwrap_or("HEAD");
+    let base_commit = if base.starts_with('-') {
+        None
     } else {
-        // Case 5: a new branch from the base.
-        let base = plan.base.as_deref().unwrap_or("HEAD");
-        if base.starts_with('-') {
-            return Err(WorktreeError::Git {
-                step: "worktree add",
-                message: format!("the base branch {base} is not a valid name"),
-            });
-        }
-        Run::new(
+        commit_of(git, plan, base).await?
+    };
+    let Some(base_commit) = base_commit else {
+        return Err(WorktreeError::Git {
+            step: "worktree add",
+            message: format!("the base {base} is not a commit"),
+        });
+    };
+    let added = run_ok(
+        git,
+        Run::add(
             &plan.repo,
-            "worktree add",
             &[
                 os("worktree"),
                 os("add"),
                 os("-b"),
                 os(&plan.branch),
                 path,
-                os(base),
+                os(&base_commit),
             ],
-        )
-    };
-    run_ok(git, add.limit(ADD_LIMIT)).await?;
-    tracing::debug!("a worktree is added");
+        ),
+    )
+    .await;
+    if let Err(error) = added {
+        undo_add(git, &repo, plan, &base_commit).await;
+        return Err(error);
+    }
+    tracing::debug!("a worktree is added on a new branch");
     Ok(())
+}
+
+/// After a failed or stopped `worktree add -b`: git makes the branch before
+/// the checkout and keeps it. This removes the entry of the plan path, if
+/// git left one, and deletes the branch when no worktree uses it and it
+/// still points at the base commit. Then a retry on a first start does not
+/// give `BranchExists`. Each failure here is only logged.
+async fn undo_add(git: &Git, repo: &Repo, plan: &WorktreePlan, base_commit: &str) {
+    let entries = match worktrees(git, plan).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::debug!(%error, "cannot list the worktrees after a failed add");
+            return;
+        }
+    };
+    let wanted = real(&repo.path);
+    let (own, others): (Vec<Entry>, Vec<Entry>) = entries
+        .into_iter()
+        .partition(|entry| entry.path == repo.path || real(&entry.path) == wanted);
+    // The path had no entry before the add, so an entry now is the
+    // half-made worktree of this call.
+    if !own.is_empty()
+        && let Err(error) = remove_entry(git, repo, plan, true).await
+    {
+        tracing::debug!(%error, "cannot remove the half-made worktree");
+        return;
+    }
+    if others
+        .iter()
+        .any(|entry| entry.branch.as_deref() == Some(plan.branch.as_str()))
+    {
+        // Another worktree uses the branch: keep it.
+        return;
+    }
+    let reference = format!("refs/heads/{}", plan.branch);
+    // `update-ref -d <ref> <old>` deletes the branch only when it still
+    // points at the base commit.
+    match run(
+        git,
+        Run::write(
+            &plan.repo,
+            "update-ref",
+            &[os("update-ref"), os("-d"), os(&reference), os(base_commit)],
+        ),
+    )
+    .await
+    {
+        Ok(output) if output.success() => tracing::debug!("the branch of a failed add is deleted"),
+        Ok(output) => {
+            tracing::debug!(error = %output.error("update-ref"), "the branch of a failed add stays")
+        }
+        Err(error) => tracing::debug!(%error, "the branch of a failed add stays"),
+    }
 }
 
 /// The branch, the commits ahead of the base and the dirty flag of the
@@ -600,18 +821,18 @@ pub(super) async fn status(
     plan: &WorktreePlan,
 ) -> Result<WorktreeStatus, WorktreeError> {
     let repo = open_repo(git, plan).await?;
-    let exists = repo.path.is_dir() && entry_of(git, plan, &repo).await?.is_some();
+    let exists = repo.path.is_dir()
+        && entry_at(worktrees(git, plan).await?, &repo).is_some_and(|entry| !entry.prunable);
     let ahead = if branch_exists(git, plan).await? {
         let base = plan.base.as_deref().unwrap_or("HEAD");
         let range = format!("{base}..{}", plan.branch);
         let output = run(
             git,
-            Run::new(
+            Run::read(
                 &plan.repo,
                 "rev-list",
                 &[os("rev-list"), os("--count"), os(&range), os("--")],
-            )
-            .read_only(),
+            ),
         )
         .await?;
         // A base that does not exist gives no count, not an error.
@@ -623,7 +844,7 @@ pub(super) async fn status(
         None
     };
     let dirty = if exists {
-        Some(dirty(git, &plan.path).await?)
+        Some(dirty(git, &repo.path).await?)
     } else {
         None
     };
@@ -646,32 +867,23 @@ pub(super) async fn remove(
     force: bool,
 ) -> Result<(), WorktreeError> {
     let repo = open_repo(git, plan).await?;
-    let entry = entry_of(git, plan, &repo).await?;
+    let entry = entry_at(worktrees(git, plan).await?, &repo);
     let folder_exists = std::fs::symlink_metadata(&repo.path).is_ok();
     match (entry, folder_exists) {
         (None, false) => return Ok(()),
         // Never delete a folder that is not the worktree.
         (None, true) => return Err(WorktreeError::PathTaken(plan.path.clone())),
-        (Some(_), false) => {
-            run_ok(
-                git,
-                Run::new(&plan.repo, "worktree prune", &[os("worktree"), os("prune")]),
-            )
-            .await?;
-            return Ok(());
+        (Some(_), false) => return remove_entry(git, &repo, plan, false).await,
+        (Some(_), true) => {
+            if !is_own_worktree(git, &repo).await? {
+                return Err(WorktreeError::PathTaken(plan.path.clone()));
+            }
         }
-        (Some(_), true) => {}
     }
-    if !force && dirty(git, &plan.path).await? {
+    if !force && dirty(git, &repo.path).await? {
         return Err(WorktreeError::Dirty);
     }
-    let path = plan.path.as_os_str();
-    let args: &[&OsStr] = if force {
-        &[os("worktree"), os("remove"), os("--force"), path]
-    } else {
-        &[os("worktree"), os("remove"), path]
-    };
-    run_ok(git, Run::new(&plan.repo, "worktree remove", args)).await?;
+    remove_entry(git, &repo, plan, force).await?;
     // The folder of the room goes when it holds no other worktree.
     if let Some(room_dir) = repo.path.parent() {
         let _ = std::fs::remove_dir(room_dir);
