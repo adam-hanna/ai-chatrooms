@@ -66,9 +66,6 @@ use crate::model::{
 use crate::store::{HubWriter, InputOutcome, Store, StoreError};
 use crate::worktree::plan;
 
-/// One hour in milliseconds: the window of the turn rate (PRD 7.5).
-const HOUR_MILLIS: UnixMillis = 3_600_000;
-
 /// The options of [`spawn_hub_with`].
 #[derive(Clone)]
 pub struct HubOptions {
@@ -765,11 +762,10 @@ impl Hub {
 
     /// `ClaimDeliveries`. When the caller dropped its reply before the
     /// answer, the deliveries go back to `pending` ([`Self::return_claim`]).
-    /// The only step between the commit of the claim and the answer that
-    /// awaits is `add_turn_used`, and its error is logged. So an error answer
-    /// always means that nothing was claimed. A claim whose caller is gone
-    /// keeps its count in `turns_used` (issue #220 decides if that is
-    /// correct for the budget).
+    /// No step that can fail comes between the commit of the claim and the
+    /// answer, so an error answer always means that nothing was claimed. A
+    /// claim adds nothing to `turns_used`: the finish of a turn that started
+    /// counts it ([`Self::finish_inputs`]), so a dropped claim does not.
     async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Claim>) {
         match self.claim_batch(member, input).await {
             Ok((Claim::Batch(batch), Some(undo), after)) => {
@@ -799,15 +795,17 @@ impl Hub {
             return Ok((Claim::Nothing, None, After::default()));
         }
         let room = self.room_row(&recipient.room_id).await?;
+        let pending = self.pending_of(&recipient).await?;
         let now = self.clock.now();
         let facts = ClaimFacts {
             room_state: room.state,
             turns_used: room.turns_used,
             member_turn_starts: self
                 .store
-                .turn_starts(member, now.saturating_sub(HOUR_MILLIS))
+                .turn_starts(member, now.saturating_sub(guardrails::TURN_RATE_WINDOW))
                 .await?,
             slots_taken: self.store.turn_slots(&room.id).await?,
+            pending,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
             ClaimGate::Open => {}
@@ -825,7 +823,6 @@ impl Hub {
             }
         }
         let roster = self.store.members(&room.id).await?;
-        let pending = self.pending_of(&recipient).await?;
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;
@@ -833,10 +830,6 @@ impl Hub {
             return Ok((Claim::Nothing, None, After::default()));
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
-        // The turn budget counts each delivery turn (PRD 7.5).
-        if let Err(error) = self.writer.add_turn_used(&room.id).await {
-            tracing::warn!(room = %room.id, %error, "cannot count a turn of the room budget");
-        }
         let batch = self.build(&recipient, &room, &roster, input, &claimed);
         let claimed_count = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
         let after = After {
@@ -1012,6 +1005,16 @@ impl Hub {
             self.last_turn_depths.insert(member.clone(), depth);
         }
         tracing::debug!(member = %member, ?outcome, deliveries = changed.len(), "the hub finished inputs");
+        // The turn budget counts each delivery turn that started (PRD 7.5):
+        // a finish with a turn ID. A batch that did not reach a turn (a
+        // dropped claim, a member that left `idle`) finishes with no turn ID
+        // and counts nothing. After the commit, an error is only logged.
+        if turn.is_some()
+            && !changed.is_empty()
+            && let Err(error) = self.writer.add_turn_used(&row.room_id).await
+        {
+            tracing::warn!(room = %row.room_id, %error, "cannot count a turn of the room budget");
+        }
 
         let mut after = After::default();
         for delivery in &changed {
@@ -2619,6 +2622,72 @@ mod tests {
             panic!("the claim gives a batch");
         };
         assert_eq!(batch.items.len(), 1);
+    }
+
+    /// Issue #220 (review of PR #232): the turn budget counts a turn only
+    /// when it started. A dropped claim and a batch that returns with no
+    /// turn ID count nothing. The finish of a turn counts one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_a_turn_that_started_adds_1_to_turns_used() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        let impl_id = h.id(&room, "impl").await;
+        let mut hub = manual_hub(&mut h).await;
+        let turns_used = |h: &Harness| {
+            let store = h.store.clone();
+            let id = room.id.clone();
+            read_now(async move { store.room(&id).await.unwrap().unwrap().turns_used })
+        };
+
+        // A dropped claim.
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let command = HubCommand::ClaimDeliveries {
+            member: impl_id.clone(),
+            input: InputId::from("i1"),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        assert_eq!(turns_used(&h), 0);
+        h.restart_with(hub.writer);
+
+        // A batch that the supervisor returns with no turn.
+        assert!(h.claim(&room, "impl", "i2").await.is_some());
+        h.hub
+            .finish_inputs(
+                impl_id.clone(),
+                vec![InputId::from("i2")],
+                None,
+                retry(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns_used(&h), 0);
+
+        // A turn that started and failed counts, as a turn that ends.
+        assert!(h.claim(&room, "impl", "i3").await.is_some());
+        h.hub
+            .finish_inputs(
+                impl_id.clone(),
+                vec![InputId::from("i3")],
+                Some(TurnId::from("t3")),
+                retry(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns_used(&h), 1);
+        assert!(h.claim(&room, "impl", "i4").await.is_some());
+        h.hub
+            .finish_inputs(
+                impl_id,
+                vec![InputId::from("i4")],
+                Some(TurnId::from("t4")),
+                InputOutcome::Done,
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns_used(&h), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -565,6 +565,7 @@ pub struct ClaimFacts {
     pub room_state: RoomState, pub turns_used: u32,
     pub member_turn_starts: Vec<UnixMillis>,   // the last hour
     pub slots_taken: Vec<MemberId>,            // in_turn recipients of the room
+    pub pending: u32,                          // pending deliveries of the member
 }
 pub enum ClaimGate { Open, Hold(Hold), PauseRoom }
 pub fn claim_gate(member: &MemberId, facts: &ClaimFacts, settings: &RoomSettings,
@@ -578,13 +579,13 @@ pub fn is_quiet(room: &Room, members: &[Member], pending: &[(MemberId, u32)],
 | Depth cap (12) | `Post` and `Decide`, after the routing | The message is stored `capped` with no delivery, and the room event `DepthCapped`. `Continue` (the human) sets its depth to 0, routes it again by rules 3 to 5, and adds `Continued`. | `a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_delivers_it_at_depth_0` |
 | Turns per agent per hour (30) | `ClaimDeliveries` | `Claim::Held(TurnLimit, until)`: `until` is the oldest turn start of the hour plus one hour. The first hold of an episode adds `TurnLimitHit`. Turns of each trigger count. | `the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old` |
 | Concurrent turns per room (3) | `ClaimDeliveries` | `Claim::Held(RoomBusy)` when 3 other members of the room have a delivery `in_turn`. The member goes to `slot_waiters`. A `FinishInputs` that frees a slot wakes the first waiter. First turns and turns of the CLI do not take a slot (decision 9, section 15). | `a_fourth_claim_waits_and_the_end_of_a_turn_wakes_it` |
-| Room turn budget (off) | `ClaimDeliveries` | Each claim that gives a batch adds 1 to `turns_used`. When `turns_used` reached the budget, the claim pauses the room (`PauseReason::TurnBudget`, room event `Paused`) and answers `Held(RoomPaused)`. `Resume` is refused while the budget is reached (`TurnBudgetReached`). | `the_room_pauses_when_the_turn_budget_is_used_and_resume_needs_a_higher_budget` |
+| Room turn budget (off) | `ClaimDeliveries`, `FinishInputs` | Each delivery turn that started adds 1 to `turns_used`: a `FinishInputs` with a turn ID that changes a delivery. A claim adds nothing, so a dropped claim and a batch that returns with no turn count nothing. When `turns_used` reached the budget, the claim pauses the room (`PauseReason::TurnBudget`, room event `Paused`) and answers `Held(RoomPaused)`. While `turns_used` plus the running delivery turns (the slots) reaches the budget, the claim answers `Held(RoomBusy)` and waits in `slot_waiters`, so that the room runs no more turns than the budget. `Resume` is refused while the budget is reached (`TurnBudgetReached`). | `the_room_pauses_when_the_turn_budget_is_used_and_resume_needs_a_higher_budget` |
 | Duplicate send (60 s) | `Post`, after `validate_draft` | `DuplicateSend`: the same sender, the same body (byte for byte), the same set of recipients after the expansion, in the window. It applies to the human too (decision 9, section 15). | `the_same_body_to_the_same_members_in_60_s_is_refused` |
 | Undecided routing (5 min) | The hub timer | `needs_routing` to `needs_human` (section 5.4) | `an_undecided_message_goes_to_the_human_after_the_timeout` |
-| Quiet room | After each `Post`, `FinishInputs`, `SetMemberStatus` and state change of the room | `rooms.quiet` and `RoomChanged` when it changes. Quiet: the room is `running`, no agent is `starting` or `running`, nothing is `pending` or `in_turn`. A desktop notification is M4. | `the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending` |
+| Quiet room | After each `Post`, `FinishInputs`, `SetMemberStatus` and state change of the room | `rooms.quiet` and `RoomChanged` when it changes. Quiet: the room is `running`, no active agent is `starting`, `running`, `compacting` or `needs_approval`, nothing is `pending` or `in_turn`. A desktop notification is M4. | `the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending` |
 | Closing (human confirms) | `ProposeClose`, `AnswerClose` | Section 5.8 | `close_room_posts_a_proposal_and_only_the_human_closes_the_room` |
 
-The order in `ClaimDeliveries`: the room state (`closed` gives `Nothing`, `paused` gives `Held(RoomPaused)`), the budget, the turn rate, the concurrency, then the claim. A claim that gives `Held` writes nothing but the room events above.
+The order in `ClaimDeliveries`: the room state (`closed` gives `Nothing`, `paused` gives `Held(RoomPaused)`), the budget, the turn rate, the concurrency, then the claim. A claim that gives `Held` writes nothing but the room events above. A member with no `pending` delivery is not held, also in a paused room: its claim gives `Nothing`, so the room event `TurnLimitHit` and the state `held` come only for deliveries that wait (PRD 8.1, `held`: "Deliveries withheld"). A post to the member wakes it, and its claim then gives the hold. For a `closed` room, `claim_gate` gives `Open` and the store claims nothing, so the claim answers `Nothing`.
 
 ### 5.6 Room lifecycle (PRD F7)
 
@@ -1115,6 +1116,14 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - `undecided` gives the messages of closed rooms too. The hub leaves them out (section 5.4).
 - `recent_messages_of` sorts by `created_at`, then by `seq`, both newest first. Two messages in one millisecond thus have a fixed order, and a test checks it.
 - `save_template` trims the name in the command and refuses an empty name (`invalid`). The store compares the names with the full case folded (`to_uppercase().to_lowercase()`, so `ß` equals `SS`).
+
+**Adjustments of the guardrails issue (#220).** The guardrails found these gaps and closed them in the code and in section 5.5:
+
+- The turn budget counts a delivery turn when it started (review of PR #232): `FinishInputs` with a turn ID adds 1, and a claim adds nothing. A claim whose caller dropped its reply, or a batch that the supervisor returns with no turn, thus counts nothing. The running delivery turns reserve the rest of the budget, so a claim waits for them (`Held(RoomBusy)`). A turn that runs when the core crashes does not count. The change is in `hub/actor.rs` (owner #219): the claim no longer calls `add_turn_used`, and `finish_inputs` does.
+- `ClaimFacts` has `pending`. A member with nothing pending is never held, also in a paused room: its claim gives `Nothing`. Before, the claim after the 30th turn of an hour added `TurnLimitHit` and the state `held` with nothing to deliver. The M1 property test also expects `Nothing` for such a claim in a paused room.
+- The turn rate holds until the count of starts in the last hour falls below the limit: `until` is the start at index `len - limit` (oldest first) plus one hour. With `len == limit` it is the oldest start plus one hour, as in the table. A lowered limit thus gives a correct `until`.
+- Quiet: `compacting` and `needs_approval` are work, as `starting` and `running` are. A removed agent and the human do not count.
+- The duplicate check compares the recipients as a set. `check_duplicate` checks the window again, so a message on the edge of the window (exactly `duplicate_window_secs` old) passes.
 
 ## 14. PRD changes proposed
 

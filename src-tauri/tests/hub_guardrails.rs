@@ -1,0 +1,833 @@
+//! The guardrails of PRD 7.5 through the real hub (`docs/design-m2.md`,
+//! section 5.5; issue #220).
+//!
+//! Each test runs the real hub task on a temporary database, with a manual
+//! wall clock, a recording `SupervisorLink` and a recording event sink. The
+//! test plays the supervisor: it claims, writes turn rows and finishes
+//! inputs through the public API, as the member actor does with a
+//! `FakeDriver`. No test needs a CLI, and no test waits for real time: the
+//! time-based guardrails move the manual clock.
+//!
+//! The pure rules of each guardrail have their own tests in
+//! `src/hub/guardrails.rs`.
+//!
+//! Some steps need the hub steps of other M2 issues: `Continue`, the close
+//! proposal and the timeout (#219, `moderation.rs`), and `Resume` and the
+//! room settings (#218, `lifecycle.rs`). Their tests have `#[ignore]` with
+//! the issue until that issue merges.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ai_chatrooms::clock::{SystemClock, WallClock};
+use ai_chatrooms::events::{EventSink, RecordingSink, UiEvent};
+use ai_chatrooms::hub::{
+    Claim, HubError, HubHandle, HubOptions, PostOrigin, SupervisorLink, spawn_hub_with,
+};
+use ai_chatrooms::model::{
+    DeliveryState, Hold, HoldReason, InputId, Member, MemberId, MemberKind, MemberState,
+    MemberStatus, MessageDraft, MessageKind, NewAgent, NewRoom, PauseReason, ProviderId, Room,
+    RoomAction, RoomEventKind, RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq,
+    SessionId, SessionOrigin, TurnId, TurnTrigger, UnixMillis,
+};
+use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, NewTurn, Store};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+const HOUR: UnixMillis = 3_600_000;
+
+/// A wall clock that moves only when the test moves it. A sleep ends when
+/// the test moves the time to its end or later.
+struct ManualClock {
+    now: watch::Sender<UnixMillis>,
+}
+
+impl ManualClock {
+    fn new(now: UnixMillis) -> Arc<Self> {
+        Arc::new(Self {
+            now: watch::Sender::new(now),
+        })
+    }
+
+    fn advance(&self, by: UnixMillis) {
+        self.now.send_modify(|now| *now += by);
+    }
+
+    fn set(&self, at: UnixMillis) {
+        self.now.send_modify(|now| *now = (*now).max(at));
+    }
+}
+
+impl WallClock for ManualClock {
+    fn now(&self) -> UnixMillis {
+        *self.now.borrow()
+    }
+
+    fn sleep_until(
+        &self,
+        at: UnixMillis,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let mut now = self.now.subscribe();
+        Box::pin(async move {
+            // The sender lives as long as the clock, and the clock as long
+            // as the hub. An error thus ends the sleep.
+            let _ = now.wait_for(|now| *now >= at).await;
+        })
+    }
+}
+
+/// The wakes of the hub, in order.
+#[derive(Default)]
+struct Link {
+    wakes: Mutex<Vec<MemberId>>,
+}
+
+impl Link {
+    fn take_wakes(&self) -> Vec<MemberId> {
+        std::mem::take(&mut *self.wakes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl SupervisorLink for Link {
+    fn member_added(&self, _member: MemberId) {}
+
+    fn wake(&self, member: MemberId) {
+        self.wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(member);
+    }
+
+    fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    store: Store,
+    clock: Arc<ManualClock>,
+    link: Arc<Link>,
+    sink: Arc<RecordingSink>,
+    hub: HubHandle,
+    _task: JoinHandle<()>,
+    room: Room,
+}
+
+impl Harness {
+    /// A running room with these agents and settings. Each agent is `idle`.
+    async fn new(agents: &[&str], settings: RoomSettings) -> Self {
+        Self::with_moderator(agents, None, settings).await
+    }
+
+    async fn with_moderator(
+        agents: &[&str],
+        moderator: Option<&str>,
+        settings: RoomSettings,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let writer = store.take_hub_writer().unwrap();
+        // The store writes `created_at` and `started_at` with the system
+        // time, so the manual clock starts at the system time.
+        let clock = ManualClock::new(SystemClock.now());
+        let link = Arc::new(Link::default());
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, task) = spawn_hub_with(
+            writer,
+            store.clone(),
+            Arc::clone(&link) as Arc<dyn SupervisorLink>,
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            HubOptions {
+                clock: Arc::clone(&clock) as Arc<dyn WallClock>,
+            },
+        );
+        let spec = NewRoom {
+            name: "guardrails".into(),
+            brief: String::new(),
+            repo_path: dir.path().to_string_lossy().into_owned(),
+            base_branch: None,
+            settings,
+            agents: agents
+                .iter()
+                .map(|name| NewAgent {
+                    name: (*name).into(),
+                    role: "implementer".into(),
+                    provider: ProviderId::from("fake"),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    is_moderator: moderator == Some(*name),
+                    worktree: false,
+                })
+                .collect(),
+        };
+        let snapshot = hub.create_room(spec).await.unwrap();
+        let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
+        let h = Self {
+            _dir: dir,
+            store,
+            clock,
+            link,
+            sink,
+            hub,
+            _task: task,
+            room,
+        };
+        for name in agents {
+            h.status(name, MemberState::Idle).await;
+        }
+        h.link.take_wakes();
+        h.sink.take();
+        h
+    }
+
+    async fn member(&self, name: &str) -> Member {
+        self.store
+            .members(&self.room.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.name == name)
+            .unwrap()
+    }
+
+    async fn id(&self, name: &str) -> MemberId {
+        self.member(name).await.id
+    }
+
+    async fn room_row(&self) -> Room {
+        self.store.room(&self.room.id).await.unwrap().unwrap()
+    }
+
+    async fn status(&self, name: &str, state: MemberState) {
+        let id = self.id(name).await;
+        self.hub
+            .set_member_status(id, MemberStatus::new(state))
+            .await
+            .unwrap();
+    }
+
+    async fn human_post(&self, to: &[&str], body: &str) -> Result<Seq, HubError> {
+        let origin = PostOrigin::Human {
+            room: self.room.id.clone(),
+        };
+        self.hub
+            .post(origin, draft(to, body))
+            .await
+            .map(|receipt| receipt.seq)
+    }
+
+    async fn agent_post(&self, from: &str, to: &[&str], body: &str) -> Result<Seq, HubError> {
+        let origin = PostOrigin::Member(self.id(from).await);
+        self.hub
+            .post(origin, draft(to, body))
+            .await
+            .map(|receipt| receipt.seq)
+    }
+
+    async fn claim(&self, name: &str, input: &str) -> Claim {
+        let id = self.id(name).await;
+        self.hub
+            .claim_deliveries(id, InputId::from(input))
+            .await
+            .unwrap()
+    }
+
+    /// The end of a delivery turn that started: `Done` with a turn ID.
+    async fn finish(&self, name: &str, input: &str) {
+        let id = self.id(name).await;
+        self.hub
+            .finish_inputs(
+                id,
+                vec![InputId::from(input)],
+                Some(TurnId::from(format!("turn-{input}"))),
+                InputOutcome::Done,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A full delivery turn: claim, then finish. Returns the count of items.
+    async fn turn(&self, name: &str, input: &str) -> usize {
+        let Claim::Batch(batch) = self.claim(name, input).await else {
+            panic!("{name} gets a batch for {input}");
+        };
+        self.finish(name, input).await;
+        batch.items.len()
+    }
+
+    async fn message(&self, seq: Seq) -> ai_chatrooms::model::Message {
+        self.store
+            .messages(&self.room.id, Some(seq - 1), 1, None)
+            .await
+            .unwrap()
+            .remove(0)
+    }
+
+    async fn room_events(&self) -> Vec<RoomEventKind> {
+        self.store
+            .room_events(&self.room.id, None, 1_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    /// Writes `count` turn rows of the member, as the supervisor does at
+    /// each `TurnStarted`.
+    async fn write_turn_starts(&self, name: &str, count: usize) {
+        let member = self.id(name).await;
+        let supervisor = self.store.supervisor();
+        let session = supervisor
+            .open_session(
+                &member,
+                &SessionId::from(format!("session-{name}")),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        for index in 0..count {
+            supervisor
+                .begin_turn(&NewTurn {
+                    id: TurnId::from(format!("rate-{name}-{index}")),
+                    member: member.clone(),
+                    session: session.clone(),
+                    trigger: TurnTrigger::Delivery,
+                    input: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    fn quiet_changes(&self) -> Vec<bool> {
+        self.sink
+            .take()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::RoomChanged(summary) => Some(summary.quiet),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn draft(to: &[&str], body: &str) -> MessageDraft {
+    MessageDraft {
+        to: to.iter().map(|name| (*name).to_owned()).collect(),
+        body: body.into(),
+        kind: None,
+        reply_to: None,
+    }
+}
+
+fn held(reason: HoldReason, until: Option<UnixMillis>) -> Claim {
+    Claim::Held(Hold { reason, until })
+}
+
+// ---------------------------------------------------------------------------
+// Depth cap
+
+/// A ping-pong of `a` and `b` up to a message over the cap of 2. Returns the
+/// `seq` of the capped message.
+async fn reach_the_depth_cap(h: &Harness) -> Seq {
+    h.human_post(&["a"], "start").await.unwrap(); // depth 0
+    let Claim::Batch(_) = h.claim("a", "a1").await else {
+        panic!("a gets the human message");
+    };
+    let one = h.agent_post("a", &["b"], "one").await.unwrap(); // depth 1
+    h.finish("a", "a1").await;
+    assert_eq!(h.message(one).await.depth, 1);
+    let Claim::Batch(_) = h.claim("b", "b1").await else {
+        panic!("b gets one");
+    };
+    let two = h.agent_post("b", &["a"], "two").await.unwrap(); // depth 2
+    h.finish("b", "b1").await;
+    assert_eq!(h.message(two).await.routing_state, RoutingState::Addressed);
+    let Claim::Batch(_) = h.claim("a", "a2").await else {
+        panic!("a gets two");
+    };
+    h.link.take_wakes();
+    let three = h.agent_post("a", &["b"], "three").await.unwrap(); // depth 3
+    h.finish("a", "a2").await;
+
+    let message = h.message(three).await;
+    assert_eq!(message.depth, 3);
+    assert_eq!(message.routing_state, RoutingState::Capped);
+    assert!(
+        h.store
+            .deliveries(&h.room.id, three)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a capped message has no delivery"
+    );
+    assert!(h.link.take_wakes().is_empty(), "no member gets a wake");
+    assert!(matches!(h.claim("b", "b2").await, Claim::Nothing));
+    assert!(h.room_events().await.contains(&RoomEventKind::DepthCapped {
+        seq: three,
+        depth: 3,
+        cap: 2,
+    }));
+    three
+}
+
+fn cap_of(cap: u32) -> RoomSettings {
+    RoomSettings {
+        depth_cap: cap,
+        ..RoomSettings::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_over_the_depth_cap_is_stored_capped_with_no_delivery() {
+    let h = Harness::new(&["a", "b"], cap_of(2)).await;
+    reach_the_depth_cap(&h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs #219: continue_capped in hub/moderation.rs"]
+async fn a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_delivers_it_at_depth_0()
+ {
+    let h = Harness::new(&["a", "b"], cap_of(2)).await;
+    let seq = reach_the_depth_cap(&h).await;
+    h.hub
+        .continue_message(h.room.id.clone(), seq)
+        .await
+        .unwrap();
+    let message = h.message(seq).await;
+    assert_eq!(message.depth, 0);
+    assert_eq!(message.routing_state, RoutingState::Addressed);
+    let deliveries = h.store.deliveries(&h.room.id, seq).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].recipient, h.id("b").await);
+    assert_eq!(h.link.take_wakes(), [h.id("b").await]);
+    assert!(
+        h.room_events()
+            .await
+            .contains(&RoomEventKind::Continued { seq })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Turns per agent per hour
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old() {
+    let h = Harness::new(&["a"], RoomSettings::default()).await;
+    assert_eq!(RoomSettings::default().turns_per_agent_per_hour, 30);
+    h.write_turn_starts("a", 30).await;
+    let a = h.id("a").await;
+    let starts = h.store.turn_starts(&a, 0).await.unwrap();
+    let oldest = starts[0];
+    h.human_post(&["a"], "the 31st").await.unwrap();
+
+    let until = oldest + HOUR;
+    assert_eq!(
+        h.claim("a", "i1").await,
+        held(HoldReason::TurnLimit, Some(until))
+    );
+    let limit_hit = RoomEventKind::TurnLimitHit {
+        member: a.clone(),
+        limit: 30,
+        until,
+    };
+    assert_eq!(h.room_events().await, std::slice::from_ref(&limit_hit));
+    // The hold wrote nothing else: the delivery is still pending.
+    let delivery = &h.store.deliveries(&h.room.id, 1).await.unwrap()[0];
+    assert_eq!(delivery.state, DeliveryState::Pending);
+
+    // The supervisor shows the hold. A second claim in the same episode
+    // adds no second event.
+    let mut status = MemberStatus::new(MemberState::Held);
+    status.hold = Some(Hold {
+        reason: HoldReason::TurnLimit,
+        until: Some(until),
+    });
+    h.hub.set_member_status(a.clone(), status).await.unwrap();
+    assert_eq!(
+        h.claim("a", "i2").await,
+        held(HoldReason::TurnLimit, Some(until))
+    );
+    assert_eq!(h.room_events().await, std::slice::from_ref(&limit_hit));
+
+    // One millisecond before `until` the claim is still held; at `until` the
+    // oldest turn is one hour old and the claim takes the delivery.
+    h.clock.set(until - 1);
+    assert!(matches!(h.claim("a", "i3").await, Claim::Held(_)));
+    h.clock.set(until);
+    assert!(h.claim("a", "i4").await.is_batch());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs #218: update_room in hub/lifecycle.rs"]
+async fn a_raised_turn_limit_and_a_wake_free_a_held_claim() {
+    let settings = RoomSettings {
+        turns_per_agent_per_hour: 2,
+        ..RoomSettings::default()
+    };
+    let h = Harness::new(&["a"], settings).await;
+    h.write_turn_starts("a", 2).await;
+    h.human_post(&["a"], "the third").await.unwrap();
+    assert!(matches!(h.claim("a", "i1").await, Claim::Held(_)));
+    let patch = RoomPatch {
+        brief: None,
+        settings: Some(RoomSettings {
+            turns_per_agent_per_hour: 3,
+            ..settings
+        }),
+    };
+    h.hub.update_room(h.room.id.clone(), patch).await.unwrap();
+    assert!(h.link.take_wakes().contains(&h.id("a").await));
+    assert!(h.claim("a", "i2").await.is_batch());
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent turns per room
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fourth_claim_waits_and_the_end_of_a_turn_wakes_it() {
+    let h = Harness::new(&["a", "b", "c", "d"], RoomSettings::default()).await;
+    h.human_post(&["all"], "go").await.unwrap();
+    h.link.take_wakes();
+    for (name, input) in [("a", "a1"), ("b", "b1"), ("c", "c1")] {
+        assert!(h.claim(name, input).await.is_batch(), "{name}");
+    }
+    assert_eq!(h.claim("d", "d1").await, held(HoldReason::RoomBusy, None));
+    // A held claim writes nothing.
+    let deliveries = h.store.deliveries(&h.room.id, 1).await.unwrap();
+    let d = h.id("d").await;
+    assert!(
+        deliveries
+            .iter()
+            .any(|delivery| delivery.recipient == d && delivery.state == DeliveryState::Pending)
+    );
+    assert!(h.link.take_wakes().is_empty());
+
+    // The end of a turn frees a slot and wakes the first waiter.
+    h.finish("b", "b1").await;
+    assert_eq!(h.link.take_wakes(), std::slice::from_ref(&d));
+    assert!(h.claim("d", "d2").await.is_batch());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_turns_and_turns_of_the_cli_take_no_slot() {
+    let h = Harness::new(&["a", "b", "c", "d"], RoomSettings::default()).await;
+    // Three agents run a turn with no delivery: a first turn (`starting`)
+    // and turns that the CLI started (`running`, with a turn row).
+    h.status("a", MemberState::Starting).await;
+    h.status("b", MemberState::Running).await;
+    h.status("c", MemberState::Running).await;
+    h.write_turn_starts("b", 1).await;
+    h.write_turn_starts("c", 1).await;
+    h.human_post(&["d"], "go").await.unwrap();
+    assert!(h.claim("d", "d1").await.is_batch());
+}
+
+// ---------------------------------------------------------------------------
+// Room turn budget
+
+fn budget_of(budget: u32) -> RoomSettings {
+    RoomSettings {
+        turn_budget: Some(budget),
+        ..RoomSettings::default()
+    }
+}
+
+/// Uses a budget of 2 with two turns of `a`, then a third post pauses the
+/// room at the claim.
+async fn use_the_budget(h: &Harness) {
+    for (index, input) in ["a1", "a2"].iter().enumerate() {
+        h.human_post(&["a"], &format!("task {index}"))
+            .await
+            .unwrap();
+        assert_eq!(h.turn("a", input).await, 1);
+    }
+    assert_eq!(h.room_row().await.turns_used, 2);
+    h.human_post(&["a"], "task 3").await.unwrap();
+    h.sink.take();
+    assert_eq!(h.claim("a", "a3").await, held(HoldReason::RoomPaused, None));
+    let room = h.room_row().await;
+    assert_eq!(room.state, RoomState::Paused);
+    assert_eq!(room.pause_reason, Some(PauseReason::TurnBudget));
+    assert_eq!(room.turns_used, 2, "a held claim counts no turn");
+    assert!(h.room_events().await.contains(&RoomEventKind::Paused {
+        reason: PauseReason::TurnBudget,
+    }));
+    assert!(h.sink.take().iter().any(|event| matches!(
+        event,
+        UiEvent::RoomChanged(summary) if summary.state == RoomState::Paused
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_room_pauses_when_the_turn_budget_is_used() {
+    let h = Harness::new(&["a", "b"], budget_of(2)).await;
+    use_the_budget(&h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs #218: set_room_state and update_room in hub/lifecycle.rs"]
+async fn the_room_pauses_when_the_turn_budget_is_used_and_resume_needs_a_higher_budget() {
+    let h = Harness::new(&["a", "b"], budget_of(2)).await;
+    use_the_budget(&h).await;
+    assert!(matches!(
+        h.hub
+            .set_room_state(h.room.id.clone(), RoomAction::Resume)
+            .await,
+        Err(HubError::TurnBudgetReached { budget: 2 })
+    ));
+    let patch = RoomPatch {
+        brief: None,
+        settings: Some(budget_of(3)),
+    };
+    h.hub.update_room(h.room.id.clone(), patch).await.unwrap();
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Resume)
+        .await
+        .unwrap();
+    assert_eq!(h.room_row().await.state, RoomState::Running);
+    assert!(h.claim("a", "a4").await.is_batch());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_turns_reserve_the_budget_and_a_turn_with_no_start_counts_nothing() {
+    let h = Harness::new(&["a", "b"], budget_of(1)).await;
+    h.human_post(&["a", "b"], "go").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    // The turn of `a` can use the budget: `b` waits for it.
+    assert_eq!(h.claim("b", "b1").await, held(HoldReason::RoomBusy, None));
+    // The batch of `a` returns with no turn (it did not reach a turn), so
+    // it counts nothing, and `b` gets the slot.
+    let a = h.id("a").await;
+    h.hub
+        .finish_inputs(
+            a,
+            vec![InputId::from("a1")],
+            None,
+            InputOutcome::Retry {
+                count_attempt: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.room_row().await.turns_used, 0);
+    assert_eq!(h.link.take_wakes().last(), Some(&h.id("b").await));
+    assert_eq!(h.turn("b", "b2").await, 1);
+    assert_eq!(h.room_row().await.turns_used, 1);
+    assert_eq!(h.claim("a", "a2").await, held(HoldReason::RoomPaused, None));
+}
+
+// ---------------------------------------------------------------------------
+// A paused room
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_room_answers_held_room_paused_to_a_claim() {
+    let h = Harness::new(&["a", "b", "c"], budget_of(2)).await;
+    use_the_budget(&h).await;
+    // A post to a paused room is stored and delivered later (design-m2
+    // 5.3). `b` has a delivery and `a` still has one: each claim is held.
+    h.human_post(&["b"], "in the pause").await.unwrap();
+    assert_eq!(h.claim("b", "b1").await, held(HoldReason::RoomPaused, None));
+    assert_eq!(h.claim("a", "a4").await, held(HoldReason::RoomPaused, None));
+    // A member with nothing pending is not held: nothing waits for it.
+    assert_eq!(h.claim("c", "c1").await, Claim::Nothing);
+    let b = h.id("b").await;
+    let pending = h.store.pending_counts(&h.room.id).await.unwrap();
+    assert!(pending.contains(&(b, 1)), "the held delivery stays pending");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs #218: set_room_state in hub/lifecycle.rs"]
+async fn a_room_that_the_human_paused_holds_each_claim() {
+    let h = Harness::new(&["a"], RoomSettings::default()).await;
+    h.human_post(&["a"], "go").await.unwrap();
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Pause)
+        .await
+        .unwrap();
+    assert_eq!(h.claim("a", "a1").await, held(HoldReason::RoomPaused, None));
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate send
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_body_to_the_same_members_in_60_s_is_refused() {
+    let h = Harness::new(&["a", "b", "c"], RoomSettings::default()).await;
+    // An agent, in its turn.
+    h.human_post(&["a"], "start").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let first = h.agent_post("a", &["b", "c"], "done").await.unwrap();
+    let before = h.room_row().await.next_seq;
+    h.clock.advance(12_000);
+    assert!(matches!(
+        h.agent_post("a", &["c", "b"], "done").await,
+        // The store writes `created_at` with the system time, a few
+        // milliseconds after the start of the manual clock.
+        Err(HubError::DuplicateSend { seconds }) if (11..=12).contains(&seconds)
+    ));
+    assert_eq!(h.room_row().await.next_seq, before, "nothing is stored");
+    // Another recipient set, another body, another sender: each passes.
+    h.agent_post("a", &["b"], "done").await.unwrap();
+    h.agent_post("a", &["b", "c"], "done.").await.unwrap();
+    h.human_post(&["b", "c"], "done").await.unwrap();
+    // After the window, the first message is older and passes.
+    h.clock.advance(60_000);
+    let again = h.agent_post("a", &["b", "c"], "done").await.unwrap();
+    assert!(again > first);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_duplicate_check_applies_to_the_human_too() {
+    let h = Harness::new(&["a"], RoomSettings::default()).await;
+    h.human_post(&["a"], "please review").await.unwrap();
+    assert!(matches!(
+        h.human_post(&["a"], "please review").await,
+        Err(HubError::DuplicateSend { .. })
+    ));
+    // `@a` and `a` are the same recipient.
+    assert!(matches!(
+        h.human_post(&["@a"], "please review").await,
+        Err(HubError::DuplicateSend { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_of_0_turns_the_duplicate_check_off() {
+    let settings = RoomSettings {
+        duplicate_window_secs: 0,
+        ..RoomSettings::default()
+    };
+    let h = Harness::new(&["a"], settings).await;
+    h.human_post(&["a"], "again").await.unwrap();
+    h.human_post(&["a"], "again").await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Undecided routing
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs #219: on_deadline in hub/moderation.rs"]
+async fn an_undecided_message_goes_to_the_human_after_the_timeout() {
+    let settings = RoomSettings {
+        routing_timeout_secs: 30,
+        ..RoomSettings::default()
+    };
+    let h = Harness::with_moderator(&["mod", "a"], Some("mod"), settings).await;
+    h.human_post(&["a"], "start").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let seq = h.agent_post("a", &[], "who reviews this?").await.unwrap();
+    assert_eq!(
+        h.message(seq).await.routing_state,
+        RoutingState::NeedsRouting
+    );
+
+    // One second before the timeout nothing changes.
+    h.clock.advance(29_000);
+    h.human_post(&["a"], "ping").await.unwrap();
+    assert_eq!(
+        h.message(seq).await.routing_state,
+        RoutingState::NeedsRouting
+    );
+    // At the timeout the message waits for the human.
+    h.clock.advance(1_000);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while h.message(seq).await.routing_state != RoutingState::NeedsHuman {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the timeout fires after the manual clock moves"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        h.room_events()
+            .await
+            .contains(&RoomEventKind::RoutingEscalated { seq })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Quiet room
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending() {
+    let h = Harness::new(&["a", "b"], RoomSettings::default()).await;
+    assert!(h.room_row().await.quiet, "each agent is idle");
+
+    // A pending delivery.
+    h.human_post(&["a"], "go").await.unwrap();
+    assert!(!h.room_row().await.quiet);
+    assert_eq!(h.quiet_changes(), [false]);
+    // An `in_turn` delivery, also when the agent shows `idle`.
+    assert!(h.claim("a", "a1").await.is_batch());
+    assert!(!h.room_row().await.quiet);
+    h.status("a", MemberState::Running).await;
+    h.finish("a", "a1").await;
+    // The turn ended, but the agent still runs.
+    assert!(!h.room_row().await.quiet);
+    h.status("a", MemberState::Idle).await;
+    assert!(h.room_row().await.quiet);
+    assert_eq!(h.quiet_changes(), [true]);
+
+    // A turn of the CLI with no delivery.
+    h.status("b", MemberState::Running).await;
+    assert!(!h.room_row().await.quiet);
+    h.status("b", MemberState::Idle).await;
+    assert!(h.room_row().await.quiet);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_room_is_not_quiet_while_an_agent_starts() {
+    let h = Harness::new(&["a"], RoomSettings::default()).await;
+    h.status("a", MemberState::Starting).await;
+    assert!(!h.room_row().await.quiet);
+    assert_eq!(h.quiet_changes(), [false]);
+}
+
+// ---------------------------------------------------------------------------
+// Closing
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs #219: propose_close and answer_close in hub/moderation.rs"]
+async fn close_room_posts_a_proposal_and_only_the_human_closes_the_room() {
+    let h = Harness::with_moderator(&["mod", "a"], Some("mod"), RoomSettings::default()).await;
+    let moderator = h.id("mod").await;
+    let receipt = h
+        .hub
+        .propose_close(moderator.clone(), "the work is done".into())
+        .await
+        .unwrap();
+    let message = h.message(receipt.seq).await;
+    assert_eq!(message.kind, MessageKind::Result);
+    assert_eq!(message.from, moderator);
+    let human = h
+        .store
+        .members(&h.room.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|member| member.kind == MemberKind::Human)
+        .unwrap();
+    assert_eq!(message.to, [human.id]);
+    assert!(
+        h.room_events()
+            .await
+            .contains(&RoomEventKind::CloseProposed {
+                seq: receipt.seq,
+                by: moderator.clone(),
+            })
+    );
+    // The proposal does not close the room, and a second one is refused.
+    assert_eq!(h.room_row().await.state, RoomState::Running);
+    assert!(matches!(
+        h.hub
+            .propose_close(moderator, "again".into())
+            .await,
+        Err(HubError::CloseProposalOpen(seq)) if seq == receipt.seq
+    ));
+    // The human accepts.
+    h.hub.answer_close(h.room.id.clone(), true).await.unwrap();
+    assert_eq!(h.room_row().await.state, RoomState::Closed);
+}
