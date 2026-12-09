@@ -279,6 +279,22 @@ impl SupervisorStore {
         Ok(())
     }
 
+    /// Sets the trigger of a turn to `cli` and clears its input text: the
+    /// turn began as the turn of a prompt, but the CLI started it by itself
+    /// (issue #195). A turn that does not exist is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the write fails.
+    pub async fn mark_cli_turn(&self, turn: &TurnId) -> StoreResult<()> {
+        sqlx::query("UPDATE turns SET trigger = ?, input = '' WHERE id = ?")
+            .bind(TurnTrigger::Cli.as_str())
+            .bind(turn.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
     /// Writes one transcript row.
     ///
     /// # Errors

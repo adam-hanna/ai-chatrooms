@@ -224,6 +224,7 @@ fi
 
 turn_file="$fixtures/stdout.jsonl"
 [ "$scenario" = tool ] && turn_file="$fixtures/bus/mcp-echo/stdout.jsonl"
+[ "$scenario" = cli_turn ] && turn_file="$fixtures/turn-control/cli-turn/stdout.jsonl"
 recorded=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$turn_file")
 
 # The recorded turn, with the session ID of this process. The real CLI with
@@ -429,6 +430,18 @@ on_user() {
             done
             replay | sed -n '6,$p'
             exit 0
+            ;;
+        cli_turn)
+            # The recording of issue #195: the prompted turn starts a
+            # background task. After the second user message (the first
+            # delivery), the task ends and the CLI starts a turn by itself:
+            # the lines from `system/task_updated` to the end.
+            split=$(grep -n '"subtype":"task_updated"' "$turn_file" | cut -d: -f1)
+            replay | sed -n "1,$((split - 1))p"
+            if [ "$users" -eq 2 ]; then
+                sleep 0.2
+                replay | sed -n "$split,\$p"
+            fi
             ;;
         many_deltas)
             replay | sed -n '1,4p'

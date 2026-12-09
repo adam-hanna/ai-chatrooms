@@ -907,6 +907,10 @@ struct Model {
     open: Vec<VecDeque<OpenInput>>,
     /// The last input that each agent finished.
     closed: Vec<Option<String>>,
+    /// For each agent: the highest depth of the input messages of its last
+    /// delivery turn (PRD 7.1, issue #195). The hub keeps it in memory, so a
+    /// restart clears it.
+    last_turn_depth: Vec<Option<u32>>,
     inputs: u64,
     /// While a room is paused, deliveries are created but held (PRD 7.2):
     /// a claim takes nothing.
@@ -921,6 +925,7 @@ impl Model {
             deliveries: BTreeMap::new(),
             open: vec![VecDeque::new(); agents],
             closed: vec![None; agents],
+            last_turn_depth: vec![None; agents],
             inputs: 0,
             paused: false,
         }
@@ -1037,7 +1042,8 @@ impl Model {
             RoutingState::Addressed
         };
         // PRD 7.1: 0 for the human. For an agent: 1 plus the highest depth of
-        // the messages of its open inputs, and 1 with no open input.
+        // the messages of its open inputs. With no open input: 1 plus the
+        // depth of its last delivery turn, or 1 with none (issue #195).
         let depth = match from {
             Who::Human => 0,
             Who::Agent(agent) => {
@@ -1046,6 +1052,7 @@ impl Model {
                     .iter()
                     .map(|(seq, _)| self.message(*seq).depth)
                     .max()
+                    .or(self.last_turn_depth[agent])
                     .unwrap_or(0)
             }
         };
@@ -1100,6 +1107,20 @@ impl Model {
         turn: &str,
     ) -> Vec<Seq> {
         let mut failed = Vec::new();
+        if matches!(outcome, Outcome::Done | Outcome::CountedRetry) {
+            let depth = self
+                .deliveries
+                .iter()
+                .filter(|((_, recipient), delivery)| {
+                    *recipient == agent
+                        && matches!(&delivery.state, ModelState::InTurn(input) if inputs.contains(input))
+                })
+                .map(|((seq, _), _)| self.message(*seq).depth)
+                .max();
+            if depth.is_some() {
+                self.last_turn_depth[agent] = depth;
+            }
+        }
         for ((seq, recipient), delivery) in &mut self.deliveries {
             let named = match &delivery.state {
                 ModelState::InTurn(input) => inputs.contains(input),
@@ -1147,6 +1168,7 @@ impl Model {
         for open in &mut self.open {
             open.clear();
         }
+        self.last_turn_depth.fill(None);
         report
     }
 }

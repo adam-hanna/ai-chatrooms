@@ -73,6 +73,7 @@ pub fn spawn_hub(
         store,
         link,
         events,
+        last_turn_depths: HashMap::new(),
     };
     let task = tokio::spawn(async move {
         drop(hub.run(rx).await);
@@ -95,6 +96,13 @@ struct Hub {
     store: Store,
     link: Arc<dyn SupervisorLink>,
     events: Arc<dyn EventSink>,
+    /// For each member: the highest depth of the input messages of its last
+    /// delivery turn (a finish with `Done` or a counted retry: the agent got
+    /// the messages). A message from a turn with no input message, such as
+    /// a turn that the CLI started by itself (issue #195), takes the depth of
+    /// that turn (PRD 7.1). Kept in memory only: such a turn needs a live
+    /// agent process, and no agent process outlives the core.
+    last_turn_depths: HashMap<MemberId, u32>,
 }
 
 impl Hub {
@@ -374,16 +382,29 @@ impl Hub {
         let checked = validate_draft(draft, &room, &sender, &roster)?;
         // 2. Route: rules 2, 3 and 5.
         let routing = route(&checked)?;
-        // 3. Depth, from the messages of the open inputs of the sender.
+        // 3. Depth, from the messages of the open inputs of the sender. With
+        // no open input, from the input messages of its last delivery turn
+        // (PRD 7.1, issue #195).
         let input_depths: Vec<u32> = match sender.kind {
             MemberKind::Human => Vec::new(),
-            MemberKind::Agent | MemberKind::External => self
-                .store
-                .in_turn_deliveries(&sender.id)
-                .await?
-                .into_iter()
-                .map(|(_, message)| message.depth)
-                .collect(),
+            MemberKind::Agent | MemberKind::External => {
+                let open: Vec<u32> = self
+                    .store
+                    .in_turn_deliveries(&sender.id)
+                    .await?
+                    .into_iter()
+                    .map(|(_, message)| message.depth)
+                    .collect();
+                if open.is_empty() {
+                    self.last_turn_depths
+                        .get(&sender.id)
+                        .copied()
+                        .into_iter()
+                        .collect()
+                } else {
+                    open
+                }
+            }
         };
         let depth = depth(&sender, &input_depths);
         let recipients = routing
@@ -605,6 +626,22 @@ impl Hub {
             .writer
             .finish_inputs(member, inputs, turn, outcome)
             .await?;
+        // The agent got these messages: keep their depth for a later turn
+        // with no input message.
+        let got = outcome == InputOutcome::Done || counted;
+        let turn_depth = open
+            .iter()
+            .filter(|(delivery, _)| {
+                delivery
+                    .input_id
+                    .as_ref()
+                    .is_some_and(|input| inputs.contains(input))
+            })
+            .map(|(_, message)| message.depth)
+            .max();
+        if got && let Some(depth) = turn_depth {
+            self.last_turn_depths.insert(member.clone(), depth);
+        }
         tracing::debug!(member = %member, ?outcome, deliveries = changed.len(), "the hub finished inputs");
 
         let mut after = After::default();
@@ -788,6 +825,7 @@ mod tests {
             store: store.clone(),
             link: Arc::clone(link) as Arc<dyn SupervisorLink>,
             events: Arc::clone(events),
+            last_turn_depths: HashMap::new(),
         };
         (handle, tokio::spawn(hub.run(rx)))
     }
@@ -1543,14 +1581,15 @@ mod tests {
             .seq;
         assert_eq!(h.message(&room, seq).await.depth, 3);
 
-        // An agent with no input in a turn sends at depth 1.
+        // An agent with no open input sends at the depth of its last
+        // delivery turn (PRD 7.1, issue #195): the input of t1 had depth 1.
         h.finish(&room, "tester", "t1", InputOutcome::Done).await;
         let seq = h
             .agent_post(&room, "tester", draft(&["impl"], "f"))
             .await
             .unwrap()
             .seq;
-        assert_eq!(h.message(&room, seq).await.depth, 1);
+        assert_eq!(h.message(&room, seq).await.depth, 2);
 
         // A new hub reads the open inputs from the store.
         h.restart().await;
@@ -1570,6 +1609,48 @@ mod tests {
             .unwrap()
             .seq;
         assert_eq!(h.message(&room, seq).await.depth, 3);
+    }
+
+    /// PRD 7.1 and issue #195: a message from a turn with no input message
+    /// (the first turn, or a turn that the CLI started by itself) has depth
+    /// 1 before the first delivery turn of the agent, and the depth of its
+    /// last delivery turn after it. A retry with no attempt is no delivery
+    /// turn: the agent did not get the messages.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_with_no_input_takes_the_depth_of_the_last_delivery_turn() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        let post = async |name: &str, body: &str| {
+            let seq = h
+                .agent_post(&room, name, draft(&["reviewer"], body))
+                .await
+                .unwrap()
+                .seq;
+            h.message(&room, seq).await.depth
+        };
+        // No delivery turn yet: depth 1.
+        assert_eq!(post("impl", "first turn").await, 1);
+        // A chain to depth 3 for impl.
+        h.claim(&room, "reviewer", "r1").await.unwrap();
+        h.agent_post(&room, "reviewer", draft(&["impl"], "d2"))
+            .await
+            .unwrap();
+        h.finish(&room, "reviewer", "r1", InputOutcome::Done).await;
+        h.claim(&room, "impl", "i1").await.unwrap();
+        // A retry with no attempt keeps depth 1.
+        h.finish(&room, "impl", "i1", retry(false)).await;
+        assert_eq!(post("impl", "after a returned batch").await, 1);
+        h.claim(&room, "impl", "i2").await.unwrap();
+        h.finish(&room, "impl", "i2", InputOutcome::Done).await;
+        // The input of i2 had depth 2, so a turn of the CLI sends at 3.
+        assert_eq!(post("impl", "turn of the CLI").await, 3);
+        // An open input wins over the last delivery turn.
+        h.human_post(&room, draft(&["impl"], "h")).await.unwrap();
+        h.claim(&room, "impl", "i3").await.unwrap();
+        assert_eq!(post("impl", "in a delivery turn").await, 1);
+        // A counted retry is a delivery turn: the agent got the message.
+        h.finish(&room, "impl", "i3", retry(true)).await;
+        assert_eq!(post("impl", "after a failed turn").await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1882,6 +1963,7 @@ mod tests {
                 store: h.store.clone(),
                 link: Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
                 events: Arc::clone(&h.events),
+                last_turn_depths: HashMap::new(),
             }
             .run(rx),
         );
@@ -2009,6 +2091,7 @@ mod tests {
             store: h.store.clone(),
             link: Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
             events: Arc::clone(&h.events),
+            last_turn_depths: HashMap::new(),
         }
     }
 

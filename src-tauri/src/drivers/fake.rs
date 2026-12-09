@@ -18,8 +18,13 @@
 //!   guards the end of a turn, so this holds on a multi-thread runtime too.
 //! - After `shutdown` returns, the driver sends no event.
 //!
+//! - [`FakeControl::cli_turn`] runs a turn that the CLI starts by itself
+//!   (issue #195): `TurnStarted`, the steps, and `TurnCompleted` with no
+//!   input. While it runs, `prompt` returns `DriverError::TurnRunning`, and
+//!   its `TurnStarted` is in the channel before that return.
+//!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
-//! while a turn runs (it also panics, as design 9 says), a call after a call
+//! while a turn of a prompt runs (it also panics, as design 9 says), a call after a call
 //! returned `DriverError::Exited`, a call after `shutdown`, and a call other
 //! than `shutdown` after the future of an earlier call was dropped. A call
 //! after the exit and before the supervisor can read `Exited` is correct: it
@@ -406,6 +411,96 @@ impl FakeControl {
             .and_then(|fake| fake.live.upgrade());
         live.is_some_and(|live| live.exit_from_outside(code, TaskGuard::new(&self.shared)))
     }
+
+    /// Simulates a turn that the CLI starts by itself, with no input of the
+    /// supervisor (issue #195), for example when a background task of the
+    /// agent ends. A task of the driver sends `TurnStarted`, runs the steps of
+    /// `turn` (also bus calls, with the bus URL of the last launch), and
+    /// sends `TurnCompleted` with no input, or `Exited` for an `Exit` step.
+    /// The start of the turn and its `TurnStarted` are one step: when no turn
+    /// runs then, the turn starts, else nothing occurs. While the turn runs,
+    /// `prompt` returns `DriverError::TurnRunning` (design 2.2). Returns when
+    /// `TurnStarted` is in the event channel: `true`. Returns `false` when the
+    /// member has no live driver, or a turn runs.
+    pub async fn cli_turn(&self, member: &MemberId, turn: FakeTurn) -> bool {
+        let live = self
+            .shared
+            .lock()
+            .members
+            .get(member)
+            .and_then(|fake| fake.live.upgrade());
+        let Some(live) = live.filter(|live| live.lock().alive()) else {
+            return false;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("FakeControl::cli_turn with no tokio runtime: no turn");
+            return false;
+        };
+        let guard = TaskGuard::new(&self.shared);
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel::<AbortHandle>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let run = cli_turn_task(
+            handle_rx,
+            started_tx,
+            Arc::clone(&self.shared),
+            Arc::clone(&live),
+            member.clone(),
+            turn.steps,
+        );
+        let task = runtime.spawn(async move {
+            let _guard = guard;
+            run.await;
+        });
+        live.lock().keep(task.abort_handle());
+        let _ = handle_tx.send(task.abort_handle());
+        started_rx.await.unwrap_or(false)
+    }
+}
+
+/// The task of [`FakeControl::cli_turn`]. It waits for its own abort handle,
+/// so that an exit can stop it, then starts the turn and sends `TurnStarted`
+/// in one step, then runs the steps as a turn of `prompt` does.
+async fn cli_turn_task(
+    handle: tokio::sync::oneshot::Receiver<AbortHandle>,
+    started_tx: tokio::sync::oneshot::Sender<bool>,
+    shared: Arc<Shared>,
+    live: Arc<Live>,
+    member: MemberId,
+    steps: Vec<FakeStep>,
+) {
+    let Ok(handle) = handle.await else {
+        return;
+    };
+    let turn_id = TurnId::new_v7();
+    let started = live
+        .send_with(|state| {
+            if !state.alive() || state.turn.is_some() {
+                return None;
+            }
+            state.turn = Some(RunningTurn {
+                id: turn_id.clone(),
+                inputs: Vec::new(),
+                task: Some(handle),
+                cli: true,
+            });
+            Some(DriverEvent::TurnStarted {
+                turn_id: turn_id.clone(),
+            })
+        })
+        .await;
+    let _ = started_tx.send(started);
+    if !started {
+        tracing::debug!(%member, "FakeControl::cli_turn: a turn runs or the driver ended; no turn");
+        return;
+    }
+    let bus_url = live
+        .bus_url
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let (go, wait_for_go) = tokio::sync::oneshot::channel();
+    let _ = go.send(());
+    run_turn(wait_for_go, shared, live, member, bus_url, turn_id, steps).await;
 }
 
 #[async_trait]
@@ -424,6 +519,7 @@ impl DriverFactory for FakeProvider {
             state: Mutex::new(LiveState::default()),
             start_lock: Mutex::new(()),
             start_holder: Mutex::new(None),
+            bus_url: Mutex::new(None),
         });
         {
             let mut state = self.shared.lock();
@@ -640,6 +736,9 @@ struct Live {
     /// `close` reads it: a bus that closes the driver in that poll gets a
     /// panic with a clear text, not a hang.
     start_holder: Mutex<Option<ThreadId>>,
+    /// The bus URL of the last `start` or `resume`, for a turn that the CLI
+    /// starts by itself.
+    bus_url: Mutex<Option<BusUrl>>,
 }
 
 /// The start lock, held for the first poll of a bus call. Its drop clears
@@ -718,6 +817,8 @@ struct RunningTurn {
     id: TurnId,
     inputs: Vec<InputId>,
     task: Option<AbortHandle>,
+    /// A turn that the CLI started by itself ([`FakeControl::cli_turn`]).
+    cli: bool,
 }
 
 /// Which events a send permits.
@@ -998,6 +1099,11 @@ impl FakeDriver {
             )));
         }
         self.bus_url = Some(cfg.bus_url.clone());
+        *self
+            .live
+            .bus_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cfg.bus_url.clone());
         Ok(())
     }
 
@@ -1091,6 +1197,12 @@ impl FakeDriver {
         if self.session.is_none() {
             return Err(DriverError::NoSession);
         }
+        if self.live.lock().turn.as_ref().is_some_and(|turn| turn.cli) {
+            // A turn that the CLI started by itself runs, and its
+            // `TurnStarted` is in the channel already (design 2.2, #195). The
+            // input does not take a turn of the script.
+            return Err(DriverError::TurnRunning);
+        }
         let turn = {
             let mut state = self.shared.lock();
             let run = state.script_run(&self.member, "");
@@ -1119,6 +1231,7 @@ impl FakeDriver {
             id: turn_id.clone(),
             inputs: vec![input.id],
             task: None,
+            cli: false,
         });
         let gate = SendGate::Turn(&turn_id);
         self.live
