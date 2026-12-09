@@ -1905,14 +1905,18 @@ async fn a_turn_that_starts_before_its_result_reaches_the_supervisor_in_order() 
 /// Round 4, P2-1, order G: after a prompt `Timeout`, the supervisor drops
 /// the driver, and a new driver resumes the same thread on the same process
 /// (the Retry path). Since #205 the new driver first unloads the thread
-/// (`thread/unsubscribe`), and an unloaded thread runs no turn: the late turn
-/// never starts, and none of its events reach the new driver.
+/// (`thread/unsubscribe`). As in Codex, the thread stays loaded while the
+/// late turn runs, and with no subscription the client does not see its
+/// `turn/started`: the unload interrupts the orphan turn again at each check
+/// until it ends and the thread unloads. Only then does the resume go out,
+/// and none of the events of the late turn reach the new driver.
 #[tokio::test]
 async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
-    // The fake answers `slowresume` after 2 s, and starts its turn after the
-    // next `thread/resume` result. The limit of each request is 1.5 s, so
-    // the requests of the new driver that wait behind the late result end
-    // in time.
+    // The fake answers `slowresume` after 2 s. The interrupt at the late
+    // result fails (the turn did not start, #10). The turn starts after the
+    // first `thread/unsubscribe` of the thread, so only the interrupt at a
+    // later check of the unload can end it. The limit of each request is 1.5 s, so the requests of the new
+    // driver that wait behind the late result end in time.
     let short = CodexOptions {
         request_timeout: Duration::from_millis(1500),
         ..options()
@@ -1931,18 +1935,32 @@ async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
         next(&mut events).await,
         DriverEvent::SessionReady { .. }
     ));
-    // The resume came after the unload of the thread.
-    let methods = harness.methods();
-    let resume = methods.iter().rposition(|m| m == "thread/resume").unwrap();
-    let unload = methods
+    // The late turn got `turn/interrupt` (the second one: the first one
+    // failed), and the thread unloaded, before the resume.
+    let interrupted = harness.interrupted();
+    assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+    let lines = harness.stdin();
+    let late_interrupts: Vec<usize> = lines
         .iter()
-        .rposition(|m| m == "thread/unsubscribe")
+        .enumerate()
+        .filter(|(_, line)| {
+            line["method"] == "turn/interrupt" && line["params"]["turnId"] == interrupted[0]
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert!(late_interrupts.len() >= 2, "{late_interrupts:?}");
+    let resume = lines
+        .iter()
+        .rposition(|line| line["method"] == "thread/resume")
         .unwrap();
-    assert!(unload < resume, "{methods:?}");
+    let unload = lines
+        .iter()
+        .rposition(|line| line["method"] == "thread/unsubscribe")
+        .unwrap();
+    assert!(late_interrupts[1] < unload && unload < resume);
     // The first prompt at once after the resume works (the Retry path of
     // the review of PR #157): the unload ended the late guard of the
-    // thread. The interrupt at the late result failed (the turn did not
-    // start, #10).
+    // thread.
     let next_input = input("hello");
     let prompt_input = next_input.id.clone();
     let turn_id = driver.prompt(next_input).await.unwrap();
@@ -2472,6 +2490,47 @@ async fn a_resume_fails_when_the_thread_cannot_be_unloaded() {
         "{error:?}"
     );
     assert!(harness.requests("thread/resume").is_empty());
+    for driver in [&mut driver, &mut keeper] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// P3-4 of the review of PR #208: a member restarts while the other member
+/// of the process runs a turn. The unload and the resume act on the thread
+/// of the restarted member only: the turn of the other member runs on, gets
+/// no `turn/interrupt`, and its events reach its driver.
+#[tokio::test]
+async fn a_restart_leaves_the_running_turn_of_the_other_member_alone() {
+    let harness = Harness::new(&[]).await;
+    let (mut keeper, mut keeper_events, _) = started(&harness).await;
+    let keeper_turn = keeper.prompt(input("hang")).await.unwrap();
+    assert_eq!(
+        next(&mut keeper_events).await,
+        DriverEvent::TurnStarted {
+            turn_id: keeper_turn.clone()
+        }
+    );
+    let (mut old, _old_events, thread) = started(&harness).await;
+    old.shutdown().await.unwrap();
+    drop(old);
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&new_config(&harness), &thread).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert!(harness.interrupted().is_empty());
+    assert!(loaded_resumes(&harness).is_empty());
+    let (_, _, got) = turn(&mut driver, &mut events, "plain after").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    // The turn of the keeper still runs, and its text reached the keeper.
+    let text = until(&mut keeper_events, |event| {
+        matches!(event, DriverEvent::TextDelta { .. })
+    })
+    .await;
+    assert_eq!(text_of(&text), "working");
+    assert!(harness.interrupted().is_empty());
     for driver in [&mut driver, &mut keeper] {
         driver.shutdown().await.unwrap();
     }

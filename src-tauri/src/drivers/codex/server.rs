@@ -125,7 +125,7 @@ const MAX_ORPHAN_TURNS: usize = 64;
 const MAX_DEFERRED_UNSUBSCRIBES: usize = 64;
 
 /// The wait between two checks of `AppServer::unload_thread` (#205).
-const UNLOAD_POLL: Duration = Duration::from_millis(200);
+pub(crate) const UNLOAD_POLL: Duration = Duration::from_millis(200);
 
 /// The most `turn/start` requests whose call ended before their result.
 const MAX_LATE_TURNS: usize = 64;
@@ -1497,8 +1497,8 @@ struct State {
     bus_status: bool,
     /// The threads that no driver holds and that get `thread/unsubscribe`
     /// when no orphan turn and no late `turn/start` of the thread waits for
-    /// its events (#205).
-    deferred_unsubscribes: Vec<SessionId>,
+    /// its events, at the latest after the life of a late record (#205).
+    deferred_unsubscribes: Vec<(SessionId, Instant)>,
     /// The `thread/unsubscribe` requests to send after the lock is free.
     unsubscribes: Vec<SessionId>,
 }
@@ -2061,8 +2061,12 @@ impl State {
         if self.needs_events(&thread)
             && self.deferred_unsubscribes.len() < MAX_DEFERRED_UNSUBSCRIBES
         {
-            if !self.deferred_unsubscribes.contains(&thread) {
-                self.deferred_unsubscribes.push(thread);
+            if !self
+                .deferred_unsubscribes
+                .iter()
+                .any(|(deferred, _)| *deferred == thread)
+            {
+                self.deferred_unsubscribes.push((thread, Instant::now()));
             }
         } else {
             self.unsubscribes.push(thread);
@@ -2070,16 +2074,20 @@ impl State {
     }
 
     /// The threads to unsubscribe now. A deferred thread goes when the client
-    /// does not need its events. A deferred thread that a driver holds again
-    /// leaves the list: that driver unloaded it before its resume.
+    /// does not need its events, or after the life of a late record
+    /// (`late.record`): a result that never comes, or an orphan that never
+    /// starts, does not keep the thread loaded for the life of the process.
+    /// A deferred thread that a driver holds again leaves the list: that
+    /// driver unloaded it before its resume.
     fn take_unsubscribes(&mut self) -> Vec<SessionId> {
         let deferred = std::mem::take(&mut self.deferred_unsubscribes);
-        for thread in deferred {
+        let record = self.late.record;
+        for (thread, since) in deferred {
             if self.threads.contains_key(&thread) {
                 continue;
             }
-            if self.needs_events(&thread) {
-                self.deferred_unsubscribes.push(thread);
+            if self.needs_events(&thread) && since.elapsed() < record {
+                self.deferred_unsubscribes.push((thread, since));
             } else {
                 self.unsubscribes.push(thread);
             }
@@ -2099,7 +2107,7 @@ impl State {
         self.late_codex.retain(|late| late.thread != *thread);
         self.late_turns.retain(|_, late| late.thread != *thread);
         self.deferred_unsubscribes
-            .retain(|deferred| deferred != thread);
+            .retain(|(deferred, _)| deferred != thread);
         self.guard_changed = true;
     }
 
@@ -2277,6 +2285,9 @@ struct Shared {
     /// Changes when a guard of `start_turn` can have ended: the late guard,
     /// or a stale turn (`State::guard_changed`).
     guard_changes: watch::Sender<u64>,
+    /// Changes at each `thread/closed` and at each answer of a
+    /// `thread/unsubscribe` (#205). `AppServer::unload_thread` waits for it.
+    unloads: watch::Sender<u64>,
     tasks: TaskCounter,
     options: CodexOptions,
 }
@@ -2453,6 +2464,7 @@ impl Shared {
             tracing::debug!(id, "a Codex response with no open request");
             return;
         };
+        let mut unload_changed = false;
         let answer = match kind {
             PendingKind::Call => result.map(Answer::Value).map_err(Failure::Rpc),
             PendingKind::Unsubscribe { thread } => {
@@ -2466,7 +2478,7 @@ impl Shared {
                     state.forget_thread(&thread);
                 }
                 // A wait of `unload_thread` for this request wakes.
-                state.guard_changed = true;
+                unload_changed = true;
                 result.map(Answer::Value).map_err(Failure::Rpc)
             }
             PendingKind::Interrupt { thread, vendor } => {
@@ -2493,6 +2505,9 @@ impl Shared {
         let guard_changed = std::mem::take(&mut state.guard_changed);
         drop(state);
         self.signal(bus_status, guard_changed);
+        if unload_changed {
+            self.signal_unload();
+        }
         // The caller can be gone: a time limit, or a dropped call.
         let _ = reply.send(answer);
     }
@@ -2506,7 +2521,8 @@ impl Shared {
             return;
         };
         let mut state = self.lock();
-        if method == protocol::THREAD_CLOSED {
+        let closed = method == protocol::THREAD_CLOSED;
+        if closed {
             state.forget_thread(&thread);
         }
         state.check_orphans(&thread, method, params);
@@ -2556,6 +2572,15 @@ impl Shared {
         let guard_changed = std::mem::take(&mut state.guard_changed);
         drop(state);
         self.signal(bus_status, guard_changed);
+        if closed {
+            self.signal_unload();
+        }
+    }
+
+    /// Wakes the waits of `AppServer::unload_thread` (#205).
+    fn signal_unload(&self) {
+        self.unloads
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 
     /// Wakes the waits for a bus start status and for a guard of
@@ -2712,6 +2737,7 @@ impl AppServer {
             ready: watch::Sender::new(None),
             startup: watch::Sender::new(0),
             guard_changes: watch::Sender::new(0),
+            unloads: watch::Sender::new(0),
             tasks: tasks.clone(),
             options,
         });
@@ -2835,7 +2861,9 @@ impl AppServer {
     /// `thread/unsubscribe` of the thread is open, it waits first. With no
     /// subscription, the client does not see the `turn/started` of an orphan
     /// turn: each orphan turn of the thread gets `turn/interrupt` again at
-    /// each check, so that it does not keep the thread loaded. At
+    /// each check, so that it does not keep the thread loaded. Between two
+    /// checks it waits `UNLOAD_POLL`; `thread/closed` or the answer of
+    /// another `thread/unsubscribe` ends the wait early. At
     /// `notLoaded`, the reader forgets the late turns of the thread: no turn
     /// of an unloaded thread runs.
     ///
@@ -2846,7 +2874,7 @@ impl AppServer {
         limit: Duration,
     ) -> DriverResult<Result<(), RpcError>> {
         let deadline = Instant::now() + limit;
-        let mut changes = self.shared.guard_changes.subscribe();
+        let mut changes = self.shared.unloads.subscribe();
         loop {
             let open = {
                 let state = self.shared.lock();
@@ -2858,6 +2886,9 @@ impl AppServer {
             if !open {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let limit = self.shared.options.request_timeout.min(left);
+                // `unloads` counts its changes. The answer of this request
+                // adds one.
+                let before = *changes.borrow_and_update();
                 let answer = self
                     .shared
                     .request(
@@ -2869,6 +2900,13 @@ impl AppServer {
                         limit,
                     )
                     .await;
+                // Only another change (`thread/closed`, or the answer of
+                // another `thread/unsubscribe`) ends the pause below early:
+                // mark the change of this answer as seen when it is the only
+                // one.
+                if *changes.borrow() == before.wrapping_add(1) {
+                    changes.borrow_and_update();
+                }
                 let result = match plain(answer?)? {
                     Ok(result) => result,
                     Err(error) => return Ok(Err(error)),
@@ -4135,6 +4173,7 @@ mod tests {
             ready: watch::Sender::new(None),
             startup: watch::Sender::new(0),
             guard_changes: watch::Sender::new(0),
+            unloads: watch::Sender::new(0),
             tasks: TaskCounter::default(),
             options: CodexOptions::default(),
         });
@@ -4353,6 +4392,7 @@ mod tests {
             ready: watch::Sender::new(None),
             startup: watch::Sender::new(0),
             guard_changes: watch::Sender::new(0),
+            unloads: watch::Sender::new(0),
             tasks: TaskCounter::default(),
             options,
         });
@@ -4369,6 +4409,97 @@ mod tests {
     }
 
     /// One line of the server, through the reader path.
+    /// Answers each `thread/unsubscribe` of the writer at once with
+    /// `status`, until the writer closes. Returns the count of requests, and
+    /// the count of `turn/interrupt` lines.
+    async fn answer_unsubscribes(
+        shared: Arc<Shared>,
+        mut lines: mpsc::UnboundedReceiver<WriterMessage>,
+        status: &'static str,
+        limit: Duration,
+    ) -> (usize, usize) {
+        let (mut unsubscribes, mut interrupts) = (0, 0);
+        let deadline = Instant::now() + limit;
+        while let Ok(Some(WriterMessage::Line(text))) =
+            tokio::time::timeout_at(deadline, lines.recv()).await
+        {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            match request["method"].as_str() {
+                Some(method::THREAD_UNSUBSCRIBE) => {
+                    unsubscribes += 1;
+                    line(
+                        &shared,
+                        &json!({ "id": request["id"], "result": { "status": status } }),
+                    );
+                }
+                Some(method::TURN_INTERRUPT) => interrupts += 1,
+                _ => {}
+            }
+        }
+        (unsubscribes, interrupts)
+    }
+
+    /// P1-1 of the review of PR #208: while Codex answers `notSubscribed` at
+    /// once (the thread shuts down, or a turn of it runs), `unload_thread`
+    /// waits `UNLOAD_POLL` between two requests. Its own answer does not wake
+    /// it. Each orphan turn of the thread gets one `turn/interrupt` at each
+    /// check.
+    #[tokio::test]
+    async fn the_unload_waits_between_two_checks() {
+        let (shared, lines) = shared_with(CodexOptions::default());
+        let server = server_on(&shared);
+        let thread = SessionId::from("t");
+        shared.lock().add_orphan(thread.clone(), "v-orphan".into());
+        let answers = tokio::spawn(answer_unsubscribes(
+            Arc::clone(&shared),
+            lines,
+            "notSubscribed",
+            Duration::from_millis(1500),
+        ));
+        let begin = Instant::now();
+        let result = server.unload_thread(&thread, Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(DriverError::Timeout(_))), "{result:?}");
+        assert!(begin.elapsed() >= Duration::from_secs(1));
+        let (unsubscribes, interrupts) = answers.await.unwrap();
+        // 1 s with a pause of 200 ms: 6 checks. Before the fix: about 25 000.
+        assert!((4..=8).contains(&unsubscribes), "{unsubscribes}");
+        assert!(interrupts <= unsubscribes, "{interrupts}");
+        assert!(interrupts >= 1, "{interrupts}");
+    }
+
+    /// `thread/closed` of the thread ends the pause early, and the next
+    /// check sees `notLoaded`.
+    #[tokio::test]
+    async fn thread_closed_ends_the_pause_of_the_unload() {
+        let (shared, mut lines) = shared_with(CodexOptions::default());
+        let server = server_on(&shared);
+        let thread = SessionId::from("t");
+        let unload = server.unload_thread(&thread, Duration::from_secs(10));
+        tokio::pin!(unload);
+        let begin = Instant::now();
+        let mut answered = 0;
+        let result = loop {
+            tokio::select! {
+                result = &mut unload => break result,
+                Some(WriterMessage::Line(text)) = lines.recv() => {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    if request["method"] == method::THREAD_UNSUBSCRIBE {
+                        answered += 1;
+                        let status = if answered == 1 { "unsubscribed" } else { "notLoaded" };
+                        line(&shared, &json!({ "id": request["id"], "result": { "status": status } }));
+                        if answered == 1 {
+                            note(&shared, protocol::THREAD_CLOSED, &json!({ "threadId": "t" }));
+                        }
+                    }
+                }
+            }
+        };
+        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+        assert_eq!(answered, 2);
+        // The wake came from `thread/closed`, not from the pause.
+        assert!(begin.elapsed() < UNLOAD_POLL, "{:?}", begin.elapsed());
+    }
+
     fn line(shared: &Arc<Shared>, message: &Value) {
         shared.handle_line(&message.to_string());
     }

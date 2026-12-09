@@ -33,7 +33,7 @@ use super::factory::LOGIN_COMMAND;
 use super::protocol::{
     self, McpCheckFailure, McpStartupState, McpStatusPages, RouteProblem, RpcError, method,
 };
-use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey};
+use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL};
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
     ModelInfo, SessionSummary, StartCheck, TurnInput,
@@ -498,11 +498,14 @@ async fn open_thread(
                 if closing_retries < MAX_CLOSING_RETRIES
                     && error.message.contains(THREAD_CLOSING) =>
             {
-                // Codex unloads the thread now: wait until it is not loaded.
+                // Codex unloads the thread now. Its last step comes after
+                // `thread/closed` and the answer `notLoaded`: pause, then
+                // wait until the thread is not loaded.
                 tracing::debug!("a Codex thread unloads; the driver resumes it again");
                 closing_retries += 1;
                 if let Some(id) = resume {
                     server.close_thread(key);
+                    tokio::time::sleep(UNLOAD_POLL).await;
                     unload_thread(server, id, options).await?;
                 }
             }
