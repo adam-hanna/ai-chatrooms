@@ -548,16 +548,15 @@ fn missing_flags(help_text: &str, required: &[&str], undeclared: &[&str]) -> Vec
     missing
 }
 
-/// The reconstructed help text: NOT a recording (`tests/fake_cli/claude/
-/// README.md`). The test proves the check logic and the descriptor lists.
-/// The check against the real `--help` is a live test (#76).
-fn reconstructed_help() -> String {
+/// The help text of `claude --help` of 2.1.335, recorded for issue #76
+/// (`tests/fake_cli/claude/README.md`). The live test `tests/live_claude.rs`
+/// runs the same check on the help text of the installed CLI.
+fn recorded_help() -> String {
     let help = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fake_cli/claude/help-2.1.335.reconstructed.txt"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_cli/claude/help-2.1.335.txt"),
     )
     .unwrap();
-    assert!(help.starts_with("NOT A RECORDING."));
+    assert!(help.starts_with("Usage: claude "));
     help
 }
 
@@ -567,7 +566,7 @@ fn reconstructed_help() -> String {
 #[test]
 fn a_help_text_with_no_required_flag_names_exactly_that_flag() {
     let descriptor = factory::descriptor();
-    let help = reconstructed_help().replace("--strict-mcp-config", "--no-such-option");
+    let help = recorded_help().replace("--strict-mcp-config", "--no-such-option");
     let missing = missing_flags(
         &help,
         descriptor.required_flags,
@@ -585,8 +584,8 @@ fn a_help_text_with_no_required_flag_names_exactly_that_flag() {
 }
 
 #[test]
-fn the_reconstructed_help_text_declares_each_required_flag() {
-    let help = reconstructed_help();
+fn the_recorded_help_text_declares_each_required_flag() {
+    let help = recorded_help();
     let descriptor = factory::descriptor();
     assert_eq!(
         missing_flags(
@@ -595,6 +594,13 @@ fn the_reconstructed_help_text_declares_each_required_flag() {
             descriptor.undeclared_flags
         ),
         Vec::<String>::new()
+    );
+    // 2.1.335 names `--append-system-prompt-file` only as
+    // `--append-system-prompt[-file]` in the text of `--bare`: with no
+    // `undeclared_flags`, it is the one missing flag.
+    assert_eq!(
+        missing_flags(&help, descriptor.required_flags, &[]),
+        ["--append-system-prompt-file"]
     );
     // The check itself finds a missing flag, and `--print` does not declare
     // `-p`.

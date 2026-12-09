@@ -3882,3 +3882,112 @@ The owner confirmed this decision on 2026-12-03 (issue #19, PRD 2, D11).
 - **One Codex process for all members** is the PRD rule, with the mark "(proposed)". The tests cover two threads on one process: different bus URLs (#9), turns at the same time (#8), and an approval wait of 310 s that did not stop the other thread (#12). More than two threads is not tested. A crash of the process stops each thread, and each one resumes (#8).
 - **Known costs of the long-lived models.** One idle process for each Claude agent: memory use was not measured (#3). A command that a Codex agent started stays alive after `turn/interrupt` and after a kill of app-server (#10). A kill of a Claude process leaves the Bash child of a tool alive (#3). These are inputs to #18.
 - **Review.** If spike #18 shows a cleanup reason against long-lived processes, the owner reviews this decision.
+
+## Live tests (#76)
+
+The live tests of issue #76 (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs`) ran on 2026-12-08 on macOS 27.2.1, with Claude Code 2.1.335 (model alias `haiku`, effort `low`) and codex-cli 0.158.0. Each CLI was logged in with the subscription. `AGENTS.md`, "Live tests", gives the command. This section records each result that is new or that differs from the sections above.
+
+### Claude Code 2.1.335
+
+#### `claude --help` (item 1 of the notes of PR #125)
+
+- `src-tauri/tests/fake_cli/claude/help-2.1.335.txt` is now the recorded output. It replaces the reconstructed text. The live test compares the two texts.
+- `cli_env::missing_flags` with `required_flags` and `undeclared_flags` of the descriptor finds no missing flag.
+- `--append-system-prompt-file` is not a flag of its own in the help text. The text names it only as `--append-system-prompt[-file]` in the text of `--bare`. With no `undeclared_flags`, it is the one missing flag. The descriptor thus keeps it in `undeclared_flags`.
+- New in the help text, not tested: `--system-prompt-snapshot <on|off>`. The text says that `on` is the default (not under `--bare`): the CLI renders the system prompt at the first request of a conversation, records it, and "every later request and resume sends the record as-is, even when a later launch passes different text, until the conversation is compacted". If this is true, a changed protocol card on a `--resume` (PRD 6.2, "Send again on each start and resume") has no effect until a compaction. Test it before M2 depends on a changed card. A possible fix is `--system-prompt-snapshot off` on each start and resume.
+- New in the help text, not tested: `--permission-prompts <host|none>`, `--restricted`, `--safe-mode`.
+
+#### `claude auth status --json` (item 14)
+
+Exit code 0. The fields of the output, in sorted order: `analyticsDisabled`, `apiProvider`, `authMethod`, `configDirectory`, `consoleProfileSignInOffered`, `email`, `loggedIn`, `loginExpiresAt`, `orgId`, `orgName`, `planTier`, `projectsDirectory`, `storedClaudeAiLogin`, `subscriptionType`. With the subscription login: `loggedIn: true`, `authMethod: "claude.ai"`, and `subscriptionType` is present (its value is `<plan>`). `credential_from_status` reads these values correctly. The other values of `authMethod` were not seen. The output holds the e-mail address, the organization ID and name, and two paths: never log it.
+
+#### The driver tests
+
+| Test | Result |
+| --- | --- |
+| Start on an empty directory | Passed. `SessionReady` with the subscription route 0.17 to 0.4 s after the start (the `initialize` reply and `mcp_status` with `room` `connected` on the stateless bus). This is far below `Limits::open` (40 s). |
+| One turn with a bus `send` | Passed. Events: `TurnStarted`, `ToolCall(mcp__room__send)`, `ToolResult(ok)`, `TextDelta`, `Usage`, `TurnCompleted(Completed)`. No `ToolSearch` before the bus call with `ENABLE_TOOL_SEARCH=false` and the full flag set (item 7). The bus got the message from the member of the token. |
+| MCP isolation with a `.mcp.json` in the working directory | Passed. The start check found only `room`. `mcp__room__members` worked. |
+| Kill in a turn, then resume | Passed. A `SIGKILL` of the process group in a Bash tool call gave `ToolResult(ok=false)`, `Error(Other)`, `TurnCompleted(Failed)`, `Exited(None)`. A resume on a new driver with a new bus URL reached `SessionReady` in 0.2 s, and the agent knew the code word of the first turn. Haiku called Bash with `sleep 120`, and the CLI refused the long `sleep` with a tool error before the kill. |
+| A stray `ANTHROPIC_API_KEY` | Passed. The agent environment did not hold it, and the route was the subscription. |
+
+The full flag set ran in one process on a new session (`--session-id`, UUIDv4) and on `--resume` (item 2): `initialize`, `mcp_status`, `SessionReady` and a turn with a bus call. Item 3 (a UUIDv7 session ID) was not tested.
+
+#### The bus `status` after an idle close (item 7, and the note of PR #143)
+
+A turn 15 s after the last one (the bus closes an idle connection at 10 s) called `send` with success. Its `system/init` had `"mcp_servers":[{"name":"room","source":"dynamic","status":"connected"}]`. The entry has a new field `source` (`"dynamic"` for a server of `--mcp-config`). The CLI connects again with no sign in the stream. A `status` other than `connected` was not seen, so this run gives no reason to fail a turn on the status.
+
+#### A `result` line with a long text (issue #182, item 4)
+
+A `result` line of 3397 bytes had this key order: `duration_api_ms`, `stop_reason`, `session_id`, `total_cost_usd`, `usage`, `modelUsage`, `permission_denials`, `terminal_reason`, `fast_mode_state`, `fast_mode_disabled_reason`, `subagent_stats`, `safety_stops`, `is_error`, `num_turns`, `subtype`, `api_error_status`, `result`, `ttft_ms`, `type`, `duration_ms`, `uuid`, `begun_message_ids`, `ttft_stream_ms`, `time_to_request_ms`, `first_content_frame_ms`, `user_message_uuid`, `user_message_uuids`, `request_sent_wall_ms`, `first_request_input_tokens`, `first_request_cache_read_input_tokens`, `queued_turn_count`, `result_index`, `model_usage_since_last_result`, `credential_expires_at`, `written_at`. This is the order of "The order of the fields of a `result` line": `terminal_reason` and `is_error` come before the text, and `type` after it. The lost-line rules of #170 need no change for this order.
+
+#### A background task after a `result` (issue #182, item 4)
+
+The agent started `sleep 20` with the Bash tool and `run_in_background: true`, and the turn ended. The lines of that turn: `command_lifecycle`, `command_lifecycle`, `system/init`, `system/status`, stream events, `assistant`, `system/background_tasks_changed`, `system/task_started`, `user` (the tool result), `system/status`, stream events, `assistant`, `result/success`, `command_lifecycle`.
+
+After the `result`, the CLI printed nothing while the task ran. When the task ended (about 20 s later), the CLI printed `system/task_updated`, `system/task_notification`, `system/background_tasks_changed`, and then **started a new turn by itself**: `system/init`, `system/status`, stream events, `assistant`, `result/success`. No user message started it, and no `command_lifecycle` line came before its `system/init`.
+
+The driver gave **no event** for that turn: no `TurnStarted`, no text, no `TurnCompleted`. The supervisor thus does not know that the agent runs a turn, the text and the tool calls of that turn are not shown, and its usage is not counted. A bus call in that turn would post a message with no turn of the member. A prompt that the supervisor sends while that turn runs goes to a CLI that is busy. This was a product problem: issue #195 (PR #199) fixed it. The driver now reports such a turn with `TurnStarted`, its events and `TurnCompleted` with no input. `claude_6_recordings` asserts this, but it did not run again after the fix.
+
+### Codex 0.158.0
+
+#### The model list
+
+`list_models` gave the IDs `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`.
+
+#### `~/.codex/config.toml` changes at `thread/start`
+
+The first Codex live test (start on an empty directory: `thread/start` with `approvalPolicy: "never"`, `sandbox: "danger-full-access"` and a new temporary working directory with `git init`, no turn) **changed the user's `~/.codex/config.toml`**: its size went from 176 to 295 bytes, and its modification time changed. The test does not read the file, so the added text is not known. The size of the change (119 bytes) fits one entry `[projects."<the temporary directory>"]` with `trust_level = "trusted"`. The spikes ran `thread/start` with `sandbox: "read-only"` and saw no change (spike #33, "Codex arguments").
+
+This breaks the rule that the app never writes to the settings files of a CLI (PRD 4, F6; PRD 12): with the Full auto preset, each new working directory can add an entry to the user's file. Issue #194 (PR #198) fixed it: the driver gives the working directory a trust level in the thread `config`. The run of 2026-12-09 below confirms that the file does not change.
+
+#### The run of 2026-12-09, after #194, #195, #196, #200 and #201
+
+codex-cli 0.158.0, model `gpt-5.6-luna`, effort `low`. `~/.codex/config.toml` and the Claude settings files kept their size and modification time in each test.
+
+| Test | Result |
+| --- | --- |
+| `codex_1_start_on_an_empty_directory` | Passed. `SessionReady` 0.6 to 0.9 s after the start. |
+| `codex_2_one_turn_sends_to_the_bus` | Passed. Events: `TurnStarted`, `Usage`, `ToolCall(mcp__room__send)`, `ToolResult(ok)`, `Usage`, `TextDelta`, `Usage`, `TurnCompleted(Completed)`. |
+| `codex_3_mcp_isolation` | Failed one time, then passed. In the failed run, `mcp__room__members` returned `ok`, and then the turn ended `TurnCompleted(Failed)` with no text and no `Error` event. The second run completed. The cause is not known. |
+| `codex_4_kill_in_a_turn_then_resume` | Passed. The kill of the shared process in a turn gave `TurnCompleted(Failed)`, then `Exited(None)`. The resume on a new process took 0.9 s, and the agent knew the code word. |
+| `codex_5_a_stray_api_key_is_removed` | Passed. |
+| `codex_6_resume_of_a_loaded_thread` | Ran. See below. |
+
+#### Resume of a thread that is still loaded (Codex items 2 and 12)
+
+A second member kept the process. The first member ran one turn with a bus `send` (it worked), shut down, and resumed its thread on the same process with a new bus URL (a new token; the old token is revoked) and new instructions (`developerInstructions` with a password).
+
+- `thread/resume` took **20.0 s**: the request limit. Codex sent **no** `mcpServer/startupStatus/updated` after the second `thread/resume`.
+- The next turn called `mcp__room__send`, and the call **failed** (`ToolResult(ok=false)`). Codex kept the MCP connection of the first `config`, with the revoked token.
+- The agent did **not** know the new instructions.
+
+Thus a resume of a loaded thread does not use the new `config` on 0.158.0: not the bus URL, and not the protocol card. This is a product problem (reported for a new issue). A normal restart of one Codex member while other Codex members keep the process thus gives a member with no bus.
+
+#### The confirmation run of 2026-12-09, after #205 and #206
+
+`develop` with #205 (PR #208: the driver unloads a thread before each resume) and #206 (PR #209: a failed turn with no error text gets an error). codex-cli 0.158.0 (`gpt-5.6-luna`, effort `low`), Claude Code 2.1.335 (`haiku`, effort `low`). The settings files did not change.
+
+- `codex_6_resume_of_a_loaded_thread` passed (2 turns). `thread/resume` on the same process took 45.6 ms, and Codex sent `room` `starting`, then `room` `ready`. The bus call after the resume worked with the new token, and the message came from the member. The agent did not know the new instructions: a resume of a Codex thread does not update `developerInstructions`. This is a known limit (issue #210). The test records it and does not fail on it.
+- `live_room` (Claude `impl`, Codex `reviewer`) failed after 18 s. The kill in the turn of the first review and the relaunch worked (3 processes live at the kill; the startup sweep stopped each one). After the relaunch, the delivery of `#4` to the Codex reviewer failed three times. Each turn had the error text `exceeded retry limit, last status: 429 Too Many Requests`. This is a rate limit of the Codex service on the subscription, not a fault of the app. It is probably also the cause of the earlier failed turns with no error text (`codex_3`, and the scenario run above).
+
+#### A test that fails with a live Codex process
+
+When `codex_3` failed (its assertion panicked), the test binary did not exit: the `codex app-server` process stayed alive, and the runtime of the test waited for it. The dropped driver left the stop of the process to a task that did not run any more. I stopped the process by its pid. `live_common` now kills each process that the test saw, by its checked identity, when a `Rig` is dropped. In the app, the watchdog covers this case.
+
+### The M1 scenario with real CLIs
+
+The scenario test (`live_room.rs`) needs one Claude agent and one Codex agent.
+
+**2026-12-08, two Claude agents** (before #194; the reviewer provider changed in a local copy of the test, not committed): passed. 13 turns, 33 s. The test killed the core (`Core::abort`) while the turn of the first review ran (2 CLI processes live). The startup sweep of the new core on the same data directory stopped both processes. Each agent resumed its session, the delivery of the killed turn ran again and ended `done` (1 attempt), no message was lost, and the `seq` values had no gap. The agents sent 8 messages between them, not 6: the reviewer sent a fourth review before `APPROVED`. The test thus asserts "at least 6".
+
+**2026-12-09, Claude `impl` (`haiku`) and Codex `reviewer` (`gpt-5.6-luna`)**: failed.
+
+- The kill in the turn of the first review and the relaunch worked: 3 CLI processes were live at the kill, and the startup sweep of the new core stopped each one. Both sessions were resumed. The delivery of the killed turn ran again and ended `done`.
+- After the relaunch the agents reached `#6` (the third result of `impl`). The delivery of `#6` to `reviewer` then **failed**: three turns of the Codex reviewer ended `failed` in 94, 484 and 571 ms, with no usage (no model request). The store set the delivery `failed` at the third attempt. The test did not record the error text of these turns; it does now (`error_texts`). The cause is not known. It can be the same as the failed turn of `codex_3`.
+- The test waited for 6 messages between the agents and did not check for a failed delivery in that wait. I stopped it after about 6 minutes. It now fails at once at a failed delivery or a member in `error`.
+- About 13 turn rows: 2 first turns, 8 delivery turns (2 interrupted at the kill), 3 failed.
+
+### Items that are still open
+
+The orchestrator reduced the scope of #76 to save usage. These items of the issue comments are still open: Claude items 3 (UUIDv7), 5, 6, 8 to 13, 15 to 18; Codex items 1, 3 to 11, 13, 14, and the item of issue #154 (requests while a `turn/start` waits). Codex items 2 and 12 are answered above.

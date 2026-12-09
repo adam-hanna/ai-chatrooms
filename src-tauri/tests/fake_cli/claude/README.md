@@ -81,6 +81,8 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `prompt_joined` | `prompt_race`, but the CLI takes each later message into its own turn: lines 31 to 46, `started` of the message, the `result` of the turn of the CLI with the message in `user_message_uuids`, then `completed`. This order is not recorded (`docs/drivers.md`, "Steer"). |
 | `stderr_noise` | 3000 stderr lines that hold the bus URL, before the replies. |
 
-## `help-2.1.335.reconstructed.txt`
+## `help-2.1.335.txt`
 
-This file is **not a recording**. No `claude --help` output of 2.1.335 is in the repository, and the tests must not run the real CLI. The text holds the flags of the driver in the form of the `--help` output of Claude Code. Each flag in it is a flag that `docs/drivers.md` says `--help` of 2.1.335 shows, or that the vendor CLI reference lists. The first line of the file says so. The first live test (#76) records `claude --help`, compares it with `required_flags`, and replaces the file with the recording under its real version.
+This file is the output of `claude --help` of Claude Code 2.1.335, recorded on 2026-12-08 for issue #76. The fake prints it for `--help`. The live test `tests/live_claude.rs` reads `--help` of the installed CLI and runs the flag check on it. When the installed CLI has another version, record its help text in a new file with its version in the name.
+
+`--append-system-prompt-file` is not a flag of its own in this text. The text names it only as `--append-system-prompt[-file]` in the text of `--bare`. It is thus in `undeclared_flags` of the descriptor.

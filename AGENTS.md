@@ -63,6 +63,22 @@ Run each task through its pnpm script, from any directory: `pnpm --dir <worktree
 
 Run `check` before each push, then commit each changed file, also in `src/bindings/`. When `check` exits 0 and you commit each changed file, the steps of `check:ci` pass. That is not all of CI: CI also builds the app (`bundle` on macOS, `build` and `build:rust` on Linux), and `check` does not. CI (`.github/workflows/ci.yml`) runs `pnpm check:ci` for each PR and each push to `develop`, on macOS and on Linux. It is the same sequence, but its first step is `bindings:check`, which fails when the bindings differ from the commit, and at the end the tree must be clean. Then the macOS job runs `bundle`, and the Linux job runs `build` and `build:rust`. Each cargo command in the scripts has `--locked`: commit `Cargo.lock` with each change of `Cargo.toml`. CI does not run the spike tests: some of them test the host and fail on the CI runners. The spikes keep their own commands (`spikes/README.md`).
 
+### Live tests
+
+The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs` and `live_room.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
+  pnpm --dir <worktree> test:rust --test live_claude -- --nocapture --test-threads=1
+```
+
+Use `--test live_codex` and `--test live_room` for the other two files, or add a test name to run one test. The conditions:
+
+- Each CLI is installed and logged in with the subscription (`claude auth login`, `codex login` with ChatGPT). A test fails with a clear text when a CLI is missing, lacks a flag, or is not on the subscription login.
+- Each turn is real and counts against the subscription. A full run of the three files is about 35 turns: `live_claude` 9, `live_codex` 7, `live_room` 12 to 20. Each test prints its count of turns.
+- `AICHATROOMS_LIVE_MODEL_<PROVIDER ID>` selects the model by an ID of `list_models` (each test prints the IDs). With no variable, the CLI uses its default model. The tests use the effort `low` when the model has it. Use the cheapest model.
+- Each test checks at the end that no process that it started is left, and that `~/.codex/config.toml` and the Claude Code settings files have the same size and modification time.
+
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
 
 ### Data directory
