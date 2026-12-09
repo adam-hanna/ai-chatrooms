@@ -59,11 +59,11 @@ src-tauri/
       actor.rs            The loop, the dispatch, the post and claim flows.
       batch.rs            New. Builds a TurnBatch from claimed rows (moved out of actor.rs).
       lifecycle.rs        New. Pause, resume, close, reopen, add and remove a member, settings.
-      moderation.rs       New. route, dismiss, the reply decision, re-flag, the escalation
-                          timer, the close proposal, Continue.
+      moderation.rs       New. route, dismiss, the reply decision, their checks, re-flag, the
+                          escalation timer, the close proposal, Continue.
       guardrails.rs       New. Pure functions: depth cap, duplicate send, the claim gate, quiet.
       routing.rs          Rules 2 to 5 of PRD 7.2, depth.
-      validate.rs         New checks of a NewAgent, a NewMember, settings and a decision.
+      validate.rs         New checks of a NewRoom, a NewAgent, a NewMember and the settings.
     supervisor/
       machine.rs          The rows of section 6.2.
       actor.rs            Stop, the wake timer, the worktree step.
@@ -967,7 +967,7 @@ function RoomSettings(props: { room: RoomSummary; onSave: (patch: RoomPatch) => 
   onClose: () => void }): JSX.Element;
 ```
 
-`WizardApi` is a type of `src/state/controller.ts` with the five calls above. Each callback rejects with a `CoreError`, and the part shows the message near its control.
+`WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
 
 ## 12. Testing plan
 
