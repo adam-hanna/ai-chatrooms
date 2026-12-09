@@ -447,7 +447,11 @@ async fn a_turn_that_the_cli_starts_by_itself_reaches_the_store_and_the_ui() {
         let turns = core.store().supervisor().turns_of(&member).await.unwrap();
         let snapshot = get_room_with(&core, room.clone()).await.unwrap();
         let view = snapshot.members.iter().find(|m| m.id == member).unwrap();
-        turns.len() == 3 && turns[2].state != TurnState::Running && view.state == MemberState::Idle
+        // The UI event of the last state can come after the store row.
+        turns.len() == 3
+            && turns[2].state != TurnState::Running
+            && view.state == MemberState::Idle
+            && member_states(&h.sink, &member).last() == Some(&MemberState::Idle)
     })
     .await;
     let turns = core.store().supervisor().turns_of(&member).await.unwrap();
