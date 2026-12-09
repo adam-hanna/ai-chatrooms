@@ -20,8 +20,8 @@ use super::StoreError;
 use super::StoreResult;
 use crate::model::{
     CatchUp, ContextRevs, Delivery, Hold, InputId, Member, MemberError, MemberId, MemberStatus,
-    Message, ProviderId, Room, RoomId, RoomSettings, Route, RoutingDecision, Seq, TurnId,
-    UnixMillis,
+    Message, ProviderId, Room, RoomEvent, RoomEventKind, RoomId, RoomSettings, Route,
+    RoutingDecision, Seq, TurnId, UnixMillis,
 };
 
 /// The columns of `rooms` that [`room_from_row`] reads.
@@ -64,6 +64,13 @@ macro_rules! decision_columns {
     };
 }
 
+/// The columns of `room_events` that [`room_event_from_row`] reads.
+macro_rules! room_event_columns {
+    () => {
+        "id, room_id, at_seq, type, payload_json, created_at"
+    };
+}
+
 /// The columns of a join of `messages` (alias `m`) and `deliveries` (alias
 /// `d`) that [`delivery_and_message_from_row`] reads. The delivery columns
 /// have the prefix `d_`.
@@ -81,7 +88,7 @@ macro_rules! delivery_message_columns {
 
 pub(super) use {
     decision_columns, delivery_columns, delivery_message_columns, member_columns, message_columns,
-    room_columns,
+    room_columns, room_event_columns,
 };
 
 /// The part of a [`MemberStatus`] in `members.status_json`. The state has its
@@ -379,6 +386,40 @@ pub(super) fn decision_from_row(row: &SqliteRow) -> StoreResult<RoutingDecision>
         to: parse_json(&get_text(row, "to_json")?, "to_json")?,
         note: get_opt_text(row, "note")?,
         decided_at: get_i64(row, "decided_at")?,
+    })
+}
+
+/// The `payload_json` text of a room event: each field of the kind but its
+/// tag. The tag goes to the column `type`.
+pub(super) fn room_event_payload(kind: &RoomEventKind) -> StoreResult<String> {
+    let value = serde_json::to_value(kind)
+        .map_err(|error| StoreError::Corrupt(format!("payload_json: cannot encode: {error}")))?;
+    let serde_json::Value::Object(mut fields) = value else {
+        return Err(StoreError::Corrupt(
+            "payload_json: a room event is not a JSON object".to_owned(),
+        ));
+    };
+    fields.remove("type");
+    to_json(&fields, "payload_json")
+}
+
+/// A row of `room_events` ([`room_event_columns`]). The column `type` is the
+/// tag of the kind, and `payload_json` holds the other fields.
+pub(super) fn room_event_from_row(row: &SqliteRow) -> StoreResult<RoomEvent> {
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        parse_json(&get_text(row, "payload_json")?, "payload_json")?;
+    fields.insert(
+        "type".to_owned(),
+        serde_json::Value::String(get_text(row, "type")?),
+    );
+    let kind = serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|error| StoreError::Corrupt(format!("room_events.type: {error}")))?;
+    Ok(RoomEvent {
+        id: get_i64(row, "id")?,
+        room_id: RoomId(get_text(row, "room_id")?),
+        at_seq: get_i64(row, "at_seq")?,
+        kind,
+        created_at: get_i64(row, "created_at")?,
     })
 }
 

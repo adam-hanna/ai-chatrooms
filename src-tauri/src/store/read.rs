@@ -2,16 +2,14 @@
 //! `docs/design-m2.md`, section 4.2). Any task can call them. Each one is one
 //! read on the read pool.
 //!
-//! The M2 reads of wave 0 (#213) that return [`StoreError::NotImplemented`]
-//! are stubs with their final signatures. Issue #215 writes them. The reads
-//! that an M1 flow calls (the post, the claim, `list_rooms`, `get_room`,
-//! `read_messages`) are complete, so that the M1 behaviour stays.
+//! A read that the hub runs often reads an index. A test checks the query
+//! plan of each such read.
 
 use super::rows::{
     self, decision_columns, delivery_columns, delivery_message_columns, member_columns,
-    message_columns, room_columns,
+    message_columns, room_columns, room_event_columns,
 };
-use super::{Store, StoreError, StoreResult};
+use super::{Store, StoreResult};
 use crate::model::{
     Delivery, DeliveryState, Member, MemberId, Message, Room, RoomEvent, RoomId, RoutingDecision,
     Seq, UnixMillis,
@@ -333,18 +331,42 @@ impl Store {
         after_id: Option<i64>,
         limit: u32,
     ) -> StoreResult<Vec<RoomEvent>> {
-        let _ = (room, after_id, limit);
-        Err(StoreError::NotImplemented)
+        let query = match after_id {
+            Some(after) => sqlx::query(concat!(
+                "SELECT ",
+                room_event_columns!(),
+                " FROM room_events WHERE room_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3"
+            ))
+            .bind(room.as_str())
+            .bind(after)
+            .bind(i64::from(limit)),
+            None => sqlx::query(concat!(
+                "SELECT * FROM (SELECT ",
+                room_event_columns!(),
+                " FROM room_events WHERE room_id = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id"
+            ))
+            .bind(room.as_str())
+            .bind(i64::from(limit)),
+        };
+        let rows = query.fetch_all(&self.reader).await?;
+        rows.iter().map(rows::room_event_from_row).collect()
     }
 
     /// Each message in `needs_routing` of each room, with its time of
-    /// creation: the escalation timer reads it at startup.
+    /// creation, in the order of the rooms and `seq`: the escalation timer
+    /// reads it at startup. It reads the index `messages_undecided`. A
+    /// closed room is in the result: the hub leaves it out.
     ///
     /// # Errors
     ///
     /// Returns a [`super::StoreError`].
     pub async fn undecided(&self) -> StoreResult<Vec<(RoomId, Seq, UnixMillis)>> {
-        Err(StoreError::NotImplemented)
+        let rows: Vec<(String, Seq, UnixMillis)> =
+            sqlx::query_as(UNDECIDED).fetch_all(&self.reader).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(room, seq, created_at)| (RoomId(room), seq, created_at))
+            .collect())
     }
 
     /// The count of messages of the room in `needs_human`
@@ -362,7 +384,9 @@ impl Store {
     }
 
     /// The messages of a member in the room with `created_at >= since`,
-    /// newest first, at most 200: the duplicate check of PRD 7.5.
+    /// newest first, at most 200: the duplicate check of PRD 7.5. Two
+    /// messages with the same time come in the order of `seq`, the last
+    /// first.
     ///
     /// # Errors
     ///
@@ -428,8 +452,18 @@ impl Store {
         before: Seq,
         count: u32,
     ) -> StoreResult<Vec<Message>> {
-        let _ = (room, before, count);
-        Err(StoreError::NotImplemented)
+        let rows = sqlx::query(concat!(
+            "SELECT * FROM (SELECT ",
+            message_columns!(),
+            " FROM messages m WHERE m.room_id = ? AND m.seq < ? ORDER BY m.seq DESC LIMIT ?) \
+             ORDER BY seq"
+        ))
+        .bind(room.as_str())
+        .bind(before)
+        .bind(i64::from(count))
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(rows::message_from_row).collect()
     }
 }
 
@@ -439,6 +473,13 @@ impl Store {
 /// `=`). A test checks the text and the plan.
 const NEEDS_HUMAN_COUNT: &str = "SELECT COUNT(*) FROM messages WHERE room_id = ? \
      AND routing_state IN ('needs_routing', 'needs_human') AND routing_state = 'needs_human'";
+
+/// The query of [`Store::undecided`]. It repeats the condition of the partial
+/// index `messages_undecided`, as [`NEEDS_HUMAN_COUNT`] does, so SQLite reads
+/// only the undecided messages and not each message of each room.
+const UNDECIDED: &str = "SELECT room_id, seq, created_at FROM messages \
+     WHERE routing_state IN ('needs_routing', 'needs_human') \
+       AND routing_state = 'needs_routing' ORDER BY room_id, seq";
 
 /// The query of [`Store::turn_slots`]. The state is a literal for the
 /// partial index `deliveries_in_turn`, as in [`NEEDS_HUMAN_COUNT`].
@@ -452,7 +493,7 @@ const RECENT_MESSAGES_OF: &str = concat!(
     "SELECT ",
     message_columns!(),
     " FROM messages m WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
-     ORDER BY m.created_at DESC LIMIT 200"
+     ORDER BY m.created_at DESC, m.seq DESC LIMIT 200"
 );
 
 /// The query of [`Store::turn_starts`].
@@ -1447,5 +1488,263 @@ mod tests {
             .map(|member| member.name)
             .collect();
         assert_eq!(names, vec!["zed", "amy", "kim"]);
+    }
+
+    // ----- M2 (`docs/design-m2.md`, section 4.2) -----
+
+    #[tokio::test]
+    async fn room_events_read_after_an_id_and_the_last_events_and_keep_each_kind() {
+        use crate::model::{CatchUpKind, PauseReason, RoomEventKind};
+
+        let (_dir, store, mut writer) = open().await;
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let member = MemberId::from("m");
+        writer.create_room(&alpha, &[]).await.unwrap();
+        writer.create_room(&beta, &[]).await.unwrap();
+        let kinds = vec![
+            RoomEventKind::MemberJoined {
+                member: member.clone(),
+                catch_up: CatchUpKind::LastMessages,
+            },
+            RoomEventKind::MemberLeft {
+                member: member.clone(),
+            },
+            RoomEventKind::Paused {
+                reason: PauseReason::TurnBudget,
+            },
+            RoomEventKind::Resumed,
+            RoomEventKind::Closed,
+            RoomEventKind::Reopened,
+            RoomEventKind::DepthCapped {
+                seq: 3,
+                depth: 13,
+                cap: 12,
+            },
+            RoomEventKind::Continued { seq: 3 },
+            RoomEventKind::TurnLimitHit {
+                member: member.clone(),
+                limit: 30,
+                until: 99,
+            },
+            RoomEventKind::RoutingEscalated { seq: 4 },
+            RoomEventKind::CloseProposed {
+                seq: 5,
+                by: member.clone(),
+            },
+            RoomEventKind::CloseDeclined { seq: 5 },
+            RoomEventKind::SettingsChanged,
+            RoomEventKind::BriefChanged,
+        ];
+        let mut written = Vec::new();
+        for (n, kind) in kinds.iter().enumerate() {
+            let at = i64::try_from(n).unwrap();
+            written.push(writer.append_room_event(&alpha.id, kind, at).await.unwrap());
+            // An event of another room between the events of the room.
+            writer
+                .append_room_event(&beta.id, &RoomEventKind::Resumed, at)
+                .await
+                .unwrap();
+        }
+
+        let all = store.room_events(&alpha.id, None, 100).await.unwrap();
+        assert_eq!(all, written);
+        let read: Vec<RoomEventKind> = all.into_iter().map(|event| event.kind).collect();
+        assert_eq!(read, kinds);
+        let last = store.room_events(&alpha.id, None, 2).await.unwrap();
+        assert_eq!(last, written[12..].to_vec());
+        let after = store
+            .room_events(&alpha.id, Some(written[3].id), 2)
+            .await
+            .unwrap();
+        assert_eq!(after, written[4..6].to_vec());
+        let end = written.last().map(|event| event.id);
+        assert_eq!(store.room_events(&alpha.id, end, 10).await.unwrap(), vec![]);
+        assert_eq!(
+            store.room_events(&beta.id, None, 100).await.unwrap().len(),
+            14
+        );
+    }
+
+    #[tokio::test]
+    async fn undecided_gives_each_needs_routing_message_of_each_room() {
+        use crate::model::RoutingState;
+
+        let (_dir, store, mut writer) = open().await;
+        let mut expected = Vec::new();
+        for name in ["beta", "alpha"] {
+            let room = room(name);
+            let h = human(&room);
+            writer
+                .create_room(&room, std::slice::from_ref(&h))
+                .await
+                .unwrap();
+            for state in [
+                RoutingState::NeedsRouting,
+                RoutingState::NeedsHuman,
+                RoutingState::Addressed,
+                RoutingState::NeedsRouting,
+            ] {
+                let mut message = draft(&room, &h, &[]);
+                message.routing_state = state;
+                let message = writer.append_message(&message, &[]).await.unwrap();
+                if state == RoutingState::NeedsRouting {
+                    expected.push((room.id.clone(), message.seq, message.created_at));
+                }
+            }
+        }
+        expected.sort();
+        assert_eq!(store.undecided().await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn undecided_reads_only_the_partial_index_of_the_undecided_messages() {
+        let (_dir, store, _writer) = open().await;
+        let plan = plan_of(&store, UNDECIDED, &[]).await;
+        let text = plan.join("\n");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX messages_undecided")),
+            "{text}"
+        );
+        // A scan of the partial index reads only the undecided messages. A
+        // scan of the table, or a sort, is not permitted.
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN")
+                    || step.contains("USING INDEX messages_undecided")),
+            "{text}"
+        );
+        assert!(!text.contains("TEMP B-TREE"), "{text}");
+        assert!(UNDECIDED.contains(&format!("'{}'", crate::model::RoutingState::NeedsRouting)));
+    }
+
+    #[tokio::test]
+    async fn messages_before_gives_the_last_messages_before_a_seq_in_order() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a) = (human(&alpha), agent(&alpha, "impl"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            send(&mut writer, &alpha, &h, &[&a]).await;
+        }
+        let before = |seq, count| {
+            let store = store.clone();
+            let id = alpha.id.clone();
+            async move { seqs(&store.messages_before(&id, seq, count).await.unwrap()) }
+        };
+        assert_eq!(before(6, 3).await, vec![3, 4, 5]);
+        assert_eq!(before(3, 5).await, vec![1, 2]);
+        assert_eq!(before(99, 2).await, vec![7, 8]);
+        assert_eq!(before(1, 5).await, Vec::<Seq>::new());
+        assert_eq!(before(6, 0).await, Vec::<Seq>::new());
+    }
+
+    #[tokio::test]
+    async fn recent_messages_of_comes_newest_first_with_seq_as_the_tie_break() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a) = (human(&alpha), agent(&alpha, "impl"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        // The messages of one sender come in one millisecond or in more.
+        for _ in 0..5 {
+            send(&mut writer, &alpha, &h, &[&a]).await;
+            send(&mut writer, &alpha, &a, &[&h]).await;
+        }
+        let recent = store.recent_messages_of(&alpha.id, &h.id, 0).await.unwrap();
+        assert_eq!(seqs(&recent), vec![9, 7, 5, 3, 1]);
+        assert!(
+            store
+                .recent_messages_of(&alpha.id, &h.id, i64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // In one room the rowid order is the `seq` order, so this data cannot
+        // show the tie-break of one millisecond. The query text holds it.
+        assert!(
+            RECENT_MESSAGES_OF.contains("ORDER BY m.created_at DESC, m.seq DESC"),
+            "{RECENT_MESSAGES_OF}"
+        );
+    }
+
+    // `NotImplemented` is permanent. No M2 method of the store returns it.
+    #[tokio::test]
+    async fn no_m2_store_method_returns_not_implemented() {
+        use crate::model::{
+            ContextRevs, DecisionAction, NewRoom, RoomEventKind, RoutingDecision, RoutingState,
+            TemplateId,
+        };
+
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a) = (human(&alpha), agent(&alpha, "impl"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        let id = alpha.id.clone();
+        let decision = RoutingDecision {
+            room_id: id.clone(),
+            seq: 1,
+            decided_by: h.id.clone(),
+            action: DecisionAction::Reply,
+            to: Vec::new(),
+            note: None,
+            decided_at: 0,
+        };
+        let spec = NewRoom {
+            name: "t".to_owned(),
+            brief: String::new(),
+            repo_path: "/work/repo".to_owned(),
+            base_branch: None,
+            settings: Default::default(),
+            agents: Vec::new(),
+        };
+        let template = TemplateId::from("t");
+        let (r, s) = (RoutingState::NeedsRouting, RoutingState::NeedsHuman);
+        let results = [
+            not_implemented(
+                &writer
+                    .append_reply(&draft(&alpha, &h, &[]), &[], &decision)
+                    .await,
+            ),
+            not_implemented(&writer.update_room(&id, None, None).await),
+            not_implemented(&writer.set_quiet(&id, true).await),
+            not_implemented(&writer.set_read_seq(&id, 0).await),
+            not_implemented(&writer.add_turn_used(&id).await),
+            not_implemented(&writer.set_close_proposal(&id, None).await),
+            not_implemented(&writer.add_member(&agent(&alpha, "late")).await),
+            not_implemented(&writer.remove_member(&a.id, 1).await),
+            not_implemented(&writer.set_seen(&h.id, &ContextRevs::default()).await),
+            not_implemented(&writer.decide(&decision, &[], s).await),
+            not_implemented(&writer.set_routing_state(&id, 1, r, s).await),
+            not_implemented(&writer.release_capped(&id, 1, s, &[], false).await),
+            not_implemented(&writer.reflag(&id, 1, &h.id).await),
+            not_implemented(&writer.close_decided(&h.id).await),
+            not_implemented(
+                &writer
+                    .append_room_event(&id, &RoomEventKind::Resumed, 0)
+                    .await,
+            ),
+            not_implemented(&store.decisions(&id, 1, 1).await),
+            not_implemented(&store.room_events(&id, None, 1).await),
+            not_implemented(&store.undecided().await),
+            not_implemented(&store.needs_human_count(&id).await),
+            not_implemented(&store.recent_messages_of(&id, &h.id, 0).await),
+            not_implemented(&store.turn_slots(&id).await),
+            not_implemented(&store.turn_starts(&h.id, 0).await),
+            not_implemented(&store.messages_before(&id, 1, 1).await),
+            not_implemented(&store.templates().await),
+            not_implemented(&store.template(&template).await),
+            not_implemented(&store.save_template("t", &spec, false).await),
+            not_implemented(&store.delete_template(&template).await),
+        ];
+        assert_eq!(results, [false; 27]);
     }
 }

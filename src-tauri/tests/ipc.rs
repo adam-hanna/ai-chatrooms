@@ -1231,33 +1231,48 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
                 .await
                 .map(drop),
         );
-        not_built(
-            "read_room_events",
+        // #215 builds the store: the room has no room events yet.
+        assert_eq!(
             commands::read_room_events_with(core, room(), None, None)
                 .await
-                .map(drop),
+                .unwrap(),
+            vec![]
         );
-        not_built(
-            "list_templates",
-            commands::list_templates_with(core).await.map(drop),
-        );
-        let id = TemplateId::from("t1");
-        not_built(
-            "get_template",
-            commands::get_template_with(core, id.clone())
+        // #215: the templates.
+        assert_eq!(commands::list_templates_with(core).await.unwrap(), vec![]);
+        let missing = TemplateId::from("t1");
+        for answer in [
+            commands::get_template_with(core, missing.clone())
                 .await
                 .map(drop),
+            commands::delete_template_with(core, missing).await,
+        ] {
+            assert_eq!(answer.unwrap_err().kind, ErrorKind::NotFound);
+        }
+        let saved = commands::save_template_with(core, " t ".into(), spec.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(saved.name, "t");
+        assert_eq!(
+            commands::list_templates_with(core).await.unwrap(),
+            vec![saved.clone()]
         );
-        not_built(
-            "delete_template",
-            commands::delete_template_with(core, id).await,
-        );
-        not_built(
-            "save_template",
-            commands::save_template_with(core, "t".into(), spec.clone(), false)
-                .await
-                .map(drop),
-        );
+        let template = commands::get_template_with(core, saved.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(template.spec, spec);
+        // The same name with another case: `invalid` with no replace.
+        let error = commands::save_template_with(core, "T".into(), spec.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        let error = commands::save_template_with(core, "  ".into(), spec.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        commands::delete_template_with(core, saved.id)
+            .await
+            .unwrap();
         // `save_template` checks the spec before the store.
         let mut bad = spec.clone();
         bad.agents.clear();

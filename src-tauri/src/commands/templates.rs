@@ -8,7 +8,7 @@
 use tauri::State;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
-use crate::error::CommandError;
+use crate::error::{CommandError, ErrorKind};
 use crate::hub::validate::validate_new_room;
 use crate::model::{NewAgent, NewRoom, RoomId, RoomTemplate, TemplateId, TemplateSummary};
 use crate::state::{Core, CoreState};
@@ -108,6 +108,16 @@ pub async fn save_template_with(
         replace,
         "command"
     );
+    // The name check of the store compares the names as they are, so the
+    // spaces at the ends are not a part of the name.
+    let name = name.trim();
+    if name.is_empty() {
+        tracing::debug!(command = COMMAND, "the template name is empty");
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "the template needs a name",
+        ));
+    }
     let mut checked = spec.clone();
     if checked.name.trim().is_empty() {
         TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
@@ -115,7 +125,7 @@ pub async fn save_template_with(
     validate_new_room(&checked, &[]).map_err(|error| hub_error(COMMAND, error))?;
     let template = core
         .store()
-        .save_template(&name, &spec, replace)
+        .save_template(name, &spec, replace)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
     Ok(TemplateSummary::from_template(&template))
