@@ -15,10 +15,16 @@
 // file of src/bindings/ and copies the new files in, so that the directory then
 // holds exactly the current types. When cargo fails (for example a Rust compile
 // error), src/bindings/ keeps its files.
+//
+// The script removes the temporary directory at each exit, also at Ctrl-C
+// (issue #190). Ctrl-C sends SIGINT to cargo and to this script. The script
+// has a handler, so it does not stop at once: cargo stops, `spawnSync`
+// returns, and the script exits with the exit code of the signal. The `exit`
+// handler then removes the directory.
 
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,6 +45,10 @@ function run(command, args, options = {}) {
 
 // An absolute path: ts-rs resolves a relative one against src-tauri/.
 const staging = mkdtempSync(join(tmpdir(), "aichatrooms-bindings-"));
+process.on("exit", () => rmSync(staging, { recursive: true, force: true }));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, () => process.exit(128 + constants.signals[signal]));
+}
 const cargo = spawnSync(
   "cargo",
   ["test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "export_bindings"],
@@ -58,8 +68,11 @@ if (cargo.error) {
   // For example, cargo is not on the PATH.
   console.error(`bindings: cannot run cargo: ${cargo.error.message}`);
 }
+if (cargo.signal) {
+  console.error(`bindings: cargo stopped (${cargo.signal}). src/bindings/ keeps its files.`);
+  process.exit(128 + (constants.signals[cargo.signal] ?? 0));
+}
 if (cargo.status !== 0) {
-  rmSync(staging, { recursive: true, force: true });
   console.error("bindings: cargo failed. src/bindings/ keeps its files.");
   process.exit(cargo.status ?? 1);
 }
@@ -70,7 +83,6 @@ for (const entry of readdirSync(bindings, { recursive: true })) {
   }
 }
 cpSync(staging, bindings, { recursive: true });
-rmSync(staging, { recursive: true, force: true });
 
 if (check) {
   const status = spawnSync(
