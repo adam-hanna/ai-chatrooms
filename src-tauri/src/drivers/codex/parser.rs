@@ -34,7 +34,7 @@ use serde_json::{Map, Value, json};
 
 use super::protocol::{ProtocolError, redact_bus_url};
 use crate::drivers::{CompactionCause, DriverEvent, ErrorKind, StopReason};
-use crate::model::{InputId, TurnId};
+use crate::model::{InputId, TurnId, UnixMillis};
 
 /// The CLI versions whose recordings the tests replay. Each one has the
 /// directory `tests/fixtures/codex-<version>/`.
@@ -544,7 +544,7 @@ impl ThreadParser {
                 .map_or_else(|| "the turn failed".to_owned(), redact_bus_url);
             if active.final_error.as_deref() != Some(message.as_str()) {
                 events.push(DriverEvent::Error {
-                    kind: error_kind(error.get("codexErrorInfo"), false),
+                    kind: error_kind(error.get("codexErrorInfo"), &message, false),
                     message,
                     recoverable: false,
                 });
@@ -800,12 +800,15 @@ impl ThreadParser {
             .and_then(Value::as_bool)
             .ok_or(ProtocolError::shape(WHAT, "no `willRetry`"))?;
         let message = redact_bus_url(message);
-        let kind = error_kind(error.get("codexErrorInfo"), recoverable);
+        let kind = error_kind(error.get("codexErrorInfo"), &message, recoverable);
         let turn = params.get("turnId").and_then(Value::as_str);
-        if kind == ErrorKind::Other
+        if kind != ErrorKind::LoginNeeded
             && turn.is_some_and(|turn| self.is_ended(turn) || self.is_stale(turn))
         {
             // An error of a turn that ended: it does not go to the next turn.
+            // A `RateLimited` error marks the open turn in the supervisor
+            // (`docs/design-m2.md`, section 6.2), so it must not go there
+            // either. Only `LoginNeeded` belongs to the session.
             tracing::debug!("an error of a turn that ended");
             return Ok(Vec::new());
         }
@@ -888,12 +891,34 @@ impl ThreadParser {
     }
 }
 
-/// `LoginNeeded` for HTTP status 401 in `codexErrorInfo` (#8, #32). A 401 in a
-/// retry (`willRetry: true`) is `Other`: Codex can still refresh the login,
-/// and the last error of the turn tells.
-fn error_kind(info: Option<&Value>, recoverable: bool) -> ErrorKind {
-    if !recoverable && info.is_some_and(|info| has_status_401(info) || is_unauthorized(info)) {
+/// The text of a turn error after Codex used up its retries on HTTP status
+/// 429 (live test of #76, #206). Compared with no regard to case.
+pub const RETRY_LIMIT_429: &str = "exceeded retry limit, last status: 429";
+
+/// The kind of an error with the final flag `!recoverable`. An error in a
+/// retry (`willRetry: true`) is always `Other`: Codex can still refresh the
+/// login or wait out the limit, and the last error of the turn tells.
+///
+/// - `LoginNeeded`: HTTP status 401 in `codexErrorInfo`, or the variant
+///   `unauthorized` (#8, #32).
+/// - `RateLimited` (#211, #217; `docs/design-m2.md`, section 6.5): the
+///   variant `usageLimitExceeded` or `rateLimitExceeded`, HTTP status 429 in
+///   `codexErrorInfo`, or the text [`RETRY_LIMIT_429`] in `message`. Its
+///   `resets_at` is `None` here: the server fills it from the last
+///   `account/rateLimits/updated` ([`rate_limit_reset`], [`with_reset`]).
+fn error_kind(info: Option<&Value>, message: &str, recoverable: bool) -> ErrorKind {
+    if recoverable {
+        return ErrorKind::Other;
+    }
+    if info.is_some_and(|info| has_status(info, 401) || is_variant(info, "unauthorized")) {
         ErrorKind::LoginNeeded
+    } else if info.is_some_and(|info| {
+        has_status(info, 429)
+            || is_variant(info, "usageLimitExceeded")
+            || is_variant(info, "rateLimitExceeded")
+    }) || message.to_ascii_lowercase().contains(RETRY_LIMIT_429)
+    {
+        ErrorKind::RateLimited { resets_at: None }
     } else {
         ErrorKind::Other
     }
@@ -901,22 +926,67 @@ fn error_kind(info: Option<&Value>, recoverable: bool) -> ErrorKind {
 
 /// `{"httpConnectionFailed": {"httpStatusCode": 401}}` and the other variants
 /// with an `httpStatusCode` member.
-fn has_status_401(info: &Value) -> bool {
-    let status = |value: &Value| value.get("httpStatusCode").and_then(Value::as_u64) == Some(401);
+fn has_status(info: &Value, code: u64) -> bool {
+    let status = |value: &Value| value.get("httpStatusCode").and_then(Value::as_u64) == Some(code);
     status(info)
         || info
             .as_object()
             .is_some_and(|variants| variants.values().any(status))
 }
 
-/// The variant `unauthorized` of `codexErrorInfo`, as a string or as the key
-/// of an object. It is in the schema of 0.158.0 (#8, #32). No recording has
-/// it: an expired login is not tested.
-fn is_unauthorized(info: &Value) -> bool {
-    info.as_str() == Some("unauthorized")
+/// A variant of `codexErrorInfo` with no data, as a string or as the key of
+/// an object. `unauthorized`, `usageLimitExceeded` and `rateLimitExceeded`
+/// are in the schema of 0.158.0 (#8, #32). No recording has them: an expired
+/// login and a limit are not tested (`docs/drivers.md`).
+fn is_variant(info: &Value, name: &str) -> bool {
+    info.as_str() == Some(name)
         || info
             .as_object()
-            .is_some_and(|variants| variants.contains_key("unauthorized"))
+            .is_some_and(|variants| variants.contains_key(name))
+}
+
+/// The reset time of the limit that the account reached, from the params of
+/// `account/rateLimits/updated` (#211, #217). The value is the latest
+/// `resetsAt` (unix seconds) of the windows in `rateLimits` (`primary`,
+/// `secondary`) whose `usedPercent` is 100 or more, in unix milliseconds.
+/// `None` when no window reached its limit: a 429 can come from a short
+/// limit that the windows do not show, and the reset of a 7-day window that
+/// is not full would hold the member for days.
+///
+/// Not tested at a limit: the recordings show only windows below the limit
+/// (`docs/drivers.md`, "Codex: expired login and rate limits"). The params
+/// also hold `planType`: no log line and no event holds a value of them.
+pub fn rate_limit_reset(params: &Value) -> Option<UnixMillis> {
+    let limits = params.get("rateLimits")?;
+    ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|name| limits.get(name))
+        .filter(|window| {
+            window
+                .get("usedPercent")
+                .and_then(Value::as_f64)
+                .is_some_and(|used| used >= 100.0)
+        })
+        .filter_map(|window| window.get("resetsAt").and_then(Value::as_i64))
+        .max()
+        .and_then(|seconds| seconds.checked_mul(1000))
+}
+
+/// `event` with `resets_at` set to `reset` when it is a `RateLimited` error
+/// with no reset time. Each other event is not changed.
+pub fn with_reset(event: DriverEvent, reset: Option<UnixMillis>) -> DriverEvent {
+    match event {
+        DriverEvent::Error {
+            message,
+            kind: ErrorKind::RateLimited { resets_at: None },
+            recoverable,
+        } => DriverEvent::Error {
+            message,
+            kind: ErrorKind::RateLimited { resets_at: reset },
+            recoverable,
+        },
+        other => other,
+    }
 }
 
 /// `ok` and `summary` of a `commandExecution` item. `ok`: status `completed`
@@ -2289,6 +2359,163 @@ mod tests {
                     inputs: vec![input("in-1")],
                 },
             ])
+        );
+    }
+
+    /// #217: each form of a rate or usage limit gives `RateLimited` before
+    /// the `TurnCompleted { Failed }`. The lines are built from the schema of
+    /// 0.158.0 and the text of #206: no recording has a limit.
+    #[test]
+    fn each_limit_form_gives_rate_limited_before_the_failed_end() {
+        let limited = ErrorKind::RateLimited { resets_at: None };
+        let text_429 = "exceeded retry limit, last status: 429 Too Many Requests";
+        for (message, info) in [
+            ("usage limit", json!("usageLimitExceeded")),
+            ("usage limit", json!({ "usageLimitExceeded": {} })),
+            ("rate limit", json!("rateLimitExceeded")),
+            ("rate limit", json!({ "rateLimitExceeded": null })),
+            (
+                "m",
+                json!({ "responseTooManyFailedAttempts": { "httpStatusCode": 429 } }),
+            ),
+            // The text of #206 alone, with no known `codexErrorInfo`.
+            (text_429, json!("other")),
+            (text_429, Value::Null),
+            ("EXCEEDED RETRY LIMIT, LAST STATUS: 429", json!("other")),
+        ] {
+            // The final `error` notification, then the end with the same
+            // `turn.error`: one error, then the end.
+            let mut parser = running();
+            let error = json!({ "message": message, "codexErrorInfo": info });
+            let note = json!({ "threadId": "t", "turnId": "v1", "willRetry": false,
+                "error": error });
+            let mut events = parser.on_notification("error", &note).unwrap();
+            events.extend(
+                parser
+                    .on_notification("turn/completed", &completed("v1", "failed", error.clone()))
+                    .unwrap(),
+            );
+            assert_eq!(
+                events,
+                [
+                    DriverEvent::Error {
+                        message: message.into(),
+                        kind: limited,
+                        recoverable: false,
+                    },
+                    DriverEvent::TurnCompleted {
+                        turn_id: turn("turn-1"),
+                        stop: StopReason::Failed,
+                        inputs: vec![input("in-1")],
+                    },
+                ],
+                "{info}"
+            );
+            // Only `turn.error`, with no `error` notification.
+            let mut parser = running();
+            let events = parser
+                .on_notification("turn/completed", &completed("v1", "failed", error))
+                .unwrap();
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        DriverEvent::Error { kind, recoverable: false, .. },
+                        DriverEvent::TurnCompleted { stop: StopReason::Failed, .. },
+                    ] if *kind == limited
+                ),
+                "{info}: {events:?}"
+            );
+        }
+    }
+
+    /// #217: a limit in a retry is not final, and a limit error of a turn
+    /// that ended does not go to the next turn.
+    #[test]
+    fn a_retried_limit_is_other_and_a_late_limit_gives_nothing() {
+        let mut parser = running();
+        let retry = json!({ "threadId": "t", "turnId": "v1", "willRetry": true,
+            "error": { "message": "Reconnecting... 1/5",
+                "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": 429 } } } });
+        assert_eq!(
+            parser.on_notification("error", &retry),
+            Ok(vec![DriverEvent::Error {
+                message: "Reconnecting... 1/5".into(),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            }])
+        );
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        let late = json!({ "threadId": "t", "turnId": "v1", "willRetry": false,
+            "error": { "message": "m", "codexErrorInfo": "usageLimitExceeded" } });
+        assert_eq!(parser.on_notification("error", &late), Ok(Vec::new()));
+    }
+
+    /// #217: the reset time is the latest `resetsAt` of the full windows of
+    /// `account/rateLimits/updated`, in milliseconds. The params are built
+    /// from the recorded shape below the limit (fixture `app-server`).
+    #[test]
+    fn the_reset_time_comes_only_from_a_full_window() {
+        let limits = |primary: Value, secondary: Value| {
+            json!({ "rateLimits": { "limitId": "codex", "primary": primary,
+                "secondary": secondary, "planType": "PLAN", "rateLimitReachedType": null } })
+        };
+        let window = |used: f64, resets: i64| json!({ "usedPercent": used, "windowDurationMins": 300, "resetsAt": resets });
+        // The recorded notification: no window is full.
+        let recorded: Value = stdout_lines(&run_dir("app-server"))
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|line| line["method"] == "account/rateLimits/updated")
+            .unwrap();
+        assert_eq!(rate_limit_reset(&recorded["params"]), None);
+        for (params, expected) in [
+            (
+                limits(window(100.0, 1_800_000_000), Value::Null),
+                Some(1_800_000_000_000),
+            ),
+            (
+                limits(window(100.0, 1_800_000_000), window(100.0, 1_800_500_000)),
+                Some(1_800_500_000_000),
+            ),
+            (
+                limits(window(40.0, 1_800_000_000), window(100.0, 1_800_500_000)),
+                Some(1_800_500_000_000),
+            ),
+            (limits(window(99.5, 1_800_000_000), Value::Null), None),
+            (limits(Value::Null, Value::Null), None),
+            (json!({}), None),
+            (
+                limits(
+                    json!({ "usedPercent": 100, "resetsAt": "soon" }),
+                    Value::Null,
+                ),
+                None,
+            ),
+        ] {
+            assert_eq!(rate_limit_reset(&params), expected, "{params}");
+        }
+        // `with_reset` sets only a missing reset time of `RateLimited`.
+        let error = |kind| DriverEvent::Error {
+            message: "m".into(),
+            kind,
+            recoverable: false,
+        };
+        assert_eq!(
+            with_reset(error(ErrorKind::RateLimited { resets_at: None }), Some(5)),
+            error(ErrorKind::RateLimited { resets_at: Some(5) })
+        );
+        assert_eq!(
+            with_reset(
+                error(ErrorKind::RateLimited { resets_at: Some(7) }),
+                Some(5)
+            ),
+            error(ErrorKind::RateLimited { resets_at: Some(7) })
+        );
+        assert_eq!(
+            with_reset(error(ErrorKind::Other), Some(5)),
+            error(ErrorKind::Other)
         );
     }
 

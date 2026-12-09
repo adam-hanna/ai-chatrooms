@@ -22,7 +22,8 @@
 //!   and the `TurnStarted` and `TurnCompleted` of a turn that `prompt`
 //!   started. Over the budget, a text delta joins the delta at the end of the
 //!   queue (up to a cap), the newest `Usage`, `Compacted` and fatal `Error`
-//!   and the first `LoginNeeded` wait in one slot each, a turn that Codex
+//!   and the first `LoginNeeded` and the first `RateLimited` wait in one
+//!   slot each, a turn that Codex
 //!   started alone is dropped with its end, and each other event is dropped.
 //!   The first overflow of a turn sends `turn/interrupt` for that turn.
 //!   Before the next kept event, one recoverable `Error` tells how many
@@ -78,14 +79,14 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::parser::ThreadParser;
+use super::parser::{ThreadParser, rate_limit_reset, with_reset};
 use super::protocol::{
     self, Incoming, MAX_LINE_BYTES, McpStartup, McpStartupState, PendingRequests, ProtocolError,
     RpcError, method, opened_thread, redact_bus_url, thread_id_of,
 };
 use crate::bus_mcp::SERVER_NAME;
 use crate::drivers::{DriverError, DriverEvent, DriverResult, ErrorKind, StopReason};
-use crate::model::{InputId, SessionId, TurnId};
+use crate::model::{InputId, SessionId, TurnId, UnixMillis};
 use crate::process::{ChildControl, ChildSpec, ExitInfo, ManagedChild, ProcessSpawner};
 
 /// `clientInfo.name` of `initialize`. Codex writes it as the `originator` of
@@ -300,6 +301,8 @@ struct Overflow {
     joined: u64,
     joined_bytes: usize,
     login: Option<DriverEvent>,
+    /// The first `RateLimited` error of the episode (#217).
+    rate_limited: Option<DriverEvent>,
     fatal: Option<DriverEvent>,
     compacted: Option<DriverEvent>,
     usage: Option<DriverEvent>,
@@ -319,6 +322,8 @@ enum Class {
     Compacted,
     Fatal,
     Login,
+    /// An `Error` of kind `RateLimited` (#217).
+    RateLimited,
     /// Dropped over the budget: `ToolCall`, `ToolResult`, a recoverable
     /// `Error`.
     Droppable,
@@ -413,6 +418,10 @@ impl EventQueue {
                 kind: ErrorKind::LoginNeeded,
                 ..
             } => Class::Login,
+            DriverEvent::Error {
+                kind: ErrorKind::RateLimited { .. },
+                ..
+            } => Class::RateLimited,
             DriverEvent::Error {
                 recoverable: false, ..
             } => Class::Fatal,
@@ -573,6 +582,13 @@ impl EventQueue {
                     queue.overflow.dropped += 1;
                 }
             }
+            (Class::RateLimited, error) => {
+                if queue.overflow.rate_limited.is_none() {
+                    queue.overflow.rate_limited = Some(error);
+                } else {
+                    queue.overflow.dropped += 1;
+                }
+            }
             (Class::OtherTurn, DriverEvent::TurnStarted { turn_id }) => {
                 queue.dropped_turn = Some(turn_id);
                 queue.overflow.dropped += 1;
@@ -608,6 +624,7 @@ impl EventQueue {
         let slots = [
             Some(marker),
             overflow.login,
+            overflow.rate_limited,
             overflow.fatal,
             overflow.compacted,
             overflow.usage,
@@ -1422,6 +1439,15 @@ fn small_turn_error(error: Option<Value>) -> Value {
     }
 }
 
+/// The time now, in unix milliseconds. A clock before 1970 gives 0.
+fn now_millis() -> UnixMillis {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| UnixMillis::try_from(since.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 /// The Codex turn of a notification: `turnId`, or `turn.id`.
 fn turn_of(params: &Value) -> Option<&str> {
     params.get("turnId").and_then(Value::as_str).or_else(|| {
@@ -1501,6 +1527,11 @@ struct State {
     deferred_unsubscribes: Vec<(SessionId, Instant)>,
     /// The `thread/unsubscribe` requests to send after the lock is free.
     unsubscribes: Vec<SessionId>,
+    /// The reset time of the full rate-limit window of the last
+    /// `account/rateLimits/updated` (#217). The account is the same for each
+    /// thread of the process. `route` gives it to each `RateLimited` error
+    /// with no reset time, when it is still in the future.
+    rate_reset: Option<UnixMillis>,
 }
 
 impl State {
@@ -1525,6 +1556,7 @@ impl State {
             bus_status: false,
             deferred_unsubscribes: Vec::new(),
             unsubscribes: Vec::new(),
+            rate_reset: None,
         }
     }
 
@@ -2188,6 +2220,9 @@ impl State {
                 return;
             }
         }
+        // A reset time in the past is not a reset time: the window of that
+        // notification ended, and the limit of now is a different one.
+        let reset = self.rate_reset.filter(|reset| *reset > now_millis());
         let Some(member) = self.members.get_mut(&key) else {
             return;
         };
@@ -2196,7 +2231,7 @@ impl State {
         match member.parser.on_notification(method, params) {
             Ok(events) => {
                 for event in events {
-                    interrupts.extend(member.deliver(event));
+                    interrupts.extend(member.deliver(with_reset(event, reset)));
                 }
             }
             Err(error) => interrupts.extend(member.on_parse_error(method, &error)),
@@ -2513,6 +2548,11 @@ impl Shared {
     }
 
     fn on_notification(&self, method: &str, params: &Value) {
+        if method == protocol::ACCOUNT_RATE_LIMITS_UPDATED {
+            // The last notification wins, also with no full window (#217).
+            self.lock().rate_reset = rate_limit_reset(params);
+            return;
+        }
         let Some(thread) = thread_id_of(params) else {
             tracing::trace!(
                 method = short(method),
@@ -4004,6 +4044,42 @@ mod tests {
         let got = take(&queue);
         assert!(got.iter().any(|event| matches!(event, DriverEvent::Error { message, .. } if message == "first login error")));
         assert!(!got.iter().any(|event| matches!(event, DriverEvent::Error { message, .. } if message == "second login error")));
+
+        // #217: the first `RateLimited` of an episode stays in its own slot,
+        // also with later fatal errors, and comes before the end of the turn.
+        let queue = queue_with(100_000, 1);
+        let prompted = TurnId::from("p");
+        queue.prompted(prompted.clone());
+        queue.push(delta("fill"));
+        for (text, resets_at) in [("first limit", Some(1)), ("second limit", None)] {
+            queue.push(DriverEvent::Error {
+                message: text.into(),
+                kind: ErrorKind::RateLimited { resets_at },
+                recoverable: false,
+            });
+        }
+        queue.push(fatal("a later fatal error"));
+        queue.push(DriverEvent::TurnCompleted {
+            turn_id: prompted,
+            stop: StopReason::Failed,
+            inputs: Vec::new(),
+        });
+        let got = take(&queue);
+        let position = |pick: &dyn Fn(&DriverEvent) -> bool| got.iter().position(pick);
+        let limit = position(&|event| {
+            matches!(event, DriverEvent::Error {
+                message,
+                kind: ErrorKind::RateLimited { resets_at: Some(1) },
+                recoverable: false,
+            } if message == "first limit")
+        })
+        .unwrap();
+        let end = position(&|event| matches!(event, DriverEvent::TurnCompleted { .. })).unwrap();
+        assert!(limit < end, "{got:?}");
+        assert!(!got.iter().any(
+            |event| matches!(event, DriverEvent::Error { message, .. } if message == "second limit")
+        ));
+        assert!(got.iter().any(|event| matches!(event, DriverEvent::Error { message, .. } if message == "a later fatal error")));
 
         // No join into a text that waits before the hold.
         let queue = queue_with(100_000, 1);
