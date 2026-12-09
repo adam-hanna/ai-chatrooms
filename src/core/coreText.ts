@@ -49,8 +49,8 @@ export function shortenHome(path: string): string {
 // `=` and `&`, which start the value of a query).
 //
 // Each form has a list of folders of the system that are not the home of a
-// user (`NOT_A_HOME`): `/Users/Shared` (macOS), `/home/linuxbrew` (Homebrew on
-// Linux), and `C:\Users\Public`, `Default`, `Default User` and `All Users`
+// user (`NOT_A_HOME`): `/Users/Shared` and `/Users/Deleted Users` (macOS),
+// `/home/linuxbrew` (Homebrew on Linux), and `C:\Users\Public`, `Default`, `Default User` and `All Users`
 // (Windows). A name that only starts with one of them is a home:
 // `/Users/Shared-zed` is one. The list belongs to the form of the path, so it
 // needs no guess of the platform (issue #168).
@@ -66,7 +66,7 @@ export function shortenHome(path: string): string {
 // that name.
 const NAME_CHAR = String.raw`[^/\\\s"'\`()[\]{}<>,;:|=&]`;
 const NOT_A_HOME = {
-  mac: ["Shared"],
+  mac: ["Shared", "Deleted Users"],
   linux: ["linuxbrew"],
   windows: ["Public", "Default", "All Users"],
 } as const;
