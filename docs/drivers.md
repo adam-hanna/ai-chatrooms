@@ -135,6 +135,7 @@ A driver does not write these outputs to a log above debug level, does not show 
 | Codex: the `config/read` result | The full configuration of the user. Read only the keys of `config.mcp_servers`. | #9 |
 | Codex: each error message about the bus server, for example from `thread/start` with `"required": true` | The bus URL with the member token | #9 |
 | Codex: the `account/read` result and `account/updated` | The e-mail address and the plan | #8, #32 |
+| Codex: `account/rateLimits/read` and `account/rateLimits/updated` | The plan (`planType`). The parse keeps only `usedPercent` and `resetsAt` of each window (#217). | #8, #217 |
 | Both: the environment of a child process | Keys and tokens | PRD 12 |
 | Both: the value of a plan field | The driver tests only that the field is present | #32 |
 
@@ -1215,7 +1216,8 @@ command_lifecycle completed   (the second message)
 ```
 
 - The CLI started its own turn after it got the message (`queued` comes first), and did not take the message into that turn: the turn had no tool boundary. It ran the message as the next turn.
-- The `started` line of the message comes before the `system/init` of its turn, as in each other recording of a message with a `uuid`. The init of a turn also lists `user_message_uuids` (the init of the turn of the CLI has none), but the driver does not depend on it.
+- The `started` line of the message comes before the `system/init` of its turn, as in each other recording of a message with a `uuid`. The init of a turn also lists `user_message_uuids` (the init of the turn of the CLI has none).
+- Second signal (#204 P3-1): when the `started` line of a written message is lost, the `system/init` with no running turn that lists the `uuid` of the message in `user_message_uuids` starts the turn of the message. A `started` line that comes later gives nothing. The first signal stays the `started` line. Tested with the recording above, with the `started` line removed (parser test `the_init_that_lists_the_prompt_starts_its_turn_when_started_is_lost`). A lost `started` line was not seen in a recording.
 - The driver of #76 (before #195) took the turn of the CLI as the turn of the message, and reported no event for the real turn of the message. That is the message loss of the review round 2 of PR #199.
 - The driver now starts the turn of a written message only at its `started` line (design 5.4). A `system/init` before that line is a turn of the CLI.
 - Not recorded: the CLI takes the written message into its own turn at a tool boundary. The steer of a tool turn ("Steer" above) shows that order for a message that the driver wrote while a turn ran. The driver handles it: `started` while that turn runs, or the `uuid` in `user_message_uuids` of its `result`, adds the message to that turn.
@@ -3187,6 +3189,22 @@ Not tested. A safe test of an expired login is not possible, because it needs a 
 - Thus a long-lived session with an expired login gives an error `result` on its next turn. The driver must check the route signal again after a login error, because the CLI can fall back to another saved credential.
 - Rate limit at the limit: not tested. The spike did not reach a limit. Below the limit, `rate_limit_event` gives `status`, `rateLimitType`, `resetsAt` and the `utilization` of each window.
 
+The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable: false }` before the `TurnCompleted { Failed }` of the turn (#217, `docs/design-m2.md` section 6.5). The parser tests build each form inline. The live test #230 records a fixture when a run hits a limit.
+
+| Form | Source | `resets_at` | State |
+| --- | --- | --- | --- |
+| A `rate_limit_event` whose `status` is not `allowed` or `allowed_warning` (the vendor documentation names `rejected`), then a failed `result` of the same turn | Vendor documentation (Agent SDK, `SDKRateLimitEvent`) | `resetsAt` of the event (unix seconds), in milliseconds | Not tested. Each recorded event has `status: "allowed"`. |
+| A failed `result` with `api_error_status: 429` | Vendor documentation (`SDKResultMessage`: the HTTP status of the API error that ended the turn) | From an earlier refused event, else `None` | Not tested |
+| A failed `result` whose text names a limit (lower case, anywhere): `you've hit your session limit`, `you've hit your weekly limit`, `you've hit your opus limit`, `you've hit your sonnet limit`, `you've hit your limit`, `usage limit reached`, `server is temporarily limiting requests`, `request rejected (429)`, `rate limit reached`, `rate_limit_error`, `too many requests`, `api error: 429` | The vendor page `code.claude.com/docs/en/errors` ("Usage limits", and the throttles), read on 9 Dec 2026. The old form `usage limit reached\|<unix seconds>` from vibe-code. | From an earlier refused event, else from the old form, else `None` | Not tested |
+
+- Not a limit, also with status 429 or a refused event: a text that names a spend limit, a budget, usage credits or the context (`spend limit`, `budget`, `credit`, `context limit`, `prompt is too long`; the same vendor page). A wait does not end these errors: for example `Context limit reached · /compact or /clear to continue`, `Prompt is too long`, `You've hit your monthly spend limit`, `Credit balance is too low`. The turn gets `Other`, so that its delivery can fail. A text with no window name, for example `limit reached` alone, is not a limit text (review round 1 of PR #235).
+- The last `rate_limit_event` sets the state: a refused one marks a limit, and a later allowed one clears the mark. The start of a turn clears the mark, and each `result` takes it. A turn that completes ignores it. Each recording has the event after the start of its turn (after the first API request).
+- A status that is not `allowed` or `allowed_warning` marks a limit (design-m2 6.5), also an unknown status. A `rejected` event with `isUsingOverage: true` also marks a limit: the vendor documentation does not say that the CLI then still serves requests. If it does, an unrelated failure of that turn (for example a 529) gets `RateLimited`. Not tested; #230 can check it.
+- A login text at the start of `result` stays `LoginNeeded`, also with status 429.
+- The vendor documentation also gives `error: "rate_limit"` on an `assistant` message. The driver does not read it: a refused event or the `result` tells the same.
+- With an `errorCode` (the vendor documentation names `credits_required`: the subscription has no included usage left, and the session cannot continue until the user buys usage credits), a refused event marks no limit: a wait does not end it. The `result` of the turn judges it. Not tested.
+- The driver logs no value of these lines.
+
 ##### Codex: the signals
 
 `codex app-server` (JSON-RPC on stdio). After `initialize` and the `initialized` notification:
@@ -3272,6 +3290,22 @@ Not tested, for the same reason as Claude Code.
 - From the schema of 0.158.0: the `error` notification has `codexErrorInfo` with the value `unauthorized`, and with `usageLimitExceeded` and `rateLimitExceeded` for the limits. `account/updated` reports a change of `authMode`. A notification type `AuthRecovery` exists with `message`, `provider`, `threadId` and `turnId`. None of these was seen in a test.
 - `account/read` with `refreshToken: true` asks for a token refresh. The spike did not use it.
 - Rate limit at the limit: not tested. Below the limit, `account/rateLimits/read` and `account/rateLimits/updated` give `usedPercent`, `windowDurationMins` and `resetsAt` (unix seconds) for each window, and `rateLimitReachedType` is `null`. `codex exec` has no rate-limit field.
+- The live test of #76 (PR #193, #206) saw three turns fail in under 0.6 s with the turn error text `exceeded retry limit, last status: 429 Too Many Requests`. The `codexErrorInfo` of that error was not recorded.
+
+The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable: false }` before the `TurnCompleted { Failed }` of the turn (#217, `docs/design-m2.md` section 6.5). Only a final error (`willRetry: false`) is a limit: a retry stays `Other`. The forms, in an `error` notification or in `turn.error`:
+
+| Form | Source | State |
+| --- | --- | --- |
+| `codexErrorInfo` `usageLimitExceeded` (a string, or the key of an object) | Schema of 0.158.0 | Not tested |
+| `codexErrorInfo` `rateLimitExceeded` | Schema of 0.158.0 | Not tested |
+| `httpStatusCode: 429` in a variant of `codexErrorInfo` | Schema of 0.158.0, by analogy with the 401 of a login | Not tested |
+| The text `exceeded retry limit, last status: 429` (no regard to case), with any `codexErrorInfo` | Live text of #206 | The text is seen live. The fake-CLI test replays it. The full notification is not recorded. |
+
+- `resets_at`: the server keeps the reset time of the last `account/rateLimits/updated` (it has no thread ID; the account is the same for each thread of the process). It is the latest `resetsAt` of the windows `primary` and `secondary` with `usedPercent` 100 or more, in milliseconds. A notification with no full window clears it, and a time in the past is not given. Else `resets_at` is `None`, and the supervisor uses its backoff. Reason: a 429 can come from a short limit that no window shows, and the reset of a 7-day window that is not full would hold the member for days. Not tested at a limit.
+- The parse keeps only `usedPercent` and `resetsAt` of each window, never `planType` ("Never log").
+- The text match is the full phrase `exceeded retry limit, last status: 429`, not a part of it such as `limit` or `429`. No other text of a Codex error gives `RateLimited`.
+- A limit error of a turn that ended (or of a stale turn) gives no event, as an `Other` error does. Only `LoginNeeded` belongs to the session.
+- The queue budget (design 2.2) keeps the first `RateLimited` error of an overflow episode in its own slot, as it keeps the first `LoginNeeded`.
 
 ##### Credential states (owner requirement)
 

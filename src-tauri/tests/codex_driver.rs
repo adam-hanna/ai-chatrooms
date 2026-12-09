@@ -1012,6 +1012,95 @@ async fn a_turn_with_a_bus_tool_call_a_failed_turn_and_a_login_error() {
     harness.assert_clean().await;
 }
 
+/// #217: a usage limit with no rate-limit notification gives `RateLimited`
+/// with no reset time. After an `account/rateLimits/updated` with a full
+/// window, the text of #206 gives `RateLimited` with the reset time of that
+/// window. Each comes before the `TurnCompleted { Failed }` of its turn. The
+/// log holds no plan text at any level. The shapes are built from the schema
+/// and the text of #206: no recording has a limit.
+#[tokio::test]
+async fn a_usage_limit_and_a_429_give_rate_limited_with_the_reset_time() {
+    let capture = capture_trace();
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+
+    let limited = |got: &[DriverEvent]| -> Vec<(usize, ErrorKind)> {
+        got.iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event {
+                DriverEvent::Error {
+                    kind: kind @ ErrorKind::RateLimited { .. },
+                    recoverable: false,
+                    ..
+                } => Some((index, *kind)),
+                _ => None,
+            })
+            .collect()
+    };
+    let end = |got: &[DriverEvent]| got.iter().position(is_completed).unwrap();
+
+    let (_, _, got) = turn(&mut driver, &mut events, "usagelimit").await;
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+    let found = limited(&got);
+    assert_eq!(found.len(), 1, "{got:?}");
+    assert_eq!(found[0].1, ErrorKind::RateLimited { resets_at: None });
+    assert!(found[0].0 < end(&got));
+
+    let (_, _, got) = turn(&mut driver, &mut events, "ratelimit").await;
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+    let found = limited(&got);
+    assert_eq!(found.len(), 1, "{got:?}");
+    assert_eq!(
+        found[0].1,
+        ErrorKind::RateLimited {
+            resets_at: Some(4_102_444_800_000)
+        }
+    );
+    assert!(found[0].0 < end(&got));
+    // The retry before the final error is not a limit.
+    assert!(got.iter().any(|event| matches!(
+        event,
+        DriverEvent::Error {
+            kind: ErrorKind::Other,
+            recoverable: true,
+            ..
+        }
+    )));
+
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    let logs = capture.logs.text();
+    assert!(logs.contains("Codex request sent"), "{logs}");
+    for secret in [TOKEN_PREFIX, EMAIL, "PLAN"] {
+        assert!(!logs.contains(secret), "{secret} in the log:\n{logs}");
+    }
+}
+
+/// Review round 1 of PR #235, P2-1: a reset time in the past is not given.
+/// The supervisor counts no attempt for `RateLimited`, so a past wake time
+/// would retry at once.
+#[tokio::test]
+async fn a_reset_time_in_the_past_is_not_given() {
+    // 2001-09-09: a full window whose reset time is in the past.
+    let harness = Harness::new(&[("FAKE_CODEX_RESETS_AT", "1000000000")]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    let (_, _, got) = turn(&mut driver, &mut events, "ratelimit").await;
+    assert_eq!(completed_of(&got).1, StopReason::Failed);
+    let kinds: Vec<ErrorKind> = got
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::Error {
+                kind: kind @ ErrorKind::RateLimited { .. },
+                ..
+            } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [ErrorKind::RateLimited { resets_at: None }]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 #[tokio::test]
 async fn a_malformed_line_and_a_line_over_the_limit_are_skipped() {
     let options = CodexOptions {
