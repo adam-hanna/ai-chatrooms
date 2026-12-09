@@ -484,6 +484,33 @@ pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
 
+// The texts of git for the worktree manager (issue #216). The code of
+// `worktree/` is portable. The text that names a tool of one system is here.
+
+/// How to install git, for the text of `WorktreeError::GitNotFound`.
+#[cfg(target_os = "macos")]
+pub const GIT_INSTALL_HINT: &str = "install the command line tools with: xcode-select --install";
+
+/// How to install git, for the text of `WorktreeError::GitNotFound`.
+#[cfg(not(target_os = "macos"))]
+pub const GIT_INSTALL_HINT: &str = "install git with the package manager of the system";
+
+/// Tells if the error output of a git run says that git is not installed.
+/// On macOS, `/usr/bin/git` is a stub that fails until the command line tools
+/// are installed.
+#[cfg(target_os = "macos")]
+pub fn git_stub_without_tools(stderr: &str) -> bool {
+    stderr.contains("xcrun: error") || stderr.contains("No developer tools were found")
+}
+
+/// Tells if the error output of a git run says that git is not installed.
+/// Only macOS has a stub git.
+#[cfg(not(target_os = "macos"))]
+pub fn git_stub_without_tools(stderr: &str) -> bool {
+    let _ = stderr;
+    false
+}
+
 // File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
 // the check that a file is executable, and helpers of its tests. The block
 // of issue #68 below has the descriptor code of the watchdog pipe.

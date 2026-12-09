@@ -10,21 +10,22 @@
 //!
 //! The module builds paths with `std::path` only. It knows nothing about the
 //! hub, the drivers or a provider. No git output goes to a log above debug
-//! level.
-//!
-//! Wave 0 (#213) gives the signatures. Each git run returns
-//! [`WorktreeError::Git`] with the step `not implemented`, and
-//! [`room_slug`] returns `room`. Issue #216 writes them.
+//! level. The one text that names a tool of one system (how to install git)
+//! is in `process/platform.rs`.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cli_env::AgentEnv;
 use crate::process::ProcessSpawner;
+use crate::process::platform::GIT_INSTALL_HINT;
 
 mod git;
 mod plan;
+#[cfg(test)]
+mod tests;
 
 pub use plan::{WorktreePlan, plan, room_slug};
 
@@ -35,7 +36,7 @@ pub const GIT_OWNER: &str = "worktree";
 /// shows it with the kind `worktree_failed`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorktreeError {
-    #[error("git is not installed; install it with: xcode-select --install")]
+    #[error("git is not installed; {GIT_INSTALL_HINT}")]
     GitNotFound,
     #[error("{} is not a git repository", .0.display())]
     NotARepo(PathBuf),
@@ -57,11 +58,14 @@ pub enum WorktreeError {
 /// core: the supervisor (`ensure` at each start) and the worktree commands.
 #[derive(Clone)]
 pub struct Git {
-    /// The environment of the agents (the login-shell probe). git is found
-    /// in its `PATH`, then at `/usr/bin/git`.
+    /// The environment of the agents (the login-shell probe), with no
+    /// variable of [`REPOSITORY_VARS`]. git is found in its `PATH`, then at
+    /// `/usr/bin/git`.
     env: Arc<AgentEnv>,
     /// Each git run is a recorded child of the core.
     spawner: Arc<dyn ProcessSpawner>,
+    /// 30 s for `worktree add`, 10 s for each other run.
+    limits: git::Limits,
 }
 
 impl fmt::Debug for Git {
@@ -74,8 +78,38 @@ impl fmt::Debug for Git {
 impl Git {
     /// A git runner with the environment of the agents and the spawner of
     /// the core.
+    /// The variables of [`REPOSITORY_VARS`] are removed: each run names its
+    /// repository with `-C`.
     pub fn new(env: Arc<AgentEnv>, spawner: Arc<dyn ProcessSpawner>) -> Self {
-        Self { env, spawner }
+        let env = if env
+            .iter()
+            .any(|(name, _)| REPOSITORY_VARS.iter().any(|var| OsStr::new(var) == name))
+        {
+            Arc::new(AgentEnv::from_vars(
+                env.iter()
+                    .filter(|(name, _)| !REPOSITORY_VARS.iter().any(|var| OsStr::new(var) == *name))
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+            ))
+        } else {
+            env
+        };
+        Self {
+            env,
+            spawner,
+            limits: git::Limits::default(),
+        }
+    }
+
+    /// The same runner with other time limits, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        mut self,
+        add: std::time::Duration,
+        other: std::time::Duration,
+    ) -> Self {
+        self.limits = git::Limits { add, other };
+        self
     }
 
     /// The git state of a folder, for the wizard. It never fails: a failure
@@ -100,7 +134,8 @@ impl Git {
     }
 
     /// The branch, the commits ahead of the base and the dirty flag of a
-    /// worktree.
+    /// worktree. The plan does not know the member: the `member_id` of the
+    /// answer is empty, and the caller sets it.
     ///
     /// # Errors
     ///
@@ -122,14 +157,17 @@ impl Git {
     pub async fn remove(&self, plan: &WorktreePlan, force: bool) -> Result<(), WorktreeError> {
         git::remove(self, plan, force).await
     }
-
-    /// The environment of the git runs.
-    pub(crate) fn env(&self) -> &AgentEnv {
-        &self.env
-    }
-
-    /// The spawner of the git runs.
-    pub(crate) fn spawner(&self) -> &dyn ProcessSpawner {
-        self.spawner.as_ref()
-    }
 }
+
+/// The variables that make git use another repository or index than the one
+/// of `-C`. A login shell can set them; a git run never gets them.
+const REPOSITORY_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
