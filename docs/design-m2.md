@@ -536,15 +536,16 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
 
 - **Decide** (`hub/moderation.rs`). `route(seq, to, note)` and `dismiss(seq, reason)` come from the bus (the moderator) or from a command (the human). The checks: the message is in the room; it is `needs_routing` or `needs_human` (else `AlreadyDecided`); the caller is the moderator or the human (else `NotModerator`); for `route`, each name is an active member, `all` is permitted, the original sender and the caller are left out, and at least one agent or the human remains (else `NoRouteTarget`); `note` and `reason` follow the body rule of design 5.3 and have at most 280 characters. The first decision wins.
 - **Route** creates one `pending` delivery of the original message for each agent, with `routed_by` and `route_note`, and wakes them. The depth of the message does not change: a route is not a hop.
-- **A route to the moderator.** The human can route a message to the moderator, by name or with `all`. The moderator has a delivery of that message already (its `needs_routing` delivery), so `decide` gets no second row. In the transaction of the decision, that delivery becomes the routed delivery: `needs_routing = 0`, `reflagged = 0`, `routed_by` and `route_note`. Then, for each state of that delivery:
+- **A route to the moderator.** The human can route a message to the moderator, by name or with `all`. The moderator has a delivery of that message already (its `needs_routing` delivery), so `decide` gets no second row. In the transaction of the decision, that delivery becomes a new routed delivery, in each state:
 
   | State before the route | After the route | What the moderator gets |
   | --- | --- | --- |
-  | `pending` | `pending`, attempts 0 | The message with the routed-by header at its next turn |
-  | `in_turn` | `in_turn`, the same input and attempts | The turn that holds the message is the delivery. `Done` ends it as `done`; `Retry` gives it back as routed work |
-  | `done` | `pending`, attempts 0, no input, no turn | The message again, with the routed-by header |
-  | `failed` | `pending`, attempts 0, no input, no turn | The same. A removed moderator gets no route: `decide` refuses a removed recipient (section 4.2) |
+  | `pending` (also after a re-flag) | `pending` | The message with the routed-by header and the note at its next turn |
+  | `in_turn` | `pending` | The same. The running turn got the message with the label "needs routing". Its finish (`Done` or `Retry`) does not touch the row, because the row has no input now. The next claim, after that turn, gives the routed message |
+  | `done` | `pending` | The message again, with the routed-by header and the note |
+  | `failed` | `pending` | The same. A removed moderator gets no route: `decide` refuses a removed recipient (section 4.2) |
 
+  Each row gets `needs_routing = 0`, `reflagged = 0`, attempts 0, no input, no turn, `routed_by` and `route_note`. One small cost of the `in_turn` row: the hub computes the depth of a send from the `in_turn` deliveries of the sender, so a send of the moderator in that same turn does not count this message. A decision of the human cannot make a loop, so the cost is small.
   `close_decided` closes only a `needs_routing` delivery, so it keeps the routed delivery.
 - **The moderator's turn input** marks each `needs_routing` delivery (section 7.2). The claim leaves out a `needs_routing` delivery whose message is decided and closes it (`close_decided`, state `done`, no turn).
 - **Re-flag.** At `FinishInputs(Done)` of the moderator, each `needs_routing` delivery of the input whose message is still undecided and has `reflagged = 0` goes back to `pending` with `reflagged = 1`, not to `done`. The supervisor claims again after the turn (design 4.2), so the next turn of the moderator holds it with the label "second time". At the second `Done` it goes to `done`, and the message waits for the timeout. A `Retry` keeps the M1 rules.

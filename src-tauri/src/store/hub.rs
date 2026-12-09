@@ -747,11 +747,11 @@ impl HubWriter {
     /// A recipient that has a delivery of the message already (the
     /// moderator, with its `needs_routing` delivery) gets no second row: its
     /// delivery becomes the routed delivery (`docs/design-m2.md`, section
-    /// 5.4). It gets `needs_routing = 0`, `reflagged = 0`, `routed_by` and
-    /// `route_note`. A delivery in `in_turn` keeps its state, its input and
-    /// its attempts: the turn that holds the message is the delivery. A
-    /// delivery in another state (`pending`, `done`, `failed`) goes to
-    /// `pending` with no attempt, no input and no turn.
+    /// 5.4). In each state (`pending`, `in_turn`, `done`, `failed`) it goes
+    /// to `pending` with `needs_routing = 0`, `reflagged = 0`, no attempt,
+    /// no input, no turn, `routed_by` and `route_note`. A running turn that
+    /// holds it thus does not finish it, and the next claim gives it as
+    /// routed work.
     ///
     /// # Errors
     ///
@@ -1190,18 +1190,16 @@ async fn route_deliveries(
 ) -> StoreResult<()> {
     let (room, seq) = (&decision.room_id, decision.seq);
     for recipient in recipients {
-        // In `DO UPDATE`, a plain column name is the value of the existing
-        // row, and each expression reads the values before the update.
+        // An existing row is a new routed delivery in each state. An
+        // `in_turn` row leaves its input, so the finish of the running turn
+        // does not touch it, and the next claim takes it.
         sqlx::query(
             "INSERT INTO deliveries (room_id, seq, recipient, state, needs_routing, routed_by, \
                route_note) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6) \
              ON CONFLICT (room_id, seq, recipient) DO UPDATE SET \
-               needs_routing = 0, reflagged = 0, \
-               routed_by = excluded.routed_by, route_note = excluded.route_note, \
-               state = CASE WHEN state = ?7 THEN state ELSE ?4 END, \
-               attempts = CASE WHEN state = ?7 THEN attempts ELSE 0 END, \
-               input_id = CASE WHEN state = ?7 THEN input_id END, \
-               turn_id = CASE WHEN state = ?7 THEN turn_id END",
+               state = excluded.state, needs_routing = 0, reflagged = 0, attempts = 0, \
+               input_id = NULL, turn_id = NULL, \
+               routed_by = excluded.routed_by, route_note = excluded.route_note",
         )
         .bind(room.as_str())
         .bind(seq)
@@ -1209,7 +1207,6 @@ async fn route_deliveries(
         .bind(DeliveryState::Pending.as_str())
         .bind(decision.decided_by.as_str())
         .bind(decision.note.as_deref())
-        .bind(DeliveryState::InTurn.as_str())
         .execute(&mut **tx)
         .await
         .map_err(|error| {
@@ -3151,38 +3148,53 @@ mod tests {
 
     /// The state of the needs-routing delivery of the moderator when the
     /// human routes the message to the moderator.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ModeratorHas {
         Pending,
+        /// `pending` again after a re-flag (`reflagged = 1`).
+        Reflagged,
+        /// In a turn, after one counted retry (`attempts = 1`).
         InTurn,
         Done,
         Failed,
     }
 
-    /// The human routes a rule-4 message to `a` and to the moderator, while
+    /// The input of the turn that holds the delivery in `ModeratorHas::InTurn`.
+    const RUNNING: &str = "running";
+
+    /// The human routes a rule-4 message to `b` and to the moderator, while
     /// the delivery of the moderator is in `has`. Returns the room, the
     /// `seq`, and the delivery of the moderator before the route.
     async fn route_to_the_moderator(has: ModeratorHas) -> (M2Room, Seq, Delivery) {
         let mut r = m2_room().await;
         let (h, lead, a) = (r.h.clone(), r.lead.clone(), r.a.clone());
         let seq = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
-        let rounds = match has {
-            ModeratorHas::Pending => 0,
-            ModeratorHas::InTurn | ModeratorHas::Done => 1,
-            ModeratorHas::Failed => MAX_DELIVERY_ATTEMPTS,
+        let (done, retry) = (
+            InputOutcome::Done,
+            InputOutcome::Retry {
+                count_attempt: true,
+            },
+        );
+        let turns: Vec<InputOutcome> = match has {
+            ModeratorHas::Pending => vec![],
+            ModeratorHas::Reflagged | ModeratorHas::Done => vec![done],
+            ModeratorHas::InTurn => vec![retry],
+            ModeratorHas::Failed => vec![retry; MAX_DELIVERY_ATTEMPTS as usize],
         };
-        for round in 0..rounds {
+        for (round, outcome) in turns.into_iter().enumerate() {
             let input = InputId::from(format!("in-{round}"));
             r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
-            let outcome = match has {
-                ModeratorHas::InTurn => continue,
-                ModeratorHas::Done => InputOutcome::Done,
-                _ => InputOutcome::Retry {
-                    count_attempt: true,
-                },
-            };
             r.writer
                 .finish_inputs(&lead.id, &[input], Some(&TurnId::from("t")), outcome)
+                .await
+                .unwrap();
+        }
+        if has == ModeratorHas::Reflagged {
+            assert!(r.writer.reflag(&r.room.id, seq, &lead.id).await.unwrap());
+        }
+        if has == ModeratorHas::InTurn {
+            r.writer
+                .claim_deliveries(&lead.id, &InputId::from(RUNNING))
                 .await
                 .unwrap();
         }
@@ -3212,51 +3224,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_route_to_the_moderator_makes_its_delivery_the_routed_delivery_in_each_state() {
+    async fn a_route_to_the_moderator_makes_its_delivery_a_new_routed_delivery_in_each_state() {
         for has in [
             ModeratorHas::Pending,
+            ModeratorHas::Reflagged,
             ModeratorHas::InTurn,
             ModeratorHas::Done,
             ModeratorHas::Failed,
         ] {
             let (mut r, seq, before) = route_to_the_moderator(has).await;
+            // Each case starts from a row that the route must change.
+            match has {
+                ModeratorHas::Reflagged => assert!(before.reflagged),
+                ModeratorHas::InTurn => {
+                    assert_eq!((before.state, before.attempts), (DeliveryState::InTurn, 1))
+                }
+                ModeratorHas::Failed => assert_eq!(before.state, DeliveryState::Failed),
+                ModeratorHas::Pending | ModeratorHas::Done => {}
+            }
             let lead = r.lead.clone();
             let routed = delivery_of(&r, seq, &lead).await;
-            // Each state: the routed fields, and no needs-routing flag.
-            assert!(!routed.needs_routing, "{has:?}");
-            assert!(!routed.reflagged, "{has:?}");
+            assert_eq!(
+                (
+                    routed.state,
+                    routed.attempts,
+                    routed.input_id.clone(),
+                    routed.turn_id.clone(),
+                    routed.needs_routing,
+                    routed.reflagged,
+                ),
+                (DeliveryState::Pending, 0, None, None, false, false),
+                "{has:?} (before: {before:?})"
+            );
             assert_eq!(routed.routed_by.as_ref(), Some(&r.h.id), "{has:?}");
             assert_eq!(routed.route_note.as_deref(), Some("both of you"), "{has:?}");
-            match has {
-                // The turn that holds the message is the delivery.
-                ModeratorHas::InTurn => {
-                    assert_eq!(routed.state, DeliveryState::InTurn);
-                    assert_eq!(routed.input_id, before.input_id);
-                    assert_eq!(routed.attempts, before.attempts);
-                }
-                // A new delivery: pending, no attempt, no input, no turn.
-                ModeratorHas::Pending | ModeratorHas::Done | ModeratorHas::Failed => {
-                    assert_eq!(
-                        (
-                            routed.state,
-                            routed.attempts,
-                            routed.input_id.clone(),
-                            routed.turn_id.clone()
-                        ),
-                        (DeliveryState::Pending, 0, None, None),
-                        "{has:?} (before: {before:?})"
-                    );
-                    // `close_decided` keeps it: it is routed work now.
-                    assert_eq!(r.writer.close_decided(&lead.id).await.unwrap(), 0);
-                    let claimed = r
+
+            if has == ModeratorHas::InTurn {
+                // The running turn ends with `Done` or with `Retry`: its
+                // finish does not touch the routed delivery.
+                for outcome in [
+                    InputOutcome::Done,
+                    InputOutcome::Retry {
+                        count_attempt: true,
+                    },
+                ] {
+                    let changed = r
                         .writer
-                        .claim_deliveries(&lead.id, &InputId::from("routed"))
+                        .finish_inputs(
+                            &lead.id,
+                            &[InputId::from(RUNNING)],
+                            Some(&TurnId::from("t")),
+                            outcome,
+                        )
                         .await
                         .unwrap();
-                    assert_eq!(claimed.len(), 1, "{has:?}");
-                    assert_eq!(claimed[0].0.routed_by.as_ref(), Some(&r.h.id));
+                    assert_eq!(changed, vec![], "{outcome:?}");
+                    assert_eq!(delivery_of(&r, seq, &lead).await, routed, "{outcome:?}");
                 }
             }
+
+            // `close_decided` keeps it, and the next claim gives it with the
+            // route note.
+            assert_eq!(r.writer.close_decided(&lead.id).await.unwrap(), 0);
+            let claimed = r
+                .writer
+                .claim_deliveries(&lead.id, &InputId::from("routed"))
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1, "{has:?}");
+            assert_eq!(claimed[0].0.routed_by.as_ref(), Some(&r.h.id));
+            assert_eq!(claimed[0].0.route_note.as_deref(), Some("both of you"));
+
             // `b` gets a new routed delivery, and the message has one row
             // for each recipient.
             let b = r.b.clone();
