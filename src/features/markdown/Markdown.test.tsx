@@ -1,6 +1,6 @@
 import { cleanup, render } from "@testing-library/react";
 import type { JSX } from "react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { plainReason } from "./limits";
 import { BodyBoundary, Markdown } from "./Markdown";
@@ -10,6 +10,48 @@ failOnConsoleErrors();
 
 afterEach(() => {
   cleanup();
+});
+
+// Each test of this file is synchronous CPU work. jsdom has no `Worker`, so the
+// inline runner parses on the calling thread (runner.ts), with no time limit
+// and no timer. Vitest checks the wall time of a synchronous test only when the
+// test ends. Thus its timeout cannot stop a parse that does not end, and on a
+// loaded machine it is a time check that fails at random (issue #204). With 12
+// full test runs in parallel, the first test took 0.7 s of wall time for
+// 19 ms of CPU time (default limit 5 s), and the search for the largest setext
+// body took 5.6 s for 0.33 s (limit 60 s). The thread waits, it does not work.
+// Thus the file checks the CPU time of the thread in each test. The wall-time
+// limit only stops a test that waits for a promise that does not settle.
+vi.setConfig({ testTimeout: 120_000 });
+
+/** The most CPU time of one test. The slowest test takes about 0.3 s. */
+const CPU_LIMIT_MS = 5_000;
+
+/** The CPU time of this thread in ms (`process.threadCpuUsage` of Node). */
+function threadCpuMs(): number {
+  const node: unknown = Reflect.get(globalThis, "process");
+  const usage =
+    typeof node === "object" && node !== null ? Reflect.get(node, "threadCpuUsage") : null;
+  if (typeof usage !== "function") {
+    throw new Error("the tests need process.threadCpuUsage (Node 23.9 or later)");
+  }
+  const value: unknown = Reflect.apply(usage, node, []);
+  const user = typeof value === "object" && value !== null ? Reflect.get(value, "user") : null;
+  const system = typeof value === "object" && value !== null ? Reflect.get(value, "system") : null;
+  if (typeof user !== "number" || typeof system !== "number") {
+    throw new Error("process.threadCpuUsage gave no user and system time");
+  }
+  return (user + system) / 1000;
+}
+
+let cpuAtStart = 0;
+
+beforeEach(() => {
+  cpuAtStart = threadCpuMs();
+});
+
+afterEach(() => {
+  expect(threadCpuMs() - cpuAtStart, "CPU time of the test in ms").toBeLessThan(CPU_LIMIT_MS);
 });
 
 /** Reads a source file beside this test with Node (`process.getBuiltinModule`). */
@@ -339,8 +381,6 @@ describe("limits (review P1 1): the real parser, the reviewer's bodies", () => {
       expect(root.querySelector(".md-note")).toBeNull();
       expect(root.querySelectorAll("*").length).toBeLessThan(ELEMENT_LIMIT);
     },
-    // The search runs the whole pipeline about 15 times: give it time on a loaded machine.
-    60_000,
   );
 
   test("a message of 8 KiB with prose, lists, a table and code shows as Markdown", () => {
