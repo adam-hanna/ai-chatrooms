@@ -223,6 +223,15 @@ impl ThreadParser {
         self.active.is_some() || self.expected.is_some()
     }
 
+    /// True when the active turn has no input: Codex started it alone, with
+    /// no `turn/start` of the driver (issue #200). The parser sent its
+    /// `TurnStarted`, so the supervisor sees it as a turn of the CLI.
+    pub fn active_turn_has_no_input(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|turn| turn.inputs.is_empty())
+    }
+
     /// [`Self::has_turn`], or a stale turn: Codex can still run a turn of this
     /// thread, so a `turn/start` now would steer it (#10).
     pub fn is_busy(&self) -> bool {
@@ -3077,6 +3086,41 @@ mod tests {
             .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
             .unwrap();
         assert!(!parser.has_turn());
+    }
+
+    /// Issue #200: only a turn that Codex started alone (no input) counts as
+    /// such a turn. Also when it started while a turn of `prompt` ran.
+    #[test]
+    fn active_turn_has_no_input_only_for_a_turn_that_codex_started_alone() {
+        let mut parser = counter_parser();
+        assert!(!parser.active_turn_has_no_input());
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        parser
+            .on_notification("turn/started", &started("v1"))
+            .unwrap();
+        assert!(!parser.active_turn_has_no_input());
+        parser
+            .on_notification("turn/started", &started("alone"))
+            .unwrap();
+        let events = parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        assert_eq!(
+            events.last(),
+            Some(&DriverEvent::TurnStarted {
+                turn_id: turn("turn-2")
+            })
+        );
+        assert!(parser.active_turn_has_no_input());
+        parser
+            .on_notification(
+                "turn/completed",
+                &completed("alone", "completed", Value::Null),
+            )
+            .unwrap();
+        assert!(!parser.active_turn_has_no_input());
     }
 
     #[test]
