@@ -337,6 +337,15 @@ impl HubWriter {
     /// with no attempt; a member of a closed room keeps its state (`stopped`).
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport>;
 
+    /// M1 `append_message`, and: each delivery gets `needs_routing = 1` when the routing
+    /// state of the draft is `NeedsRouting` (rule 4).
+    pub async fn append_message(&mut self, draft: &NewMessage, recipients: &[MemberId])
+        -> StoreResult<Message>;
+    /// `append_message`, plus the decision `reply` for `decision.seq` and the routing state
+    /// `answered` of that message, in one transaction (section 5.3). `Conflict` when decided.
+    pub async fn append_reply(&mut self, draft: &NewMessage, recipients: &[MemberId],
+                              decision: &RoutingDecision) -> StoreResult<Message>;
+
     // Rooms
     pub async fn set_room_state(&mut self, room: &RoomId, state: RoomState,
                                 reason: Option<PauseReason>) -> StoreResult<Room>;   // changed signature
@@ -462,6 +471,20 @@ pub struct HubOptions { pub clock: Arc<dyn WallClock> }
 pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorLink>,
                       events: Arc<dyn EventSink>, options: HubOptions) -> (HubHandle, JoinHandle<()>);
 ```
+
+**Hooks between the hub files.** The wave 0 contracts issue writes the dispatch in `actor.rs` and these hooks as `impl Hub` methods with stubs, so that each later issue fills one file:
+
+| Hook | File | Called by | Stub |
+| --- | --- | --- | --- |
+| `lifecycle::{update_room, set_room_state, add_member, remove_member, mark_read}` | `lifecycle.rs` | the dispatch | `NotImplemented` |
+| `moderation::{decide, continue_capped, propose_close, answer_close}` | `moderation.rs` | the dispatch | `NotImplemented` |
+| `moderation::after_post(room, message)` (deadline for rule 4) | `moderation.rs` | the `Post` flow | nothing |
+| `moderation::after_finish(member, inputs)` (re-flag) | `moderation.rs` | `FinishInputs` | nothing |
+| `moderation::rearm_room(room)`, `moderation::moderator_removed(room, member)` | `moderation.rs` | `lifecycle.rs` (reopen, remove) | nothing |
+| `moderation::on_deadline()` | `moderation.rs` | the timer branch of the loop | nothing |
+| `guardrails::{depth_capped, check_duplicate, claim_gate, is_quiet}` | `guardrails.rs` | the `Post` and claim flows, `lifecycle.rs` | M1 behaviour (`false`, `Ok`, `Open`, `false`) |
+| `batch::build(member, room, claimed) -> TurnBatch` | `batch.rs` | the claim flow | the M1 batch |
+| `batch::finish_revs(member, inputs, outcome)` (section 7.1) | `batch.rs` | `FinishInputs` | nothing |
 
 `HubHandle` gets one method for each new command, with the same name in snake case. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. A deadline is one step, as a command is. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
 
@@ -620,7 +643,7 @@ pub enum MemberCommand {       // M1: Wake, Retry, Shutdown
 pub struct SupervisorDeps { /* M1 fields */ pub git: Arc<worktree::Git> }
 ```
 
-`SupervisorHandle` implements `stop_member` of `SupervisorLink` (it never blocks) and gets `list_models(provider, refresh)`. At startup the manager starts an actor for each active agent of each room in `running` or `paused`.
+`SupervisorHandle` implements `stop_member` of `SupervisorLink` (it never blocks) and gets `list_models(provider, refresh)`. `SupervisorError` gets `NotImplemented` (permanent; the wave 0 stub of `ListModels` returns it) and `Provider(String)` (a failed model list). At startup the manager starts an actor for each active agent of each room in `running` or `paused`.
 
 ### 6.2 Member states and the new rows of the machine
 
@@ -791,6 +814,14 @@ Reply with the send tool. If no reply is needed, end your turn without sending.
 Do not call a bus tool now. Reply with the word "ready" and end your turn.
 ```
 
+```rust
+// supervisor/turn_input.rs
+pub struct CatchUpInput { pub room_name: String, pub recipient_name: String,
+                          pub roster: Vec<RosterEntry>, pub items: Vec<TurnItem>, pub kind: CatchUpKind }
+pub fn render_first_turn(catch_up: &CatchUpInput, marker: &TurnMarker) -> String;
+```
+
+- `render_first_turn` gives `first_turn.txt` for `CatchUpKind::None` (the wave 0 stub does this for each kind).
 - The catch-up takes the newest messages first until the bodies hold `MAX_TURN_INPUT_BYTES`, then shows them in `seq` order. The first line names the true count.
 - `CatchUp::None`: `first_turn.txt` as in M1. `CatchUp::ModeratorSummary`: `first_turn.txt` and the line `The moderator sends you a summary of the room as your next message.`
 - `templates/summary_request.txt`, the body of the `system` message to the moderator (section 5.7): `"{name}" joined the room. Write a short summary of the room for "{name}": the goal, the current tasks, the decisions, the open questions and the relevant commits. Send it with send(to: ["{name}"]).`
@@ -967,7 +998,7 @@ function RoomSettings(props: { room: RoomSummary; onSave: (patch: RoomPatch) => 
   onClose: () => void }): JSX.Element;
 ```
 
-`WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
+The wave 0 contracts issue makes `Wizard`, `AgentForm` and `RoomSettings` as stubs with these props (they show "not built yet"), and the three new templates files of section 2 with the texts of section 7, so that the issues of waves 2 to 4 can mount and read them. `WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
 
 ## 12. Testing plan
 
