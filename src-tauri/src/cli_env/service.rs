@@ -705,7 +705,7 @@ mod tests {
     use crate::events::RecordingSink;
     use crate::model::MemberErrorKind;
     use crate::process::ProcessManager;
-    use crate::process::launcher::tests::{Started, is_gone};
+    use crate::process::launcher::tests::{Started, is_gone, read_pid};
     use crate::process::platform::ProcessIdentity;
     use crate::store::DATABASE_FILE;
 
@@ -1548,24 +1548,53 @@ mod tests {
 
     #[tokio::test]
     async fn a_cli_run_that_does_not_exit_in_time_stops_its_group_and_descendants() {
+        // The limit starts before the spawn. On a busy machine it can end
+        // before the wrapper wrote the pid of its child, or before the test
+        // recorded that child. Such an attempt checks nothing, so the test
+        // tries again with a limit two times longer. Each attempt that
+        // recorded the live child is a full check (issue #204).
         let fixture = Fixture::new().await;
         let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
-        let pid_file = fixture.path("child.pid");
-        // A wrapper script: its child keeps running in the same group.
-        let wrapper = fixture.path("bin/wrapper");
-        script(
-            &wrapper,
-            &format!(
-                "/bin/sleep 600 &\necho $! > '{}'\nwait\n",
-                pid_file.display()
-            ),
-        );
-        let run = fixture.run(&wrapper, &["--version"], &env, Duration::from_secs(1));
-        let (result, (child, _started)) = tokio::join!(run, record_when_written(&pid_file));
-        let error = result.unwrap_err();
-        assert!(error.contains("did not exit"), "{error}");
-        assert!(is_gone(&child).await, "the child of the wrapper is alive");
-        fixture.assert_no_open_child().await;
+        let mut started = Started::default();
+        let mut limit = Duration::from_secs(1);
+        for attempt in 0..5 {
+            let pid_file = fixture.path(&format!("child-{attempt}.pid"));
+            // A wrapper script: its child keeps running in the same group.
+            let wrapper = fixture.path(&format!("bin/wrapper-{attempt}"));
+            script(
+                &wrapper,
+                &format!(
+                    "/bin/sleep 600 &\necho $! > '{}'\nwait\n",
+                    pid_file.display()
+                ),
+            );
+            let run = fixture.run(&wrapper, &["--version"], &env, limit);
+            tokio::pin!(run);
+            let mut child = None;
+            let mut seen = false;
+            let result = loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    () = tokio::time::sleep(Duration::from_millis(10)), if !seen => {
+                        if let Some(pid) = read_pid(&pid_file) {
+                            seen = true;
+                            child = started.try_record(pid);
+                        }
+                    }
+                }
+            };
+            let error = result.unwrap_err();
+            assert!(error.contains("did not exit"), "{error}");
+            if let Some(child) = &child {
+                assert!(is_gone(child).await, "the child of the wrapper is alive");
+            }
+            fixture.assert_no_open_child().await;
+            if child.is_some() {
+                return;
+            }
+            limit *= 2;
+        }
+        panic!("no attempt recorded the child of the wrapper before the limit");
     }
 
     #[tokio::test]
