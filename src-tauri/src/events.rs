@@ -31,9 +31,9 @@ use crate::model::{ActivityEvent, MemberView, MessageView, ProviderStatus, RoomS
 
 /// Sent once, when the startup of the core is complete. The payload is [`AppInfo`].
 pub const CORE_READY: &str = "core://ready";
-/// The core lost one or more state events because the UI did not take them
-/// fast enough. The UI must read each snapshot again. The payload is
-/// [`CoreResync`].
+/// The core lost one or more state events: the UI did not take them fast
+/// enough, or Tauri could not send them. The UI must read each snapshot
+/// again. The payload is [`CoreResync`].
 pub const CORE_RESYNC: &str = "core://resync";
 /// A driver event of a turn. The payload is [`ActivityEvent`]. It is the only
 /// event with no command that returns the same state: it is a live view. A
@@ -119,9 +119,10 @@ pub trait EventSink: Send + Sync {
 ///   lane is full, the event is lost, and a `core://resync` takes the place
 ///   of the last lost event in the order. Thus the UI gets each older event
 ///   first, then the resync, and reads each snapshot again.
-/// - A state event or a resync that Tauri cannot send is a debt: the next
-///   pushed event carries a resync for it, just before itself. No event, no
-///   new try, so a closed webview does not make a loop.
+/// - A state event or a resync that Tauri cannot send is a debt. When
+///   events wait at that moment, a resync goes after them. When nothing
+///   waits, the next pushed event carries the resync, just before itself.
+///   No event, no new try, so a closed webview does not make a loop.
 /// - Activity events wait in a lane of [`CAPACITY`]`.activity` events. When
 ///   the lane is full, the oldest activity event is dropped. Activity never
 ///   pushes out a state event.
@@ -137,9 +138,11 @@ impl<R: Runtime> TauriSink<R> {
     /// A sink that sends to the windows of `app`. It starts the thread of the
     /// sink. The thread stops when the sink is dropped.
     pub fn new(app: AppHandle<R>) -> Self {
-        let queue = EventQueue::start(CAPACITY, move |outgoing| {
-            send_to_webview(&app, outgoing).map_err(|error| error.to_string())
-        });
+        let queue = EventQueue::start(
+            CAPACITY,
+            move |outgoing| send_to_webview(&app, outgoing).map_err(|error| error.to_string()),
+            log_notice,
+        );
         Self {
             queue,
             runtime: PhantomData,
@@ -206,9 +209,13 @@ enum Notice {
     ActivityStallStarted,
     /// The activity lane is empty again after a stall.
     ActivityStallEnded { dropped: u64 },
+    /// The first send of a failure stall failed: Tauri cannot send `event`.
+    SendStallStarted { event: &'static str, error: String },
+    /// A send works again after `failures` failed sends.
+    SendStallEnded { failures: u64 },
 }
 
-/// The next thing to send, with its place in the order.
+/// The next thing to send, and the log line that its take asks for.
 #[derive(Debug)]
 struct Taken {
     outgoing: Outgoing,
@@ -255,13 +262,10 @@ impl Lanes {
     fn push(&mut self, event: UiEvent) -> Option<Notice> {
         let order = self.next_order;
         self.next_order += 1;
-        if self.owed > 0 {
-            // A send failed earlier. The resync goes just before this event:
-            // after each older event, and one new try for each new event.
-            let owed = std::mem::take(&mut self.owed);
-            let lost = self.resync.map_or(0, |(_, lost)| lost);
-            self.resync = Some((order, lost + owed));
-        }
+        // A send failed earlier, when nothing waited. The resync goes just
+        // before this event: after each older event, and one new try for
+        // each new event.
+        self.owe_resync_at(order);
         if event.is_state() {
             if self.state.len() >= self.capacity.state {
                 return self.lose(order);
@@ -302,15 +306,37 @@ impl Lanes {
     }
 
     /// The thread could not send `taken`. A state event or a resync becomes a
-    /// debt that the next pushed event carries. A failed resync thus gives no
-    /// new try until the core sends something new, so a closed webview does
-    /// not make a loop. A failed activity event is only lost.
+    /// debt. A failed activity event is only lost.
+    ///
+    /// When events or a resync wait, the debt becomes a resync after them, at
+    /// the next number of the order. Thus a quiet core does not keep the
+    /// debt when the events that wait are sent. When nothing waits, the next
+    /// pushed event carries the debt. A new try needs events that wait, and
+    /// only a push adds them, so a closed webview does not make a loop: each
+    /// failure gives at most one new try.
     fn send_failed(&mut self, taken: &Taken) {
         match &taken.outgoing {
             Outgoing::Event(event) if event.is_state() => self.owed += 1,
             Outgoing::Resync(resync) => self.owed += u64::from(resync.lost),
             Outgoing::Event(_) => {}
         }
+        let waits = !self.state.is_empty() || !self.activity.is_empty() || self.resync.is_some();
+        if self.owed > 0 && waits {
+            let order = self.next_order;
+            self.next_order += 1;
+            self.owe_resync_at(order);
+        }
+    }
+
+    /// Moves the debt into the resync, at `order`. A resync that waits keeps
+    /// its count and moves to `order`, which is newer than its place.
+    fn owe_resync_at(&mut self, order: u64) {
+        if self.owed == 0 {
+            return;
+        }
+        let owed = std::mem::take(&mut self.owed);
+        let lost = self.resync.map_or(0, |(_, lost)| lost);
+        self.resync = Some((order, lost + owed));
     }
 
     /// Takes the next thing to send, in the order of `push`. `None` when
@@ -350,18 +376,28 @@ impl Lanes {
     }
 }
 
-fn log_notice(notice: Option<Notice>) {
+fn log_notice(notice: Notice) {
     match notice {
-        None => {}
-        Some(Notice::StateStallStarted) => tracing::warn!(
+        Notice::StateStallStarted => tracing::warn!(
             "the UI does not take the events fast enough: state events are lost until it does; \
              then the UI gets core://resync"
         ),
-        Some(Notice::ActivityStallStarted) => tracing::info!(
+        Notice::ActivityStallStarted => tracing::info!(
             "the UI does not take the events fast enough: the oldest live activity is dropped"
         ),
-        Some(Notice::ActivityStallEnded { dropped }) => {
+        Notice::ActivityStallEnded { dropped } => {
             tracing::info!(dropped, "the live activity lane is empty again");
+        }
+        Notice::SendStallStarted { event, error } => tracing::warn!(
+            event,
+            %error,
+            "Tauri cannot send events to the webview; a later core://resync covers them"
+        ),
+        Notice::SendStallEnded { failures } => {
+            tracing::warn!(
+                failures,
+                "sends to the webview work again after failed sends"
+            );
         }
     }
 }
@@ -388,16 +424,19 @@ struct EventQueue {
 
 impl EventQueue {
     /// Starts the thread. `send` sends one event. It can wait, fail or panic:
-    /// the thread logs it and sends the next event.
-    fn start<F>(capacity: Capacity, send: F) -> Self
+    /// the thread logs it and sends the next event. The thread gives each of
+    /// its notices to `notice`. The app gives [`log_notice`], and a test
+    /// records them.
+    fn start<F, N>(capacity: Capacity, send: F, notice: N) -> Self
     where
         F: FnMut(&Outgoing) -> std::result::Result<(), String> + Send + 'static,
+        N: FnMut(Notice) + Send + 'static,
     {
         let shared = Arc::new(Shared::default());
         *shared.lock() = Some(Lanes::new(capacity));
         let worker = {
             let shared = Arc::clone(&shared);
-            move || run(&shared, send)
+            move || run(&shared, send, notice)
         };
         let running = match thread::Builder::new()
             .name("ui-events".to_owned())
@@ -427,7 +466,9 @@ impl EventQueue {
             .as_mut()
             .and_then(|lanes| lanes.push(event));
         self.shared.ready.notify_one();
-        log_notice(notice);
+        if let Some(notice) = notice {
+            log_notice(notice);
+        }
     }
 }
 
@@ -442,9 +483,10 @@ impl Drop for EventQueue {
 
 /// The loop of the thread. It ends when the queue is dropped and nothing
 /// waits.
-fn run<F>(shared: &Shared, mut send: F)
+fn run<F, N>(shared: &Shared, mut send: F, mut notice: N)
 where
     F: FnMut(&Outgoing) -> std::result::Result<(), String>,
+    N: FnMut(Notice),
 {
     // The failed sends of the current failure stall.
     let mut failures: u64 = 0;
@@ -467,16 +509,15 @@ where
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        log_notice(taken.notice.clone());
+        if let Some(taken_notice) = taken.notice.clone() {
+            notice(taken_notice);
+        }
         let name = taken.outgoing.name();
         let result = panic::catch_unwind(AssertUnwindSafe(|| send(&taken.outgoing)));
         let error = match result {
             Ok(Ok(())) => {
                 if failures > 0 {
-                    tracing::warn!(
-                        failures,
-                        "sends to the webview work again after failed sends"
-                    );
+                    notice(Notice::SendStallEnded { failures });
                     failures = 0;
                 }
                 if let Outgoing::Resync(resync) = &taken.outgoing {
@@ -490,18 +531,15 @@ where
             Ok(Err(error)) => error,
             Err(_) => "the send panicked".to_owned(),
         };
-        failures += 1;
-        if failures == 1 {
-            tracing::warn!(
-                event = name,
-                %error,
-                "Tauri cannot send events to the webview; a later event carries core://resync"
-            );
-        } else {
-            tracing::debug!(event = name, %error, failures, "Tauri cannot send an event to the webview");
-        }
+        // The debt first: a reader of the notice then sees the debt.
         if let Some(lanes) = shared.lock().as_mut() {
             lanes.send_failed(&taken);
+        }
+        failures += 1;
+        if failures == 1 {
+            notice(Notice::SendStallStarted { event: name, error });
+        } else {
+            tracing::debug!(event = name, %error, failures, "Tauri cannot send an event to the webview");
         }
     }
 }
@@ -695,46 +733,103 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_send_is_a_debt_that_the_next_pushed_event_carries() {
+    fn a_failed_send_gives_a_resync_after_the_events_that_wait() {
         let mut lanes = Lanes::new(SMALL);
         lanes.push(state(1));
         lanes.push(activity(1));
         lanes.push(state(2));
         let first = lanes.take().unwrap();
         lanes.send_failed(&first);
-        // The events that wait are older than the debt: no resync yet.
-        assert_eq!(drain(&mut lanes), ["a1", "s2"]);
-        // The next pushed event carries the resync, just before itself.
+        // The resync goes after the events that wait, so a quiet core does
+        // not keep the debt. A later push goes after the resync.
+        assert_eq!(label(&lanes.take().unwrap().outgoing), "a1");
         lanes.push(state(3));
-        assert_eq!(drain(&mut lanes), ["resync1", "s3"]);
-        // A failed activity send is no debt.
-        lanes.push(activity(2));
-        let taken = lanes.take().unwrap();
-        lanes.send_failed(&taken);
+        assert_eq!(drain(&mut lanes), ["s2", "resync1", "s3"]);
+        // With no push, the resync comes too.
         lanes.push(state(4));
-        assert_eq!(drain(&mut lanes), ["s4"]);
+        lanes.push(state(5));
+        let s4 = lanes.take().unwrap();
+        lanes.send_failed(&s4);
+        assert_eq!(drain(&mut lanes), ["s5", "resync1"]);
+        assert_eq!(lanes.owed, 0);
     }
 
     #[test]
-    fn a_failed_resync_is_kept_and_tried_once_for_each_new_event() {
+    fn a_failed_send_when_nothing_waits_is_a_debt_that_the_next_pushed_event_carries() {
+        let mut lanes = Lanes::new(SMALL);
+        lanes.push(state(1));
+        let first = lanes.take().unwrap();
+        lanes.send_failed(&first);
+        assert!(lanes.take().is_none());
+        // The next pushed event carries the resync, just before itself.
+        lanes.push(state(2));
+        assert_eq!(drain(&mut lanes), ["resync1", "s2"]);
+        // A failed activity send is no debt, also when events wait.
+        lanes.push(activity(1));
+        lanes.push(state(3));
+        let taken = lanes.take().unwrap();
+        lanes.send_failed(&taken);
+        lanes.push(state(4));
+        assert_eq!(drain(&mut lanes), ["s3", "s4"]);
+    }
+
+    #[test]
+    fn a_failed_resync_is_kept_and_tried_once_for_each_failure_or_new_event() {
         let mut lanes = Lanes::new(SMALL);
         lanes.push(state(1));
         let taken = lanes.take().unwrap();
         lanes.send_failed(&taken);
         lanes.push(state(2));
-        // The resync fails too. Its count stays as a debt, and nothing is
-        // sent again until a new event comes: no loop.
+        // The resync fails too. s2 waits, so a new resync goes after it.
         let resync = lanes.take().unwrap();
         assert_eq!(label(&resync.outgoing), "resync1");
         lanes.send_failed(&resync);
+        // s2 fails. The resync waits, and it moves after the failure with
+        // both counts.
         let s2 = lanes.take().unwrap();
+        assert_eq!(label(&s2.outgoing), "s2");
         lanes.send_failed(&s2);
+        let resync = lanes.take().unwrap();
+        assert_eq!(label(&resync.outgoing), "resync2");
+        // It fails too. Nothing waits, so nothing is sent again until a new
+        // event comes: no loop.
+        lanes.send_failed(&resync);
         assert!(lanes.take().is_none());
         // The next event, also an activity event, carries one resync with
         // each lost event.
         lanes.push(activity(1));
         assert_eq!(drain(&mut lanes), ["resync2", "a1"]);
         assert!(lanes.take().is_none());
+    }
+
+    #[test]
+    fn a_failed_send_during_a_stall_adds_its_count_to_the_resync() {
+        let mut lanes = Lanes::new(SMALL);
+        for n in 1..=4 {
+            lanes.push(state(n));
+        }
+        // s4 is lost. s1 fails: the resync counts both.
+        let s1 = lanes.take().unwrap();
+        lanes.send_failed(&s1);
+        lanes.push(state(5));
+        assert_eq!(drain(&mut lanes), ["s2", "s3", "resync2", "s5"]);
+    }
+
+    #[test]
+    fn a_failed_resync_keeps_its_full_count_as_a_debt() {
+        let mut lanes = Lanes::new(SMALL);
+        for n in 1..=5 {
+            lanes.push(state(n));
+        }
+        // s4 and s5 are lost. The resync of both fails when nothing waits.
+        for _ in 0..3 {
+            lanes.take().unwrap();
+        }
+        let resync = lanes.take().unwrap();
+        assert_eq!(label(&resync.outgoing), "resync2");
+        lanes.send_failed(&resync);
+        lanes.push(state(6));
+        assert_eq!(drain(&mut lanes), ["resync2", "s6"]);
     }
 
     #[test]
@@ -780,13 +875,15 @@ mod tests {
     /// few values and pushes a state event with the full value, or pushes
     /// activity. The thread takes items and its send can fail. The UI applies
     /// each event that arrives, and on a resync reads each value again (the
-    /// read starts after the resync). At the end each send works and the core
+    /// read starts after the resync). At the end each send works. With no
+    /// debt left, the UI must show each value of the core. Then the core
     /// pushes one more event (the rule of design 8.2: a debt waits for the
-    /// next event). Then the UI must show each value of the core.
+    /// next event), and the UI must show each value of the core.
     #[test]
     fn a_random_model_with_stalls_and_failed_sends_always_ends_in_the_state_of_a_read() {
         const KEYS: u64 = 4;
         let mut differ = 0;
+        let mut quiet_differ = 0;
         for seed in 1..=20_000_u64 {
             let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let mut lanes = Lanes::new(SMALL);
@@ -830,6 +927,14 @@ mod tests {
                     }
                 }
             }
+            // Each send works, and the core is quiet. Only a debt that the
+            // failure of the last thing to send left can keep an old value.
+            while let Some(taken) = lanes.take() {
+                deliver(&taken.outgoing, &mut ui, &core);
+            }
+            if lanes.owed == 0 && ui != core {
+                quiet_differ += 1;
+            }
             let key = random.below(KEYS);
             push(&mut lanes, &mut core, key);
             while let Some(taken) = lanes.take() {
@@ -839,6 +944,10 @@ mod tests {
                 differ += 1;
             }
         }
+        assert_eq!(
+            quiet_differ, 0,
+            "quiet runs with no debt that do not end in the state of a read"
+        );
         assert_eq!(differ, 0, "runs that do not end in the state of a read");
     }
 
@@ -849,16 +958,20 @@ mod tests {
         let (inside_tx, inside_rx) = std_mpsc::channel::<()>();
         let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
         let (sent_tx, sent_rx) = std_mpsc::channel();
-        let queue = EventQueue::start(SMALL, move |outgoing| {
-            let text = label(outgoing);
-            if text == "s0" {
-                // The first send waits until the test opens the gate.
-                inside_tx.send(()).unwrap();
-                gate_rx.recv().unwrap();
-            }
-            sent_tx.send(text).unwrap();
-            Ok(())
-        });
+        let queue = EventQueue::start(
+            SMALL,
+            move |outgoing| {
+                let text = label(outgoing);
+                if text == "s0" {
+                    // The first send waits until the test opens the gate.
+                    inside_tx.send(()).unwrap();
+                    gate_rx.recv().unwrap();
+                }
+                sent_tx.send(text).unwrap();
+                Ok(())
+            },
+            log_notice,
+        );
         queue.push(state(0));
         inside_rx.recv_timeout(LIMIT).unwrap();
         // The thread waits in the send of s0. No push waits: s1 to s3 fill
@@ -879,40 +992,95 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_or_panicked_send_does_not_stop_the_thread() {
+    fn a_failed_or_panicked_send_does_not_stop_the_thread_and_each_failure_stall_logs_twice() {
+        let (inside_tx, inside_rx) = std_mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
         let (sent_tx, sent_rx) = std_mpsc::channel();
-        let queue = EventQueue::start(CAPACITY, move |outgoing| {
-            let text = label(outgoing);
-            match text.as_str() {
-                "s0" => Err("the webview is closed".to_owned()),
-                "s1" => panic!("a send panicked"),
-                "a1" => Err("the webview is closed".to_owned()),
-                _ => {
-                    sent_tx.send(text).unwrap();
-                    Ok(())
+        let (notice_tx, notice_rx) = std_mpsc::channel();
+        let closed = || Err("the webview is closed".to_owned());
+        let queue = EventQueue::start(
+            CAPACITY,
+            move |outgoing| {
+                let text = label(outgoing);
+                match text.as_str() {
+                    "s0" => {
+                        // The first send waits until each event waits.
+                        inside_tx.send(()).unwrap();
+                        gate_rx.recv().unwrap();
+                        closed()
+                    }
+                    "s1" => panic!("a send panicked"),
+                    "a1" | "s3" => closed(),
+                    _ => {
+                        sent_tx.send(text).unwrap();
+                        Ok(())
+                    }
                 }
-            }
-        });
-        for event in [state(0), state(1), activity(1), state(2)] {
+            },
+            move |notice| {
+                let _ = notice_tx.send(notice);
+            },
+        );
+        queue.push(state(0));
+        inside_rx.recv_timeout(LIMIT).unwrap();
+        for event in [state(1), activity(1), state(2)] {
             queue.push(event);
         }
-        // s0 and s1 are a debt, and s2 is sent. The lost activity is no debt.
-        assert_eq!(sent_rx.recv_timeout(LIMIT).unwrap(), "s2");
-        // The next event carries one resync for both.
-        queue.push(state(3));
+        gate_tx.send(()).unwrap();
+        // s0 and s1 are a debt, and the lost activity is no debt. Events
+        // waited at the failures, so one resync for both comes after s2,
+        // with no new event.
         let sent: Vec<String> = (0..2)
             .map(|_| sent_rx.recv_timeout(LIMIT).unwrap())
             .collect();
-        assert_eq!(sent, ["resync2", "s3"]);
+        assert_eq!(sent, ["s2", "resync2"]);
+        // A new failure stall, when nothing waits: the next event carries
+        // the resync.
+        queue.push(state(3));
+        let started = notice_rx.recv_timeout(LIMIT).unwrap();
+        let ended = notice_rx.recv_timeout(LIMIT).unwrap();
+        let restarted = notice_rx.recv_timeout(LIMIT).unwrap();
+        queue.push(state(4));
+        let sent: Vec<String> = (0..2)
+            .map(|_| sent_rx.recv_timeout(LIMIT).unwrap())
+            .collect();
+        assert_eq!(sent, ["resync1", "s4"]);
+        let closed_text = "the webview is closed".to_owned();
+        assert_eq!(
+            [
+                started,
+                ended,
+                restarted,
+                notice_rx.recv_timeout(LIMIT).unwrap()
+            ],
+            [
+                Notice::SendStallStarted {
+                    event: ROOM_CHANGED,
+                    error: closed_text.clone()
+                },
+                Notice::SendStallEnded { failures: 3 },
+                Notice::SendStallStarted {
+                    event: ROOM_CHANGED,
+                    error: closed_text
+                },
+                Notice::SendStallEnded { failures: 1 },
+            ]
+        );
+        drop(queue);
+        assert!(notice_rx.recv_timeout(LIMIT).is_err());
     }
 
     #[test]
     fn the_thread_stops_when_the_queue_is_dropped() {
         let (sent_tx, sent_rx) = std_mpsc::channel::<String>();
-        let queue = EventQueue::start(SMALL, move |outgoing| {
-            let _ = sent_tx.send(label(outgoing));
-            Ok(())
-        });
+        let queue = EventQueue::start(
+            SMALL,
+            move |outgoing| {
+                let _ = sent_tx.send(label(outgoing));
+                Ok(())
+            },
+            log_notice,
+        );
         queue.push(state(1));
         drop(queue);
         // The thread sends what waits, then stops and drops its sender.
