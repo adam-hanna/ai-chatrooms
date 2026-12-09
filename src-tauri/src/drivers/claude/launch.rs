@@ -20,6 +20,11 @@
 //!   configuration file (mode 0600), never into an argument or a log. The
 //!   instruction text goes into a file too: it can be long, and it is not for
 //!   the process list.
+//! - `--system-prompt-snapshot off` on each start: with the default `on`,
+//!   the CLI records the system prompt at the first request of a session and
+//!   sends that record on each resume until a compaction. A changed protocol
+//!   card on `--resume` then has no effect (#196; `docs/drivers.md`,
+//!   "Protocol card").
 //! - The turn input goes on stdin, never into an argument.
 //! - `--mcp-config` and `--allowedTools` are variadic: a different flag
 //!   follows each of them.
@@ -45,6 +50,11 @@ pub const INSTRUCTIONS_FILE: &str = "instructions.txt";
 /// loads all tools at the start).
 pub const TOOL_SEARCH_VAR: &str = "ENABLE_TOOL_SEARCH";
 
+/// The value of `--system-prompt-snapshot`: the CLI builds the system prompt
+/// from the flags of each process, so that the protocol card of a resume
+/// replaces the card of the first start (#196).
+pub const SYSTEM_PROMPT_SNAPSHOT: &str = "off";
+
 /// The permission mode of the preset Full auto (PRD 6.4, #7).
 pub const FULL_AUTO_MODE: &str = "bypassPermissions";
 
@@ -64,6 +74,7 @@ pub const FLAGS: &[&str] = &[
     "--mcp-config",
     "--allowedTools",
     "--append-system-prompt-file",
+    "--system-prompt-snapshot",
     "--permission-mode",
     "--model",
     "--effort",
@@ -172,6 +183,8 @@ pub fn launch(
     args.push(format!("mcp__{SERVER_NAME}").into());
     args.push("--append-system-prompt-file".into());
     args.push(files.instructions.clone().into_os_string());
+    args.push("--system-prompt-snapshot".into());
+    args.push(SYSTEM_PROMPT_SNAPSHOT.into());
     args.push("--permission-mode".into());
     args.push(FULL_AUTO_MODE.into());
     if let Some(model) = &cfg.model {
