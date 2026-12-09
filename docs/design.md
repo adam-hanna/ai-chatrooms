@@ -6,6 +6,8 @@ Many agents build M1 in parallel, each from one issue. Thus the code blocks belo
 
 The M1 issues are #56 to #76. Issue #27 has the wave plan with the files that each issue owns.
 
+M2 adds to this contract in `docs/design-m2.md`. That document lists each M2 change to a contract of this document in its section 13. Each other rule here stays valid for M2.
+
 Rules for a reader who builds from this document:
 
 - Where this document and the PRD differ, section 10 lists the difference, and the PRD is corrected in the same PR.
