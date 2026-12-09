@@ -273,8 +273,10 @@ pub enum Claim {
         lock: InstanceLock,
         focus: Option<FocusServer>,
     },
-    /// Another copy holds the lock. This copy asked it for the focus, and
-    /// must exit. `focused` is `true` when the other copy answered.
+    /// Another copy holds the lock. This copy asked it for the focus.
+    /// `focused` is `true` when the other copy answered: then this copy
+    /// exits. When it is `false`, this copy shows a failed status and opens
+    /// nothing.
     Second { focused: bool },
 }
 
@@ -307,7 +309,7 @@ pub async fn claim(
             tracing::info!("another copy of the app uses this data directory; it gets the focus");
             let focused = ask_focus(data_dir).await;
             if !focused {
-                tracing::info!("the other copy did not answer; this copy exits");
+                tracing::info!("the other copy did not answer; this copy shows a failed status");
             }
             Ok(Claim::Second { focused })
         }

@@ -68,6 +68,11 @@ describe("home directories", () => {
     );
     expect(shortenHomePaths("at /home/linuxbrew.")).toBe("at /home/linuxbrew.");
     expect(shortenHomePaths("/home/linuxbrewer/x")).toBe("~/x");
+    // macOS keeps the home of a deleted account in /Users/Deleted Users
+    // (issue #179). An account with the name `Deleted` is a home.
+    expect(shortenHomePaths("/Users/Deleted Users/x")).toBe("/Users/Deleted Users/x");
+    expect(shortenHomePaths("at /Users/Deleted Users.")).toBe("at /Users/Deleted Users.");
+    expect(shortenHomePaths("/Users/Deleted/x")).toBe("~/x");
     expect(shortenHomePaths("C:\\Users\\Public\\tool.exe")).toBe("C:\\Users\\Public\\tool.exe");
     expect(shortenHomePaths("C:\\Users\\Default\\x")).toBe("C:\\Users\\Default\\x");
     expect(shortenHomePaths("C:\\Users\\Default User\\x")).toBe("C:\\Users\\Default User\\x");
@@ -112,6 +117,7 @@ describe("home directories", () => {
       "/Users/Shared/cli",
       "/Users/Shared-zed/cli",
       "/Users/Shared.zed/cli",
+      "/Users/Deleted Users/cli",
       "/home/someone/bin/cli",
       "C:\\Users\\someone\\bin\\cli.exe",
       "/Volumes/Macintosh HD/Users/someone/cli",

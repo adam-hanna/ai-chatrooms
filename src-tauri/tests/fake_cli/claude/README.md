@@ -10,7 +10,7 @@ At each start in the stream mode, the script checks its own arguments and enviro
 - `-p`, `--strict-mcp-config`, `--verbose`, `--input-format stream-json` or `--output-format stream-json` is missing.
 - The permission mode is `plan`.
 - `ENABLE_TOOL_SEARCH` is not `false`.
-- A session process (`--session-id` or `--resume`) has no `--include-partial-messages`, no `--mcp-config`, no `--append-system-prompt-file`, a mode other than `bypassPermissions`, or `--allowedTools` other than `mcp__room`.
+- A session process (`--session-id` or `--resume`) has no `--include-partial-messages`, no `--mcp-config`, no `--append-system-prompt-file`, no `--system-prompt-snapshot off`, a mode other than `bypassPermissions`, or `--allowedTools` other than `mcp__room`.
 - No flag follows the value of `--mcp-config` or `--allowedTools` (both are variadic).
 - The MCP configuration file or the instruction file does not have the mode `-rw-------`, or its directory does not have the mode `drwx------`.
 - The member token of the bus URL (read from the MCP configuration file) is in an argument or in the environment.

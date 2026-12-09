@@ -89,7 +89,9 @@ pub struct StaleTurn {
 ///    result: `has_turn` is `false` in that window. If only stale turns
 ///    remain ([`ThreadParser::is_busy`] and not `has_turn`), do rule 3, then
 ///    wait for notifications until `is_busy` is `false`, with a time limit.
-///    At the limit, call [`ThreadParser::forget_stale_turns`] and continue. A
+///    At the limit, keep each stale turn that did not start as an orphan of
+///    the process (as in rule 6), call [`ThreadParser::forget_stale_turns`]
+///    and continue. A
 ///    `turn/start` result that names a stale or ended turn is `Err`: return
 ///    it as the error of `prompt`.
 /// 2. Recovery after an error. An `Err` of

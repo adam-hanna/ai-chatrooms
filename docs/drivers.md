@@ -59,7 +59,7 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | Bus tools | `--strict-mcp-config --mcp-config <file>`, file mode 0600. Check `mcp_servers` in `system/init` or `mcp_status`. (#4) | `config.mcp_servers.<name>` on `thread/start`: `{"url", "required": true}`. (#9) |
 | Bus tool allowance | `--allowedTools mcp__room` (#4) | `"default_tools_approval_mode": "approve"` in the bus entry (#9) |
 | MCP isolation | `--strict-mcp-config` on each start (#4) | `config/read {cwd}`, then `{"enabled": false}` for each server name and `"features.apps": false`, on each `thread/start` and `thread/resume`. Then check the started servers. (#9) |
-| Protocol card | `--append-system-prompt <text>` or `--append-system-prompt-file <file>` on each process start (#4, #6) | `developerInstructions` on `thread/start` and on each `thread/resume` (#9, #11) |
+| Protocol card | `--append-system-prompt <text>` or `--append-system-prompt-file <file>` on each process start, with `--system-prompt-snapshot off` (#4, #6, #196) | `developerInstructions` on `thread/start` and on each `thread/resume` (#9, #11) |
 | Permission requests | `--permission-prompt-tool stdio`: `can_use_tool` control request, answered with a control response. Fallback: `--permission-prompt-tool mcp__<server>__<tool>`. (#7) | `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`, answered with `{"decision":"accept"}` or `{"decision":"decline"}`. (#12) |
 | Context usage | Last `assistant` event: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `get_context_usage`: `totalTokens`, `maxTokens`. (#6) | `thread/tokenUsage/updated`: `tokenUsage.last.totalTokens`, `tokenUsage.modelContextWindow`. (#11) |
 | Subscription route | `account` in the `initialize` reply. `claude auth status --json`. (#32) | `account/read`. `codex login status`. (#32) |
@@ -102,6 +102,7 @@ Neither session stores these settings in full. A driver that leaves one out gets
 | `--mcp-config <file>` | A resume without it has no bus (#4) |
 | `--allowedTools mcp__room` | A rule lives in the process only (#4, #7) |
 | `--append-system-prompt <card>` | The card survives a compaction only if the process that compacts has it (#4, #6) |
+| `--system-prompt-snapshot off` | With the default `on`, a resume uses the system prompt of the first request and ignores a changed card (#4, #196) |
 | `--permission-mode <mode>` | A resume with no flag starts in `default` (#7) |
 | `--permission-prompt-tool stdio` | With no route, the CLI denies each action that needs a request (#7) |
 | `--model`, `--effort` | A live change holds for the process. A later process was not tested. (#5) |
@@ -193,7 +194,7 @@ Where two spikes disagree, the PRD uses the more careful version.
 | 6.2 Bus tools | `--mcp-config <json>` | Use `--strict-mcp-config --mcp-config <file>`, not inline JSON (owner decision: the URL holds the member token). The file is `{"mcpServers":{"room":{"type":"http","url":"http://127.0.0.1:<port>/mcp/<token>"}}}`, mode 0600. The two flags are necessary on each start, also on `--resume`. A server that fails to connect does not stop the process: the driver must check `mcp_servers` in `system/init` or the `mcp_status` control reply. (#4) |
 | 6.2 Bus tools, PRD 9 | The tools are `send`, `members`, `read_log`, ... | The agent sees each tool as `mcp__room__<tool>`. By default the CLI defers MCP tools: the agent calls the built-in `ToolSearch` before the first use of each tool. `ENABLE_TOOL_SEARCH=false` in the environment of the child removed this step. (#4) |
 | 6.2, last paragraph | "a headless session loads the project's hooks, `CLAUDE.md` and `.mcp.json` as an interactive session would" | With `--strict-mcp-config` (decided), no server of `.mcp.json`, of the user file, of a plugin or of claude.ai loads. Without the flag, `claude -p` starts each `.mcp.json` server with no approval, and lists the claude.ai connectors of the login. `CLAUDE.md`, skills and plugins still load with the flag. (#4) |
-| 6.2 Protocol card, 8.2 | `--append-system-prompt`. "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True with a condition. The CLI records the system prompt one time for each session and ignores a different text on `--resume`. The record ends at a compaction, and the next request makes a new record from the flags of its process. Thus the driver passes the same card on each start. To change the card of a live session, add `--system-prompt-snapshot off`, or send the change as a turn. `--append-system-prompt-file <file>` works also and has no argument size limit. (#4) |
+| 6.2 Protocol card, 8.2 | `--append-system-prompt`. "Where the driver can append to the system prompt, the card goes there instead and survives compaction." | True with a condition. The CLI records the system prompt one time for each session and ignores a different text on `--resume`. The record ends at a compaction, and the next request makes a new record from the flags of its process. Thus the driver passes the card on each start, with `--system-prompt-snapshot off`, so that a changed card on a resume replaces the first card (#196). Without `off`, a changed card has no effect until a compaction. `--append-system-prompt-file <file>` works also and has no argument size limit. (#4) |
 | 6.4 Permission presets | Ask: provider default. Edit in worktree: accept-edits mode. Full auto: bypass mode. | In `default`, `acceptEdits` and `dontAsk`, a bus tool call is refused unless a rule allows it. `--allowedTools mcp__room` allows all tools of the server. `bypassPermissions` needs no rule. In `plan` mode, each MCP tool call is refused, also with a rule: a member in plan mode cannot use the bus. (#4) |
 | 4, F3 (adopt a session) | "attaches the bus tools, and sends the protocol card as the session's next turn" | Works. A session that started with no MCP server got the `room` server at `--resume`, and the card as a turn was in effect in the next turn. (#4) |
 | 6.2 Interrupt | "SIGINT, or the SDK's interrupt control request." | Both stop the turn (10 of 10 runs each) and give a `result` with `terminal_reason` `aborted_tools` or `aborted_streaming`. They are not equal: after SIGINT the process exits with code 0, also the long-lived process. Only the control request `{"type":"control_request","request_id":"...","request":{"subtype":"interrupt"}}` keeps the process and the session for the next turn. (#5) |
@@ -961,10 +962,31 @@ Results:
 - **After compaction, the card stays only if the next start passes it again.** The record ends at a compaction. The first request after the compaction makes a new record from the flags of that process. In S4, that process had no card flag, so the new record held no card, and a later resume with a card flag could not put it back. After the second compaction, the process had the card flag, and the new record held the card.
 - The replies after the compaction do not prove the system prompt. The summary of the compaction is a user message, and it held the name `Zephyr-7`, although no turn of the conversation said it. Thus the agent said `Zephyr-7` also when the system prompt held no card, and also when it held card B. The `api-request-shape` lines are the evidence here.
 - **Rule for the driver: pass the same `--append-system-prompt` text on each start of a session.** It costs nothing while the record is in use, and it puts the card into the new record after a compaction. To change the card of a live session (for example, a new roster), start the next process with the new text and `--system-prompt-snapshot off`, or send the change as a turn. Not tested: what a later start with the default (`on`) does after one start with `off`.
+- **Decision (#196): the driver passes `--system-prompt-snapshot off` on each start and each resume.** The driver gives the full launch settings on each start (PRD 6.2), and the card of a resume can be different from the card of the first start (a new roster, room brief or member prompt). With the default `on`, the CLI ignores that change. The live check below confirms this on the driver path.
 - **`--append-system-prompt-file <file>` works.** The help text of `--bare` names it. The card is not a secret, but a file has no size limit from the arguments.
 - **Argument size.** `getconf ARG_MAX` is 1,048,576 on this machine. A start with a card of 100 kB and of 900 kB in `--append-system-prompt` worked (no turn was run). A card of 1.1 MB failed in the spawn: `Argument list too long (os error 7)`. The same 1.1 MB text in `--append-system-prompt-file` worked: `get_context_usage` reported a system prompt of about 444,000 tokens. The limit is for all arguments and the environment together. A protocol card with a brief is far below it, but the file form removes the limit.
 - **Long-lived process.** The spike tested the card flags with one process for each step. In a long-lived process, a compaction occurs in a process that has the flag. The spike did not test that case, and it did not test automatic compaction. #6 owns compaction.
 - `/compact` as a prompt works in headless mode. The stream has `system/status` (`"status":"compacting"`), then `system/status` (`"compact_result":"success"`), `system/init`, `system/compact_boundary` with `compact_metadata: {trigger: "manual", pre_tokens, post_tokens, cumulative_dropped_tokens, duration_ms}`, two `user` events, and a `result` with `num_turns: 0`. This is input for #6.
+
+#### Live check of `--system-prompt-snapshot` through the driver (#196)
+
+Claude Code 2.1.335, 2026-12-08, model `haiku`, effort `low`, subscription login. The launch path of the live tests (PR #193, `src-tauri/tests/live_common/`): a `git init` temporary directory, the real bus, `--append-system-prompt-file`, and no `--bare`. Four turns in total.
+
+`claude --help` of 2.1.335 shows the flag as `--system-prompt-snapshot <on|off>` (choices `"on"`, `"off"`). The default is `on`, "except under --bare outside cloud and background sessions".
+
+Card A and card B are `You are a test agent. Keep each reply short.` and the line `The unique word of your instructions is <word>.` Each check: start with card A, one turn ("Reply with the word ok."), shut down the driver. Then a new driver resumes the session with card B, and one turn asks for the unique word of the system prompt.
+
+| Mode (on the start and on the resume) | Card A word | Card B word | Reply after the resume |
+| --- | --- | --- | --- |
+| Default (no flag, thus `on`) | `albatross` | `quokka` | `albatross`: the CLI ignored card B |
+| `--system-prompt-snapshot off` | `pelican` | `wombat` | `wombat`: card B replaced card A |
+
+Results:
+
+- The finding of spike #4 is true on the driver path with `--append-system-prompt-file`: with the default, a resume keeps the card of the first request.
+- With `off` on each start, the card of the resume is in effect at once.
+- Not tested: the prompt cache. With `off`, the CLI builds the system prompt again for each request. When the parts of the system prompt do not change, the cache prefix stays the same, but the check did not measure `cache_read_input_tokens`.
+- A session that started with `on` (for example an adopted session, PRD 4, F3) and resumes with `off` also takes the new card: spike #4, session S1, row 4.
 
 #### An adopted session: the card as a turn
 
