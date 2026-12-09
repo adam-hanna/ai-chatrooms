@@ -184,16 +184,6 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn room_snapshot(&self, id: &RoomId) -> StoreResult<Option<RoomRows>> {
-        self.room_snapshot_around(id, std::future::ready(())).await
-    }
-
-    /// [`Self::room_snapshot`], which awaits `between` after the read of the
-    /// room and before the other reads. A test commits a write there.
-    async fn room_snapshot_around(
-        &self,
-        id: &RoomId,
-        between: impl std::future::Future<Output = ()>,
-    ) -> StoreResult<Option<RoomRows>> {
         let mut tx = self.reader.begin().await?;
         let Some(room) = sqlx::query(ROOM_BY_ID)
             .bind(id.as_str())
@@ -203,7 +193,7 @@ impl Store {
             return Ok(None);
         };
         let room = rows::room_from_row(&room)?;
-        between.await;
+        between_snapshot_reads().await;
         let members = sqlx::query(MEMBERS_OF_ROOM)
             .bind(id.as_str())
             .fetch_all(&mut *tx)
@@ -293,6 +283,47 @@ impl Store {
     }
 }
 
+/// [`Store::room_snapshot`] awaits it after the read of the room and before
+/// the other reads. Outside the tests it does nothing.
+#[cfg(not(test))]
+fn between_snapshot_reads() -> std::future::Ready<()> {
+    std::future::ready(())
+}
+
+/// The hook of a test: the first sender tells the test that the snapshot
+/// read the room, and the snapshot continues when the receiver gets a value.
+/// Only the task of the test sees it.
+#[cfg(test)]
+type SnapshotHook = std::sync::Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static BETWEEN_SNAPSHOT_READS: SnapshotHook;
+}
+
+/// In a test, waits at the hook of [`BETWEEN_SNAPSHOT_READS`] when the task
+/// has one. A test commits a write there.
+#[cfg(test)]
+async fn between_snapshot_reads() {
+    let hook = BETWEEN_SNAPSHOT_READS
+        .try_with(|hook| {
+            hook.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        })
+        .ok()
+        .flatten();
+    if let Some((reached, resume)) = hook {
+        let _ = reached.send(());
+        let _ = resume.await;
+    }
+}
+
 /// One row of [`PENDING_COUNTS`].
 fn pending_count_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<(MemberId, u32)> {
     Ok((
@@ -323,15 +354,24 @@ mod tests {
             .unwrap();
         send(&mut writer, &room, &h, &[&a]).await;
 
-        // A message commits after the read of the room and before the
-        // other reads. The snapshot is the state before it.
-        let snapshot = store
-            .room_snapshot_around(&room.id, async {
+        // A message and a new member status commit after the read of the
+        // room and before the other reads. The snapshot is the state before
+        // them, in each of its three parts.
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let hook: SnapshotHook = std::sync::Mutex::new(Some((reached_tx, resume_rx)));
+        let running = MemberStatus::new(MemberState::Running);
+        let (snapshot, ()) = tokio::join!(
+            BETWEEN_SNAPSHOT_READS.scope(hook, store.room_snapshot(&room.id)),
+            async {
+                reached_rx.await.unwrap();
                 send(&mut writer, &room, &h, &[&a]).await;
-            })
-            .await
-            .unwrap()
-            .unwrap();
+                writer.set_member_status(&a.id, &running).await.unwrap();
+                resume_tx.send(()).unwrap();
+            }
+        );
+        let snapshot = snapshot.unwrap().unwrap();
+        assert_ne!(a.status, running);
         assert_eq!(snapshot.room.next_seq, 2);
         assert_eq!(snapshot.members, vec![h.clone(), a.clone()]);
         assert_eq!(snapshot.pending, vec![(a.id.clone(), 1)]);
@@ -344,6 +384,7 @@ mod tests {
         );
         assert_eq!(snapshot.room.next_seq, 3);
         assert_eq!(snapshot.members, store.members(&room.id).await.unwrap());
+        assert_eq!(snapshot.members[1].status, running);
         assert_eq!(
             snapshot.pending,
             store.pending_counts(&room.id).await.unwrap()

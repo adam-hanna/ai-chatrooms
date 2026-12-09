@@ -1236,7 +1236,9 @@ async fn no_bus_call_starts_after_the_drop_or_shutdown_returned() {
         let (mut driver, mut events) = driver_for(&provider, member()).await;
         driver.start(&cfg()).await.unwrap();
         driver.prompt(input("x")).await.unwrap();
-        for _ in 0..(round % 20) {
+        // 19 and 2 have no common factor, so each close runs after each
+        // count of events.
+        for _ in 0..(round % 19) {
             next(&mut events).await;
         }
         if round % 2 == 0 {
@@ -1268,6 +1270,74 @@ impl FakeBus for ExitingBus {
         self.control.exit(&member(), Some(3));
         Ok(json!({}))
     }
+}
+
+/// A bus that holds the driver and drops it in the first poll of its call,
+/// which the rule of `FakeBus` forbids. It records the panic text.
+#[derive(Default)]
+struct DroppingBus {
+    driver: Mutex<Option<Box<dyn AgentDriver>>>,
+    panic: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl FakeBus for DroppingBus {
+    async fn call(&self, _url: &BusUrl, _tool: &str, _args: serde_json::Value) -> ToolOutcome {
+        let driver = self.driver.lock().unwrap().take();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(driver)));
+        if let Err(payload) = result {
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_default();
+            *self.panic.lock().unwrap() = Some(text);
+        }
+        Ok(json!({}))
+    }
+}
+
+/// A bus that drops the driver in the first poll of its call gets a panic
+/// with a clear text, not a hang of the test thread.
+#[tokio::test]
+async fn a_bus_that_drops_the_driver_in_its_call_panics_with_a_clear_text() {
+    let (provider, control) = FakeProvider::new("fake");
+    control.default_script(turn(vec![FakeStep::Send {
+        to: vec!["reviewer".into()],
+        body: "b".into(),
+        kind: None,
+    }]));
+    let bus = Arc::new(DroppingBus::default());
+    control.bus(bus.clone());
+    let (mut driver, mut events) = driver_for(&provider, member()).await;
+    driver.start(&cfg()).await.unwrap();
+    driver.prompt(input("x")).await.unwrap();
+    *bus.driver.lock().unwrap() = Some(driver);
+    // The `ToolCall` comes before the bus call.
+    loop {
+        if let DriverEvent::ToolCall { .. } = next(&mut events).await {
+            break;
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let text = loop {
+        if let Some(text) = bus.panic.lock().unwrap().clone() {
+            break text;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no panic from the drop in the bus call"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(
+        text.contains("a FakeBus dropped or shut down the driver in the first poll"),
+        "{text}"
+    );
 }
 
 /// The first poll of a bus call runs under the start lock: a bus that calls
