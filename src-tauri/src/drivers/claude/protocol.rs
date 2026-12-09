@@ -144,8 +144,8 @@ pub enum Inbound {
     Result(TurnResult),
     ControlResponse(ControlResponse),
     ControlRequest(ControlRequest),
-    /// `rate_limit_event`. The driver keeps no value of it in M1.
-    RateLimitEvent,
+    /// `rate_limit_event`: the state of the rate limit of the account (#217).
+    RateLimitEvent(RateLimitInfo),
     CommandLifecycle(CommandLifecycle),
     /// A JSON object with a `type` that the parser does not know, or with no
     /// `type`. `kind` is the type name when it is a short plain name.
@@ -193,6 +193,26 @@ pub struct SystemInit {
     /// a `uuid` gets `command_lifecycle` lines (`docs/drivers.md`,
     /// "`capabilities`"). An absent or unreadable list is `false`.
     pub msg_lifecycle: bool,
+    /// The `uuid` of each user message that the turn of this init takes
+    /// (#204 P3-1). The init of a turn that the CLI started by itself has
+    /// none. An absent or unreadable list is empty.
+    pub user_message_uuids: Vec<String>,
+}
+
+/// `rate_limit_info` of a `rate_limit_event` line (#217; `docs/drivers.md`,
+/// "`rate_limit_event`"). The parse keeps no other field: the line holds no
+/// plan value, but its other fields are not needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitInfo {
+    /// `allowed`, `allowed_warning` or `rejected` (vendor documentation).
+    /// `None`: absent or unreadable. Then the line tells nothing.
+    pub status: Option<String>,
+    /// `resetsAt`: the reset time in unix seconds.
+    pub resets_at: Option<u64>,
+    /// `errorCode`, for example `credits_required`: a refusal that a wait
+    /// does not end (vendor documentation). `None` when absent or
+    /// unreadable.
+    pub error_code: Option<String>,
 }
 
 /// The capability of `system/init` that tells that a user message with a
@@ -350,6 +370,10 @@ pub struct TurnResult {
     /// The `uuid` of each user message that the turn took.
     pub user_message_uuids: Option<Vec<String>>,
     pub session_id: Option<String>,
+    /// `api_error_status`: the HTTP status of the API error that ended the
+    /// turn, for example 429 at a rate limit (#217). `None` when absent,
+    /// `null` or unreadable.
+    pub api_error_status: Option<u64>,
 }
 
 impl TurnResult {
@@ -716,6 +740,11 @@ const LINE: Keep = Keep::Object(&[
     ("result", KEPT_TEXT),
     ("usage", USAGE),
     ("user_message_uuids", Keep::List(&S)),
+    ("api_error_status", S),
+    (
+        "rate_limit_info",
+        Keep::Object(&[("status", S), ("resetsAt", S), ("errorCode", S)]),
+    ),
     (
         "response",
         Keep::Object(&[
@@ -1155,7 +1184,9 @@ fn read_map(
         "result" => parse_result(&map, problems).map(Inbound::Result),
         "control_response" => parse_control_response(map, problems).map(Inbound::ControlResponse),
         "control_request" => parse_control_request(&map).map(Inbound::ControlRequest),
-        "rate_limit_event" => Ok(Inbound::RateLimitEvent),
+        "rate_limit_event" => Ok(Inbound::RateLimitEvent(parse_rate_limit_event(
+            &map, problems,
+        ))),
         "command_lifecycle" => parse_command_lifecycle(&map).map(Inbound::CommandLifecycle),
         other => Ok(Inbound::Unknown {
             kind: Some(plain_name(other)),
@@ -1396,6 +1427,11 @@ fn parse_system(
                         .iter()
                         .any(|item| item.as_str() == Some(MSG_LIFECYCLE_CAPABILITY))
                 }),
+                // A second signal for the start of a turn only (#204 P3-1):
+                // an unreadable list is empty, and the `started` line stays
+                // the first signal.
+                user_message_uuids: soft(line.opt_str_list("user_message_uuids"), problems)
+                    .unwrap_or_default(),
             }))
         }
         // `status` is strict: `null` ends a compaction, so an unreadable value
@@ -1698,7 +1734,29 @@ fn parse_result(
         usage,
         user_message_uuids: soft(line.opt_str_list("user_message_uuids"), problems),
         session_id: soft(line.opt_str("session_id"), problems).map(str::to_owned),
+        api_error_status: soft(line.opt_u64("api_error_status"), problems),
     })
+}
+
+const RATE_LIMIT_EVENT: &str = "a `rate_limit_event` line";
+
+/// The fields of a `rate_limit_event` line. Each field degrades alone: a
+/// line that the parser cannot read tells nothing, and the `result` of the
+/// turn still judges the turn.
+fn parse_rate_limit_event(map: &Map<String, Value>, problems: &mut Problems) -> RateLimitInfo {
+    let line = Fields::new(map, RATE_LIMIT_EVENT);
+    let Some(info) = soft(line.opt_obj("rate_limit_info"), problems) else {
+        return RateLimitInfo {
+            status: None,
+            resets_at: None,
+            error_code: None,
+        };
+    };
+    RateLimitInfo {
+        status: soft(info.opt_str("status"), problems).map(str::to_owned),
+        resets_at: soft(info.opt_u64("resetsAt"), problems),
+        error_code: soft(info.opt_str("errorCode"), problems).map(str::to_owned),
+    }
 }
 
 fn parse_control_response(
@@ -2132,6 +2190,7 @@ mod tests {
                 // unreadable (#140): fail closed.
                 mcp_servers: None,
                 msg_lifecycle: false,
+                user_message_uuids: Vec::new(),
             }))
         );
         assert_eq!(problems.len(), 3, "{problems:?}");

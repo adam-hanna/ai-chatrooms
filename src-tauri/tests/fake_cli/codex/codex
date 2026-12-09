@@ -92,7 +92,11 @@
 # and in the JSON form, as a Codex log line can.
 #
 # The first word of the text of a turn selects what the turn does: plain
-# (each other word), tool, fail, login, hang, exit, badline, longline,
+# (each other word), tool, fail, login, usagelimit (a final `error` with
+# `codexErrorInfo` `usageLimitExceeded`, #217), ratelimit (an
+# `account/rateLimits/updated` with a full window that resets at
+# FAKE_CODEX_RESETS_AT, then a retry and the final error text of #206 with no
+# known `codexErrorInfo`, #217), hang, exit, badline, longline,
 # parseerr, request, flood (600 text deltas), runaway (many text deltas of
 # 1 KiB, then the turn runs until an interrupt), floodexit (the deltas of
 # runaway, then the fake exits with code 3), floodfail (the deltas of runaway,
@@ -600,6 +604,18 @@ turn_start() {
 		error_note "$thread" "$turn" true "Reconnecting... 1/5" '{"responseStreamDisconnected":{"httpStatusCode":401}}'
 		error_note "$thread" "$turn" false "unexpected status 401 Unauthorized" '{"httpConnectionFailed":{"httpStatusCode":401}}'
 		completed "$thread" "$turn" failed '{"message":"unexpected status 401 Unauthorized","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}},"additionalDetails":null}'
+		;;
+	usagelimit)
+		started "$thread" "$turn"
+		error_note "$thread" "$turn" false "You have hit your usage limit." '"usageLimitExceeded"'
+		completed "$thread" "$turn" failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded","additionalDetails":null}'
+		;;
+	ratelimit)
+		send "{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":null,\"primary\":{\"usedPercent\":100,\"windowDurationMins\":300,\"resetsAt\":${FAKE_CODEX_RESETS_AT:-4102444800}},\"secondary\":{\"usedPercent\":12,\"windowDurationMins\":10080,\"resetsAt\":4102999999},\"credits\":null,\"planType\":\"PLAN\",\"rateLimitReachedType\":\"primary\"}},\"emittedAtMs\":1}"
+		started "$thread" "$turn"
+		error_note "$thread" "$turn" true "Reconnecting... 1/5" '{"responseStreamDisconnected":{"httpStatusCode":429}}'
+		error_note "$thread" "$turn" false "exceeded retry limit, last status: 429 Too Many Requests" '"other"'
+		completed "$thread" "$turn" failed '{"message":"exceeded retry limit, last status: 429 Too Many Requests","codexErrorInfo":"other","additionalDetails":null}'
 		;;
 	hang)
 		started "$thread" "$turn"

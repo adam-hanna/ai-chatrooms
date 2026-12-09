@@ -74,10 +74,13 @@ pub async fn worktree_status_with(
     const COMMAND: &str = "worktree_status";
     tracing::debug!(command = COMMAND, member = %member_id, "command");
     let (plan, _) = plan_of(core, COMMAND, &member_id).await?;
-    git_of(core)?
+    let mut status = git_of(core)?
         .status(&plan)
         .await
-        .map_err(|error| worktree_error(COMMAND, error))
+        .map_err(|error| worktree_error(COMMAND, error))?;
+    // The plan does not know the member.
+    status.member_id = member_id;
+    Ok(status)
 }
 
 /// Removes the worktree of a removed member or of a member of a closed room.
