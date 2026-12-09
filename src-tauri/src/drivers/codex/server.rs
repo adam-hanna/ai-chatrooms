@@ -1198,6 +1198,10 @@ struct LateCodexTurn {
     guard_until: Option<Instant>,
     /// Until when its events are dropped: the life of a late record.
     drop_until: Instant,
+    /// A stale turn of a driver that left (`State::leave_member`), not the
+    /// turn of a late `turn/start`. It started, or it is an orphan, so a
+    /// failed `turn/interrupt` means that Codex ended it.
+    left_stale: bool,
 }
 
 /// The two lives of a late `turn/start`: the `TurnRunning` guard of its
@@ -1434,7 +1438,8 @@ struct State {
     /// The `turn/start` requests whose call ended before their result, by
     /// request ID. Each one stays at most the record life of `late`.
     late_turns: HashMap<u64, LateTurn>,
-    /// The late Codex turns, by thread, for the life of a late record.
+    /// The late Codex turns, by thread, for the life of a late record. The
+    /// stale turns of drivers that left are here too.
     late_codex: Vec<LateCodexTurn>,
     /// A guard of `start_turn` can have ended: a late result came, a late
     /// turn ended, or a parser forgot a stale turn. `start_turn` waits for
@@ -1537,7 +1542,30 @@ impl State {
             vendor,
             guard_until: (!ended).then(|| now + self.late.guard),
             drop_until: now + self.late.record,
+            left_stale: false,
         });
+    }
+
+    /// Keeps a stale turn of a driver that left as a late Codex turn of
+    /// `thread` (issue #181). A new driver that resumes the thread then
+    /// waits for its end, as for a late turn, and does not steer it (#10).
+    /// No driver gets its events. A known late turn stays as it is.
+    fn mark_left_stale(&mut self, thread: &SessionId, vendor: String) {
+        let known = self
+            .late_codex
+            .iter()
+            .any(|late| late.thread == *thread && late.vendor == vendor);
+        self.mark_late(thread, vendor.clone(), false);
+        if known {
+            return;
+        }
+        if let Some(late) = self
+            .late_codex
+            .iter_mut()
+            .find(|late| late.thread == *thread && late.vendor == vendor)
+        {
+            late.left_stale = true;
+        }
     }
 
     /// `true` when `vendor` is a late Codex turn of `thread`.
@@ -1680,7 +1708,8 @@ impl State {
     /// `turn/start` of the driver that holds the thread steered the turn (its
     /// result named it first). Then it is the turn of that `prompt`, and it
     /// runs on. A turn that the parser took as a turn that Codex started
-    /// alone gets its interrupt, and its end reaches the parser.
+    /// alone gets its interrupt, and its end reaches the parser. A stale turn
+    /// of the parser stays with the parser.
     fn late_result(&mut self, late: LateTurn, result: Result<Value, RpcError>) {
         self.guard_changed = true;
         let Some(vendor) = result_turn(&result) else {
@@ -1691,6 +1720,23 @@ impl State {
         }
         let holder = self.threads.get(&late.thread).copied();
         if let Some(member) = holder.and_then(|key| self.members.get_mut(&key)) {
+            // The late `turn/start` steered a stale turn of the parser (also
+            // the turn of the last `turn/start` result, ended by force). The
+            // parser keeps it, so that its end reaches the parser (issue
+            // #181). A stale turn that started gets `turn/interrupt` again:
+            // Codex runs it with the input. A stale turn that did not start
+            // gets it at its `turn/started` (rule 3 of `ThreadParser`).
+            if let Some(stale) = member
+                .parser
+                .stale_turns()
+                .into_iter()
+                .find(|turn| turn.vendor == vendor)
+            {
+                if stale.started {
+                    self.interrupts.push((late.thread, vendor));
+                }
+                return;
+            }
             // A later `turn/start` steered the turn, and its result named it.
             if member.last_vendor_turn.as_deref() == Some(vendor.as_str()) {
                 return;
@@ -1903,7 +1949,9 @@ impl State {
     /// Removes the member `key`, and does rule 6 of `ThreadParser` for its
     /// thread: the turns of the thread become stale turns, each one that
     /// started gets `turn/interrupt` now, and each one that did not start
-    /// waits as an orphan for its `turn/started`. The events of
+    /// waits as an orphan for its `turn/started`. Each stale turn is also
+    /// kept as a late turn of the thread, so that a new driver of the thread
+    /// waits for its end (`mark_left_stale`). The events of
     /// `fail_active_turn` go nowhere: the driver left. Returns the member.
     fn leave_member(&mut self, key: MemberKey) -> Option<Member> {
         let mut member = self.members.remove(&key)?;
@@ -1916,8 +1964,10 @@ impl State {
         self.interrupts.extend(interrupts);
         for turn in member.parser.stale_turns() {
             if !turn.started {
-                self.add_orphan(thread.clone(), turn.vendor);
+                self.add_orphan(thread.clone(), turn.vendor.clone());
             }
+            // The stale turns hold the thread until they end (issue #181).
+            self.mark_left_stale(&thread, turn.vendor);
         }
         Some(member)
     }
@@ -1925,8 +1975,19 @@ impl State {
     /// `turn/interrupt` of `vendor` failed (for example `no active turn to
     /// interrupt`). When it is a stale turn of the parser that holds the
     /// thread, the parser forgets it (rule 3 of `ThreadParser`), and a
-    /// `prompt` that waits for it wakes.
+    /// `prompt` that waits for it wakes. When it is a stale turn of a driver
+    /// that left, it holds the thread no longer.
     fn interrupt_failed(&mut self, thread: &SessionId, vendor: &str) {
+        // A stale turn of a driver that left: Codex ended it, and it holds
+        // the thread no longer.
+        if let Some(late) = self
+            .late_codex
+            .iter_mut()
+            .find(|late| late.left_stale && late.thread == *thread && late.vendor == vendor)
+            && late.guard_until.take().is_some()
+        {
+            self.guard_changed = true;
+        }
         let Some(member) = self
             .threads
             .get(thread)
@@ -2734,7 +2795,9 @@ impl AppServer {
     /// the wait. At `late_wait`, a late guard that still holds gives
     /// `TurnRunning`. Stale turns that still remain are forgotten, and the
     /// `turn/start` goes out: when Codex still runs such a turn, the result
-    /// names it, and `prompt` fails with that error.
+    /// names it, and `prompt` fails with that error. A forgotten stale turn
+    /// that did not start becomes an orphan: it gets `turn/interrupt` at its
+    /// `turn/started`.
     async fn claim_turn(&self, key: MemberKey) -> DriverResult<SessionId> {
         let mut changes = self.shared.guard_changes.subscribe();
         let mut exited = self.shared.exited.subscribe();
@@ -2769,7 +2832,20 @@ impl AppServer {
                 };
                 if stale && at_limit {
                     tracing::debug!("a stale Codex turn did not end in time; it is forgotten");
+                    // A stale turn that did not start can still start: it
+                    // waits as an orphan for its `turn/started`, and gets
+                    // `turn/interrupt` then (issue #181).
+                    let unstarted: Vec<String> = member
+                        .parser
+                        .stale_turns()
+                        .into_iter()
+                        .filter(|turn| !turn.started)
+                        .map(|turn| turn.vendor)
+                        .collect();
                     member.parser.forget_stale_turns();
+                    for vendor in unstarted {
+                        state.add_orphan(thread.clone(), vendor);
+                    }
                 } else if stale {
                     // Rule 3: in the normal case the interrupts went out at
                     // the forced end, and this finds none.
@@ -5118,6 +5194,187 @@ mod tests {
             assert!(interrupted(&mut lines).is_empty());
             assert!(shared.lock().orphans.is_empty());
         }
+    }
+
+    // Issue #181: follow-ups of the review of PR #177.
+
+    /// A turn of `prompt` on `t` with the Codex ID `vendor` that has its
+    /// result and no `turn/started`. A `turn/completed` that the parser
+    /// cannot read makes it a stale turn that did not start.
+    fn unstarted_stale(shared: &Arc<Shared>, key: MemberKey, vendor: &str) {
+        let (p, _, mut answer) = waiting_turn(shared, key);
+        turn_result(shared, p, vendor);
+        answer_turn(&mut answer);
+        note(
+            shared,
+            "turn/completed",
+            &json!({ "threadId": "t", "turn": {} }),
+        );
+        let stale = shared.lock().members[&key].parser.stale_turns();
+        assert_eq!(stale.len(), 1);
+        assert!(!stale[0].started);
+    }
+
+    /// P3-2 of the review of PR #177 (`knows_turn`): a stale turn that did
+    /// not start gets its `turn/started` while a late record of the thread
+    /// is open. It is a turn of the parser, not the late turn: its end
+    /// reaches the parser, and the late record still knows the late turn.
+    /// A later `turn/start` result names another turn, so only the stale
+    /// clause of `knows_turn` knows the stale turn. (`prompt` waits for the
+    /// stale turns; the test helpers do not.)
+    #[test]
+    fn a_stale_turn_that_starts_while_a_late_record_is_open_is_not_the_late_turn() {
+        let (shared, mut lines) = shared();
+        let (key, queue) = member_on_t(&shared);
+        unstarted_stale(&shared, key, "v1");
+        let _ = take(&queue);
+        let (p2, _, mut answer) = waiting_turn(&shared, key);
+        turn_result(&shared, p2, "v2");
+        let turn = answer_turn(&mut answer);
+        let (p3, _, _answer) = waiting_turn(&shared, key);
+        end_call(&shared, p3);
+        turn_started(&shared, "v1");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        turn_completed(&shared, "v1", "interrupted");
+        turn_started(&shared, "v2");
+        turn_completed(&shared, "v2", "completed");
+        assert!(!shared.lock().members[&key].parser.is_busy());
+        assert!(shared.lock().open_late(&SessionId::from("t")).is_some());
+        // The late turn starts: it gets its interrupt.
+        turn_started(&shared, "v3");
+        assert_eq!(interrupted(&mut lines), ["v3"]);
+        turn_completed(&shared, "v3", "interrupted");
+        assert!(!shared.lock().has_turn(key));
+        assert_eq!(
+            shape(&take(&queue)),
+            [format!("start {turn}"), format!("end {turn} Completed")]
+        );
+    }
+
+    /// P3-2 of the review of PR #177 (`late_result`): a late result that
+    /// names a stale turn of the parser (the late `turn/start` steered it,
+    /// #10). The turn stays with the parser: its end reaches the parser. A
+    /// turn that started gets `turn/interrupt` again at the result; a turn
+    /// that did not start gets it at its `turn/started`.
+    #[test]
+    fn a_late_result_that_names_a_stale_turn_leaves_it_with_the_parser() {
+        for started in [true, false] {
+            let (shared, mut lines) = shared();
+            let (key, queue) = member_on_t(&shared);
+            if started {
+                forced_end(&shared, key, "v1");
+            } else {
+                unstarted_stale(&shared, key, "v1");
+            }
+            let _ = interrupted(&mut lines);
+            let _ = take(&queue);
+            let (p2, _, _answer) = waiting_turn(&shared, key);
+            end_call(&shared, p2);
+            turn_result(&shared, p2, "v1");
+            if started {
+                assert_eq!(interrupted(&mut lines), ["v1"]);
+            } else {
+                assert!(interrupted(&mut lines).is_empty());
+                turn_started(&shared, "v1");
+                assert_eq!(interrupted(&mut lines), ["v1"]);
+            }
+            turn_completed(&shared, "v1", "interrupted");
+            let state = shared.lock();
+            assert!(!state.members[&key].parser.is_busy(), "started: {started}");
+            assert!(state.orphans.is_empty(), "started: {started}");
+            drop(state);
+            assert!(!shared.lock().has_turn(key), "started: {started}");
+            assert!(take(&queue).is_empty());
+        }
+    }
+
+    /// P3-4 (b) of the review of PR #177: at `late_wait`, a stale turn that
+    /// did not start is forgotten by the parser, and it becomes an orphan.
+    /// When it starts later, it gets `turn/interrupt`, and the turn of
+    /// `prompt` runs as usual.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_turn_that_did_not_start_becomes_an_orphan_at_late_wait() {
+        let (shared, mut lines) = shared_with(wait_options(Duration::from_secs(2)));
+        let (key, queue) = member_on_t(&shared);
+        unstarted_stale(&shared, key, "v1");
+        let _ = take(&queue);
+        let server = server_on(&shared);
+        let input = InputId::new_v7();
+        let call = server.start_turn(key, &input, json!({}), Duration::from_secs(30));
+        tokio::pin!(call);
+        let Some(id) = turn_start_sent(call.as_mut(), &mut lines, Duration::from_secs(5)).await
+        else {
+            panic!("no turn/start at late_wait");
+        };
+        assert_eq!(
+            shared.lock().orphans,
+            [(SessionId::from("t"), "v1".to_owned())]
+        );
+        turn_result(&shared, id, "v2");
+        let turn = match call.await {
+            Ok(Ok(turn)) => turn,
+            other => panic!("{other:?}"),
+        };
+        turn_started(&shared, "v1");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        assert!(shared.lock().orphans.is_empty());
+        turn_started(&shared, "v2");
+        turn_completed(&shared, "v1", "interrupted");
+        turn_completed(&shared, "v2", "completed");
+        assert_eq!(
+            shape(&take(&queue)),
+            [format!("start {turn}"), format!("end {turn} Completed")]
+        );
+    }
+
+    /// P3-4 (a) of the review of PR #177: the stale turns of a driver that
+    /// left hold its thread. A new driver that resumes the thread waits for
+    /// their end (no `turn/start` that steers them, #10), and gets none of
+    /// their events. Their end, or a failed `turn/interrupt`, frees the
+    /// thread.
+    #[test]
+    fn the_stale_turns_of_a_driver_that_left_hold_the_thread() {
+        for end in ["completed", "interrupt failed"] {
+            let (shared, mut lines) = shared();
+            let (old, _old_queue) = member_on_t(&shared);
+            forced_end(&shared, old, "v1");
+            let interrupt = next_request(&mut lines);
+            assert_eq!(interrupt["params"]["turnId"], "v1");
+            drop_member(&shared, old);
+            assert!(interrupted(&mut lines).is_empty(), "{end}");
+            let (new, queue) = member_on_t(&shared);
+            assert!(shared.lock().has_turn(new), "{end}");
+            turn_delta(&shared, "v1", "STALE");
+            if end == "completed" {
+                turn_completed(&shared, "v1", "interrupted");
+            } else {
+                line(
+                    &shared,
+                    &json!({ "id": interrupt["id"], "error": { "code": -32600, "message": "no active turn to interrupt" } }),
+                );
+            }
+            assert!(!shared.lock().has_turn(new), "{end}");
+            assert!(take(&queue).is_empty(), "{end}");
+        }
+    }
+
+    /// A failed `turn/interrupt` of a late turn (not a stale turn of a driver
+    /// that left) keeps the late guard: Codex refuses an interrupt before
+    /// `turn/started` (#10), and the late turn can still start.
+    #[test]
+    fn a_failed_interrupt_of_a_late_turn_keeps_the_guard() {
+        let (shared, mut lines) = shared();
+        let (key, _queue) = member_on_t(&shared);
+        let (p1, _, _answer) = waiting_turn(&shared, key);
+        end_call(&shared, p1);
+        turn_result(&shared, p1, "v1");
+        let interrupt = next_request(&mut lines);
+        assert_eq!(interrupt["params"]["turnId"], "v1");
+        line(
+            &shared,
+            &json!({ "id": interrupt["id"], "error": { "code": -32600, "message": "no active turn to interrupt" } }),
+        );
+        assert!(shared.lock().has_turn(key));
     }
 
     /// Review of PR #157, round 2, P3: a small copy of a `turn/completed` with
