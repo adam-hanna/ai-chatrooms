@@ -640,6 +640,20 @@ impl EventQueue {
         self.ready.notify_one();
     }
 
+    /// A mark after the items that wait now. The receiver gets its answer when
+    /// the forwarder passed each of them to the supervisor, or an error when
+    /// the queue ends first. `None` when the queue ended.
+    fn flush(&self) -> Option<oneshot::Receiver<()>> {
+        let mut queue = self.lock();
+        if queue.ended {
+            return None;
+        }
+        let (done, flushed) = oneshot::channel();
+        queue.items.push_back((Forward::Flush(done), 0));
+        self.after_push(&queue);
+        Some(flushed)
+    }
+
     /// Drops the events of a thread that did not open.
     fn discard_held(&self) {
         let mut queue = self.lock();
@@ -1053,6 +1067,19 @@ impl Member {
     /// steer it (#10). `State::has_turn` adds the late turns of the thread.
     fn has_turn(&self) -> bool {
         self.turn_requested || !self.early.is_empty() || self.parser.has_turn()
+    }
+
+    /// When the turn of the thread is a turn that Codex started alone: a mark
+    /// after its `TurnStarted` in the queue, so that `prompt` can return
+    /// `TurnRunning` only after the supervisor has that event (design 2.2,
+    /// issue #200). The supervisor then keeps the driver. Each other turn
+    /// gives `None`: the supervisor already knows a turn of its own prompt,
+    /// and a late or stale turn sends no event.
+    fn flush_turn_of_codex(&self) -> Option<oneshot::Receiver<()>> {
+        if self.turn_requested || !self.parser.active_turn_has_no_input() {
+            return None;
+        }
+        self.queue.flush()
     }
 
     /// A Codex turn that the driver knows: the active turn of the parser, the
@@ -2793,7 +2820,9 @@ impl AppServer {
     /// Checks that the driver `key` can start a turn, and marks its
     /// `turn/start` as sent. Returns the thread.
     ///
-    /// A turn of the driver itself gives `TurnRunning` at once. Two guards
+    /// A turn of the driver itself gives `TurnRunning` at once. For a turn
+    /// that Codex started alone, it comes after the forwarder passed the
+    /// `TurnStarted` of that turn to the supervisor (issue #200). Two guards
     /// make it wait, together at most `late_wait`: the late guard of the
     /// thread, and the stale turns of its parser (rule 1 of `ThreadParser`;
     /// their `turn/interrupt` went out at the forced end). The end of a late
@@ -2809,7 +2838,7 @@ impl AppServer {
         let mut changes = self.shared.guard_changes.subscribe();
         let mut exited = self.shared.exited.subscribe();
         let deadline = Instant::now() + self.shared.options.late_wait;
-        loop {
+        let flushed = loop {
             let guard_until = {
                 let mut state = self.shared.lock();
                 if state.exit.is_some() {
@@ -2825,7 +2854,10 @@ impl AppServer {
                     return Err(DriverError::NoSession);
                 }
                 if member.has_turn() {
-                    return Err(DriverError::TurnRunning);
+                    // A turn of the driver itself: `TurnRunning` at once,
+                    // after the `TurnStarted` of a turn that Codex started
+                    // alone (issue #200).
+                    break member.flush_turn_of_codex();
                 }
                 let stale = member.parser.is_busy();
                 let late = state.late_guard(&thread);
@@ -2876,6 +2908,25 @@ impl AppServer {
                 () = tokio::time::sleep_until(wake) => {}
                 _ = exited.wait_for(Option::is_some) => {}
             }
+        };
+        if let Some(flushed) = flushed {
+            self.wait_flush(flushed).await;
+        }
+        Err(DriverError::TurnRunning)
+    }
+
+    /// Waits until the supervisor has each event before the mark `flushed`,
+    /// at most the request limit. The loop of `claim_turn` waits at most
+    /// `late_wait` (a turn that Codex started alone can start while it waits
+    /// for a stale turn), and the flush at most `request_timeout`, so
+    /// `prompt` stays in its time budget (`late_wait + request_timeout`).
+    /// At the limit, `TurnRunning` goes out
+    /// with no `TurnStarted` before it, and the supervisor restarts the
+    /// member, as before issue #200.
+    async fn wait_flush(&self, flushed: oneshot::Receiver<()>) {
+        let limit = self.shared.options.request_timeout;
+        if tokio::time::timeout(limit, flushed).await.is_err() {
+            tracing::debug!("the events of a Codex turn did not reach the supervisor in time");
         }
     }
 
@@ -3450,6 +3501,50 @@ mod tests {
         queue.discard_held();
         assert!(queue.lock().items.is_empty());
         queue.end(true);
+        forwarder.await.unwrap();
+    }
+
+    /// Issue #200, review of PR #202 (P2-1): the mark of `flush` goes after
+    /// each item that waits. With the `TurnStarted` still in the queue behind
+    /// other events, and a channel of one event, the mark gets its answer
+    /// only after the receiver has the `TurnStarted`.
+    #[tokio::test]
+    async fn the_flush_mark_is_answered_only_after_each_earlier_event() {
+        let queue = queue(100_000, 64);
+        let tasks = TaskCounter::default();
+        let (events, mut receiver) = mpsc::channel(1);
+        let started = DriverEvent::TurnStarted {
+            turn_id: TurnId::from("alone"),
+        };
+        let earlier = [delta("a"), usage(1), delta("b")];
+        for event in &earlier {
+            queue.push(event.clone());
+        }
+        queue.push(started.clone());
+        // The mark goes in before the forwarder runs: each event still
+        // waits in the queue.
+        let mut flushed = queue.flush().expect("the queue did not end");
+        let forwarder = tasks.spawn(forward(Arc::clone(&queue), events));
+        // The channel holds one event, so the `TurnStarted` is not in it
+        // before the receiver has each earlier event.
+        for event in &earlier {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                matches!(flushed.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                "the mark got its answer while the TurnStarted waited, before {event:?}"
+            );
+            assert_eq!(receiver.recv().await.as_ref(), Some(event));
+        }
+        assert_eq!(receiver.recv().await, Some(started));
+        tokio::time::timeout(Duration::from_secs(5), flushed)
+            .await
+            .expect("no answer of the mark")
+            .expect("the mark was dropped");
+        // A queue that ended gives no mark.
+        queue.end(true);
+        assert!(queue.flush().is_none());
         forwarder.await.unwrap();
     }
 
