@@ -114,6 +114,7 @@ Neither session stores these settings in full. A driver that leaves one out gets
 | `config.mcp_servers.<name>.enabled: false` for each name of `config/read`, and `"features.apps": false` | A resume with no `config` loads the servers of the user and `codex_apps` (#9) |
 | `developerInstructions` | After a compaction, Codex writes the card again only if the process got it (#9) |
 | `approvalPolicy` and `sandbox` | After a plain resume, the approval policy is the last value and the sandbox is the value of `thread/start` (#12) |
+| `config.projects."<cwd>".trust_level: "trusted"` | Without it, `thread/start` on Full auto writes a trust entry to the user's `config.toml` (#194) |
 | `model`, and the effort (`config.model_reasoning_effort`, or `effort` on the next `turn/start`) | The thread keeps the last values, also bad values (#10) |
 | The "Always allow" rules that the app keeps | `acceptForSession` is gone after a resume on a new process (#12) |
 
@@ -1591,6 +1592,7 @@ Both models can do the permission round trip. The MCP route is the only one that
 | #10 | Turn control: interrupt, steer, model and effort | Pass on `codex app-server`. `turn/interrupt` stopped the turn in 11 of 11 runs with an active turn. `turn/steer` works. Model and effort change on `turn/start`. See "Turn control (#10)". Cautions: a command that the agent started stays alive after an interrupt, an interrupt before `turn/started` fails, and the stream does not report the model or the effort of a turn. | codex-cli 0.158.0 | 2026-12-03 |
 | #11 | Context: compaction, context usage | Pass on `codex app-server`, with one limit. `thread/compact/start` works and the context becomes smaller. It accepts no keep-instructions. The usage notification is `thread/tokenUsage/updated`. A compaction that Codex starts shows as a `contextCompaction` item in a normal turn. On `codex exec`, the stream shows no compaction and no context size. See "Context: compaction and context usage (#11)". Not tested: the default threshold of automatic compaction, a large thread. | codex-cli 0.158.0 | 2026-12-03 |
 | #12 | Permissions: approval round trip, presets | Pass on `codex app-server`: allow, deny and a wait of 310 s work on the subscription login. `codex exec` has no approval round trip. The sandbox of a thread persists across `thread/resume` and `codex exec resume`. The "Edit in worktree" preset does not fit in full. See "Permissions (#12)". | codex-cli 0.158.0 | 2026-12-03 |
+| #194 | Project trust write on Full auto | Fixed. `thread/start` with a sandbox that can write the working directory writes a trust entry to the user's `~/.codex/config.toml` when no layer gives the directory a trust level. A trust level for the working directory in the thread `config` stops the write. Full auto stays the same: no request, no sandbox. See "Project trust (#194)". | codex-cli 0.158.0 | 2026-12-08 |
 
 ### Capabilities (PRD 6.1)
 
@@ -2837,7 +2839,7 @@ Each candidate on `codex exec` (same marker test):
 
 - This confirms the vibe-code notes for 0.158.0: `-c 'mcp_servers={}'` merges, and `-c mcp_servers.<name>.enabled=false` disables one server.
 - `--ignore-user-config` also stops the server of the project. The reason: the trust of a project is in the user's `config.toml`, and with the flag the project is not trusted. A trust entry in another layer (for example `/etc/codex/config.toml`) is not tested.
-- `-c 'projects."<path>".trust_level="trusted"'` when the process starts did not trust the project (tested by hand, not a step of the spike binary). The same key in the `config` of `thread/start` did.
+- `-c 'projects."<path>".trust_level="trusted"'` when the process starts did not trust the project (tested by hand, not a step of the spike binary). The same key in the `config` of `thread/start` did. It also stops the trust write of #194 (see "Project trust (#194)").
 
 How to get the names with no server start:
 
@@ -2947,7 +2949,7 @@ Compaction on this stream: `thread/compact/start` returned `{}`. Then `turn/star
 #### Not tested
 
 - A marker server at the user level together with a real model turn (see "Limits of this proof").
-- A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test.
+- (Tested later by #194: two real turns in threads whose trust came from the thread `config` completed, one of them in a project with `.codex/config.toml`. The probable cause above is thus the invalid marker entry.) A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test.
 - `codex_apps` on `codex exec` (no startup event on that stream).
 - MCP servers of plugins, the system and managed configuration layers.
 - `bearer_token_env_var`, `http_headers`, `env_http_headers`, `http_headers_helper`, and OAuth for an HTTP server.
@@ -2959,6 +2961,41 @@ Compaction on this stream: `thread/compact/start` returned `{}`. Then `turn/star
 - `thread/fork`, `model_instructions_file`, a card that is larger than a few sentences.
 - More than two threads on one process.
 - CLI 0.163.0, which vibe-code tested, is newer than the installed 0.158.0.
+
+### Project trust (#194)
+
+The live tests of #76 (PR #193) found that a Codex member on Full auto in a new git directory changed the user's `~/.codex/config.toml`: `thread/start` made the file 119 bytes larger. The size fits one `[projects."<dir>"] trust_level = "trusted"` entry. This breaks PRD 4, F6 and PRD 12: the app never writes to the settings files of a CLI.
+
+**The cause, from the source of 0.158.0** (`codex-rs/app-server/src/request_processors/thread_processor.rs`, `thread_start_task`). Codex calls `set_project_trust_level(codex_home, <git root or cwd>, Trusted)` when all of these are true:
+
+1. The request has `cwd`.
+2. No configuration layer gives a trust level to the working directory or to its git root (`config.active_project.trust_level` is none).
+3. The configuration is not "projectless".
+4. The effective permissions can write the working directory: `danger-full-access`, or a sandbox that can write the working directory (`workspace-write`). `read-only` cannot. This is why the earlier spikes with `read-only` saw no write.
+
+Only `thread/start` has this code. `thread/resume` does not. No configuration key or flag turns the write off. The thread `config` is a configuration layer, so a trust level in it makes condition 2 false.
+
+**The fix.** The driver sends `"projects": {"<cwd>": {"trust_level": "trusted"}}` in the thread `config` of each `thread/start` and each `thread/resume`. The key is the working directory as one map key, never a dotted path. Codex looks up the working directory first (its canonical and its original spelling), then the git root, so the original path is sufficient.
+
+**Live test** (2026-12-08, codex-cli 0.158.0, ChatGPT login, model `gpt-5.6-luna`, effort low, new `git init` directories outside the repository). Each run recorded the size and the modification time of `~/.codex/config.toml` before and after. No run read the file.
+
+| Run | Sent | `config.toml` | Result |
+| --- | --- | --- | --- |
+| 1 | `thread/start` with `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, and the trust in `config`. No turn. | Same size and time | The result reported `never` and `{"type":"dangerFullAccess"}`. |
+| 2 | The same, then one turn: "touch a file outside the working directory". | Same size and time | `turn/completed` with `completed`. The file outside the working directory exists. No approval request. |
+| 3 | `thread/resume` of run 2 on a new process, with the same settings. No turn. | Same size and time | `never` and `dangerFullAccess`. |
+| 4 | As run 2, in a project with `.codex/config.toml` (`model_reasoning_effort = "low"`). | Same size and time | `completed`, the file outside exists, no request, no `error` notification. |
+| 5 | The driver with this fix: `codex_1_start_on_an_empty_directory` (no turn) and `codex_2_one_turn_sends_to_the_bus` (one turn) of `live_codex` (PR #193). | Same size and time | Both passed. The turn called the bus tool `send` and ended `Completed`. |
+
+The control (no trust in `config`) was not run again, because it writes to the user's file. The live test of #76 is that control.
+
+**Changes of behaviour.**
+
+- The working directory is trusted only in the thread. Codex loads the project layers (`.codex/config.toml`, hooks, rules) as before the fix.
+- A trust level of the user for the same working directory has a lower priority than the thread `config`. A user who marked the working directory `untrusted` gets a trusted thread. Before the fix, such a directory stayed untrusted. A trust level for the git root only is not used, because the working directory entry comes first.
+- Not tested: a working directory that is a subdirectory of the git root. The lookup code says that the working directory entry is found first.
+- Not tested: CLI versions other than 0.158.0. The source on `main` of 2026-12-08 has the same code.
+- M3 must decide the trust for the other presets. Edit in worktree (`workspace-write`) also causes the write. Ask (`read-only`) does not. The driver now sends the trust for each preset; M1 maps only Full auto.
 
 ## Gemini CLI (ACP)
 

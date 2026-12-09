@@ -1342,6 +1342,7 @@ This is from `docs/drivers.md`, "One tested answer for each row of PRD 6.2". The
 | Where the URL goes | A file `{"mcpServers":{"room":{"type":"http","url":"<bus URL>"}}}` in `scratch_dir`, mode 0600, removed when the process exits. `--mcp-config <file>`. | `config.mcp_servers.room` on `thread/start` and `thread/resume`: `{"url": "<bus URL>", "required": true, "default_tools_approval_mode": "approve"}`. On stdin only. |
 | Only the bus | `--strict-mcp-config` | `config/read {cwd}`, then `{"enabled": false}` for each server name, and `"features.apps": false` |
 | No request for a bus tool | `--allowedTools mcp__room` | `default_tools_approval_mode` above |
+| No write to the settings of the CLI | No known write | `config.projects.<cwd>.trust_level: "trusted"`. Without it, `thread/start` on Full auto writes a trust entry to the user's `~/.codex/config.toml` (`docs/drivers.md`, "Project trust (#194)"). |
 | Check before `SessionReady` | The `mcp_status` control reply: `room` is connected and is the only server | The started servers: only `room` |
 | Other | `ENABLE_TOOL_SEARCH=false` in `extra_env`. A different flag follows each variadic flag. | Remove the token from each error text about the bus server. |
 
