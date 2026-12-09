@@ -113,6 +113,12 @@ pub mod method {
 /// The notification that Codex sends when it unloaded a thread (#205).
 pub const THREAD_CLOSED: &str = "thread/closed";
 
+/// The notification of the account with the usage of each rate-limit window
+/// (#8). It has no thread ID. Its params hold `planType`: never log them
+/// (`docs/drivers.md`, "Never log"). The server keeps only the reset time of
+/// a full window ([`super::parser::rate_limit_reset`], #217).
+pub const ACCOUNT_RATE_LIMITS_UPDATED: &str = "account/rateLimits/updated";
+
 /// The notification that tells the state of each MCP server that a thread
 /// starts (#9). Read it with [`mcp_startup`].
 pub const MCP_STARTUP_STATUS_UPDATED: &str = "mcpServer/startupStatus/updated";
@@ -495,7 +501,22 @@ const PARAMS: Keep = Keep::Object(
         ("name", TEXT),
         ("status", TEXT),
         ("failureReason", TEXT),
+        // `account/rateLimits/updated` (#217): only the members that
+        // `parser::rate_limit_reset` reads. Never `planType`.
+        (
+            "rateLimits",
+            Keep::Object(
+                Text::Empty,
+                &[("primary", RATE_WINDOW), ("secondary", RATE_WINDOW)],
+            ),
+        ),
     ],
+);
+
+/// One window of `rateLimits` (#217).
+const RATE_WINDOW: Keep = Keep::Object(
+    Text::Empty,
+    &[("usedPercent", NUMBER), ("resetsAt", NUMBER)],
 );
 
 /// The `result` of a response: the members that the result readers of this
@@ -3270,6 +3291,11 @@ mod tests {
             Ok(Incoming::Notification { method, params }) => {
                 out.push(format!("notification {method}"));
                 out.extend(param_readings(params));
+                // `server.rs`, the reset time of `account/rateLimits/updated`.
+                out.push(format!(
+                    "{:?}",
+                    crate::drivers::codex::parser::rate_limit_reset(params)
+                ));
                 let turn = params
                     .get("turnId")
                     .or_else(|| params.get("turn").and_then(|turn| turn.get("id")))
@@ -3899,6 +3925,10 @@ mod tests {
                 "error": { "message": "retry", "codexErrorInfo":
                     { "httpConnectionFailed": { "httpStatusCode": 401 } } },
                 "willRetry": true } }),
+            json!({ "method": ACCOUNT_RATE_LIMITS_UPDATED, "params": { "rateLimits": {
+                "primary": { "usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1_800_000_000 },
+                "secondary": { "usedPercent": 100.0, "resetsAt": 1_800_500_000 },
+                "planType": "PLAN" } } }),
             json!({ "method": MCP_STARTUP_STATUS_UPDATED,
                 "params": { "threadId": "t", "name": "room", "status": "failed", "error": "e1" } }),
             json!({ "method": MCP_STARTUP_STATUS_UPDATED, "params": { "threadId": "t",
@@ -3966,6 +3996,24 @@ mod tests {
             Keep::List(item) => schema_paths(*item, &format!("{at}[]"), out),
             Keep::Scalar(_) | Keep::Map(_) | Keep::Whole | Keep::Skip => {}
         }
+    }
+
+    /// #217: the parse keeps the reset fields of `account/rateLimits/updated`
+    /// and never `planType` ("Never log" in `docs/drivers.md`).
+    #[test]
+    fn the_rate_limit_notification_keeps_no_plan() {
+        let line = json!({ "method": ACCOUNT_RATE_LIMITS_UPDATED, "params": { "rateLimits": {
+            "limitId": "codex", "planType": "PLAN",
+            "primary": { "usedPercent": 100, "resetsAt": 1_800_000_000 } } } })
+        .to_string();
+        let Ok(Incoming::Notification { params, .. }) = parse_line(&line) else {
+            panic!("not a notification");
+        };
+        assert!(!params.to_string().contains("PLAN"), "{params}");
+        assert_eq!(
+            crate::drivers::codex::parser::rate_limit_reset(&params),
+            Some(1_800_000_000_000)
+        );
     }
 
     #[test]
