@@ -3850,5 +3850,20 @@ async fn a_prompt_during_a_turn_of_the_cli_returns_its_input_with_no_restart() {
         h.calls(a)
     );
     assert_eq!(h.factory.violations(), Vec::<String>::new());
+    // Review round 1 of PR #199, P3-1: the row of the turn of the CLI has
+    // the trigger `cli` and no prompt text, also though it began as the turn
+    // of the refused prompt.
+    let turns = h.store.supervisor().turns_of(a).await.unwrap();
+    assert_eq!(
+        turns
+            .iter()
+            .map(|row| (row.trigger, row.input.is_empty()))
+            .collect::<Vec<_>>(),
+        [
+            (TurnTrigger::Start, false),
+            (TurnTrigger::Cli, true),
+            (TurnTrigger::Delivery, false),
+        ]
+    );
     h.finish().await;
 }

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 16d99c04966818bd111adffbdb2c200fbafeb3ef74668e26f61f5a1c1a047cae # shrinks to case = Case { agents: 2, ops: [AgentSend { from: 0, to: [Agent { index: 1, at: false }], kind: Default, reply_to: None, large: None }, Claim { agent: 1 }, Finish { agent: 1, outcome: Done, picks: [0], stale: false }, AgentSend { from: 1, to: [], kind: Default, reply_to: None, large: None }] }

@@ -582,7 +582,7 @@ Every message is stored once in its room's log and is visible to every member. R
 | `kind` | enum | `message`, `task`, `result`, `question`, `fyi`, `system`. |
 | `body` | markdown text | Capped at 32 KB. Larger content goes in a file and the message names the path. |
 | `reply_to` | seq, optional | The message this answers. |
-| `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. A message from an agent in a turn with no input message, such as its first turn, gets 1. |
+| `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. A message from an agent in a turn with no input message gets the depth of the last turn of that agent that had input messages (its highest input depth, plus one), or 1 when the agent had no such turn, such as in its first turn. A turn that the CLI starts by itself is a turn with no input message, so a background task does not reset the depth. |
 | `urgent` | boolean | Human only. Requests steering into a running turn. |
 
 ### 7.2 Routing rules

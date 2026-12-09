@@ -147,6 +147,10 @@ struct Turn {
     seqs: Vec<Seq>,
     /// The driver sent `Error { kind: OutputLost }` for this turn.
     output_lost: bool,
+    /// A turn that the CLI started by itself ended while the `prompt` call
+    /// of this input was pending (issue #195). At `TurnRunning` the input
+    /// returns with no attempt and no restart.
+    cli_ended: bool,
 }
 
 /// The state of one member actor.
@@ -377,6 +381,10 @@ pub enum Effect {
         turn: TurnId,
         stop: StopReason,
     },
+    /// The turn began as the turn of a prompt, but it is a turn that the CLI
+    /// started by itself (issue #195): set its trigger to `cli` and clear its
+    /// input text. The agent never got that prompt in this turn.
+    MarkCliTurn(TurnId),
     Transcript(TranscriptItem),
     /// `shutdown` of the driver with its limit, revoke its bus URL, drop it.
     /// With no driver (a failed `create`) it does nothing.
@@ -727,6 +735,10 @@ impl fmt::Debug for Effect {
                 .field("turn", &SafeId(turn.as_str()))
                 .field("stop", stop)
                 .finish(),
+            Effect::MarkCliTurn(turn) => f
+                .debug_tuple("MarkCliTurn")
+                .field(&SafeId(turn.as_str()))
+                .finish(),
             Effect::Transcript(item) => f.debug_tuple("Transcript").field(item).finish(),
             Effect::DropDriver => f.write_str("DropDriver"),
             Effect::EndSession => f.write_str("EndSession"),
@@ -836,6 +848,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SetStatus(_) => "SetStatus",
         Effect::OpenSession { .. } => "OpenSession",
         Effect::BeginTurn { .. } => "BeginTurn",
+        Effect::MarkCliTurn(_) => "MarkCliTurn",
         Effect::EndTurn { .. } => "EndTurn",
         Effect::Transcript(_) => "Transcript",
         Effect::DropDriver => "DropDriver",
@@ -1117,6 +1130,7 @@ impl Machine {
                     early_end: None,
                     seqs: Vec::new(),
                     output_lost: false,
+                    cli_ended: false,
                 });
                 self.call = Some(Call::Prompt(input.clone()));
                 out.push(Effect::PromptFirstTurn(input));
@@ -1214,6 +1228,7 @@ impl Machine {
                 early_end: None,
                 seqs,
                 output_lost: false,
+                cli_ended: false,
             });
             self.call = Some(Call::Prompt(input.clone()));
             self.set_status(out);
@@ -1250,26 +1265,46 @@ impl Machine {
         let exit = self.exit_seen.take();
         let turn_open = self.turn.as_ref().is_some_and(|turn| turn.input == input);
         // Issue #195: `TurnRunning` tells that no `TurnStarted` went out for
-        // this input (design 2.2). A turn that began during the call is thus a
-        // turn that the CLI started by itself, not the turn of this input.
+        // this input (design 2.2). A turn that began or ended during the call
+        // is thus a turn that the CLI started by itself, not the turn of this
+        // input. The input returns with no attempt, and the driver stays.
         if matches!(result, Err(DriverError::TurnRunning))
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn_open && turn.begun && !turn.first)
+            && let Some(turn) = self.turn.as_ref().filter(|turn| turn_open && !turn.first)
         {
-            self.adopt_cli_turn(out);
-            if let Some(code) = exit {
-                self.on_exit(code, out);
+            if turn.begun {
+                self.adopt_cli_turn(out);
+                if let Some(code) = exit {
+                    self.on_exit(code, out);
+                }
+                return;
             }
-            return;
+            if turn.cli_ended {
+                if let Some(code) = exit {
+                    // The turn did not begin: no attempt counts.
+                    self.on_exit(code, out);
+                } else {
+                    self.return_refused_input(out);
+                }
+                return;
+            }
         }
         match result {
             Ok(turn_id) => {
                 let mut early_end = None;
+                let mut cli = None;
                 if let Some(turn) = self.turn.as_mut().filter(|_| turn_open) {
                     match &turn.id {
                         None => turn.id = Some(turn_id.clone()),
+                        Some(known) if *known != turn_id && turn.begun && !turn.first => {
+                            // Issue #195: the turn that began during the call
+                            // is not the turn of this input. It is a turn that
+                            // the CLI started by itself, and it still runs.
+                            // The turn of the input begins at its own
+                            // `TurnStarted`.
+                            cli = Some(known.clone());
+                            turn.id = Some(turn_id.clone());
+                            turn.begun = false;
+                        }
                         Some(known) if *known != turn_id => {
                             let text = format!(
                                 "prompt returned the turn {}, but the turn {} started",
@@ -1281,6 +1316,18 @@ impl Machine {
                         Some(_) => {}
                     }
                     early_end = turn.early_end.take();
+                }
+                if let Some(known) = cli {
+                    Self::log(
+                        out,
+                        format!(
+                            "prompt returned the turn {}: the turn {} is a turn that the CLI started",
+                            SafeId(turn_id.as_str()),
+                            SafeId(known.as_str())
+                        ),
+                    );
+                    out.push(Effect::MarkCliTurn(known.clone()));
+                    self.cli_turn = Some(known);
                 }
                 // `on_turn_completed` ends the turn only when the ID is the
                 // ID of the turn; another ID is a stray and is ignored.
@@ -1426,6 +1473,9 @@ impl Machine {
                 SafeId(turn.input.as_str())
             ),
         );
+        if let Some(id) = &turn.id {
+            out.push(Effect::MarkCliTurn(id.clone()));
+        }
         self.cli_turn = turn.id;
         out.push(Effect::FinishInputs {
             inputs: vec![turn.input],
@@ -1434,6 +1484,62 @@ impl Machine {
                 count_attempt: false,
             },
         });
+    }
+
+    /// Issue #195: `prompt` returned `TurnRunning`, and the turn of the CLI
+    /// that made the driver refuse the input ended during the call. The input
+    /// never reached the agent: it returns with no attempt counted. The
+    /// driver stays, and the member is `idle` again.
+    fn return_refused_input(&mut self, out: &mut Vec<Effect>) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        Self::log(
+            out,
+            format!(
+                "prompt returned TurnRunning after a turn that the CLI started; the input {} returns",
+                SafeId(turn.input.as_str())
+            ),
+        );
+        out.push(Effect::FinishInputs {
+            inputs: vec![turn.input],
+            turn: None,
+            outcome: InputOutcome::Retry {
+                count_attempt: false,
+            },
+        });
+        if self.cli_turn.is_none() && self.state == MemberState::Running {
+            self.become_idle(out);
+        }
+    }
+
+    /// Issue #195: the `TurnCompleted` of the turn that began while the
+    /// `prompt` call of its input was pending does not list that input. The
+    /// turn was a turn that the CLI started by itself: it ends with no
+    /// finish of the input, and it is no progress. The input waits for the
+    /// result of its call and for its own `TurnStarted`.
+    fn end_tentative_turn(&mut self, turn_id: TurnId, stop: StopReason, out: &mut Vec<Effect>) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        Self::log(
+            out,
+            format!(
+                "the turn {} ended with no input {} while its prompt was pending: \
+                 a turn that the CLI started",
+                SafeId(turn_id.as_str()),
+                SafeId(turn.input.as_str())
+            ),
+        );
+        turn.id = None;
+        turn.begun = false;
+        turn.cli_ended = true;
+        out.push(Effect::MarkCliTurn(turn_id.clone()));
+        out.push(Effect::EndTurn {
+            turn: turn_id.clone(),
+            stop,
+        });
+        self.last_turn = Some(turn_id);
     }
 
     /// The end of a turn that the CLI started by itself (issue #195). It ends
@@ -1460,7 +1566,7 @@ impl Machine {
             stop,
         });
         self.last_turn = Some(turn_id);
-        if self.state == MemberState::Running {
+        if self.state == MemberState::Running && self.turn.is_none() {
             self.become_idle(out);
         }
     }
@@ -1474,6 +1580,19 @@ impl Machine {
     ) {
         if self.cli_turn.as_ref() == Some(&turn_id) {
             self.end_cli_turn(turn_id, stop, inputs, out);
+            return;
+        }
+        // Issue #195: while the `prompt` call is pending, a turn that began
+        // can be a turn that the CLI started by itself. Its `TurnCompleted`
+        // does not list the input, so it does not finish the input.
+        if let Some(turn) = self.turn.as_ref()
+            && !turn.first
+            && turn.begun
+            && turn.id.as_ref() == Some(&turn_id)
+            && self.call == Some(Call::Prompt(turn.input.clone()))
+            && !inputs.contains(&turn.input)
+        {
+            self.end_tentative_turn(turn_id, stop, out);
             return;
         }
         // A `TurnCompleted` before `Prompted` and before `TurnStarted`: the
@@ -1556,7 +1675,9 @@ impl Machine {
                 outcome,
             });
         }
-        self.become_idle(out);
+        if self.cli_turn.is_none() {
+            self.become_idle(out);
+        }
     }
 
     // ---- effect failures ----
@@ -1615,7 +1736,10 @@ impl Machine {
                     });
                 }
             }
-            Effect::BeginTurn { .. } | Effect::EndTurn { .. } | Effect::Transcript(_) => {
+            Effect::BeginTurn { .. }
+            | Effect::EndTurn { .. }
+            | Effect::MarkCliTurn(_)
+            | Effect::Transcript(_) => {
                 // A record of the transcript. No member state and no delivery
                 // depends on it. The startup closes a turn row that stays open.
                 Self::log(out, format!("{name} failed; the record is lost"));
@@ -4645,11 +4769,16 @@ mod tests {
                 &mut m,
                 Input::Prompted(input(1), Err(DriverError::TurnRunning))
             ),
-            vec![Effect::FinishInputs {
-                inputs: vec![input(1)],
-                turn: None,
-                outcome: retry(false),
-            }]
+            vec![
+                // Review round 1 of PR #199, P3-1: the row gets the trigger
+                // `cli` and no prompt text.
+                Effect::MarkCliTurn(turn("t9")),
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: None,
+                    outcome: retry(false),
+                }
+            ]
         );
         assert_eq!(m.state(), MemberState::Running);
         // The events of the turn go to its transcript.
@@ -4692,6 +4821,7 @@ mod tests {
                 Input::Prompted(input(1), Err(DriverError::TurnRunning))
             ),
             vec![
+                Effect::MarkCliTurn(turn("t9")),
                 Effect::FinishInputs {
                     inputs: vec![input(1)],
                     turn: None,
@@ -4788,8 +4918,7 @@ mod tests {
         );
     }
 
-    /// A failed turn of the CLI fails no delivery and counts no attempt. It
-    /// is no progress either: the count of restarts stays.
+    /// A failed turn of the CLI fails no delivery and counts no attempt.
     #[test]
     fn a_failed_turn_of_the_cli_finishes_nothing() {
         let mut m = idle_at_rest();
@@ -4802,6 +4931,200 @@ mod tests {
             "{effects:?}"
         );
         assert_eq!(m.state(), MemberState::Idle);
+    }
+
+    /// Review round 1 of PR #199, P2-2: a completed turn of the CLI is no
+    /// progress (design 4.2, "Automatic restarts"). A loop of exits with a
+    /// completed turn of the CLI after each resume reaches the restart bound.
+    #[test]
+    fn a_turn_of_the_cli_is_no_progress() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), None));
+        for round in 1..=MAX_RESTARTS_WITHOUT_PROGRESS {
+            let effects = run(&mut m, exited());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "round {round}"
+            );
+            run(&mut m, Input::Resumed(Ok(())));
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            run(&mut m, Input::Claimed(claim, None));
+            let id = format!("c{round}");
+            run(&mut m, started(&id));
+            assert_eq!(m.state(), MemberState::Running);
+            let effects = run(&mut m, completed(&id, StopReason::Completed, vec![]));
+            let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            run(&mut m, Input::Claimed(claim, None));
+        }
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+        assert_eq!(effects[1..], [Effect::DropDriver]);
+    }
+
+    /// Review round 1 of PR #199, P1-1, the first order: the turn of the CLI
+    /// begins and ends while the `prompt` call is pending, and then the
+    /// driver refuses the input with `TurnRunning`. The end of that turn
+    /// finishes nothing and is no progress. The input returns with no
+    /// attempt and no restart, and the member claims again.
+    #[test]
+    fn a_turn_of_the_cli_that_ends_before_turn_running_finishes_nothing() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        assert_eq!(
+            run(&mut m, started("c1")),
+            vec![Effect::BeginTurn {
+                turn: turn("c1"),
+                input: Some(input(1)),
+            }]
+        );
+        assert_eq!(
+            run(&mut m, completed("c1", StopReason::Completed, vec![])),
+            vec![
+                Effect::MarkCliTurn(turn("c1")),
+                Effect::EndTurn {
+                    turn: turn("c1"),
+                    stop: StopReason::Completed,
+                },
+            ]
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        assert_eq!(m.restarts, 0);
+        m.restarts = 1;
+        assert_eq!(
+            run(
+                &mut m,
+                Input::Prompted(input(1), Err(DriverError::TurnRunning))
+            ),
+            vec![
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: None,
+                    outcome: retry(false),
+                },
+                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::Claim(input(2)),
+            ]
+        );
+        // No progress, and no restart used.
+        assert_eq!(m.restarts, 1);
+    }
+
+    /// The first order with an exit during the call: the restart counts no
+    /// attempt, because the turn of the input never began.
+    #[test]
+    fn a_turn_of_the_cli_that_ends_before_an_exit_counts_no_attempt() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, started("c1"));
+        run(&mut m, completed("c1", StopReason::Failed, vec![]));
+        run(&mut m, exited());
+        let effects = run(
+            &mut m,
+            Input::Prompted(input(1), Err(DriverError::TurnRunning)),
+        );
+        assert_eq!(
+            effects[0],
+            Effect::FinishInputs {
+                inputs: vec![input(1)],
+                turn: None,
+                outcome: retry(false),
+            }
+        );
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+    }
+
+    /// Review round 1 of PR #199, P1-1, the second order: the whole turn of
+    /// the CLI comes before the `TurnStarted` of the input and the result
+    /// `Ok`. The turn of the input is the turn that `prompt` returned, and
+    /// only its end finishes the input: here a failed turn, so one attempt.
+    #[test]
+    fn a_turn_of_the_cli_before_an_accepted_prompt_leaves_the_input_to_its_turn() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, started("c1"));
+        run(&mut m, completed("c1", StopReason::Completed, vec![]));
+        assert_eq!(
+            run(&mut m, started("t2")),
+            vec![Effect::BeginTurn {
+                turn: turn("t2"),
+                input: Some(input(1)),
+            }]
+        );
+        assert_eq!(
+            run(&mut m, Input::Prompted(input(1), Ok(turn("t2")))),
+            vec![]
+        );
+        assert_eq!(
+            run(&mut m, completed("t2", StopReason::Failed, vec![input(1)])),
+            vec![
+                Effect::EndTurn {
+                    turn: turn("t2"),
+                    stop: StopReason::Failed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t2")),
+                    outcome: retry(true),
+                },
+                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::Claim(input(2)),
+            ]
+        );
+    }
+
+    /// The second order, but the result comes while the turn of the CLI
+    /// still runs (a driver that accepted the prompt): the turn that began
+    /// is a turn of the CLI, and the turn of the input begins at its own
+    /// `TurnStarted`. The end of the turn of the CLI keeps the member busy.
+    #[test]
+    fn an_accepted_prompt_with_another_turn_id_makes_the_running_turn_a_turn_of_the_cli() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), Some(batch())));
+        run(&mut m, started("c1"));
+        assert_eq!(
+            run(&mut m, Input::Prompted(input(1), Ok(turn("t2")))),
+            vec![Effect::MarkCliTurn(turn("c1"))]
+        );
+        assert_eq!(
+            run(&mut m, completed("c1", StopReason::Completed, vec![])),
+            vec![Effect::EndTurn {
+                turn: turn("c1"),
+                stop: StopReason::Completed,
+            }]
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        assert_eq!(
+            run(&mut m, started("t2")),
+            vec![Effect::BeginTurn {
+                turn: turn("t2"),
+                input: Some(input(1)),
+            }]
+        );
+        assert_eq!(
+            run(
+                &mut m,
+                completed("t2", StopReason::Completed, vec![input(1)])
+            ),
+            vec![
+                Effect::EndTurn {
+                    turn: turn("t2"),
+                    stop: StopReason::Completed,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t2")),
+                    outcome: InputOutcome::Done,
+                },
+                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::Claim(input(2)),
+            ]
+        );
     }
 
     /// A delivery that arrives during a turn of the CLI waits for its end
@@ -5580,6 +5903,9 @@ mod tests {
 
         use super::*;
 
+        /// The count of actions of [`World::act`].
+        const ACTIONS: u8 = 20;
+
         /// A driver call that the actor runs.
         #[derive(Debug, Clone, PartialEq)]
         enum Pending {
@@ -5654,6 +5980,17 @@ mod tests {
             /// driver returned `Exited`. Design 2.2, "Calls after `Exited`":
             /// no call goes to that driver; only a new `Start` or `Resume`.
             driver_exited: bool,
+            /// The turn that the CLI started by itself and that runs (issue
+            /// #195). While it runs, the driver refuses a prompt with
+            /// `TurnRunning`.
+            own_turn: Option<TurnId>,
+            /// Each turn with no input: the turns that the CLI started by
+            /// itself, and the stray `TurnStarted` of `chaos`.
+            own_turns: HashSet<TurnId>,
+            /// The pending prompt is `PromptFirstTurn`.
+            first_prompt: bool,
+            /// The inputs of the `TurnCompleted` of this step.
+            completed_inputs: Vec<InputId>,
         }
 
         impl World {
@@ -5686,6 +6023,10 @@ mod tests {
                     exit_step: false,
                     turn_running_step: false,
                     driver_exited: false,
+                    own_turn: None,
+                    own_turns: HashSet::new(),
+                    first_prompt: false,
+                    completed_inputs: Vec::new(),
                 }
             }
 
@@ -5724,6 +6065,10 @@ mod tests {
                 }
                 let is_turn_started =
                     matches!(input, Input::Driver(DriverEvent::TurnStarted { .. }));
+                self.completed_inputs = match &input {
+                    Input::Driver(DriverEvent::TurnCompleted { inputs, .. }) => inputs.clone(),
+                    _ => Vec::new(),
+                };
                 if let Input::Claimed(id, Some(batch)) = &input
                     && !batch.items.is_empty()
                     && !self.stopped
@@ -5859,6 +6204,7 @@ mod tests {
                         self.driver_live = true;
                         self.driver_ready = false;
                         self.cli_turn = None;
+                        self.own_turn = None;
                         self.queue.clear();
                     }
                     Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) => {
@@ -5875,6 +6221,7 @@ mod tests {
                             assert!(self.prompted.insert(id.clone()));
                         }
                         self.pending = Some(Pending::Prompt(id.clone()));
+                        self.first_prompt = matches!(effect, Effect::PromptFirstTurn(_));
                         self.exit_in_prompt = false;
                     }
                     Effect::Claim(id) => {
@@ -5937,11 +6284,27 @@ mod tests {
                                             StopReason::Completed | StopReason::Interrupted
                                         )
                                     ));
+                                    // Issue #195: only the turn of the input
+                                    // finishes it, never a turn of the CLI.
+                                    assert!(
+                                        self.completed_inputs.contains(id),
+                                        "{id} is done by a turn that does not list it"
+                                    );
+                                    assert!(
+                                        !turn.as_ref().is_some_and(|t| self.own_turns.contains(t)),
+                                        "{id} is done by a turn that the CLI started"
+                                    );
                                 }
                                 InputOutcome::Retry {
                                     count_attempt: true,
                                 } => {
                                     assert!(self.prompted.contains(id));
+                                    if cause == Cause::Completed(StopReason::Failed) {
+                                        assert!(
+                                            self.completed_inputs.contains(id),
+                                            "{id} is retried by a turn that does not list it"
+                                        );
+                                    }
                                     assert!(
                                         matches!(
                                             cause,
@@ -6003,11 +6366,19 @@ mod tests {
                         assert!(self.begun.contains(turn));
                         assert!(self.ended.insert(turn.clone()), "{turn} ended two times");
                     }
+                    Effect::MarkCliTurn(turn) => {
+                        assert!(self.begun.contains(turn), "{turn} did not begin");
+                        assert!(
+                            self.own_turns.contains(turn),
+                            "{turn} is the turn of a prompt"
+                        );
+                    }
                     Effect::Transcript(item) => assert!(self.begun.contains(&item.turn)),
                     Effect::DropDriver => {
                         self.driver_live = false;
                         self.driver_ready = false;
                         self.cli_turn = None;
+                        self.own_turn = None;
                         self.queue.clear();
                     }
                     Effect::EndSession => {
@@ -6027,6 +6398,7 @@ mod tests {
                         self.pending = None;
                         self.driver_live = false;
                         self.cli_turn = None;
+                        self.own_turn = None;
                         self.queue.clear();
                     }
                     Effect::SetStatus(_) | Effect::Log(_) => {}
@@ -6117,6 +6489,14 @@ mod tests {
                         });
                         continue;
                     }
+                    if let Some(turn_id) = self.own_turn.take() {
+                        self.queue.push_back(DriverEvent::TurnCompleted {
+                            turn_id,
+                            stop: StopReason::Completed,
+                            inputs: Vec::new(),
+                        });
+                        continue;
+                    }
                     if let Some(id) = self.claims.pop() {
                         self.give(Input::Claimed(id, None));
                         continue;
@@ -6158,7 +6538,7 @@ mod tests {
 
             fn act(&mut self, action: u8, choice: u8) {
                 let pick = usize::from(choice);
-                match action % 18 {
+                match action % ACTIONS {
                     0 => self.give(Input::Wake),
                     1 => self.give(Input::Retry),
                     2 | 3 => {
@@ -6178,6 +6558,7 @@ mod tests {
                     10 => {
                         if self.driver_live {
                             self.cli_turn = None;
+                            self.own_turn = None;
                             self.queue.push_back(DriverEvent::Exited {
                                 code: Some(i32::from(choice)),
                             });
@@ -6232,6 +6613,21 @@ mod tests {
                     13 => self.chaos(choice),
                     16 => self.fail_effect(choice),
                     17 => self.session_fail = !self.session_fail,
+                    18 => self.start_own_turn(),
+                    19 => {
+                        if let Some(turn_id) = self.own_turn.take() {
+                            let stop = [
+                                StopReason::Completed,
+                                StopReason::Interrupted,
+                                StopReason::Failed,
+                            ][pick % 3];
+                            self.queue.push_back(DriverEvent::TurnCompleted {
+                                turn_id,
+                                stop,
+                                inputs: Vec::new(),
+                            });
+                        }
+                    }
                     14 => {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {
@@ -6249,8 +6645,67 @@ mod tests {
                 }
             }
 
+            /// Issue #195: the CLI starts a turn by itself, when its driver
+            /// is ready, its session ran a turn, and no other turn runs in
+            /// the CLI. The prompt of a
+            /// delivery can be pending: the driver has not taken it yet.
+            fn start_own_turn(&mut self) {
+                let prompt_ok = match &self.pending {
+                    None => true,
+                    Some(Pending::Prompt(_)) => !self.first_prompt,
+                    Some(Pending::Launch { .. }) => false,
+                };
+                // A background task of the agent needs a turn that ran: the
+                // session is durable.
+                if !self.driver_live
+                    || !self.driver_ready
+                    || self.store_session.is_none()
+                    || self.driver_exited
+                    || !prompt_ok
+                    || self.cli_turn.is_some()
+                    || self.own_turn.is_some()
+                {
+                    return;
+                }
+                let turn_id = turn(&self.next("c"));
+                self.own_turns.insert(turn_id.clone());
+                self.own_turn = Some(turn_id.clone());
+                self.queue.push_back(DriverEvent::TurnStarted { turn_id });
+            }
+
+            /// Design 2.2: the events that the driver sent before its call
+            /// returned come before the result. The world keeps that order
+            /// for the events of a turn that the CLI started by itself.
+            fn drain_own_events(&mut self) {
+                let own = |event: &DriverEvent| match event {
+                    DriverEvent::TurnStarted { turn_id }
+                    | DriverEvent::TurnCompleted { turn_id, .. } => {
+                        self.own_turns.contains(turn_id)
+                    }
+                    _ => false,
+                };
+                if let Some(last) = self.queue.iter().rposition(own) {
+                    for _ in 0..=last {
+                        if let Some(event) = self.queue.pop_front() {
+                            self.give(Input::Driver(event));
+                        }
+                    }
+                }
+            }
+
             fn call_ok(&mut self, choice: u8) {
                 let event_first = choice.is_multiple_of(2);
+                if let Some(Pending::Prompt(input)) = self.pending.clone() {
+                    self.drain_own_events();
+                    if self.pending.is_none() || self.stopped {
+                        return;
+                    }
+                    if self.own_turn.is_some() {
+                        // The driver refuses the input (design 2.2).
+                        self.give(Input::Prompted(input, Err(DriverError::TurnRunning)));
+                        return;
+                    }
+                }
                 match self.pending.clone() {
                     Some(Pending::Launch { resume }) => {
                         if choice % 7 == 6 {
@@ -6311,6 +6766,12 @@ mod tests {
                     5 => DriverError::TurnRunning,
                     _ => DriverError::Timeout(std::time::Duration::from_secs(1)),
                 };
+                if matches!(self.pending, Some(Pending::Prompt(_))) {
+                    self.drain_own_events();
+                    if self.pending.is_none() || self.stopped {
+                        return;
+                    }
+                }
                 if matches!(error, DriverError::Exited { .. }) {
                     if let Some(Pending::Prompt(input)) = self.pending.clone()
                         && choice & 0x10 != 0
@@ -6347,7 +6808,10 @@ mod tests {
                 let id = self.next("x");
                 let stray = match choice % 7 {
                     0 => completed(&id, StopReason::Completed, vec![]),
-                    1 => started(&id),
+                    1 => {
+                        self.own_turns.insert(turn(&id));
+                        started(&id)
+                    }
                     2 => Input::Claimed(InputId::from(id), Some(batch())),
                     3 => Input::Started(Ok(session("stray"))),
                     4 => Input::Prompted(input(200), Ok(turn("stray"))),
@@ -6365,14 +6829,8 @@ mod tests {
         fn a_login_error_at_the_result_wins_over_an_exit_during_the_call() {
             let mut world = World::new(true);
             world.give(Input::Begin);
-            for (action, choice) in [
-                (166, 110),
-                (64, 0),
-                (56, 28),
-                (49, 218),
-                (133, 0),
-                (24, 132),
-            ] {
+            // The actions as `action % 18` of the first run (`ACTIONS` was 18).
+            for (action, choice) in [(4, 110), (10, 0), (2, 28), (13, 218), (7, 0), (6, 132)] {
                 world.act(action, choice);
             }
             world.finish();
@@ -6416,7 +6874,7 @@ mod tests {
                 let mut world = World::new(with_session);
                 world.give(Input::Begin);
                 for (action, choice) in actions {
-                    if action % 18 != 13 && action % 18 != 14 {
+                    if action % ACTIONS != 13 && action % ACTIONS != 14 {
                         world.act(action, choice);
                     }
                 }
