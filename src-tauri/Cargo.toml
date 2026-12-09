@@ -129,3 +129,12 @@ panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
 
+# Debug info makes up most of a build folder, and each worktree has its own
+# (AGENTS.md, "Disk space"). Keep file and line numbers for this crate, so that
+# backtraces stay useful, and build the dependencies with no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
