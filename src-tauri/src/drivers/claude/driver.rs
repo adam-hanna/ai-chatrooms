@@ -2671,7 +2671,9 @@ mod tests {
     /// Review round 1 of PR #180, P3-3: a cut line of a type that gives
     /// events disarms the timer of an earlier lost line, as its readable
     /// form does. A cut line of another known type (`control_response`) does
-    /// not: it can come after a lost `result`.
+    /// not: it can come after a lost `result`. A cut line of events is also
+    /// an event: the silence counts from it, and a new warning can come
+    /// (review round 2 of PR #180; issue #182).
     #[tokio::test(start_paused = true)]
     async fn a_cut_line_of_events_disarms_an_earlier_lost_line() {
         let limits = short_limits();
@@ -2690,6 +2692,8 @@ mod tests {
             on_stdout_line(&shared, "lost");
             assert!(shared.lock().line_dropped);
             tokio::time::advance(Duration::from_secs(60)).await;
+            // The warning of an earlier silence went out.
+            shared.lock().silence_warned = true;
             on_line_bytes(&shared, &cut(start));
             assert_eq!(!shared.lock().line_dropped, disarms, "{start}");
             let expected = if disarms {
@@ -2698,6 +2702,16 @@ mod tests {
                 Timer::LostLine
             };
             assert_eq!(timer_kind(&shared, &limits), Some(expected), "{start}");
+            let state = shared.lock();
+            assert_eq!(!state.silence_warned, disarms, "{start}");
+            if disarms {
+                // The silence counts from the cut line, not from before it.
+                assert_eq!(
+                    next_timer(&state, &limits),
+                    Some((Instant::now() + limits.silence_warning, Timer::Silence)),
+                    "{start}"
+                );
+            }
         }
     }
 

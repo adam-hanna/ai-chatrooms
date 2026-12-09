@@ -1979,11 +1979,18 @@ impl State {
     /// that left, it holds the thread no longer.
     fn interrupt_failed(&mut self, thread: &SessionId, vendor: &str) {
         // A stale turn of a driver that left: Codex ended it, and it holds
-        // the thread no longer.
-        if let Some(late) = self
-            .late_codex
-            .iter_mut()
-            .find(|late| late.left_stale && late.thread == *thread && late.vendor == vendor)
+        // the thread no longer. An orphan did not start: Codex refuses an
+        // interrupt before `turn/started` (#10), so the turn holds the
+        // thread until its `turn/started` and its end (issue #190).
+        let orphan = self
+            .orphans
+            .iter()
+            .any(|(orphan_thread, orphan)| orphan_thread == thread && orphan == vendor);
+        if !orphan
+            && let Some(late) = self
+                .late_codex
+                .iter_mut()
+                .find(|late| late.left_stale && late.thread == *thread && late.vendor == vendor)
             && late.guard_until.take().is_some()
         {
             self.guard_changed = true;
@@ -5375,6 +5382,44 @@ mod tests {
             &json!({ "id": interrupt["id"], "error": { "code": -32600, "message": "no active turn to interrupt" } }),
         );
         assert!(shared.lock().has_turn(key));
+    }
+
+    /// Issue #190 (review of PR #187, P3-1): a late result names a stale
+    /// turn of a driver that left, and the turn did not start. The interrupt
+    /// at the result fails (Codex refuses it before `turn/started`, #10).
+    /// The turn still holds the thread: the new driver must not steer it.
+    /// Its `turn/started` gets the interrupt, and its end frees the thread.
+    #[test]
+    fn a_failed_interrupt_of_an_orphan_of_a_driver_that_left_keeps_the_guard() {
+        let (shared, mut lines) = shared();
+        let (old, _old_queue) = member_on_t(&shared);
+        // A late `turn/start` p2 of the old driver.
+        let (p2, _, _answer2) = waiting_turn(&shared, old);
+        end_call(&shared, p2);
+        // A live `turn/start` p3 gets the result `v`, with no `turn/started`.
+        let (p3, _, mut answer3) = waiting_turn(&shared, old);
+        turn_result(&shared, p3, "v");
+        let _ = answer_turn(&mut answer3);
+        // The old driver leaves: `v` is a stale turn that did not start.
+        drop_member(&shared, old);
+        assert!(interrupted(&mut lines).is_empty());
+        let (new, queue) = member_on_t(&shared);
+        assert!(shared.lock().has_turn(new));
+        // The late result of p2 names `v` (p3 steered the turn of p2).
+        turn_result(&shared, p2, "v");
+        let interrupt = next_request(&mut lines);
+        assert_eq!(interrupt["params"]["turnId"], "v");
+        line(
+            &shared,
+            &json!({ "id": interrupt["id"], "error": { "code": -32600, "message": "no active turn to interrupt" } }),
+        );
+        assert!(shared.lock().has_turn(new), "the turn did not start");
+        turn_started(&shared, "v");
+        assert_eq!(interrupted(&mut lines), ["v"]);
+        assert!(shared.lock().has_turn(new));
+        turn_completed(&shared, "v", "interrupted");
+        assert!(!shared.lock().has_turn(new));
+        assert!(take(&queue).is_empty());
     }
 
     /// Review of PR #157, round 2, P3: a small copy of a `turn/completed` with

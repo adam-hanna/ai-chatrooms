@@ -374,6 +374,8 @@ fn launch_gives_the_exact_arguments_of_a_start_and_of_a_resume() {
         "mcp__room",
         "--append-system-prompt-file",
         "/scratch/launch/instructions.txt",
+        "--system-prompt-snapshot",
+        "off",
         "--permission-mode",
         "bypassPermissions",
     ];
@@ -710,6 +712,8 @@ async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
         .find(|line| line.starts_with("ARGS "))
         .unwrap();
     assert!(args.contains(&format!("--session-id {id}")), "{args}");
+    // The card of each start replaces the recorded system prompt (#196).
+    assert!(args.contains("--system-prompt-snapshot off"), "{args}");
     // The fake read the bus URL from the file.
     assert!(
         rig.recorded()
@@ -1052,6 +1056,9 @@ async fn resume_passes_the_id_and_sends_session_ready() {
         .unwrap();
     assert!(args.contains(&format!("--resume {SESSION}")), "{args}");
     assert!(!args.contains("--session-id"), "{args}");
+    // With the default `on`, the CLI ignores the card of a resume (#196).
+    assert!(args.contains("--system-prompt-snapshot off"), "{args}");
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
     driver.shutdown().await.unwrap();
 }
 
