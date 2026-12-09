@@ -334,11 +334,7 @@ pub(crate) mod tests {
     pub(crate) async fn wait_for_pid(path: &Path) -> u32 {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(pid) = std::fs::read_to_string(path)
-                .ok()
-                .filter(|text| text.ends_with('\n'))
-                .and_then(|text| text.trim().parse().ok())
-            {
+            if let Some(pid) = read_pid(path) {
                 return pid;
             }
             assert!(
@@ -350,6 +346,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The pid in `path`, when the file holds a pid and a newline.
+    pub(crate) fn read_pid(path: &Path) -> Option<u32> {
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|text| text.ends_with('\n'))
+            .and_then(|text| text.trim().parse().ok())
+    }
+
     /// The processes that a test started. Drop kills each one that is still
     /// the same process, so that a failed test leaves no orphan.
     #[derive(Default)]
@@ -358,11 +362,16 @@ pub(crate) mod tests {
     impl Started {
         /// Records the live process `pid` and returns its identity.
         pub(crate) fn record(&mut self, pid: u32) -> ProcessIdentity {
-            let identity = platform::facts(pid)
+            self.try_record(pid)
                 .unwrap_or_else(|| panic!("the process {pid} is not alive"))
-                .identity();
+        }
+
+        /// Records the process `pid` and returns its identity. `None` when
+        /// the process is not alive.
+        pub(crate) fn try_record(&mut self, pid: u32) -> Option<ProcessIdentity> {
+            let identity = platform::facts(pid)?.identity();
             self.0.push(identity);
-            identity
+            Some(identity)
         }
     }
 
