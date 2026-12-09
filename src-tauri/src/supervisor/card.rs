@@ -264,7 +264,8 @@ Rules:\n\
 3. Use kind \"fyi\" for status that needs no action.\n\
 4. New messages arrive as your next input. Never poll or wait for them.\n\
 5. Work only inside /work/repo. Commit your work and cite commit hashes.\n\
-6. If you are blocked, send a \"question\" to whoever can unblock you.";
+6. If you are blocked, send a \"question\" to whoever can unblock you.\n\
+7. Write each message body in Markdown, not in HTML.";
         assert_eq!(
             text,
             format!(
@@ -314,7 +315,7 @@ Rules:\n\
         let mut roster = roster();
         roster[1].prompt = String::new();
         let text = render_instructions(&room, &roster[1], &roster);
-        assert!(text.ends_with("unblock you."), "{text}");
+        assert!(text.ends_with("not in HTML."), "{text}");
         assert!(!text.contains(BRIEF_LABEL));
         assert!(!text.contains(PROMPT_LABEL));
     }
