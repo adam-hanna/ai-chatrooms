@@ -42,6 +42,14 @@
 //! `turn/interrupt`; a failed interrupt makes the parser forget the turn; and
 //! `prompt` waits for the stale turns of its thread, at most `late_wait`.
 //!
+//! A thread that no driver holds any more gets `thread/unsubscribe` (#205):
+//! the process starts with `thread_unload_delay_secs = 0`, so Codex unloads
+//! the thread as soon as it is idle, and the next `thread/resume` loads it
+//! with the new `config`. The request waits while an orphan turn or a late
+//! `turn/start` of the thread needs the events of the thread.
+//! `AppServer::unload_thread` makes sure that a thread is not loaded before a
+//! resume.
+//!
 //! When the process exits, each member gets the events of
 //! `ThreadParser::fail_active_turn` (`TurnCompleted { Failed }` for its turn),
 //! and then `Exited`. Each open request fails with `DriverError::Exited`. The
@@ -112,6 +120,12 @@ const MAX_EARLY_BYTES: usize = 16 * 1024;
 /// The most Codex turns that wait for an interrupt after their driver left
 /// (rule 6 of `ThreadParser`), or after a late result.
 const MAX_ORPHAN_TURNS: usize = 64;
+
+/// The most threads that wait for their `thread/unsubscribe` (#205).
+const MAX_DEFERRED_UNSUBSCRIBES: usize = 64;
+
+/// The wait between two checks of `AppServer::unload_thread` (#205).
+const UNLOAD_POLL: Duration = Duration::from_millis(200);
 
 /// The most `turn/start` requests whose call ended before their result.
 const MAX_LATE_TURNS: usize = 64;
@@ -1180,6 +1194,12 @@ enum PendingKind {
         thread: SessionId,
         input: InputId,
     },
+    /// `thread/unsubscribe` (#205). While it is open, `unload_thread` of the
+    /// same thread waits: an answer that comes after a new `thread/resume`
+    /// would end the subscription of the new driver.
+    Unsubscribe {
+        thread: SessionId,
+    },
 }
 
 /// A good answer.
@@ -1475,6 +1495,12 @@ struct State {
     late: LateLimits,
     /// A start status of a bus came.
     bus_status: bool,
+    /// The threads that no driver holds and that get `thread/unsubscribe`
+    /// when no orphan turn and no late `turn/start` of the thread waits for
+    /// its events (#205).
+    deferred_unsubscribes: Vec<SessionId>,
+    /// The `thread/unsubscribe` requests to send after the lock is free.
+    unsubscribes: Vec<SessionId>,
 }
 
 impl State {
@@ -1497,6 +1523,8 @@ impl State {
                 record: late_limit * 10,
             },
             bus_status: false,
+            deferred_unsubscribes: Vec::new(),
+            unsubscribes: Vec::new(),
         }
     }
 
@@ -1996,7 +2024,83 @@ impl State {
             // The stale turns hold the thread until they end (issue #181).
             self.mark_left_stale(&thread, turn.vendor);
         }
+        self.release_thread(thread);
         Some(member)
+    }
+
+    /// `true` while a `thread/unsubscribe` of `thread` is open (#205).
+    fn unsubscribe_open(&self, thread: &SessionId) -> bool {
+        self.pending.values().any(|pending| {
+            matches!(&pending.kind, PendingKind::Unsubscribe { thread: open } if open == thread)
+        })
+    }
+
+    /// Asks `turn/interrupt` again for each orphan turn of `thread`. Codex
+    /// refuses it before `turn/started`, and with no subscription the client
+    /// does not see `turn/started` (#205).
+    fn interrupt_orphans(&mut self, thread: &SessionId) {
+        let orphans: Vec<(SessionId, String)> = self
+            .orphans
+            .iter()
+            .filter(|(orphan, _)| orphan == thread)
+            .cloned()
+            .collect();
+        self.interrupts.extend(orphans);
+    }
+
+    /// An orphan turn or a late `turn/start` of `thread` waits for its
+    /// events.
+    fn needs_events(&self, thread: &SessionId) -> bool {
+        self.orphans.iter().any(|(orphan, _)| orphan == thread)
+            || self.late_turns.values().any(|late| late.thread == *thread)
+    }
+
+    /// No driver holds `thread` now. It gets `thread/unsubscribe` now, or
+    /// when the client does not need its events any more (#205).
+    fn release_thread(&mut self, thread: SessionId) {
+        if self.needs_events(&thread)
+            && self.deferred_unsubscribes.len() < MAX_DEFERRED_UNSUBSCRIBES
+        {
+            if !self.deferred_unsubscribes.contains(&thread) {
+                self.deferred_unsubscribes.push(thread);
+            }
+        } else {
+            self.unsubscribes.push(thread);
+        }
+    }
+
+    /// The threads to unsubscribe now. A deferred thread goes when the client
+    /// does not need its events. A deferred thread that a driver holds again
+    /// leaves the list: that driver unloaded it before its resume.
+    fn take_unsubscribes(&mut self) -> Vec<SessionId> {
+        let deferred = std::mem::take(&mut self.deferred_unsubscribes);
+        for thread in deferred {
+            if self.threads.contains_key(&thread) {
+                continue;
+            }
+            if self.needs_events(&thread) {
+                self.deferred_unsubscribes.push(thread);
+            } else {
+                self.unsubscribes.push(thread);
+            }
+        }
+        std::mem::take(&mut self.unsubscribes)
+    }
+
+    /// Codex unloaded `thread` (`thread/closed`, or `notLoaded` from
+    /// `thread/unsubscribe`), and no driver holds it. No turn of it runs:
+    /// forget its orphans, its late turns and its late `turn/start`
+    /// requests, so that they hold no guard for a new driver (#205).
+    fn forget_thread(&mut self, thread: &SessionId) {
+        if self.threads.contains_key(thread) {
+            return;
+        }
+        self.orphans.retain(|(orphan, _)| orphan != thread);
+        self.late_codex.retain(|late| late.thread != *thread);
+        self.late_turns.retain(|_, late| late.thread != *thread);
+        self.deferred_unsubscribes
+            .retain(|deferred| deferred != thread);
+        self.guard_changed = true;
     }
 
     /// `turn/interrupt` of `vendor` failed (for example `no active turn to
@@ -2259,7 +2363,7 @@ impl Shared {
     /// closes at the answer, at the request limit, or when the process ends.
     /// With no runtime (a drop outside the runtime), the request still goes
     /// out, and its open request closes at the answer or at the end of the
-    /// process. `kind` is `Call` or `Interrupt`.
+    /// process. `kind` is `Call`, `Interrupt` or `Unsubscribe`.
     fn send_detached(self: &Arc<Self>, method: &'static str, params: Value, kind: PendingKind) {
         let (reply, answer) = oneshot::channel();
         let id = {
@@ -2307,6 +2411,19 @@ impl Shared {
         }
     }
 
+    /// Sends each `thread/unsubscribe` that the state collected (#205).
+    fn send_unsubscribes(self: &Arc<Self>) {
+        let threads = self.lock().take_unsubscribes();
+        for thread in threads {
+            let params = protocol::thread_unsubscribe_params(&thread);
+            self.send_detached(
+                method::THREAD_UNSUBSCRIBE,
+                params,
+                PendingKind::Unsubscribe { thread },
+            );
+        }
+    }
+
     fn handle_line(self: &Arc<Self>, line: &str) {
         match protocol::parse_line(line) {
             Ok(Incoming::Response { id, result }) => self.on_response(id, result),
@@ -2319,6 +2436,7 @@ impl Shared {
             }
         }
         self.send_interrupts();
+        self.send_unsubscribes();
     }
 
     fn on_response(&self, id: u64, result: Result<Value, RpcError>) {
@@ -2337,6 +2455,20 @@ impl Shared {
         };
         let answer = match kind {
             PendingKind::Call => result.map(Answer::Value).map_err(Failure::Rpc),
+            PendingKind::Unsubscribe { thread } => {
+                // `notLoaded`: Codex unloaded the thread.
+                if let Ok(value) = &result
+                    && matches!(
+                        protocol::unsubscribe_status(value),
+                        Ok(protocol::UnsubscribeStatus::NotLoaded)
+                    )
+                {
+                    state.forget_thread(&thread);
+                }
+                // A wait of `unload_thread` for this request wakes.
+                state.guard_changed = true;
+                result.map(Answer::Value).map_err(Failure::Rpc)
+            }
             PendingKind::Interrupt { thread, vendor } => {
                 if result.is_err() {
                     tracing::debug!(id, "a Codex turn/interrupt failed");
@@ -2374,6 +2506,9 @@ impl Shared {
             return;
         };
         let mut state = self.lock();
+        if method == protocol::THREAD_CLOSED {
+            state.forget_thread(&thread);
+        }
         state.check_orphans(&thread, method, params);
         // A late turn reaches no driver: also a new driver that holds its
         // thread now.
@@ -2657,7 +2792,9 @@ impl AppServer {
     /// events. Each turn of the thread, also a stale turn, gets
     /// `turn/interrupt`: at once when it started, at its `turn/started` when
     /// it waits, and at its `turn/start` result when that result did not
-    /// come. A dropped driver thus leaves no turn running in Codex.
+    /// come. A dropped driver thus leaves no turn running in Codex. The
+    /// thread then gets `thread/unsubscribe`, so that Codex unloads it when
+    /// it is idle (#205).
     pub(crate) fn remove_member(&self, key: MemberKey) {
         let mut state = self.shared.lock();
         let Some(member) = state.leave_member(key) else {
@@ -2666,10 +2803,12 @@ impl AppServer {
         member.queue.end(true);
         drop(state);
         self.shared.send_interrupts();
+        self.shared.send_unsubscribes();
     }
 
     /// Forgets the thread of a driver, for example after a failed start
-    /// check. Its events that wait are dropped.
+    /// check. Its events that wait are dropped, and it gets
+    /// `thread/unsubscribe` (#205).
     pub(crate) fn close_thread(&self, key: MemberKey) {
         let mut state = self.shared.lock();
         let thread = state.members.get_mut(&key).and_then(|member| {
@@ -2679,6 +2818,79 @@ impl AppServer {
         });
         if let Some(thread) = thread {
             state.threads.remove(&thread);
+            state.release_thread(thread);
+        }
+        drop(state);
+        self.shared.send_unsubscribes();
+    }
+
+    /// Makes sure that Codex has not loaded `thread`, at most `limit`, so
+    /// that the next `thread/resume` loads it with the `config` of the
+    /// request (#205). A loaded thread keeps its old `config`: the old bus
+    /// URL with a revoked member token, and the old protocol card.
+    ///
+    /// It sends `thread/unsubscribe` until the result is `notLoaded`. With
+    /// `thread_unload_delay_secs = 0`, Codex unloads a thread with no
+    /// subscription as soon as no turn of it runs. While a
+    /// `thread/unsubscribe` of the thread is open, it waits first. With no
+    /// subscription, the client does not see the `turn/started` of an orphan
+    /// turn: each orphan turn of the thread gets `turn/interrupt` again at
+    /// each check, so that it does not keep the thread loaded. At
+    /// `notLoaded`, the reader forgets the late turns of the thread: no turn
+    /// of an unloaded thread runs.
+    ///
+    /// The inner error is the error answer of `thread/unsubscribe`.
+    pub(crate) async fn unload_thread(
+        &self,
+        thread: &SessionId,
+        limit: Duration,
+    ) -> DriverResult<Result<(), RpcError>> {
+        let deadline = Instant::now() + limit;
+        let mut changes = self.shared.guard_changes.subscribe();
+        loop {
+            let open = {
+                let state = self.shared.lock();
+                if state.exit.is_some() {
+                    return Err(state.exit_error());
+                }
+                state.unsubscribe_open(thread)
+            };
+            if !open {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let limit = self.shared.options.request_timeout.min(left);
+                let answer = self
+                    .shared
+                    .request(
+                        method::THREAD_UNSUBSCRIBE,
+                        protocol::thread_unsubscribe_params(thread),
+                        PendingKind::Unsubscribe {
+                            thread: thread.clone(),
+                        },
+                        limit,
+                    )
+                    .await;
+                let result = match plain(answer?)? {
+                    Ok(result) => result,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if protocol::unsubscribe_status(&result)? == protocol::UnsubscribeStatus::NotLoaded
+                {
+                    // The reader forgot the late turns of the thread at the
+                    // answer.
+                    return Ok(Ok(()));
+                }
+                self.shared.lock().interrupt_orphans(thread);
+                self.shared.send_interrupts();
+            }
+            if Instant::now() >= deadline {
+                tracing::debug!("a Codex thread did not unload in time");
+                return Err(DriverError::Timeout(limit));
+            }
+            let wake = (Instant::now() + UNLOAD_POLL).min(deadline);
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep_until(wake) => {}
+            }
         }
     }
 

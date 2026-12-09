@@ -103,7 +103,15 @@ pub mod method {
     /// Interrupts one turn of a thread (#10). The parameters come from
     /// [`super::turn_interrupt_params`].
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
+    /// Ends the subscription of the connection to one thread (#205). With
+    /// `thread_unload_delay_secs = 0`, Codex unloads a thread with no
+    /// subscription as soon as it is idle, and sends `thread/closed`. The
+    /// parameters come from [`super::thread_unsubscribe_params`].
+    pub const THREAD_UNSUBSCRIBE: &str = "thread/unsubscribe";
 }
+
+/// The notification that Codex sends when it unloaded a thread (#205).
+pub const THREAD_CLOSED: &str = "thread/closed";
 
 /// The notification that tells the state of each MCP server that a thread
 /// starts (#9). Read it with [`mcp_startup`].
@@ -526,6 +534,7 @@ const RESULT: Keep = Keep::Object(
         ("thread", ID_OBJECT),
         ("modelProvider", TEXT),
         ("turn", ID_OBJECT),
+        ("status", TEXT),
     ],
 );
 
@@ -1398,6 +1407,36 @@ pub fn turn_interrupt_params(thread: &SessionId, vendor_turn: &str) -> Value {
     json!({ "threadId": thread.as_str(), "turnId": vendor_turn })
 }
 
+/// The parameters of `thread/unsubscribe` for one thread (#205).
+pub fn thread_unsubscribe_params(thread: &SessionId) -> Value {
+    json!({ "threadId": thread.as_str() })
+}
+
+/// The `status` of a `thread/unsubscribe` result (#205).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsubscribeStatus {
+    /// The process has not loaded the thread. A `thread/resume` loads it with
+    /// the `config` of the request.
+    NotLoaded,
+    /// The connection was not subscribed, but the thread is still loaded: for
+    /// example, it unloads, or a turn of it runs.
+    NotSubscribed,
+    /// The subscription ended. The thread unloads when it is idle.
+    Unsubscribed,
+}
+
+/// Reads a `thread/unsubscribe` result.
+pub fn unsubscribe_status(result: &Value) -> Result<UnsubscribeStatus, ProtocolError> {
+    const WHAT: &str = "the thread/unsubscribe result";
+    match result.get("status").and_then(Value::as_str) {
+        Some("notLoaded") => Ok(UnsubscribeStatus::NotLoaded),
+        Some("notSubscribed") => Ok(UnsubscribeStatus::NotSubscribed),
+        Some("unsubscribed") => Ok(UnsubscribeStatus::Unsubscribed),
+        Some(_) => Err(ProtocolError::shape(WHAT, "unknown `status`")),
+        None => Err(ProtocolError::shape(WHAT, "no `status`")),
+    }
+}
+
 /// The names of the configured MCP servers: only the keys of
 /// `config.mcp_servers` of a `config/read` result, sorted. The result holds
 /// the full configuration of the user (#9): this function reads no value, and
@@ -1921,6 +1960,11 @@ impl<T> PendingRequests<T> {
         let mut open: Vec<(u64, T)> = self.open.drain().collect();
         open.sort_by_key(|(id, _)| *id);
         open
+    }
+
+    /// The value of each open request, in no order.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.open.values()
     }
 
     pub fn len(&self) -> usize {
@@ -3212,6 +3256,7 @@ mod tests {
                         out.push(format!("{:?}", server_names_from_config_read(result)));
                         out.push(format!("{:?}", mcp_server_statuses(result)));
                         out.push(format!("{:?}", mcp_server_status_next_cursor(result)));
+                        out.push(format!("{:?}", unsubscribe_status(result)));
                         let mut parser = parser_with_turn("other", None);
                         out.push(format!(
                             "{:?}",
@@ -3772,6 +3817,7 @@ mod tests {
         vec![
             json!({ "id": 1, "result": { "thread": { "id": "t" }, "modelProvider": "openai" } }),
             json!({ "id": 2, "result": { "turn": { "id": "v1" } } }),
+            json!({ "id": 3, "result": { "status": "notLoaded" } }),
             json!({ "method": "thread/started", "params": { "thread": { "id": "t" } } }),
             json!({ "method": "turn/started",
                 "params": { "threadId": "t", "turn": { "id": "v1", "status": "inProgress" } } }),

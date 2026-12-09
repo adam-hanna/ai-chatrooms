@@ -68,6 +68,22 @@
 #                        Default: 0 (the end comes at once).
 #   FAKE_CODEX_SLOW      The seconds before the late answers of `slow`,
 #                        `startfirst` and `startlate`. Default: 3.
+#   FAKE_CODEX_UNLOAD    `thread/unsubscribe` of a loaded thread (#205):
+#                        now (default): the result `unsubscribed`, then
+#                        `thread/closed`, as Codex with
+#                        `thread_unload_delay_secs = 0` and an idle thread;
+#                        late: the first one gives `unsubscribed` and the
+#                        thread stays loaded, the second one gives
+#                        `notSubscribed` and then `thread/closed`; closing:
+#                        as now, and the first `thread/resume` after an
+#                        unload fails with `is closing`; unknown: the fake
+#                        does not know the method. An unload ends the
+#                        turn of `slowresume` that did not start.
+#
+# The fake keeps the loaded threads. `thread/start` and `thread/resume` load a
+# thread, and `thread/unsubscribe` unloads it. A `thread/resume` of a loaded
+# thread keeps the old `config`, as Codex 0.158.0 does (#205): the fake writes
+# the thread ID to `loaded-resumes` and sends no start status.
 #
 # Each `thread/start` and `thread/resume` writes the bus URL to stderr, plain
 # and in the JSON form, as a Codex log line can.
@@ -135,6 +151,7 @@ app-server) ;;
 esac
 
 printf '%s\n' "$$" >>"$dir/pids"
+printf '%s\n' "$*" >>"$dir/args"
 
 account=${FAKE_CODEX_ACCOUNT:-chatgpt}
 servers=${FAKE_CODEX_SERVERS-mail github}
@@ -146,6 +163,13 @@ slow_seconds=${FAKE_CODEX_SLOW:-3}
 silent_once=${FAKE_CODEX_SILENT_ONCE:-}
 steer=${FAKE_CODEX_STEER:-}
 interrupt_delay=${FAKE_CODEX_INTERRUPT_DELAY:-0}
+unload=${FAKE_CODEX_UNLOAD:-now}
+# The loaded threads, as words.
+loaded=
+# A thread that unloads in the mode late.
+closing=
+# The mode closing: the next `thread/resume` fails.
+closing_resume=
 ending=
 count=0
 ghost_done=
@@ -234,6 +258,57 @@ thread_status() {
 	send "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"$1\",\"status\":{\"type\":\"$2\"}},\"emittedAtMs\":1}"
 }
 
+is_loaded() {
+	case " $loaded " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+unload() {
+	new=
+	for word in $loaded; do
+		if [ "$word" != "$1" ]; then
+			new="$new $word"
+		fi
+	done
+	loaded=$new
+}
+
+thread_unsubscribe() {
+	thread=$(field "$line" threadId)
+	if [ "$unload" = unknown ]; then
+		send "{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}"
+		return
+	fi
+	if ! is_loaded "$thread"; then
+		send "{\"id\":$id,\"result\":{\"status\":\"notLoaded\"}}"
+		return
+	fi
+	if [ "$unload" = late ] && [ "$closing" != "$thread" ]; then
+		closing=$thread
+		send "{\"id\":$id,\"result\":{\"status\":\"unsubscribed\"}}"
+		return
+	fi
+	status=unsubscribed
+	if [ "$closing" = "$thread" ]; then
+		status=notSubscribed
+		closing=
+	fi
+	unload "$thread"
+	# An unloaded thread runs no turn: the turn of `slowresume` never starts.
+	if [ "$resume_thread" = "$thread" ]; then
+		resume_thread=
+		resume_turn=
+	fi
+	send "{\"id\":$id,\"result\":{\"status\":\"$status\"}}"
+	send "{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"$thread\"},\"emittedAtMs\":1}"
+	thread_status "$thread" notLoaded
+	if [ "$unload" = closing ]; then
+		closing_resume=1
+	fi
+}
+
 thread_open() {
 	url=$(field "$line" url)
 	printf 'INFO connecting to the MCP server room at %s\n' "$url" >&2
@@ -249,6 +324,17 @@ thread_open() {
 		esac
 		if [ -n "${FAKE_CODEX_RESUME_OTHER:-}" ]; then
 			thread="other-$thread"
+		fi
+		if [ -n "$closing_resume" ]; then
+			closing_resume=
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"thread $thread is closing; retry thread/resume after the thread is closed\"}}"
+			return
+		fi
+		if is_loaded "$thread"; then
+			# Codex keeps the old config: no start status.
+			printf '%s\n' "$thread" >>"$dir/loaded-resumes"
+			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+			return
 		fi
 		send '{"method":"deprecationNotice","params":{"summary":"full history in the thread/resume result is deprecated"},"emittedAtMs":1}'
 		if [ "$mcp" = exitonstart ]; then
@@ -284,6 +370,7 @@ thread_open() {
 		fi
 		;;
 	esac
+	loaded="$loaded $thread"
 	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
@@ -633,6 +720,7 @@ while IFS= read -r line; do
 	mcpServerStatus/list) mcp_list ;;
 	turn/start) turn_start ;;
 	turn/interrupt) turn_interrupt ;;
+	thread/unsubscribe) thread_unsubscribe ;;
 	"") ;;
 	*)
 		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"unknown method\"}}"
