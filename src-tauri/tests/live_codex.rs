@@ -242,9 +242,12 @@ async fn codex_5_a_stray_api_key_is_removed() {
 /// thread with a new bus URL and new instructions. The process runs behind a
 /// wrapper that copies its stdout to a file.
 ///
-/// Recorded: the start statuses after the second `thread/resume`, the time
-/// of the resume, and whether the next bus call uses the new token and the
-/// agent knows the new instructions.
+/// Since issue #205 the driver unloads the thread before each resume. The
+/// test asserts that the next bus call works with the new token and reaches
+/// the bus from the member. It records the start statuses after the second
+/// `thread/resume`, the time of the resume, and whether the agent knows the
+/// new instructions (on Codex a resume does not update them: a known limit,
+/// issue #210, so the test does not fail on it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn codex_6_resume_of_a_loaded_thread() {
     if !live("codex_6_resume_of_a_loaded_thread") {
@@ -329,6 +332,9 @@ async fn codex_6_resume_of_a_loaded_thread() {
         bodies.iter().any(|body| body.contains(PASSWORD))
     );
     assert_eq!(stop_of(&out), Some(StopReason::Completed));
+    assert_tool_ok(&out, "mcp__room__send");
+    assert_eq!(bodies.len(), 2, "the second message came from the member");
+    assert!(bodies[1].starts_with(SECOND));
     driver.shutdown().await.unwrap();
     drop(keeper);
     rig.finish("codex_6_resume_of_a_loaded_thread").await;

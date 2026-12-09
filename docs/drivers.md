@@ -3964,6 +3964,13 @@ A second member kept the process. The first member ran one turn with a bus `send
 
 Thus a resume of a loaded thread does not use the new `config` on 0.158.0: not the bus URL, and not the protocol card. This is a product problem (reported for a new issue). A normal restart of one Codex member while other Codex members keep the process thus gives a member with no bus.
 
+#### The confirmation run of 2026-12-09, after #205 and #206
+
+`develop` with #205 (PR #208: the driver unloads a thread before each resume) and #206 (PR #209: a failed turn with no error text gets an error). codex-cli 0.158.0 (`gpt-5.6-luna`, effort `low`), Claude Code 2.1.335 (`haiku`, effort `low`). The settings files did not change.
+
+- `codex_6_resume_of_a_loaded_thread` passed (2 turns). `thread/resume` on the same process took 45.6 ms, and Codex sent `room` `starting`, then `room` `ready`. The bus call after the resume worked with the new token, and the message came from the member. The agent did not know the new instructions: a resume of a Codex thread does not update `developerInstructions`. This is a known limit (issue #210). The test records it and does not fail on it.
+- `live_room` (Claude `impl`, Codex `reviewer`) failed after 18 s. The kill in the turn of the first review and the relaunch worked (3 processes live at the kill; the startup sweep stopped each one). After the relaunch, the delivery of `#4` to the Codex reviewer failed three times. Each turn had the error text `exceeded retry limit, last status: 429 Too Many Requests`. This is a rate limit of the Codex service on the subscription, not a fault of the app. It is probably also the cause of the earlier failed turns with no error text (`codex_3`, and the scenario run above).
+
 #### A test that fails with a live Codex process
 
 When `codex_3` failed (its assertion panicked), the test binary did not exit: the `codex app-server` process stayed alive, and the runtime of the test waited for it. The dropped driver left the stop of the process to a task that did not run any more. I stopped the process by its pid. `live_common` now kills each process that the test saw, by its checked identity, when a `Rig` is dropped. In the app, the watchdog covers this case.
