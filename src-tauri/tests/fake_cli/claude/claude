@@ -94,6 +94,7 @@ informat=""
 outformat=""
 allowed=""
 card=""
+snapshot=""
 strict=0
 print=0
 verbose=0
@@ -110,6 +111,7 @@ for arg in "$@"; do
         --output-format) outformat="$arg" ;;
         --allowedTools) allowed="$arg" ;;
         --append-system-prompt-file) card="$arg" ;;
+        --system-prompt-snapshot) snapshot="$arg" ;;
     esac
     # A variadic flag takes each value up to the next flag.
     case "$prev2" in
@@ -150,6 +152,7 @@ if [ -n "$session" ]; then
     [ "$partial" = 1 ] || fail "--include-partial-messages is missing"
     [ -n "$mcp" ] || fail "--mcp-config is missing"
     [ -n "$card" ] || fail "--append-system-prompt-file is missing"
+    [ "$snapshot" = off ] || fail "--system-prompt-snapshot is not off"
     [ "$mode" = bypassPermissions ] || fail "the permission mode is not bypassPermissions"
     [ "$allowed" = mcp__room ] || fail "--allowedTools is not mcp__room"
 fi
