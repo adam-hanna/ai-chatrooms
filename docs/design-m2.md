@@ -8,9 +8,9 @@ Rules for a reader who builds from this document:
 
 - The code blocks are the contract. An issue changes a contract only with a change to this document in the same PR, and it edits only the files that it owns (the work plan in PR "M2 design and work plan").
 - Where this document changes a rule of `docs/design.md`, section 13 names the rule. Each other rule of `docs/design.md` stays.
-- Where this document and the PRD differ, section 14 lists the difference. The contracts issue corrects the PRD after the owner accepts the change.
+- Where this document and the PRD differ, section 14 lists the difference. The owner accepted each change on 2026-12-09. The contracts issue (wave 0) corrects the PRD.
 - Items with the mark "M3" or "M4" can exist in the types. M2 code does not implement them.
-- The PR description lists the decisions that the owner must make. No issue builds on an open decision.
+- Section 15 records the decisions of the owner (2026-12-09). No decision of this document is open.
 
 ## 1. Scope
 
@@ -35,7 +35,7 @@ Not in M2:
 
 - **M3.** Adopt existing sessions (F3). Permission presets other than Full auto, and the approvals tray (F6). The context meter, compaction, card re-injection, restart with handoff (F5). `request_compact`. `interrupt`, `steer`, urgent messages and Stop turn (F4). Edit of model, effort, role, prompt and the moderator flag of an agent that exists. The "needs approval" badge of the sidebar.
 - **M4.** `providers.json`, the settings page and its defaults for new agents and new rooms (PRD 11.8), desktop notifications (also for a quiet room and a guardrail hit), export, delete room, the installer, rotating log files (#79, last item).
-- **Interim rules that stay in M2.** Each agent runs on Full auto with the warning badge (design 2.2, "Interim rule for M1"; owner decision 1 in the PR). An agent starts only on the subscription route.
+- **Interim rules that stay in M2.** Each agent runs on Full auto with the warning badge (design 2.2, "Interim rule for M1"; decision 1, section 15). An agent starts only on the subscription route.
 
 ## 2. Module map changes and ownership
 
@@ -527,9 +527,9 @@ pub fn is_quiet(room: &Room, members: &[Member], pending: &[(MemberId, u32)],
 | --- | --- | --- | --- |
 | Depth cap (12) | `Post` and `Decide`, after the routing | The message is stored `capped` with no delivery, and the room event `DepthCapped`. `Continue` (the human) sets its depth to 0, routes it again by rules 3 to 5, and adds `Continued`. | `a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_delivers_it_at_depth_0` |
 | Turns per agent per hour (30) | `ClaimDeliveries` | `Claim::Held(TurnLimit, until)`: `until` is the oldest turn start of the hour plus one hour. The first hold of an episode adds `TurnLimitHit`. Turns of each trigger count. | `the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old` |
-| Concurrent turns per room (3) | `ClaimDeliveries` | `Claim::Held(RoomBusy)` when 3 other members of the room have a delivery `in_turn`. The member goes to `slot_waiters`. A `FinishInputs` that frees a slot wakes the first waiter. First turns and turns of the CLI do not take a slot (owner decision 9). | `a_fourth_claim_waits_and_the_end_of_a_turn_wakes_it` |
+| Concurrent turns per room (3) | `ClaimDeliveries` | `Claim::Held(RoomBusy)` when 3 other members of the room have a delivery `in_turn`. The member goes to `slot_waiters`. A `FinishInputs` that frees a slot wakes the first waiter. First turns and turns of the CLI do not take a slot (decision 9, section 15). | `a_fourth_claim_waits_and_the_end_of_a_turn_wakes_it` |
 | Room turn budget (off) | `ClaimDeliveries` | Each claim that gives a batch adds 1 to `turns_used`. When `turns_used` reached the budget, the claim pauses the room (`PauseReason::TurnBudget`, room event `Paused`) and answers `Held(RoomPaused)`. `Resume` is refused while the budget is reached (`TurnBudgetReached`). | `the_room_pauses_when_the_turn_budget_is_used_and_resume_needs_a_higher_budget` |
-| Duplicate send (60 s) | `Post`, after `validate_draft` | `DuplicateSend`: the same sender, the same body (byte for byte), the same set of recipients after the expansion, in the window. It applies to the human too (owner decision 9). | `the_same_body_to_the_same_members_in_60_s_is_refused` |
+| Duplicate send (60 s) | `Post`, after `validate_draft` | `DuplicateSend`: the same sender, the same body (byte for byte), the same set of recipients after the expansion, in the window. It applies to the human too (decision 9, section 15). | `the_same_body_to_the_same_members_in_60_s_is_refused` |
 | Undecided routing (5 min) | The hub timer | `needs_routing` to `needs_human` (section 5.4) | `an_undecided_message_goes_to_the_human_after_the_timeout` |
 | Quiet room | After each `Post`, `FinishInputs`, `SetMemberStatus` and state change of the room | `rooms.quiet` and `RoomChanged` when it changes. Quiet: the room is `running`, no agent is `starting` or `running`, nothing is `pending` or `in_turn`. A desktop notification is M4. | `the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending` |
 | Closing (human confirms) | `ProposeClose`, `AnswerClose` | Section 5.8 | `close_room_posts_a_proposal_and_only_the_human_closes_the_room` |
@@ -555,16 +555,16 @@ The order in `ClaimDeliveries`: the room state (`closed` gives `Nothing`, `pause
 | `Reopen` | `closed` | `running`, `Reopened`, each agent status `starting` | `member_added(m)` for each active agent |
 
 - Each action emits `RoomChanged`. An action from another state gives `InvalidRoomState { state }`.
-- **Room settings** (`UpdateRoom`, owner decision 6): a new brief adds `brief_rev + 1` and the room event `BriefChanged`; new settings add `SettingsChanged` and wake each active agent. Allowed in `running` and `paused`.
+- **Room settings** (`UpdateRoom`, decision 6, section 15): a new brief adds `brief_rev + 1` and the room event `BriefChanged`; new settings add `SettingsChanged` and wake each active agent. Allowed in `running` and `paused`.
 - **Close** stops each agent process and keeps its session row open, so that **Reopen** resumes each session by ID (PRD F7). A delivery that is `pending` stays `pending` and comes after the reopen. A closed room refuses each post (rule 1) and each decision. Its undecided messages get no timeout while it is closed: the reopen adds their deadlines again.
-- **Quitting the app** changes no room state. At launch the manager starts an actor for each agent of each `running` or `paused` room (owner decision 10). A paused room thus has live sessions and gets no delivery, as during a live pause.
+- **Quitting the app** changes no room state. At launch the manager starts an actor for each agent of each `running` or `paused` room (decision 10, section 15). A paused room thus has live sessions and gets no delivery, as during a live pause.
 
 ### 5.7 Members: add, remove, catch-up (PRD F2)
 
 **Add** (`AddMember`, `hub/lifecycle.rs`). The room is `running` or `paused`. `validate_new_member` checks the rules of the wizard (section 10) and these:
 
-- The name is not the name of any member of the room, also a removed one (`members` has `UNIQUE (room_id, name)`; owner decision 11).
-- `isModerator` only when the room has no active moderator. A change of the moderator in a room that runs is M3 (owner decision 5).
+- The name is not the name of any member of the room, also a removed one (`members` has `UNIQUE (room_id, name)`; decision 11, section 15).
+- `isModerator` only when the room has no active moderator. A change of the moderator in a room that runs is M3 (decision 5, section 15).
 - `worktree` only when the room has a repository path. `CatchUp::ModeratorSummary` only when the room has a moderator that is not the new member.
 - `catchUp.count` for `LastMessages` is 1 to 50 (default 20).
 
@@ -794,11 +794,11 @@ Do not call a bus tool now. Reply with the word "ready" and end your turn.
 - The catch-up takes the newest messages first until the bodies hold `MAX_TURN_INPUT_BYTES`, then shows them in `seq` order. The first line names the true count.
 - `CatchUp::None`: `first_turn.txt` as in M1. `CatchUp::ModeratorSummary`: `first_turn.txt` and the line `The moderator sends you a summary of the room as your next message.`
 - `templates/summary_request.txt`, the body of the `system` message to the moderator (section 5.7): `"{name}" joined the room. Write a short summary of the room for "{name}": the goal, the current tasks, the decisions, the open questions and the relevant commits. Send it with send(to: ["{name}"]).`
-- A `system` message has the human member as `from` (owner decision 8). Its header is `<<<M #50 from "human" (the human), system>>>`. The card says nothing new: the human asked for it.
+- A `system` message has the human member as `from` (decision 8, section 15). Its header is `<<<M #50 from "human" (the human), system>>>`. The card says nothing new: the human asked for it.
 
 ## 8. Bus tools
 
-The token gives the member. `tools/list` reads the member row at each call: the moderator gets `send`, `members`, `read_log`, `route`, `dismiss`, `close_room`; each other agent the first three. A call of a moderator tool checks `is_moderator` again (`NotModerator`). The CLIs read the tool list when they connect, and the moderator flag does not change in a room that runs in M2 (owner decision 5). `request_compact` is M3.
+The token gives the member. `tools/list` reads the member row at each call: the moderator gets `send`, `members`, `read_log`, `route`, `dismiss`, `close_room`; each other agent the first three. A call of a moderator tool checks `is_moderator` again (`NotModerator`). The CLIs read the tool list when they connect, and the moderator flag does not change in a room that runs in M2 (decision 5, section 15). `request_compact` is M3.
 
 ```json
 // route
@@ -851,9 +851,9 @@ pub fn room_slug(room_name: &str, room_id: &RoomId) -> String;
 pub fn plan(repo: &str, room_name: &str, room_id: &RoomId, member: &str, base: Option<&str>) -> WorktreePlan;
 ```
 
-- **Names** (owner decisions 2 and 3). Path: `<repo>/.aichatrooms/worktrees/<slug>/<member>`. Branch: `aichatrooms/<slug>/<member>`. The slug is the room name in lowercase ASCII letters, digits and hyphens (other characters become one hyphen, at most 32 characters, `room` when empty), then `-` and the last 6 hex characters of the room ID (the random part of the UUID v7). Thus two rooms with one name, or a branch that an old database left, do not collide. A member name already matches `[a-z0-9-]{1,24}`. `plan.rs` is a pure module that the hub may import (it runs no git); it is the only part of `worktree` that the hub sees.
+- **Names** (decisions 2 and 3, section 15). Path: `<repo>/.aichatrooms/worktrees/<slug>/<member>`. Branch: `aichatrooms/<slug>/<member>`. The slug is the room name in lowercase ASCII letters, digits and hyphens (other characters become one hyphen, at most 32 characters, `room` when empty), then `-` and the last 6 hex characters of the room ID (the random part of the UUID v7). Thus two rooms with one name, or a branch that an old database left, do not collide. A member name already matches `[a-z0-9-]{1,24}`. `plan.rs` is a pure module that the hub may import (it runs no git); it is the only part of `worktree` that the hub sees.
 - **Creation.** The hub writes `worktree_path`, `branch` and `cwd` (the worktree path) when it creates the member with `worktree: true`. The supervisor runs `ensure` at each start (section 6.4).
-- **`ensure`:** (1) the path is a worktree of the repository on the branch: OK. (2) The path exists and is something else: `PathTaken`. (3) `first_start` and the branch exists: `BranchExists`. (4) Not `first_start` and the branch exists with no worktree (the user deleted the folder): `git worktree prune`, then `git worktree add <path> <branch>`. (5) Else `git worktree add <path> -b <branch> <base>`, where `<base>` is `rooms.base_branch`, or `HEAD` when it is `NULL`. The first `ensure` for a repository adds the line `/.aichatrooms/` to `<git dir>/info/exclude` when no line of that file has it, so the worktrees do not show in `git status` of the main checkout (owner decision 2).
+- **`ensure`:** (1) the path is a worktree of the repository on the branch: OK. (2) The path exists and is something else: `PathTaken`. (3) `first_start` and the branch exists: `BranchExists`. (4) Not `first_start` and the branch exists with no worktree (the user deleted the folder): `git worktree prune`, then `git worktree add <path> <branch>`. (5) Else `git worktree add <path> -b <branch> <base>`, where `<base>` is `rooms.base_branch`, or `HEAD` when it is `NULL`. The first `ensure` for a repository adds the line `/.aichatrooms/` to `<git dir>/info/exclude` when no line of that file has it, so the worktrees do not show in `git status` of the main checkout (decision 2, section 15).
 - **Failure cases.** Not a git repository: the wizard shows it (`inspect`) and disables the worktree toggle (PRD 11.6); at a start it is `NotARepo`, and the member goes to `error` (`WorktreeFailed`). A dirty main checkout: `worktree add` works from the last commit of the base. The wizard says that uncommitted changes are not in the worktrees. The branch exists: `BranchExists`, with the text "the branch … exists; delete it or rename the room". git not found: `GitNotFound`, with the text of the install command.
 - **Repository path.** The wizard uses `RepoInfo.toplevel` as `repoPath` when the user picks a folder inside a repository, and says so.
 - **Status** (`worktree_status` command): the branch, `exists`, the commits ahead of the base (`git rev-list --count <base>..<branch>`), and `dirty` (`git status --porcelain` with `GIT_OPTIONAL_LOCKS=0`). The core stores none of it. The UI reads it when the members panel shows and after `turn_completed` of that member, at most once each 10 s for each member.
@@ -863,9 +863,9 @@ pub fn plan(repo: &str, room_name: &str, room_id: &RoomId, member: &str, base: O
 
 - **Template** = a name and a `NewRoom` (section 3.5). `templates` is not a hub table: the commands write it through `Store::save_template` and `delete_template`. The template name is unique with the case folded.
 - **Save as template** (members panel, PRD 11.4): `room_template(roomId)` builds a `NewRoom` from the room: the name, the brief, the repository path, the base branch, the settings, and each active agent with its fields. The UI asks for the template name and calls `save_template`. With a name that exists, the UI asks to replace it (`replace: true`).
-- **Validation.** `hub/validate.rs::validate_new_room` (M1) adds: at most one agent with `isModerator`; `worktree` only with a git repository (the command checks `inspect` first); the settings ranges of `SETTINGS_LIMITS`; 1 to 12 active agents, also after an Add agent (PRD 1: "2 to about 8 agents"; the cap protects the subscription; owner decision 12). A template is checked with the same function at save, with a placeholder room name when its name is empty.
+- **Validation.** `hub/validate.rs::validate_new_room` (M1) adds: at most one agent with `isModerator`; `worktree` only with a git repository (the command checks `inspect` first); the settings ranges of `SETTINGS_LIMITS`; 1 to 12 active agents, also after an Add agent (PRD 1: "2 to about 8 agents"; the cap protects the subscription; decision 12, section 15). A template is checked with the same function at save, with a placeholder room name when its name is empty.
 - **The wizard** (PRD F1): three steps on one page. (1) Room: name, brief, repository path with `inspect_repo` (git state, branch, dirty warning), base branch select, or a template to start from. (2) Agents: a list with Add, Edit and Remove, each with the agent form. (3) Guardrails (folded by default, the PRD 7.5 defaults). Start calls `create_room`. No launch environment select (v1 has only `native`).
-- **The agent form** (PRD 11.6): name (rules of design 2.1), role (select with free text; a preset fills a default prompt from `rolePresets.ts`), moderator toggle (at most one; turning it on for one agent turns it off for the other after a confirmation, in the wizard only), provider (with its status), model (select from `list_models`, "Default of the CLI" first), effort (the levels of the model; disabled for a model with none), prompt, permission preset (shows Full auto, locked, with the badge; owner decision 1), worktree toggle (disabled with no git repository). Context policy is M3. Add agent uses the same form, plus the catch-up choice (Last N messages, with N; or Moderator summary, only with a moderator).
+- **The agent form** (PRD 11.6): name (rules of design 2.1), role (select with free text; a preset fills a default prompt from `rolePresets.ts`), moderator toggle (at most one; turning it on for one agent turns it off for the other after a confirmation, in the wizard only), provider (with its status), model (select from `list_models`, "Default of the CLI" first), effort (the levels of the model; disabled for a model with none), prompt, permission preset (shows Full auto, locked, with the badge; decision 1, section 15), worktree toggle (disabled with no git repository). Context policy is M3. Add agent uses the same form, plus the catch-up choice (Last N messages, with N; or Moderator summary, only with a moderator).
 
 ## 11. UI boundary
 
@@ -1024,18 +1024,38 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 
 ## 14. PRD changes proposed
 
-The contracts issue makes these changes in the PRD after the owner decides (PR description, "Decisions").
+The owner accepted these changes on 2026-12-09 (section 15). The contracts issue (wave 0) makes them in the PRD.
 
 | # | PRD | Problem | Change |
 | --- | --- | --- | --- |
-| 1 | F2 step 3, 11.2 | F2 says the hub posts a system message for a join; 11.2 shows a join as a room event. | A join and a leave are room events. Agents see the roster line (owner decision 7). |
+| 1 | F2 step 3, 11.2 | F2 says the hub posts a system message for a join; 11.2 shows a join as a room event. | A join and a leave are room events. Agents see the roster line (decision 7, section 15). |
 | 2 | 7.2, 10 | No routing state for a message that waits for the human, that the moderator answered, or that the depth cap holds. | `needs_human`, `answered`, `capped`. M1 rows of `needs_routing` become `needs_human`. |
 | 3 | 7.3 | "Re-flags it once on the moderator's next turn" does not say if it starts a turn. | The delivery goes back to `pending` once, so the next turn of the moderator holds it (section 5.4). |
 | 4 | 7.4 | No form for the needs-routing label, the brief change, or the moderator in the roster line. | Section 7.2. |
-| 5 | 7.5 | The concurrency limit does not say which turns count. "Turns per agent per hour" does not say which turns count. | Delivery turns take a slot; first turns and turns of the CLI do not. Each turn counts for the rate (owner decision 9). |
-| 6 | 8.1, 8.6 | "The drivers must find it in M3" for rate limits. | M2 (#211, owner decision 4). `held` has a reason (`HoldReason`). |
+| 5 | 7.5 | The concurrency limit does not say which turns count. "Turns per agent per hour" does not say which turns count. | Delivery turns take a slot; first turns and turns of the CLI do not. Each turn counts for the rate (decision 9, section 15). |
+| 6 | 8.1, 8.6 | "The drivers must find it in M3" for rate limits. | M2 (#211, decision 4, section 15). `held` has a reason (`HoldReason`). |
 | 7 | 8.2 | Roster changes reach an agent through the roster line; a brief change has no path (#210). | The brief block of section 7.2, the same mechanism. |
-| 8 | 8.7 | Branch `aichatrooms/<room>/<member>`: a room name is free text, and an old branch can collide. | `aichatrooms/<slug>-<6 hex>/<member>`, and `/.aichatrooms/` in `.git/info/exclude` (owner decisions 2 and 3). |
+| 8 | 8.7 | Branch `aichatrooms/<room>/<member>`: a room name is free text, and an old branch can collide. | `aichatrooms/<slug>-<6 hex>/<member>`, and `/.aichatrooms/` in `.git/info/exclude` (decisions 2 and 3, section 15). |
 | 9 | 9 | `close_room` "posts a close proposal": not defined as a message or an event. | A message of kind `result` to the human, and the room event `CloseProposed` (section 5.8). |
-| 10 | 9 | Only the app makes `system` messages; `messages.from_member` must name a member. | A `system` message has the human member as `from` (owner decision 8). |
-| 11 | 13, M1 row | The interim rule "each agent runs on Full auto" says "M1". | It stays until M3 adds the tray (owner decision 1). |
+| 10 | 9 | Only the app makes `system` messages; `messages.from_member` must name a member. | A `system` message has the human member as `from` (decision 8, section 15). |
+| 11 | 13, M1 row | The interim rule "each agent runs on Full auto" says "M1". | It stays until M3 adds the tray (decision 1, section 15). |
+
+## 15. Owner decisions
+
+The owner decided each item on 2026-12-09 (PR #212). The design above follows them.
+
+| # | Decision | Where |
+| --- | --- | --- |
+| 1 | M2 has no approvals tray, so the M1 interim rule stays: each agent runs on Full auto with the warning badge, and the agent form shows the preset locked. M3 adds the other presets. | 1, 10 |
+| 2 | Worktrees stay at the PRD default `<repo>/.aichatrooms/worktrees/<slug>/<member>`. The first worktree of a repository adds `/.aichatrooms/` to `<git dir>/info/exclude`. | 9 |
+| 3 | The branch is `aichatrooms/<slug>/<member>`, where the slug ends with `-` and 6 hex characters of the room ID. | 9 |
+| 4 | Rate and usage limits (#211) are in M2. | 6.5 |
+| 5 | M2 has no change of the moderator and no Edit of an agent in a running room. The moderator is set at creation, or by Add agent when the room has none. M3 Edit does the rest. | 5.7, 8 |
+| 6 | The room brief is editable in M2 (room settings), with the update path of section 7.1. | 5.6, 7.1 |
+| 7 | A join and a leave are room events, not `system` messages. Agents see the roster line. | 3.4, 5.7 |
+| 8 | A `system` message has the human member as `from`. | 7.4 |
+| 9 | Concurrency counts delivery turns only (not first turns, not turns of the CLI). The turn rate counts each turn. The duplicate check also applies to the human. | 5.5 |
+| 10 | A paused room keeps its agent processes, also after a relaunch, and gets no delivery. | 5.6 |
+| 11 | The name of a removed member stays taken in its room. | 5.7 |
+| 12 | A room has at most 12 active agents. | 10 |
+| 13 | The rotating log files of #79 (PRD 12) move to M4. | 1 |
