@@ -25,7 +25,9 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::commands::AppInfo;
 use crate::error::Result;
-use crate::model::{ActivityEvent, MemberView, MessageView, ProviderStatus, RoomSummary};
+use crate::model::{
+    ActivityEvent, MemberView, MessageView, ProviderStatus, RoomEventView, RoomSummary,
+};
 
 // The event names. One on each line, in alphabetical order of the name.
 
@@ -48,8 +50,14 @@ pub const MEMBER_CHANGED: &str = "member://changed";
 pub const MESSAGE_APPENDED: &str = "message://appended";
 /// A refresh of the providers ended. The payload is a list of [`ProviderStatus`].
 pub const PROVIDERS_CHANGED: &str = "providers://changed";
-/// A room is made or its state changed. The payload is [`RoomSummary`].
+/// A room is made, or its state, settings, brief, quiet flag, needs-routing
+/// count, read `seq` or close proposal changed. The payload is
+/// [`RoomSummary`].
 pub const ROOM_CHANGED: &str = "room://changed";
+/// A room event is committed (`docs/design-m2.md`, section 11.2). The
+/// payload is [`RoomEventView`]. The command `read_room_events` returns the
+/// same state.
+pub const ROOM_EVENT: &str = "room://event";
 
 /// Sends the [`CORE_READY`] event to all windows.
 ///
@@ -80,6 +88,7 @@ pub enum UiEvent {
     MessageAppended(MessageView),
     Activity(ActivityEvent),
     ProvidersChanged(Vec<ProviderStatus>),
+    RoomEvent(RoomEventView),
 }
 
 impl UiEvent {
@@ -91,6 +100,7 @@ impl UiEvent {
             Self::MessageAppended(_) => MESSAGE_APPENDED,
             Self::Activity(_) => MEMBER_ACTIVITY,
             Self::ProvidersChanged(_) => PROVIDERS_CHANGED,
+            Self::RoomEvent(_) => ROOM_EVENT,
         }
     }
 
@@ -157,6 +167,12 @@ impl<R: Runtime> EventSink for TauriSink<R> {
 }
 
 /// What the thread of a [`TauriSink`] sends.
+// A resync is rare and the queue holds events, so a box of each event
+// would cost more than the size of the rare small variant.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a resync is rare; each event would need a box"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outgoing {
     Event(UiEvent),
@@ -181,6 +197,7 @@ fn send_to_webview<R: Runtime>(app: &AppHandle<R>, outgoing: &Outgoing) -> tauri
         Outgoing::Event(UiEvent::MessageAppended(message)) => app.emit(name, message),
         Outgoing::Event(UiEvent::Activity(activity)) => app.emit(name, activity),
         Outgoing::Event(UiEvent::ProvidersChanged(providers)) => app.emit(name, providers),
+        Outgoing::Event(UiEvent::RoomEvent(event)) => app.emit(name, event),
         Outgoing::Resync(resync) => app.emit(name, resync),
     }
 }
@@ -596,6 +613,14 @@ mod tests {
             state: RoomState::Running,
             last_seq: 0,
             created_at: 0,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            needs_routing: 0,
+            read_seq: 0,
+            close_proposal: None,
+            has_moderator: false,
         }
     }
 

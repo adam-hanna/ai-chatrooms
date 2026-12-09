@@ -510,6 +510,15 @@ pub(super) mod testing {
                 state: RoomState::Running,
                 next_seq: 1,
                 created_at: 1_700_000_000_000,
+                base_branch: None,
+                settings: Default::default(),
+                pause_reason: None,
+                quiet: false,
+                read_seq: 0,
+                turns_used: 0,
+                roster_rev: 0,
+                brief_rev: 0,
+                close_proposal: None,
             };
             let human = member(&room, "human", MemberKind::Human);
             let implementer = member(&room, "impl", MemberKind::Agent);
@@ -605,6 +614,10 @@ pub(super) mod testing {
             }),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 

@@ -2,6 +2,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { CoreError } from "../core/errors";
+import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { READ_LIMIT } from "./controller";
 import { type CommandName, FakeCore, INFO } from "./fakeCore";
 import {
@@ -435,7 +436,14 @@ describe("actions", () => {
     await settle(() => core.resolve("listRooms", []));
     await settled(() => expect(hook.result.current.state.roomsLoaded).toBe(true));
 
-    const spec = { name: "Room", brief: "", repoPath: "/work/repo", agents: [] };
+    const spec = {
+      name: "Room",
+      brief: "",
+      repoPath: "/work/repo",
+      agents: [],
+      baseBranch: null,
+      settings: DEFAULT_ROOM_SETTINGS,
+    };
     let created: Promise<unknown> = Promise.resolve();
     await settle(() => {
       created = hook.result.current.actions.createRoom(spec);
@@ -467,6 +475,8 @@ describe("actions", () => {
         brief: "",
         repoPath: "/x",
         agents: [],
+        baseBranch: null,
+        settings: DEFAULT_ROOM_SETTINGS,
       });
     });
     // Handle the rejection before it occurs, so that it is never unhandled.

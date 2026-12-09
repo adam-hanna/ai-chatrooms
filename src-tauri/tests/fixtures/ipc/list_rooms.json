@@ -6,7 +6,22 @@
     "repoPath": "/repo",
     "state": "running",
     "lastSeq": 3,
-    "createdAt": 1000
+    "createdAt": 1000,
+    "baseBranch": null,
+    "settings": {
+      "depthCap": 12,
+      "turnsPerAgentPerHour": 30,
+      "concurrentTurns": 3,
+      "turnBudget": null,
+      "duplicateWindowSecs": 60,
+      "routingTimeoutSecs": 300
+    },
+    "pauseReason": null,
+    "quiet": false,
+    "needsRouting": 0,
+    "readSeq": 0,
+    "closeProposal": null,
+    "hasModerator": false
   },
   {
     "id": "room-2",
@@ -15,6 +30,21 @@
     "repoPath": null,
     "state": "running",
     "lastSeq": 0,
-    "createdAt": 2000
+    "createdAt": 2000,
+    "baseBranch": null,
+    "settings": {
+      "depthCap": 12,
+      "turnsPerAgentPerHour": 30,
+      "concurrentTurns": 3,
+      "turnBudget": null,
+      "duplicateWindowSecs": 60,
+      "routingTimeoutSecs": 300
+    },
+    "pauseReason": null,
+    "quiet": false,
+    "needsRouting": 0,
+    "readSeq": 0,
+    "closeProposal": null,
+    "hasModerator": false
   }
 ]

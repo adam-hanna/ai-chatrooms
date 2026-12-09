@@ -34,12 +34,20 @@ use tauri::{Runtime, ipc::Invoke};
 // The areas. Two lines for each area, in alphabetical order.
 mod app;
 pub use app::*;
+mod lifecycle;
+pub use lifecycle::*;
 mod members;
 pub use members::*;
+mod moderation;
+pub use moderation::*;
 mod providers;
 pub use providers::*;
 mod rooms;
 pub use rooms::*;
+mod templates;
+pub use templates::*;
+mod worktrees;
+pub use worktrees::*;
 
 // The error map and the log of the command bodies. It is not an area and has
 // no command.

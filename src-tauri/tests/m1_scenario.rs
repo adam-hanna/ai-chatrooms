@@ -256,12 +256,16 @@ async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, Membe
         model: None,
         effort: None,
         prompt: prompt_of(name),
+        is_moderator: false,
+        worktree: false,
     };
     let spec = NewRoom {
         name: ROOM.to_owned(),
         brief: "Build the invoice export.".to_owned(),
         repo_path: repo.to_string_lossy().into_owned(),
         agents: vec![agent(IMPL, PROVIDER_A), agent(REVIEWER, PROVIDER_B)],
+        base_branch: None,
+        settings: Default::default(),
     };
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot
@@ -1079,6 +1083,10 @@ fn names_it_in_a_pattern(line: &str) -> bool {
 /// line that names one is its definition (`StoreError`, `ProcessError`,
 /// `BusError`) or a match pattern (`NotImplemented` before the `=>` of the
 /// line).
+///
+/// M2 (issue #213) adds two definitions (`HubError`, `SupervisorError`) and
+/// the stubs of wave 0 in the files of [`M2_STUB_FILES`]. Each later M2 issue
+/// removes its file from the list when it builds the code.
 #[test]
 fn no_code_outside_tests_makes_a_not_implemented_value() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1091,6 +1099,10 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
             continue;
         }
         if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let relative = path.strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+        if relative.is_ok_and(|file| M2_STUB_FILES.iter().any(|stub| file == Path::new(stub))) {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1108,13 +1120,27 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
             }
         }
     }
-    assert_eq!(definitions, 3, "the three definitions of wave 0");
+    assert_eq!(
+        definitions, 5,
+        "the three definitions of M1 wave 0 and the two of M2 wave 0"
+    );
     assert_eq!(
         found,
         Vec::<String>::new(),
         "code that makes NotImplemented"
     );
 }
+
+/// The files with the stubs of M2 wave 0 (issue #213), and the issue that
+/// builds each one.
+const M2_STUB_FILES: &[&str] = &[
+    "hub/lifecycle.rs",      // #218
+    "hub/moderation.rs",     // #219
+    "store/hub.rs",          // #215
+    "store/read.rs",         // #215
+    "store/templates.rs",    // #215
+    "supervisor/manager.rs", // #223 (list_models)
+];
 
 /// The rule of the source check itself: a pattern passes, and an arm that
 /// returns the variant does not (review of PR #160, P2-3).

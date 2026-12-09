@@ -63,7 +63,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -83,7 +83,7 @@ use crate::drivers::{
     ErrorKind, LaunchConfig, TurnInput,
 };
 use crate::events::{EventSink, UiEvent};
-use crate::hub::HubHandle;
+use crate::hub::{Claim, HubHandle};
 use crate::model::{
     ActivityEvent, ActivityKind, InputId, Member, MemberError, MemberErrorKind, MemberId,
     MemberKind, MemberState, MemberStatus, PermissionPreset, ProviderId, Room, Route, SessionId,
@@ -92,6 +92,7 @@ use crate::model::{
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
 use crate::store::{NewTurn, SessionRow, Store, StoreError, SupervisorStore, TurnUsage};
+use crate::worktree::Git;
 
 /// The time limit of `start` and `resume`, with the readiness check and the
 /// creation of the driver before them.
@@ -350,6 +351,10 @@ pub(crate) struct ActorContext {
     pub(crate) scratch_root: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
+    /// The git runner of the worktree step (`docs/design-m2.md`, section
+    /// 6.4).
+    #[expect(dead_code, reason = "the worktree step of the start reads it (#221)")]
+    pub(crate) git: Arc<Git>,
 }
 
 /// The one place that issues a bus URL. On `Err` the agent does not start,
@@ -369,7 +374,17 @@ fn issue_bus_url(bus: &dyn BusEndpoints, member: &MemberRef) -> Result<BusUrl, D
 pub(crate) struct Signals {
     wake: AtomicBool,
     retry: AtomicBool,
+    /// [`NO_STOP`], [`STOP_KEEP_SESSION`] or [`STOP_END_SESSION`]. A stop
+    /// that ends the session wins over one that keeps it.
+    stop: AtomicU8,
 }
+
+/// No stop is asked.
+const NO_STOP: u8 = 0;
+/// A stop that keeps the session row (a closed room).
+const STOP_KEEP_SESSION: u8 = 1;
+/// A stop that ends the session row (a removed member).
+const STOP_END_SESSION: u8 = 2;
 
 /// The side of the manager: the inbox and the signals of one actor.
 #[derive(Debug, Clone)]
@@ -405,6 +420,22 @@ impl MemberLink {
         self.signal(&self.signals.retry, MemberCommand::Retry)
     }
 
+    /// Signals a stop of the member (`docs/design-m2.md`, section 6.2).
+    /// Never waits. `false` when the actor stopped.
+    pub(crate) fn stop(&self, end_session: bool) -> bool {
+        let level = if end_session {
+            STOP_END_SESSION
+        } else {
+            STOP_KEEP_SESSION
+        };
+        // The flag first: a full inbox then still gives the signal.
+        self.signals.stop.fetch_max(level, Ordering::SeqCst);
+        match self.inbox.try_send(MemberCommand::Stop { end_session }) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
     fn signal(&self, flag: &AtomicBool, command: MemberCommand) -> bool {
         // The flag first: a full inbox then still gives the signal.
         flag.store(true, Ordering::SeqCst);
@@ -435,6 +466,12 @@ impl Signals {
         }
         if self.wake.swap(false, Ordering::SeqCst) {
             inputs.push(Input::Wake);
+        }
+        match self.stop.swap(NO_STOP, Ordering::SeqCst) {
+            NO_STOP => {}
+            level => inputs.push(Input::Stop {
+                end_session: level == STOP_END_SESSION,
+            }),
         }
         inputs
     }
@@ -613,6 +650,7 @@ pub(crate) async fn run_actor(
                         message: "the database cannot be read now; click Retry".to_owned(),
                     }),
                     route: None,
+                    hold: None,
                 };
                 if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
                     tracing::warn!(member = %member, %error, "cannot set the member status");
@@ -624,7 +662,9 @@ pub(crate) async fn run_actor(
                             let _ = reply.send(());
                             return ActorExit::Stopped;
                         }
-                        Some(MemberCommand::Wake | MemberCommand::Retry) => {
+                        Some(
+                            MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
+                        ) => {
                             if signals
                                 .take()
                                 .iter()
@@ -739,7 +779,9 @@ impl Actor {
                     self.replies.push(reply);
                     self.ready.push_back(Input::Shutdown);
                 }
-                Next::Command(Some(MemberCommand::Wake | MemberCommand::Retry)) => {
+                Next::Command(Some(
+                    MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
+                )) => {
                     self.ready.extend(self.signals.take());
                 }
                 Next::Event(Some(event)) => self.ready.push_back(Input::Driver(event)),
@@ -867,10 +909,16 @@ impl Actor {
                     .hub
                     .claim_deliveries(self.id().clone(), input.clone())
                     .await;
+                // `docs/design-m2.md`, section 6.2: the M1 rows of `Claimed`
+                // stay as they are.
                 match answer {
-                    Ok(batch) => {
+                    Ok(claim) => {
                         self.effect_ok("Claim");
-                        self.ready.push_back(Input::Claimed(input, batch));
+                        self.ready.push_back(match claim {
+                            Claim::Batch(batch) => Input::Claimed(input, Some(batch)),
+                            Claim::Nothing => Input::Claimed(input, None),
+                            Claim::Held(hold) => Input::ClaimHeld(input, hold),
+                        });
                     }
                     Err(error) => self.effect_failed(Effect::Claim(input), &error),
                 }
@@ -961,6 +1009,15 @@ impl Actor {
                 self.stopped = true;
             }
             Effect::Log(text) => tracing::debug!(member = %self.id(), "{text}"),
+            // M2 (`docs/design-m2.md`, section 6.2). The machine of wave 0
+            // gives none of them. Issue #221 writes them.
+            Effect::WakeAt(_) | Effect::StopDriver | Effect::PrepareWorkspace => {
+                tracing::debug!(
+                    member = %self.id(),
+                    effect = effect_kind(&effect),
+                    "an M2 effect is not built yet; it is ignored"
+                );
+            }
         }
     }
 
@@ -1510,6 +1567,7 @@ impl Actor {
                     ErrorKind::LoginNeeded => "login_needed",
                     ErrorKind::OutputLost => "output_lost",
                     ErrorKind::Other => "other",
+                    ErrorKind::RateLimited { .. } => "rate_limited",
                 };
                 let payload = json!({
                     "message": message,
@@ -1811,6 +1869,9 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
         Effect::Log(_) => "Log",
+        Effect::WakeAt(_) => "WakeAt",
+        Effect::StopDriver => "StopDriver",
+        Effect::PrepareWorkspace => "PrepareWorkspace",
     }
 }
 
@@ -1874,6 +1935,10 @@ mod tests {
             scratch_root: dir.path().join("scratch"),
             clock: Arc::new(ManualClock::new()),
             limits: Limits::default(),
+            git: Arc::new(crate::worktree::Git::new(
+                providers.env(),
+                Arc::clone(&spawner),
+            )),
         };
         let room = Room {
             id: crate::model::RoomId::from("room"),
@@ -1883,6 +1948,15 @@ mod tests {
             state: crate::model::RoomState::Running,
             next_seq: 1,
             created_at: 0,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
         };
         let member = Member {
             id: MemberId::from("member"),
@@ -1901,6 +1975,10 @@ mod tests {
             status: MemberStatus::new(MemberState::Idle),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         };
         let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let driver = provider
@@ -2019,8 +2097,11 @@ mod tests {
                 kind: crate::model::MessageKind::Message,
                 reply_to: None,
                 body: "hello".into(),
+                routing: Default::default(),
             }],
             roster: None,
+            brief: None,
+            needs_routing: 0,
         };
         let text = super::super::turn_input::render_turn_input(&batch, &marker);
         assert!(text.contains(marker.as_str()));

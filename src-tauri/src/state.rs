@@ -44,6 +44,7 @@ use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
+use crate::worktree::Git;
 
 /// The limit of [`Core::shutdown`] (`docs/design.md`, section 4.4).
 pub const CORE_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -81,6 +82,7 @@ pub struct Core {
     events: Arc<dyn EventSink>,
     bus: Option<Arc<BusServer>>,
     processes: Option<Arc<ProcessManager>>,
+    git: Option<Arc<Git>>,
     /// What [`Core::abort`] stops. One lock for the whole call, so that two
     /// calls do not share the work, and the state stays in the core until the
     /// work is done, so that a cancelled call loses nothing.
@@ -165,6 +167,9 @@ pub struct CoreParts {
     pub bus: Option<Arc<BusServer>>,
     /// The process manager. `None` in tests of the commands.
     pub processes: Option<Arc<ProcessManager>>,
+    /// The git runner of the worktrees (`docs/design-m2.md`, section 9).
+    /// `None` in tests of the commands that do not give one.
+    pub git: Option<Arc<Git>>,
     /// The tasks of the core: the hub task, the supervisor manager task, and
     /// each other task that the core starts. `Core::abort` aborts them. A task
     /// that starts tasks of its own keeps them in a `JoinSet` (the manager
@@ -200,6 +205,7 @@ impl CoreParts {
             events,
             bus: None,
             processes: None,
+            git: None,
             tasks: Vec::new(),
         }
     }
@@ -215,6 +221,13 @@ impl CoreParts {
     #[must_use]
     pub fn with_processes(mut self, processes: Arc<ProcessManager>) -> Self {
         self.processes = Some(processes);
+        self
+    }
+
+    /// Adds the git runner.
+    #[must_use]
+    pub fn with_git(mut self, git: Arc<Git>) -> Self {
+        self.git = Some(git);
         self
     }
 
@@ -543,6 +556,13 @@ impl Core {
         )
         .await;
 
+        // The git runner of the worktrees. Each git run is a recorded child
+        // of the manager, with the agent environment (issue #216).
+        let git = Arc::new(Git::new(
+            providers.env(),
+            Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
+        ));
+
         // 6. The channel of the supervisor first, so that the hub gets its
         // link before the manager runs.
         let (supervisors, supervisor_rx) = supervisor_channel();
@@ -570,6 +590,7 @@ impl Core {
         )
         .with_bus(Arc::clone(&bus))
         .with_processes(Arc::clone(&manager))
+        .with_git(Arc::clone(&git))
         .with_task(hub_task);
         let deps = SupervisorDeps {
             store,
@@ -580,6 +601,7 @@ impl Core {
             events,
             scratch_root,
             core_token: parts.token(),
+            git,
         };
         let manager_task = spawn_supervisor_with(supervisor_rx, deps, supervisor);
         let core = Self::from_parts(parts.with_task(manager_task));
@@ -606,6 +628,7 @@ impl Core {
             events: parts.events,
             bus: parts.bus,
             processes: parts.processes,
+            git: parts.git,
             weak: parts.token.downgrade(),
             stop: tokio::sync::Mutex::new(StopState {
                 tasks: parts.tasks,
@@ -880,6 +903,11 @@ impl Core {
     /// Returns the bus server, when the core has one.
     pub fn bus(&self) -> Option<&Arc<BusServer>> {
         self.bus.as_ref()
+    }
+
+    /// Returns the git runner of the worktrees, when the core has one.
+    pub fn git(&self) -> Option<&Arc<Git>> {
+        self.git.as_ref()
     }
 
     /// Returns the process manager, when the core has one.

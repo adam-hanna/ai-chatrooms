@@ -195,6 +195,7 @@ pub struct NoLink;
 impl SupervisorLink for NoLink {
     fn member_added(&self, _member: MemberId) {}
     fn wake(&self, _member: MemberId) {}
+    fn stop_member(&self, _member: MemberId, _end_session: bool) {}
 }
 
 /// An event sink that keeps each event and signals each one.
@@ -648,8 +649,12 @@ impl Rig {
                     model: None,
                     effort: None,
                     prompt: String::new(),
+                    is_moderator: false,
+                    worktree: false,
                 })
                 .collect(),
+            base_branch: None,
+            settings: Default::default(),
         };
         let snapshot = hub.create_room(spec).await.unwrap();
         let agents = agents

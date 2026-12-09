@@ -203,7 +203,11 @@ impl Harness {
                 model: None,
                 effort: None,
                 prompt: "Review each result.".to_owned(),
+                is_moderator: false,
+                worktree: false,
             }],
+            base_branch: None,
+            settings: Default::default(),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let member = snapshot

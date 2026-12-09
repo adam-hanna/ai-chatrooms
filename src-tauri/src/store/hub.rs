@@ -1,21 +1,26 @@
-//! `HubWriter`: each write to `rooms`, `members`, `messages` and `deliveries`
-//! (`docs/design.md`, sections 3.2 and 3.3).
+//! `HubWriter`: each write to `rooms`, `members`, `messages`, `deliveries`,
+//! `routing_decisions` and `room_events` (`docs/design.md`, sections 3.2 and
+//! 3.3; `docs/design-m2.md`, section 4.2).
 //!
-//! No other file of the crate writes to these four tables
+//! No other file of the crate writes to these six tables
 //! (`tests/architecture.rs` checks it). `HubWriter` is not `Clone`, and each
 //! method takes `&mut self`: only the hub task holds it.
 //!
 //! Each method is one transaction on the write pool. A method that fails
 //! changes nothing.
+//!
+//! The M2 methods of wave 0 (#213) that return [`StoreError::NotImplemented`]
+//! are stubs with their final signatures. Issue #215 writes them.
 
 use sqlx::SqlitePool;
 
-use super::rows::{self, delivery_message_columns};
+use super::rows::{self, delivery_message_columns, room_columns};
 use super::{StoreError, StoreResult};
 use crate::model::{
-    Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS, MAX_TURN_INPUT_BYTES, Member,
-    MemberId, MemberKind, MemberState, MemberStatus, Message, MessageKind, Room, RoomId, RoomState,
-    RoutingState, Seq, TurnId,
+    ContextRevs, Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS, MAX_TURN_INPUT_BYTES,
+    Member, MemberId, MemberKind, MemberState, MemberStatus, Message, MessageKind, PauseReason,
+    Room, RoomEvent, RoomEventKind, RoomId, RoomSettings, RoomState, RoutingDecision, RoutingState,
+    Seq, TurnId, UnixMillis,
 };
 
 /// The writer of the hub tables. [`super::Store::take_hub_writer`] gives it
@@ -68,7 +73,8 @@ pub struct RecoveryReport {
 /// are the columns that [`rows::delivery_from_row`] reads.
 macro_rules! returning_delivery {
     () => {
-        " RETURNING room_id, seq, recipient, state, attempts, input_id, turn_id"
+        " RETURNING room_id, seq, recipient, state, attempts, input_id, turn_id, \
+         needs_routing, reflagged, routed_by, route_note"
     };
 }
 
@@ -127,8 +133,9 @@ impl HubWriter {
         Ok(report)
     }
 
-    /// Writes a new room with its members, in one transaction. The room gets
-    /// the settings `{}`.
+    /// Writes a new room with its members, in one transaction, with each
+    /// field of the rows: also the settings, the base branch, the worktree,
+    /// the catch-up and the seen revisions.
     ///
     /// # Errors
     ///
@@ -145,22 +152,38 @@ impl HubWriter {
         }
         let mut tx = rows::begin_write(&self.writer).await?;
         sqlx::query(
-            "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, created_at) \
-             VALUES (?, ?, ?, ?, ?, '{}', ?, ?)",
+            "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, \
+               created_at, base_branch, pause_reason, quiet, read_seq, turns_used, roster_rev, \
+               brief_rev, close_proposal_seq) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room.id.as_str())
         .bind(&room.name)
         .bind(&room.brief)
         .bind(room.repo_path.as_deref())
         .bind(room.state.as_str())
+        .bind(rows::settings_json(&room.settings)?)
         .bind(room.next_seq)
         .bind(room.created_at)
+        .bind(room.base_branch.as_deref())
+        .bind(room.pause_reason.map(|reason| reason.as_str()))
+        .bind(room.quiet)
+        .bind(room.read_seq)
+        .bind(i64::from(room.turns_used))
+        .bind(i64::from(room.roster_rev))
+        .bind(i64::from(room.brief_rev))
+        .bind(room.close_proposal)
         .execute(&mut *tx)
         .await
         .map_err(|error| {
             rows::write_error(
                 error,
-                || format!("a room with the name {:?} or the ID {} exists", room.name, room.id),
+                || {
+                    format!(
+                        "a room with the name {:?} or the ID {} exists",
+                        room.name, room.id
+                    )
+                },
                 || format!("room {}: a row that it refers to does not exist", room.id),
             )
         })?;
@@ -169,8 +192,9 @@ impl HubWriter {
             sqlx::query(
                 "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, \
                    model, effort, prompt, permission_preset, launch_env, cwd, state, \
-                   status_json, joined_seq, removed_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   status_json, joined_seq, removed_at, worktree_path, branch, catch_up_json, \
+                   seen_json) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(member.id.as_str())
             .bind(room.id.as_str())
@@ -189,6 +213,10 @@ impl HubWriter {
             .bind(rows::status_json(&member.status)?)
             .bind(member.joined_seq)
             .bind(member.removed_at)
+            .bind(member.worktree_path.as_deref())
+            .bind(member.branch.as_deref())
+            .bind(rows::to_json(&member.catch_up, "catch_up_json")?)
+            .bind(rows::to_json(&member.seen, "seen_json")?)
             .execute(&mut *tx)
             .await
             .map_err(|error| {
@@ -478,22 +506,35 @@ impl HubWriter {
         Ok(changed)
     }
 
-    /// Writes the state of a room. M1 has no command for it: the tests of the
-    /// hub use it to close a room (routing rule 1). M2 pauses and closes rooms.
+    /// Writes the state of a room and its pause reason, and returns the room.
+    /// The reason is `Some` only for `Paused`: the call writes `None` for
+    /// each other state.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] when the room does not exist.
-    pub async fn set_room_state(&mut self, room: &RoomId, state: RoomState) -> StoreResult<()> {
-        let result = sqlx::query("UPDATE rooms SET state = ? WHERE id = ?")
-            .bind(state.as_str())
-            .bind(room.as_str())
-            .execute(&self.writer)
-            .await?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!("room {room}")));
-        }
-        Ok(())
+    pub async fn set_room_state(
+        &mut self,
+        room: &RoomId,
+        state: RoomState,
+        reason: Option<PauseReason>,
+    ) -> StoreResult<Room> {
+        let reason = if state == RoomState::Paused {
+            reason
+        } else {
+            None
+        };
+        let row = sqlx::query(concat!(
+            "UPDATE rooms SET state = ?, pause_reason = ? WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(state.as_str())
+        .bind(reason.map(|reason| reason.as_str()))
+        .bind(room.as_str())
+        .fetch_optional(&self.writer)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        rows::room_from_row(&row)
     }
 
     /// Writes the state, the error and the route of a member.
@@ -516,6 +557,223 @@ impl HubWriter {
             return Err(StoreError::NotFound(format!("member {member}")));
         }
         Ok(())
+    }
+}
+
+/// The M2 writes (`docs/design-m2.md`, section 4.2).
+impl HubWriter {
+    /// `append_message`, plus the decision `reply` for `decision.seq` and the
+    /// routing state `answered` of that message, in one transaction
+    /// (`docs/design-m2.md`, section 5.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when that message is decided.
+    pub async fn append_reply(
+        &mut self,
+        draft: &NewMessage,
+        recipients: &[MemberId],
+        decision: &RoutingDecision,
+    ) -> StoreResult<Message> {
+        let _ = (draft, recipients, decision);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Writes a new brief (and `brief_rev + 1`) or new settings. `None`: no
+    /// change of that part. Returns the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn update_room(
+        &mut self,
+        room: &RoomId,
+        brief: Option<&str>,
+        settings: Option<&RoomSettings>,
+    ) -> StoreResult<Room> {
+        let _ = (room, brief, settings);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Writes the quiet flag of a room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_quiet(&mut self, room: &RoomId, quiet: bool) -> StoreResult<()> {
+        let _ = (room, quiet);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Moves the read `seq` of the human forward. It never moves back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_read_seq(&mut self, room: &RoomId, seq: Seq) -> StoreResult<()> {
+        let _ = (room, seq);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Adds one delivery turn to the turn count of the room (the turn
+    /// budget, PRD 7.5). Returns the new count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn add_turn_used(&mut self, room: &RoomId) -> StoreResult<u32> {
+        let count: Option<i64> = sqlx::query_scalar(
+            "UPDATE rooms SET turns_used = turns_used + 1 WHERE id = ? RETURNING turns_used",
+        )
+        .bind(room.as_str())
+        .fetch_optional(&self.writer)
+        .await?;
+        let count = count.ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// Opens (`Some`) or clears (`None`) the close proposal of a room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_close_proposal(&mut self, room: &RoomId, seq: Option<Seq>) -> StoreResult<()> {
+        let _ = (room, seq);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Inserts a late joiner with `joined_seq` = the next `seq`, and adds 1
+    /// to `roster_rev` of its room. Returns the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the name is taken in the room,
+    /// also by a removed member.
+    pub async fn add_member(&mut self, member: &Member) -> StoreResult<Room> {
+        let _ = member;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Sets `removed_at`, adds 1 to `roster_rev`, and sets each `pending`
+    /// delivery of the member to `failed`. Returns the `seq` of each message
+    /// whose delivery failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the member does not exist.
+    pub async fn remove_member(
+        &mut self,
+        member: &MemberId,
+        at: UnixMillis,
+    ) -> StoreResult<Vec<Seq>> {
+        let _ = (member, at);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Writes the revisions that the agent has (`docs/design-m2.md`,
+    /// section 7.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the member does not exist.
+    pub async fn set_seen(&mut self, member: &MemberId, seen: &ContextRevs) -> StoreResult<()> {
+        let _ = (member, seen);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// One transaction: the decision row, the routing state of the message,
+    /// and for a route one `pending` delivery for each recipient with
+    /// `routed_by` and `route_note`. Returns the message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the message is decided.
+    pub async fn decide(
+        &mut self,
+        decision: &RoutingDecision,
+        recipients: &[MemberId],
+        new_state: RoutingState,
+    ) -> StoreResult<Message> {
+        let _ = (decision, recipients, new_state);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Sets the routing state of a message from `from` to `to`. `false`
+    /// when the message is not in `from`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn set_routing_state(
+        &mut self,
+        room: &RoomId,
+        seq: Seq,
+        from: RoutingState,
+        to: RoutingState,
+    ) -> StoreResult<bool> {
+        let _ = (room, seq, from, to);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Continue: depth 0, the routing state and the deliveries of a `capped`
+    /// message, in one transaction. Returns the message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the message is not `capped`.
+    pub async fn release_capped(
+        &mut self,
+        room: &RoomId,
+        seq: Seq,
+        state: RoutingState,
+        recipients: &[MemberId],
+        needs_routing: bool,
+    ) -> StoreResult<Message> {
+        let _ = (room, seq, state, recipients, needs_routing);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The re-flag: a `done` `needs_routing` delivery of the moderator back
+    /// to `pending` with `reflagged = 1`. `false` when no such delivery with
+    /// `reflagged = 0` exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn reflag(
+        &mut self,
+        room: &RoomId,
+        seq: Seq,
+        moderator: &MemberId,
+    ) -> StoreResult<bool> {
+        let _ = (room, seq, moderator);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Closes each `pending` `needs_routing` delivery of the member whose
+    /// message is decided: `done`, with no turn. Returns the count.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn close_decided(&mut self, member: &MemberId) -> StoreResult<u32> {
+        let _ = member;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Appends a room event with `at_seq = next_seq - 1` of the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn append_room_event(
+        &mut self,
+        room: &RoomId,
+        kind: &RoomEventKind,
+        at: UnixMillis,
+    ) -> StoreResult<RoomEvent> {
+        let _ = (room, kind, at);
+        Err(StoreError::NotImplemented)
     }
 }
 
@@ -548,6 +806,15 @@ pub(super) mod testing {
             state: RoomState::Running,
             next_seq: 1,
             created_at: 1_700_000_000_000,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
         }
     }
 
@@ -569,6 +836,10 @@ pub(super) mod testing {
             status: MemberStatus::new(MemberState::Starting),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 
@@ -590,6 +861,10 @@ pub(super) mod testing {
             status: MemberStatus::new(MemberState::Idle),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 
@@ -719,6 +994,7 @@ mod tests {
                 message: "not found".to_owned(),
             }),
             route: Some(Route::ApiKey),
+            hold: None,
         };
         let members = vec![human(&room), agent(&room, "impl"), moderator];
         writer.create_room(&room, &members).await.unwrap();
@@ -906,6 +1182,10 @@ mod tests {
                 attempts: 0,
                 input_id: None,
                 turn_id: None,
+                needs_routing: false,
+                reflagged: false,
+                routed_by: None,
+                route_note: None,
             })
             .collect();
         assert_eq!(deliveries, expected);
@@ -986,7 +1266,7 @@ mod tests {
         send(&mut writer, &room, &h, &[&a]).await;
 
         for state in [RoomState::Paused, RoomState::Closed] {
-            writer.set_room_state(&room.id, state).await.unwrap();
+            writer.set_room_state(&room.id, state, None).await.unwrap();
             assert_eq!(store.room(&room.id).await.unwrap().unwrap().state, state);
             let claimed = writer
                 .claim_deliveries(&a.id, &InputId::from("input"))
@@ -1000,7 +1280,7 @@ mod tests {
         }
 
         writer
-            .set_room_state(&room.id, RoomState::Running)
+            .set_room_state(&room.id, RoomState::Running, None)
             .await
             .unwrap();
         let claimed = writer
@@ -1010,7 +1290,7 @@ mod tests {
         assert_eq!(claimed.len(), 1);
 
         let error = writer
-            .set_room_state(&RoomId::from("ghost"), RoomState::Closed)
+            .set_room_state(&RoomId::from("ghost"), RoomState::Closed, None)
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
@@ -1057,6 +1337,10 @@ mod tests {
                 attempts: 0,
                 input_id: Some(first.clone()),
                 turn_id: Some(turn.clone()),
+                needs_routing: false,
+                reflagged: false,
+                routed_by: None,
+                route_note: None,
             })
             .collect();
         assert_eq!(changed, expected);
@@ -1164,6 +1448,10 @@ mod tests {
                 attempts: 0,
                 input_id: None,
                 turn_id: None,
+                needs_routing: false,
+                reflagged: false,
+                routed_by: None,
+                route_note: None,
             };
             assert_eq!(changed, vec![expected.clone()]);
             assert_eq!(store.deliveries(&room.id, 1).await.unwrap(), vec![expected]);
@@ -1205,6 +1493,10 @@ mod tests {
                 attempts: attempt,
                 input_id: None,
                 turn_id: None,
+                needs_routing: false,
+                reflagged: false,
+                routed_by: None,
+                route_note: None,
             };
             assert_eq!(changed, vec![expected.clone()]);
             assert_eq!(store.deliveries(&room.id, 1).await.unwrap(), vec![expected]);
@@ -1255,7 +1547,7 @@ mod tests {
             .await
             .unwrap();
         writer
-            .set_room_state(&closed.id, RoomState::Closed)
+            .set_room_state(&closed.id, RoomState::Closed, None)
             .await
             .unwrap();
 
@@ -1310,6 +1602,7 @@ mod tests {
                 message: "exited".to_owned(),
             }),
             route: Some(Route::Subscription),
+            hold: None,
         };
         for member in [&h, &fresh, &tired, &finished, &waiting, &removed, &sleeper] {
             writer.set_member_status(&member.id, &busy).await.unwrap();
@@ -1380,11 +1673,13 @@ mod tests {
                     message: "run the login command".to_owned(),
                 }),
                 route: Some(Route::Subscription),
+                hold: None,
             },
             MemberStatus {
                 state: MemberState::Idle,
                 error: None,
                 route: Some(Route::ApiKey),
+                hold: None,
             },
             MemberStatus::new(MemberState::Running),
         ];
@@ -1638,7 +1933,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_room_writes_empty_settings() {
+    async fn create_room_writes_the_settings_of_the_room() {
         let (_dir, store, mut writer) = open().await;
         let room = room("alpha");
         writer.create_room(&room, &[]).await.unwrap();
@@ -1647,7 +1942,8 @@ mod tests {
             .fetch_one(&store.reader)
             .await
             .unwrap();
-        assert_eq!(settings, "{}");
+        let settings: crate::model::RoomSettings = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings, room.settings);
     }
 
     /// Two rooms, each with a human and an agent, and one message with
@@ -1942,5 +2238,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seqs_of(&claimed), vec![1, 2]);
+    }
+
+    /// The version of the M2 migration.
+    fn m2_version() -> i64 {
+        crate::store::MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "m2 rooms")
+            .map(|migration| migration.version)
+            .unwrap()
+    }
+
+    /// The M2 migration on an M1 database (`docs/design-m2.md`, section
+    /// 4.1). The test is here because it writes the hub tables of M1.
+    #[tokio::test]
+    async fn the_m2_migration_keeps_the_rows_of_an_m1_database() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        use crate::model::{CatchUp, ContextRevs, MemberErrorKind, RoomSettings};
+        use crate::store::MIGRATOR;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::store::DATABASE_FILE);
+        // An M1 database: only the migrations before M2, with M1 rows.
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let m1 = sqlx::migrate::Migrator::with_migrations(
+                MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < m2_version())
+                    .cloned()
+                    .collect(),
+            );
+            m1.run(&pool).await.unwrap();
+            for statement in [
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('r', 'room', 'running', '{}', 3, 1)",
+                "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+                 VALUES ('h', 'r', 'human', 'human', '', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, state, status_json, \
+                 joined_seq) VALUES ('a', 'r', 'impl', 'agent', 'r', 'p', 'error', \
+                 '{\"error\":{\"kind\":\"login_needed\",\"message\":\"log in\"}}', 0)",
+                "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+                 routing_state, created_at) VALUES ('r', 1, 'h', '[]', 'message', 'x', 0, \
+                 'needs_routing', 2)",
+                "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+                 routing_state, created_at) VALUES ('r', 2, 'h', '[\"a\"]', 'message', 'y', 0, \
+                 'addressed', 3)",
+                "INSERT INTO deliveries (room_id, seq, recipient, state) VALUES ('r', 2, 'a', 'pending')",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+
+        let store = Store::open(&path).await.unwrap();
+        let last = MIGRATOR.iter().map(|m| m.version).max().unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), last);
+        let room = store.room(&RoomId::from("r")).await.unwrap().unwrap();
+        assert_eq!(room.settings, RoomSettings::default());
+        assert_eq!(room.pause_reason, None);
+        assert!(!room.quiet);
+        assert_eq!((room.read_seq, room.turns_used), (0, 0));
+        assert_eq!((room.roster_rev, room.brief_rev), (0, 0));
+        assert_eq!(room.close_proposal, None);
+
+        let member = store.member(&MemberId::from("a")).await.unwrap().unwrap();
+        assert_eq!(member.status.hold, None);
+        assert_eq!(
+            member.status.error.map(|error| error.kind),
+            Some(MemberErrorKind::LoginNeeded)
+        );
+        assert_eq!(member.catch_up, CatchUp::default());
+        assert_eq!(member.seen, ContextRevs::default());
+
+        let messages = store.messages(&room.id, None, 10, None).await.unwrap();
+        let states: Vec<RoutingState> = messages
+            .iter()
+            .map(|message| message.routing_state)
+            .collect();
+        assert_eq!(states, [RoutingState::NeedsHuman, RoutingState::Addressed]);
+        assert_eq!(store.needs_human_count(&room.id).await.unwrap(), 1);
+
+        let deliveries = store.deliveries(&room.id, 2).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert!(!deliveries[0].reflagged);
+        assert!(!deliveries[0].needs_routing);
+        store.close().await;
     }
 }

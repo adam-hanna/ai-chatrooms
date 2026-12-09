@@ -252,6 +252,8 @@ impl Recorder {
 impl SupervisorLink for Recorder {
     fn member_added(&self, _member: MemberId) {}
 
+    fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+
     fn wake(&self, member: MemberId) {
         // Commit before delivery (PRD 5): a woken member finds a committed
         // pending delivery. The test also gets the `next_seq` of the room, so
@@ -431,7 +433,7 @@ fn launch(
         let mut writer = store.take_hub_writer().unwrap();
         let report = writer.recover().await.unwrap();
         if let Some((room, state)) = room_state {
-            writer.set_room_state(&room, state).await.unwrap();
+            writer.set_room_state(&room, state, None).await.unwrap();
         }
         *lock(&rec.store) = Some(store.clone());
         let link: Arc<dyn SupervisorLink> = Arc::clone(&rec) as Arc<dyn SupervisorLink>;
@@ -489,8 +491,12 @@ impl Harness {
                     model: None,
                     effort: None,
                     prompt: String::new(),
+                    is_moderator: false,
+                    worktree: false,
                 })
                 .collect(),
+            base_branch: None,
+            settings: Default::default(),
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let room = snapshot.room.id;
@@ -1752,7 +1758,8 @@ impl Runner {
             .hub
             .claim_deliveries(self.agents[agent].clone(), InputId::from(input.as_str()))
             .await
-            .unwrap_or_else(|error| panic!("{}: the claim failed: {error:?}", self.step));
+            .unwrap_or_else(|error| panic!("{}: the claim failed: {error:?}", self.step))
+            .into_batch();
         self.check_batch(agent, batch.as_ref());
         let seqs = self.model.claim(agent, &input);
         if !seqs.is_empty() {
@@ -2425,7 +2432,11 @@ impl Runner {
                     .await;
                 if self.model.claimable(agent).is_empty() {
                     // The update changes no row, so the trigger does not fire.
-                    assert!(matches!(answer, Ok(None)), "{}: {answer:?}", self.step);
+                    assert!(
+                        matches!(answer, Ok(ai_chatrooms::hub::Claim::Nothing)),
+                        "{}: {answer:?}",
+                        self.step
+                    );
                     None
                 } else {
                     Some(answer.map(drop))

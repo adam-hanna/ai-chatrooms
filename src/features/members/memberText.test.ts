@@ -54,6 +54,8 @@ const ERROR_HINTS = {
     "The app did not find the CLI of this provider. Install the CLI, then click Retry.",
   start_check_failed: "The CLI did not pass the start check. Update the CLI, then click Retry.",
   process_exited: "The process of the agent stopped. Click Retry to start it again.",
+  worktree_failed:
+    "The app could not make the git worktree of the agent. Correct the repository, then click Retry.",
   other: "Click Retry to try again.",
 } satisfies Record<MemberErrorKind, string>;
 

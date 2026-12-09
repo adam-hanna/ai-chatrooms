@@ -6,7 +6,22 @@
     "repoPath": "/repo",
     "state": "running",
     "lastSeq": 0,
-    "createdAt": 3000
+    "createdAt": 3000,
+    "baseBranch": null,
+    "settings": {
+      "depthCap": 12,
+      "turnsPerAgentPerHour": 30,
+      "concurrentTurns": 3,
+      "turnBudget": null,
+      "duplicateWindowSecs": 60,
+      "routingTimeoutSecs": 300
+    },
+    "pauseReason": null,
+    "quiet": false,
+    "needsRouting": 0,
+    "readSeq": 0,
+    "closeProposal": null,
+    "hasModerator": false
   },
   "members": [
     {
@@ -23,7 +38,13 @@
       "error": null,
       "route": null,
       "pendingDeliveries": 0,
-      "removed": false
+      "removed": false,
+      "isModerator": false,
+      "hold": null,
+      "cwd": null,
+      "worktreePath": null,
+      "branch": null,
+      "joinedSeq": 0
     },
     {
       "id": "m-new-impl",
@@ -39,7 +60,13 @@
       "error": null,
       "route": null,
       "pendingDeliveries": 0,
-      "removed": false
+      "removed": false,
+      "isModerator": false,
+      "hold": null,
+      "cwd": null,
+      "worktreePath": null,
+      "branch": null,
+      "joinedSeq": 0
     }
   ]
 }

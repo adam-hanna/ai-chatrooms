@@ -19,14 +19,16 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use super::StoreError;
 use super::StoreResult;
 use crate::model::{
-    Delivery, InputId, Member, MemberError, MemberId, MemberStatus, Message, ProviderId, Room,
-    RoomId, Route, Seq, TurnId, UnixMillis,
+    CatchUp, ContextRevs, Delivery, Hold, InputId, Member, MemberError, MemberId, MemberStatus,
+    Message, ProviderId, Room, RoomId, RoomSettings, Route, RoutingDecision, Seq, TurnId,
+    UnixMillis,
 };
 
 /// The columns of `rooms` that [`room_from_row`] reads.
 macro_rules! room_columns {
     () => {
-        "id, name, brief, repo_path, state, next_seq, created_at"
+        "id, name, brief, repo_path, state, next_seq, created_at, base_branch, settings_json, \
+         pause_reason, quiet, read_seq, turns_used, roster_rev, brief_rev, close_proposal_seq"
     };
 }
 
@@ -34,7 +36,8 @@ macro_rules! room_columns {
 macro_rules! member_columns {
     () => {
         "id, room_id, name, kind, role, is_moderator, provider, model, effort, prompt, \
-         permission_preset, launch_env, cwd, state, status_json, joined_seq, removed_at"
+         permission_preset, launch_env, cwd, state, status_json, joined_seq, removed_at, \
+         worktree_path, branch, catch_up_json, seen_json"
     };
 }
 
@@ -49,7 +52,15 @@ macro_rules! message_columns {
 /// The columns of `deliveries` (alias `d`) that [`delivery_from_row`] reads.
 macro_rules! delivery_columns {
     () => {
-        "d.room_id, d.seq, d.recipient, d.state, d.attempts, d.input_id, d.turn_id"
+        "d.room_id, d.seq, d.recipient, d.state, d.attempts, d.input_id, d.turn_id, \
+         d.needs_routing, d.reflagged, d.routed_by, d.route_note"
+    };
+}
+
+/// The columns of `routing_decisions` that [`decision_from_row`] reads.
+macro_rules! decision_columns {
+    () => {
+        "room_id, seq, decided_by, action, to_json, note, decided_at"
     };
 }
 
@@ -61,13 +72,16 @@ macro_rules! delivery_message_columns {
         concat!(
             $crate::store::rows::message_columns!(),
             ", d.recipient AS d_recipient, d.state AS d_state, d.attempts AS d_attempts, \
-             d.input_id AS d_input_id, d.turn_id AS d_turn_id"
+             d.input_id AS d_input_id, d.turn_id AS d_turn_id, \
+             d.needs_routing AS d_needs_routing, d.reflagged AS d_reflagged, \
+             d.routed_by AS d_routed_by, d.route_note AS d_route_note"
         )
     };
 }
 
 pub(super) use {
-    delivery_columns, delivery_message_columns, member_columns, message_columns, room_columns,
+    decision_columns, delivery_columns, delivery_message_columns, member_columns, message_columns,
+    room_columns,
 };
 
 /// The part of a [`MemberStatus`] in `members.status_json`. The state has its
@@ -80,6 +94,9 @@ struct StatusJson {
     error: Option<MemberError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route: Option<Route>,
+    /// M2. An M1 row has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hold: Option<Hold>,
 }
 
 /// The time now, in milliseconds since the Unix epoch. A clock before the
@@ -232,9 +249,15 @@ pub(super) fn status_json(status: &MemberStatus) -> StoreResult<String> {
         &StatusJson {
             error: status.error.clone(),
             route: status.route,
+            hold: status.hold,
         },
         "status_json",
     )
+}
+
+/// The `settings_json` text of room settings.
+pub(super) fn settings_json(settings: &RoomSettings) -> StoreResult<String> {
+    to_json(settings, "settings_json")
 }
 
 /// A row of `rooms` ([`room_columns`]).
@@ -247,6 +270,15 @@ pub(super) fn room_from_row(row: &SqliteRow) -> StoreResult<Room> {
         state: get_enum(row, "state")?,
         next_seq: get_i64(row, "next_seq")?,
         created_at: get_i64(row, "created_at")?,
+        base_branch: get_opt_text(row, "base_branch")?,
+        settings: parse_json(&get_text(row, "settings_json")?, "settings_json")?,
+        pause_reason: get_opt_enum(row, "pause_reason")?,
+        quiet: get::<bool>(row, "quiet")?,
+        read_seq: get_i64(row, "read_seq")?,
+        turns_used: get_u32(row, "turns_used")?,
+        roster_rev: get_u32(row, "roster_rev")?,
+        brief_rev: get_u32(row, "brief_rev")?,
+        close_proposal: get_opt_i64(row, "close_proposal_seq")?,
     })
 }
 
@@ -271,9 +303,14 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
             state: get_enum(row, "state")?,
             error: status.error,
             route: status.route,
+            hold: status.hold,
         },
         joined_seq: get_i64(row, "joined_seq")?,
         removed_at: get_opt_i64(row, "removed_at")?,
+        worktree_path: get_opt_text(row, "worktree_path")?,
+        branch: get_opt_text(row, "branch")?,
+        catch_up: parse_json::<CatchUp>(&get_text(row, "catch_up_json")?, "catch_up_json")?,
+        seen: parse_json::<ContextRevs>(&get_text(row, "seen_json")?, "seen_json")?,
     })
 }
 
@@ -305,6 +342,10 @@ pub(super) fn delivery_from_row(row: &SqliteRow) -> StoreResult<Delivery> {
         attempts: get_u32(row, "attempts")?,
         input_id: get_opt_text(row, "input_id")?.map(InputId),
         turn_id: get_opt_text(row, "turn_id")?.map(TurnId),
+        needs_routing: get::<bool>(row, "needs_routing")?,
+        reflagged: get::<bool>(row, "reflagged")?,
+        routed_by: get_opt_text(row, "routed_by")?.map(MemberId),
+        route_note: get_opt_text(row, "route_note")?,
     })
 }
 
@@ -320,8 +361,25 @@ pub(super) fn delivery_and_message_from_row(row: &SqliteRow) -> StoreResult<(Del
         attempts: get_u32(row, "d_attempts")?,
         input_id: get_opt_text(row, "d_input_id")?.map(InputId),
         turn_id: get_opt_text(row, "d_turn_id")?.map(TurnId),
+        needs_routing: get::<bool>(row, "d_needs_routing")?,
+        reflagged: get::<bool>(row, "d_reflagged")?,
+        routed_by: get_opt_text(row, "d_routed_by")?.map(MemberId),
+        route_note: get_opt_text(row, "d_route_note")?,
     };
     Ok((delivery, message))
+}
+
+/// A row of `routing_decisions` ([`decision_columns`]).
+pub(super) fn decision_from_row(row: &SqliteRow) -> StoreResult<RoutingDecision> {
+    Ok(RoutingDecision {
+        room_id: RoomId(get_text(row, "room_id")?),
+        seq: get_i64(row, "seq")?,
+        decided_by: MemberId(get_text(row, "decided_by")?),
+        action: get_enum(row, "action")?,
+        to: parse_json(&get_text(row, "to_json")?, "to_json")?,
+        note: get_opt_text(row, "note")?,
+        decided_at: get_i64(row, "decided_at")?,
+    })
 }
 
 /// The `(seq, recipient)` pair of a row.
@@ -349,6 +407,7 @@ mod tests {
                 message: "log in".to_owned(),
             }),
             route: Some(Route::Subscription),
+            hold: None,
         };
         let json = status_json(&status).unwrap();
         let back: StatusJson = parse_json(&json, "status_json").unwrap();

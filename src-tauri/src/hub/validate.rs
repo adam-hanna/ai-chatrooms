@@ -926,6 +926,15 @@ pub(super) mod fixtures {
             state: RoomState::Running,
             next_seq: last_seq + 1,
             created_at: 0,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
         }
     }
 
@@ -948,6 +957,10 @@ pub(super) mod fixtures {
             status: MemberStatus::new(MemberState::Idle),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
         }
     }
 
@@ -1580,6 +1593,8 @@ mod tests {
             model: None,
             effort: None,
             prompt: String::new(),
+            is_moderator: false,
+            worktree: false,
         }
     }
 
@@ -1589,6 +1604,8 @@ mod tests {
             brief: "Refactor billing.".into(),
             repo_path: dir.to_string_lossy().into_owned(),
             agents: names.iter().map(|name| new_agent(name)).collect(),
+            base_branch: None,
+            settings: Default::default(),
         }
     }
 

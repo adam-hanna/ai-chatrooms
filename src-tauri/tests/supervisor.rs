@@ -555,7 +555,7 @@ impl AgentDriver for TestDriver {
 type HeldClaim = (
     MemberId,
     ai_chatrooms::model::InputId,
-    oneshot::Sender<Result<Option<TurnBatch>, HubError>>,
+    oneshot::Sender<Result<ai_chatrooms::hub::Claim, HubError>>,
 );
 
 #[derive(Default)]
@@ -659,6 +659,8 @@ fn spawn_hub_proxy(real: HubHandle, faults: Arc<HubFaults>, progress: Progress) 
                     real.shutdown().await;
                     let _ = reply.send(());
                 }
+                // The M2 commands: the M1 supervisor sends none of them.
+                other => panic!("the supervisor sent an M2 hub command: {other:?}"),
             }
             progress.bump();
         }
@@ -790,7 +792,14 @@ impl Harness {
         let manager = if config.no_supervisor {
             None
         } else {
+            // A spawner of its own: the count of `spawner` shows when each
+            // task of the supervisor ended.
+            let git = Arc::new(ai_chatrooms::worktree::Git::new(
+                service.env(),
+                ProcessManager::without_watchdog(store.process_log()),
+            ));
             let deps = SupervisorDeps {
+                git,
                 store: store.clone(),
                 hub: proxy,
                 providers: service,
@@ -887,11 +896,15 @@ impl Harness {
                         model: None,
                         effort: None,
                         prompt: prompt_of(name),
+                        is_moderator: false,
+                        worktree: false,
                     };
                     edit(&mut agent);
                     agent
                 })
                 .collect(),
+            base_branch: None,
+            settings: Default::default(),
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let ids = snapshot
@@ -1097,6 +1110,7 @@ struct NoLink;
 impl ai_chatrooms::hub::SupervisorLink for NoLink {
     fn member_added(&self, _member: MemberId) {}
     fn wake(&self, _member: MemberId) {}
+    fn stop_member(&self, _member: MemberId, _end_session: bool) {}
 }
 
 fn uuid_like() -> String {
@@ -1155,6 +1169,7 @@ fn human_item(seq: i64, body: &str) -> TurnItem {
         kind: MessageKind::Message,
         reply_to: None,
         body: body.to_owned(),
+        routing: Default::default(),
     }
 }
 
@@ -1281,6 +1296,8 @@ async fn a_human_message_for_an_idle_member_gives_one_prompt_with_the_exact_text
         recipient_name: "a".to_owned(),
         items: vec![human_item(seq, "hello <<<not a header>>>")],
         roster: None,
+        brief: None,
+        needs_routing: 0,
     };
     assert_eq!(*text, render_turn_input(&batch, &marker_of(text)));
     h.fake.release("t1");
@@ -2274,7 +2291,7 @@ async fn shutdown_with_a_claim_open_waits_for_the_answer_and_returns_the_deliver
     let shutdown = tokio::spawn(async move { supervisor.shutdown().await });
     let (member, input, reply) = h.faults.held.lock().unwrap().take().unwrap();
     let answer = h.hub.claim_deliveries(member, input).await;
-    assert!(answer.as_ref().unwrap().is_some());
+    assert!(answer.as_ref().unwrap().is_batch());
     let _ = reply.send(answer);
     tokio::time::timeout(WAIT, shutdown).await.unwrap().unwrap();
     h.stop().await;
@@ -2344,7 +2361,7 @@ async fn a_full_inbox_does_not_lose_a_wake() {
     h.hub_round_trip().await;
     // The held claim gets an empty answer, as if it came before the posts.
     let (_, _, reply) = h.faults.held.lock().unwrap().take().unwrap();
-    let _ = reply.send(Ok(None));
+    let _ = reply.send(Ok(ai_chatrooms::hub::Claim::Nothing));
     // Only the wake flag can start the next claim.
     h.wait_delivery(&room.id, first, a, DeliveryState::Done)
         .await;
@@ -3828,7 +3845,7 @@ async fn a_prompt_during_a_turn_of_the_cli_returns_its_input_with_no_restart() {
     assert!(h.fake.cli_turn(a, turn(vec![wait("cli")])).await);
     let (member, input, reply) = h.faults.held.lock().unwrap().take().unwrap();
     let answer = h.hub.claim_deliveries(member, input).await;
-    assert!(answer.as_ref().unwrap().is_some());
+    assert!(answer.as_ref().unwrap().is_batch());
     let _ = reply.send(answer);
     h.wait_delivery(&room.id, seq, a, DeliveryState::Pending)
         .await;
@@ -3864,6 +3881,25 @@ async fn a_prompt_during_a_turn_of_the_cli_returns_its_input_with_no_restart() {
             (TurnTrigger::Cli, true),
             (TurnTrigger::Delivery, false),
         ]
+    );
+    h.finish().await;
+}
+
+/// M2 wave 0 (issue #213): the manager answers `ListModels` with
+/// `NotImplemented` until issue #223 builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_models_answers_not_implemented_in_wave_0() {
+    let h = Harness::start(Config::default()).await;
+    let answer = h
+        .supervisor
+        .list_models(ai_chatrooms::model::ProviderId::from("test"), false)
+        .await;
+    assert!(
+        matches!(
+            answer,
+            Err(ai_chatrooms::supervisor::SupervisorError::NotImplemented)
+        ),
+        "{answer:?}"
     );
     h.finish().await;
 }

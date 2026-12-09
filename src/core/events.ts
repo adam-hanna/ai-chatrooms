@@ -11,6 +11,7 @@ import type { CoreResync } from "../bindings/CoreResync";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSummary } from "../bindings/RoomSummary";
 
 /** Keep one entry on each line, in alphabetical order. */
@@ -22,6 +23,7 @@ export const EVENTS = {
   messageAppended: "message://appended",
   providersChanged: "providers://changed",
   roomChanged: "room://changed",
+  roomEvent: "room://event",
 } as const;
 
 /** The payload of each event, by its name. */
@@ -34,6 +36,8 @@ export type EventPayloads = {
   [EVENTS.messageAppended]: MessageView;
   [EVENTS.providersChanged]: ProviderStatus[];
   [EVENTS.roomChanged]: RoomSummary;
+  /** A room event: a join, a pause, a guardrail (docs/design-m2.md, section 3.4). */
+  [EVENTS.roomEvent]: RoomEventView;
 };
 
 export type EventName = keyof EventPayloads;
@@ -70,6 +74,11 @@ export function onMemberChanged(handler: (member: MemberView) => void): Promise<
 /** Calls `handler` when a message is committed, and again when one of its deliveries fails. */
 export function onMessageAppended(handler: (message: MessageView) => void): Promise<UnlistenFn> {
   return on(EVENTS.messageAppended, handler);
+}
+
+/** Calls `handler` when the core writes a room event. */
+export function onRoomEvent(handler: (event: RoomEventView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.roomEvent, handler);
 }
 
 /** Calls `handler` for each driver event of a turn. */

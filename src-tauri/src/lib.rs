@@ -6,6 +6,7 @@
 
 pub mod bus_mcp;
 pub mod cli_env;
+pub mod clock;
 pub mod commands;
 pub mod data_dir;
 pub mod drivers;

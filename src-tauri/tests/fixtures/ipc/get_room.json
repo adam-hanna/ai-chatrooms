@@ -6,7 +6,22 @@
     "repoPath": "/repo",
     "state": "running",
     "lastSeq": 3,
-    "createdAt": 1000
+    "createdAt": 1000,
+    "baseBranch": null,
+    "settings": {
+      "depthCap": 12,
+      "turnsPerAgentPerHour": 30,
+      "concurrentTurns": 3,
+      "turnBudget": null,
+      "duplicateWindowSecs": 60,
+      "routingTimeoutSecs": 300
+    },
+    "pauseReason": null,
+    "quiet": false,
+    "needsRouting": 0,
+    "readSeq": 0,
+    "closeProposal": null,
+    "hasModerator": false
   },
   "members": [
     {
@@ -23,7 +38,13 @@
       "error": null,
       "route": null,
       "pendingDeliveries": 0,
-      "removed": false
+      "removed": false,
+      "isModerator": false,
+      "hold": null,
+      "cwd": null,
+      "worktreePath": null,
+      "branch": null,
+      "joinedSeq": 0
     },
     {
       "id": "m-impl",
@@ -39,7 +60,13 @@
       "error": null,
       "route": "subscription",
       "pendingDeliveries": 2,
-      "removed": false
+      "removed": false,
+      "isModerator": false,
+      "hold": null,
+      "cwd": "/repo",
+      "worktreePath": null,
+      "branch": null,
+      "joinedSeq": 0
     },
     {
       "id": "m-reviewer",
@@ -52,10 +79,19 @@
       "effort": "high",
       "permissionPreset": "full_auto",
       "state": "error",
-      "error": { "kind": "login_needed", "message": "Log in to the fake CLI." },
+      "error": {
+        "kind": "login_needed",
+        "message": "Log in to the fake CLI."
+      },
       "route": null,
       "pendingDeliveries": 1,
-      "removed": false
+      "removed": false,
+      "isModerator": false,
+      "hold": null,
+      "cwd": "/repo",
+      "worktreePath": null,
+      "branch": null,
+      "joinedSeq": 0
     }
   ]
 }

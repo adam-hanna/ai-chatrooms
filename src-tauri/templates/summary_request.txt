@@ -1,0 +1,1 @@
+"{name}" joined the room. Write a short summary of the room for "{name}": the goal, the current tasks, the decisions, the open questions and the relevant commits. Send it with send(to: ["{name}"]).

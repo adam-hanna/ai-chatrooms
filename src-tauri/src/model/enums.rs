@@ -141,6 +141,14 @@ pub enum RoutingState {
     /// M2.
     Dismissed,
     StoredOnly,
+    /// No moderator decides it: rule 5, a timeout, or a removed moderator.
+    /// The human decides it; the moderator still can (`docs/design-m2.md`,
+    /// section 3.1).
+    NeedsHuman,
+    /// The moderator or the human answered it with `send(reply_to)`.
+    Answered,
+    /// The depth cap held it. Continue delivers it.
+    Capped,
 }
 text_enum!(RoutingState {
     Addressed => "addressed",
@@ -148,6 +156,9 @@ text_enum!(RoutingState {
     Routed => "routed",
     Dismissed => "dismissed",
     StoredOnly => "stored_only",
+    NeedsHuman => "needs_human",
+    Answered => "answered",
+    Capped => "capped",
 });
 
 /// The state of a delivery (PRD 7.4).
@@ -238,6 +249,9 @@ pub enum MemberErrorKind {
     StartCheckFailed,
     ProcessExited,
     Other,
+    /// The worktree step of the start failed (`docs/design-m2.md`, section
+    /// 6.4).
+    WorktreeFailed,
 }
 text_enum!(MemberErrorKind {
     LoginNeeded => "login_needed",
@@ -245,6 +259,7 @@ text_enum!(MemberErrorKind {
     StartCheckFailed => "start_check_failed",
     ProcessExited => "process_exited",
     Other => "other",
+    WorktreeFailed => "worktree_failed",
 });
 
 /// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and
@@ -362,6 +377,84 @@ pub enum EndReason {
 }
 text_enum!(EndReason { Exited => "exited", Stopped => "stopped", Swept => "swept" });
 
+/// Why a room is paused (`docs/design-m2.md`, section 3.1). The column
+/// `rooms.pause_reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    /// The human paused the room.
+    Human,
+    /// The room turn budget is used (PRD 7.5).
+    TurnBudget,
+}
+text_enum!(PauseReason { Human => "human", TurnBudget => "turn_budget" });
+
+/// Why a member does not get its deliveries now (PRD 8.1, `held`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    RoomPaused,
+    /// The concurrent turns of the room are all taken.
+    RoomBusy,
+    /// The turns per agent per hour are used.
+    TurnLimit,
+    /// The provider gave a rate or usage limit.
+    RateLimited,
+}
+text_enum!(HoldReason {
+    RoomPaused => "room_paused",
+    RoomBusy => "room_busy",
+    TurnLimit => "turn_limit",
+    RateLimited => "rate_limited",
+});
+
+/// The action of a routing decision: the column `routing_decisions.action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionAction {
+    Route,
+    Reply,
+    Dismiss,
+}
+text_enum!(DecisionAction { Route => "route", Reply => "reply", Dismiss => "dismiss" });
+
+/// A change of the state of a room that the human asks for (PRD F7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum RoomAction {
+    Pause,
+    Resume,
+    Close,
+    Reopen,
+}
+text_enum!(RoomAction {
+    Pause => "pause",
+    Resume => "resume",
+    Close => "close",
+    Reopen => "reopen",
+});
+
+/// What the first turn of a late joiner holds (PRD F2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CatchUpKind {
+    /// A member of the new room: the first turn of M1.
+    #[default]
+    None,
+    LastMessages,
+    ModeratorSummary,
+}
+text_enum!(CatchUpKind {
+    None => "none",
+    LastMessages => "last_messages",
+    ModeratorSummary => "moderator_summary",
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +503,11 @@ mod tests {
         check(TurnState::ALL);
         check(TurnEventKind::ALL);
         check(EndReason::ALL);
+        check(PauseReason::ALL);
+        check(HoldReason::ALL);
+        check(DecisionAction::ALL);
+        check(RoomAction::ALL);
+        check(CatchUpKind::ALL);
     }
 
     #[test]
@@ -417,6 +515,8 @@ mod tests {
         // The schema comments of PRD 10 and the UI use these exact texts.
         assert_eq!(DeliveryState::InTurn.as_str(), "in_turn");
         assert_eq!(RoutingState::NeedsRouting.as_str(), "needs_routing");
+        // The data step of the M2 migration writes this text.
+        assert_eq!(RoutingState::NeedsHuman.as_str(), "needs_human");
         assert_eq!(PermissionPreset::FullAuto.as_str(), "full_auto");
         assert_eq!(MemberState::NeedsApproval.as_str(), "needs_approval");
         assert_eq!(CredentialState::LoginNeeded.as_str(), "login_needed");

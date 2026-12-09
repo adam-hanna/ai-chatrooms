@@ -130,6 +130,7 @@ function domainOf(event: CoreEvent): Domain | null {
     case "member://changed":
     case "member://activity":
     case "message://appended":
+    case "room://event":
       return "room";
   }
 }

@@ -1,25 +1,25 @@
 //! The hub task: it owns the [`HubWriter`] and handles one [`HubCommand`] at a
 //! time (PRD 5, "Rules the implementation must keep", PRD 7.1, 7.2, 7.4;
-//! `docs/design.md`, section 4.1).
+//! `docs/design.md`, section 4.1; `docs/design-m2.md`, section 5).
 //!
 //! The rules of the task:
 //!
 //! - It waits only for the store. [`SupervisorLink`] and [`EventSink`] never
 //!   block, so a slow supervisor or a slow webview cannot stop the hub, and no
 //!   cycle of waits exists.
-//! - It keeps no cache. Each command reads the rows that it needs from the
-//!   store before its write. The hub is the only writer of the hub tables, so
-//!   these reads are current. Thus a failed write leaves no stale state, and a
-//!   new hub on the same database continues from the rows. The depth of an
-//!   agent message comes from the `in_turn` deliveries of the sender in the
-//!   store.
-//! - A command does at most one write, in one transaction. After the commit
-//!   the command does no step that can fail. It emits the UI events, then
-//!   signals the supervisor, then answers the caller, with the values that it
-//!   read before the write and the rows that the write returned. Thus a
-//!   listener or a woken member always finds the committed rows, the events of
-//!   new messages come in `seq` order, and a caller that has its answer knows
-//!   that the events and the signals of its command are out.
+//! - It keeps no source of truth in memory. Each command reads the rows that
+//!   it needs from the store before its write. The hub is the only writer of
+//!   the hub tables, so these reads are current. The four values in memory
+//!   are derived, and a restart loses no message by their loss
+//!   (`docs/design-m2.md`, section 5.1): `last_turn_depths`, `slot_waiters`,
+//!   `deadlines` and `input_revs`.
+//! - A command writes in as few transactions as it can. After its last
+//!   commit the command does no step that can fail. It emits the UI events,
+//!   then signals the supervisor, then answers the caller, with the values
+//!   that it read before the write and the rows that the write returned.
+//!   Thus a listener or a woken member always finds the committed rows, the
+//!   events of new messages come in `seq` order, and a caller that has its
+//!   answer knows that the events and the signals of its command are out.
 //! - A store error answers the command with [`HubError::Store`]. The write did
 //!   not occur, and the task continues.
 //! - A caller that dropped its reply does not undo a committed post: the
@@ -30,34 +30,62 @@
 //!   of a claim dropped its reply, it returns the deliveries to `pending`
 //!   with no attempt counted (a second write) and wakes the member. When the
 //!   caller drops its reply after the answer, the hub cannot see it.
+//! - The loop waits for the next command or for the first deadline of the
+//!   escalation timer (`moderation::on_deadline`). A deadline is one step, as
+//!   a command is.
 //! - `Shutdown` closes the queue. The task handles each command that is
 //!   already in the queue, answers each `Shutdown`, and ends. A later call of
 //!   the handle gets [`HubError::Stopped`].
 //!
+//! The M2 parts are in their own files, as `impl Hub` blocks with the hooks
+//! of `docs/design-m2.md`, section 5.2: `lifecycle.rs`, `moderation.rs`,
+//! `batch.rs`, and the pure functions of `guardrails.rs`.
+//!
 //! Message bodies are not logged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use super::guardrails::{self, ClaimFacts, ClaimGate};
 use super::routing::{depth, route};
 use super::validate::{validate_draft, validate_new_room};
 use super::{
-    HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, Reply, SupervisorLink,
-    TurnBatch, TurnItem,
+    Claim, HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, Reply, SupervisorLink,
 };
+use crate::clock::{SystemClock, WallClock};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
-    DeliveryState, HUMAN_MEMBER_NAME, InputId, LaunchEnv, Member, MemberId, MemberKind,
-    MemberState, MemberStatus, MemberView, MessageDraft, MessageView, NewRoom, PermissionPreset,
-    PostReceipt, Room, RoomId, RoomSnapshot, RoomState, RoomSummary, TurnId, UnixMillis,
+    CatchUp, ContextRevs, DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, LaunchEnv,
+    Member, MemberId, MemberKind, MemberState, MemberStatus, MemberView, MessageDraft, MessageView,
+    NewRoom, PauseReason, PermissionPreset, PostReceipt, Room, RoomEventKind, RoomEventView,
+    RoomId, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, TurnId, UnixMillis,
 };
 use crate::store::{HubWriter, InputOutcome, Store, StoreError};
+use crate::worktree::plan;
 
-/// Starts the hub task. Returns its handle and the task.
+/// One hour in milliseconds: the window of the turn rate (PRD 7.5).
+const HOUR_MILLIS: UnixMillis = 3_600_000;
+
+/// The options of [`spawn_hub_with`].
+#[derive(Clone)]
+pub struct HubOptions {
+    /// The wall clock of the hub. The app gives a [`SystemClock`].
+    pub clock: Arc<dyn WallClock>,
+}
+
+impl Default for HubOptions {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+/// Starts the hub task with the system clock. Returns its handle and the
+/// task.
 ///
 /// Run [`HubWriter::recover`] before this call, at startup: the hub does not
 /// reset the deliveries that an earlier core left `in_turn`.
@@ -67,14 +95,19 @@ pub fn spawn_hub(
     link: Arc<dyn SupervisorLink>,
     events: Arc<dyn EventSink>,
 ) -> (HubHandle, JoinHandle<()>) {
+    spawn_hub_with(writer, store, link, events, HubOptions::default())
+}
+
+/// Starts the hub task with these options. Returns its handle and the task.
+pub fn spawn_hub_with(
+    writer: HubWriter,
+    store: Store,
+    link: Arc<dyn SupervisorLink>,
+    events: Arc<dyn EventSink>,
+    options: HubOptions,
+) -> (HubHandle, JoinHandle<()>) {
     let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
-    let hub = Hub {
-        writer,
-        store,
-        link,
-        events,
-        last_turn_depths: HashMap::new(),
-    };
+    let hub = Hub::new(writer, store, link, events, options.clock);
     let task = tokio::spawn(async move {
         drop(hub.run(rx).await);
     });
@@ -82,35 +115,83 @@ pub fn spawn_hub(
 }
 
 /// The effects of a command, after its commit and before its answer, in
-/// this order: the UI events, then `member_added`, then `wake`.
+/// this order: the UI events, then `member_added`, then `stop_member`, then
+/// `wake`.
 #[derive(Default)]
-struct After {
-    events: Vec<UiEvent>,
-    added: Vec<MemberId>,
-    wakes: Vec<MemberId>,
+pub(super) struct After {
+    pub(super) events: Vec<UiEvent>,
+    pub(super) added: Vec<MemberId>,
+    /// `(member, end_session)` for `SupervisorLink::stop_member`.
+    pub(super) stops: Vec<(MemberId, bool)>,
+    pub(super) wakes: Vec<MemberId>,
 }
 
 /// The state of the hub task.
-struct Hub {
-    writer: HubWriter,
-    store: Store,
-    link: Arc<dyn SupervisorLink>,
-    events: Arc<dyn EventSink>,
+pub(super) struct Hub {
+    pub(super) writer: HubWriter,
+    pub(super) store: Store,
+    pub(super) link: Arc<dyn SupervisorLink>,
+    pub(super) events: Arc<dyn EventSink>,
+    /// The only source of the wall time of the hub.
+    pub(super) clock: Arc<dyn WallClock>,
     /// For each member: the highest depth of the input messages of its last
     /// delivery turn (a finish with `Done` or a counted retry: the agent got
     /// the messages). A message from a turn with no input message, such as
     /// a turn that the CLI started by itself (issue #195), takes the depth of
     /// that turn (PRD 7.1). Kept in memory only: such a turn needs a live
     /// agent process, and no agent process outlives the core.
-    last_turn_depths: HashMap<MemberId, u32>,
+    pub(super) last_turn_depths: HashMap<MemberId, u32>,
+    /// The members that wait for a turn slot of their room, in order
+    /// (the concurrency guardrail, PRD 7.5).
+    pub(super) slot_waiters: HashMap<RoomId, VecDeque<MemberId>>,
+    /// The escalation timer of PRD 7.3: the deadline of each message that
+    /// the moderator has not decided, in time order.
+    pub(super) deadlines: BTreeSet<(UnixMillis, RoomId, Seq)>,
+    /// The context revisions that each claimed input carries
+    /// (`docs/design-m2.md`, section 7.1).
+    pub(super) input_revs: HashMap<InputId, ContextRevs>,
 }
 
 impl Hub {
+    pub(super) fn new(
+        writer: HubWriter,
+        store: Store,
+        link: Arc<dyn SupervisorLink>,
+        events: Arc<dyn EventSink>,
+        clock: Arc<dyn WallClock>,
+    ) -> Self {
+        Self {
+            writer,
+            store,
+            link,
+            events,
+            clock,
+            last_turn_depths: HashMap::new(),
+            slot_waiters: HashMap::new(),
+            deadlines: BTreeSet::new(),
+            input_revs: HashMap::new(),
+        }
+    }
+
     /// Handles the commands until the queue is closed and empty. Returns the
     /// writer, so that a test can start a new hub on the same database.
-    async fn run(mut self, mut rx: mpsc::Receiver<HubCommand>) -> HubWriter {
+    pub(super) async fn run(mut self, mut rx: mpsc::Receiver<HubCommand>) -> HubWriter {
         let mut stops: Vec<oneshot::Sender<()>> = Vec::new();
-        while let Some(command) = rx.recv().await {
+        loop {
+            let timer = match self.deadlines.first() {
+                Some((at, _, _)) => self.clock.sleep_until(*at),
+                None => Box::pin(std::future::pending()),
+            };
+            let command = tokio::select! {
+                command = rx.recv() => command,
+                () = timer => {
+                    self.on_deadline().await;
+                    continue;
+                }
+            };
+            let Some(command) = command else {
+                break;
+            };
             if let Some(stop) = self.handle(command).await {
                 if stops.is_empty() {
                     tracing::info!(
@@ -134,7 +215,7 @@ impl Hub {
 
     /// Handles one command. Returns the reply of a `Shutdown`, which `run`
     /// answers when the queue is empty.
-    async fn handle(&mut self, command: HubCommand) -> Option<oneshot::Sender<()>> {
+    pub(super) async fn handle(&mut self, command: HubCommand) -> Option<oneshot::Sender<()>> {
         match command {
             HubCommand::CreateRoom { spec, reply } => {
                 let result = self.create_room(spec).await;
@@ -174,6 +255,64 @@ impl Hub {
                 self.answer("set_member_status", reply, result);
             }
             HubCommand::Shutdown { reply } => return Some(reply),
+            HubCommand::UpdateRoom { room, patch, reply } => {
+                let result = self.update_room(&room, patch).await;
+                self.answer("update_room", reply, result);
+            }
+            HubCommand::SetRoomState {
+                room,
+                action,
+                reply,
+            } => {
+                let result = self.set_room_state(&room, action).await;
+                self.answer("set_room_state", reply, result);
+            }
+            HubCommand::AddMember {
+                room,
+                member,
+                reply,
+            } => {
+                let result = self.add_member(&room, member).await;
+                self.answer("add_member", reply, result);
+            }
+            HubCommand::RemoveMember { member, reply } => {
+                let result = self.remove_member(&member).await;
+                self.answer("remove_member", reply, result);
+            }
+            HubCommand::Decide {
+                origin,
+                room,
+                seq,
+                decision,
+                reply,
+            } => {
+                let result = self.decide(origin, &room, seq, decision).await;
+                self.answer("decide", reply, result);
+            }
+            HubCommand::Continue { room, seq, reply } => {
+                let result = self.continue_capped(&room, seq).await;
+                self.answer("continue", reply, result);
+            }
+            HubCommand::ProposeClose {
+                member,
+                summary,
+                reply,
+            } => {
+                let result = self.propose_close(&member, summary).await;
+                self.answer("propose_close", reply, result);
+            }
+            HubCommand::AnswerClose {
+                room,
+                accept,
+                reply,
+            } => {
+                let result = self.answer_close(&room, accept).await;
+                self.answer("answer_close", reply, result);
+            }
+            HubCommand::MarkRead { room, seq, reply } => {
+                let result = self.mark_read(&room, seq).await;
+                self.answer("mark_read", reply, result);
+            }
         }
         None
     }
@@ -181,7 +320,7 @@ impl Hub {
     /// Does the effects of a command, then answers it. Thus a caller that has
     /// the answer knows that the events and the signals of its command are
     /// out.
-    fn answer<T>(
+    pub(super) fn answer<T>(
         &self,
         command: &'static str,
         reply: Reply<T>,
@@ -209,12 +348,15 @@ impl Hub {
         }
     }
 
-    fn apply(&self, after: After) {
+    pub(super) fn apply(&self, after: After) {
         for event in after.events {
             self.events.emit(event);
         }
         for member in after.added {
             self.link.member_added(member);
+        }
+        for (member, end_session) in after.stops {
+            self.link.stop_member(member, end_session);
         }
         for member in after.wakes {
             self.link.wake(member);
@@ -223,14 +365,14 @@ impl Hub {
 
     // ----- Reads. Each one comes before the write of its command. -----
 
-    async fn member_row(&self, id: &MemberId) -> Result<Member, HubError> {
+    pub(super) async fn member_row(&self, id: &MemberId) -> Result<Member, HubError> {
         self.store
             .member(id)
             .await?
             .ok_or_else(|| HubError::MemberNotFound(id.clone()))
     }
 
-    async fn room_row(&self, id: &RoomId) -> Result<Room, HubError> {
+    pub(super) async fn room_row(&self, id: &RoomId) -> Result<Room, HubError> {
         self.store
             .room(id)
             .await?
@@ -238,11 +380,14 @@ impl Hub {
     }
 
     /// The count of `pending` deliveries of each member of the room.
-    async fn pending_counts(&self, room: &RoomId) -> Result<HashMap<MemberId, u32>, HubError> {
+    pub(super) async fn pending_counts(
+        &self,
+        room: &RoomId,
+    ) -> Result<HashMap<MemberId, u32>, HubError> {
         Ok(self.store.pending_counts(room).await?.into_iter().collect())
     }
 
-    async fn pending_of(&self, member: &Member) -> Result<u32, HubError> {
+    pub(super) async fn pending_of(&self, member: &Member) -> Result<u32, HubError> {
         Ok(self
             .pending_counts(&member.room_id)
             .await?
@@ -251,9 +396,20 @@ impl Hub {
             .unwrap_or(0))
     }
 
+    /// The summary of a room row, with its roster and its count of messages
+    /// that wait for the human.
+    pub(super) async fn summary_of(&self, room: &Room) -> Result<RoomSummary, HubError> {
+        let roster = self.store.members(&room.id).await?;
+        let needs_human = self.store.needs_human_count(&room.id).await?;
+        Ok(RoomSummary::from_room(room, &roster, needs_human))
+    }
+
     /// The room, the sender and the roster of a post. `from` comes from the
     /// origin, never from the draft (PRD 7.1).
-    async fn sender_of(&self, origin: PostOrigin) -> Result<(Room, Member, Vec<Member>), HubError> {
+    pub(super) async fn sender_of(
+        &self,
+        origin: PostOrigin,
+    ) -> Result<(Room, Member, Vec<Member>), HubError> {
         match origin {
             PostOrigin::Human { room } => {
                 let room = self.room_row(&room).await?;
@@ -279,6 +435,59 @@ impl Hub {
         }
     }
 
+    /// Reads the quiet state of a room again (`docs/design-m2.md`, section
+    /// 5.5). When it changed, writes it and adds `RoomChanged` to `after`.
+    /// A failure is logged: the flag is a view, and the next step reads it
+    /// again.
+    pub(super) async fn refresh_quiet(&mut self, room: &RoomId, after: &mut After) {
+        if let Err(error) = self.try_refresh_quiet(room, after).await {
+            tracing::warn!(room = %room, %error, "cannot update the quiet flag of a room");
+        }
+    }
+
+    async fn try_refresh_quiet(
+        &mut self,
+        room: &RoomId,
+        after: &mut After,
+    ) -> Result<(), HubError> {
+        let mut row = self.room_row(room).await?;
+        let members = self.store.members(room).await?;
+        let pending = self.store.pending_counts(room).await?;
+        let slots = self.store.turn_slots(room).await?;
+        let quiet = guardrails::is_quiet(&row, &members, &pending, slots.len());
+        if quiet == row.quiet {
+            return Ok(());
+        }
+        self.writer.set_quiet(room, quiet).await?;
+        row.quiet = quiet;
+        let needs_human = self.store.needs_human_count(room).await?;
+        after
+            .events
+            .push(UiEvent::RoomChanged(RoomSummary::from_room(
+                &row,
+                &members,
+                needs_human,
+            )));
+        Ok(())
+    }
+
+    /// Writes a room event and adds its `room://event` to `after`.
+    pub(super) async fn room_event(
+        &mut self,
+        room: &RoomId,
+        kind: RoomEventKind,
+        after: &mut After,
+    ) -> Result<(), HubError> {
+        let event = self
+            .writer
+            .append_room_event(room, &kind, self.clock.now())
+            .await?;
+        after
+            .events
+            .push(UiEvent::RoomEvent(RoomEventView::from_event(&event)));
+        Ok(())
+    }
+
     // ----- Commands -----
 
     /// `CreateRoom`: a running room with the agents and one human member.
@@ -300,33 +509,71 @@ impl Hub {
             repo_path: Some(spec.repo_path.clone()),
             state: RoomState::Running,
             next_seq: 1,
-            created_at: now_millis(),
+            created_at: self.clock.now(),
+            base_branch: spec.base_branch,
+            settings: spec.settings,
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
+        };
+        // The card of a new session holds the current roster and brief
+        // (`docs/design-m2.md`, section 7.1).
+        let seen = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
         };
         // The agents first, in the order of the spec, then the human. `all`
         // expands in this order.
         let mut members: Vec<Member> = spec
             .agents
             .into_iter()
-            .map(|agent| Member {
-                id: MemberId::new_v7(),
-                room_id: room.id.clone(),
-                name: agent.name,
-                kind: MemberKind::Agent,
-                role: agent.role,
-                is_moderator: false,
-                provider: Some(agent.provider),
-                model: agent.model,
-                effort: agent.effort,
-                prompt: agent.prompt,
-                // M1 has no approvals tray: each agent runs on Full auto
-                // (PRD 13, M1; `AGENTS.md`).
-                permission_preset: Some(PermissionPreset::FullAuto),
-                launch_env: LaunchEnv::Native,
-                // M1 has no worktrees: each agent works in the repository.
-                cwd: Some(spec.repo_path.clone()),
-                status: MemberStatus::new(MemberState::Starting),
-                joined_seq: 0,
-                removed_at: None,
+            .map(|agent| {
+                // An agent with a worktree works in it (PRD 8.7). The plan
+                // runs no git: the supervisor makes the worktree at the start.
+                let worktree = agent.worktree.then(|| {
+                    plan(
+                        &spec.repo_path,
+                        &room.name,
+                        &room.id,
+                        &agent.name,
+                        room.base_branch.as_deref(),
+                    )
+                });
+                let worktree_path = worktree
+                    .as_ref()
+                    .map(|plan| plan.path.to_string_lossy().into_owned());
+                Member {
+                    id: MemberId::new_v7(),
+                    room_id: room.id.clone(),
+                    name: agent.name,
+                    kind: MemberKind::Agent,
+                    role: agent.role,
+                    is_moderator: agent.is_moderator,
+                    provider: Some(agent.provider),
+                    model: agent.model,
+                    effort: agent.effort,
+                    prompt: agent.prompt,
+                    // M2 has no approvals tray: each agent runs on Full auto
+                    // (PRD 13; `docs/design-m2.md`, section 15, decision 1).
+                    permission_preset: Some(PermissionPreset::FullAuto),
+                    launch_env: LaunchEnv::Native,
+                    cwd: Some(
+                        worktree_path
+                            .clone()
+                            .unwrap_or_else(|| spec.repo_path.clone()),
+                    ),
+                    status: MemberStatus::new(MemberState::Starting),
+                    joined_seq: 0,
+                    removed_at: None,
+                    worktree_path,
+                    branch: worktree.map(|plan| plan.branch),
+                    catch_up: CatchUp::default(),
+                    seen,
+                }
             })
             .collect();
         members.push(Member {
@@ -346,12 +593,17 @@ impl Hub {
             status: MemberStatus::new(MemberState::Idle),
             joined_seq: 0,
             removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: CatchUp::default(),
+            seen,
         });
 
         self.writer.create_room(&room, &members).await?;
         tracing::info!(room = %room.id, agents = members.len() - 1, "the hub created a room");
 
-        let summary = RoomSummary::from_room(&room);
+        // A new room has no message, so nothing waits for the human.
+        let summary = RoomSummary::from_room(&room, &members, 0);
         let snapshot = RoomSnapshot {
             room: summary.clone(),
             members: members
@@ -366,12 +618,13 @@ impl Hub {
                 .filter(|member| member.kind == MemberKind::Agent)
                 .map(|member| member.id.clone())
                 .collect(),
-            wakes: Vec::new(),
+            ..After::default()
         };
         Ok((snapshot, after))
     }
 
-    /// `Post`: the five steps of `docs/design.md`, section 4.1.
+    /// `Post`: the five steps of `docs/design.md`, section 4.1, with the
+    /// guardrails of `docs/design-m2.md`, section 5.5.
     async fn post(
         &mut self,
         origin: PostOrigin,
@@ -380,8 +633,24 @@ impl Hub {
         let (room, sender, roster) = self.sender_of(origin).await?;
         // 1. Check. Rule 1 (closed room) is a reject here.
         let checked = validate_draft(draft, &room, &sender, &roster)?;
-        // 2. Route: rules 2, 3 and 5.
-        let routing = route(&checked)?;
+        // The duplicate send guardrail, after the check (PRD 7.5).
+        let now = self.clock.now();
+        let window = UnixMillis::from(room.settings.duplicate_window_secs) * 1000;
+        if window > 0 {
+            let recent = self
+                .store
+                .recent_messages_of(&room.id, &sender.id, now.saturating_sub(window))
+                .await?;
+            guardrails::check_duplicate(
+                checked.body(),
+                &checked.to(),
+                &recent,
+                &room.settings,
+                now,
+            )?;
+        }
+        // 2. Route.
+        let mut routing = route(&checked)?;
         // 3. Depth, from the messages of the open inputs of the sender. With
         // no open input, from the input messages of its last delivery turn
         // (PRD 7.1, issue #195).
@@ -407,6 +676,12 @@ impl Hub {
             }
         };
         let depth = depth(&sender, &input_depths);
+        // The depth cap (PRD 7.5): the message is stored with no delivery.
+        let capped = guardrails::depth_capped(depth, &room.settings);
+        if capped {
+            routing.recipients.clear();
+            routing.routing_state = RoutingState::Capped;
+        }
         let recipients = routing
             .recipients
             .iter()
@@ -443,7 +718,7 @@ impl Hub {
             "the hub committed a message"
         );
 
-        // 5. Emit, wake, then answer (`Self::answer`). Nothing here can fail.
+        // 5. Emit, wake, then answer (`Self::answer`).
         let mut after = After::default();
         after
             .events
@@ -451,6 +726,16 @@ impl Hub {
                 &message,
                 Vec::new(),
             )));
+        if capped {
+            let kind = RoomEventKind::DepthCapped {
+                seq: message.seq,
+                depth,
+                cap: room.settings.depth_cap,
+            };
+            if let Err(error) = self.room_event(&room.id, kind, &mut after).await {
+                tracing::warn!(room = %room.id, seq = message.seq, %error, "cannot write the room event of the depth cap");
+            }
+        }
         for recipient in &recipients {
             let count = pending.entry(recipient.id.clone()).or_default();
             *count = count.saturating_add(1);
@@ -461,6 +746,9 @@ impl Hub {
                 )));
             after.wakes.push(recipient.id.clone());
         }
+        // The escalation timer of rule 4 (PRD 7.3).
+        self.after_post(&room, &message);
+        self.refresh_quiet(&room.id, &mut after).await;
         let receipt = PostReceipt {
             seq: message.seq,
             delivered_to: recipients
@@ -476,71 +764,74 @@ impl Hub {
     /// answer, the deliveries go back to `pending` ([`Self::return_claim`]).
     /// No `await` separates the commit of the claim from the answer, so an
     /// error answer always means that nothing was claimed.
-    async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Option<TurnBatch>>) {
+    async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Claim>) {
         match self.claim_batch(member, input).await {
-            Ok((Some((batch, undo)), after)) => {
+            Ok((Claim::Batch(batch), Some(undo), after)) => {
                 self.apply(after);
-                if reply.send(Ok(Some(batch))).is_err() {
+                if reply.send(Ok(Claim::Batch(batch))).is_err() {
                     self.return_claim(member, input, undo).await;
                 }
             }
-            Ok((None, after)) => self.answer("claim_deliveries", reply, Ok((None, after))),
+            Ok((claim, _, after)) => self.answer("claim_deliveries", reply, Ok((claim, after))),
             Err(error) => self.answer("claim_deliveries", reply, Err(error)),
         }
     }
 
-    /// Claims the pending deliveries of the member. Returns the batch, with
-    /// the `MemberChanged` event that shows the state before the claim, for
-    /// [`Self::return_claim`].
+    /// Claims the pending deliveries of the member, in the order of
+    /// `docs/design-m2.md`, section 5.5: the room state, the budget, the
+    /// turn rate, the concurrency, then the claim. Returns the answer and,
+    /// for a batch, the `MemberChanged` event that shows the state before
+    /// the claim, for [`Self::return_claim`].
     async fn claim_batch(
         &mut self,
         member: &MemberId,
         input: &InputId,
-    ) -> Result<(Option<(TurnBatch, UiEvent)>, After), HubError> {
+    ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
         let recipient = self.member_row(member).await?;
+        // A removed member gets nothing (`docs/design-m2.md`, section 5.7).
+        if recipient.removed_at.is_some() {
+            return Ok((Claim::Nothing, None, After::default()));
+        }
         let room = self.room_row(&recipient.room_id).await?;
+        let now = self.clock.now();
+        let facts = ClaimFacts {
+            room_state: room.state,
+            turns_used: room.turns_used,
+            member_turn_starts: self
+                .store
+                .turn_starts(member, now.saturating_sub(HOUR_MILLIS))
+                .await?,
+            slots_taken: self.store.turn_slots(&room.id).await?,
+        };
+        match guardrails::claim_gate(member, &facts, &room.settings, now) {
+            ClaimGate::Open => {}
+            ClaimGate::Hold(hold) => {
+                let after = self.hold_claim(&room, &recipient, hold).await?;
+                return Ok((Claim::Held(hold), None, after));
+            }
+            ClaimGate::PauseRoom => {
+                let after = self.pause_for_budget(&room).await?;
+                let hold = Hold {
+                    reason: HoldReason::RoomPaused,
+                    until: None,
+                };
+                return Ok((Claim::Held(hold), None, after));
+            }
+        }
         let roster = self.store.members(&room.id).await?;
         let pending = self.pending_of(&recipient).await?;
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;
         if claimed.is_empty() {
-            return Ok((None, After::default()));
+            return Ok((Claim::Nothing, None, After::default()));
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
-
-        let items = claimed
-            .iter()
-            .map(|(_, message)| {
-                // The roster holds each sender: a message names a member of
-                // its room, and a member row is never deleted.
-                let sender = roster.iter().find(|row| row.id == message.from);
-                if sender.is_none() {
-                    tracing::warn!(
-                        room = %message.room_id,
-                        seq = message.seq,
-                        from = %message.from,
-                        "the sender of a claimed message is not in the roster; \
-                         the turn input names its member ID"
-                    );
-                }
-                TurnItem {
-                    seq: message.seq,
-                    from_name: sender
-                        .map_or_else(|| message.from.to_string(), |row| row.name.clone()),
-                    from_kind: sender.map_or(MemberKind::Agent, |row| row.kind),
-                    kind: message.kind,
-                    reply_to: message.reply_to,
-                    body: message.body.clone(),
-                }
-            })
-            .collect();
-        let batch = TurnBatch {
-            room_name: room.name,
-            recipient_name: recipient.name.clone(),
-            items,
-            roster: None,
-        };
+        // The turn budget counts each delivery turn (PRD 7.5).
+        if let Err(error) = self.writer.add_turn_used(&room.id).await {
+            tracing::warn!(room = %room.id, %error, "cannot count a turn of the room budget");
+        }
+        let batch = self.build(&recipient, &room, &roster, input, &claimed);
         let claimed_count = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
         let after = After {
             events: vec![UiEvent::MemberChanged(MemberView::from_member(
@@ -550,7 +841,64 @@ impl Hub {
             ..After::default()
         };
         let undo = UiEvent::MemberChanged(MemberView::from_member(&recipient, pending));
-        Ok((Some((batch, undo)), after))
+        Ok((Claim::Batch(batch), Some(undo), after))
+    }
+
+    /// A claim that a guardrail holds. A member that waits for a turn slot
+    /// goes to the end of `slot_waiters`. The first hold of the turn rate
+    /// adds the room event `TurnLimitHit`.
+    async fn hold_claim(
+        &mut self,
+        room: &Room,
+        member: &Member,
+        hold: Hold,
+    ) -> Result<After, HubError> {
+        let mut after = After::default();
+        match hold.reason {
+            HoldReason::RoomBusy => {
+                let waiters = self.slot_waiters.entry(room.id.clone()).or_default();
+                if !waiters.contains(&member.id) {
+                    waiters.push_back(member.id.clone());
+                }
+            }
+            HoldReason::TurnLimit => {
+                let first = member
+                    .status
+                    .hold
+                    .is_none_or(|old| old.reason != HoldReason::TurnLimit);
+                if first {
+                    let kind = RoomEventKind::TurnLimitHit {
+                        member: member.id.clone(),
+                        limit: room.settings.turns_per_agent_per_hour,
+                        until: hold.until.unwrap_or_default(),
+                    };
+                    self.room_event(&room.id, kind, &mut after).await?;
+                }
+            }
+            HoldReason::RoomPaused | HoldReason::RateLimited => {}
+        }
+        Ok(after)
+    }
+
+    /// The turn budget is used: the claim pauses the room
+    /// (`PauseReason::TurnBudget`, room event `Paused`).
+    async fn pause_for_budget(&mut self, room: &Room) -> Result<After, HubError> {
+        let mut after = After::default();
+        if room.state != RoomState::Running {
+            return Ok(after);
+        }
+        let paused = self
+            .writer
+            .set_room_state(&room.id, RoomState::Paused, Some(PauseReason::TurnBudget))
+            .await?;
+        let kind = RoomEventKind::Paused {
+            reason: PauseReason::TurnBudget,
+        };
+        self.room_event(&room.id, kind, &mut after).await?;
+        after
+            .events
+            .push(UiEvent::RoomChanged(self.summary_of(&paused).await?));
+        Ok(after)
     }
 
     /// Returns the deliveries of a claim whose caller is gone to `pending`,
@@ -565,6 +913,7 @@ impl Hub {
             input = %input,
             "the caller of a claim dropped its reply; the deliveries go back to pending"
         );
+        self.input_revs.remove(input);
         let returned = self
             .writer
             .finish_inputs(
@@ -592,7 +941,9 @@ impl Hub {
         }
     }
 
-    /// `FinishInputs`: the mapping of `docs/design.md`, section 4.1.
+    /// `FinishInputs`: the mapping of `docs/design.md`, section 4.1, then the
+    /// re-flag of the moderator, the context revisions, the first waiter of
+    /// a turn slot and the quiet flag.
     async fn finish_inputs(
         &mut self,
         member: &MemberId,
@@ -688,6 +1039,20 @@ impl Hub {
         if matches!(outcome, InputOutcome::Retry { .. }) && pending > 0 {
             after.wakes.push(member.clone());
         }
+        // The re-flag of the moderator (PRD 7.3), then the revisions that the
+        // agent got (`docs/design-m2.md`, sections 5.4 and 7.1).
+        self.after_finish(&row, inputs, outcome, &mut after).await;
+        self.finish_revs(member, inputs, outcome).await;
+        // A turn slot of the room is free: the first waiter claims again.
+        if !changed.is_empty()
+            && let Some(waiter) = self
+                .slot_waiters
+                .get_mut(&row.room_id)
+                .and_then(VecDeque::pop_front)
+        {
+            after.wakes.push(waiter);
+        }
+        self.refresh_quiet(&row.room_id, &mut after).await;
         Ok(((), after))
     }
 
@@ -707,22 +1072,15 @@ impl Hub {
                 other => HubError::Store(other),
             })?;
         row.status = status;
-        let after = After {
+        let mut after = After {
             events: vec![UiEvent::MemberChanged(MemberView::from_member(
                 &row, pending,
             ))],
             ..After::default()
         };
+        self.refresh_quiet(&row.room_id, &mut after).await;
         Ok(((), after))
     }
-}
-
-/// The time now, in milliseconds since the Unix epoch.
-fn now_millis() -> UnixMillis {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -737,6 +1095,7 @@ mod tests {
 
     use super::*;
     use crate::events::RecordingSink;
+    use crate::hub::{TurnBatch, TurnItem};
     use crate::model::{
         ALL_MEMBERS, Delivery, Effort, MemberError, MemberErrorKind, Message, MessageKind,
         NewAgent, ProviderId, RoutingState, Seq,
@@ -748,6 +1107,7 @@ mod tests {
     enum Signal {
         Added(MemberId),
         Wake(MemberId),
+        Stop(MemberId, bool),
     }
 
     type WakeCheck = Box<dyn Fn(&MemberId) + Send + Sync>;
@@ -776,7 +1136,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|signal| match signal {
                     Signal::Wake(member) => Some(member),
-                    Signal::Added(_) => None,
+                    Signal::Added(_) | Signal::Stop(..) => None,
                 })
                 .collect()
         }
@@ -792,6 +1152,10 @@ mod tests {
                 check(&member);
             }
             self.lock().push(Signal::Wake(member));
+        }
+
+        fn stop_member(&self, member: MemberId, end_session: bool) {
+            self.lock().push(Signal::Stop(member, end_session));
         }
     }
 
@@ -820,13 +1184,13 @@ mod tests {
         events: &Arc<dyn EventSink>,
     ) -> (HubHandle, JoinHandle<HubWriter>) {
         let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
-        let hub = Hub {
+        let hub = Hub::new(
             writer,
-            store: store.clone(),
-            link: Arc::clone(link) as Arc<dyn SupervisorLink>,
-            events: Arc::clone(events),
-            last_turn_depths: HashMap::new(),
-        };
+            store.clone(),
+            Arc::clone(link) as Arc<dyn SupervisorLink>,
+            Arc::clone(events),
+            Arc::new(SystemClock),
+        );
         (handle, tokio::spawn(hub.run(rx)))
     }
 
@@ -888,8 +1252,12 @@ mod tests {
                         model: None,
                         effort: Some(Effort::Low),
                         prompt: format!("the prompt of {agent}"),
+                        is_moderator: false,
+                        worktree: false,
                     })
                     .collect(),
+                base_branch: None,
+                settings: Default::default(),
             }
         }
 
@@ -949,12 +1317,19 @@ mod tests {
             self.hub.post(PostOrigin::Member(id), draft).await
         }
 
+        /// A claim. `None` for `Claim::Nothing`; a test of M1 gets no hold.
         async fn claim(&self, room: &Room, name: &str, input: &str) -> Option<TurnBatch> {
             let id = self.id(room, name).await;
-            self.hub
+            match self
+                .hub
                 .claim_deliveries(id, InputId::from(input))
                 .await
                 .unwrap()
+            {
+                Claim::Batch(batch) => Some(batch),
+                Claim::Nothing => None,
+                Claim::Held(hold) => panic!("an M1 claim is not held: {hold:?}"),
+            }
         }
 
         async fn finish(&self, room: &Room, name: &str, input: &str, outcome: InputOutcome) {
@@ -1045,9 +1420,8 @@ mod tests {
         assert_eq!(room.state, RoomState::Running);
         assert_eq!(room.next_seq, 1);
         assert_eq!(room.repo_path, Some(h.repo()));
-        assert_eq!(snapshot.room, RoomSummary::from_room(&room));
-
         let members = h.store.members(&room.id).await.unwrap();
+        assert_eq!(snapshot.room, RoomSummary::from_room(&room, &members, 0));
         let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
         assert_eq!(names, ["impl", "reviewer", HUMAN_MEMBER_NAME]);
         for agent in &members[..2] {
@@ -1076,7 +1450,9 @@ mod tests {
         assert_eq!(snapshot.members, views);
         assert_eq!(
             h.sink.take(),
-            [UiEvent::RoomChanged(RoomSummary::from_room(&room))]
+            [UiEvent::RoomChanged(RoomSummary::from_room(
+                &room, &members, 0
+            ))]
         );
         assert_eq!(
             h.link.take(),
@@ -1119,7 +1495,7 @@ mod tests {
 
         let mut writer = h.stop().await;
         writer
-            .set_room_state(&room.id, RoomState::Closed)
+            .set_room_state(&room.id, RoomState::Closed, None)
             .await
             .unwrap();
         h.restart_with(writer);
@@ -1685,6 +2061,7 @@ mod tests {
                         kind: MessageKind::Message,
                         reply_to: None,
                         body: "first".into(),
+                        routing: Default::default(),
                     },
                     TurnItem {
                         seq: 2,
@@ -1693,9 +2070,12 @@ mod tests {
                         kind: MessageKind::Result,
                         reply_to: Some(1),
                         body: "second".into(),
+                        routing: Default::default(),
                     },
                 ],
                 roster: None,
+                brief: None,
+                needs_routing: 0,
             }
         );
         // Nothing more is pending.
@@ -1898,6 +2278,7 @@ mod tests {
                 message: "log in".into(),
             }),
             route: None,
+            hold: None,
         };
         h.hub
             .set_member_status(impl_id.clone(), status.clone())
@@ -1958,13 +2339,13 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let task = tokio::spawn(
-            Hub {
+            Hub::new(
                 writer,
-                store: h.store.clone(),
-                link: Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
-                events: Arc::clone(&h.events),
-                last_turn_depths: HashMap::new(),
-            }
+                h.store.clone(),
+                Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
+                Arc::clone(&h.events),
+                Arc::new(SystemClock),
+            )
             .run(rx),
         );
         // The shutdown returns after each post in the queue is handled.
@@ -2086,13 +2467,13 @@ mod tests {
     /// whose receiver is dropped.
     async fn manual_hub(h: &mut Harness) -> Hub {
         let writer = h.stop().await;
-        Hub {
+        Hub::new(
             writer,
-            store: h.store.clone(),
-            link: Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
-            events: Arc::clone(&h.events),
-            last_turn_depths: HashMap::new(),
-        }
+            h.store.clone(),
+            Arc::clone(&h.link) as Arc<dyn SupervisorLink>,
+            Arc::clone(&h.events),
+            Arc::new(SystemClock),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2158,7 +2539,9 @@ mod tests {
             reply,
         };
         assert!(hub.handle(command).await.is_none());
-        let batch = answer.await.unwrap().unwrap().unwrap();
+        let Claim::Batch(batch) = answer.await.unwrap().unwrap() else {
+            panic!("the claim gives a batch");
+        };
         assert_eq!(batch.items.len(), 1);
     }
 
@@ -2312,7 +2695,7 @@ mod tests {
         let room = h.room(&["impl"]).await;
         let mut writer = h.stop().await;
         writer
-            .set_room_state(&room.id, RoomState::Closed)
+            .set_room_state(&room.id, RoomState::Closed, None)
             .await
             .unwrap();
         h.restart_with(writer);

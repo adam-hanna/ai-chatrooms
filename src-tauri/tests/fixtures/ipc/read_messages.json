@@ -3,7 +3,9 @@
     "roomId": "room-1",
     "seq": 1,
     "from": "m-human",
-    "to": ["m-impl"],
+    "to": [
+      "m-impl"
+    ],
     "kind": "message",
     "body": "Write the parser.",
     "replyTo": null,
@@ -11,27 +13,36 @@
     "urgent": false,
     "routingState": "addressed",
     "failedFor": [],
-    "createdAt": 0
+    "createdAt": 0,
+    "decision": null
   },
   {
     "roomId": "room-1",
     "seq": 2,
     "from": "m-impl",
-    "to": ["m-reviewer"],
+    "to": [
+      "m-reviewer"
+    ],
     "kind": "task",
     "body": "Review the parser.",
     "replyTo": 1,
     "depth": 1,
     "urgent": false,
     "routingState": "addressed",
-    "failedFor": ["m-reviewer"],
-    "createdAt": 0
+    "failedFor": [
+      "m-reviewer"
+    ],
+    "createdAt": 0,
+    "decision": null
   },
   {
     "roomId": "room-1",
     "seq": 3,
     "from": "m-human",
-    "to": ["m-impl", "m-reviewer"],
+    "to": [
+      "m-impl",
+      "m-reviewer"
+    ],
     "kind": "question",
     "body": "What is the status?",
     "replyTo": null,
@@ -39,6 +50,7 @@
     "urgent": true,
     "routingState": "addressed",
     "failedFor": [],
-    "createdAt": 0
+    "createdAt": 0,
+    "decision": null
   }
 ]

@@ -6,15 +6,28 @@
 
 import { type InvokeArgs, invoke } from "@tauri-apps/api/core";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { MemberId } from "../bindings/MemberId";
+import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
+import type { ModelOption } from "../bindings/ModelOption";
+import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { PostReceipt } from "../bindings/PostReceipt";
+import type { ProviderId } from "../bindings/ProviderId";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RepoInfo } from "../bindings/RepoInfo";
+import type { RoomAction } from "../bindings/RoomAction";
+import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomId } from "../bindings/RoomId";
+import type { RoomPatch } from "../bindings/RoomPatch";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import type { RoomTemplate } from "../bindings/RoomTemplate";
+import type { TemplateId } from "../bindings/TemplateId";
+import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { toCoreError } from "./errors";
 
 /**
@@ -22,14 +35,32 @@ import { toCoreError } from "./errors";
  * A test checks it. Keep one entry on each line, in alphabetical order.
  */
 export const COMMANDS = {
+  addMember: "add_member",
+  answerClose: "answer_close",
   appInfo: "app_info",
+  continueMessage: "continue_message",
   createRoom: "create_room",
+  decideMessage: "decide_message",
+  deleteTemplate: "delete_template",
+  deleteWorktree: "delete_worktree",
   getRoom: "get_room",
+  getTemplate: "get_template",
+  inspectRepo: "inspect_repo",
+  listModels: "list_models",
   listProviders: "list_providers",
   listRooms: "list_rooms",
+  listTemplates: "list_templates",
+  markRoomRead: "mark_room_read",
   postMessage: "post_message",
   readMessages: "read_messages",
+  readRoomEvents: "read_room_events",
+  removeMember: "remove_member",
   retryMember: "retry_member",
+  roomTemplate: "room_template",
+  saveTemplate: "save_template",
+  setRoomState: "set_room_state",
+  updateRoom: "update_room",
+  worktreeStatus: "worktree_status",
 } as const;
 
 type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
@@ -94,4 +125,117 @@ export function postMessage(roomId: RoomId, draft: MessageDraft): Promise<PostRe
 /** Starts a member in the state `error` again. */
 export async function retryMember(memberId: MemberId): Promise<void> {
   await call<null>(COMMANDS.retryMember, { memberId });
+}
+
+// ---- M2 (docs/design-m2.md, section 11.1) ----
+
+/** Changes the brief or the guardrail settings of a room. */
+export function updateRoom(roomId: RoomId, patch: RoomPatch): Promise<RoomSummary> {
+  return call<RoomSummary>(COMMANDS.updateRoom, { roomId, patch });
+}
+
+/** Pauses, resumes, closes or reopens a room. */
+export function setRoomState(roomId: RoomId, action: RoomAction): Promise<RoomSummary> {
+  return call<RoomSummary>(COMMANDS.setRoomState, { roomId, action });
+}
+
+/** Adds an agent to a room that is not closed. */
+export function addMember(roomId: RoomId, member: NewMember): Promise<MemberView> {
+  return call<MemberView>(COMMANDS.addMember, { roomId, member });
+}
+
+/** Removes an agent from its room. Its messages and its worktree stay. */
+export async function removeMember(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.removeMember, { memberId });
+}
+
+/** Moves the read `seq` of the human forward. It never moves back. */
+export async function markRoomRead(roomId: RoomId, seq: number): Promise<void> {
+  await call<null>(COMMANDS.markRoomRead, { roomId, seq });
+}
+
+/** Routes or dismisses a message that needs routing, as the human. */
+export function decideMessage(
+  roomId: RoomId,
+  seq: number,
+  decision: DecisionDraft,
+): Promise<PostReceipt> {
+  return call<PostReceipt>(COMMANDS.decideMessage, { roomId, seq, decision });
+}
+
+/** Delivers a message that the depth cap held, at depth 0. */
+export function continueMessage(roomId: RoomId, seq: number): Promise<PostReceipt> {
+  return call<PostReceipt>(COMMANDS.continueMessage, { roomId, seq });
+}
+
+/** Accepts or declines the close proposal of the moderator. */
+export function answerClose(roomId: RoomId, accept: boolean): Promise<RoomSummary> {
+  return call<RoomSummary>(COMMANDS.answerClose, { roomId, accept });
+}
+
+/**
+ * Returns the room events with `id > afterId`, in order. With `afterId: null`,
+ * the last `limit` events. The core returns at most 200 events.
+ */
+export function readRoomEvents(
+  roomId: RoomId,
+  afterId: number | null,
+  limit: number | null,
+): Promise<RoomEventView[]> {
+  return call<RoomEventView[]>(COMMANDS.readRoomEvents, { roomId, afterId, limit });
+}
+
+/** Returns each room template. */
+export function listTemplates(): Promise<TemplateSummary[]> {
+  return call<TemplateSummary[]>(COMMANDS.listTemplates);
+}
+
+/** Returns one room template. Rejects with `not_found` for an unknown ID. */
+export function getTemplate(id: TemplateId): Promise<RoomTemplate> {
+  return call<RoomTemplate>(COMMANDS.getTemplate, { id });
+}
+
+/**
+ * Saves a room template. With a name that exists, `replace: true` replaces it,
+ * and `replace: false` rejects with `invalid`.
+ */
+export function saveTemplate(
+  name: string,
+  spec: NewRoom,
+  replace: boolean,
+): Promise<TemplateSummary> {
+  return call<TemplateSummary>(COMMANDS.saveTemplate, { name, spec, replace });
+}
+
+/** Deletes a room template. */
+export async function deleteTemplate(id: TemplateId): Promise<void> {
+  await call<null>(COMMANDS.deleteTemplate, { id });
+}
+
+/** Returns the spec of a room as a template spec (Save as template). */
+export function roomTemplate(roomId: RoomId): Promise<NewRoom> {
+  return call<NewRoom>(COMMANDS.roomTemplate, { roomId });
+}
+
+/** Returns the git state of a folder, for the New room wizard. */
+export function inspectRepo(path: string): Promise<RepoInfo> {
+  return call<RepoInfo>(COMMANDS.inspectRepo, { path });
+}
+
+/** Returns the branch, the commits ahead and the dirty flag of the worktree of a member. */
+export function worktreeStatus(memberId: MemberId): Promise<WorktreeStatus> {
+  return call<WorktreeStatus>(COMMANDS.worktreeStatus, { memberId });
+}
+
+/**
+ * Removes the worktree of a removed member or of a member of a closed room. The
+ * branch stays. A dirty worktree needs `force: true`.
+ */
+export async function deleteWorktree(memberId: MemberId, force: boolean): Promise<void> {
+  await call<null>(COMMANDS.deleteWorktree, { memberId, force });
+}
+
+/** Returns the models of a provider. With `refresh: true` the core reads them again. */
+export function listModels(provider: ProviderId, refresh: boolean): Promise<ModelOption[]> {
+  return call<ModelOption[]>(COMMANDS.listModels, { provider, refresh });
 }

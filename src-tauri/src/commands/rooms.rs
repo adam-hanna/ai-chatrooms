@@ -18,7 +18,7 @@ use crate::error::CommandError;
 use crate::hub::PostOrigin;
 use crate::model::{
     MemberId, MemberView, MessageDraft, MessageView, NewRoom, PostReceipt, RoomId, RoomSnapshot,
-    RoomSummary, Seq,
+    RoomSummary, RoutingDecision, Seq,
 };
 use crate::state::{Core, CoreState};
 
@@ -35,7 +35,8 @@ pub async fn list_rooms(core: State<'_, CoreState>) -> Result<Vec<RoomSummary>, 
     list_rooms_with(&*ready(&core, "list_rooms").await?).await
 }
 
-/// The body of [`list_rooms`]: each room, in the order of creation.
+/// The body of [`list_rooms`]: each room, in the order of creation, with
+/// its moderator flag and its count of messages that wait for the human.
 ///
 /// # Errors
 ///
@@ -43,12 +44,24 @@ pub async fn list_rooms(core: State<'_, CoreState>) -> Result<Vec<RoomSummary>, 
 pub async fn list_rooms_with(core: &Core) -> Result<Vec<RoomSummary>, CommandError> {
     const COMMAND: &str = "list_rooms";
     tracing::debug!(command = COMMAND, "command");
-    let rooms = core
-        .store()
+    let store = core.store();
+    let rooms = store
         .rooms()
         .await
         .map_err(|error| store_error(COMMAND, error))?;
-    Ok(rooms.iter().map(RoomSummary::from_room).collect())
+    let mut summaries = Vec::with_capacity(rooms.len());
+    for room in &rooms {
+        let members = store
+            .members(&room.id)
+            .await
+            .map_err(|error| store_error(COMMAND, error))?;
+        let needs_human = store
+            .needs_human_count(&room.id)
+            .await
+            .map_err(|error| store_error(COMMAND, error))?;
+        summaries.push(RoomSummary::from_room(room, &members, needs_human));
+    }
+    Ok(summaries)
 }
 
 /// Makes a room in the state `running`, with one human member named `human`
@@ -113,6 +126,11 @@ pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot,
     else {
         return Err(room_not_found(COMMAND, room_id));
     };
+    let needs_human = core
+        .store()
+        .needs_human_count(&room_id)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
     let pending: HashMap<MemberId, u32> = rows.pending.into_iter().collect();
     let members = rows
         .members
@@ -123,7 +141,7 @@ pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot,
         })
         .collect();
     Ok(RoomSnapshot {
-        room: RoomSummary::from_room(&rows.room),
+        room: RoomSummary::from_room(&rows.room, &rows.members, needs_human),
         members,
     })
 }
@@ -153,7 +171,8 @@ pub async fn read_messages(
 
 /// The body of [`read_messages`]. `limit: None` and a limit above
 /// [`READ_MESSAGES_LIMIT`] give [`READ_MESSAGES_LIMIT`]. `failedFor` of each
-/// message comes from one read of `Store::failed_deliveries`.
+/// message comes from one read of `Store::failed_deliveries`, and `decision`
+/// from one read of `Store::decisions`.
 ///
 /// # Errors
 ///
@@ -193,11 +212,19 @@ pub async fn read_messages_with(
     {
         failed.entry(seq).or_default().push(member);
     }
+    let decisions: BTreeMap<Seq, RoutingDecision> = store
+        .decisions(&room_id, first.seq, last.seq)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?
+        .into_iter()
+        .map(|decision| (decision.seq, decision))
+        .collect();
     Ok(messages
         .iter()
         .map(|message| {
             let failed_for = failed.remove(&message.seq).unwrap_or_default();
             MessageView::from_message(message, failed_for)
+                .with_decision(decisions.get(&message.seq))
         })
         .collect())
 }

@@ -479,14 +479,14 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
 | `lifecycle::{update_room, set_room_state, add_member, remove_member, mark_read}` | `lifecycle.rs` | the dispatch | `NotImplemented` |
 | `moderation::{decide, continue_capped, propose_close, answer_close}` | `moderation.rs` | the dispatch | `NotImplemented` |
 | `moderation::after_post(room, message)` (deadline for rule 4) | `moderation.rs` | the `Post` flow | nothing |
-| `moderation::after_finish(member, inputs)` (re-flag) | `moderation.rs` | `FinishInputs` | nothing |
+| `moderation::after_finish(member, inputs, outcome, after)` (re-flag) | `moderation.rs` | `FinishInputs` | nothing |
 | `moderation::rearm_room(room)`, `moderation::moderator_removed(room, member)` | `moderation.rs` | `lifecycle.rs` (reopen, remove) | nothing |
-| `moderation::on_deadline()` | `moderation.rs` | the timer branch of the loop | nothing |
+| `moderation::on_deadline()` | `moderation.rs` | the timer branch of the loop | removes each due deadline, so that the loop does not call it again at once |
 | `guardrails::{depth_capped, check_duplicate, claim_gate, is_quiet}` | `guardrails.rs` | the `Post` and claim flows, `lifecycle.rs` | M1 behaviour (`false`, `Ok`, `Open`, `false`) |
-| `batch::build(member, room, claimed) -> TurnBatch` | `batch.rs` | the claim flow | the M1 batch |
+| `batch::build(member, room, roster, input, claimed) -> TurnBatch` (sync: `roster` is read before the claim, so no step that can fail comes between the commit of the claim and its answer) | `batch.rs` | the claim flow | the M1 batch |
 | `batch::finish_revs(member, inputs, outcome)` (section 7.1) | `batch.rs` | `FinishInputs` | nothing |
 
-`HubHandle` gets one method for each new command, with the same name in snake case. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. A deadline is one step, as a command is. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
+`HubHandle` gets one method for each new command, with the same name in snake case. `Continue` is the exception: its method is `continue_message`, because `continue` is a keyword. `Claim` has the helpers `is_batch` and `into_batch`. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. A deadline is one step, as a command is. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
 
 ### 5.3 Routing rules (PRD 7.2)
 
@@ -1052,6 +1052,17 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 | 4.2 "The turn input" and the card | Section 7 |
 | 5.2 tools | Section 8 |
 | 8.1, 8.2, 8.3 | Section 11 |
+
+**Adjustments of the contracts issue (#213).** The wave 0 issue found these gaps and closed them in the code and in this document:
+
+- The command error kind of each `NotImplemented` (`HubError`, `SupervisorError`, `StoreError`) is `internal`. M1 mapped `StoreError::NotImplemented` to `unavailable`.
+- The kind of `SupervisorError::Provider` is `unavailable`. `WorktreeError` maps to `invalid` (`NotARepo`, `BranchExists`, `PathTaken`, `Dirty`, `InUse`), `unavailable` (`GitNotFound`, `Timeout`) or `internal` (`Git`).
+- Wave 0 writes these store methods for real, because M1 flows or the M2 views read them at once: `decisions`, `needs_human_count`, `recent_messages_of`, `turn_slots`, `turn_starts`, `add_turn_used`, and `set_room_state(room, state, reason)`. `needs_human_count` repeats the condition of the partial index `messages_undecided` in its text: SQLite does not infer `IN (..)` from `=`.
+- `Git::new(env, spawner)` makes the runner. `Core::git()` gives it to the commands, and `SupervisorDeps.git` and the `ActorContext` of each member carry it. `WorktreePlan::of_member(room, member)` gives the plan of a member from its row.
+- Until #221, the machine logs `ClaimHeld`, `Stop` and `Timer` as stray inputs. `ClaimHeld` also closes the claim as `Claimed(None)` does, so that the member can claim again. The actor maps `Claim` to these inputs, and `MemberLink::stop(end_session)` sets a level-triggered stop flag beside the inbox.
+- `save_template` checks the spec with `validate_new_room`, so the repository path must exist at save time.
+- The M1 source check `no_code_outside_tests_makes_a_not_implemented_value` (`tests/m1_scenario.rs`) has a list of the files with M2 stubs. Each later issue removes its file from that list.
+- The UI keeps the defaults and the ranges of the room settings in `src/features/roomSettings/limits.ts`. A test compares them with `model/settings.rs`.
 
 ## 14. PRD changes proposed
 

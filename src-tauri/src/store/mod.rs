@@ -11,17 +11,20 @@
 //! pool, or one read on the read pool.
 //!
 //! - `read.rs`: the reads of [`Store`]. Any task can call them.
-//! - `hub.rs`: [`HubWriter`], each write to `rooms`, `members`, `messages`
-//!   and `deliveries`. [`Store::take_hub_writer`] gives it one time. Only the
-//!   hub task holds it.
+//! - `hub.rs`: [`HubWriter`], each write to `rooms`, `members`, `messages`,
+//!   `deliveries`, `routing_decisions` and `room_events`.
+//!   [`Store::take_hub_writer`] gives it one time. Only the hub task holds
+//!   it.
+//! - `templates.rs`: the reads and writes of `templates`. It is not a hub
+//!   table (`docs/design-m2.md`, section 10).
 //! - `supervisor.rs`: [`SupervisorStore`], the writes to `sessions`, `turns`
 //!   and `turn_events`.
 //! - `process.rs`: [`ProcessLog`], the writes to `child_processes` and the
 //!   heartbeat.
 //!
-//! No method returns [`StoreError::NotImplemented`]. The variant stays for
-//! the stubs of wave 0 (#56), and a test in `read.rs` proves that no method
-//! returns it.
+//! No M1 method returns [`StoreError::NotImplemented`], and a test in
+//! `read.rs` proves it. The M2 methods of wave 0 (#213) that are stubs return
+//! it until issue #215 writes them.
 //!
 //! # Writes and reads
 //!
@@ -82,6 +85,7 @@ pub mod process;
 mod read;
 mod rows;
 pub mod supervisor;
+mod templates;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
 pub use process::{ChildRow, ProcessLog};
@@ -112,9 +116,9 @@ pub enum StoreError {
     /// A row holds a value that the code cannot read.
     #[error("the database holds a value that is not valid: {0}")]
     Corrupt(String),
-    /// The body of the method is not written. The stubs of wave 0 (#56)
-    /// return it. The variant is permanent, so that issue #57 finishes in the
-    /// files that it owns: after #57 no method returns it.
+    /// The body of the method is not written. The stubs of wave 0 return it:
+    /// #56 in M1, #213 in M2. The variant is permanent, so that each later
+    /// issue finishes in the files that it owns.
     #[error("the store method is not implemented")]
     NotImplemented,
 }
@@ -607,16 +611,114 @@ mod tests {
         let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
         for (table, expected) in M1_SCHEMA {
             assert!(table_exists(&store, table).await, "table {table} exists");
+            // A later migration adds columns at the end only.
+            let columns = columns(&store, table).await;
+            assert_eq!(
+                &columns[..expected.len().min(columns.len())],
+                *expected,
+                "the columns of {table}"
+            );
+        }
+        // The table of M3 waits.
+        assert!(
+            !table_exists(&store, "approvals").await,
+            "table approvals waits"
+        );
+        store.close().await;
+    }
+
+    /// The columns that the M2 migration adds (`docs/design-m2.md`, section
+    /// 4.1), after the M1 columns of each table.
+    const M2_COLUMNS: &[(&str, &[&str])] = &[
+        (
+            "rooms",
+            &[
+                "pause_reason",
+                "quiet",
+                "read_seq",
+                "turns_used",
+                "roster_rev",
+                "brief_rev",
+                "close_proposal_seq",
+            ],
+        ),
+        ("members", &["catch_up_json", "seen_json"]),
+        ("deliveries", &["reflagged"]),
+    ];
+
+    /// The M2 tables with each column of `docs/design-m2.md`, section 4.1.
+    const M2_TABLES: &[(&str, &[&str])] = &[
+        (
+            "routing_decisions",
+            &[
+                "room_id",
+                "seq",
+                "decided_by",
+                "action",
+                "to_json",
+                "note",
+                "decided_at",
+            ],
+        ),
+        (
+            "room_events",
+            &[
+                "id",
+                "room_id",
+                "at_seq",
+                "type",
+                "payload_json",
+                "created_at",
+            ],
+        ),
+        (
+            "templates",
+            &["id", "name", "spec_json", "created_at", "updated_at"],
+        ),
+    ];
+
+    #[tokio::test]
+    async fn the_m2_migration_creates_each_table_and_column_of_the_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        for (table, added) in M2_COLUMNS {
+            let m1 = M1_SCHEMA
+                .iter()
+                .find(|(name, _)| name == table)
+                .map(|(_, columns)| *columns)
+                .unwrap();
+            let expected: Vec<&str> = m1.iter().chain(added.iter()).copied().collect();
+            assert_eq!(
+                columns(&store, table).await,
+                expected,
+                "the columns of {table}"
+            );
+        }
+        for (table, expected) in M2_TABLES {
+            assert!(table_exists(&store, table).await, "table {table} exists");
             assert_eq!(
                 &columns(&store, table).await,
                 expected,
                 "the columns of {table}"
             );
         }
-        // The tables of M2 and M3 wait.
-        for table in ["routing_decisions", "room_events", "templates", "approvals"] {
-            assert!(!table_exists(&store, table).await, "table {table} waits");
-        }
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN \
+             ('messages_undecided', 'deliveries_in_turn', 'turns_by_member', \
+              'room_events_by_room') ORDER BY name",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                "deliveries_in_turn",
+                "messages_undecided",
+                "room_events_by_room",
+                "turns_by_member"
+            ]
+        );
         store.close().await;
     }
 

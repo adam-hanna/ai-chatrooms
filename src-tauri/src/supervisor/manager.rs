@@ -96,6 +96,7 @@ pub fn spawn_supervisor_with(
         scratch_root: deps.scratch_root,
         clock: options.clock,
         limits: options.limits,
+        git: deps.git,
     };
     let manager = Manager {
         ctx,
@@ -171,6 +172,13 @@ impl Manager {
                         self.shutdown().await;
                         let _ = reply.send(());
                         break;
+                    }
+                    Some(SupervisorCommand::StopMember { member, end_session }) => {
+                        self.stop_member(&member, end_session);
+                    }
+                    Some(SupervisorCommand::ListModels { reply, .. }) => {
+                        // Issue #223 writes the model list (`models.rs`).
+                        let _ = reply.send(Err(SupervisorError::NotImplemented));
                     }
                 },
                 Some(joined) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
@@ -254,6 +262,22 @@ impl Manager {
             }
             None => {
                 tracing::debug!(member = %member, "a wake for a member with no actor is dropped")
+            }
+        }
+    }
+
+    /// Sends `Stop` to the actor of the member (`docs/design-m2.md`, section
+    /// 6.3). The actor ends when its stop is complete, and `on_task_end`
+    /// forgets it.
+    fn stop_member(&mut self, member: &MemberId, end_session: bool) {
+        match self.actors.get(member) {
+            Some((link, _)) => {
+                if !link.stop(end_session) {
+                    tracing::debug!(member = %member, "a stop for a stopped actor is dropped");
+                }
+            }
+            None => {
+                tracing::debug!(member = %member, "a stop for a member with no actor is dropped")
             }
         }
     }
@@ -473,6 +497,7 @@ async fn cleanup_once(ctx: &ActorContext, member: &MemberId) -> Result<(), Strin
             message: ACTOR_FAILED_TEXT.to_owned(),
         }),
         route: None,
+        hold: None,
     };
     ctx.hub
         .set_member_status(member.clone(), status)

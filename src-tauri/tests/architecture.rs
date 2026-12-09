@@ -2,10 +2,11 @@
 //! sections 1 and 3.2). The test reads the source files as text.
 //!
 //! 1. The texts `claude` and `codex` (in any case) do not occur in `hub/`,
-//!    `supervisor/`, `bus_mcp/`, `store/` or `model/`, also not in comments.
-//!    A provider is a `ProviderId` value, never a literal.
+//!    `supervisor/`, `bus_mcp/`, `store/`, `model/` or `worktree/`, also not
+//!    in comments. A provider is a `ProviderId` value, never a literal.
 //! 2. An SQL write to a hub table (`rooms`, `members`, `messages`,
-//!    `deliveries`) occurs only in `store/hub.rs`. SQL is text, so the check
+//!    `deliveries`, and the M2 tables `routing_decisions` and `room_events`
+//!    of `docs/design-m2.md`, section 4.2) occurs only in `store/hub.rs`. SQL is text, so the check
 //!    reads each string literal, decoded as the compiler does (a `\` at the end
 //!    of a line joins the lines), with SQL comments removed. It finds a
 //!    statement that starts with `INSERT [OR x] INTO`, `REPLACE INTO`,
@@ -41,7 +42,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// The directories that must not name a provider.
-const PROVIDER_FREE: &[&str] = &["hub", "supervisor", "bus_mcp", "store", "model"];
+const PROVIDER_FREE: &[&str] = &["hub", "supervisor", "bus_mcp", "store", "model", "worktree"];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";
@@ -57,7 +58,7 @@ const SEAM_DIR: &str = "cli_env/";
 /// from messages failed" or "update members set to idle" does not match.
 static HUB_WRITE: LazyLock<Regex> = LazyLock::new(|| {
     let start = r"(?:^|;|\)|\bbegin\b|\bexplain(?:\s+query\s+plan)?)\s*";
-    let table = r#"(?:(?:main|temp)\s*\.\s*)?["`\[]?(?:rooms|members|messages|deliveries)["`\]]?"#;
+    let table = r#"(?:(?:main|temp)\s*\.\s*)?["`\[]?(?:rooms|members|messages|deliveries|routing_decisions|room_events)["`\]]?"#;
     let index = r"(?:\s+indexed\s+by\s+\w+|\s+not\s+indexed)?";
     let insert = format!(
         r"(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+{table}(?:\s+as\s+\w+)?\s*(?:\(|\{{|;|$|\b(?:values|select|default|with)\b)"
@@ -954,6 +955,12 @@ fn the_hub_table_check_finds_each_form_of_a_write() {
         "\"UPDATE rooms SET [name] = ?\"",
         "\"UPDATE rooms SET `name` = ?\"",
         "\"INSERT INTO rooms WITH x AS (SELECT 1) SELECT * FROM x\"",
+        // The hub tables of M2 (docs/design-m2.md, section 4.2).
+        "\"INSERT INTO routing_decisions (room_id) VALUES (?)\"",
+        "\"UPDATE routing_decisions SET note = ?\"",
+        "\"DELETE FROM routing_decisions WHERE seq = ?\"",
+        "\"INSERT INTO room_events (room_id) VALUES (?)\"",
+        "\"DELETE FROM room_events\"",
     ];
     for hit in hits {
         assert_eq!(hub_table_writes(hit).len(), 1, "{hit}");
@@ -969,6 +976,8 @@ fn the_hub_table_check_ignores_comments_prose_and_other_tables() {
         "\"INSERT INTO turns (id)\"; \"SELECT * FROM rooms\"",
         "\"UPDATE rooms_archive SET a = 1\"",
         "\"INSERT INTO child_processes (id)\"",
+        "\"INSERT INTO templates (id)\"",
+        "\"UPDATE room_events_archive SET a = 1\"",
         "tracing::info!(\"we update members of the room\")",
         "format!(\"cannot insert into rooms: {e}\")",
         "\"did not delete from messages\"",

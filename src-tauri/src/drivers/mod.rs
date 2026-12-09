@@ -218,6 +218,13 @@ pub enum ErrorKind {
     /// lost (PRD 7.4). Always `recoverable: false`.
     OutputLost,
     Other,
+    /// M2: the turn failed on a rate or usage limit of the provider
+    /// (`docs/design-m2.md`, section 6.5). The driver sends it before the
+    /// `TurnCompleted { Failed }` of the turn, with `recoverable: false`.
+    /// `resets_at`: the reset time, when the CLI gives one.
+    RateLimited {
+        resets_at: Option<UnixMillis>,
+    },
 }
 
 /// An event of a driver, in the order in which the CLI produced it.

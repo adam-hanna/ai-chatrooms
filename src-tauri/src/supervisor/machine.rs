@@ -81,7 +81,8 @@ use crate::cli_env::ProviderError;
 use crate::drivers::{DriverError, DriverEvent, DriverResult, ErrorKind, StopReason};
 use crate::hub::TurnBatch;
 use crate::model::{
-    InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, Seq, SessionId, TurnId,
+    Hold, InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, Seq, SessionId,
+    TurnId, UnixMillis,
 };
 use crate::store::InputOutcome;
 
@@ -298,6 +299,7 @@ impl Machine {
             state: self.state,
             error: self.error.clone(),
             route: self.route,
+            hold: None,
         }
     }
 }
@@ -330,6 +332,17 @@ pub enum Input {
     /// actor gives the effect back after its backoff delay. A failed write
     /// changed nothing.
     EffectFailed(Effect),
+    // M2 (`docs/design-m2.md`, section 6.2). Until issue #221 the machine
+    // logs each one as a stray input. `ClaimHeld` also closes the claim, as
+    // `Claimed(None)` does, so that the member can claim again.
+    /// The hub answered `Claim::Held`.
+    ClaimHeld(InputId, Hold),
+    /// `MemberCommand::Stop`.
+    Stop {
+        end_session: bool,
+    },
+    /// The wake timer of `WakeAt` fired.
+    Timer,
 }
 
 /// One row of the transcript of a turn: a driver event and the turn that it
@@ -402,6 +415,14 @@ pub enum Effect {
     /// limit (with no driver, nothing), then answer the `Shutdown` command.
     ShutdownDriver,
     Log(String),
+    // M2 (`docs/design-m2.md`, section 6.2).
+    /// One wake timer at this wall time. A new `WakeAt` replaces it.
+    WakeAt(UnixMillis),
+    /// The shutdown of the driver for a `Stop`. The actor ends when each
+    /// `FinishInputs` of the stop succeeded.
+    StopDriver,
+    /// The worktree step of the start (`docs/design-m2.md`, section 6.4).
+    PrepareWorkspace,
 }
 
 /// An ID or a name from a driver or the hub, for `Debug` and `Log` texts. It
@@ -753,6 +774,9 @@ impl fmt::Debug for Effect {
             // A `Log` text holds no driver text and no body (the rule of
             // this module, and a test).
             Effect::Log(text) => f.debug_tuple("Log").field(text).finish(),
+            Effect::WakeAt(at) => f.debug_tuple("WakeAt").field(at).finish(),
+            Effect::StopDriver => f.write_str("StopDriver"),
+            Effect::PrepareWorkspace => f.write_str("PrepareWorkspace"),
         }
     }
 }
@@ -795,6 +819,16 @@ impl fmt::Debug for Input {
                 .field(&batch.as_ref().map(RedactedBatch))
                 .finish(),
             Input::EffectFailed(effect) => f.debug_tuple("EffectFailed").field(effect).finish(),
+            Input::ClaimHeld(input, hold) => f
+                .debug_tuple("ClaimHeld")
+                .field(&SafeId(input.as_str()))
+                .field(hold)
+                .finish(),
+            Input::Stop { end_session } => f
+                .debug_struct("Stop")
+                .field("end_session", end_session)
+                .finish(),
+            Input::Timer => f.write_str("Timer"),
         }
     }
 }
@@ -863,6 +897,9 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
         Effect::Log(_) => "Log",
+        Effect::WakeAt(_) => "WakeAt",
+        Effect::StopDriver => "StopDriver",
+        Effect::PrepareWorkspace => "PrepareWorkspace",
     }
 }
 
@@ -927,6 +964,13 @@ impl Machine {
             Input::Claimed(input, batch) => self.on_claimed(input, batch, out),
             Input::EffectFailed(effect) => self.on_effect_failed(effect, out),
             Input::Driver(event) => self.on_event(event, out),
+            // M2 inputs of wave 0 (#213). Issue #221 writes their rows.
+            Input::ClaimHeld(input, _) => {
+                Self::log(out, "ClaimHeld is not built yet; it closes the claim");
+                self.on_claimed(input, None, out);
+            }
+            Input::Stop { .. } => Self::log(out, "Stop is not built yet; it is ignored"),
+            Input::Timer => Self::log(out, "Timer is not built yet; it is ignored"),
         }
     }
 
@@ -1838,7 +1882,10 @@ impl Machine {
             | Effect::Prompt(..)
             | Effect::DropDriver
             | Effect::ShutdownDriver
-            | Effect::Log(_) => {
+            | Effect::Log(_)
+            | Effect::WakeAt(_)
+            | Effect::StopDriver
+            | Effect::PrepareWorkspace => {
                 Self::log(
                     out,
                     format!("EffectFailed is not the result of {name}; it is ignored"),
@@ -2207,8 +2254,11 @@ mod tests {
                 kind: MessageKind::Task,
                 reply_to: None,
                 body: "Fix the bug.".to_owned(),
+                routing: Default::default(),
             }],
             roster: None,
+            brief: None,
+            needs_routing: 0,
         }
     }
 
@@ -2217,6 +2267,7 @@ mod tests {
             state,
             error: None,
             route: Some(ROUTE),
+            hold: None,
         }
     }
 
@@ -2956,7 +3007,8 @@ mod tests {
                         kind: MemberErrorKind::LoginNeeded,
                         message: "Not logged in".to_owned()
                     }),
-                    route: Some(ROUTE)
+                    route: Some(ROUTE),
+                    hold: None,
                 }),
                 Effect::DropDriver
             ]
@@ -3838,12 +3890,16 @@ mod tests {
                     kind: MessageKind::Task,
                     reply_to: None,
                     body: token.to_owned(),
+                    routing: Default::default(),
                 }],
                 roster: Some(vec![RosterEntry {
                     name: token.to_owned(),
                     role: token.to_owned(),
                     kind: MemberKind::Agent,
+                    is_moderator: false,
                 }]),
+                brief: None,
+                needs_routing: 0,
             }
         }
 
@@ -3867,6 +3923,7 @@ mod tests {
                         message: token.to_owned(),
                     }),
                     route: Some(Route::Subscription),
+                    hold: None,
                 }),
                 Effect::OpenSession {
                     vendor: SessionId::from(token),
@@ -5829,6 +5886,8 @@ mod tests {
             fn wake(&self, _member: MemberId) {
                 *self.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             }
+
+            fn stop_member(&self, _member: MemberId, _end_session: bool) {}
         }
 
         /// Does the effects of the machine like the actor: the hub effects
@@ -5872,7 +5931,11 @@ mod tests {
                                 .claim_deliveries(member.clone(), id.clone())
                                 .await
                                 .unwrap();
-                            inputs.push_back(Input::Claimed(id, answer));
+                            inputs.push_back(match answer {
+                                crate::hub::Claim::Batch(batch) => Input::Claimed(id, Some(batch)),
+                                crate::hub::Claim::Nothing => Input::Claimed(id, None),
+                                crate::hub::Claim::Held(hold) => Input::ClaimHeld(id, hold),
+                            });
                         }
                         Effect::FinishInputs {
                             inputs: finished,
@@ -5918,7 +5981,11 @@ mod tests {
                         model: None,
                         effort: Some(Effort::Low),
                         prompt: "the prompt".to_owned(),
+                        is_moderator: false,
+                        worktree: false,
                     }],
+                    base_branch: None,
+                    settings: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -6699,6 +6766,10 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::SetStatus(_) | Effect::Log(_) => {}
+                    // The machine of wave 0 gives none of them.
+                    Effect::WakeAt(_) | Effect::StopDriver | Effect::PrepareWorkspace => {
+                        panic!("{effect:?}: the M1 machine gives no M2 effect");
+                    }
                 }
                 if matches!(
                     effect,

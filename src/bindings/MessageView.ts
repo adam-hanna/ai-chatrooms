@@ -2,6 +2,7 @@
 import type { MemberId } from "./MemberId";
 import type { MessageKind } from "./MessageKind";
 import type { RoomId } from "./RoomId";
+import type { RoutingDecisionView } from "./RoutingDecisionView";
 import type { RoutingState } from "./RoutingState";
 
 /**
@@ -19,4 +20,8 @@ to: Array<MemberId>, kind: MessageKind, body: string, replyTo: number | null, de
 /**
  * The recipients whose delivery is `failed`. The UI shows "not delivered".
  */
-failedFor: Array<MemberId>, createdAt: number, };
+failedFor: Array<MemberId>, createdAt: number, 
+/**
+ * The routing decision about the message, when it has one.
+ */
+decision: RoutingDecisionView | null, };

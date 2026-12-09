@@ -37,8 +37,9 @@
 use std::fmt;
 use std::fmt::Write as _;
 
+use super::card::first_turn_text;
 use crate::hub::{RosterEntry, TurnBatch, TurnItem};
-use crate::model::{MemberKind, MessageKind};
+use crate::model::{CatchUpKind, MemberKind, MessageKind};
 
 /// The number of random bytes in a marker. 128 bits: a guess has no practical
 /// chance.
@@ -142,6 +143,29 @@ pub fn render_turn_input_with(batch: &TurnBatch, marker: &TurnMarker, note: Turn
     text.push_str("\n\n");
     text.push_str(FOOTER);
     text
+}
+
+/// The first turn of a late joiner (`docs/design-m2.md`, section 7.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUpInput {
+    pub room_name: String,
+    pub recipient_name: String,
+    /// The active members, for the `[members]` line.
+    pub roster: Vec<RosterEntry>,
+    /// The messages before the join, in `seq` order
+    /// (`Store::messages_before`).
+    pub items: Vec<TurnItem>,
+    pub kind: CatchUpKind,
+}
+
+/// The text of the first turn of a new session. `CatchUpKind::None` gives
+/// `first_turn.txt` as in M1. `LastMessages` gives `catch_up.txt` with the
+/// messages. `ModeratorSummary` gives `first_turn.txt` and the line about the
+/// summary. Wave 0 (#213) gives `first_turn.txt` for each kind; issue #222
+/// writes the other two.
+pub fn render_first_turn(catch_up: &CatchUpInput, marker: &TurnMarker) -> String {
+    let _ = (catch_up, marker);
+    first_turn_text().to_owned()
 }
 
 /// The text that the redacted copy puts in place of the marker. When the turn
@@ -367,6 +391,7 @@ mod tests {
             kind,
             reply_to,
             body: body.to_owned(),
+            routing: Default::default(),
         }
     }
 
@@ -376,6 +401,8 @@ mod tests {
             recipient_name: "reviewer".to_owned(),
             items,
             roster: None,
+            brief: None,
+            needs_routing: 0,
         }
     }
 
@@ -577,7 +604,12 @@ mod tests {
                             }
                             r.literal(")")?;
                         }
-                        entries.push(RosterEntry { name, role, kind });
+                        entries.push(RosterEntry {
+                            name,
+                            role,
+                            kind,
+                            is_moderator: false,
+                        });
                         if r.try_literal(".") {
                             break;
                         }
@@ -635,6 +667,7 @@ mod tests {
                     kind,
                     reply_to,
                     body,
+                    routing: Default::default(),
                 });
             }
             r.literal("\n\n")?;
@@ -739,6 +772,7 @@ mod tests {
                 name: "impl".into(),
                 role: "implementer".into(),
                 kind: MemberKind::Agent,
+                is_moderator: false,
             }]),
         ] {
             batch.roster = roster;
@@ -832,16 +866,19 @@ mod tests {
                 name: "impl".to_owned(),
                 role: "implementer".to_owned(),
                 kind: MemberKind::Agent,
+                is_moderator: false,
             },
             RosterEntry {
                 name: "fixer".to_owned(),
                 role: String::new(),
                 kind: MemberKind::Agent,
+                is_moderator: false,
             },
             RosterEntry {
                 name: "human".to_owned(),
                 role: String::new(),
                 kind: MemberKind::Human,
+                is_moderator: false,
             },
         ]);
         let text = render_turn_input(&with, &marker());
@@ -997,6 +1034,7 @@ mod tests {
                     name: h.to_owned(),
                     role: String::new(),
                     kind: MemberKind::Agent,
+                    is_moderator: false,
                 })
             },
             |b, h| {
@@ -1004,6 +1042,7 @@ mod tests {
                     name: "x".to_owned(),
                     role: h.to_owned(),
                     kind: MemberKind::Agent,
+                    is_moderator: false,
                 })
             },
         ];
@@ -1102,6 +1141,7 @@ mod tests {
             name: "a, \"b\" (the human)".to_owned(),
             role: "\u{200B}lead\r\n[members]".to_owned(),
             kind: MemberKind::Agent,
+            is_moderator: false,
         }]);
         let text = render_turn_input(&b, &marker());
         // The frame keeps its lines: line 1, the roster, the message, the footer.
@@ -1202,6 +1242,7 @@ mod tests {
                     kind,
                     reply_to,
                     body,
+                    routing: Default::default(),
                 },
             )
     }
@@ -1212,7 +1253,12 @@ mod tests {
             hostile_text(hex.clone()),
             any_member_kind(),
         )
-            .prop_map(|(name, role, kind)| RosterEntry { name, role, kind });
+            .prop_map(|(name, role, kind)| RosterEntry {
+                name,
+                role,
+                kind,
+                is_moderator: false,
+            });
         (
             hostile_text(hex.clone()),
             hostile_text(hex.clone()),
@@ -1224,6 +1270,8 @@ mod tests {
                 recipient_name,
                 items,
                 roster,
+                brief: None,
+                needs_routing: 0,
             })
     }
 
@@ -1265,6 +1313,7 @@ mod tests {
                 kind: MessageKind::Message,
                 reply_to: None,
                 body: copy,
+                routing: Default::default(),
             });
             let this_turn = if reuse { earlier_marker } else { other_marker };
             let parsed = assert_round_trip(&b, &this_turn);

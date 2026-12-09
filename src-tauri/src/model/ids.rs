@@ -91,7 +91,13 @@ pub struct PermissionId(pub String);
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct ProviderId(pub String);
 
+/// The ID of a room template (`docs/design-m2.md`, section 10).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct TemplateId(pub String);
+
 id_impls!(
+    TemplateId,
     RoomId,
     MemberId,
     SessionRowId,

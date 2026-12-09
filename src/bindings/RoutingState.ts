@@ -3,4 +3,4 @@
 /**
  * The routing state of a message (PRD 7.2, PRD 10).
  */
-export type RoutingState = "addressed" | "needs_routing" | "routed" | "dismissed" | "stored_only";
+export type RoutingState = "addressed" | "needs_routing" | "routed" | "dismissed" | "stored_only" | "needs_human" | "answered" | "capped";

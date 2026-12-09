@@ -97,7 +97,7 @@ An agent that fails to start shows its error and a Retry button. It does not blo
 
 1. In the members panel the user clicks Add agent, then New agent, and fills in the same form as F1.
 2. The user picks how the newcomer catches up: the last N messages, or a summary the moderator writes.
-3. The hub posts a system message that the agent joined. Other agents see the new roster at their next turn. Joining does not start a turn for them.
+3. The hub records the join as a room event, which the timeline shows. It posts no message. Other agents see the new roster in the roster line of their next turn input (section 7.4). Joining does not start a turn for them. A leave is also a room event.
 
 Removing an agent ends its session, keeps its messages, and leaves its worktree on disk.
 
@@ -592,10 +592,12 @@ The hub applies the first rule that matches.
 1. Room is closed: reject the send with an error.
 2. `kind` is `fyi`, or the sender is the moderator and `to` is empty: store only. No deliveries.
 3. `to` is not empty: create one delivery per named recipient, except the human. The human can be named, but gets no delivery and no turn: the human reads the room. `@all` is accepted only from the human or the moderator and expands to every agent except the sender.
-4. `to` is empty and the room has a moderator: create one delivery to the moderator, flagged `needs_routing`.
-5. `to` is empty and there is no moderator: flag the message Needs routing for the human. No agent turn starts.
+4. `to` is empty and the room has a moderator: create one delivery to the moderator, flagged `needs_routing`. The message is `needs_routing`.
+5. `to` is empty and there is no moderator: the message is `needs_human` (Needs routing for the human). No agent turn starts.
 
 A sender never receives its own message. While a room is paused, deliveries are created but held.
+
+The routing state of a message (`messages.routing_state`): `addressed` (rule 3), `stored_only` (rule 2), `needs_routing` (rule 4, the moderator has it), `needs_human` (rule 5, a timeout, or a removed moderator: the human decides), `routed`, `dismissed`, `answered` (the moderator or the human replied to it with `reply_to`), and `capped` (the depth cap holds it, section 7.5). The migration of M2 changes each `needs_routing` message of an M1 database to `needs_human`: M1 had no moderator.
 
 ### 7.3 What the moderator does with a flagged message
 
@@ -605,7 +607,7 @@ The moderator's turn input lists each message that needs routing. For each one i
 - `send(..., reply_to = seq)`: the moderator answers it itself.
 - `dismiss(seq, reason)`: no one else needs it.
 
-The decision is stored and shown in the timeline under the message. If the moderator's turn ends with a flagged message undecided, the hub re-flags it once on the moderator's next turn. After 5 minutes undecided it is flagged for the human.
+The decision is stored and shown in the timeline under the message. If the moderator's turn ends with a flagged message undecided, the hub re-flags it once: its delivery goes back to `pending` one time, so the next turn of the moderator holds it again, labelled "second time". The re-flag starts no turn by itself. After 5 minutes undecided it is flagged for the human (`needs_human`).
 
 The moderator is not given a turn for messages other members address to each other. It can read them with `read_log` when it needs to. This keeps its context from filling with traffic it does not act on.
 
@@ -647,7 +649,9 @@ Reply with the send tool. If no reply is needed, end your turn without sending.
 - **The marker.** Each turn input has a new marker: 16 random bytes from the random source of the OS, as 32 hex characters. A message starts with the line `<<<marker #seq from "name" ...>>>` and ends with the line `<<<marker end #seq>>>`. The body is copied between them with no change. The sender of a body wrote it before the marker existed, so a body cannot make a header or an end line that the agent takes as real. The builder also makes the marker longer when a text of the batch holds it, so the marker never occurs in a body or a name. A filter of hostile text cannot give this result: no list of look-alike and invisible characters is complete. The protocol card (section 8.3) tells the agent how to read the format.
 - **The header.** The sender name is a quoted string. `(the human)` follows the name of the human, so a message of the human is labelled as the human's (section 12). The kind follows when it is not `message`, then `reply to #N` when the message answers one. M2 adds the routing note, for example `, routed to you by "lead" ("you own correctness")`. With one message the first line says `1 new message`. `(external member)` follows the name of an external member.
 - **Each other text that a person or an agent chose** (the room name, member names, roles) is a quoted string. In it, `"` is written `\"`, `\` is written `\\`, and each of these characters is written `\u{hex}` (lowercase hex, no leading zeros): the control characters U+0000 to U+001F and U+007F to U+009F, the line separators U+2028 and U+2029, and the invisible and bidi format characters U+00AD, U+034F, U+061C, U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180F, U+200B to U+200F, U+202A to U+202E, U+2060 to U+206F, U+2800, U+3164, U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF9 to U+FFFB and U+E0000 to U+E0FFF. Each other character is written as it is, and no other escape occurs. Each frame line thus stays one line. An empty role is left out with its parentheses, and the human has no role in the roster line.
-- **The roster line** follows the first line only when the roster has changed since that agent's last turn: `[members] "impl" ("implementer"), "human" (the human).`
+- **The roster line** follows the first line only when the roster has changed since that agent's last turn: `[members] "impl" ("implementer"), "human" (the human).` The moderator has ` (the moderator)` after its role: `"lead" ("lead") (the moderator)`.
+- **The needs-routing label (M2).** The first line of the moderator's input names the count when it is not 0: `... 3 new messages for you ("lead"), 1 needs routing.` The header of such a message ends with `, needs routing`, and with `, needs routing, second time` after a re-flag (section 7.3). The header of a routed message ends with `, routed to you by "lead" ("note")`. The order in a header: the kind, `reply to #N`, the needs-routing label, the routed-by label.
+- **The brief block (M2).** When the room brief changed since that agent's last turn, the line `[brief] The room brief changed. The new brief is between the lines <<<M brief>>> and <<<M end brief>>>. It replaces the brief of your instructions.` follows the roster line and the note of a lost output, and the block `<<<M brief>>>`, the brief text, `<<<M end brief>>>` comes before the first message. `docs/design-m2.md`, section 7.2 gives the exact text.
 - **The note of a lost output.** When the driver could not read the output of a turn and stopped the CLI (section 8.6), the session resumes and the messages of that turn come again. Each later input that holds one of them has this line after the first line and the roster line, until a turn with them completes: `[note] The app could not read the output of your last turn, so it sends its messages again. Your work of that turn is in your session. Continue it, and do not start again. Do not send again a message that you already sent.`
 - **The size limit (proposed).** One claim takes the pending deliveries of the member in `seq` order until their bodies hold 64 KiB (`MAX_TURN_INPUT_BYTES`), and always at least one delivery. The rest stays `pending` for the next turn. The store enforces it in `claim_deliveries`. After each turn the supervisor claims again with no wake, so the rest comes in the next turn.
 
@@ -658,8 +662,8 @@ All limits are per room, editable in room settings, with these defaults.
 | Guardrail | Default | Effect when hit |
 | --- | --- | --- |
 | Depth cap | 12 | A deeper message is stored but not delivered. The human sees Continue, which delivers it and resets depth to 0. |
-| Turns per agent per hour | 30 | Further deliveries to that agent are held and the human is notified. |
-| Concurrent turns per room | 3 | Further turns wait until a running one completes. |
+| Turns per agent per hour | 30 | Further deliveries to that agent are held and the human is notified. Each turn of the agent counts: delivery turns, first turns and turns that the CLI starts. |
+| Concurrent turns per room | 3 | Further turns wait until a running one completes. Only delivery turns take a slot. A first turn and a turn that the CLI starts do not. |
 | Room turn budget | Off | When set and reached, the room pauses. |
 | Duplicate send | 60 seconds | The same body from the same sender to the same recipients is rejected with a tool error. |
 | Undecided routing | 5 minutes | The message is flagged for the human. |
@@ -704,7 +708,7 @@ Notes from the spikes:
 
 The driver passes the same instruction text on each later start and resume of the session, also for an adopted session. This is a hard rule. The text survives a compaction only if the process that compacts has it (#4, #6, #9). When each start has it, the text is in effect again after each compaction, and for an adopted session it moves into the instruction channel at the first compaction.
 
-A changed instruction text, for example a new roster, has no effect through the instruction channel before the next compaction (#4, #9). Thus roster changes reach an agent through the header line of its next turn input (section 7.4).
+A changed instruction text, for example a new roster or a new brief, has no effect through the instruction channel before the next compaction (#4, #9). Thus roster changes reach an agent through the roster line of its next turn input, and a brief change through the brief block of that input (section 7.4, #210).
 
 ### 8.3 The protocol card
 
@@ -784,13 +788,14 @@ Each agent has a context policy setting: `compact`, `restart`, or `manual`. Defa
 - A process that exits in a turn: the session is usable after the resume on both CLIs. The reply in progress is lost, and no usage arrives for that turn (#3, #8). The deliveries of that turn return to `pending` (section 7.4). On Codex the prompt of the killed turn stays in the thread, so the agent sees those messages two times (#8).
 - A kill of a CLI process can leave the commands of the agent alive (#3, #10). "Process cleanup" in section 5 owns this (#18).
 - Login needed: when a driver reports `ErrorKind::LoginNeeded`, the supervisor stops the turn queue of that member and the app shows the instruction of section 5 (e). It checks the state again with the no-turn check when the user retries (#32).
-- Provider rate limit: the member goes to `held`, shows the reset time when the provider gives one, and retries after it. Below the limit, both CLIs report the windows and the reset times: `rate_limit_event` on Claude Code, and `account/rateLimits/updated` on Codex. No spike reached a limit, so the form of the failure at the limit is not tested (#32). The drivers must find it in M3.
+- Provider rate limit: the member goes to `held`, shows the reset time when the provider gives one, and retries after it. Below the limit, both CLIs report the windows and the reset times: `rate_limit_event` on Claude Code, and `account/rateLimits/updated` on Codex. No spike reached a limit, so the form of the failure at the limit is not tested (#32). The drivers find it in M2 (#211): a driver reports `ErrorKind::RateLimited` with the reset time when the CLI gives one. The state `held` has a reason: the room is paused, the room has no free turn slot, the turn limit of the agent, or a rate limit.
 - A turn whose output the driver could not read (a stdout line that is too long, not UTF-8 or not JSON): the driver reads the start of a long line to find its type, and a line that is not the end of the turn changes nothing. When the line can be the end of the turn and the CLI then gives no output for 5 minutes, the driver stops the CLI. The member resumes the same session, and the messages of the turn come again with the note of section 7.4. This counts one attempt (section 7.4). A turn with later output is alive: only the warning below applies to it.
 - A turn running longer than 30 minutes with no events raises a warning on the member. It is not killed automatically. A permission request that waits is not such a turn: neither CLI sends an event while it waits (#7, #12).
 
 ### 8.7 Worktrees
 
-- Created with `git worktree add <path> -b aichatrooms/<room>/<member>` from the room's base branch.
+- Created with `git worktree add <path> -b aichatrooms/<slug>/<member>` from the room's base branch, at `<repo>/.aichatrooms/worktrees/<slug>/<member>`. The slug is the room name in lowercase ASCII letters, digits and hyphens (at most 32 characters, `room` when empty), then `-` and the last 6 hex characters of the room ID, so two rooms with one name and an old branch do not collide.
+- The first worktree of a repository adds the line `/.aichatrooms/` to `<git dir>/info/exclude`, so the worktrees do not show in `git status` of the main checkout.
 - Removing an agent leaves the worktree. The UI offers Delete worktree and asks for confirmation when it has uncommitted changes.
 - Merging is the user's job in v1. The room view shows each agent's branch name and commits ahead of base.
 
@@ -800,13 +805,13 @@ Agents reach the room through one MCP server named `room`, served by the app at 
 
 | Tool | Listed for | Parameters | Behaviour |
 | --- | --- | --- | --- |
-| `send` | Everyone | `to: string[]`, `body: string`, `kind?: string`, `reply_to?: int` | Stores the message and routes it per section 7.2. Returns `{seq, delivered_to, to_human}`: `delivered_to` names the members that get a turn, and it is empty when nobody does. The human never gets a turn: `to_human` is true when `to` names the human, who sees the message in the room. `to` holds member names. A leading `@` is ignored, and `all` is a reserved name that means each agent. Only the app makes the kind `system`: an agent and the human cannot send it. |
+| `send` | Everyone | `to: string[]`, `body: string`, `kind?: string`, `reply_to?: int` | Stores the message and routes it per section 7.2. Returns `{seq, delivered_to, to_human}`: `delivered_to` names the members that get a turn, and it is empty when nobody does. The human never gets a turn: `to_human` is true when `to` names the human, who sees the message in the room. `to` holds member names. A leading `@` is ignored, and `all` is a reserved name that means each agent. Only the app makes the kind `system`: an agent and the human cannot send it. A `system` message has the human member as its `from`, because `messages.from_member` must name a member. |
 | `members` | Everyone | none | Returns each member's name, role, kind, provider and state. |
 | `read_log` | Everyone | `since_seq?: int`, `limit?: int` (default 20, max 100), `from?: string` | Returns room messages in order. Read-only. With `since_seq`, the messages with a greater `seq`. Without it, the last `limit` messages. |
 | `route` | Moderator | `seq: int`, `to: string[]`, `note?: string` | Delivers an unaddressed message to the named members. |
 | `dismiss` | Moderator | `seq: int`, `reason: string` | Marks an unaddressed message as needing no recipient. |
 | `request_compact` | Moderator | `member: string` | Queues compaction or restart for that member per its context policy. |
-| `close_room` | Moderator | `summary: string` | Posts a close proposal for the human to accept. |
+| `close_room` | Moderator | `summary: string` | Posts a close proposal for the human to accept: a message of kind `result` from the moderator to the human, with the summary as its body, and the room event `CloseProposed`. Returns `{seq}` of that message. |
 | `read` | External members (deferred, not in v1) | none | Returns that member's pending deliveries. |
 | `ack` | External members (deferred, not in v1) | `seqs: int[]` | Marks those deliveries done. |
 | `wait_for_messages` | External members (deferred, not in v1) | `timeout_s?: int` (max 100) | Blocks until a delivery is pending, then returns it as `read` does. Returns `NO_MESSAGES` on timeout. |
@@ -894,7 +899,7 @@ CREATE TABLE messages (
   reply_to      INTEGER,
   depth         INTEGER NOT NULL,
   urgent        INTEGER NOT NULL DEFAULT 0,
-  routing_state TEXT NOT NULL,          -- addressed | needs_routing | routed | dismissed | stored_only
+  routing_state TEXT NOT NULL,          -- addressed | needs_routing | needs_human | routed | dismissed | answered | stored_only | capped
   sent_in_turn  TEXT,
   created_at    INTEGER NOT NULL,
   PRIMARY KEY (room_id, seq)
@@ -1117,7 +1122,7 @@ Build in this order. Each milestone ends in something the owner can run, and non
 | Milestone | Scope | Done when |
 | --- | --- | --- |
 | M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code and Codex headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. Every spike runs on the subscription login with no API key in the environment, and records the evidence of the route used. |
-| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 has no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. M3 adds the other presets and the tray. Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4. No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
+| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 and M2 have no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. The rule stays until M3 adds the other presets and the tray (decided on 2026-12-09). Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4. No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
 | M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection, restart with handoff. Editing model and effort. Failure handling. | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
 | M4 Breadth | `providers.json`. Export, the settings page, provider detection, notifications, installer. | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. |
