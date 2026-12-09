@@ -46,6 +46,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::{self, ThreadId};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -422,6 +423,7 @@ impl DriverFactory for FakeProvider {
             events: ctx.events,
             state: Mutex::new(LiveState::default()),
             start_lock: Mutex::new(()),
+            start_holder: Mutex::new(None),
         });
         {
             let mut state = self.shared.lock();
@@ -634,6 +636,23 @@ struct Live {
     /// bus call, and while `Drop` and `shutdown` close the driver. Thus a bus
     /// call starts before the close, or never. Take it before `state`.
     start_lock: Mutex<()>,
+    /// The thread that holds `start_lock` for the first poll of a bus call.
+    /// `close` reads it: a bus that closes the driver in that poll gets a
+    /// panic with a clear text, not a hang.
+    start_holder: Mutex<Option<ThreadId>>,
+}
+
+/// The start lock, held for the first poll of a bus call. Its drop clears
+/// the holder before the lock is released.
+struct StartHold<'a> {
+    live: &'a Live,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for StartHold<'_> {
+    fn drop(&mut self) {
+        *self.live.start_holder() = None;
+    }
 }
 
 #[derive(Default)]
@@ -734,9 +753,43 @@ impl Live {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn start_holder(&self) -> MutexGuard<'_, Option<ThreadId>> {
+        self.start_holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the start lock for the first poll of a bus call, and records
+    /// the thread that holds it.
+    fn hold_start(&self) -> StartHold<'_> {
+        let lock = self.start_lock();
+        *self.start_holder() = Some(thread::current().id());
+        StartHold {
+            live: self,
+            _lock: lock,
+        }
+    }
+
     /// Closes the driver for `Drop` and `shutdown`: after this returns, no
     /// task of the driver sends an event or starts a bus call.
+    ///
+    /// # Panics
+    ///
+    /// When a `FakeBus` drops or shuts down the driver in the first poll of
+    /// its call. This thread then holds the start lock, which is not
+    /// reentrant, so the close would wait without end.
+    #[allow(
+        clippy::panic,
+        reason = "docs/design.md, section 9: a FakeBus that closes the driver in the first poll of its call breaks a rule of the fake; a panic with a text is better than a hang."
+    )]
     fn close(&self) {
+        if *self.start_holder() == Some(thread::current().id()) {
+            panic!(
+                "FakeDriver: a FakeBus dropped or shut down the driver in the first poll of its \
+                 call. The start lock is held then, and the close would wait without end. Close \
+                 the driver from another task (design 9)."
+            );
+        }
         let _start = self.start_lock();
         self.lock().close();
     }
@@ -1394,7 +1447,7 @@ impl ToolStep<'_> {
                 let mut started = false;
                 let outcome = std::future::poll_fn(|cx| {
                     if !started {
-                        let _start = self.live.start_lock();
+                        let _start = self.live.hold_start();
                         if !gate.permits(&self.live.lock()) {
                             return std::task::Poll::Ready(None);
                         }
