@@ -218,3 +218,14 @@ Clarity and accuracy come first. Break an STE rule when the rule makes the text 
 - `.worktrees/` is ignored by git. Do not commit anything from the root that points into it.
 - Commit or push only when asked.
 - A PR that completes an issue says `Closes #N` in its description. Repeat the keyword before every issue number (`Closes #1, closes #2`). GitHub closes only the first issue otherwise.
+
+### Disk space
+
+Each worktree has its own Rust build folder (`src-tauri/target/`, and `spikes/target/` for the spikes). One build folder can grow to more than 10 GB. With many worktrees, the disk becomes full and every build fails.
+
+- After a PR merges, remove its worktree and its local branch: `git worktree remove .worktrees/<name>`, then `git branch -D <branch>`. Do not keep a worktree for later reference.
+- Keep at most one worktree for each running agent. Before you make a new worktree, remove your old one.
+- Do not set `CARGO_TARGET_DIR` to a folder outside your worktree, and do not share a build folder between worktrees. Cargo locks its build folder, so parallel builds would wait for each other.
+- Before you start several agents, check the free space (`df -h`). Below 60 GB, remove the worktrees that you no longer need. Below 20 GB, stop and ask the owner.
+- If a build fails with "No space left on device", stop and report it. Do not delete files outside your own worktree to make space.
+- The dev profile in `src-tauri/Cargo.toml` builds the dependencies with no debug info and keeps line tables for this crate. Do not turn full debug info back on in a commit.
