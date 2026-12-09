@@ -1042,8 +1042,9 @@ impl Model {
         let routing = if kind == MessageKind::Fyi {
             RoutingState::StoredOnly
         } else if to.is_empty() {
-            // Rule 5: M1 has no moderator.
-            RoutingState::NeedsRouting
+            // Rule 5: the room of the test has no moderator, so the
+            // message waits for the human (`docs/design-m2.md`, section 5.3).
+            RoutingState::NeedsHuman
         } else {
             RoutingState::Addressed
         };

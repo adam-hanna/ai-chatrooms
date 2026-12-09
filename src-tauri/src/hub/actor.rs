@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::guardrails::{self, ClaimFacts, ClaimGate};
-use super::routing::{depth, route};
+use super::routing::{cap_applies, depth, moderator_of, route};
 use super::validate::{validate_draft, validate_new_room};
 use super::{
     Claim, HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, Reply, SupervisorLink,
@@ -58,10 +58,11 @@ use super::{
 use crate::clock::{SystemClock, WallClock};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
-    CatchUp, ContextRevs, DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, LaunchEnv,
-    Member, MemberId, MemberKind, MemberState, MemberStatus, MemberView, MessageDraft, MessageView,
-    NewRoom, PauseReason, PermissionPreset, PostReceipt, Room, RoomEventKind, RoomEventView,
-    RoomId, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, TurnId, UnixMillis,
+    CatchUp, ContextRevs, DecisionAction, DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason,
+    InputId, LaunchEnv, Member, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
+    Message, MessageDraft, MessageView, NewRoom, PauseReason, PermissionPreset, PostReceipt, Room,
+    RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState, RoomSummary, RoutingDecision,
+    RoutingState, Seq, TurnId, UnixMillis,
 };
 use crate::store::{HubWriter, InputOutcome, Store, StoreError};
 use crate::worktree::plan;
@@ -177,17 +178,23 @@ impl Hub {
     /// writer, so that a test can start a new hub on the same database.
     pub(super) async fn run(mut self, mut rx: mpsc::Receiver<HubCommand>) -> HubWriter {
         let mut stops: Vec<oneshot::Sender<()>> = Vec::new();
+        // The escalation timer reads the undecided messages before the
+        // first command (`docs/design-m2.md`, section 5.10).
+        self.arm_deadlines().await;
         loop {
             let timer = match self.deadlines.first() {
                 Some((at, _, _)) => self.clock.sleep_until(*at),
                 None => Box::pin(std::future::pending()),
             };
+            // `biased`: a due deadline goes before the next command, so the
+            // order of the two does not depend on chance.
             let command = tokio::select! {
-                command = rx.recv() => command,
+                biased;
                 () = timer => {
                     self.on_deadline().await;
                     continue;
                 }
+                command = rx.recv() => command,
             };
             let Some(command) = command else {
                 break;
@@ -652,35 +659,14 @@ impl Hub {
                 now,
             )?;
         }
-        // 2. Route.
-        let mut routing = route(&checked)?;
-        // 3. Depth, from the messages of the open inputs of the sender. With
-        // no open input, from the input messages of its last delivery turn
-        // (PRD 7.1, issue #195).
-        let input_depths: Vec<u32> = match sender.kind {
-            MemberKind::Human => Vec::new(),
-            MemberKind::Agent | MemberKind::External => {
-                let open: Vec<u32> = self
-                    .store
-                    .in_turn_deliveries(&sender.id)
-                    .await?
-                    .into_iter()
-                    .map(|(_, message)| message.depth)
-                    .collect();
-                if open.is_empty() {
-                    self.last_turn_depths
-                        .get(&sender.id)
-                        .copied()
-                        .into_iter()
-                        .collect()
-                } else {
-                    open
-                }
-            }
-        };
-        let depth = depth(&sender, &input_depths);
-        // The depth cap (PRD 7.5): the message is stored with no delivery.
-        let capped = guardrails::depth_capped(depth, &room.settings);
+        // 2. Route by rules 2 to 5, with the active moderator of the room.
+        let moderator = moderator_of(&roster).map(|member| member.id.clone());
+        let mut routing = route(&checked, moderator.as_ref())?;
+        // 3. Depth.
+        let depth = self.sender_depth(&sender).await?;
+        // The depth cap (PRD 7.5), after rules 3 and 4: the message is
+        // stored with no delivery.
+        let capped = cap_applies(&routing) && guardrails::depth_capped(depth, &room.settings);
         if capped {
             routing.recipients.clear();
             routing.routing_state = RoutingState::Capped;
@@ -703,15 +689,49 @@ impl Hub {
         } else {
             self.pending_counts(&room.id).await?
         };
-
-        // 4. Commit the message and its deliveries in one transaction.
-        let message = self
-            .writer
-            .append_message(
-                &checked.into_new_message(&routing, depth),
-                &routing.recipients,
-            )
+        // The reply decision: a reply of the human or the moderator to an
+        // undecided message decides it (`docs/design-m2.md`, section 5.3).
+        let answered = self
+            .reply_target(&sender, moderator.as_ref(), checked.reply_to())
             .await?;
+        let human_delta =
+            i64::from(routing.routing_state == RoutingState::NeedsHuman)
+                - i64::from(answered.as_ref().is_some_and(|target| {
+                    target.message.routing_state == RoutingState::NeedsHuman
+                }));
+        let needs_human = if human_delta == 0 {
+            0
+        } else {
+            self.store.needs_human_count(&room.id).await?
+        };
+
+        // 4. Commit the message and its deliveries in one transaction, with
+        // the reply decision when it has one.
+        let draft = checked.into_new_message(&routing, depth);
+        let (message, decision) = match &answered {
+            Some(target) => {
+                let decision = RoutingDecision {
+                    room_id: room.id.clone(),
+                    seq: target.message.seq,
+                    decided_by: sender.id.clone(),
+                    action: DecisionAction::Reply,
+                    to: Vec::new(),
+                    note: None,
+                    decided_at: now,
+                };
+                let message = self
+                    .writer
+                    .append_reply(&draft, &routing.recipients, &decision)
+                    .await?;
+                (message, Some(decision))
+            }
+            None => (
+                self.writer
+                    .append_message(&draft, &routing.recipients)
+                    .await?,
+                None,
+            ),
+        };
         tracing::debug!(
             room = %message.room_id,
             seq = message.seq,
@@ -729,6 +749,17 @@ impl Hub {
                 &message,
                 Vec::new(),
             )));
+        if let (Some(target), Some(decision)) = (answered, decision.as_ref()) {
+            self.forget_deadline(&room.id, target.message.seq);
+            let decided = Message {
+                routing_state: RoutingState::Answered,
+                ..target.message
+            };
+            after.events.push(UiEvent::MessageAppended(
+                MessageView::from_message(&decided, target.failed_for)
+                    .with_decision(Some(decision)),
+            ));
+        }
         if capped {
             let kind = RoomEventKind::DepthCapped {
                 seq: message.seq,
@@ -749,6 +780,20 @@ impl Hub {
                 )));
             after.wakes.push(recipient.id.clone());
         }
+        if human_delta != 0 {
+            let mut row = room.clone();
+            row.next_seq = message.seq.saturating_add(1);
+            let count = if human_delta > 0 {
+                needs_human.saturating_add(1)
+            } else {
+                needs_human.saturating_sub(1)
+            };
+            after
+                .events
+                .push(UiEvent::RoomChanged(RoomSummary::from_room(
+                    &row, &roster, count,
+                )));
+        }
         // The escalation timer of rule 4 (PRD 7.3).
         self.after_post(&room, &message);
         self.refresh_quiet(&room.id, &mut after).await;
@@ -761,6 +806,34 @@ impl Hub {
             to_human,
         };
         Ok((receipt, after))
+    }
+
+    /// The depth of a new message of `sender` (PRD 7.1): from the messages
+    /// of its open inputs. With no open input, from the input messages of
+    /// its last delivery turn (issue #195).
+    pub(super) async fn sender_depth(&self, sender: &Member) -> Result<u32, HubError> {
+        let input_depths: Vec<u32> = match sender.kind {
+            MemberKind::Human => Vec::new(),
+            MemberKind::Agent | MemberKind::External => {
+                let open: Vec<u32> = self
+                    .store
+                    .in_turn_deliveries(&sender.id)
+                    .await?
+                    .into_iter()
+                    .map(|(_, message)| message.depth)
+                    .collect();
+                if open.is_empty() {
+                    self.last_turn_depths
+                        .get(&sender.id)
+                        .copied()
+                        .into_iter()
+                        .collect()
+                } else {
+                    open
+                }
+            }
+        };
+        Ok(depth(sender, &input_depths))
     }
 
     /// `ClaimDeliveries`. When the caller dropped its reply before the
@@ -825,12 +898,28 @@ impl Hub {
             }
         }
         let roster = self.store.members(&room.id).await?;
+        // A `needs_routing` delivery whose message is decided does not reach
+        // the moderator: it goes to `done` with no turn
+        // (`docs/design-m2.md`, section 5.4).
+        let closed = if recipient.is_moderator {
+            self.writer.close_decided(member).await?
+        } else {
+            0
+        };
         let pending = self.pending_of(&recipient).await?;
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;
         if claimed.is_empty() {
-            return Ok((Claim::Nothing, None, After::default()));
+            let mut after = After::default();
+            if closed > 0 {
+                after
+                    .events
+                    .push(UiEvent::MemberChanged(MemberView::from_member(
+                        &recipient, pending,
+                    )));
+            }
+            return Ok((Claim::Nothing, None, after));
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
         // The turn budget counts each delivery turn (PRD 7.5).
@@ -1013,6 +1102,11 @@ impl Hub {
         }
         tracing::debug!(member = %member, ?outcome, deliveries = changed.len(), "the hub finished inputs");
 
+        // The re-flag of the moderator (PRD 7.3; `docs/design-m2.md`,
+        // section 5.4): a write after the commit, whose failure is logged.
+        let reflagged = self.after_finish(&row, inputs, outcome, &open).await;
+        pending = pending.saturating_add(reflagged);
+
         let mut after = After::default();
         for delivery in &changed {
             match delivery.state {
@@ -1045,7 +1139,7 @@ impl Hub {
                 DeliveryState::InTurn | DeliveryState::Done => {}
             }
         }
-        if !changed.is_empty() {
+        if !changed.is_empty() || reflagged > 0 {
             after
                 .events
                 .push(UiEvent::MemberChanged(MemberView::from_member(
@@ -1053,13 +1147,12 @@ impl Hub {
                 )));
         }
         // After a retry the member can have deliveries to claim: the returned
-        // ones, and the ones that came while its turn ran.
-        if matches!(outcome, InputOutcome::Retry { .. }) && pending > 0 {
+        // ones, and the ones that came while its turn ran. After a re-flag
+        // the moderator has the flagged ones.
+        if (matches!(outcome, InputOutcome::Retry { .. }) && pending > 0) || reflagged > 0 {
             after.wakes.push(member.clone());
         }
-        // The re-flag of the moderator (PRD 7.3), then the revisions that the
-        // agent got (`docs/design-m2.md`, sections 5.4 and 7.1).
-        self.after_finish(&row, inputs, outcome, &mut after).await;
+        // The revisions that the agent got (`docs/design-m2.md`, section 7.1).
         self.finish_revs(member, inputs, outcome).await;
         // A turn slot of the room is free: the first waiter claims again.
         if !changed.is_empty()
@@ -1674,7 +1767,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_empty_to_needs_routing_from_an_agent_and_is_refused_from_the_human() {
+    async fn rule_5_an_empty_to_with_no_moderator_needs_the_human_and_is_refused_from_the_human() {
         let h = Harness::new().await;
         let room = h.room(&["impl", "reviewer"]).await;
 
@@ -1685,7 +1778,7 @@ mod tests {
         assert!(receipt.delivered_to.is_empty());
         assert_eq!(
             h.message(&room, receipt.seq).await.routing_state,
-            RoutingState::NeedsRouting
+            RoutingState::NeedsHuman
         );
         assert!(h.deliveries(&room, receipt.seq).await.is_empty());
         // A `to` with only the sender is an empty `to`.
@@ -1695,7 +1788,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             h.message(&room, receipt.seq).await.routing_state,
-            RoutingState::NeedsRouting
+            RoutingState::NeedsHuman
         );
         assert!(h.deliveries(&room, receipt.seq).await.is_empty());
         assert!(h.link.take().is_empty());
@@ -2550,6 +2643,65 @@ mod tests {
             .await
             .expect("the hub answers after its deadline");
         task.await.unwrap();
+    }
+
+    /// `moderator_removed` (called by the remove of `lifecycle.rs`): each
+    /// undecided message of the room goes to `needs_human` at once, with its
+    /// events, and its deadline goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_messages_of_a_removed_moderator_go_to_the_human_at_once() {
+        let mut h = Harness::new().await;
+        let mut spec = h.spec("moderated", &["lead", "impl"]);
+        spec.agents[0].is_moderator = true;
+        let snapshot = h.hub.create_room(spec).await.unwrap();
+        let room = h.store.room(&snapshot.room.id).await.unwrap().unwrap();
+        let first = h
+            .agent_post(&room, "impl", draft(&[], "who?"))
+            .await
+            .unwrap();
+        let second = h
+            .agent_post(&room, "impl", draft(&[], "and this?"))
+            .await
+            .unwrap();
+        let lead = h.id(&room, "lead").await;
+        let mut hub = manual_hub(&mut h).await;
+        hub.writer.remove_member(&lead, 1).await.unwrap();
+        // The stopped hub had the deadlines; this one gets them from a
+        // reopen, as `lifecycle.rs` does.
+        hub.deadlines.insert((i64::MAX, room.id.clone(), first.seq));
+        h.sink.take();
+        let mut after = After::default();
+        hub.moderator_removed(&room, &lead, &mut after)
+            .await
+            .unwrap();
+        assert!(hub.deadlines.is_empty());
+        for seq in [first.seq, second.seq] {
+            assert_eq!(
+                h.message(&room, seq).await.routing_state,
+                RoutingState::NeedsHuman
+            );
+        }
+        let escalated: Vec<Seq> = after
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                UiEvent::RoomEvent(view) => match view.kind {
+                    RoomEventKind::RoutingEscalated { seq } => Some(seq),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(escalated, [first.seq, second.seq]);
+        let counts: Vec<u32> = after
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                UiEvent::RoomChanged(summary) => Some(summary.needs_routing),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [1, 2]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

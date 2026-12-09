@@ -1149,7 +1149,7 @@ const STUBS_215: &[&str] = &[];
 const STUBS_218: &[&str] = &["hub/lifecycle.rs"];
 
 /// Issue #219: the moderator flow.
-const STUBS_219: &[&str] = &["hub/moderation.rs"];
+const STUBS_219: &[&str] = &[];
 
 /// Issue #223: the model list.
 const STUBS_223: &[&str] = &["supervisor/models.rs"];

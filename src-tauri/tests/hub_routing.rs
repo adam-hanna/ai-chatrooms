@@ -1,0 +1,1219 @@
+//! The routing rules of PRD 7.2 and the moderator flow of PRD 7.3 through the
+//! real hub (`docs/design-m2.md`, sections 5.3, 5.4, 5.8 and 12; issue #219).
+//!
+//! Each test runs the real hub task and the real store on a temporary
+//! database, with a recording `SupervisorLink`, a recording event sink and a
+//! `ManualClock`. The test plays the supervisor: it claims and finishes the
+//! deliveries as a member actor with a scripted driver does. No test starts
+//! a CLI, and no test waits for the real time.
+//!
+//! Some states need a write that no hub command of this issue makes (a
+//! closed room, a removed member, a message over the depth cap). The test
+//! stops the hub, writes the rows with the `HubWriter` of a new `Store` on the
+//! same file, and starts a new hub, as a restart of the app does.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
+use ai_chatrooms::events::{RecordingSink, UiEvent};
+use ai_chatrooms::hub::{
+    Claim, HubError, HubHandle, HubOptions, PostOrigin, SupervisorLink, TurnBatch, spawn_hub_with,
+};
+use ai_chatrooms::model::{
+    DecisionAction, DecisionDraft, Delivery, DeliveryState, Effort, InputId, MemberId, Message,
+    MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomEventKind, RoomId,
+    RoomSettings, RoomState, RoutingDecision, RoutingState, Seq,
+};
+use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewMessage, Store};
+use tokio::task::JoinHandle;
+
+/// The margin of the timeout tests for a restart, in milliseconds. After a
+/// restart the hub reads the deadline from `created_at`, which the store
+/// takes from the system time. The manual clock starts at the system time,
+/// and a test runs in much less than this margin.
+const RESTART_MARGIN: i64 = 60_000;
+
+/// A call of the hub to the supervisor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Signal {
+    Added(MemberId),
+    Wake(MemberId),
+    Stop(MemberId, bool),
+}
+
+#[derive(Default)]
+struct Link {
+    signals: Mutex<Vec<Signal>>,
+}
+
+impl Link {
+    fn take(&self) -> Vec<Signal> {
+        std::mem::take(&mut *self.signals.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn take_wakes(&self) -> Vec<MemberId> {
+        self.take()
+            .into_iter()
+            .filter_map(|signal| match signal {
+                Signal::Wake(member) => Some(member),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl SupervisorLink for Link {
+    fn member_added(&self, member: MemberId) {
+        self.signals.lock().unwrap().push(Signal::Added(member));
+    }
+    fn wake(&self, member: MemberId) {
+        self.signals.lock().unwrap().push(Signal::Wake(member));
+    }
+    fn stop_member(&self, member: MemberId, end_session: bool) {
+        self.signals
+            .lock()
+            .unwrap()
+            .push(Signal::Stop(member, end_session));
+    }
+}
+
+/// The real hub on a temporary database.
+struct Harness {
+    dir: tempfile::TempDir,
+    store: Store,
+    link: Arc<Link>,
+    sink: Arc<RecordingSink>,
+    clock: Arc<ManualClock>,
+    hub: HubHandle,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let writer = store.take_hub_writer().unwrap();
+        let link = Arc::new(Link::default());
+        let sink = Arc::new(RecordingSink::new());
+        let clock = Arc::new(ManualClock::new(SystemClock.now()));
+        let (hub, task) = start(writer, &store, &link, &sink, &clock);
+        Self {
+            dir,
+            store,
+            link,
+            sink,
+            clock,
+            hub,
+            task: Some(task),
+        }
+    }
+
+    fn db(&self) -> PathBuf {
+        self.dir.path().join(DATABASE_FILE)
+    }
+
+    /// Stops the hub, lets `write` change the rows with a writer of a new
+    /// store on the same file, and starts a new hub on that store.
+    async fn restart_with<F>(&mut self, write: F)
+    where
+        F: AsyncFnOnce(&mut HubWriter),
+    {
+        self.hub.shutdown().await;
+        self.task.take().unwrap().await.unwrap();
+        let store = Store::open(&self.db()).await.unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        write(&mut writer).await;
+        let (hub, task) = start(writer, &store, &self.link, &self.sink, &self.clock);
+        self.store = store;
+        self.hub = hub;
+        self.task = Some(task);
+    }
+
+    async fn restart(&mut self) {
+        self.restart_with(async |_| {}).await;
+    }
+
+    /// A room with these agents. An agent with the name `lead` is the
+    /// moderator.
+    async fn room_with(&self, name: &str, agents: &[&str], settings: RoomSettings) -> RoomId {
+        let spec = NewRoom {
+            name: name.to_owned(),
+            brief: String::new(),
+            repo_path: repo(self.dir.path()),
+            base_branch: None,
+            settings,
+            agents: agents
+                .iter()
+                .map(|agent| NewAgent {
+                    name: (*agent).to_owned(),
+                    role: format!("the role of {agent}"),
+                    provider: ProviderId::from("test-provider"),
+                    model: None,
+                    effort: Some(Effort::Low),
+                    prompt: String::new(),
+                    is_moderator: *agent == "lead",
+                    worktree: false,
+                })
+                .collect(),
+        };
+        let snapshot = self.hub.create_room(spec).await.unwrap();
+        self.sink.take();
+        self.link.take();
+        snapshot.room.id
+    }
+
+    /// A room with the moderator `lead` and the agents `impl` and `reviewer`.
+    async fn moderated(&self) -> RoomId {
+        self.room_with(
+            "moderated",
+            &["lead", "impl", "reviewer"],
+            RoomSettings::default(),
+        )
+        .await
+    }
+
+    /// A room with no moderator: `impl` and `reviewer`.
+    async fn plain(&self) -> RoomId {
+        self.room_with("plain", &["impl", "reviewer"], RoomSettings::default())
+            .await
+    }
+
+    async fn id(&self, room: &RoomId, name: &str) -> MemberId {
+        self.store
+            .members(room)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.name == name)
+            .unwrap()
+            .id
+    }
+
+    async fn name_of(&self, id: &MemberId) -> String {
+        self.store.member(id).await.unwrap().unwrap().name
+    }
+
+    async fn human(&self, room: &RoomId, draft: MessageDraft) -> Result<PostReceipt, HubError> {
+        self.hub
+            .post(PostOrigin::Human { room: room.clone() }, draft)
+            .await
+    }
+
+    async fn agent(
+        &self,
+        room: &RoomId,
+        from: &str,
+        draft: MessageDraft,
+    ) -> Result<PostReceipt, HubError> {
+        let id = self.id(room, from).await;
+        self.hub.post(PostOrigin::Member(id), draft).await
+    }
+
+    async fn decide_as(
+        &self,
+        room: &RoomId,
+        who: &str,
+        seq: Seq,
+        decision: DecisionDraft,
+    ) -> Result<PostReceipt, HubError> {
+        let origin = if who == "human" {
+            PostOrigin::Human { room: room.clone() }
+        } else {
+            PostOrigin::Member(self.id(room, who).await)
+        };
+        self.hub.decide(origin, room.clone(), seq, decision).await
+    }
+
+    async fn claim(&self, room: &RoomId, name: &str, input: &str) -> Option<TurnBatch> {
+        let id = self.id(room, name).await;
+        match self
+            .hub
+            .claim_deliveries(id, InputId::from(input))
+            .await
+            .unwrap()
+        {
+            Claim::Batch(batch) => Some(batch),
+            Claim::Nothing => None,
+            Claim::Held(hold) => panic!("no guardrail holds this claim: {hold:?}"),
+        }
+    }
+
+    async fn finish(&self, room: &RoomId, name: &str, input: &str) {
+        let id = self.id(room, name).await;
+        self.hub
+            .finish_inputs(id, vec![InputId::from(input)], None, InputOutcome::Done)
+            .await
+            .unwrap();
+    }
+
+    async fn message(&self, room: &RoomId, seq: Seq) -> Message {
+        let messages = self
+            .store
+            .messages(room, Some(seq - 1), 1, None)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1, "message {seq} exists");
+        messages.into_iter().next().unwrap()
+    }
+
+    async fn state(&self, room: &RoomId, seq: Seq) -> RoutingState {
+        self.message(room, seq).await.routing_state
+    }
+
+    /// The deliveries of a message as (recipient name, delivery).
+    async fn deliveries(&self, room: &RoomId, seq: Seq) -> Vec<(String, Delivery)> {
+        let mut named = Vec::new();
+        for delivery in self.store.deliveries(room, seq).await.unwrap() {
+            named.push((self.name_of(&delivery.recipient).await, delivery));
+        }
+        named
+    }
+
+    async fn delivery_names(&self, room: &RoomId, seq: Seq) -> Vec<String> {
+        self.deliveries(room, seq)
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    async fn decision(&self, room: &RoomId, seq: Seq) -> Option<RoutingDecision> {
+        self.store
+            .decisions(room, seq, seq)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+    }
+
+    async fn needs_human(&self, room: &RoomId) -> u32 {
+        self.store.needs_human_count(room).await.unwrap()
+    }
+
+    async fn room_events(&self, room: &RoomId) -> Vec<RoomEventKind> {
+        self.store
+            .room_events(room, None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    /// Sends one command through the queue of the hub. The loop handles a
+    /// due deadline before the next command (`biased`), so after this call
+    /// each deadline that was due is handled.
+    async fn settle(&self, room: &RoomId) {
+        let _ = self.hub.mark_read(room.clone(), 0).await;
+    }
+
+    /// The `MessageAppended` events of one message since the last `take`.
+    fn appended(&self, seq: Seq) -> Vec<ai_chatrooms::model::MessageView> {
+        self.sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::MessageAppended(view) if view.seq == seq => Some(view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `needsRouting` counts of the `RoomChanged` events since the last
+    /// `take`.
+    fn room_counts(&self) -> Vec<u32> {
+        self.sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::RoomChanged(summary) => Some(summary.needs_routing),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn start(
+    writer: HubWriter,
+    store: &Store,
+    link: &Arc<Link>,
+    sink: &Arc<RecordingSink>,
+    clock: &Arc<ManualClock>,
+) -> (HubHandle, JoinHandle<()>) {
+    spawn_hub_with(
+        writer,
+        store.clone(),
+        Arc::clone(link) as Arc<dyn SupervisorLink>,
+        Arc::clone(sink) as Arc<dyn ai_chatrooms::events::EventSink>,
+        HubOptions {
+            clock: Arc::clone(clock) as Arc<dyn WallClock>,
+        },
+    )
+}
+
+fn repo(dir: &Path) -> String {
+    dir.to_str().unwrap().to_owned()
+}
+
+fn draft(to: &[&str], body: &str) -> MessageDraft {
+    MessageDraft {
+        to: to.iter().map(|name| (*name).to_owned()).collect(),
+        body: body.to_owned(),
+        kind: None,
+        reply_to: None,
+    }
+}
+
+fn reply(to: &[&str], body: &str, reply_to: Seq) -> MessageDraft {
+    MessageDraft {
+        reply_to: Some(reply_to),
+        ..draft(to, body)
+    }
+}
+
+fn route(to: &[&str], note: Option<&str>) -> DecisionDraft {
+    DecisionDraft::Route {
+        to: to.iter().map(|name| (*name).to_owned()).collect(),
+        note: note.map(str::to_owned),
+    }
+}
+
+fn dismiss(reason: &str) -> DecisionDraft {
+    DecisionDraft::Dismiss {
+        reason: reason.to_owned(),
+    }
+}
+
+/// The routing timeout of the default settings, in milliseconds.
+fn timeout() -> i64 {
+    i64::from(RoomSettings::default().routing_timeout_secs) * 1000
+}
+
+// ----- PRD 7.2: one test for each rule -----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_1_a_closed_room_refuses_each_post_decision_and_continue() {
+    let mut h = Harness::new().await;
+    let room = h.moderated().await;
+    let undecided = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let id = room.clone();
+    h.restart_with(async move |writer| {
+        writer
+            .set_room_state(&id, RoomState::Closed, None)
+            .await
+            .unwrap();
+    })
+    .await;
+    for (who, to) in [("human", vec!["impl"]), ("impl", vec!["reviewer"])] {
+        let result = if who == "human" {
+            h.human(&room, draft(&to, "hi")).await
+        } else {
+            h.agent(&room, who, draft(&to, "hi")).await
+        };
+        assert!(matches!(result, Err(HubError::RoomClosed)), "{result:?}");
+    }
+    for who in ["human", "lead"] {
+        let error = h
+            .decide_as(&room, who, undecided.seq, dismiss("no"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                HubError::InvalidRoomState {
+                    state: RoomState::Closed
+                }
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(matches!(
+        h.hub.continue_message(room.clone(), undecided.seq).await,
+        Err(HubError::InvalidRoomState { .. })
+    ));
+    assert_eq!(
+        h.store.room(&room).await.unwrap().unwrap().next_seq,
+        2,
+        "nothing was written"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_2_an_fyi_and_an_empty_to_of_the_moderator_are_stored_only() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let fyi = MessageDraft {
+        kind: Some(MessageKind::Fyi),
+        ..draft(&["reviewer"], "status")
+    };
+    let receipt = h.agent(&room, "impl", fyi).await.unwrap();
+    assert_eq!(h.state(&room, receipt.seq).await, RoutingState::StoredOnly);
+    assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+
+    // The moderator never gets its own message as needs_routing.
+    for to in [&[][..], &["lead"][..]] {
+        let receipt = h.agent(&room, "lead", draft(to, "a note")).await.unwrap();
+        assert!(receipt.delivered_to.is_empty());
+        assert_eq!(h.state(&room, receipt.seq).await, RoutingState::StoredOnly);
+        assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+    }
+    assert!(h.link.take_wakes().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_3_each_named_agent_but_the_sender_gets_one_delivery() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let receipt = h
+        .agent(
+            &room,
+            "impl",
+            draft(&["impl", "reviewer", "human"], "review"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, ["reviewer"]);
+    assert!(receipt.to_human);
+    assert_eq!(h.state(&room, receipt.seq).await, RoutingState::Addressed);
+    let deliveries = h.deliveries(&room, receipt.seq).await;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].0, "reviewer");
+    assert!(!deliveries[0].1.needs_routing);
+    assert_eq!(h.link.take_wakes(), [h.id(&room, "reviewer").await]);
+
+    // An agent can name the moderator: a plain delivery, no routing.
+    let receipt = h
+        .agent(&room, "impl", draft(&["lead"], "a question"))
+        .await
+        .unwrap();
+    assert_eq!(h.state(&room, receipt.seq).await, RoutingState::Addressed);
+    assert!(!h.deliveries(&room, receipt.seq).await[0].1.needs_routing);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_4_an_empty_to_goes_to_the_moderator_as_needs_routing() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let receipt = h
+        .agent(&room, "impl", draft(&[], "who can?"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, ["lead"]);
+    assert_eq!(
+        h.state(&room, receipt.seq).await,
+        RoutingState::NeedsRouting
+    );
+    let deliveries = h.deliveries(&room, receipt.seq).await;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].0, "lead");
+    assert!(deliveries[0].1.needs_routing);
+    assert_eq!(deliveries[0].1.state, DeliveryState::Pending);
+    assert_eq!(h.link.take_wakes(), [h.id(&room, "lead").await]);
+    // A needs_routing message is not a needs_human message.
+    assert_eq!(h.needs_human(&room).await, 0);
+
+    // The human with an empty `to`: rule 4 too.
+    let receipt = h.human(&room, draft(&[], "please plan")).await.unwrap();
+    assert_eq!(receipt.delivered_to, ["lead"]);
+    assert_eq!(
+        h.state(&room, receipt.seq).await,
+        RoutingState::NeedsRouting
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_5_an_empty_to_with_no_moderator_waits_for_the_human() {
+    let h = Harness::new().await;
+    let room = h.plain().await;
+    let receipt = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    assert!(receipt.delivered_to.is_empty());
+    assert_eq!(h.state(&room, receipt.seq).await, RoutingState::NeedsHuman);
+    assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+    assert_eq!(h.needs_human(&room).await, 1);
+    assert_eq!(h.room_counts(), [1], "RoomChanged carries the new count");
+    assert!(h.link.take_wakes().is_empty());
+
+    let error = h.human(&room, draft(&[], "hello")).await.unwrap_err();
+    assert!(matches!(error, HubError::NoRecipient), "{error:?}");
+}
+
+/// The review of PR #232: M1 rule 5 wrote `needs_routing` with no
+/// moderator. No new row gets that state from a room with no moderator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_new_row_gets_needs_routing_in_a_room_with_no_moderator() {
+    let h = Harness::new().await;
+    let room = h.plain().await;
+    for (from, to) in [
+        ("impl", &[][..]),
+        ("impl", &["impl"][..]),
+        ("reviewer", &["@reviewer"][..]),
+    ] {
+        for kind in [
+            MessageKind::Message,
+            MessageKind::Task,
+            MessageKind::Question,
+            MessageKind::Result,
+        ] {
+            let body = format!("{from} {kind} {to:?}");
+            let receipt = h
+                .agent(
+                    &room,
+                    from,
+                    MessageDraft {
+                        kind: Some(kind),
+                        ..draft(to, &body)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(h.state(&room, receipt.seq).await, RoutingState::NeedsHuman);
+            assert!(h.deliveries(&room, receipt.seq).await.is_empty());
+        }
+    }
+    let rows = h.store.messages(&room, Some(0), 100, None).await.unwrap();
+    assert!(
+        rows.iter()
+            .all(|message| message.routing_state != RoutingState::NeedsRouting)
+    );
+    assert!(h.store.undecided().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_from_the_human_and_the_moderator_expands_and_an_agent_is_refused() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let receipt = h.human(&room, draft(&["all"], "start")).await.unwrap();
+    assert_eq!(receipt.delivered_to, ["lead", "impl", "reviewer"]);
+    let receipt = h
+        .agent(&room, "lead", draft(&["@all"], "plan"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, ["impl", "reviewer"]);
+    assert_eq!(h.state(&room, receipt.seq).await, RoutingState::Addressed);
+
+    let error = h
+        .agent(&room, "impl", draft(&["all"], "hi"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::AllNotAllowed));
+    assert_eq!(
+        error.to_string(),
+        "only the human and the moderator can send to all; name the members"
+    );
+}
+
+// ----- PRD 7.3: the decisions -----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_delivers_with_routed_by_and_the_first_decision_wins() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.sink.take();
+    h.link.take();
+
+    let receipt = h
+        .decide_as(
+            &room,
+            "lead",
+            asked.seq,
+            route(
+                &["reviewer", "impl", "lead"],
+                Some("reviewer knows billing"),
+            ),
+        )
+        .await
+        .unwrap();
+    // The sender and the caller are left out.
+    assert_eq!(receipt.delivered_to, ["reviewer"]);
+    assert_eq!(receipt.seq, asked.seq);
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::Routed);
+    let lead = h.id(&room, "lead").await;
+    let reviewer = h.id(&room, "reviewer").await;
+    let routed = h
+        .deliveries(&room, asked.seq)
+        .await
+        .into_iter()
+        .find(|(name, _)| name == "reviewer")
+        .unwrap()
+        .1;
+    assert_eq!(routed.routed_by, Some(lead.clone()));
+    assert_eq!(routed.route_note.as_deref(), Some("reviewer knows billing"));
+    assert_eq!(routed.state, DeliveryState::Pending);
+    let decision = h.decision(&room, asked.seq).await.unwrap();
+    assert_eq!(decision.action, DecisionAction::Route);
+    assert_eq!(decision.decided_by, lead);
+    assert_eq!(decision.to, [reviewer.clone()]);
+    assert_eq!(h.link.take_wakes(), [reviewer]);
+    let views = h.appended(asked.seq);
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].routing_state, RoutingState::Routed);
+    assert_eq!(
+        views[0].decision.as_ref().unwrap().action,
+        DecisionAction::Route
+    );
+    // The message is not a hop: its depth does not change.
+    assert_eq!(h.message(&room, asked.seq).await.depth, 1);
+
+    // The first decision wins.
+    for (who, decision) in [("lead", dismiss("late")), ("human", route(&["impl"], None))] {
+        let error = h
+            .decide_as(&room, who, asked.seq, decision)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("message #{} is already decided by \"lead\"", asked.seq)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_moderator_and_the_human_decide_and_a_route_needs_a_target() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    for who in ["impl", "reviewer"] {
+        let error = h
+            .decide_as(&room, who, asked.seq, route(&["reviewer"], None))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::NotModerator), "{error:?}");
+    }
+    for to in [&[][..], &["impl"][..], &["lead", "impl"][..]] {
+        let error = h
+            .decide_as(&room, "lead", asked.seq, route(to, None))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::NoRouteTarget), "{to:?}");
+    }
+    let error = h
+        .decide_as(&room, "lead", asked.seq, route(&["nobody"], None))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::UnknownMember { .. }));
+    let error = h
+        .decide_as(
+            &room,
+            "lead",
+            asked.seq,
+            route(&["reviewer"], Some(&"n".repeat(281))),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::NoteTooLong { limit: 280 }));
+    let error = h
+        .decide_as(&room, "lead", 99, dismiss("x"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::UnknownSeq(99)));
+    // An addressed message needs no routing.
+    let addressed = h
+        .agent(&room, "impl", draft(&["reviewer"], "x"))
+        .await
+        .unwrap();
+    let error = h
+        .decide_as(&room, "lead", addressed.seq, dismiss("x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HubError::NotUndecided {
+                state: RoutingState::Addressed,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // Nothing was decided.
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    assert!(h.decision(&room, asked.seq).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_human_routes_a_needs_human_message_and_the_count_falls() {
+    let h = Harness::new().await;
+    let room = h.plain().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.sink.take();
+    let receipt = h
+        .decide_as(&room, "human", asked.seq, route(&["reviewer"], None))
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, ["reviewer"]);
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::Routed);
+    let delivery = &h.deliveries(&room, asked.seq).await[0].1;
+    assert_eq!(delivery.routed_by, Some(h.id(&room, "human").await));
+    assert_eq!(h.needs_human(&room).await, 0);
+    assert_eq!(h.room_counts(), [0]);
+}
+
+/// Design-m2 5.4: the human routes a message to the moderator. The
+/// moderator's `needs_routing` delivery becomes the routed delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_human_routes_a_needs_routing_message_to_the_moderator() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let receipt = h
+        .decide_as(
+            &room,
+            "human",
+            asked.seq,
+            route(&["all"], Some("lead, take it")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, ["lead", "reviewer"]);
+    let deliveries = h.deliveries(&room, asked.seq).await;
+    assert_eq!(deliveries.len(), 2, "the moderator has one row");
+    let lead = &deliveries
+        .iter()
+        .find(|(name, _)| name == "lead")
+        .unwrap()
+        .1;
+    assert!(!lead.needs_routing);
+    assert_eq!(lead.routed_by, Some(h.id(&room, "human").await));
+    assert_eq!(lead.state, DeliveryState::Pending);
+    // The claim keeps the routed delivery.
+    let batch = h.claim(&room, "lead", "in-1").await.unwrap();
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].seq, asked.seq);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dismiss_writes_its_decision_and_the_state() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let receipt = h
+        .decide_as(&room, "lead", asked.seq, dismiss("answered in #1"))
+        .await
+        .unwrap();
+    assert!(receipt.delivered_to.is_empty());
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::Dismissed);
+    let decision = h.decision(&room, asked.seq).await.unwrap();
+    assert_eq!(decision.action, DecisionAction::Dismiss);
+    assert_eq!(decision.note.as_deref(), Some("answered in #1"));
+    assert!(decision.to.is_empty());
+    let error = h
+        .decide_as(&room, "human", asked.seq, dismiss(" "))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::AlreadyDecided { .. }));
+    // A dismiss needs a reason.
+    let other = h.agent(&room, "impl", draft(&[], "again?")).await.unwrap();
+    let error = h
+        .decide_as(&room, "lead", other.seq, dismiss(" \n"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::InvalidArguments(_)), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_of_the_moderator_or_the_human_answers_the_message() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h
+        .agent(&room, "impl", draft(&[], "is it done?"))
+        .await
+        .unwrap();
+    // A reply of another agent decides nothing.
+    h.agent(&room, "reviewer", reply(&["impl"], "no idea", asked.seq))
+        .await
+        .unwrap();
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    h.sink.take();
+
+    let answer = h
+        .agent(&room, "lead", reply(&["impl"], "yes", asked.seq))
+        .await
+        .unwrap();
+    assert_eq!(answer.delivered_to, ["impl"]);
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::Answered);
+    let decision = h.decision(&room, asked.seq).await.unwrap();
+    assert_eq!(decision.action, DecisionAction::Reply);
+    assert_eq!(decision.decided_by, h.id(&room, "lead").await);
+    let views = h.appended(asked.seq);
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].routing_state, RoutingState::Answered);
+    assert!(views[0].decision.is_some());
+    // The reply itself is a plain message of rule 3.
+    assert_eq!(h.state(&room, answer.seq).await, RoutingState::Addressed);
+
+    // The human answers a needs_human message: the count falls.
+    let plain = h.plain().await;
+    let asked = h.agent(&plain, "impl", draft(&[], "who?")).await.unwrap();
+    assert_eq!(h.needs_human(&plain).await, 1);
+    h.human(&plain, reply(&["impl"], "you", asked.seq))
+        .await
+        .unwrap();
+    assert_eq!(h.state(&plain, asked.seq).await, RoutingState::Answered);
+    assert_eq!(h.needs_human(&plain).await, 0);
+    // A second reply decides nothing more.
+    h.human(&plain, reply(&["impl"], "again", asked.seq))
+        .await
+        .unwrap();
+    assert_eq!(h.state(&plain, asked.seq).await, RoutingState::Answered);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decided_needs_routing_delivery_does_not_reach_the_moderator() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.decide_as(&room, "human", asked.seq, dismiss("not needed"))
+        .await
+        .unwrap();
+    assert!(h.claim(&room, "lead", "in-1").await.is_none());
+    let lead = &h.deliveries(&room, asked.seq).await[0].1;
+    assert_eq!(lead.state, DeliveryState::Done);
+    assert_eq!(lead.turn_id, None, "no turn took it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undecided_message_is_flagged_again_one_time() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let batch = h.claim(&room, "lead", "in-1").await.unwrap();
+    assert_eq!(batch.items[0].seq, asked.seq);
+    h.link.take();
+    h.finish(&room, "lead", "in-1").await;
+    let lead = &h.deliveries(&room, asked.seq).await[0].1;
+    assert_eq!(lead.state, DeliveryState::Pending);
+    assert!(lead.reflagged);
+    assert!(lead.needs_routing);
+    assert_eq!(h.link.take_wakes(), [h.id(&room, "lead").await]);
+
+    let batch = h.claim(&room, "lead", "in-2").await.unwrap();
+    assert_eq!(batch.items[0].seq, asked.seq);
+    h.finish(&room, "lead", "in-2").await;
+    let lead = &h.deliveries(&room, asked.seq).await[0].1;
+    assert_eq!(lead.state, DeliveryState::Done);
+    assert!(h.claim(&room, "lead", "in-3").await.is_none());
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_decided_in_the_turn_is_not_flagged_again() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.decide_as(&room, "lead", asked.seq, dismiss("done already"))
+        .await
+        .unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    let lead = &h.deliveries(&room, asked.seq).await[0].1;
+    assert_eq!(lead.state, DeliveryState::Done);
+    assert!(!lead.reflagged);
+}
+
+// ----- PRD 7.3: the timeout -----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undecided_message_goes_to_the_human_at_the_timeout() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.clock.advance(timeout() - 1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    h.sink.take();
+
+    h.clock.advance(1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
+    assert_eq!(
+        h.room_events(&room).await,
+        [RoomEventKind::RoutingEscalated { seq: asked.seq }]
+    );
+    assert_eq!(
+        h.appended(asked.seq)[0].routing_state,
+        RoutingState::NeedsHuman
+    );
+    assert_eq!(h.room_counts(), [1]);
+    // The moderator can still decide it.
+    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], None))
+        .await
+        .unwrap();
+    assert_eq!(h.needs_human(&room).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decided_message_does_not_escalate() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], None))
+        .await
+        .unwrap();
+    h.clock.advance(timeout() * 2);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::Routed);
+    assert!(h.room_events(&room).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_from_before_a_restart_fires_after_it() {
+    let mut h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.clock.advance(timeout() / 2);
+    h.restart().await;
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    h.clock.advance(timeout() / 2 + RESTART_MARGIN);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_room_gets_no_timeout() {
+    let mut h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let id = room.clone();
+    h.restart_with(async move |writer| {
+        writer
+            .set_room_state(&id, RoomState::Closed, None)
+            .await
+            .unwrap();
+    })
+    .await;
+    h.clock.advance(timeout() * 3);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    assert!(h.room_events(&room).await.is_empty());
+}
+
+/// The review of PR #234: a crash between the remove of the moderator and
+/// the escalation of its messages. At startup they go to the human at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_startup_the_messages_of_a_removed_moderator_go_to_the_human_at_once() {
+    let mut h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let lead = h.id(&room, "lead").await;
+    let at = h.clock.now();
+    h.restart_with(async move |writer| {
+        writer.remove_member(&lead, at).await.unwrap();
+    })
+    .await;
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
+    assert_eq!(
+        h.room_events(&room).await,
+        [RoomEventKind::RoutingEscalated { seq: asked.seq }]
+    );
+    // With no moderator, the room uses rule 5 now.
+    let next = h.agent(&room, "impl", draft(&[], "anyone?")).await.unwrap();
+    assert_eq!(h.state(&room, next.seq).await, RoutingState::NeedsHuman);
+    assert_eq!(h.needs_human(&room).await, 2);
+}
+
+// ----- The depth cap and Continue (PRD 7.5) -----
+
+/// Appends a message of `from` in the state `capped`, with no delivery, as
+/// the post flow does over the depth cap.
+async fn seed_capped(h: &mut Harness, room: &RoomId, from: &str, to: &[&str]) -> Seq {
+    let from = h.id(room, from).await;
+    let mut to_ids = Vec::new();
+    for name in to {
+        to_ids.push(h.id(room, name).await);
+    }
+    let room = room.clone();
+    let seq = Arc::new(Mutex::new(0));
+    let out = Arc::clone(&seq);
+    h.restart_with(async move |writer| {
+        let message = writer
+            .append_message(
+                &NewMessage {
+                    room_id: room,
+                    from,
+                    to: to_ids,
+                    kind: MessageKind::Message,
+                    body: "deep".into(),
+                    reply_to: None,
+                    depth: 13,
+                    urgent: false,
+                    routing_state: RoutingState::Capped,
+                    sent_in_turn: None,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        *out.lock().unwrap() = message.seq;
+    })
+    .await;
+    let seq = *seq.lock().unwrap();
+    seq
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_delivers_a_capped_message_at_depth_0_one_time() {
+    let mut h = Harness::new().await;
+    let room = h.moderated().await;
+    let capped = seed_capped(&mut h, &room, "impl", &["reviewer"]).await;
+    h.sink.take();
+    h.link.take();
+
+    let receipt = h.hub.continue_message(room.clone(), capped).await.unwrap();
+    assert_eq!(receipt.delivered_to, ["reviewer"]);
+    let message = h.message(&room, capped).await;
+    assert_eq!(message.depth, 0);
+    assert_eq!(message.routing_state, RoutingState::Addressed);
+    assert_eq!(h.delivery_names(&room, capped).await, ["reviewer"]);
+    assert_eq!(h.link.take_wakes(), [h.id(&room, "reviewer").await]);
+    assert_eq!(
+        h.room_events(&room).await,
+        [RoomEventKind::Continued { seq: capped }]
+    );
+    let error = h
+        .hub
+        .continue_message(room.clone(), capped)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::InvalidArguments(_)), "{error:?}");
+    assert_eq!(h.delivery_names(&room, capped).await, ["reviewer"]);
+
+    // A capped message with an empty `to` goes to the moderator (rule 4)
+    // and gets a deadline from the Continue.
+    let capped = seed_capped(&mut h, &room, "impl", &[]).await;
+    h.hub.continue_message(room.clone(), capped).await.unwrap();
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsRouting);
+    h.clock.advance(timeout() - 1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsRouting);
+    assert!(h.deliveries(&room, capped).await[0].1.needs_routing);
+    h.clock.advance(1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsHuman);
+}
+
+/// Design-m2 5.5: the depth cap does not apply at a decision. A route is
+/// not a hop, so a message that is over a lower cap now is delivered; the
+/// cap holds the next message of its recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_of_a_deep_message_is_not_capped() {
+    let mut h = Harness::new().await;
+    let settings = RoomSettings {
+        depth_cap: 1,
+        ..RoomSettings::default()
+    };
+    let room = h
+        .room_with("deep", &["lead", "impl", "reviewer"], settings)
+        .await;
+    let from = h.id(&room, "impl").await;
+    let lead = h.id(&room, "lead").await;
+    let id = room.clone();
+    h.restart_with(async move |writer| {
+        writer
+            .append_message(
+                &NewMessage {
+                    room_id: id,
+                    from,
+                    to: Vec::new(),
+                    kind: MessageKind::Message,
+                    body: "deep and undecided".into(),
+                    reply_to: None,
+                    depth: 5,
+                    urgent: false,
+                    routing_state: RoutingState::NeedsRouting,
+                    sent_in_turn: None,
+                },
+                &[lead],
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+    let receipt = h
+        .decide_as(&room, "lead", 1, route(&["reviewer"], None))
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, ["reviewer"]);
+    assert_eq!(h.state(&room, 1).await, RoutingState::Routed);
+    assert_eq!(h.message(&room, 1).await.depth, 5);
+}
+
+// ----- The close proposal (design-m2 5.8) -----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_proposal_is_one_at_a_time_and_a_decline_clears_it() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let impl_id = h.id(&room, "impl").await;
+    let error = h
+        .hub
+        .propose_close(impl_id, "done".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HubError::NotModerator));
+    let error = h.hub.answer_close(room.clone(), false).await.unwrap_err();
+    assert!(matches!(error, HubError::InvalidArguments(_)));
+
+    let lead = h.id(&room, "lead").await;
+    let receipt = h
+        .hub
+        .propose_close(lead.clone(), "the work is done".into())
+        .await
+        .unwrap();
+    assert!(receipt.to_human);
+    assert!(receipt.delivered_to.is_empty());
+    let message = h.message(&room, receipt.seq).await;
+    assert_eq!(message.kind, MessageKind::Result);
+    assert_eq!(message.from, lead);
+    assert_eq!(message.to, [h.id(&room, "human").await]);
+    let row = h.store.room(&room).await.unwrap().unwrap();
+    assert_eq!(row.close_proposal, Some(receipt.seq));
+    assert_eq!(
+        h.room_events(&room).await,
+        [RoomEventKind::CloseProposed {
+            seq: receipt.seq,
+            by: lead.clone()
+        }]
+    );
+    let error = h
+        .hub
+        .propose_close(lead.clone(), "again".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, HubError::CloseProposalOpen(seq) if seq == receipt.seq),
+        "{error:?}"
+    );
+
+    let summary = h.hub.answer_close(room.clone(), false).await.unwrap();
+    assert_eq!(summary.close_proposal, None);
+    assert_eq!(summary.state, RoomState::Running);
+    assert_eq!(
+        h.store.room(&room).await.unwrap().unwrap().close_proposal,
+        None
+    );
+    assert_eq!(
+        h.room_events(&room).await.last(),
+        Some(&RoomEventKind::CloseDeclined { seq: receipt.seq })
+    );
+    // A new proposal is possible now.
+    h.hub.propose_close(lead, "now done".into()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "the Close of lifecycle.rs comes with #218; remove this line when it merges"]
+async fn an_accepted_close_proposal_closes_the_room() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let lead = h.id(&room, "lead").await;
+    h.hub.propose_close(lead, "done".into()).await.unwrap();
+    let summary = h.hub.answer_close(room.clone(), true).await.unwrap();
+    assert_eq!(summary.state, RoomState::Closed);
+    assert_eq!(summary.close_proposal, None);
+    let row = h.store.room(&room).await.unwrap().unwrap();
+    assert_eq!(row.state, RoomState::Closed);
+    assert_eq!(row.close_proposal, None);
+}
