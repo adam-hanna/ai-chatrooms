@@ -24,7 +24,7 @@ use ai_chatrooms::instance::{
 };
 use ai_chatrooms::model::{
     DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom, ProviderId, RoomId,
-    TurnState,
+    TurnState, TurnTrigger,
 };
 use ai_chatrooms::process::platform::{self, IdentityCheck, Signal};
 use ai_chatrooms::state::{Core, CoreConfig, SCRATCH_DIR};
@@ -144,8 +144,23 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
         .await
         .unwrap()
         .seq;
-    eventually("the turn runs", async || {
+    eventually("the delivery is in the turn", async || {
         delivery(&store, &room, seq, &a).await.0 == DeliveryState::InTurn
+    })
+    .await;
+    // Issue #190: the delivery is `in_turn` before the supervisor writes the
+    // row of the turn (at `Effect::BeginTurn`). Until then, the last turn of
+    // `a` is its completed start turn. Wait for the running delivery turn.
+    eventually("the delivery turn runs", async || {
+        store
+            .supervisor()
+            .turns_of(&a)
+            .await
+            .unwrap()
+            .last()
+            .is_some_and(|turn| {
+                turn.trigger == TurnTrigger::Delivery && turn.state == TurnState::Running
+            })
     })
     .await;
     let member_dir = dir.path().join(SCRATCH_DIR).join(a.as_str());
