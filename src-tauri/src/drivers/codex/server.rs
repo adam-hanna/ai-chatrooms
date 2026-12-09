@@ -2916,9 +2916,11 @@ impl AppServer {
     }
 
     /// Waits until the supervisor has each event before the mark `flushed`,
-    /// at most the request limit. A `prompt` that returns `TurnRunning` at
-    /// once waits for no late guard, so this wait fits in its time budget
-    /// (`late_wait + request_timeout`). At the limit, `TurnRunning` goes out
+    /// at most the request limit. The loop of `claim_turn` waits at most
+    /// `late_wait` (a turn that Codex started alone can start while it waits
+    /// for a stale turn), and the flush at most `request_timeout`, so
+    /// `prompt` stays in its time budget (`late_wait + request_timeout`).
+    /// At the limit, `TurnRunning` goes out
     /// with no `TurnStarted` before it, and the supervisor restarts the
     /// member, as before issue #200.
     async fn wait_flush(&self, flushed: oneshot::Receiver<()>) {
@@ -3499,6 +3501,50 @@ mod tests {
         queue.discard_held();
         assert!(queue.lock().items.is_empty());
         queue.end(true);
+        forwarder.await.unwrap();
+    }
+
+    /// Issue #200, review of PR #202 (P2-1): the mark of `flush` goes after
+    /// each item that waits. With the `TurnStarted` still in the queue behind
+    /// other events, and a channel of one event, the mark gets its answer
+    /// only after the receiver has the `TurnStarted`.
+    #[tokio::test]
+    async fn the_flush_mark_is_answered_only_after_each_earlier_event() {
+        let queue = queue(100_000, 64);
+        let tasks = TaskCounter::default();
+        let (events, mut receiver) = mpsc::channel(1);
+        let started = DriverEvent::TurnStarted {
+            turn_id: TurnId::from("alone"),
+        };
+        let earlier = [delta("a"), usage(1), delta("b")];
+        for event in &earlier {
+            queue.push(event.clone());
+        }
+        queue.push(started.clone());
+        // The mark goes in before the forwarder runs: each event still
+        // waits in the queue.
+        let mut flushed = queue.flush().expect("the queue did not end");
+        let forwarder = tasks.spawn(forward(Arc::clone(&queue), events));
+        // The channel holds one event, so the `TurnStarted` is not in it
+        // before the receiver has each earlier event.
+        for event in &earlier {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                matches!(flushed.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                "the mark got its answer while the TurnStarted waited, before {event:?}"
+            );
+            assert_eq!(receiver.recv().await.as_ref(), Some(event));
+        }
+        assert_eq!(receiver.recv().await, Some(started));
+        tokio::time::timeout(Duration::from_secs(5), flushed)
+            .await
+            .expect("no answer of the mark")
+            .expect("the mark was dropped");
+        // A queue that ended gives no mark.
+        queue.end(true);
+        assert!(queue.flush().is_none());
         forwarder.await.unwrap();
     }
 
