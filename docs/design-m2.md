@@ -376,9 +376,11 @@ impl HubWriter {
 
     // Routing
     /// One transaction: the decision row, the message routing_state, and for Route one
-    /// `pending` delivery for each recipient with routed_by and route_note.
-    /// `Conflict` when the message is decided or not undecided, or when a recipient
-    /// has a delivery of the message (see section 13, #215).
+    /// `pending` delivery for each recipient with routed_by and route_note. A recipient
+    /// with a delivery of the message (the moderator) gets that row as the routed
+    /// delivery (section 5.4). `Conflict` when the message is decided or not undecided,
+    /// or when the state does not fit the action (Route: routed or capped; Dismiss:
+    /// dismissed; a reply uses append_reply).
     pub async fn decide(&mut self, decision: &RoutingDecision, recipients: &[MemberId],
                         new_state: RoutingState) -> StoreResult<Message>;
     pub async fn set_routing_state(&mut self, room: &RoomId, seq: Seq, from: RoutingState,
@@ -387,7 +389,7 @@ impl HubWriter {
     pub async fn release_capped(&mut self, room: &RoomId, seq: Seq, state: RoutingState,
                                 recipients: &[MemberId], needs_routing: bool) -> StoreResult<Message>;
     /// Re-flag: a `done` needs_routing delivery back to `pending` with reflagged = 1.
-    /// `false` also when the message is not undecided.
+    /// `false` also when the message is not undecided or the member is removed.
     pub async fn reflag(&mut self, room: &RoomId, seq: Seq, moderator: &MemberId) -> StoreResult<bool>;
     /// Closes the needs_routing deliveries of a decided message: `done`, no turn.
     pub async fn close_decided(&mut self, member: &MemberId) -> StoreResult<u32>;
@@ -419,6 +421,8 @@ impl Store {
     pub async fn delete_template(&self, id: &TemplateId) -> StoreResult<()>;
 }
 ```
+
+**Removed members.** A removed member receives and decides nothing. `append_message`, `append_reply`, `decide` and `release_capped` give `Conflict` for a removed recipient or decider, and write nothing. The hub checks "active member" first (section 5.7), so the store is the last guard. The store does not check the sender: the bus and the hub refuse each call of a removed member (design 5.1), and the tests of `read_log` append the history of a removed member. `claim_deliveries` gives a removed member nothing, `reflag` does not bring back its delivery, and `remove_member`, `finish_inputs` (`Retry`) and `recover` set its open deliveries to `failed`. So no delivery of a removed member stays `pending`.
 
 `read_messages` (design 8.2) fills `MessageView.decision` with one `decisions` read for the page, as it fills `failedFor`. `list_rooms` and `room_snapshot` fill `needsRouting` with `needs_human_count`. Query plans: `turn_slots` uses `deliveries_in_turn`, `turn_starts` uses `turns_by_member`, `undecided` and `needs_human_count` use `messages_undecided`. A test checks each plan, as design 3.3 does for `pending_counts`.
 
@@ -532,6 +536,16 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
 
 - **Decide** (`hub/moderation.rs`). `route(seq, to, note)` and `dismiss(seq, reason)` come from the bus (the moderator) or from a command (the human). The checks: the message is in the room; it is `needs_routing` or `needs_human` (else `AlreadyDecided`); the caller is the moderator or the human (else `NotModerator`); for `route`, each name is an active member, `all` is permitted, the original sender and the caller are left out, and at least one agent or the human remains (else `NoRouteTarget`); `note` and `reason` follow the body rule of design 5.3 and have at most 280 characters. The first decision wins.
 - **Route** creates one `pending` delivery of the original message for each agent, with `routed_by` and `route_note`, and wakes them. The depth of the message does not change: a route is not a hop.
+- **A route to the moderator.** The human can route a message to the moderator, by name or with `all`. The moderator has a delivery of that message already (its `needs_routing` delivery), so `decide` gets no second row. In the transaction of the decision, that delivery becomes the routed delivery: `needs_routing = 0`, `reflagged = 0`, `routed_by` and `route_note`. Then, for each state of that delivery:
+
+  | State before the route | After the route | What the moderator gets |
+  | --- | --- | --- |
+  | `pending` | `pending`, attempts 0 | The message with the routed-by header at its next turn |
+  | `in_turn` | `in_turn`, the same input and attempts | The turn that holds the message is the delivery. `Done` ends it as `done`; `Retry` gives it back as routed work |
+  | `done` | `pending`, attempts 0, no input, no turn | The message again, with the routed-by header |
+  | `failed` | `pending`, attempts 0, no input, no turn | The same. A removed moderator gets no route: `decide` refuses a removed recipient (section 4.2) |
+
+  `close_decided` closes only a `needs_routing` delivery, so it keeps the routed delivery.
 - **The moderator's turn input** marks each `needs_routing` delivery (section 7.2). The claim leaves out a `needs_routing` delivery whose message is decided and closes it (`close_decided`, state `done`, no turn).
 - **Re-flag.** At `FinishInputs(Done)` of the moderator, each `needs_routing` delivery of the input whose message is still undecided and has `reflagged = 0` goes back to `pending` with `reflagged = 1`, not to `done`. The supervisor claims again after the turn (design 4.2), so the next turn of the moderator holds it with the label "second time". At the second `Done` it goes to `done`, and the message waits for the timeout. A `Retry` keeps the M1 rules.
 - **Timeout.** At rule 4 the hub adds the deadline `created_at + routing_timeout_secs`. At startup it reads `Store::undecided` and adds a deadline for each message of a room that is not `closed`. At the deadline, a message that is still `needs_routing` goes to `needs_human`, with the room event `RoutingEscalated`, `MessageAppended` and `RoomChanged` (the count). The moderator can still decide it after that.
@@ -1092,12 +1106,13 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - `add_member` writes `seen` itself, with the revs of the room after `roster_rev + 1`. The hub cannot know them before the transaction.
 - `set_read_seq` never moves past the last message. `set_close_proposal(Some(seq))` gives `NotFound` when the room has no message `seq`.
 - `remove_member` gives `Conflict` for a removed member, and changes nothing.
-- `decide` and `append_reply` give `Conflict` when the message is not `needs_routing` or `needs_human`, also when it has no decision row (for example `capped`). `append_reply` also checks that the decision is `reply` and that `reply_to` of the draft is its message.
+- `decide` and `append_reply` give `Conflict` when the message is not `needs_routing` or `needs_human`, also when it has no decision row (for example `capped`). `append_reply` also checks that the decision is `reply` and that `reply_to` of the draft is its message. `decide` refuses a state that does not fit the action, and `release_capped` a state that is not of rules 2 to 5.
+- A route to the moderator turns its delivery into the routed delivery (section 5.4, review of PR #234). The store owns this rule, because the hub cannot change a delivery row.
+- A removed member receives and decides nothing (section 4.2, "Removed members").
 - `reflag` returns `false` when the message is decided: `close_decided` closes that delivery at the next claim.
 - `undecided` gives the messages of closed rooms too. The hub leaves them out (section 5.4).
 - `recent_messages_of` sorts by `created_at`, then by `seq`, both newest first. Two messages in one millisecond thus have a fixed order, and a test checks it.
 - `save_template` trims the name in the command and refuses an empty name (`invalid`). The store compares the names with the full case folded (`to_uppercase().to_lowercase()`, so `ß` equals `SS`).
-- **Open for #219.** A human who routes a `needs_routing` message to the moderator: the moderator has a delivery of that message already, so `decide` gives `Conflict`. The hub must leave out a recipient that has a delivery of the message, or #219 changes `decide` to turn that delivery into a routed one. Either way, change this note.
 
 ## 14. PRD changes proposed
 

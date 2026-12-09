@@ -1643,7 +1643,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recent_messages_of_comes_newest_first_also_in_one_millisecond() {
+    async fn recent_messages_of_comes_newest_first_with_seq_as_the_tie_break() {
         let (_dir, store, mut writer) = open().await;
         let alpha = room("alpha");
         let (h, a) = (human(&alpha), agent(&alpha, "impl"));
@@ -1651,8 +1651,7 @@ mod tests {
             .create_room(&alpha, &[h.clone(), a.clone()])
             .await
             .unwrap();
-        // The messages of one sender come in one millisecond or in more: the
-        // order is the same.
+        // The messages of one sender come in one millisecond or in more.
         for _ in 0..5 {
             send(&mut writer, &alpha, &h, &[&a]).await;
             send(&mut writer, &alpha, &a, &[&h]).await;
@@ -1665,6 +1664,12 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        // In one room the rowid order is the `seq` order, so this data cannot
+        // show the tie-break of one millisecond. The query text holds it.
+        assert!(
+            RECENT_MESSAGES_OF.contains("ORDER BY m.created_at DESC, m.seq DESC"),
+            "{RECENT_MESSAGES_OF}"
         );
     }
 
