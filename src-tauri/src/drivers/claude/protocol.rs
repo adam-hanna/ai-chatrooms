@@ -189,7 +189,15 @@ pub struct SystemInit {
     /// of its entries cannot be read ([`read_mcp_servers`]). Each check then
     /// fails closed (#140).
     pub mcp_servers: Option<Vec<McpServer>>,
+    /// `capabilities` lists [`MSG_LIFECYCLE_CAPABILITY`]: a user message with
+    /// a `uuid` gets `command_lifecycle` lines (`docs/drivers.md`,
+    /// "`capabilities`"). An absent or unreadable list is `false`.
+    pub msg_lifecycle: bool,
 }
+
+/// The capability of `system/init` that tells that a user message with a
+/// `uuid` gets `command_lifecycle` lines (`queued`, `started`, `completed`).
+pub const MSG_LIFECYCLE_CAPABILITY: &str = "msg_lifecycle_v1";
 
 /// One entry of `mcp_servers` in `system/init`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,6 +688,7 @@ const LINE: Keep = Keep::Object(&[
     ("apiKeySource", S),
     ("served_by_anthropic", S),
     ("mcp_servers", Keep::List(&SERVER)),
+    ("capabilities", Keep::List(&S)),
     ("status", S),
     ("compact_result", S),
     (
@@ -1380,6 +1389,13 @@ fn parse_system(
                 api_key_source: soft(line.opt_str("apiKeySource"), problems).map(str::to_owned),
                 served_by_anthropic: soft(line.opt_bool("served_by_anthropic"), problems),
                 mcp_servers,
+                // One item that is not a string (or is too long) does not
+                // hide the others.
+                msg_lifecycle: soft(line.opt_arr("capabilities"), problems).is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.as_str() == Some(MSG_LIFECYCLE_CAPABILITY))
+                }),
             }))
         }
         // `status` is strict: `null` ends a compaction, so an unreadable value
@@ -2115,9 +2131,31 @@ mod tests {
                 // One entry that cannot be read makes the whole list
                 // unreadable (#140): fail closed.
                 mcp_servers: None,
+                msg_lifecycle: false,
             }))
         );
         assert_eq!(problems.len(), 3, "{problems:?}");
+
+        // `capabilities` (issue #201): one bad or too long item does not
+        // hide `msg_lifecycle_v1`; a list with no such item, a list that is
+        // not a list, and no list give `false`.
+        let long = "c".repeat(300);
+        for (capabilities, expected) in [
+            (json!(["a", 5, long, {}, MSG_LIFECYCLE_CAPABILITY]), true),
+            (json!(["a", "msg_lifecycle_v2"]), false),
+            (json!(MSG_LIFECYCLE_CAPABILITY), false),
+            (Value::Null, false),
+        ] {
+            let mut line = json!({"type": "system", "subtype": "init", "session_id": "s"});
+            if !capabilities.is_null() {
+                line["capabilities"] = capabilities.clone();
+            }
+            let (inbound, _) = read(line);
+            let Inbound::System(System::Init(init)) = inbound else {
+                panic!("not an init: {capabilities}");
+            };
+            assert_eq!(init.msg_lifecycle, expected, "{capabilities}");
+        }
 
         // A compaction boundary is a compaction also with bad metadata.
         for (metadata, trigger, problem_count) in [

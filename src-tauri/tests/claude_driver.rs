@@ -274,7 +274,9 @@ fn is_turn_end(event: &DriverEvent) -> bool {
 }
 
 /// The events that the parser gives for the recorded turn, with the session
-/// ID of the driver: the expected events of a replayed turn.
+/// ID of the driver: the expected events of a replayed turn. The fake CLI
+/// sends `command_lifecycle` `started` of the message before the recorded
+/// lines, as the real CLI does (issue #201).
 fn expected_turn(file: &Path, session: &SessionId, input: &InputId) -> Vec<DriverEvent> {
     let text = std::fs::read_to_string(file).unwrap();
     let recorded = text
@@ -284,9 +286,12 @@ fn expected_turn(file: &Path, session: &SessionId, input: &InputId) -> Vec<Drive
         .and_then(|value| value["session_id"].as_str().map(str::to_owned))
         .unwrap();
     let mut parser = StreamParser::new();
-    let turn_id = parser.on_prompt(input).unwrap();
-    let mut events = vec![DriverEvent::TurnStarted { turn_id }];
-    for line in text.lines() {
+    parser.on_prompt(input).unwrap();
+    let started = serde_json::json!({"type": "command_lifecycle",
+        "command_uuid": input.as_str(), "state": "started"})
+    .to_string();
+    let mut events = Vec::new();
+    for line in std::iter::once(started.as_str()).chain(text.lines()) {
         for parsed in parser.on_line(&line.replace(&recorded, session.as_str())) {
             if let Parsed::Event(event) = parsed {
                 events.push(event);
@@ -1143,6 +1148,116 @@ async fn prompt_writes_the_exact_line_and_the_turn_events_arrive_in_order() {
     assert_eq!(rig.fake_failures(), Vec::<String>::new());
 }
 
+/// The turn starts and ends of a list of events, with `prompt` for the turn
+/// ID that `prompt` returned and `cli` for each other ID.
+fn turn_marks(events: &[DriverEvent], prompt: &TurnId) -> Vec<String> {
+    let name = |id: &TurnId| if id == prompt { "prompt" } else { "cli" };
+    events
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::TurnStarted { turn_id } => Some(format!("start {}", name(turn_id))),
+            DriverEvent::TurnCompleted {
+                turn_id,
+                stop,
+                inputs,
+            } => Some(format!(
+                "end {} {} {:?}",
+                name(turn_id),
+                stop.as_str(),
+                inputs.iter().map(InputId::as_str).collect::<Vec<_>>()
+            )),
+            DriverEvent::Exited { .. } => Some("exited".to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #201: the CLI starts a turn by itself in the moment when the
+/// driver writes a prompt (the recording `turn-control/prompt-race`, through
+/// the fake CLI). The driver reports that turn as a turn of the CLI with no
+/// input. The turn of the prompt starts at its `command_lifecycle` `started`
+/// line, with the ID that `prompt` returned, and lists the input. Then the
+/// same order when the process exits in the turn of the prompt: that turn
+/// ends `Failed` with the input, so the supervisor sends it again.
+#[tokio::test]
+async fn a_turn_of_the_cli_at_the_write_of_a_prompt_is_not_the_turn_of_the_prompt() {
+    for scenario in ["prompt_race", "prompt_race_exit"] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events, _id) = started(&rig, scenario).await;
+        let first = driver.prompt(input("i1", "start a task")).await.unwrap();
+        let got = until(&mut events, is_turn_end).await;
+        assert_eq!(
+            turn_marks(&got, &first),
+            ["start prompt", "end prompt completed [\"i1\"]"]
+        );
+        let turn_id = driver.prompt(input("i2", "second")).await.unwrap();
+        if scenario == "prompt_race" {
+            let got = until(&mut events, |event| {
+                matches!(event, DriverEvent::TurnCompleted { inputs, .. } if !inputs.is_empty())
+            })
+            .await;
+            assert_eq!(
+                turn_marks(&got, &turn_id),
+                [
+                    "start cli",
+                    "end cli completed []",
+                    "start prompt",
+                    "end prompt completed [\"i2\"]"
+                ],
+                "{scenario}"
+            );
+            assert!(
+                got.iter()
+                    .any(|e| matches!(e, DriverEvent::TextDelta { text } if text == "second"))
+            );
+            assert_quiet(&mut events).await;
+        } else {
+            let got = until(&mut events, is_exited).await;
+            assert_eq!(
+                turn_marks(&got, &turn_id),
+                [
+                    "start cli",
+                    "end cli completed []",
+                    "start prompt",
+                    "end prompt failed [\"i2\"]",
+                    "exited"
+                ],
+                "{scenario}"
+            );
+        }
+        driver.shutdown().await.unwrap();
+        assert_eq!(rig.fake_failures(), Vec::<String>::new());
+    }
+}
+
+/// Issue #201: the CLI takes the prompt into the turn that it started by
+/// itself (`command_lifecycle` `started` while that turn runs, and the
+/// `uuid` in `user_message_uuids` of its `result`). That turn lists the
+/// input, and the turn of the ID that `prompt` returned never starts.
+#[tokio::test]
+async fn a_turn_of_the_cli_that_takes_the_prompt_lists_the_input() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events, _id) = started(&rig, "prompt_joined").await;
+    driver.prompt(input("i1", "start a task")).await.unwrap();
+    until(&mut events, is_turn_end).await;
+    let turn_id = driver.prompt(input("i2", "second")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(
+        turn_marks(&got, &turn_id),
+        ["start cli", "end cli completed [\"i2\"]"]
+    );
+    assert_quiet(&mut events).await;
+    // The next prompt works: no prompt waits.
+    let next_turn = driver.prompt(input("i3", "third")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(
+        turn_marks(&got, &next_turn),
+        ["start cli", "end cli completed [\"i3\"]"]
+    );
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_turn_with_a_bus_tool_call_gives_tool_events() {
     let rig = Rig::new().await;
@@ -1692,14 +1807,10 @@ async fn a_broken_stdin_at_a_prompt_gives_exited() {
     // `prompt` returned only after the exit (review round 1 of PR #155,
     // P3-3): the process is gone at once, with no poll.
     assert_ne!(platform::check(&child), IdentityCheck::Same);
-    // `TurnStarted` went out before the write (the driver duty of design
-    // 2.2), and the exit ends that turn.
+    // The CLI did not get the line, so no `command_lifecycle` `started`
+    // line and no `TurnStarted` came (issue #201): only the exit.
     let got = until(&mut events, is_exited).await;
-    assert!(
-        matches!(got.first(), Some(DriverEvent::TurnStarted { .. })),
-        "{got:?}"
-    );
-    assert!(is_exited(got.last().unwrap()), "{got:?}");
+    assert_eq!(got, [DriverEvent::Exited { code: None }]);
     driver.shutdown().await.unwrap();
 }
 

@@ -69,7 +69,7 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | `DriverEvent` | Claude Code | Codex |
 | --- | --- | --- |
 | `SessionReady` | After the checks at the start (route, `mcp_status`). The first `system/init` confirms `session_id`. (#3, #4) | The `thread/start` result, or the `thread/resume` result (#8) |
-| `TurnStarted` | When the driver writes the user message. The driver makes the turn ID. Also when the CLI starts a steered message as a new turn (`command_lifecycle` `started` and a new `system/init`). (#3, #5) | `turn/started` (`turn.id`). Not for the turn of a `thread/compact/start`. (#8, #11) |
+| `TurnStarted` | At the `command_lifecycle` `started` line of the user message that the driver wrote (#201, see "A turn of the CLI at the write of a prompt"). The driver makes the turn ID when it writes the message. Also when the CLI starts a steered message as a new turn (`command_lifecycle` `started` and a new `system/init`), and at a `system/init` with no running turn (a turn that the CLI starts by itself, #195). (#3, #5) | `turn/started` (`turn.id`). Not for the turn of a `thread/compact/start`. (#8, #11) |
 | `TextDelta` | `stream_event` with `content_block_delta` and `text_delta`. Not the `assistant` event, and not an `assistant` event of a `/compact` step. (#3, #6) | `item/agentMessage/delta` (#8) |
 | `ToolCall` | `assistant` with a `tool_use` block. One event for each block: remove duplicates by `message.id`. (#3, #4) | `item/started` with `commandExecution`, `fileChange` or `mcpToolCall`. The name of an MCP tool is `mcp__<server>__<tool>`. A command that the sandbox blocked has no item. (#8, #9, #12) |
 | `ToolResult` | `user` with a `tool_result` block. `ok` is `!is_error`. `content` is a string, a list of text blocks, or a list of `tool_reference` blocks. (#3, #4) | `item/completed` of the same item. It can arrive after `turn/completed`. (#8, #10) |
@@ -1194,6 +1194,31 @@ The second message is a normal user message line on stdin (#3). With a `uuid` on
 - Not tested: a steer message while the model streams text in a turn that later calls a tool; images; two steer messages in one turn.
 
 `Capabilities.steer` is `true` for the long-lived process, with these semantics: taken at the next tool boundary, or run as the next turn when the turn has no later tool boundary.
+
+#### A turn of the CLI at the write of a prompt (#201)
+
+Recorded on 9 Dec 2026 with 2.1.335, `--model haiku`, `--effort low`, through the driver of the live test harness of #76 (fixture `turn-control/prompt-race`, three model turns, one run). The first message started `sleep 6` with the Bash tool in the background. When the record of stdout held the `system/task_updated` line of the end of the task, the test wrote the second message (with a `uuid`) at once. The stdout lines from the end of the task:
+
+```text
+system/task_updated
+system/task_notification
+system/background_tasks_changed
+command_lifecycle queued      (the second message)
+system/init                   (no user_message_uuids)
+... text of the turn of the CLI ("The background `sleep 6` finished ...")
+result/success                (no user_message_uuids)
+command_lifecycle started     (the second message)
+system/init                   (user_message_uuids: the second message)
+... text "second"
+result/success                (user_message_uuids: the second message)
+command_lifecycle completed   (the second message)
+```
+
+- The CLI started its own turn after it got the message (`queued` comes first), and did not take the message into that turn: the turn had no tool boundary. It ran the message as the next turn.
+- The `started` line of the message comes before the `system/init` of its turn, as in each other recording of a message with a `uuid`. The init of a turn also lists `user_message_uuids` (the init of the turn of the CLI has none), but the driver does not depend on it.
+- The driver of #76 (before #195) took the turn of the CLI as the turn of the message, and reported no event for the real turn of the message. That is the message loss of the review round 2 of PR #199.
+- The driver now starts the turn of a written message only at its `started` line (design 5.4). A `system/init` before that line is a turn of the CLI.
+- Not recorded: the CLI takes the written message into its own turn at a tool boundary. The steer of a tool turn ("Steer" above) shows that order for a message that the driver wrote while a turn ran. The driver handles it: `started` while that turn runs, or the `uuid` in `user_message_uuids` of its `result`, adds the message to that turn.
 
 #### Model and effort at launch
 
