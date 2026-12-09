@@ -10,11 +10,16 @@
 //   `cargo test` thus never changes the committed files.
 //
 // cargo test writes the file of each type with `ts(export)`, but it does not
-// remove the file of a type that no longer exists. Thus the script removes each
-// `.ts` file first, so that the directory then holds exactly the current types.
+// remove the file of a type that no longer exists. Thus cargo writes into an
+// empty temporary directory. When cargo succeeds, the script removes each `.ts`
+// file of src/bindings/ and copies the new files in, so that the directory then
+// holds exactly the current types. When cargo fails (for example a Rust compile
+// error), src/bindings/ keeps its files.
 
 import { spawnSync } from "node:child_process";
-import { readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -32,26 +37,40 @@ function run(command, args, options = {}) {
   }
 }
 
-for (const entry of readdirSync(bindings, { recursive: true })) {
-  if (String(entry).endsWith(".ts")) {
-    rmSync(`${bindings}${entry}`);
-  }
-}
-
-run(
+// An absolute path: ts-rs resolves a relative one against src-tauri/.
+const staging = mkdtempSync(join(tmpdir(), "aichatrooms-bindings-"));
+const cargo = spawnSync(
   "cargo",
   ["test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "export_bindings"],
   {
+    cwd: root,
+    stdio: "inherit",
     env: {
       ...process.env,
-      // An absolute path: ts-rs resolves a relative one against src-tauri/.
-      TS_RS_EXPORT_DIR: bindings,
+      TS_RS_EXPORT_DIR: staging,
       // serde_json sends each Rust integer as a JSON number. The UI receives a
       // `number`, never a `bigint`.
       TS_RS_LARGE_INT: "number",
     },
   },
 );
+if (cargo.error) {
+  // For example, cargo is not on the PATH.
+  console.error(`bindings: cannot run cargo: ${cargo.error.message}`);
+}
+if (cargo.status !== 0) {
+  rmSync(staging, { recursive: true, force: true });
+  console.error("bindings: cargo failed. src/bindings/ keeps its files.");
+  process.exit(cargo.status ?? 1);
+}
+
+for (const entry of readdirSync(bindings, { recursive: true })) {
+  if (String(entry).endsWith(".ts")) {
+    rmSync(`${bindings}${entry}`);
+  }
+}
+cpSync(staging, bindings, { recursive: true });
+rmSync(staging, { recursive: true, force: true });
 
 if (check) {
   const status = spawnSync(
