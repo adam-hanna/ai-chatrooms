@@ -41,8 +41,10 @@
 //!
 //! - **The wake timer.** `WakeAt` sets one timer at a wall time (the
 //!   [`WallClock`] of the options), at least [`WAKE_MIN`] from now. The
-//!   actor waits at most [`WAKE_MAX`] at a time and then reads the wall time
-//!   again, so the machine gets `Timer` only at the wall time of the wake.
+//!   actor waits at most [`WAKE_MAX`] at a time. At the end of each wait it
+//!   reads the wall time again and waits again when the wall time of the
+//!   wake did not come (a long wait, or a wall clock that moved back), so
+//!   the machine gets `Timer` only at the wall time of the wake.
 //! - **The stop.** `StopDriver` drops the driver as `DropDriver` does, also
 //!   with a pending start. The actor then ends when no finish, status or
 //!   session end of the stop waits for its next try.
@@ -598,11 +600,9 @@ enum LaunchCall {
 struct WakeTimer {
     /// The wall time of the wake.
     target: UnixMillis,
-    /// The time of the timer on the clock of the supervisor.
+    /// The time of the timer on the clock of the supervisor. At this time
+    /// the actor reads the wall time again (issue #248).
     deadline: Duration,
-    /// The wait was cut to [`WAKE_MAX`]: read the wall time again at the
-    /// deadline.
-    capped: bool,
 }
 
 /// A new driver, ready for `start` or `resume`.
@@ -982,12 +982,11 @@ impl Actor {
     }
 
     /// Sets the wake timer for the wall time `target`. The wait is at least
-    /// [`WAKE_MIN`] and at most [`WAKE_MAX`]; a longer wait reads the wall
-    /// time again at its end.
+    /// [`WAKE_MIN`] and at most [`WAKE_MAX`]. At its end the actor reads the
+    /// wall time again.
     fn arm_wake(&mut self, target: UnixMillis) {
         let left = target.saturating_sub(self.ctx.wall.now());
         let wait = Duration::from_millis(u64::try_from(left).unwrap_or(0));
-        let capped = wait > WAKE_MAX;
         let wait = wait.clamp(WAKE_MIN, WAKE_MAX);
         tracing::debug!(
             member = %self.id(),
@@ -997,7 +996,6 @@ impl Actor {
         self.wake = Some(WakeTimer {
             target,
             deadline: self.ctx.clock.now() + wait,
-            capped,
         });
     }
 
@@ -1011,7 +1009,10 @@ impl Actor {
             self.flush_activity();
         }
         if let Some(wake) = self.wake.take_if(|wake| wake.deadline <= now) {
-            if wake.capped && self.ctx.wall.now() < wake.target {
+            // Issue #248: each wake reads the wall time, not only a wait that
+            // was cut to `WAKE_MAX`. A wall clock that moved back during the
+            // wait thus cannot make the member claim before its reset time.
+            if self.ctx.wall.now() < wake.target {
                 self.arm_wake(wake.target);
             } else {
                 self.ready.push_back(Input::Timer);
@@ -1211,11 +1212,14 @@ impl Actor {
     }
 
     /// Lets a worktree step of a first start end before a stop drops it
-    /// (review round 2 of PR #233, P3-B): a drop during the first
-    /// `git worktree add` leaves the branch, and the next first start gives
-    /// `BranchExists`. Each git run has its own time limit, so this ends.
-    /// A step that is not a first start can be dropped: `ensure` repairs
-    /// its worktree at the next start.
+    /// (review round 2 of PR #233, P3-B). A drop no longer stops git: the
+    /// git steps run in a task of the worktree manager that ends them
+    /// (issue #248). The wait keeps the order of the stop and a later call
+    /// of the member: the actor ends only after its first `ensure`, and the
+    /// lock of the member stays held until then. Each git run has its own
+    /// time limit, so this ends. A step that is not a first start can be
+    /// dropped: its task ends the git runs, and `ensure` repairs the
+    /// worktree at the next start.
     async fn settle_workspace(&mut self) {
         if !matches!(&self.pending, Some(Pending::Workspace(step)) if step.first_start) {
             return;

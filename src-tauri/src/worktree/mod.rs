@@ -118,22 +118,38 @@ impl Git {
         git::inspect(self, path).await
     }
 
+    /// The top-level folder of the repository that holds `path`, with one
+    /// git run. It is lighter than [`Git::inspect`], for a check of a
+    /// repository path (review of PR #251).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`WorktreeError`] of the git run, for example for a folder
+    /// that is not in a repository.
+    pub async fn toplevel(&self, path: &Path) -> Result<PathBuf, WorktreeError> {
+        git::toplevel(self, path).await
+    }
+
     /// Makes sure that the worktree of the plan exists on its branch
     /// (`docs/design-m2.md`, section 9, "ensure"). `first_start`: the member
     /// has no session row.
     ///
-    /// Call `ensure` and [`Git::remove`] at most once at a time for one
-    /// plan: two calls at the same time can make the loser undo the
-    /// worktree and the branch of the winner. The supervisor holds a lock of
-    /// the member for each call (review round 2 of PR #233, P2-A). Do not
-    /// drop the future of a first start: a drop during the first
-    /// `git worktree add` leaves the branch, and the next first start gives
-    /// [`WorktreeError::BranchExists`].
+    /// Each call holds a lock of the repository for its steps on the
+    /// worktree list, from the first `git worktree list` to its end, because
+    /// git does not support two `git worktree add` runs on one repository at
+    /// the same time (issue #253). These steps run in a task that owns the
+    /// lock: when the caller drops the future, the task still ends its git
+    /// runs before it releases the lock (issue #248). So two calls of
+    /// `ensure` and [`Git::remove`] for one plan never interleave, and the
+    /// loser never undoes the worktree of the winner. The lock covers only
+    /// the git commands of the app. The supervisor also holds a lock of the
+    /// member for each call (review round 2 of PR #233, P2-A).
     ///
-    /// Calls for different plans of one repository may run at the same time.
-    /// Each call holds a lock of the repository for its steps on the worktree
-    /// list, because git does not support two `git worktree add` runs on
-    /// one repository at the same time (issue #253).
+    /// Do not drop the future of a first start: the task then ends its
+    /// steps, but an app quit can still stop git during the first
+    /// `git worktree add`. A later first start deletes the branch that such
+    /// an add left when the branch still points at the base commit and no
+    /// other worktree uses it; else it gives [`WorktreeError::BranchExists`].
     ///
     /// # Errors
     ///

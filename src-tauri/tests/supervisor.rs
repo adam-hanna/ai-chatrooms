@@ -4771,6 +4771,42 @@ async fn a_rate_limit_wait_longer_than_an_hour_claims_only_at_the_reset() {
     h.finish().await;
 }
 
+/// Issue #248 (review round 1 of PR #247, P3-2): each wake reads the wall
+/// time, also a wait shorter than 1 h. Here the wall clock stays while the
+/// clock of the supervisor moves on, as when the wall clock moves back
+/// during the wait: the timer does not claim before the reset time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wall_clock_that_moved_back_does_not_claim_before_the_reset() {
+    const WAIT: Duration = Duration::from_secs(10 * 60);
+    let wall = wall_now();
+    let resets = wall.now() + 10 * 60 * 1000;
+    let h = Harness::start(Config {
+        wall: Some(Arc::clone(&wall)),
+        ..config_for("a", script(vec![rate_limited_turn(Some(resets))]))
+    })
+    .await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_state(a, MemberState::Held).await;
+    let prompts = h.prompts(a).len();
+    h.wait_sleep(|left| left >= Duration::from_secs(9 * 60))
+        .await;
+    // The wait ends, but the wall time of the reset did not come.
+    h.clock.advance(WAIT);
+    h.wait_sleep(|left| left >= Duration::from_secs(9 * 60))
+        .await;
+    h.hub_round_trip().await;
+    assert_eq!(h.prompts(a).len(), prompts);
+    assert_eq!(h.status(a).await.state, MemberState::Held);
+    wall.set(resets);
+    h.clock.advance(WAIT);
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.prompts(a).len(), prompts + 1);
+    h.finish().await;
+}
+
 /// Review of PR #247 (P3-3): a Close and a Reopen while the cleanup of a
 /// panic runs. The agent starts when the cleanup ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
