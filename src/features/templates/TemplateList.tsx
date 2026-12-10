@@ -45,10 +45,17 @@ function TemplateRow(props: {
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<{ action: "use" | "delete"; error: CoreError } | null>(null);
   const confirmButton = useRef<HTMLButtonElement>(null);
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const opened = useRef(false);
 
   useEffect(() => {
     if (confirming) {
+      opened.current = true;
       confirmButton.current?.focus();
+    } else if (opened.current) {
+      // The Cancel of the question: back to Delete.
+      opened.current = false;
+      deleteButton.current?.focus();
     }
   }, [confirming]);
 
@@ -88,6 +95,7 @@ function TemplateRow(props: {
         </button>
         <button
           type="button"
+          ref={deleteButton}
           disabled={busy !== null || confirming}
           aria-describedby={`${id}-name`}
           onClick={() => setConfirming(true)}

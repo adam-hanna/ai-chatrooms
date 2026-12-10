@@ -12,8 +12,9 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { AgentForm } from "../agentForm/AgentForm";
+import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
-import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
+import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
 import type { WizardApi } from "./api";
 import {
@@ -23,6 +24,7 @@ import {
   emptyAgent,
   emptyDraft,
   errorList,
+  isAbsolutePath,
   MAX_AGENTS,
   otherNames,
   SETTING_FIELDS,
@@ -53,6 +55,32 @@ type RepoCheck =
   | { state: "done"; path: string; info: RepoInfo; movedFrom: string | null }
   | { state: "failed"; path: string; error: CoreError };
 
+/** The answer of one check of the repository path. `stale`: a newer check replaced it. */
+type CheckOutcome = { state: "done"; info: RepoInfo } | { state: "failed" } | { state: "stale" };
+
+/**
+ * The draft after the git state of `target` came: a folder inside a
+ * repository becomes the top-level folder (docs/design-m2.md, section 9,
+ * "Repository path"), a base branch that the repository does not have goes,
+ * and with no git repository no agent can have a worktree.
+ */
+export function withRepoInfo(draft: WizardDraft, target: string, info: RepoInfo): WizardDraft {
+  const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
+  return {
+    ...draft,
+    repoPath: draft.repoPath.trim() === target ? top : draft.repoPath,
+    baseBranch:
+      info.isGit && draft.baseBranch !== null && info.branches.includes(draft.baseBranch)
+        ? draft.baseBranch
+        : null,
+    agents: info.isGit
+      ? draft.agents
+      : draft.agents.map((item) =>
+          item.agent.worktree ? { ...item, agent: { ...item.agent, worktree: false } } : item,
+        ),
+  };
+}
+
 /** The provider of a new agent: a usable provider, a different one for each row where possible. */
 function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
   const usable = providers.filter((status) => status.usable);
@@ -77,16 +105,23 @@ export function Wizard(props: WizardProps): JSX.Element {
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   const repoRequest = useRef(0);
+  // The check that runs, so that Start waits for it and does not start a second one.
+  const running = useRef<{ target: string; promise: Promise<CheckOutcome> } | null>(null);
+  const saveButton = useRef<HTMLButtonElement>(null);
   // After the first Start or Save as template, the errors follow each change.
   // `template`: the checks of a template, which may have no room name.
   const [checked, setChecked] = useState<false | "room" | "template">(false);
   const [guardrailsOpen, setGuardrailsOpen] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  // `start` and `save`: Start or Save as template waits for the check of the
+  // path, then for the core. The form is locked.
+  const [busy, setBusy] = useState<null | "start" | "save">(null);
+  const submitting = busy !== null;
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
   const [templateNote, setTemplateNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  // The changes of the template list since the props came: the core is the
-  // source of truth, and the next props replace them.
+  // The changes of the template list in this wizard: a saved template and a
+  // deleted template. They win over the props for the life of the wizard,
+  // because the controller does not have to read the list again.
   const [savedTemplates, setSavedTemplates] = useState<TemplateSummary[]>([]);
   const [deletedTemplates, setDeletedTemplates] = useState<string[]>([]);
   const summaryRef = useRef<HTMLElement>(null);
@@ -138,40 +173,56 @@ export function Wizard(props: WizardProps): JSX.Element {
   const result = checkDraft(draft, providers, repo, checked === "template");
   const errors: DraftErrors = checked !== false ? result.errors : { settings: {}, agent: {} };
 
-  function inspect(path: string): void {
+  function inspect(path: string): Promise<CheckOutcome> {
     const target = path.trim();
-    if (target.length === 0) return;
+    if (target.length === 0) return Promise.resolve({ state: "failed" });
+    if (running.current?.target === target) return running.current.promise;
     repoRequest.current += 1;
     const mine = repoRequest.current;
     setRepoCheck({ state: "checking", path: target });
-    api.inspectRepo(target).then(
-      (info) => {
-        if (repoRequest.current !== mine) return;
-        // A folder inside a repository: the room uses the top-level folder
-        // (docs/design-m2.md, section 9, "Repository path").
+    const promise = api.inspectRepo(target).then(
+      (info): CheckOutcome => {
+        if (repoRequest.current !== mine) return { state: "stale" };
+        running.current = null;
         const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
-        const movedFrom = top !== target ? target : null;
-        setRepoCheck({ state: "done", path: top, info, movedFrom });
-        setDraft((current) => ({
-          ...current,
-          repoPath: current.repoPath.trim() === target ? top : current.repoPath,
-          baseBranch:
-            info.isGit && current.baseBranch !== null && info.branches.includes(current.baseBranch)
-              ? current.baseBranch
-              : null,
-          // No git repository: no agent can have a worktree.
-          agents: info.isGit
-            ? current.agents
-            : current.agents.map((item) =>
-                item.agent.worktree ? { ...item, agent: { ...item.agent, worktree: false } } : item,
-              ),
-        }));
+        setRepoCheck({ state: "done", path: top, info, movedFrom: top !== target ? target : null });
+        setDraft((current) => withRepoInfo(current, target, info));
+        return { state: "done", info };
       },
-      (reason: unknown) => {
-        if (repoRequest.current !== mine) return;
+      (reason: unknown): CheckOutcome => {
+        if (repoRequest.current !== mine) return { state: "stale" };
+        running.current = null;
         setRepoCheck({ state: "failed", path: target, error: toCoreError(reason) });
+        // A base branch that no check confirmed does not go to the core.
+        setDraft((current) => ({ ...current, baseBranch: null }));
+        return { state: "failed" };
       },
     );
+    running.current = { target, promise };
+    return promise;
+  }
+
+  /**
+   * The draft and the git state for Start and Save as template. When the
+   * current path has no check yet, or its check runs, it waits for that check,
+   * so that the core never gets a path or a base branch that the wizard did
+   * not check. `null`: the user changed the path while the check ran.
+   */
+  async function checkedDraft(): Promise<{ draft: WizardDraft; repo: RepoInfo | null } | null> {
+    const target = draft.repoPath.trim();
+    const done = repoCheck !== null && repoCheck.state !== "checking" && repoCheck.path === target;
+    if (target.length === 0 || !isAbsolutePath(target) || done) {
+      return { draft, repo };
+    }
+    const outcome = await inspect(target);
+    switch (outcome.state) {
+      case "stale":
+        return null;
+      case "failed":
+        return { draft: { ...draft, baseBranch: null }, repo: null };
+      case "done":
+        return { draft: withRepoInfo(draft, target, outcome.info), repo: outcome.info };
+    }
   }
 
   function updateAgent(key: number, next: NewAgent): void {
@@ -262,19 +313,22 @@ export function Wizard(props: WizardProps): JSX.Element {
       summary,
     ]);
     // A replace keeps the name and can give a new ID: drop the old row.
-    const key = summary.name.trim().toLowerCase();
+    const key = templateNameKey(summary.name);
     setDeletedTemplates((current) => [
       ...current,
       ...templates
-        .filter(
-          (template) => template.id !== summary.id && template.name.trim().toLowerCase() === key,
-        )
+        .filter((template) => template.id !== summary.id && templateNameKey(template.name) === key)
         .map((template) => template.id),
     ]);
   }
 
-  function openSave(): void {
-    const found = checkDraft(draft, providers, repo, true);
+  async function openSave(): Promise<void> {
+    if (busy !== null) return;
+    setBusy("save");
+    const prepared = await checkedDraft();
+    setBusy(null);
+    if (prepared === null) return;
+    const found = checkDraft(prepared.draft, providers, prepared.repo, true);
     if (found.spec === null) {
       showErrors(found.errors, "template");
       return;
@@ -282,23 +336,43 @@ export function Wizard(props: WizardProps): JSX.Element {
     setSaving(true);
   }
 
+  function closeSave(): void {
+    setSaving(false);
+  }
+
+  // When the dialog closes, the focus goes back to Save as template. The
+  // button is enabled again only after the render, so this is an effect.
+  const wasSaving = useRef(false);
+  useEffect(() => {
+    if (wasSaving.current && !saving) {
+      saveButton.current?.focus();
+    }
+    wasSaving.current = saving;
+  }, [saving]);
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (submitting) return;
+    if (busy !== null) return;
     setSubmitError(null);
-    const found = checkDraft(draft, providers, repo);
+    setBusy("start");
+    const prepared = await checkedDraft();
+    if (prepared === null) {
+      setBusy(null);
+      return;
+    }
+    const found = checkDraft(prepared.draft, providers, prepared.repo);
     if (found.spec === null) {
+      setBusy(null);
       showErrors(found.errors, "room");
       return;
     }
     setChecked("room");
-    setSubmitting(true);
     try {
       await props.onCreate(found.spec);
       // The app shows the room. The wizard goes away.
     } catch (reason: unknown) {
       setSubmitError(toCoreError(reason));
-      setSubmitting(false);
+      setBusy(null);
     }
   }
 
@@ -397,16 +471,21 @@ export function Wizard(props: WizardProps): JSX.Element {
                     .join(" ")}
                   onChange={(event) => {
                     const value = event.target.value;
-                    setDraft((current) => ({ ...current, repoPath: value }));
+                    // A base branch belongs to the repository of the old path.
+                    setDraft((current) =>
+                      current.repoPath.trim() === value.trim()
+                        ? { ...current, repoPath: value }
+                        : { ...current, repoPath: value, baseBranch: null },
+                    );
                   }}
                   onBlur={() => {
-                    if (repoPath.length > 0 && repoCheck?.path !== repoPath) inspect(repoPath);
+                    if (repoPath.length > 0 && repoCheck?.path !== repoPath) void inspect(repoPath);
                   }}
                 />
                 <button
                   type="button"
                   disabled={repoPath.length === 0 || repoCheck?.state === "checking"}
-                  onClick={() => inspect(repoPath)}
+                  onClick={() => void inspect(repoPath)}
                 >
                   Check
                 </button>
@@ -497,54 +576,62 @@ export function Wizard(props: WizardProps): JSX.Element {
             )}
           </section>
 
-          <details
-            className="wizard-card"
-            open={guardrailsOpen}
-            onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
-          >
-            <summary>
-              <h2 className="wizard-inline">3. Guardrails</h2>
-            </summary>
-            <p className="hint">The defaults suit most rooms. You can change them later.</p>
-            <div className="wizard-grid">
-              {SETTING_FIELDS.map((field) => {
-                const error = errors.settings[field.key];
-                const range = SETTINGS_LIMITS[field.key];
-                const fieldId = `${id}-setting-${field.key}`;
-                return (
-                  <div className="wizard-field" key={field.key}>
-                    <label htmlFor={fieldId}>{field.label}</label>
-                    <input
-                      id={fieldId}
-                      type="number"
-                      inputMode="numeric"
-                      min={range.min}
-                      max={range.max}
-                      value={draft.settings[field.key]}
-                      aria-invalid={error !== undefined}
-                      aria-describedby={`${fieldId}-hint${error !== undefined ? ` ${fieldId}-error` : ""}`}
-                      onChange={(event) => {
-                        const value = event.target.value;
-                        setDraft((current) => ({
-                          ...current,
-                          settings: { ...current.settings, [field.key]: value },
-                        }));
-                      }}
-                    />
-                    <p className="hint" id={`${fieldId}-hint`}>
-                      {field.hint} {range.min} to {range.max}.
-                    </p>
-                    {error !== undefined && (
-                      <p className="field-error" id={`${fieldId}-error`}>
-                        {error}
+          <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>
+            <h2 id={`${id}-guardrails-title`}>3. Guardrails</h2>
+            <details
+              open={guardrailsOpen}
+              onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
+            >
+              <summary>Change the guardrails</summary>
+              <p className="hint">The defaults suit most rooms. You can change them later.</p>
+              <div className="wizard-grid">
+                {SETTING_FIELDS.map((field) => {
+                  const error = errors.settings[field.key];
+                  const range = SETTINGS_LIMITS[field.key];
+                  const fieldId = `${id}-setting-${field.key}`;
+                  return (
+                    <div className="wizard-field" key={field.key}>
+                      <label htmlFor={fieldId}>{field.label}</label>
+                      <input
+                        id={fieldId}
+                        type="number"
+                        inputMode="numeric"
+                        min={range.min}
+                        max={range.max}
+                        value={draft.settings[field.key]}
+                        aria-invalid={error !== undefined}
+                        aria-describedby={`${fieldId}-hint${error !== undefined ? ` ${fieldId}-error` : ""}`}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDraft((current) => ({
+                            ...current,
+                            settings: { ...current.settings, [field.key]: value },
+                          }));
+                        }}
+                      />
+                      <p className="hint" id={`${fieldId}-hint`}>
+                        {field.hint} {range.min} to {range.max}.
                       </p>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </details>
+                      {error !== undefined && (
+                        <p className="field-error" id={`${fieldId}-error`}>
+                          {error}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          </section>
         </fieldset>
+
+        <aside className="wizard-warning wizard-full-auto" aria-label="Full auto warning">
+          <p>
+            <PresetWarningBadge warning="full_auto" />{" "}
+            <strong>Each agent runs on Full auto in this version.</strong>
+          </p>
+          <p>{FULL_AUTO_WARNING}</p>
+        </aside>
 
         <div className="wizard-actions">
           {submitError !== null && (
@@ -559,11 +646,16 @@ export function Wizard(props: WizardProps): JSX.Element {
             <button type="button" onClick={props.onCancel} disabled={submitting}>
               Cancel
             </button>
-            <button type="button" onClick={openSave} disabled={submitting || saving}>
-              Save as template
+            <button
+              type="button"
+              ref={saveButton}
+              onClick={() => void openSave()}
+              disabled={submitting || saving}
+            >
+              {busy === "save" ? "Checking the folder…" : "Save as template"}
             </button>
             <button type="submit" className="primary" disabled={submitting}>
-              {submitting ? "Starting…" : "Start"}
+              {busy === "start" ? "Starting…" : "Start"}
             </button>
           </div>
         </div>
@@ -573,7 +665,7 @@ export function Wizard(props: WizardProps): JSX.Element {
           initialName={draft.name.trim()}
           existingNames={templates.map((template) => template.name)}
           onSave={saveTemplate}
-          onClose={() => setSaving(false)}
+          onClose={closeSave}
         />
       )}
     </div>
@@ -615,8 +707,8 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
           </p>
           {check.movedFrom !== null && (
             <p className="hint">
-              The folder {shortenHome(check.movedFrom)} is in this repository. The room uses the
-              top-level folder of the repository.
+              The room uses the top-level folder of the repository, {shortenHome(check.path)}. The
+              path that you gave was {shortenHome(check.movedFrom)}.
             </p>
           )}
           {info.dirty && (
@@ -672,12 +764,13 @@ function AgentRow(props: {
           {parts.length > 0 && <span className="muted"> ({parts.join(", ")})</span>}
           {props.hasError && <span className="field-error"> Has errors</span>}
         </h3>
+        <PresetWarningBadge warning="full_auto" />
         <div className="wizard-agent-actions">
           <button
             type="button"
             aria-expanded={item.open}
             aria-controls={`${id}-form`}
-            aria-label={`${item.open ? "Close" : "Edit"} ${label.toLowerCase()}`}
+            aria-label={`${item.open ? "Done with" : "Edit"} ${label.toLowerCase()}`}
             onClick={() => props.onOpen(!item.open)}
           >
             {item.open ? "Done" : "Edit"}

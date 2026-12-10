@@ -14,17 +14,21 @@ export type SaveTemplateDialogProps = {
   existingNames: readonly string[];
   /** Saves the template. Rejects with a `CoreError`. */
   onSave: (name: string, replace: boolean) => Promise<void>;
-  /** Closes the dialog. The dialog calls it after a save. */
+  /**
+   * Closes the dialog. The dialog calls it after a save, and for Cancel and
+   * the Escape key. The parent moves the focus back to the control that
+   * opened the dialog.
+   */
   onClose: () => void;
 };
 
 /**
- * The key of a template name. The core folds the full case
- * (`store/templates.rs`); `toLowerCase` is close enough for a fast answer,
- * and the core is the authority.
+ * The key of a template name: the fold of the core (`fold_case` in
+ * `store/templates.rs`, upper case then lower case), so that "Maß" and
+ * "MASS" are one name. The core is the authority.
  */
 export function templateNameKey(name: string): string {
-  return name.trim().toLowerCase();
+  return name.trim().toUpperCase().toLowerCase();
 }
 
 /** The name of the template that has the same key as `name`, or `undefined`. */
@@ -44,6 +48,7 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
   const [checked, setChecked] = useState(false);
   const [error, setError] = useState<CoreError | null>(null);
   const nameField = useRef<HTMLInputElement>(null);
+  const firstFocus = useRef(true);
   const replaceButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -52,7 +57,11 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
   useEffect(() => {
     if (replacing !== null) {
       replaceButton.current?.focus();
+    } else if (!firstFocus.current) {
+      // The Cancel of the replace question: back to the name.
+      nameField.current?.focus();
     }
+    firstFocus.current = false;
   }, [replacing]);
 
   const empty = name.trim().length === 0;
@@ -87,7 +96,19 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
   }
 
   return (
-    <section className="templates-dialog" role="dialog" aria-labelledby={`${id}-title`}>
+    // Not modal: the dialog is a part of the page, and the page stays usable.
+    <section
+      className="templates-dialog"
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby={`${id}-title`}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !saving) {
+          event.preventDefault();
+          props.onClose();
+        }
+      }}
+    >
       <h2 id={`${id}-title`}>Save as template</h2>
       <form noValidate onSubmit={submit}>
         <fieldset className="templates-plain" disabled={saving}>

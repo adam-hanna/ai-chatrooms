@@ -127,7 +127,8 @@ pub async fn delete_worktree_with(
 /// call it, so that a bad folder fails at once, not at the start of the
 /// agent (`NotARepo`), and so that a refused Add agent does not take the
 /// name. A path that is not absolute is left to the hub, which refuses it
-/// with its own text.
+/// with its own text. A path that is not a folder that exists gets its own
+/// text, not "not a git repository".
 ///
 /// # Errors
 ///
@@ -143,6 +144,14 @@ pub(super) async fn check_worktree_repo(
     if !path.is_absolute() {
         return Ok(());
     }
+    if !path.is_dir() {
+        tracing::debug!(command, "the repository of a worktree is not a folder");
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "the repository path is not a folder that exists; choose the folder of a git \
+             repository",
+        ));
+    }
     let info = git_of(core)?.inspect(path).await;
     match worktree_repo_error(&info, path) {
         None => Ok(()),
@@ -156,12 +165,17 @@ pub(super) async fn check_worktree_repo(
 
 /// Why an agent cannot have a worktree in `repo_path`, or `None`. The rule is
 /// the rule of `Git::ensure` (`open_repo`): the real path of the folder is
-/// the real path of the top-level folder of its repository.
+/// the real path of the top-level folder of its repository. The text of
+/// git (`RepoInfo::error`) follows, so that git not found (with the install
+/// hint) and a time limit are not shown only as "not a git repository".
 fn worktree_repo_error(info: &RepoInfo, repo_path: &Path) -> Option<String> {
     let not_git = || {
-        "the repository path is not a git repository; choose a git repository, or turn off \
-         the worktree of each agent"
-            .to_owned()
+        let text = "the repository path is not a git repository; choose a git repository, or \
+                    turn off the worktree of each agent";
+        match info.error.as_deref() {
+            Some(error) if !error.trim().is_empty() => format!("{text} ({})", error.trim()),
+            _ => text.to_owned(),
+        }
     };
     if !info.is_git {
         return Some(not_git());
@@ -268,5 +282,14 @@ mod tests {
             let error = worktree_repo_error(&refused, top).unwrap();
             assert!(error.contains("not a git repository"), "{error}");
         }
+
+        // The text of git follows, for example the install hint.
+        let mut no_git = info(false, None);
+        no_git.error = Some("git was not found; install it".into());
+        let error = worktree_repo_error(&no_git, top).unwrap();
+        assert!(
+            error.ends_with("(git was not found; install it)"),
+            "{error}"
+        );
     }
 }

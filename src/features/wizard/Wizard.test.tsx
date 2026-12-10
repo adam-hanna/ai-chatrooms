@@ -6,7 +6,7 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomTemplate } from "../../bindings/RoomTemplate";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
-import { provider } from "../../state/testing";
+import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import type { WizardApi } from "./api";
@@ -241,7 +241,7 @@ describe("a new room from scratch", () => {
     await settle();
     await fillRoom("/repo/src");
     expect(text("Repository path").value).toBe("/repo");
-    expect(screen.getByText(/The folder \/repo\/src is in this repository/)).toBeTruthy();
+    expect(screen.getByText(/The path that you gave was \/repo\/src\./)).toBeTruthy();
     // The git state is of the new path: the worktree toggle stays enabled.
     const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
     expect((toggle as HTMLInputElement).disabled).toBe(false);
@@ -291,7 +291,7 @@ describe("a new room from scratch", () => {
   test("Start with errors shows each error and sends nothing", async () => {
     const { onCreate } = renderWizard();
     await settle();
-    fireEvent.click(within(agentItem(1)).getByRole("button", { name: "Close agent 1" }));
+    fireEvent.click(within(agentItem(1)).getByRole("button", { name: "Done with agent 1" }));
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await settle();
     expect(onCreate).not.toHaveBeenCalled();
@@ -391,6 +391,137 @@ describe("a new room from scratch", () => {
   });
 });
 
+describe("Start uses a checked path (review of PR #251, P2-1)", () => {
+  test("Start right after Use waits for the check, and sends the top-level folder", async () => {
+    const check = deferred<RepoInfo>();
+    const api = makeApi({ inspectRepo: () => check.promise });
+    const template: RoomTemplate = {
+      ...TEMPLATE,
+      spec: { ...TEMPLATE_SPEC, repoPath: "/repo/sub", baseBranch: "develop" },
+    };
+    api.getTemplate.mockImplementation(() => Promise.resolve(template));
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    // The check of the template path runs: nothing goes to the core yet.
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(api.inspectRepo).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
+
+    await settle(() =>
+      check.resolve(repoInfo({ path: "/repo/sub", toplevel: "/repo", branches: ["main"] })),
+    );
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const spec = lastSpec(onCreate);
+    expect(spec.repoPath).toBe("/repo");
+    // The repository has no branch "develop".
+    expect(spec.baseBranch).toBeNull();
+  });
+
+  test("Enter in the path field checks the path before the core gets it", async () => {
+    const api = makeApi({
+      inspectRepo: () => Promise.resolve(repoInfo({ path: "/repo/src" })),
+    });
+    const { onCreate } = renderWizard({ api });
+    await settle();
+    fireEvent.change(text("Room name"), { target: { value: "Parser" } });
+    fireEvent.change(text("Repository path"), { target: { value: "/repo/src" } });
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    // Enter submits the form with no blur.
+    fireEvent.submit(text("Repository path").closest("form") as HTMLFormElement);
+    await settle();
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo/src");
+    expect(lastSpec(onCreate).repoPath).toBe("/repo");
+  });
+
+  test("a failed check sends no base branch", async () => {
+    let fail = false;
+    const api = makeApi({
+      inspectRepo: () =>
+        fail
+          ? Promise.reject(new CoreError("internal", "git failed"))
+          : Promise.resolve(repoInfo()),
+    });
+    const { onCreate } = renderWizard({ api });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+
+  test("an edit of the path clears the base branch", async () => {
+    const { onCreate, api } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
+    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
+    fireEvent.change(text("Repository path"), { target: { value: "/repo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(api.inspectRepo).toHaveBeenCalledTimes(1);
+    expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+});
+
+describe("Full auto is visible (review of PR #251, P2-2)", () => {
+  test("after Use, each closed agent row and the room show Full auto", async () => {
+    renderWizard({ templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    for (const index of [1, 2]) {
+      const row = agentItem(index);
+      expect(within(row).queryByLabelText("Name")).toBeNull();
+      expect(
+        within(row).getByText("Full auto: this agent runs commands without asking"),
+      ).toBeTruthy();
+    }
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain("Each agent runs on Full auto in this version.");
+  });
+});
+
+describe("the focus", () => {
+  test("Escape closes the Save as template dialog, and the focus goes back", async () => {
+    const { api } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
+    const dialog = screen.getByRole("dialog", { name: "Save as template" });
+    fireEvent.keyDown(text("Template name", dialog), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save as template" }));
+    expect(api.saveTemplate).not.toHaveBeenCalled();
+  });
+
+  test("the Cancel of the moderator question gives the focus back to the toggle", async () => {
+    renderWizard();
+    await settle();
+    const moderator = (index: number) =>
+      within(agentItem(index)).getByRole("checkbox", { name: "Moderator" });
+    fireEvent.click(moderator(1));
+    fireEvent.click(moderator(2));
+    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(moderator(2));
+  });
+});
+
 describe("templates", () => {
   test("Use fills the form from the template, and Start sends its spec", async () => {
     const { api, onCreate } = renderWizard({ templates: [SUMMARY] });
@@ -445,6 +576,7 @@ describe("templates", () => {
     nameAgent(1, "impl");
     nameAgent(2, "reviewer");
     fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
     const dialog = screen.getByRole("dialog", { name: "Save as template" });
     const name = text("Template name", dialog);
     expect(name.value).toBe("Parser");
@@ -473,6 +605,7 @@ describe("templates", () => {
     nameAgent(1, "impl");
     nameAgent(2, "reviewer");
     fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
     const dialog = screen.getByRole("dialog", { name: "Save as template" });
     fireEvent.change(text("Template name", dialog), { target: { value: "review PAIR" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
@@ -501,6 +634,7 @@ describe("templates", () => {
     nameAgent(1, "impl");
     nameAgent(2, "reviewer");
     fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
     const dialog = screen.getByRole("dialog", { name: "Save as template" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await settle();

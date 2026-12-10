@@ -58,14 +58,43 @@ test("Cancel of the replace question saves nothing and keeps the dialog", async 
   expect(within(dialog).getByRole("button", { name: "Save" })).toBeTruthy();
 });
 
-test("existingTemplateName folds the case and ignores the spaces at the ends", () => {
+test("existingTemplateName folds the case like the core and ignores the spaces at the ends", () => {
   expect(existingTemplateName(" review PAIR ", ["Review pair"])).toBe("Review pair");
+  expect(existingTemplateName("MASS", ["Maß"])).toBe("Maß");
   expect(existingTemplateName("other", ["Review pair"])).toBeUndefined();
 });
 
 test("the template list says when there is no template", () => {
   render(<TemplateList templates={[]} onUse={vi.fn()} onDelete={vi.fn()} />);
   expect(screen.getByText(/No templates yet/)).toBeTruthy();
+});
+
+test("the Cancel of the delete question gives the focus back to Delete", async () => {
+  const onDelete = vi.fn(() => Promise.resolve());
+  render(
+    <TemplateList
+      templates={[{ id: "t1", name: "Pair", agentCount: 2, brief: "" }]}
+      onUse={vi.fn()}
+      onDelete={onDelete}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await settle();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Delete" }));
+  expect(onDelete).not.toHaveBeenCalled();
+});
+
+test("the Cancel of the replace question gives the focus back to the name", async () => {
+  const { dialog } = renderDialog();
+  const name = within(dialog).getByLabelText("Template name");
+  fireEvent.change(name, { target: { value: "review pair" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await settle();
+  expect(document.activeElement).toBe(name);
 });
 
 test("a delete failure shows its message at the template", async () => {

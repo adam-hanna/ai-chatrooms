@@ -93,6 +93,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const [confirmModerator, setConfirmModerator] = useState(false);
   const [models, setModels] = useState<Models>({ state: "none" });
   const confirmButton = useRef<HTMLButtonElement>(null);
+  const moderatorToggle = useRef<HTMLInputElement>(null);
 
   // The latest props for the answers of `listModels`, which come later.
   const latest = useRef(props);
@@ -338,6 +339,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <label className="agent-form-check">
             <input
               type="checkbox"
+              ref={moderatorToggle}
               checked={value.isModerator}
               disabled={moderatorLocked}
               aria-describedby={`${id}-moderator-hint`}
@@ -368,11 +370,18 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                 onClick={() => {
                   setConfirmModerator(false);
                   change({ isModerator: true });
+                  moderatorToggle.current?.focus();
                 }}
               >
                 Make moderator
               </button>{" "}
-              <button type="button" onClick={() => setConfirmModerator(false)}>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmModerator(false);
+                  moderatorToggle.current?.focus();
+                }}
+              >
                 Cancel
               </button>
             </fieldset>
