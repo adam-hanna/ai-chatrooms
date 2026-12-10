@@ -22,8 +22,8 @@ use ai_chatrooms::hub::{
 };
 use ai_chatrooms::model::{
     DecisionAction, DecisionDraft, Delivery, DeliveryState, Effort, InputId, MemberId, Message,
-    MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomEventKind, RoomId,
-    RoomAction, RoomSettings, RoomState, RoutingDecision, RoutingState, Seq,
+    MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomAction,
+    RoomEventKind, RoomId, RoomSettings, RoomState, RoutingDecision, RoutingState, Seq,
 };
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewMessage, Store};
 use tokio::task::JoinHandle;
@@ -1221,7 +1221,10 @@ async fn a_close_clears_the_close_proposal() {
     let h = Harness::new().await;
     let room = h.moderated().await;
     let lead = h.id(&room, "lead").await;
-    h.hub.propose_close(lead.clone(), "done".into()).await.unwrap();
+    h.hub
+        .propose_close(lead.clone(), "done".into())
+        .await
+        .unwrap();
     let summary = h
         .hub
         .set_room_state(room.clone(), RoomAction::Close)

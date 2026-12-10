@@ -292,7 +292,7 @@ impl Hub {
                 &released,
                 Vec::new(),
             )));
-        self.logged_room_event(&room.id, RoomEventKind::Continued { seq }, &mut after)
+        self.moderation_event(&room.id, RoomEventKind::Continued { seq }, &mut after)
             .await;
         for recipient in &recipients {
             let count = pending.entry(recipient.id.clone()).or_default();
@@ -403,7 +403,7 @@ impl Hub {
             seq: message.seq,
             by: sender.id.clone(),
         };
-        self.logged_room_event(&room.id, kind, &mut after).await;
+        self.moderation_event(&room.id, kind, &mut after).await;
         room.next_seq = message.seq.saturating_add(1);
         room.close_proposal = Some(message.seq);
         after
@@ -445,7 +445,7 @@ impl Hub {
 
         // After the commit.
         let mut after = After::default();
-        self.logged_room_event(room, RoomEventKind::CloseDeclined { seq }, &mut after)
+        self.moderation_event(room, RoomEventKind::CloseDeclined { seq }, &mut after)
             .await;
         row.close_proposal = None;
         let summary = RoomSummary::from_room(&row, &roster, needs_human);
@@ -520,7 +520,6 @@ impl Hub {
     /// At a reopen: adds the deadline of each undecided message of the room
     /// again (`Store::undecided`). A room with no active moderator gets
     /// deadlines that are due now: its messages go to the human at once.
-    #[allow(dead_code, reason = "lifecycle.rs calls it at a reopen (#218)")]
     pub(super) async fn rearm_room(&mut self, room: &Room) -> Result<(), HubError> {
         let roster = self.store.members(&room.id).await?;
         let has_moderator = moderator_of(&roster).is_some();
@@ -597,7 +596,6 @@ impl Hub {
     /// goes to `needs_human` at once, with its events in `after`. A failed
     /// step is logged, and that message gets a deadline that is due now, so
     /// the timer tries it again.
-    #[allow(dead_code, reason = "lifecycle.rs calls it at a remove (#218)")]
     pub(super) async fn moderator_removed(
         &mut self,
         room: &Room,
@@ -696,7 +694,7 @@ impl Hub {
         tracing::info!(room = %room, seq, "a message that needs routing went to the human");
 
         // After the commit.
-        self.logged_room_event(room, RoomEventKind::RoutingEscalated { seq }, after)
+        self.moderation_event(room, RoomEventKind::RoutingEscalated { seq }, after)
             .await;
         let escalated = Message {
             routing_state: RoutingState::NeedsHuman,
@@ -784,7 +782,7 @@ impl Hub {
 
     /// Writes a room event after a commit. A failure is logged: the event is
     /// a line of the timeline, and the committed change stays.
-    pub(super) async fn logged_room_event(
+    pub(super) async fn moderation_event(
         &mut self,
         room: &RoomId,
         kind: RoomEventKind,
