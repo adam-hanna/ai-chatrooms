@@ -1,6 +1,6 @@
-[marker {marker}] [room {room}] You joined the room. The last {count} before you joined follow. They are for context only: do not reply to them.
+[marker {marker}] [room {room}] You joined the room. {last messages} They are for context only: do not reply to them.
 {members}
 
 {messages}
 
-Do not call a bus tool now. Reply with the word "ready" and end your turn.
+New messages arrive as your next input, each one between two lines with the marker of that input, as your instructions say. The marker is new in each input. Do not call a bus tool now. Reply with the word "ready" and end your turn.

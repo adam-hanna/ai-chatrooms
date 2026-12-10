@@ -2,22 +2,27 @@
 //! (`docs/design.md`, section 4.1; `docs/design-m2.md`, sections 5.2 and
 //! 7.1).
 //!
-//! Wave 0 (#213) moved the M1 batch here with no change of behaviour. Issue
-//! #222 adds the roster and brief updates, the needs-routing labels and the
-//! routed-by labels, and keeps the revisions of each input.
+//! The batch carries each change of the roster and the brief since the last
+//! turn of the agent (#210): the protocol card of a live session does not
+//! change, so the turn input brings the change. The hub keeps the revisions
+//! that each input carries (`input_revs`). When the agent got the input
+//! (`Done` or a counted `Retry`), [`Hub::finish_revs`] writes them to
+//! `members.seen`. A retry with no attempt, a crash and a restart keep the
+//! old `seen`, so the change comes again: a repeat, never a loss.
 
 use super::actor::Hub;
-use super::{ItemRouting, TurnBatch, TurnItem};
-use crate::model::{Delivery, InputId, Member, MemberId, MemberKind, Message, Room};
+use super::{ItemRouting, RosterEntry, TurnBatch, TurnItem};
+use crate::model::{ContextRevs, Delivery, InputId, Member, MemberId, MemberKind, Message, Room};
 use crate::store::InputOutcome;
 
 impl Hub {
     /// Builds the turn input of the claimed deliveries of `member`, in `seq`
-    /// order. `roster` is the roster of the room, read before the claim.
-    /// `input` is the ID of the claim: the hub keeps the context revisions of
-    /// the batch under it (`input_revs`). It reads nothing and cannot fail,
-    /// so no step that can fail comes between the commit of the claim and
-    /// its answer.
+    /// order. `member` and `room` are the rows before the claim, and
+    /// `roster` is the roster of the room, read before the claim. `input`
+    /// is the ID of the claim: the hub keeps the context revisions of the
+    /// batch under it (`input_revs`). It reads nothing and cannot fail, so
+    /// no step that can fail comes between the commit of the claim and its
+    /// answer.
     pub(super) fn build(
         &mut self,
         member: &Member,
@@ -26,10 +31,9 @@ impl Hub {
         input: &InputId,
         claimed: &[(Delivery, Message)],
     ) -> TurnBatch {
-        let _ = input;
-        let items = claimed
+        let items: Vec<TurnItem> = claimed
             .iter()
-            .map(|(_, message)| {
+            .map(|(delivery, message)| {
                 // The roster holds each sender: a message names a member of
                 // its room, and a member row is never deleted.
                 let sender = roster.iter().find(|row| row.id == message.from);
@@ -50,33 +54,561 @@ impl Hub {
                     kind: message.kind,
                     reply_to: message.reply_to,
                     body: message.body.clone(),
-                    routing: ItemRouting::Plain,
+                    routing: item_routing(delivery, roster),
                 }
             })
             .collect();
+        let needs_routing = items
+            .iter()
+            .filter(|item| matches!(item.routing, ItemRouting::NeedsRouting { .. }))
+            .count();
+
+        // The context of the room now, and what the agent has
+        // (`docs/design-m2.md`, section 7.1).
+        let revs = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+        };
+        let roster_changed = revs.roster > member.seen.roster;
+        let brief_changed = revs.brief > member.seen.brief;
+        if roster_changed || brief_changed {
+            self.input_revs.insert(input.clone(), revs);
+        }
+
         TurnBatch {
             room_name: room.name.clone(),
             recipient_name: member.name.clone(),
             items,
-            roster: None,
-            brief: None,
-            needs_routing: 0,
+            roster: roster_changed.then(|| roster_entries(roster)),
+            brief: brief_changed.then(|| room.brief.clone()),
+            needs_routing: u32::try_from(needs_routing).unwrap_or(u32::MAX),
         }
     }
 
     /// At the end of a turn: when the agent got the input (`Done` or a
     /// counted `Retry`), writes `members.seen` from the revisions of its
-    /// inputs, and forgets them (`docs/design-m2.md`, section 7.1). A
-    /// failure is logged: the update then comes one more time.
+    /// inputs, and forgets them (`docs/design-m2.md`, section 7.1). A retry
+    /// with no attempt forgets them and writes nothing. A failure is
+    /// logged: the update then comes one more time.
     pub(super) async fn finish_revs(
         &mut self,
         member: &MemberId,
         inputs: &[InputId],
         outcome: InputOutcome,
     ) {
-        let _ = (member, outcome);
-        for input in inputs {
-            self.input_revs.remove(input);
+        let carried = inputs
+            .iter()
+            .filter_map(|input| self.input_revs.remove(input))
+            .reduce(max_revs);
+        let got = match outcome {
+            InputOutcome::Done => true,
+            InputOutcome::Retry { count_attempt } => count_attempt,
+        };
+        let Some(carried) = carried.filter(|_| got) else {
+            return;
+        };
+        // `seen` never moves back: an input carries the revisions of its
+        // claim, and a later change can be in `seen` already.
+        let seen = match self.store.member(member).await {
+            Ok(Some(row)) => row.seen,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(member = %member, %error, "cannot read the context revisions of a member; the update comes again");
+                return;
+            }
+        };
+        let next = max_revs(seen, carried);
+        if next == seen {
+            return;
         }
+        if let Err(error) = self.writer.set_seen(member, &next).await {
+            tracing::warn!(member = %member, %error, "cannot write the context revisions of a member; the update comes again");
+        }
+    }
+}
+
+/// The higher revision of each part.
+fn max_revs(a: ContextRevs, b: ContextRevs) -> ContextRevs {
+    ContextRevs {
+        roster: a.roster.max(b.roster),
+        brief: a.brief.max(b.brief),
+    }
+}
+
+/// The routing label of one claimed delivery (`docs/design-m2.md`, section
+/// 7.2). A delivery of rule 4 needs routing; a delivery that a decision made
+/// names who routed it. A route turns a `needs_routing` row into a routed
+/// row (section 5.4), so a row is never both.
+fn item_routing(delivery: &Delivery, roster: &[Member]) -> ItemRouting {
+    if delivery.needs_routing {
+        return ItemRouting::NeedsRouting {
+            again: delivery.reflagged,
+        };
+    }
+    match &delivery.routed_by {
+        Some(router) => ItemRouting::RoutedBy {
+            name: roster
+                .iter()
+                .find(|row| &row.id == router)
+                .map_or_else(|| router.to_string(), |row| row.name.clone()),
+            note: delivery.route_note.clone(),
+        },
+        None => ItemRouting::Plain,
+    }
+}
+
+/// The roster line: each active member, in roster order.
+fn roster_entries(roster: &[Member]) -> Vec<RosterEntry> {
+    roster
+        .iter()
+        .filter(|row| row.removed_at.is_none())
+        .map(|row| RosterEntry {
+            name: row.name.clone(),
+            role: row.role.clone(),
+            kind: row.kind,
+            is_moderator: row.is_moderator,
+        })
+        .collect()
+}
+
+/// The roster and brief updates and the routing labels through the real hub
+/// and the real store (`docs/design-m2.md`, sections 5.4 and 7.1). The test
+/// plays the supervisor: it claims and finishes as a member actor does.
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tokio::task::JoinHandle;
+
+    use crate::events::{EventSink, RecordingSink};
+    use crate::hub::{
+        Claim, HubHandle, ItemRouting, PostOrigin, RosterEntry, SupervisorLink, TurnBatch,
+        spawn_hub,
+    };
+    use crate::model::{
+        CatchUp, CatchUpKind, ContextRevs, DecisionDraft, InputId, MemberId, MemberKind,
+        MessageDraft, NewAgent, NewMember, NewRoom, ProviderId, RoomId, RoomPatch, RoomSettings,
+        TurnId,
+    };
+    use crate::store::{DATABASE_FILE, InputOutcome, Store};
+
+    /// The wakes of the hub, in order.
+    #[derive(Default)]
+    struct Link {
+        wakes: Mutex<Vec<MemberId>>,
+    }
+
+    impl Link {
+        fn take(&self) -> Vec<MemberId> {
+            std::mem::take(&mut *self.wakes.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    impl SupervisorLink for Link {
+        fn member_added(&self, _member: MemberId) {}
+        fn wake(&self, member: MemberId) {
+            self.wakes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(member);
+        }
+        fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+    }
+
+    struct Harness {
+        dir: tempfile::TempDir,
+        store: Store,
+        link: Arc<Link>,
+        hub: HubHandle,
+        task: JoinHandle<()>,
+        room: RoomId,
+    }
+
+    fn agent(name: &str, is_moderator: bool) -> NewAgent {
+        NewAgent {
+            name: name.to_owned(),
+            role: format!("the role of {name}"),
+            provider: ProviderId::from("test-provider"),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            is_moderator,
+            worktree: false,
+        }
+    }
+
+    fn start(store: &Store, link: &Arc<Link>) -> (HubHandle, JoinHandle<()>) {
+        let writer = store.take_hub_writer().unwrap();
+        spawn_hub(
+            writer,
+            store.clone(),
+            Arc::clone(link) as Arc<dyn SupervisorLink>,
+            Arc::new(RecordingSink::new()) as Arc<dyn EventSink>,
+        )
+    }
+
+    impl Harness {
+        /// A room with these agents. `lead` is the moderator.
+        async fn new(agents: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+            let link = Arc::new(Link::default());
+            let (hub, task) = start(&store, &link);
+            let spec = NewRoom {
+                name: "billing".to_owned(),
+                brief: "the first brief".to_owned(),
+                repo_path: dir.path().to_str().unwrap().to_owned(),
+                base_branch: None,
+                settings: RoomSettings::default(),
+                agents: agents
+                    .iter()
+                    .map(|name| agent(name, *name == "lead"))
+                    .collect(),
+            };
+            let room = hub.create_room(spec).await.unwrap().room.id;
+            link.take();
+            Self {
+                dir,
+                store,
+                link,
+                hub,
+                task,
+                room,
+            }
+        }
+
+        /// A crash and a start of the core: a new store on the same file,
+        /// `recover`, and a new hub with no memory of the old one.
+        async fn restart(&mut self) {
+            self.hub.shutdown().await;
+            (&mut self.task).await.unwrap();
+            self.store.close().await;
+            self.store = Store::open(&self.dir.path().join(DATABASE_FILE))
+                .await
+                .unwrap();
+            let mut writer = self.store.take_hub_writer().unwrap();
+            writer.recover().await.unwrap();
+            let (hub, task) = spawn_hub(
+                writer,
+                self.store.clone(),
+                Arc::clone(&self.link) as Arc<dyn SupervisorLink>,
+                Arc::new(RecordingSink::new()) as Arc<dyn EventSink>,
+            );
+            self.hub = hub;
+            self.task = task;
+        }
+
+        async fn id(&self, name: &str) -> MemberId {
+            self.store
+                .members(&self.room)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|member| member.name == name)
+                .unwrap()
+                .id
+        }
+
+        async fn seen(&self, name: &str) -> ContextRevs {
+            let id = self.id(name).await;
+            self.store.member(&id).await.unwrap().unwrap().seen
+        }
+
+        async fn post(&self, to: &[&str], body: &str) {
+            let draft = MessageDraft {
+                to: to.iter().map(|name| (*name).to_owned()).collect(),
+                body: body.to_owned(),
+                kind: None,
+                reply_to: None,
+            };
+            self.hub
+                .post(
+                    PostOrigin::Human {
+                        room: self.room.clone(),
+                    },
+                    draft,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn post_as(&self, from: &str, body: &str) {
+            let draft = MessageDraft {
+                to: Vec::new(),
+                body: body.to_owned(),
+                kind: None,
+                reply_to: None,
+            };
+            let id = self.id(from).await;
+            self.hub.post(PostOrigin::Member(id), draft).await.unwrap();
+        }
+
+        async fn claim(&self, name: &str, input: &str) -> TurnBatch {
+            let id = self.id(name).await;
+            match self
+                .hub
+                .claim_deliveries(id, InputId::from(input))
+                .await
+                .unwrap()
+            {
+                Claim::Batch(batch) => batch,
+                other => panic!("{name} has a batch: {other:?}"),
+            }
+        }
+
+        async fn finish(&self, name: &str, input: &str, outcome: InputOutcome) {
+            let id = self.id(name).await;
+            self.hub
+                .finish_inputs(
+                    id,
+                    vec![InputId::from(input)],
+                    Some(TurnId::from(format!("turn-{input}"))),
+                    outcome,
+                )
+                .await
+                .unwrap();
+        }
+
+        /// A post to `name`, a claim and a finish: one delivery turn.
+        async fn turn(&self, name: &str, input: &str, outcome: InputOutcome) -> TurnBatch {
+            self.post(&[name], &format!("message for {input}")).await;
+            let batch = self.claim(name, input).await;
+            self.finish(name, input, outcome).await;
+            batch
+        }
+
+        async fn add(&self, name: &str) {
+            let member = NewMember {
+                agent: agent(name, false),
+                catch_up: CatchUp {
+                    kind: CatchUpKind::None,
+                    count: 0,
+                },
+            };
+            self.hub
+                .add_member(self.room.clone(), member)
+                .await
+                .unwrap();
+            self.link.take();
+        }
+
+        async fn set_brief(&self, brief: &str) {
+            let patch = RoomPatch {
+                brief: Some(brief.to_owned()),
+                settings: None,
+            };
+            self.hub
+                .update_room(self.room.clone(), patch)
+                .await
+                .unwrap();
+        }
+    }
+
+    fn names(roster: &[RosterEntry]) -> Vec<&str> {
+        roster.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
+    const DONE: InputOutcome = InputOutcome::Done;
+    const NO_ATTEMPT: InputOutcome = InputOutcome::Retry {
+        count_attempt: false,
+    };
+    const COUNTED: InputOutcome = InputOutcome::Retry {
+        count_attempt: true,
+    };
+
+    #[tokio::test]
+    async fn an_agent_gets_the_roster_line_one_time_after_a_join() {
+        let h = Harness::new(&["impl", "reviewer"]).await;
+        // No change since the start: no roster line, no brief.
+        let batch = h.turn("impl", "a", DONE).await;
+        assert_eq!((batch.roster, batch.brief), (None, None));
+
+        h.add("late").await;
+        let batch = h.turn("impl", "b", DONE).await;
+        let roster = batch.roster.unwrap();
+        // The roster order of the store: the join order.
+        assert_eq!(names(&roster), ["impl", "reviewer", "human", "late"]);
+        assert!(roster.iter().all(|entry| !entry.is_moderator));
+        assert_eq!(roster[2].kind, MemberKind::Human);
+        assert_eq!(batch.brief, None);
+        // One time only.
+        assert_eq!(h.turn("impl", "c", DONE).await.roster, None);
+        // A member that starts after the change does not get it: its card
+        // holds the roster.
+        assert_eq!(h.turn("late", "d", DONE).await.roster, None);
+        // The other agent gets it at its next turn.
+        assert!(h.turn("reviewer", "e", DONE).await.roster.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_with_no_attempt_brings_the_update_again() {
+        let h = Harness::new(&["impl"]).await;
+        h.add("late").await;
+        h.set_brief("the second brief").await;
+        let first = h.turn("impl", "a", NO_ATTEMPT).await;
+        assert!(first.roster.is_some());
+        assert_eq!(first.brief.as_deref(), Some("the second brief"));
+        assert_eq!(h.seen("impl").await, ContextRevs::default());
+        // The claim after the retry has the returned message and the update.
+        let again = h.claim("impl", "b").await;
+        assert_eq!(again.roster, first.roster);
+        assert_eq!(again.brief, first.brief);
+        // A counted retry: the agent got the input.
+        h.finish("impl", "b", COUNTED).await;
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        let revs = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+        };
+        assert_eq!(h.seen("impl").await, revs);
+        let batch = h.claim("impl", "c").await;
+        assert_eq!((batch.roster, batch.brief), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_restart_of_the_hub_brings_the_update_again() {
+        let mut h = Harness::new(&["impl"]).await;
+        h.add("late").await;
+        h.post(&["impl"], "first").await;
+        assert!(h.claim("impl", "a").await.roster.is_some());
+        // The core stops in the turn; the hub forgets the input revisions.
+        h.restart().await;
+        assert!(h.claim("impl", "b").await.roster.is_some());
+        // A finish after a restart of an input that the hub does not know
+        // writes nothing: the update comes again.
+        h.restart().await;
+        let batch = h.claim("impl", "c").await;
+        assert!(batch.roster.is_some());
+        h.restart().await;
+        h.finish("impl", "c", DONE).await;
+        assert_eq!(h.seen("impl").await, ContextRevs::default());
+        assert!(h.turn("impl", "d", DONE).await.roster.is_some());
+        assert_eq!(h.turn("impl", "e", DONE).await.roster, None);
+    }
+
+    /// Two inputs that finish out of order: the earlier input carries
+    /// older revisions, and `seen` keeps the higher ones.
+    #[tokio::test]
+    async fn seen_never_moves_back_when_inputs_finish_out_of_order() {
+        let h = Harness::new(&["impl"]).await;
+        h.add("second").await;
+        h.post(&["impl"], "first").await;
+        let older = h.claim("impl", "a").await;
+        assert_eq!(names(&older.roster.unwrap()).len(), 3);
+        h.add("third").await;
+        h.post(&["impl"], "second").await;
+        let newer = h.claim("impl", "b").await;
+        assert_eq!(names(&newer.roster.unwrap()).len(), 4);
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        let latest = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+        };
+        h.finish("impl", "b", DONE).await;
+        assert_eq!(h.seen("impl").await, latest);
+        h.finish("impl", "a", DONE).await;
+        assert_eq!(h.seen("impl").await, latest);
+        assert_eq!(h.turn("impl", "c", DONE).await.roster, None);
+    }
+
+    #[tokio::test]
+    async fn a_brief_change_reaches_the_next_delivery_turn_and_starts_no_turn() {
+        let h = Harness::new(&["impl", "reviewer"]).await;
+        h.set_brief("the new brief").await;
+        // No wake and no delivery: the change starts no turn.
+        assert!(h.link.take().is_empty());
+        let impl_id = h.id("impl").await;
+        assert_eq!(
+            h.hub
+                .claim_deliveries(impl_id, InputId::from("x"))
+                .await
+                .unwrap(),
+            Claim::Nothing
+        );
+        let batch = h.turn("impl", "a", DONE).await;
+        assert_eq!(batch.brief.as_deref(), Some("the new brief"));
+        assert_eq!(batch.roster, None);
+        assert_eq!(h.turn("impl", "b", DONE).await.brief, None);
+        // Two changes before the next turn: the last brief comes one time.
+        h.set_brief("brief three").await;
+        h.set_brief("brief four").await;
+        assert_eq!(
+            h.turn("impl", "c", DONE).await.brief.as_deref(),
+            Some("brief four")
+        );
+        assert_eq!(
+            h.turn("reviewer", "d", DONE).await.brief.as_deref(),
+            Some("brief four")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_moderator_gets_the_routing_labels() {
+        let h = Harness::new(&["lead", "impl", "reviewer"]).await;
+        // Rule 4: the message goes to the moderator and needs routing.
+        h.post_as("impl", "who reviews this?").await;
+        let first = h.claim("lead", "a").await;
+        assert_eq!(first.needs_routing, 1);
+        assert_eq!(
+            first.items[0].routing,
+            ItemRouting::NeedsRouting { again: false }
+        );
+        // The turn ends with no decision: the re-flag brings it again.
+        h.finish("lead", "a", DONE).await;
+        let second = h.claim("lead", "b").await;
+        assert_eq!(second.needs_routing, 1);
+        assert_eq!(
+            second.items[0].routing,
+            ItemRouting::NeedsRouting { again: true }
+        );
+        h.finish("lead", "b", DONE).await;
+        // The moderator routes it with a note.
+        let lead = h.id("lead").await;
+        h.hub
+            .decide(
+                PostOrigin::Member(lead),
+                h.room.clone(),
+                first.items[0].seq,
+                DecisionDraft::Route {
+                    to: vec!["reviewer".to_owned()],
+                    note: Some("you own correctness".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        let routed = h.claim("reviewer", "c").await;
+        assert_eq!(routed.needs_routing, 0);
+        assert_eq!(
+            routed.items[0].routing,
+            ItemRouting::RoutedBy {
+                name: "lead".to_owned(),
+                note: Some("you own correctness".to_owned()),
+            }
+        );
+        // An addressed message has no label.
+        h.post(&["impl"], "plain").await;
+        assert_eq!(
+            h.claim("impl", "d").await.items[0].routing,
+            ItemRouting::Plain
+        );
+    }
+
+    #[tokio::test]
+    async fn the_roster_line_names_the_moderator() {
+        let h = Harness::new(&["lead", "impl"]).await;
+        h.add("late").await;
+        let roster = h.turn("impl", "a", DONE).await.roster.unwrap();
+        assert_eq!(names(&roster), ["lead", "impl", "human", "late"]);
+        let moderators: Vec<&str> = roster
+            .iter()
+            .filter(|entry| entry.is_moderator)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(moderators, ["lead"]);
+        // A removed member leaves the roster line.
+        let late = h.id("late").await;
+        h.hub.remove_member(late).await.unwrap();
+        let roster = h.turn("impl", "b", DONE).await.roster.unwrap();
+        assert_eq!(names(&roster), ["lead", "impl", "human"]);
     }
 }
