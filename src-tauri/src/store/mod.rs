@@ -78,7 +78,9 @@ use sqlx::SqlitePool;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+use crate::clock::{SystemClock, WallClock};
 use crate::error::Result;
+use crate::model::UnixMillis;
 
 pub mod hub;
 pub mod process;
@@ -135,13 +137,34 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The maximum number of read-only connections.
 const MAX_READERS: u32 = 4;
 
-/// A handle to the database. Clones share the connection pools and the flag of
-/// the hub writer.
+/// A handle to the database. Clones share the connection pools, the flag of
+/// the hub writer and the clock.
 #[derive(Debug, Clone)]
 pub struct Store {
     writer: SqlitePool,
     reader: SqlitePool,
     hub_writer_taken: Arc<AtomicBool>,
+    clock: StoreClock,
+}
+
+/// The wall clock that stamps the time columns of the hub writer and of the
+/// supervisor store: `created_at` of a message and `started_at` of a turn,
+/// among others. The hub compares these values with the time of its own
+/// clock (the duplicate check, the turn rate, the routing timeout), so a test
+/// gives both the same clock (`docs/design-m2.md`, section 5.2; issue #262).
+#[derive(Clone)]
+pub(crate) struct StoreClock(Arc<dyn WallClock>);
+
+impl StoreClock {
+    pub(crate) fn now(&self) -> UnixMillis {
+        self.0.now()
+    }
+}
+
+impl std::fmt::Debug for StoreClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreClock")
+    }
 }
 
 impl Store {
@@ -156,6 +179,17 @@ impl Store {
     /// SQLite cannot open the file, or when a migration fails. A database with a
     /// migration that this binary does not have is an error.
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with_clock(path, Arc::new(SystemClock)).await
+    }
+
+    /// [`Self::open`] with the wall clock that stamps the rows. The app uses
+    /// the system time ([`Self::open`]). A test gives the `ManualClock` of its
+    /// hub, so that the hub and the store have one time source.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub async fn open_with_clock(path: &Path, clock: Arc<dyn WallClock>) -> Result<Self> {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -186,6 +220,7 @@ impl Store {
             writer,
             reader,
             hub_writer_taken: Arc::new(AtomicBool::new(false)),
+            clock: StoreClock(clock),
         })
     }
 
@@ -198,12 +233,12 @@ impl Store {
         if self.hub_writer_taken.swap(true, Ordering::SeqCst) {
             return Err(StoreError::HubWriterTaken);
         }
-        Ok(HubWriter::new(self.writer.clone()))
+        Ok(HubWriter::new(self.writer.clone(), self.clock.clone()))
     }
 
     /// Returns the writer of the supervisor tables.
     pub fn supervisor(&self) -> SupervisorStore {
-        SupervisorStore::new(self.writer.clone(), self.reader.clone())
+        SupervisorStore::new(self.writer.clone(), self.reader.clone(), self.clock.clone())
     }
 
     /// Returns the writer of `child_processes` and of the heartbeat.

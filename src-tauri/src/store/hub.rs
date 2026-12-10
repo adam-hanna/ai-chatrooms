@@ -16,7 +16,7 @@
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use super::rows::{self, delivery_message_columns, message_columns, room_columns};
-use super::{StoreError, StoreResult};
+use super::{StoreClock, StoreError, StoreResult};
 use crate::model::{
     ContextRevs, DecisionAction, Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS,
     MAX_TURN_INPUT_BYTES, Member, MemberId, MemberKind, MemberState, MemberStatus, Message,
@@ -31,6 +31,8 @@ pub struct HubWriter {
     /// Each method reads in its own transaction on this pool. The hub reads
     /// the rest through [`super::Store`].
     writer: SqlitePool,
+    /// Stamps `created_at` of a message.
+    clock: StoreClock,
 }
 
 /// What a completed or failed turn does to the deliveries of its inputs
@@ -94,8 +96,8 @@ macro_rules! decided_routing_row {
 }
 
 impl HubWriter {
-    pub(super) fn new(writer: SqlitePool) -> Self {
-        Self { writer }
+    pub(super) fn new(writer: SqlitePool, clock: StoreClock) -> Self {
+        Self { writer, clock }
     }
 
     /// Startup. Each delivery in `in_turn` goes to `pending` with
@@ -103,7 +105,9 @@ impl HubWriter {
     /// in `in_turn` of a removed member goes to `failed` with no attempt
     /// (`docs/design-m2.md`, section 4.2). A `needs_routing` delivery whose
     /// message is decided goes to `done` with no attempt, and the report
-    /// does not count it (section 5.4). The input ID of each one is
+    /// does not count it (section 5.4). This also applies to such a delivery
+    /// in `pending`, which a crash between a decision and `close_decided`
+    /// leaves (issue #262). The input ID of each one is
     /// cleared. Each agent member of a room that is not closed gets the
     /// status `starting`, and each agent member of a closed room gets the
     /// status `stopped`, each with no error, no route and no hold, in the same
@@ -114,6 +118,17 @@ impl HubWriter {
     /// Returns a [`StoreError`].
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport> {
         let mut tx = rows::begin_write(&self.writer).await?;
+        // A `pending` `needs_routing` delivery of a decided message: the
+        // core stopped between a decision and `close_decided` (issue #262).
+        // It gets no turn, so it goes to `done` as `close_decided` sets it.
+        sqlx::query(concat!(
+            "UPDATE deliveries SET state = ?1 WHERE state = ?2 AND ",
+            decided_routing_row!()
+        ))
+        .bind(DeliveryState::Done.as_str())
+        .bind(DeliveryState::Pending.as_str())
+        .execute(&mut *tx)
+        .await?;
         // Each expression of `SET` reads the values before the update.
         let states: Vec<String> = sqlx::query_scalar(concat!(
             "UPDATE deliveries SET \
@@ -253,7 +268,7 @@ impl HubWriter {
         recipients: &[MemberId],
     ) -> StoreResult<Message> {
         let mut tx = rows::begin_write(&self.writer).await?;
-        let message = insert_message(&mut tx, draft, recipients).await?;
+        let message = insert_message(&mut tx, draft, recipients, self.clock.now()).await?;
         tx.commit().await?;
         Ok(message)
     }
@@ -552,7 +567,7 @@ impl HubWriter {
         }
         let mut tx = rows::begin_write(&self.writer).await?;
         write_decision(&mut tx, decision, RoutingState::Answered).await?;
-        let message = insert_message(&mut tx, draft, recipients).await?;
+        let message = insert_message(&mut tx, draft, recipients, self.clock.now()).await?;
         tx.commit().await?;
         Ok(message)
     }
@@ -1136,10 +1151,12 @@ fn ensure_distinct(recipients: &[MemberId]) -> StoreResult<()> {
 }
 
 /// The body of [`HubWriter::append_message`] in a transaction of the caller.
+/// `now` is the `created_at` of the message.
 async fn insert_message(
     tx: &mut Transaction<'static, Sqlite>,
     draft: &NewMessage,
     recipients: &[MemberId],
+    now: UnixMillis,
 ) -> StoreResult<Message> {
     let room = &draft.room_id;
 
@@ -1182,7 +1199,7 @@ async fn insert_message(
         urgent: draft.urgent,
         routing_state: draft.routing_state,
         sent_in_turn: draft.sent_in_turn.clone(),
-        created_at: rows::now_millis(),
+        created_at: now,
     };
 
     sqlx::query(
@@ -3891,10 +3908,23 @@ mod tests {
             .decide(&decision, &[], RoutingState::Dismissed)
             .await
             .unwrap();
+        // `pending` at a crash between the decision and `close_decided`
+        // (issue #262).
+        let unclosed = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let decision = dismiss(&r, unclosed);
+        r.writer
+            .decide(&decision, &[], RoutingState::Dismissed)
+            .await
+            .unwrap();
         assert_eq!(r.writer.recover().await.unwrap(), RecoveryReport::default());
         let closed = delivery_of(&r, crashed, &lead).await;
         assert_eq!(
             (closed.state, closed.attempts, closed.input_id),
+            (DeliveryState::Done, 0, None)
+        );
+        let closed = delivery_of(&r, unclosed, &lead).await;
+        assert_eq!(
+            (closed.state, closed.attempts, closed.turn_id),
             (DeliveryState::Done, 0, None)
         );
 
