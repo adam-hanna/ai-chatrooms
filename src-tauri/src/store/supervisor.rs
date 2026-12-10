@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteRow;
 
 use super::rows;
-use super::{StoreError, StoreResult};
+use super::{StoreClock, StoreError, StoreResult};
 use crate::model::{
     MemberId, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId,
     TurnState, TurnTrigger, UnixMillis,
@@ -19,6 +19,8 @@ use crate::model::{
 pub struct SupervisorStore {
     writer: SqlitePool,
     reader: SqlitePool,
+    /// Stamps `started_at` and `ended_at`.
+    clock: StoreClock,
 }
 
 /// A row of `sessions`.
@@ -129,8 +131,12 @@ fn turn_event_from_row(row: &SqliteRow) -> StoreResult<TurnEventRow> {
 }
 
 impl SupervisorStore {
-    pub(super) fn new(writer: SqlitePool, reader: SqlitePool) -> Self {
-        Self { writer, reader }
+    pub(super) fn new(writer: SqlitePool, reader: SqlitePool, clock: StoreClock) -> Self {
+        Self {
+            writer,
+            reader,
+            clock,
+        }
     }
 
     /// Writes a session row. The supervisor writes it at the first
@@ -157,7 +163,7 @@ impl SupervisorStore {
         .bind(vendor.as_str())
         .bind(origin.as_str())
         .bind(route.as_str())
-        .bind(rows::now_millis())
+        .bind(self.clock.now())
         .execute(&self.writer)
         .await
         .map_err(|error| {
@@ -195,7 +201,7 @@ impl SupervisorStore {
     pub async fn end_session(&self, id: &SessionRowId) -> StoreResult<()> {
         let result =
             sqlx::query("UPDATE sessions SET ended_at = COALESCE(ended_at, ?) WHERE id = ?")
-                .bind(rows::now_millis())
+                .bind(self.clock.now())
                 .bind(id.as_str())
                 .execute(&self.writer)
                 .await?;
@@ -223,7 +229,7 @@ impl SupervisorStore {
         .bind(turn.trigger.as_str())
         .bind(TurnState::Running.as_str())
         .bind(&turn.input)
-        .bind(rows::now_millis())
+        .bind(self.clock.now())
         .execute(&self.writer)
         .await
         .map_err(|error| {
@@ -262,7 +268,7 @@ impl SupervisorStore {
         .bind(usage.and_then(|usage| usage.context_window.map(rows::tokens_to_sql)))
         .bind(usage.map(|usage| rows::tokens_to_sql(usage.input_tokens)))
         .bind(usage.map(|usage| rows::tokens_to_sql(usage.output_tokens)))
-        .bind(rows::now_millis())
+        .bind(self.clock.now())
         .bind(turn.as_str())
         .execute(&mut *tx)
         .await?;
@@ -369,7 +375,7 @@ impl SupervisorStore {
     pub async fn close_open_turns(&self) -> StoreResult<u32> {
         let result = sqlx::query("UPDATE turns SET state = ?, ended_at = ? WHERE state = ?")
             .bind(TurnState::Interrupted.as_str())
-            .bind(rows::now_millis())
+            .bind(self.clock.now())
             .bind(TurnState::Running.as_str())
             .execute(&self.writer)
             .await?;
