@@ -11,9 +11,11 @@
 //!   in a wake or in a `MemberChanged` event. Then the test puts commands in
 //!   the queue at an exact point, or crashes the hub between a commit and its
 //!   answer.
-//! - The test adds three SQLite triggers to its temporary database. They make a
-//!   write fail for a marked body, input ID or turn ID. Thus the test proves
-//!   that a failed transaction changes nothing.
+//! - The test adds SQLite triggers to its temporary database. Three of them
+//!   make a write fail for a marked body, input ID or turn ID. Thus the test
+//!   proves that a failed transaction changes nothing. The M2 test sets a flag
+//!   that makes the second write of a command with two writes fail, and then
+//!   crashes the hub (`SPLIT_TRIGGERS`).
 //!
 //! The model in this file is an independent statement of the rules: PRD 7.1
 //! (depth), PRD 7.2 (routing), PRD 7.4 and design 4.1 (the delivery lifecycle,
@@ -26,9 +28,9 @@
 //! lifecycle, the guardrails and the routing timeout on a manual clock. Its
 //! header gives its checks.
 //!
-//! No assertion depends on time, and no test sleeps. Each case of the M1
-//! model is deterministic for its list of operations; the M2 model reads the
-//! two values that the store takes from the system time. No wait of the test
+//! No assertion depends on time, and no test sleeps. Each case is
+//! deterministic for its list of operations: the M2 test gives the hub and
+//! the store one manual clock. No wait of the test
 //! depends on a correct hub: a wait for a hold also ends when the held
 //! command answers, and a case that hangs anyway fails after `CASE_LIMIT`
 //! with its operations. Set `HUB_PROPERTY_CASES` for a long run, for example
@@ -179,8 +181,15 @@ enum Seen {
     },
     /// `MemberChanged`, with its pending count.
     Pending { member: MemberId, count: u32 },
-    /// A wake, with the `next_seq` of the room of the member at that moment.
-    Wake { member: MemberId, next_seq: Seq },
+    /// A wake, with what the store holds at that moment: the `next_seq` of
+    /// the room of the member, the pending count of the member and the count
+    /// of decision rows of the room.
+    Wake {
+        member: MemberId,
+        next_seq: Seq,
+        pending: u32,
+        decisions: usize,
+    },
 }
 
 /// Where the hub task stops for the test.
@@ -220,7 +229,8 @@ struct Recorder {
     rooms: Mutex<BTreeMap<MemberId, RoomId>>,
     /// The M2 test: a wake with no pending delivery is correct. `Resume`,
     /// new settings and a free turn slot wake members with nothing to claim
-    /// (`docs/design-m2.md`, sections 5.5 and 5.6).
+    /// (`docs/design-m2.md`, sections 5.5 and 5.6). The M2 test checks the
+    /// values of [`Seen::Wake`] instead.
     any_wake: AtomicBool,
 }
 
@@ -285,29 +295,32 @@ impl SupervisorLink for Recorder {
 
     fn wake(&self, member: MemberId) {
         // Commit before delivery (PRD 5): a woken member finds a committed
-        // pending delivery. The test also gets the `next_seq` of the room, so
-        // that it can prove that the wake of a send came after its commit.
-        let mut next_seq = 0;
-        if let Some(store) = self
-            .store()
-            .filter(|_| !self.any_wake.load(Ordering::Relaxed))
-        {
+        // pending delivery. The test also gets the `next_seq` of the room, the
+        // pending count and the decisions, so that it can prove that the wake
+        // came after the last commit of its command.
+        let (mut next_seq, mut pending, mut decisions) = (0, 0, 0);
+        if let Some(store) = self.store() {
             let room = lock(&self.rooms).get(&member).cloned();
             let read = read_now(async {
                 let Some(room) = room else {
                     return Ok::<_, StoreError>(None);
                 };
                 let counts = store.pending_counts(&room).await?;
+                let decisions = store.decisions(&room, 1, Seq::MAX).await?.len();
                 let room = store.room(&room).await?;
                 Ok(Some((
-                    counts.iter().any(|(id, count)| *id == member && *count > 0),
+                    counts
+                        .iter()
+                        .find(|(id, _)| *id == member)
+                        .map_or(0, |(_, count)| *count),
                     room.map_or(0, |room| room.next_seq),
+                    decisions,
                 )))
             });
             match read {
-                Ok(Some((pending, seq))) => {
-                    next_seq = seq;
-                    if !pending {
+                Ok(Some((count, seq, decided))) => {
+                    (next_seq, pending, decisions) = (seq, count, decided);
+                    if count == 0 && !self.any_wake.load(Ordering::Relaxed) {
                         self.problem(format!(
                             "wake({member}) came, but the store has no pending delivery for the member"
                         ));
@@ -324,6 +337,8 @@ impl SupervisorLink for Recorder {
         lock(&self.seen).push(Seen::Wake {
             member: member.clone(),
             next_seq,
+            pending,
+            decisions,
         });
         self.hold(HoldAt::Wake);
     }
@@ -419,13 +434,36 @@ const FAULT_TRIGGERS: [&str; 3] = [
      BEGIN SELECT RAISE(ABORT, 'test fault: delivery update'); END",
 ];
 
+/// The M2 test: triggers that make the second write of a command with two
+/// writes fail while a flag of `test_split` is set (issue #262). The test then
+/// crashes the hub: the database holds what a crash between the two commits
+/// leaves. `close_decided` fails the close of the rows of a decided message
+/// after a decision or a reply (`docs/design-m2.md`, section 5.4).
+/// `escalate` fails the escalation after the remove of the moderator (section
+/// 5.4). `close_proposal` fails the proposal after its message (section 5.8).
+const SPLIT_TRIGGERS: [&str; 4] = [
+    "CREATE TABLE test_split (name TEXT PRIMARY KEY)",
+    "CREATE TRIGGER test_split_close_decided BEFORE UPDATE OF state ON deliveries \
+     WHEN OLD.state = 'pending' AND NEW.state = 'done' \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'close_decided') \
+     BEGIN SELECT RAISE(ABORT, 'test split: close_decided'); END",
+    "CREATE TRIGGER test_split_escalate BEFORE UPDATE OF routing_state ON messages \
+     WHEN OLD.routing_state = 'needs_routing' AND NEW.routing_state = 'needs_human' \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'escalate') \
+     BEGIN SELECT RAISE(ABORT, 'test split: escalate'); END",
+    "CREATE TRIGGER test_split_close_proposal BEFORE UPDATE OF close_proposal_seq ON rooms \
+     WHEN NEW.close_proposal_seq IS NOT NULL \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'close_proposal') \
+     BEGIN SELECT RAISE(ABORT, 'test split: close_proposal'); END",
+];
+
 async fn install_fault_triggers(path: &Path) {
     use sqlx::Connection;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
     let options = SqliteConnectOptions::new().filename(path);
     let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-    for sql in FAULT_TRIGGERS {
+    for sql in FAULT_TRIGGERS.into_iter().chain(SPLIT_TRIGGERS) {
         sqlx::query(sql).execute(&mut connection).await.unwrap();
     }
     connection.close().await.unwrap();
@@ -487,8 +525,20 @@ struct Harness {
     hub: HubHandle,
     task: Option<JoinHandle<()>>,
     rec: Arc<Recorder>,
-    /// The wall clock of the hub: `None` for the system clock.
+    /// The wall clock of the hub and of the store: `None` for the system
+    /// clock.
     clock: Option<Arc<ManualClock>>,
+}
+
+/// Opens the store with the clock of the hub: one time source for the rows
+/// and the guardrails (issue #262).
+async fn open_store(path: &Path, clock: Option<&Arc<ManualClock>>) -> Store {
+    match clock {
+        Some(clock) => Store::open_with_clock(path, Arc::clone(clock) as Arc<dyn WallClock>)
+            .await
+            .unwrap(),
+        None => Store::open(path).await.unwrap(),
+    }
 }
 
 impl Harness {
@@ -500,7 +550,7 @@ impl Harness {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DATABASE_FILE);
         std::fs::write(&path, template().await).unwrap();
-        let store = Store::open(&path).await.unwrap();
+        let store = open_store(&path, clock.as_ref()).await;
         let rec = Arc::new(Recorder::default());
         let (hub, task, report) = launch(&store, &rec, None, clock.clone()).await;
         assert_eq!(report, RecoveryReport::default());
@@ -607,7 +657,7 @@ impl Harness {
     async fn restart(&mut self, room_state: Option<(RoomId, RoomState)>) -> RecoveryReport {
         *lock(&self.rec.store) = None;
         drop(self.store.take());
-        let store = Store::open(&self.path).await.unwrap();
+        let store = open_store(&self.path, self.clock.as_ref()).await;
         let (hub, task, report) = launch(&store, &self.rec, room_state, self.clock.clone()).await;
         self.store = Some(store);
         self.hub = hub;
@@ -1395,7 +1445,9 @@ impl Runner {
                 Seen::Pending { member, count } => {
                     effects.last_pending.insert(member, count);
                 }
-                Seen::Wake { member, next_seq } => {
+                Seen::Wake {
+                    member, next_seq, ..
+                } => {
                     effects.wakes.push(member);
                     effects.wake_next_seqs.push(next_seq);
                 }
@@ -3019,11 +3071,18 @@ proptest! {
 // supervisor and the human until nothing is pending: `seq` has no gaps and
 // each delivery is `done` or `failed`.
 //
-// Two values come from the system time and not from the manual clock: the
-// `created_at` of a message and the `started_at` of a turn row. The model
-// reads them from the rows and uses them as the hub does: in the duplicate
-// check, in the turn rate and in the deadline that a restart computes
-// (`docs/design-m2.md`, section 5.4).
+// Each wake comes after the last commit of its command (`docs/design-m2.md`,
+// section 5.2): at the wake the store already holds the `next_seq`, the
+// pending count of the member and the decision rows that the model expects
+// after the operation. A crash comes between two commands (`Op2::Crash`), or
+// between the two writes of a command with two writes (`Op2::Split`): the
+// decision or the reply and `close_decided`, the remove of the moderator and
+// the escalation, the close proposal message and the proposal (issue #262).
+//
+// The store and the hub use the same manual clock (`Store::open_with_clock`,
+// issue #262). So the `created_at` of a message and the `started_at` of a
+// turn row are the manual time, and the duplicate check and the turn rate
+// apply in the whole case, also after a large step of the clock.
 
 /// The count of cases of the M2 test when `HUB_PROPERTY_CASES` is not set.
 const M2_DEFAULT_CASES: u32 = 128;
@@ -3034,10 +3093,9 @@ const M2_MAX_AGENTS: usize = 4;
 const SECOND: UnixMillis = 1_000;
 /// The window of the turn rate (PRD 7.5, "Turns per agent per hour").
 const HOUR: UnixMillis = 3_600 * SECOND;
-/// The steps of the manual clock. No sum of a few steps is near the
-/// duplicate window (60 s) or the turn rate window (1 h), so the small part
-/// of real time in `created_at` and `started_at` does not change a result
-/// from run to run.
+/// The steps of the manual clock. Some sums of a few steps are near the
+/// duplicate window (60 s) and the turn rate window (1 h). The store stamps
+/// the rows with the same clock, so a result does not change from run to run.
 const STEPS: [UnixMillis; 4] = [7 * SECOND, 95 * SECOND, 310 * SECOND, 3_700 * SECOND];
 
 fn m2_config() -> ProptestConfig {
@@ -3152,6 +3210,35 @@ enum Op2 {
     Settings(SettingsPick),
     Advance(u8),
     Crash,
+    /// The second write of a command fails, then the hub crashes: the state
+    /// of a crash between the two commits (issue #262).
+    Split(Split),
+}
+
+/// A command with two writes, for `Op2::Split`.
+#[derive(Debug, Clone)]
+enum Split {
+    /// The human decides an undecided message (`route`: `None` for a
+    /// dismiss), and `close_decided` fails.
+    Decide { pick: u8, route: Option<Vec<To>> },
+    /// The human replies to an undecided message, and `close_decided` fails.
+    Reply { pick: u8, to: Vec<To> },
+    /// The remove of the moderator, and each escalation fails.
+    RemoveModerator,
+    /// The close proposal of the moderator, and the write of the proposal
+    /// fails after its message.
+    ProposeClose,
+}
+
+impl Split {
+    /// The flag of `SPLIT_TRIGGERS` that fails the second write.
+    fn flag(&self) -> &'static str {
+        match self {
+            Self::Decide { .. } | Self::Reply { .. } => "close_decided",
+            Self::RemoveModerator => "escalate",
+            Self::ProposeClose => "close_proposal",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3253,6 +3340,14 @@ fn op2() -> impl Strategy<Value = Op2> {
         1 => settings_pick().prop_map(Op2::Settings),
         2 => any::<u8>().prop_map(Op2::Advance),
         1 => Just(Op2::Crash),
+        1 => prop_oneof![
+            2 => (any::<u8>(), proptest::option::weighted(0.5, vec(name(), 1..=2)))
+                .prop_map(|(pick, route)| Split::Decide { pick, route }),
+            1 => (any::<u8>(), vec(name(), 0..=1)).prop_map(|(pick, to)| Split::Reply { pick, to }),
+            1 => Just(Split::RemoveModerator),
+            1 => Just(Split::ProposeClose),
+        ]
+        .prop_map(Op2::Split),
     ]
 }
 
@@ -3309,7 +3404,8 @@ struct Msg2 {
     reply_to: Option<Seq>,
     depth: u32,
     routing: RoutingState,
-    /// From the row: the store writes the system time.
+    /// The time of the manual clock at the post: the store stamps the row
+    /// with the clock of the hub.
     created_at: UnixMillis,
     decision: Option<(Who, &'static str)>,
 }
@@ -3318,7 +3414,7 @@ struct Msg2 {
 struct Turn2 {
     id: String,
     member: usize,
-    /// From the row: the store writes the system time.
+    /// The time of the manual clock at the start of the turn.
     started_at: UnixMillis,
     counted: bool,
 }
@@ -3721,6 +3817,8 @@ struct Runner2 {
     /// The last committed send of each sender: its names and its body.
     last_sent: BTreeMap<Who, (Vec<String>, String)>,
     step: String,
+    /// `Op2::Split` runs: the second write of the command fails.
+    split: bool,
 }
 
 impl Runner2 {
@@ -3794,6 +3892,7 @@ impl Runner2 {
             bodies: 0,
             last_sent: BTreeMap::new(),
             step: "start".to_owned(),
+            split: false,
         };
         // The state of each agent row after the creation of the room.
         let rows = runner.read_rows().await;
@@ -4166,8 +4265,9 @@ impl Runner2 {
             // Each decision closes the `pending` ones, and a retry,
             // `recover` and a remove close a row that was `in_turn` at the
             // decision. Such a row would get no turn, and a later remove
-            // would fail it.
-            if decided {
+            // would fail it. In `Op2::Split` the close fails, and the crash
+            // that follows makes `recover` close it.
+            if decided && !self.split {
                 let open = rows.deliveries.iter().any(|row| {
                     row.0 == message.0 && row.2 == DeliveryState::Pending.as_str() && row.6
                 });
@@ -4191,9 +4291,40 @@ impl Runner2 {
         );
         let mut seen_wakes = Vec::new();
         let mut last_pending: BTreeMap<MemberId, u32> = BTreeMap::new();
+        let decided = self
+            .model
+            .messages
+            .iter()
+            .filter(|message| message.decision.is_some())
+            .count();
         for seen in self.h.rec.take_seen() {
             match seen {
-                Seen::Wake { member, .. } => seen_wakes.push(member),
+                Seen::Wake {
+                    member,
+                    next_seq,
+                    pending,
+                    decisions,
+                } => {
+                    // The wake comes after the last commit of its command
+                    // (review of PR #261, P3-4): the store holds the rows of
+                    // the model after the operation.
+                    let name = self.name_of_id(&member.0);
+                    let Who::Agent(agent) = self.who(&member.0) else {
+                        panic!("{}: a wake of the human", self.step);
+                    };
+                    let at_wake = (next_seq, pending, decisions);
+                    let after = (
+                        self.model.len() + 1,
+                        self.model.pending_count(agent),
+                        decided,
+                    );
+                    assert_eq!(
+                        at_wake, after,
+                        "{}: at the wake of {name} the store has (next_seq, pending count, decisions) {at_wake:?}, not the values after the commit {after:?}",
+                        self.step
+                    );
+                    seen_wakes.push(member);
+                }
                 Seen::Pending { member, count } => {
                     last_pending.insert(member, count);
                 }
@@ -4405,6 +4536,58 @@ impl Runner2 {
                 self.advance(by).await;
             }
             Op2::Crash => self.crash().await,
+            Op2::Split(split) => self.split(split).await,
+        }
+    }
+
+    /// `Op2::Split`: the flag of the command makes its second write fail,
+    /// the command runs with that failure in the model, then the hub
+    /// crashes. The database then holds what a crash between the two
+    /// commits leaves (issue #262). The hub logs a failed `close_decided`
+    /// and a failed escalation, and keeps the committed first write; the
+    /// close proposal answers the store error after its message.
+    async fn split(&mut self, split: &Split) {
+        self.set_split_flag(Some(split.flag())).await;
+        self.split = true;
+        let moderator = self.model.moderator.unwrap_or(0);
+        match split {
+            Split::Decide { pick, route } => {
+                self.decide(Caller::Human, *pick, true, route.as_deref(), false)
+                    .await;
+            }
+            Split::Reply { pick, to } => {
+                let undecided: Vec<Seq> = (1..=self.model.len())
+                    .filter(|seq| self.model.is_undecided(*seq))
+                    .collect();
+                // `send` names `reply_to = pick % len + 1`.
+                let reply = undecided
+                    .get(usize::from(*pick) % undecided.len().max(1))
+                    .and_then(|seq| u8::try_from(seq - 1).ok());
+                if reply.is_some() {
+                    self.send(Who::Human, to, false, reply, false).await;
+                }
+            }
+            Split::RemoveModerator => self.remove(moderator).await,
+            Split::ProposeClose => self.propose_close(moderator).await,
+        }
+        self.set_split_flag(None).await;
+        self.split = false;
+        self.step.push_str(": the crash");
+        self.crash().await;
+    }
+
+    /// Sets the one flag of `SPLIT_TRIGGERS`, or clears it.
+    async fn set_split_flag(&mut self, flag: Option<&str>) {
+        sqlx::query("DELETE FROM test_split")
+            .execute(&mut self.raw)
+            .await
+            .unwrap();
+        if let Some(flag) = flag {
+            sqlx::query("INSERT INTO test_split (name) VALUES (?)")
+                .bind(flag)
+                .execute(&mut self.raw)
+                .await
+                .unwrap();
         }
     }
 
@@ -4614,7 +4797,9 @@ impl Runner2 {
             message.routing = RoutingState::Answered;
             message.decision = Some((from, DecisionAction::Reply.as_str()));
             self.model.deadlines.remove(&answered);
-            if let Some(moderator) = moderator {
+            if let Some(moderator) = moderator
+                && !self.split
+            {
                 self.model.close_decided(moderator);
             }
         }
@@ -4626,14 +4811,22 @@ impl Runner2 {
         self.check(&recipients).await;
     }
 
-    /// The `created_at` of a message row: the store writes the system time.
+    /// The `created_at` of a message row: the store stamps it with the
+    /// manual clock of the hub (issue #262).
     async fn created_at(&mut self, seq: Seq) -> UnixMillis {
-        sqlx::query_scalar("SELECT created_at FROM messages WHERE room_id = ? AND seq = ?")
-            .bind(&self.room.0)
-            .bind(seq)
-            .fetch_one(&mut self.raw)
-            .await
-            .unwrap()
+        let at: UnixMillis =
+            sqlx::query_scalar("SELECT created_at FROM messages WHERE room_id = ? AND seq = ?")
+                .bind(&self.room.0)
+                .bind(seq)
+                .fetch_one(&mut self.raw)
+                .await
+                .unwrap();
+        assert_eq!(
+            at, self.model.now,
+            "{}: created_at of message {seq} is the time of the manual clock",
+            self.step
+        );
+        at
     }
 
     async fn claim(&mut self, agent: usize, start: bool) {
@@ -4779,6 +4972,11 @@ impl Runner2 {
                     .fetch_one(&mut self.raw)
                     .await
                     .unwrap();
+            assert_eq!(
+                started_at, self.model.now,
+                "{}: started_at of {id} is the time of the manual clock",
+                self.step
+            );
             self.model.turns.push(Turn2 {
                 id: id.clone(),
                 member: agent,
@@ -5102,7 +5300,9 @@ impl Runner2 {
             );
         }
         model.deadlines.remove(&seq);
-        if let Some(moderator) = model.active_moderator() {
+        if let Some(moderator) = model.active_moderator()
+            && !self.split
+        {
             model.close_decided(moderator);
         }
         let mut wakes = recipients.clone();
@@ -5224,9 +5424,19 @@ impl Runner2 {
             self.refused(answer, &expected).await;
             return;
         }
-        let receipt = self.accepted(answer);
         let seq = self.model.len() + 1;
-        assert_eq!(receipt.seq, seq, "{}: the seq of the proposal", self.step);
+        if self.split {
+            // The message is committed, the proposal is not, and the hub
+            // answers the store error.
+            assert!(
+                matches!(answer, Err(HubError::Store(_))),
+                "{}: the proposal with a failed second write answered {answer:?}",
+                self.step
+            );
+        } else {
+            let receipt = self.accepted(answer);
+            assert_eq!(receipt.seq, seq, "{}: the seq of the proposal", self.step);
+        }
         let depth = self.model.depth_of(Who::Agent(agent));
         let created_at = self.created_at(seq).await;
         self.model.messages.push(Msg2 {
@@ -5240,7 +5450,9 @@ impl Runner2 {
             created_at,
             decision: None,
         });
-        self.model.close_proposal = Some(seq);
+        if !self.split {
+            self.model.close_proposal = Some(seq);
+        }
         self.check(&[]).await;
     }
 
@@ -5328,6 +5540,7 @@ impl Runner2 {
             return;
         }
         self.accepted(answer);
+        let split = self.split;
         let model = &mut self.model;
         model.removed[agent] = true;
         for ((seq, recipient), del) in &mut model.deliveries {
@@ -5348,10 +5561,12 @@ impl Runner2 {
         model.armed[agent] = false;
         model.timer[agent] = None;
         // A removed moderator: each `needs_routing` message goes to the
-        // human at once (`docs/design-m2.md`, section 5.4).
+        // human at once (`docs/design-m2.md`, section 5.4). In `Op2::Split`
+        // each escalation fails: the hub keeps a deadline that the manual
+        // clock does not reach before the crash.
         if model.moderator == Some(agent) {
             model.deadlines.clear();
-            if model.state != RoomState::Closed {
+            if model.state != RoomState::Closed && !split {
                 for message in &mut model.messages {
                     if message.routing == RoutingState::NeedsRouting {
                         message.routing = RoutingState::NeedsHuman;
@@ -5393,6 +5608,18 @@ impl Runner2 {
         let report = self.h.crash(None).await;
         let model = &mut self.model;
         let mut expected = RecoveryReport::default();
+        // A `pending` `needs_routing` row of a decided message: a crash
+        // between a decision and `close_decided` (`Op2::Split`). `recover`
+        // closes it with no attempt, and the report does not count it
+        // (issue #262).
+        for ((seq, _), del) in &mut model.deliveries {
+            let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
+                .decision
+                .is_some();
+            if del.state == DeliveryState::Pending && del.needs_routing && decided {
+                del.state = DeliveryState::Done;
+            }
+        }
         for ((seq, recipient), del) in &mut model.deliveries {
             if del.state != DeliveryState::InTurn {
                 continue;
@@ -5527,6 +5754,11 @@ async fn run_case2(case: Case2) {
     for (index, op) in case.ops.iter().enumerate() {
         runner.run(index, op).await;
     }
+    end_case2(runner).await;
+}
+
+/// The drain, the end checks and the close of the hub and the store.
+async fn end_case2(mut runner: Runner2) {
     runner.drain().await;
     runner.check_end().await;
     {
@@ -5671,4 +5903,110 @@ fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
         };
         run_with_limit(&case.clone(), run_case2(case));
     }
+}
+
+/// A crash between the two writes of a command (issue #262; review of PR
+/// #261, P3-4). The random cases make each of these, but seldom with the
+/// rows that the second write changes.
+#[test]
+fn a_crash_between_the_two_writes_of_a_command_loses_nothing() {
+    let cases = [
+        // The decision commits; `close_decided` of the `pending` row of the
+        // moderator does not. `recover` closes the row.
+        vec![
+            human_send_to_nobody(),
+            Op2::Split(Split::Decide {
+                pick: 0,
+                route: Some(vec![To::Agent(1)]),
+            }),
+        ],
+        // The same for the re-flagged row and a reply of the human.
+        vec![
+            human_send_to_nobody(),
+            Op2::Turn {
+                agent: 0,
+                to: Vec::new(),
+                outcome: Outcome::Done,
+                decide: None,
+            },
+            Op2::Split(Split::Reply {
+                pick: 0,
+                to: vec![To::Agent(1)],
+            }),
+        ],
+        // The remove of the moderator commits; the escalation does not. The
+        // restart escalates at once.
+        vec![human_send_to_nobody(), Op2::Split(Split::RemoveModerator)],
+        // The proposal message commits; the proposal does not. The
+        // moderator proposes again.
+        vec![
+            Op2::Split(Split::ProposeClose),
+            Op2::ProposeClose {
+                by: Caller::Moderator,
+            },
+        ],
+    ];
+    for ops in cases {
+        let case = Case2 {
+            agents: 2,
+            moderator: Some(0),
+            settings: no_limits(),
+            ops,
+        };
+        run_with_limit(&case.clone(), run_case2(case));
+    }
+}
+
+/// The duplicate check and the turn rate apply after large steps of the
+/// clock: the store stamps `created_at` and `started_at` with the clock of
+/// the hub (issue #262; review of PR #261, P3-5).
+#[test]
+fn the_guardrails_apply_after_a_large_step_of_the_clock() {
+    async fn rounds() {
+        let case = Case2 {
+            agents: 2,
+            moderator: None,
+            settings: SettingsPick {
+                duplicate: true,
+                // One turn for each agent in one hour.
+                turns: 0,
+                ..no_limits()
+            },
+            ops: Vec::new(),
+        };
+        let mut runner = Runner2::start(&case).await;
+        let to = [To::Agent(0)];
+        for round in 0..3 {
+            runner.step = format!("round {round}");
+            runner.advance(3_700 * SECOND).await;
+            let before = runner.model.len();
+            runner.send(Who::Human, &to, false, None, false).await;
+            runner.send(Who::Human, &to, false, None, true).await;
+            assert_eq!(
+                runner.model.len(),
+                before + 1,
+                "round {round}: the second send is a duplicate"
+            );
+            let turn = Op2::Turn {
+                agent: 0,
+                to: Vec::new(),
+                outcome: Outcome::Done,
+                decide: None,
+            };
+            runner.run(0, &turn).await;
+            assert_eq!(
+                runner.model.pending_count(0),
+                0,
+                "round {round}: the turn took the deliveries"
+            );
+            runner.send(Who::Human, &to, false, None, false).await;
+            runner.claim(0, true).await;
+            assert!(
+                runner.model.timer[0].is_some(),
+                "round {round}: the turn rate holds a0"
+            );
+        }
+        end_case2(runner).await;
+    }
+    run_with_limit(&"the guardrails after large steps", rounds());
 }
