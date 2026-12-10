@@ -130,6 +130,11 @@ impl Git {
     /// `git worktree add` leaves the branch, and the next first start gives
     /// [`WorktreeError::BranchExists`].
     ///
+    /// Calls for different plans of one repository may run at the same time.
+    /// Each call holds a lock of the repository for its steps on the worktree
+    /// list, because git does not support two `git worktree add` runs on
+    /// one repository at the same time (issue #253).
+    ///
     /// # Errors
     ///
     /// Returns a [`WorktreeError`].

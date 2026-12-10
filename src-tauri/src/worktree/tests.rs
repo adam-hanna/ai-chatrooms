@@ -881,6 +881,58 @@ async fn each_read_takes_no_optional_lock_and_no_run_can_prompt() {
     assert!(reads > 8, "{log}");
 }
 
+/// A `git` script in `<root>/overlap-bin` that runs the real git. Each
+/// `git worktree ...` run holds the folder `git.busy` for its whole run, with
+/// a short wait before git, and writes a line to `git.overlap` when another
+/// run holds it. Returns the folder.
+fn overlap_git(f: &Fixture) -> PathBuf {
+    let bin = f.root.join("overlap-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$3\" != worktree ]; then exec '{git}' \"$@\"; fi\nown=0\nif mkdir \"$0.busy\" 2>/dev/null; then own=1; else echo \"$*\" >> \"$0.overlap\"; fi\nsleep 0.1\n'{git}' \"$@\"\nstatus=$?\nif [ $own = 1 ]; then rmdir \"$0.busy\"; fi\nexit $status\n",
+        git = f.real_git().display()
+    );
+    let path = bin.join("git");
+    std::fs::write(&path, script).unwrap();
+    platform::set_mode(&path, 0o755).unwrap();
+    bin
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_calls_in_one_repository_run_one_worktree_step_at_a_time() {
+    // Issue #253: two `git worktree add` runs on one repository at the same
+    // time can fail.
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let bin = overlap_git(&f);
+    let git = f.runner(&[], Some(&bin));
+    let plans: Vec<WorktreePlan> = (0..6)
+        .map(|n| f.plan(&repo, &format!("agent-{n}"), None))
+        .collect();
+    let ensures = plans.iter().map(|plan| git.ensure(plan, true));
+    for result in futures::future::join_all(ensures).await {
+        result.unwrap();
+    }
+    for plan in &plans {
+        assert_eq!(f.current_branch(&plan.path), plan.branch);
+        assert!(git.status(plan).await.unwrap().exists);
+    }
+    let removes = plans.iter().map(|plan| git.remove(plan, false));
+    for result in futures::future::join_all(removes).await {
+        result.unwrap();
+    }
+    for plan in &plans {
+        assert!(!plan.path.exists(), "{}", plan.path.display());
+        assert!(f.branches(&repo).contains(&plan.branch));
+    }
+    let overlaps = std::fs::read_to_string(bin.join("git.overlap")).unwrap_or_default();
+    assert!(
+        overlaps.is_empty(),
+        "worktree runs at the same time:\n{overlaps}"
+    );
+    f.assert_each_run_ended().await;
+}
+
 #[test]
 fn parallel_calls_add_one_exclude_line() {
     for _ in 0..20 {
