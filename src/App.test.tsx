@@ -477,6 +477,7 @@ describe("with the Tauri IPC", () => {
           case COMMANDS.readMessages:
             return messages(1, 1);
           case COMMANDS.readRoomEvents:
+          case COMMANDS.listTemplates:
             return [];
           default:
             return undefined;
@@ -496,7 +497,11 @@ describe("with the Tauri IPC", () => {
           void emit(EVENTS.coreReady, INFO);
           return new Promise<never>(() => undefined);
         }
-        return cmd === COMMANDS.listRooms || cmd === COMMANDS.listProviders ? [] : undefined;
+        return cmd === COMMANDS.listRooms ||
+          cmd === COMMANDS.listProviders ||
+          cmd === COMMANDS.listTemplates
+          ? []
+          : undefined;
       },
       { shouldMockEvents: true },
     );

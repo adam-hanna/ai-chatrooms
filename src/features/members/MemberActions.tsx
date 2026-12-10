@@ -1,0 +1,331 @@
+// The worktree facts and the actions of one member: Remove and Delete
+// worktree (PRD 11.4, PRD 8.7; docs/design-m2.md, sections 9 and 11.4).
+
+import {
+  type JSX,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
+import type { MemberView } from "../../bindings/MemberView";
+import { errorText } from "../../core/coreText";
+import { toCoreError } from "../../core/errors";
+import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
+import type { WorktreeRead } from "./useWorktreeStatus";
+
+/** One row of the facts of a member. */
+export type Fact = { term: string; value: string; untrusted?: boolean };
+
+/**
+ * The worktree facts of a member with a worktree: the branch, the commits
+ * ahead of the base, and the state of the folder. An empty list for a member
+ * with no worktree.
+ */
+export function worktreeFacts(member: MemberView, read: WorktreeRead | undefined): Fact[] {
+  if (member.worktreePath === null) {
+    return [];
+  }
+  const facts: Fact[] = [];
+  const status = read !== undefined && "status" in read ? read.status : null;
+  const branch = member.branch ?? status?.branch ?? null;
+  if (branch !== null && branch.length > 0) {
+    facts.push({ term: "Branch", value: branch, untrusted: true });
+  }
+  if (read === undefined) {
+    facts.push({ term: "Commits ahead", value: "Reading…" });
+  } else if (status === null) {
+    facts.push({ term: "Commits ahead", value: "Not known: the status could not be read" });
+  } else {
+    facts.push({
+      term: "Commits ahead",
+      value: status.ahead === null ? "Not known" : String(status.ahead),
+    });
+    if (!status.exists) {
+      facts.push({ term: "Worktree", value: "Not on disk" });
+    } else if (status.dirty === true) {
+      facts.push({ term: "Worktree", value: "Uncommitted changes" });
+    }
+  }
+  return facts;
+}
+
+/** The facts as the rows of a `dl`. */
+export function FactRows(props: { facts: Fact[] }): JSX.Element {
+  return (
+    <>
+      {props.facts.map((fact) => (
+        <div key={fact.term}>
+          <dt>{fact.term}</dt>
+          <dd className={fact.untrusted === true ? "members-untrusted" : undefined} dir="auto">
+            {fact.value}
+          </dd>
+        </div>
+      ))}
+    </>
+  );
+}
+
+/**
+ * Tells if the panel offers Delete worktree for a member: it has a worktree,
+ * it is removed or its room is closed (else the core answers `InUse`), and
+ * the last status does not say that the folder is gone.
+ */
+export function canDeleteWorktree(
+  member: MemberView,
+  roomClosed: boolean,
+  read: WorktreeRead | undefined,
+): boolean {
+  if (member.worktreePath === null || !(member.removed || roomClosed)) {
+    return false;
+  }
+  return !(read !== undefined && "status" in read && !read.status.exists);
+}
+
+/**
+ * An inline question with a confirm button and Cancel. It takes the focus
+ * when it shows.
+ */
+function Confirm(props: {
+  label: string;
+  question: ReactNode;
+  confirmLabel: string;
+  busy: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}): JSX.Element {
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    button.current?.focus();
+  }, []);
+  return (
+    <fieldset className="member-confirm" aria-label={props.label}>
+      <p className="member-confirm-question">{props.question}</p>
+      <button
+        type="button"
+        ref={button}
+        className="member-confirm-yes"
+        aria-disabled={props.busy}
+        onClick={() => {
+          if (!props.busy) props.onConfirm();
+        }}
+      >
+        {props.busy ? "Working…" : props.confirmLabel}
+      </button>{" "}
+      <button type="button" disabled={props.busy} onClick={props.onCancel}>
+        Cancel
+      </button>
+    </fieldset>
+  );
+}
+
+/**
+ * Moves the focus back to the trigger button when the question closes, so
+ * that the keyboard focus is not lost. Returns the function that asks for it.
+ */
+function useBackFocus(shown: boolean, trigger: RefObject<HTMLButtonElement | null>): () => void {
+  const wanted = useRef(false);
+  useEffect(() => {
+    if (shown && wanted.current) {
+      wanted.current = false;
+      trigger.current?.focus();
+    }
+  }, [shown, trigger]);
+  return () => {
+    wanted.current = true;
+  };
+}
+
+/** The steps of an action with a confirmation. */
+type Step = "idle" | "confirm" | "confirmDirty";
+
+/**
+ * Runs `run` and gives its error as text, or `null`. The text comes from
+ * the core: the caller shows it as text only.
+ */
+async function attempt(run: () => Promise<void>): Promise<string | null> {
+  try {
+    await run();
+    return null;
+  } catch (reason: unknown) {
+    return firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT);
+  }
+}
+
+/** Remove, with a confirmation (PRD F2, docs/design-m2.md 5.7). */
+export function RemoveControl(props: {
+  member: MemberView;
+  onRemove: (memberId: string) => Promise<void>;
+}): JSX.Element {
+  const { member } = props;
+  const [step, setStep] = useState<Step>("idle");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const id = useId();
+
+  const refocus = useBackFocus(step === "idle", trigger);
+
+  function cancel(): void {
+    refocus();
+    setStep("idle");
+  }
+
+  async function remove(): Promise<void> {
+    setBusy(true);
+    setFailure(null);
+    const error = await attempt(() => props.onRemove(member.id));
+    setBusy(false);
+    if (error !== null) {
+      setFailure(error);
+      refocus();
+      setStep("idle");
+    }
+  }
+
+  return (
+    <div className="member-action">
+      {step === "idle" ? (
+        <button
+          type="button"
+          ref={trigger}
+          aria-label={`Remove ${member.name}`}
+          aria-describedby={failure !== null ? `${id}-error` : undefined}
+          onClick={() => {
+            setFailure(null);
+            setStep("confirm");
+          }}
+        >
+          Remove
+        </button>
+      ) : (
+        <Confirm
+          label={`Remove ${member.name}`}
+          question={
+            <>
+              Remove <span className="members-untrusted">{member.name}</span> from the room? Its
+              session ends and its pending messages fail. Its messages and its worktree stay.
+            </>
+          }
+          confirmLabel="Remove"
+          busy={busy}
+          onConfirm={() => void remove()}
+          onCancel={cancel}
+        />
+      )}
+      {failure !== null && (
+        <p className="field-error" id={`${id}-error`} role="alert">
+          The agent was not removed:{" "}
+          <span className="members-untrusted" dir="auto">
+            {failure}
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Delete worktree, with a confirmation, and a second one when the last
+ * status says that the worktree has uncommitted changes. Only the second one
+ * sends `force: true` (PRD 8.7). When the status is old and the core refuses
+ * a dirty worktree, the control shows the error and reads the status again:
+ * the next Delete then asks the second question.
+ */
+export function DeleteWorktreeControl(props: {
+  member: MemberView;
+  read: WorktreeRead | undefined;
+  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  onDone: (memberId: string) => void;
+}): JSX.Element {
+  const { member, read } = props;
+  const [step, setStep] = useState<Step>("idle");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const id = useId();
+  const dirty = read !== undefined && "status" in read && read.status.dirty === true;
+
+  const refocus = useBackFocus(step === "idle", trigger);
+
+  function cancel(): void {
+    refocus();
+    setStep("idle");
+  }
+
+  async function remove(force: boolean): Promise<void> {
+    setBusy(true);
+    setFailure(null);
+    const error = await attempt(() => props.onDeleteWorktree(member.id, force));
+    setBusy(false);
+    refocus();
+    setStep("idle");
+    if (error !== null) {
+      setFailure(error);
+    }
+    // The status changed, or it was old: read it again.
+    props.onDone(member.id);
+  }
+
+  return (
+    <div className="member-action">
+      {step === "idle" && (
+        <button
+          type="button"
+          ref={trigger}
+          aria-label={`Delete the worktree of ${member.name}`}
+          aria-describedby={failure !== null ? `${id}-error` : undefined}
+          onClick={() => {
+            setFailure(null);
+            setStep("confirm");
+          }}
+        >
+          Delete worktree
+        </button>
+      )}
+      {step === "confirm" && (
+        <Confirm
+          label={`Delete the worktree of ${member.name}`}
+          question={
+            <>
+              Delete the worktree of <span className="members-untrusted">{member.name}</span>? The
+              branch stays, so no commit is lost.
+            </>
+          }
+          confirmLabel="Delete"
+          busy={busy}
+          onConfirm={() => {
+            if (dirty) {
+              setStep("confirmDirty");
+            } else {
+              void remove(false);
+            }
+          }}
+          onCancel={cancel}
+        />
+      )}
+      {step === "confirmDirty" && (
+        <Confirm
+          // A new key: the second question takes the focus again.
+          key="dirty"
+          label={`Delete the uncommitted changes of ${member.name}`}
+          question="The worktree has uncommitted changes. Delete removes them for ever. Delete the worktree and its changes?"
+          confirmLabel="Delete with the changes"
+          busy={busy}
+          onConfirm={() => void remove(true)}
+          onCancel={cancel}
+        />
+      )}
+      {failure !== null && (
+        <p className="field-error" id={`${id}-error`} role="alert">
+          The worktree was not deleted:{" "}
+          <span className="members-untrusted" dir="auto">
+            {failure}
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}

@@ -1,14 +1,32 @@
-import { type JSX, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type JSX,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
+import type { ModelOption } from "../../bindings/ModelOption";
+import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RoomSummary } from "../../bindings/RoomSummary";
+import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { isRemoved } from "../../state/members";
 import type { MemberActivity } from "../../state/reducer";
+import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
+import { AddAgent } from "./AddAgent";
+import { canDeleteWorktree, DeleteWorktreeControl, FactRows, worktreeFacts } from "./MemberActions";
 import { MemberCard } from "./MemberCard";
 import { stateIsAnnounced, stateLabel } from "./memberText";
 import { FULL_AUTO_WARNING, UNKNOWN_PRESET_NOTE } from "./PresetWarningBadge";
 import { ProviderList } from "./ProviderList";
 import { roomWarnings } from "./presetWarning";
+import { useWorktreeStatus, type WorktreeRead } from "./useWorktreeStatus";
 import "./members.css";
 
 /**
@@ -25,23 +43,102 @@ import "./members.css";
  * Layout: `RoomView` gives this component a slot that scrolls. This component
  * has no scroll code.
  *
- * M1 has no context meter, no card action except Retry, and no panel action.
+ * M2 (docs/design-m2.md, 11.4 and 11.5) adds the moderator mark, the hold
+ * of a held member, the branch and the commits ahead, Remove and Delete
+ * worktree on a card, and the panel actions Add agent and Save as template.
+ * `room` is the summary of the room. `repo` is the git state of its
+ * repository, or `null`. `templateNames` holds the names of the templates
+ * that exist, so that Save as template asks before it replaces one. Each
+ * callback rejects with a `CoreError`, and the panel shows the message near
+ * its control.
+ *
+ * M2 has no context meter and no card action but Retry, Remove and Delete
+ * worktree.
  */
 export function MembersPanel(props: {
   members: MemberView[];
   providers: ProviderStatus[];
   activity: Record<string, MemberActivity>;
   onRetry: (memberId: string) => Promise<void>;
+  room: RoomSummary;
+  repo: RepoInfo | null;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
+  onAddAgent: (member: NewMember) => Promise<void>;
+  onRemove: (memberId: string) => Promise<void>;
+  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
+  templateNames: readonly string[];
 }): JSX.Element {
-  const { members, providers, activity, onRetry } = props;
+  const { members, providers, activity, onRetry, room } = props;
   const headingId = useId();
   const { announcements, retry } = useStateAnnouncements(members, onRetry);
   const warnings = new Set(roomWarnings(members));
+  const { reads, refresh } = useWorktreeStatus(members, props.worktreeStatus);
+  const [open, setOpen] = useState<"none" | "add" | "template">("none");
+  const addButton = useRef<HTMLButtonElement>(null);
+  const templateButton = useRef<HTMLButtonElement>(null);
+  const roomClosed = room.state === "closed";
+  // A closed room takes no new agent (`add_member` needs `running` or `paused`).
+  const showAdd = open === "add" && !roomClosed;
+
+  // After a close, the focus goes back to the button that opened the part.
+  const back = useRef<RefObject<HTMLButtonElement | null> | null>(null);
+  useEffect(() => {
+    if (open === "none" && back.current !== null) {
+      back.current.current?.focus();
+      back.current = null;
+    }
+  }, [open]);
+
+  function close(from: "add" | "template"): void {
+    back.current = from === "add" ? addButton : templateButton;
+    setOpen("none");
+  }
 
   return (
     <div className="members-panel">
       <section aria-labelledby={headingId}>
         <h2 id={headingId}>Room members</h2>
+        <div className="members-panel-actions">
+          {!roomClosed && (
+            <button
+              type="button"
+              ref={addButton}
+              aria-expanded={showAdd}
+              onClick={() => setOpen(showAdd ? "none" : "add")}
+            >
+              Add agent
+            </button>
+          )}
+          <button
+            type="button"
+            ref={templateButton}
+            aria-expanded={open === "template"}
+            onClick={() => setOpen(open === "template" ? "none" : "template")}
+          >
+            Save as template
+          </button>
+        </div>
+        {showAdd && (
+          <AddAgent
+            room={room}
+            members={members}
+            providers={providers}
+            repo={props.repo}
+            listModels={props.listModels}
+            onAddAgent={props.onAddAgent}
+            onClose={() => close("add")}
+          />
+        )}
+        {open === "template" && (
+          <SaveTemplateDialog
+            initialName={room.name}
+            existingNames={props.templateNames}
+            onSave={props.onSaveTemplate}
+            onClose={() => close("template")}
+          />
+        )}
         {(warnings.has("full_auto") || warnings.has("unknown")) && (
           <div className="members-warning-note">
             {warnings.has("full_auto") && (
@@ -71,6 +168,12 @@ export function MembersPanel(props: {
                   provider={providers.find((status) => status.id === member.provider)}
                   activity={activity[member.id]}
                   onRetry={retry}
+                  turnLimit={room.settings.turnsPerAgentPerHour}
+                  worktree={reads[member.id]}
+                  roomClosed={roomClosed}
+                  onRemove={props.onRemove}
+                  onDeleteWorktree={props.onDeleteWorktree}
+                  onWorktreeChanged={refresh}
                 />
               </li>
             ))}
@@ -119,10 +222,24 @@ function MemberRow(props: {
   provider: ProviderStatus | undefined;
   activity: MemberActivity | undefined;
   onRetry: (memberId: string) => Promise<boolean>;
+  turnLimit: number;
+  worktree: WorktreeRead | undefined;
+  roomClosed: boolean;
+  onRemove: (memberId: string) => Promise<void>;
+  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  onWorktreeChanged: (memberId: string) => void;
 }): JSX.Element {
   const { member } = props;
   if (isRemoved(member)) {
-    return <SmallRow name={member.name} note="removed" />;
+    return (
+      <RemovedRow
+        member={member}
+        worktree={props.worktree}
+        roomClosed={props.roomClosed}
+        onDeleteWorktree={props.onDeleteWorktree}
+        onWorktreeChanged={props.onWorktreeChanged}
+      />
+    );
   }
   switch (rowKind(member)) {
     case "card":
@@ -132,6 +249,13 @@ function MemberRow(props: {
           provider={props.provider}
           activity={props.activity}
           onRetry={props.onRetry}
+          turnLimit={props.turnLimit}
+          worktree={props.worktree}
+          roomClosed={props.roomClosed}
+          // Only an agent can be removed (the hub refuses each other kind).
+          onRemove={member.kind === "agent" ? props.onRemove : undefined}
+          onDeleteWorktree={props.onDeleteWorktree}
+          onWorktreeChanged={props.onWorktreeChanged}
         />
       );
     case "you":
@@ -139,6 +263,41 @@ function MemberRow(props: {
     case "external":
       return <SmallRow name={member.name} note="external member" />;
   }
+}
+
+/**
+ * A removed member: one small row, and its worktree with Delete worktree
+ * (the worktree stays on disk after a remove, PRD F2).
+ */
+function RemovedRow(props: {
+  member: MemberView;
+  worktree: WorktreeRead | undefined;
+  roomClosed: boolean;
+  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  onWorktreeChanged: (memberId: string) => void;
+}): JSX.Element {
+  const { member } = props;
+  const facts = worktreeFacts(member, props.worktree);
+  const row = <SmallRow name={member.name} note="removed" />;
+  if (facts.length === 0) {
+    return row;
+  }
+  return (
+    <div className="members-removed">
+      {row}
+      <dl className="member-facts">
+        <FactRows facts={facts} />
+      </dl>
+      {canDeleteWorktree(member, props.roomClosed, props.worktree) && (
+        <DeleteWorktreeControl
+          member={member}
+          read={props.worktree}
+          onDeleteWorktree={props.onDeleteWorktree}
+          onDone={props.onWorktreeChanged}
+        />
+      )}
+    </div>
+  );
 }
 
 /** One small row with no state: the human, a removed member. */

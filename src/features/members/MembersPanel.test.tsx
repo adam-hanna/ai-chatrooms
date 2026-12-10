@@ -19,6 +19,7 @@ import {
   UNKNOWN_PRESET_WARNING,
 } from "./PresetWarningBadge";
 import type { PresetWarning } from "./presetWarning";
+import { type PanelProps, ROOM_PROPS } from "./testing";
 
 failOnConsoleErrors();
 
@@ -31,14 +32,13 @@ const PROVIDER = provider("provider-a", {
   loginCommand: "alpha auth login",
 });
 
-type PanelProps = Parameters<typeof MembersPanel>[0];
-
 function renderPanel(change: Partial<PanelProps> = {}) {
   const props: PanelProps = {
     members: [HUMAN, member("impl")],
     providers: [PROVIDER],
     activity: {},
     onRetry: vi.fn(() => Promise.resolve()),
+    ...ROOM_PROPS,
     ...change,
   };
   const view = render(<MembersPanel {...props} />);
@@ -132,7 +132,13 @@ function RetryRaceHarness(props: {
     }
   }, [members, again, onShown]);
   return (
-    <MembersPanel members={members} providers={[PROVIDER]} activity={{}} onRetry={props.onRetry} />
+    <MembersPanel
+      members={members}
+      providers={[PROVIDER]}
+      activity={{}}
+      onRetry={props.onRetry}
+      {...ROOM_PROPS}
+    />
   );
 }
 
@@ -495,7 +501,7 @@ describe("the error and Retry", () => {
     renderPanel({
       members: [member("impl", { state: "idle", error: { kind: "other", message: "old" } })],
     });
-    expect(within(card("impl")).queryByRole("button")).toBeNull();
+    expect(within(card("impl")).queryByRole("button", { name: /^Retry/ })).toBeNull();
     expect(within(card("impl")).queryByText("old")).toBeNull();
   });
 
@@ -624,7 +630,7 @@ describe("the error and Retry", () => {
     const view = renderPanel({ members: [errored("other")] });
     within(card("impl")).getByRole("button", { name: "Retry impl" }).focus();
     await settle(() => view.update({ members: [member("impl", { state: "starting" })] }));
-    expect(within(card("impl")).queryByRole("button")).toBeNull();
+    expect(within(card("impl")).queryByRole("button", { name: /^Retry/ })).toBeNull();
     expect(document.activeElement).toBe(card("impl"));
   });
 

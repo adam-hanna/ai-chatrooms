@@ -14,11 +14,19 @@ import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
 import {
+  canDeleteWorktree,
+  DeleteWorktreeControl,
+  FactRows,
+  RemoveControl,
+  worktreeFacts,
+} from "./MemberActions";
+import {
   activityLine,
   ERROR_TEXT_LIMIT,
   effortLabel,
   errorHint,
   firstChars,
+  holdText,
   modelLabel,
   ROLE_LIMIT,
   routeLabel,
@@ -27,6 +35,7 @@ import {
 } from "./memberText";
 import { PresetWarningBadge } from "./PresetWarningBadge";
 import { presetWarning } from "./presetWarning";
+import type { WorktreeRead } from "./useWorktreeStatus";
 
 /** How long Retry stays busy after a reply with no error, when no new member value comes. */
 export const RETRY_WAIT_MS = 15_000;
@@ -42,6 +51,18 @@ export type MemberCardProps = {
    * already came before the reply (then the card does not wait for it).
    */
   onRetry: (memberId: string) => Promise<boolean>;
+  /** The turn limit of the room, for the text of a `turn_limit` hold. */
+  turnLimit: number;
+  /** The last worktree status of the member. `undefined` before the first answer. */
+  worktree: WorktreeRead | undefined;
+  /** The room is closed: Delete worktree is possible. */
+  roomClosed: boolean;
+  /** Removes the member. `undefined`: the card offers no Remove. Rejects with a `CoreError`. */
+  onRemove: ((memberId: string) => Promise<void>) | undefined;
+  /** Deletes the worktree of the member. Rejects with a `CoreError`. */
+  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  /** Asks for a new read of the worktree status. */
+  onWorktreeChanged: (memberId: string) => void;
 };
 
 /**
@@ -65,6 +86,10 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
   const line = member.state === "running" ? activityLine(activity) : null;
   const providerName = provider?.displayName ?? member.provider ?? "Unknown";
   const error = member.error;
+  const state =
+    member.state === "held" ? holdText(member.hold, props.turnLimit) : stateLabel(member.state);
+  const facts = worktreeFacts(member, props.worktree);
+  const deletable = canDeleteWorktree(member, props.roomClosed, props.worktree);
 
   return (
     // The card takes the focus when its Retry button goes away (see
@@ -85,11 +110,12 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
         {member.name}
       </h3>
       <div className="member-flags" id={`${id}-flags`}>
+        {member.isModerator && <span className="badge member-moderator">Moderator</span>}
         {warning !== null && <PresetWarningBadge warning={warning} />}
         <span className={`member-state member-state-${tone}`}>
           <span className="member-state-mark" aria-hidden="true" />
           <span className="members-sr-only">State: </span>
-          {stateLabel(member.state)}
+          {state}
         </span>
       </div>
       {member.role.length > 0 && (
@@ -130,6 +156,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
             <dd>{member.pendingDeliveries}</dd>
           </div>
         )}
+        <FactRows facts={facts} />
       </dl>
       {line !== null && (
         <div className="member-activity">
@@ -151,6 +178,21 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
           onRetry={props.onRetry}
           card={card}
         />
+      )}
+      {(props.onRemove !== undefined || deletable) && (
+        <div className="member-actions">
+          {props.onRemove !== undefined && (
+            <RemoveControl member={member} onRemove={props.onRemove} />
+          )}
+          {deletable && (
+            <DeleteWorktreeControl
+              member={member}
+              read={props.worktree}
+              onDeleteWorktree={props.onDeleteWorktree}
+              onDone={props.onWorktreeChanged}
+            />
+          )}
+        </div>
       )}
     </article>
   );
