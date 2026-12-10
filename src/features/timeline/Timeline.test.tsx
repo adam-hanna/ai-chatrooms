@@ -10,8 +10,9 @@ import {
   FULL_AUTO_WARNING,
   UNKNOWN_PRESET_NAME,
 } from "../members/PresetWarningBadge";
-import { NEEDS_ROUTING_TEXT, PAGE_SIZE, Timeline } from "./Timeline";
+import { NEEDS_ROUTING_HUMAN_TEXT, PAGE_SIZE, Timeline } from "./Timeline";
 import { type FakeLayout, installFakeLayout } from "./testLayout";
+import { M2_PROPS } from "./testProps";
 
 failOnConsoleErrors();
 
@@ -44,9 +45,9 @@ function fromImpl(seq: number, change: Partial<MessageView> = {}): MessageView {
 }
 
 function renderTimeline(messages: MessageView[], members = MEMBERS) {
-  const view = render(<Timeline messages={messages} members={members} />);
+  const view = render(<Timeline {...M2_PROPS} messages={messages} members={members} />);
   const update = (next: MessageView[], nextMembers = members) => {
-    view.rerender(<Timeline messages={next} members={nextMembers} />);
+    view.rerender(<Timeline {...M2_PROPS} messages={next} members={nextMembers} />);
   };
   return { ...view, update };
 }
@@ -138,14 +139,13 @@ describe("messages", () => {
     expect(row(2).classList).not.toContain("muted");
   });
 
-  test("a needs_routing message says that no agent got it", () => {
+  test("a needs_human message (also one migrated from M1) says that no moderator decides it", () => {
     renderTimeline([
-      message(1, { from: HUMAN.id, to: [], routingState: "needs_routing" }),
+      message(1, { from: HUMAN.id, to: [], routingState: "needs_human" }),
       fromImpl(2),
     ]);
-    expect(within(row(1)).getByText(NEEDS_ROUTING_TEXT)).not.toBeNull();
-    expect(NEEDS_ROUTING_TEXT).toBe("Nobody was named. No agent got this message.");
-    expect(within(row(2)).queryByText(NEEDS_ROUTING_TEXT)).toBeNull();
+    expect(within(row(1)).getByText(NEEDS_ROUTING_HUMAN_TEXT)).not.toBeNull();
+    expect(within(row(2)).queryByText(NEEDS_ROUTING_HUMAN_TEXT)).toBeNull();
   });
 
   test("each member in failedFor shows not delivered, with its name", () => {
@@ -539,7 +539,13 @@ describe("older pages of the core (design 8.4, PR #135)", () => {
     const onLoadOlder = vi.fn(() => answer.promise);
     const list = range(201, 210).map((item) => fromImpl(item.seq));
     const view = render(
-      <Timeline messages={list} members={MEMBERS} hasOlder={true} onLoadOlder={onLoadOlder} />,
+      <Timeline
+        {...M2_PROPS}
+        messages={list}
+        members={MEMBERS}
+        hasOlder={true}
+        onLoadOlder={onLoadOlder}
+      />,
     );
     const button = screen.getByRole("button", { name: "Load older messages" });
     fireEvent.click(button);
@@ -552,6 +558,7 @@ describe("older pages of the core (design 8.4, PR #135)", () => {
     const older = range(1, 200).map((item) => fromImpl(item.seq));
     view.rerender(
       <Timeline
+        {...M2_PROPS}
         messages={[...older, ...list]}
         members={MEMBERS}
         hasOlder={false}
@@ -570,7 +577,13 @@ describe("older pages of the core (design 8.4, PR #135)", () => {
     );
     const list = range(201, 210).map((item) => fromImpl(item.seq));
     render(
-      <Timeline messages={list} members={MEMBERS} hasOlder={true} onLoadOlder={onLoadOlder} />,
+      <Timeline
+        {...M2_PROPS}
+        messages={list}
+        members={MEMBERS}
+        hasOlder={true}
+        onLoadOlder={onLoadOlder}
+      />,
     );
     layout.scrollTo(300);
     expect(onLoadOlder).not.toHaveBeenCalled();
@@ -590,6 +603,7 @@ describe("older pages of the core (design 8.4, PR #135)", () => {
   test("a failed load shows its message near the control", async () => {
     render(
       <Timeline
+        {...M2_PROPS}
         messages={[fromImpl(5)]}
         members={MEMBERS}
         hasOlder={true}
@@ -606,7 +620,7 @@ describe("older pages of the core (design 8.4, PR #135)", () => {
   });
 
   test("with no older messages, or no onLoadOlder, there is no control", () => {
-    render(<Timeline messages={[fromImpl(1)]} members={MEMBERS} hasOlder={false} />);
+    render(<Timeline {...M2_PROPS} messages={[fromImpl(1)]} members={MEMBERS} hasOlder={false} />);
     expect(screen.queryByRole("button", { name: /older/ })).toBeNull();
   });
 
