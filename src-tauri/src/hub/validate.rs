@@ -254,8 +254,10 @@ pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
 /// - The agent is the moderator only when the room has no active moderator
 ///   (decision 5: a change of the moderator is M3).
 /// - The agent has a worktree only when the room has a repository path.
-///   That the path is a git repository is a check of the worktree step of
-///   the start (`WorktreeError::NotARepo`): the hub runs no git.
+///   That the path is the top-level folder of a git repository is a check
+///   of the command `add_member` (`inspect`, before the hub) and of the
+///   worktree step of the start (`WorktreeError::NotARepo`): the hub runs
+///   no git.
 /// - `LastMessages` has a count of 1 to [`MAX_CATCH_UP_COUNT`].
 ///   `ModeratorSummary` needs an active moderator that is not the new agent.
 ///
