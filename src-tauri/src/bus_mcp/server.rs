@@ -926,12 +926,20 @@ impl ServerHandler for BusHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        member_of(&context)?;
+        // The tools of the member: the moderator gets more
+        // (`docs/design-m2.md`, section 8).
+        let member = member_of(&context)?;
         Ok(ListToolsResult::with_all_items(
-            tools::tool_specs().into_iter().map(rmcp_tool).collect(),
+            tools::tool_specs_of(&self.core.store, &member)
+                .await
+                .into_iter()
+                .map(rmcp_tool)
+                .collect(),
         ))
     }
 
+    /// Only for the check of the `Mcp-Param-*` headers of `rmcp`: it gives
+    /// each tool. A call of a moderator tool checks the member itself.
     fn get_tool(&self, name: &str) -> Option<Tool> {
         tools::tool_specs()
             .into_iter()
@@ -2609,6 +2617,216 @@ mod tests {
             let _ = done.send(());
         });
         wait.await.unwrap();
+    }
+
+    /// A link of the hub that does nothing: the test has no supervisor.
+    struct NoSupervisor;
+
+    impl crate::hub::SupervisorLink for NoSupervisor {
+        fn member_added(&self, _member: MemberId) {}
+        fn wake(&self, _member: MemberId) {}
+        fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+    }
+
+    /// Calls a tool, checks that it answers in less than `ANSWER_LIMIT`, and
+    /// returns its result.
+    async fn timed_call(
+        client: &RunningService<RoleClient, ()>,
+        name: &'static str,
+        args: Value,
+    ) -> CallToolResult {
+        let start = Instant::now();
+        let result = call_tool(client, name, args).await;
+        let waited = start.elapsed();
+        assert!(waited < tools::ANSWER_LIMIT, "{name}: {waited:?}");
+        result
+    }
+
+    /// The tool names of `tools/list` for a client.
+    async fn listed_names(client: &RunningService<RoleClient, ()>) -> Vec<String> {
+        client
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    /// The moderator tools over HTTP, with the real hub (`docs/design-m2.md`,
+    /// section 8): the tool lists, the results of `route`, `dismiss` and
+    /// `close_room`, `NotModerator`, `AlreadyDecided`, `send` to `all`, and no
+    /// token in a log line.
+    #[tokio::test]
+    async fn the_moderator_tools_work_over_http_with_the_real_hub() {
+        let capture = capture_trace();
+        let fixture = Fixture::with_moderator().await;
+        let lead = fixture.moderator.clone().unwrap();
+        let (lead_ref, impl_ref) = (
+            fixture.member_ref(&lead),
+            fixture.member_ref(&fixture.implementer),
+        );
+        let (implementer, reviewer, room) = (
+            fixture.implementer.clone(),
+            fixture.reviewer.clone(),
+            fixture.room.id.clone(),
+        );
+        let store = fixture.store.clone();
+        let (hub, hub_task) = crate::hub::spawn_hub(
+            fixture.writer,
+            store.clone(),
+            Arc::new(NoSupervisor),
+            Arc::new(crate::events::RecordingSink::new()),
+        );
+        // Two messages with no recipient: rule 4 gives each one to the
+        // moderator, `needs_routing`.
+        let mut undecided = Vec::new();
+        for (from, body) in [
+            (&implementer, "who reviews this?"),
+            (&reviewer, "a duplicate"),
+        ] {
+            let draft = MessageDraft {
+                to: Vec::new(),
+                body: body.into(),
+                kind: Some(crate::model::MessageKind::Question),
+                reply_to: None,
+            };
+            let receipt = hub
+                .post(PostOrigin::Member(from.id.clone()), draft)
+                .await
+                .unwrap();
+            assert_eq!(receipt.delivered_to, ["lead"]);
+            undecided.push(receipt.seq);
+        }
+        let (asked, duplicate) = (undecided[0], undecided[1]);
+        let bus = BusServer::start(hub.clone(), store.clone()).await.unwrap();
+        let lead_url = bus.issue(&lead_ref).unwrap();
+        let impl_url = bus.issue(&impl_ref).unwrap();
+        let tokens = [token_of(&lead_url), token_of(&impl_url)];
+        let (proposal_tx, proposal_rx) = oneshot::channel();
+        on_client_thread(move || async move {
+            let moderator = connect(&lead_url).await;
+            let agent = connect(&impl_url).await;
+            assert_eq!(listed_names(&moderator).await, tools::MODERATOR_TOOL_NAMES);
+            assert_eq!(listed_names(&agent).await, tools::TOOL_NAMES);
+
+            // Another agent gets `NotModerator`, also with a valid seq.
+            for (tool, args) in [
+                ("route", json!({"seq": asked, "to": ["reviewer"]})),
+                ("dismiss", json!({"seq": asked, "reason": "no"})),
+                ("close_room", json!({"summary": "done"})),
+            ] {
+                let refused = timed_call(&agent, tool, args).await;
+                assert_eq!(refused.is_error, Some(true), "{tool}");
+                assert_eq!(text(&refused), HubError::NotModerator.to_string(), "{tool}");
+            }
+
+            let routed = timed_call(
+                &moderator,
+                "route",
+                json!({"seq": asked, "to": ["reviewer"], "note": "you own correctness"}),
+            )
+            .await;
+            assert_eq!(routed.is_error, Some(false), "{}", text(&routed));
+            assert_eq!(
+                routed.structured_content,
+                Some(json!({"seq": asked, "delivered_to": ["reviewer"], "to_human": false}))
+            );
+            // The first decision wins.
+            let again =
+                timed_call(&moderator, "route", json!({"seq": asked, "to": ["human"]})).await;
+            assert_eq!(again.is_error, Some(true));
+            assert_eq!(
+                text(&again),
+                HubError::AlreadyDecided {
+                    seq: asked,
+                    by: "lead".into()
+                }
+                .to_string()
+            );
+
+            let dismissed = timed_call(
+                &moderator,
+                "dismiss",
+                json!({"seq": duplicate, "reason": "the same question as before"}),
+            )
+            .await;
+            assert_eq!(dismissed.is_error, Some(false), "{}", text(&dismissed));
+            assert_eq!(
+                dismissed.structured_content,
+                Some(json!({"seq": duplicate}))
+            );
+
+            // The moderator can send to `all` (rule 3).
+            let sent = timed_call(
+                &moderator,
+                "send",
+                json!({"to": ["all"], "body": "the plan is ready"}),
+            )
+            .await;
+            assert_eq!(sent.is_error, Some(false), "{}", text(&sent));
+            let content = sent.structured_content.unwrap();
+            let mut names: Vec<&str> = content["delivered_to"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["impl", "reviewer"]);
+            // Another agent cannot.
+            let refused = timed_call(&agent, "send", json!({"to": ["all"], "body": "x"})).await;
+            assert_eq!(text(&refused), HubError::AllNotAllowed.to_string());
+
+            let proposed = timed_call(
+                &moderator,
+                "close_room",
+                json!({"summary": "The fix is merged."}),
+            )
+            .await;
+            assert_eq!(proposed.is_error, Some(false), "{}", text(&proposed));
+            let seq = proposed.structured_content.unwrap()["seq"]
+                .as_i64()
+                .unwrap();
+            let open = timed_call(&moderator, "close_room", json!({"summary": "again"})).await;
+            assert_eq!(text(&open), HubError::CloseProposalOpen(seq).to_string());
+
+            // The unknown-tool text names the tools of the member.
+            let unknown = timed_call(&agent, "request_compact", json!({})).await;
+            assert_eq!(
+                text(&unknown),
+                "unknown tool \"request_compact\"; the tools are: send, members, read_log"
+            );
+            moderator.cancel().await.unwrap();
+            agent.cancel().await.unwrap();
+            proposal_tx.send(seq).unwrap();
+        })
+        .await;
+        let proposal = proposal_rx.await.unwrap();
+        let message = store
+            .messages(&room, Some(proposal - 1), 1, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(message.seq, proposal);
+        assert_eq!(message.from, lead.id);
+        assert_eq!(message.body, "The fix is merged.");
+        assert_eq!(message.kind, crate::model::MessageKind::Result);
+
+        bus.stop().await;
+        drop(bus);
+        drop(hub);
+        hub_task.await.unwrap();
+        let text = capture.logs.text();
+        assert!(text.contains("bus tool call"), "no tool line in:\n{text}");
+        for token in &tokens {
+            assert!(!text.contains(token.as_str()), "a token in:\n{text}");
+            assert!(
+                !text.contains(&token[..16]),
+                "a part of a token in:\n{text}"
+            );
+        }
+        assert!(!text.contains("/mcp/"), "a token path in:\n{text}");
     }
 
     #[tokio::test]

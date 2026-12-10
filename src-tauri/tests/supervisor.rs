@@ -3890,21 +3890,44 @@ async fn a_prompt_during_a_turn_of_the_cli_returns_its_input_with_no_restart() {
     h.finish().await;
 }
 
-/// M2 wave 0 (issue #213): the manager answers `ListModels` with
-/// `NotImplemented` until issue #223 builds it.
+/// The model list through the manager and the command (issue #223,
+/// `docs/design-m2.md`, section 6.6). `supervisor/models.rs` has the tests of
+/// the cache, of the shared task and of the limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn list_models_answers_not_implemented_in_wave_0() {
+async fn list_models_gives_the_models_of_the_provider_through_the_manager() {
+    use ai_chatrooms::error::ErrorKind;
+    use ai_chatrooms::supervisor::SupervisorError;
     let h = Harness::start(Config::default()).await;
-    let answer = h
+    let models = ai_chatrooms::commands::list_models_with(&h.core, ProviderId::from(FAKE), false)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, [ai_chatrooms::drivers::fake::FAKE_MODEL]);
+    assert!(models[0].is_default);
+    // A second call in 10 minutes starts no driver.
+    let again = h
         .supervisor
-        .list_models(ai_chatrooms::model::ProviderId::from("test"), false)
-        .await;
-    assert!(
-        matches!(
-            answer,
-            Err(ai_chatrooms::supervisor::SupervisorError::NotImplemented)
-        ),
-        "{answer:?}"
+        .list_models(ProviderId::from(FAKE), false)
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        h.fake.calls(&MemberId::from("models:fake")),
+        [FakeCall::ListModels, FakeCall::Shutdown]
     );
+    // A failed provider gives its text, and the command gives `unavailable`.
+    assert_eq!(
+        h.supervisor
+            .list_models(ProviderId::from("nobody"), false)
+            .await,
+        Err(SupervisorError::Provider(
+            "unknown provider nobody".to_owned()
+        ))
+    );
+    let error = ai_chatrooms::commands::list_models_with(&h.core, ProviderId::from("nobody"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    assert_eq!(error.message, "unknown provider nobody");
     h.finish().await;
 }
