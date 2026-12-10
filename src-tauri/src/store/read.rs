@@ -357,6 +357,32 @@ impl Store {
         rows.iter().map(rows::room_event_from_row).collect()
     }
 
+    /// The last `limit` room events with `id < before_id`, in order (the page
+    /// before an event that the UI has; `docs/design-m2.md`, section 11.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`super::StoreError`].
+    pub async fn room_events_before(
+        &self,
+        room: &RoomId,
+        before_id: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<RoomEvent>> {
+        let rows = sqlx::query(concat!(
+            "SELECT * FROM (SELECT ",
+            room_event_columns!(),
+            " FROM room_events WHERE room_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3)",
+            " ORDER BY id"
+        ))
+        .bind(room.as_str())
+        .bind(before_id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(rows::room_event_from_row).collect()
+    }
+
     /// Each message in `needs_routing` of each room, with its time of
     /// creation, in the order of the rooms and `seq`: the escalation timer
     /// reads it at startup. It reads the index `messages_undecided`. A
@@ -1567,6 +1593,35 @@ mod tests {
         assert_eq!(after, written[4..6].to_vec());
         let end = written.last().map(|event| event.id);
         assert_eq!(store.room_events(&alpha.id, end, 10).await.unwrap(), vec![]);
+        // The page before an event: the last `limit` events before it, in
+        // order, of this room only.
+        let before = store
+            .room_events_before(&alpha.id, written[5].id, 2)
+            .await
+            .unwrap();
+        assert_eq!(before, written[3..5].to_vec());
+        let start = store
+            .room_events_before(&alpha.id, written[2].id, 10)
+            .await
+            .unwrap();
+        assert_eq!(start, written[..2].to_vec());
+        assert_eq!(
+            store
+                .room_events_before(&alpha.id, written[0].id, 10)
+                .await
+                .unwrap(),
+            vec![]
+        );
+        // Pages before the first event of a page join it with no gap.
+        let mut paged = store.room_events(&alpha.id, None, 4).await.unwrap();
+        while let Some(first) = paged.first().map(|event| event.id) {
+            let page = store.room_events_before(&alpha.id, first, 4).await.unwrap();
+            if page.is_empty() {
+                break;
+            }
+            paged.splice(0..0, page);
+        }
+        assert_eq!(paged, written);
         assert_eq!(
             store.room_events(&beta.id, None, 100).await.unwrap().len(),
             14

@@ -13,7 +13,7 @@ import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
-import type { RoomCache } from "../../state/reducer";
+import { eventsMissing, type RoomCache } from "../../state/reducer";
 import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
@@ -162,7 +162,8 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // above 1 means that older messages exist.
   const paging: TimelinePaging = {
     onLoadOlder: props.onLoadOlder,
-    hasOlder: (room.messages[0]?.seq ?? 1) > 1,
+    // Older messages, or room events of the cached messages (docs/design-m2.md, 11.3).
+    hasOlder: (room.messages[0]?.seq ?? 1) > 1 || eventsMissing(room),
   };
   const send = useCallback(
     async (draft: MessageDraft) => {

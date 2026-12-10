@@ -1,9 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { CoreError } from "../../core/errors";
 import type { RoomCache } from "../../state/reducer";
-import { HUMAN, member, messages, provider, summary } from "../../state/testing";
+import { HUMAN, member, messages, provider, ROOM_ID, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { FULL_AUTO_NAME, UNKNOWN_PRESET_NAME } from "../members/PresetWarningBadge";
 import { CLOSE_CONFIRM_TEXT } from "./RoomControls";
@@ -41,6 +42,7 @@ function cache(change: Partial<RoomCache> = {}): RoomCache {
     activity: { impl: { turnId: "t", text: "Working", tool: null } },
     stale: false,
     events: [],
+    eventsFromStart: true,
     ...change,
   };
 }
@@ -84,6 +86,32 @@ describe("the props of the parts", () => {
     cleanup();
     renderRoom({ room: cache({ messages: [] }) });
     expect(seen.timeline?.hasOlder).toBe(false);
+  });
+
+  test("hasOlder also when the first message is #1 and room events of it are missing (#260)", async () => {
+    const event = (id: number, atSeq: number): RoomEventView => ({
+      id,
+      roomId: ROOM_ID,
+      atSeq,
+      kind: { type: "resumed" },
+      createdAt: id,
+    });
+    const props = renderRoom({
+      room: cache({ messages: messages(1, 3), events: [event(7, 1)], eventsFromStart: false }),
+    });
+    expect(seen.timeline?.hasOlder).toBe(true);
+    await seen.timeline?.onLoadOlder?.();
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
+    cleanup();
+    // The cache starts at the first room event of the room.
+    renderRoom({
+      room: cache({ messages: messages(1, 3), events: [event(7, 1)], eventsFromStart: true }),
+    });
+    expect(seen.timeline?.hasOlder).toBe(false);
+    cleanup();
+    // No message: each room event shows, so one with `atSeq` 0 can be missing.
+    renderRoom({ room: cache({ messages: [], events: [event(7, 0)], eventsFromStart: false }) });
+    expect(seen.timeline?.hasOlder).toBe(true);
   });
 
   test("Timeline gets the messages and the members by ID", () => {

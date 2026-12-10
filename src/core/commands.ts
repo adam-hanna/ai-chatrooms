@@ -174,15 +174,17 @@ export function answerClose(roomId: RoomId, accept: boolean): Promise<RoomSummar
 }
 
 /**
- * Returns the room events with `id > afterId`, in order. With `afterId: null`,
- * the last `limit` events. The core returns at most 200 events.
+ * Returns the room events with `id > afterId`, in order. With `beforeId`, the
+ * last `limit` events with `id < beforeId` (an older page). With neither, the
+ * last `limit` events. Not both. The core returns at most 200 events.
  */
 export function readRoomEvents(
   roomId: RoomId,
   afterId: number | null,
+  beforeId: number | null,
   limit: number | null,
 ): Promise<RoomEventView[]> {
-  return call<RoomEventView[]>(COMMANDS.readRoomEvents, { roomId, afterId, limit });
+  return call<RoomEventView[]>(COMMANDS.readRoomEvents, { roomId, afterId, beforeId, limit });
 }
 
 /** Returns each room template. */
