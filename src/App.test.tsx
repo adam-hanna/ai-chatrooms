@@ -172,7 +172,8 @@ describe("no room", () => {
     const core = await startApp([]);
     await settled(() => expect(seen.wizard).not.toBeNull());
     expect(seen.wizard?.providers.map((item) => item.id)).toEqual(["a", "b"]);
-    expect(core.answered.listTemplates).toEqual([[]]);
+    // One read at start (for the members panel), one when the wizard opens.
+    expect(core.answered.listTemplates).toEqual([[], []]);
     expect(seen.wizard?.templates).toEqual([]);
     expect(screen.getByRole("navigation", { name: "Rooms" }).textContent).toContain(
       "No rooms yet.",
@@ -310,7 +311,8 @@ describe("several rooms", () => {
     await settle(() => fireEvent.click(nav.getByRole("button", { name: "Templates" })));
     expect(screen.getByTestId("wizard-double")).toBeTruthy();
     expect(wizardStart()).toBe("templates");
-    expect(core.answered.listTemplates).toHaveLength(1);
+    // One read at start, one when the wizard opens.
+    expect(core.answered.listTemplates).toHaveLength(2);
     // No row is current while the wizard shows.
     expect(
       nav.getByRole("button", { name: /^Review loop/ }).getAttribute("aria-current"),
@@ -477,6 +479,7 @@ describe("with the Tauri IPC", () => {
           case COMMANDS.readMessages:
             return messages(1, 1);
           case COMMANDS.readRoomEvents:
+          case COMMANDS.listTemplates:
             return [];
           default:
             return undefined;
@@ -496,7 +499,11 @@ describe("with the Tauri IPC", () => {
           void emit(EVENTS.coreReady, INFO);
           return new Promise<never>(() => undefined);
         }
-        return cmd === COMMANDS.listRooms || cmd === COMMANDS.listProviders ? [] : undefined;
+        return cmd === COMMANDS.listRooms ||
+          cmd === COMMANDS.listProviders ||
+          cmd === COMMANDS.listTemplates
+          ? []
+          : undefined;
       },
       { shouldMockEvents: true },
     );

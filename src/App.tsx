@@ -23,6 +23,10 @@ export function App(props: { api?: CoreApi }): JSX.Element {
     [actions, roomId],
   );
   const rooms = useMemo(() => Object.values(state.rooms), [state.rooms]);
+  const templateNames = useMemo(
+    () => state.templates.map((template) => template.name),
+    [state.templates],
+  );
   const createRoom = useCallback(
     async (spec: NewRoom) => {
       await actions.createRoom(spec);
@@ -150,6 +154,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         onRetry={actions.retryMember}
         onReload={actions.reload}
         calls={calls}
+        templateNames={templateNames}
       />
     );
   }

@@ -1,0 +1,165 @@
+// Add agent (PRD F2, PRD 11.4; docs/design-m2.md, sections 5.7, 10 and 11.4):
+// the agent form with its catch-up part.
+
+import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import type { CatchUp } from "../../bindings/CatchUp";
+import type { MemberView } from "../../bindings/MemberView";
+import type { ModelOption } from "../../bindings/ModelOption";
+import type { NewAgent } from "../../bindings/NewAgent";
+import type { NewMember } from "../../bindings/NewMember";
+import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RoomSummary } from "../../bindings/RoomSummary";
+import { errorText } from "../../core/coreText";
+import { toCoreError } from "../../core/errors";
+import { isRemoved } from "../../state/members";
+import { AgentForm, CATCH_UP_DEFAULT, catchUpError } from "../agentForm/AgentForm";
+import { agentErrors, hasErrors } from "../agentForm/validate";
+import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
+import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
+
+export type AddAgentProps = {
+  room: RoomSummary;
+  /** Each member of the room, also the human and a removed member. */
+  members: readonly MemberView[];
+  providers: ProviderStatus[];
+  repo: RepoInfo | null;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  /** Adds the member. Rejects with a `CoreError`. */
+  onAddAgent: (member: NewMember) => Promise<void>;
+  /** Closes the form: after an add, and for Cancel. */
+  onClose: () => void;
+};
+
+/**
+ * The names that a new agent cannot have: each member of the room, also the
+ * human and a removed member. The core keeps the name of a removed member
+ * (`UNIQUE (room_id, name)`, decision 11).
+ */
+export function takenNames(members: readonly MemberView[]): string[] {
+  return members.map((member) => member.name);
+}
+
+/** The count of active agents of the room. */
+function activeAgents(members: readonly MemberView[]): number {
+  return members.filter((member) => member.kind === "agent" && !isRemoved(member)).length;
+}
+
+/** The agent as the core gets it: the text fields trimmed, no empty model. */
+function trimmed(agent: NewAgent): NewAgent {
+  const model = agent.model?.trim() ?? "";
+  return {
+    ...agent,
+    name: agent.name.trim(),
+    role: agent.role.trim(),
+    prompt: agent.prompt.trim(),
+    model: model.length === 0 ? null : model,
+  };
+}
+
+/** The catch-up as the core gets it: a count only for `last_messages`. */
+function catchUpOf(catchUp: CatchUp): CatchUp {
+  return catchUp.kind === "last_messages" ? catchUp : { kind: catchUp.kind, count: 0 };
+}
+
+export function AddAgent(props: AddAgentProps): JSX.Element {
+  const { room, members, providers, repo } = props;
+  const id = useId();
+  const [agent, setAgent] = useState<NewAgent>(() =>
+    emptyAgent(providers.find((status) => status.usable)?.id ?? ""),
+  );
+  const [catchUp, setCatchUp] = useState<CatchUp>({
+    kind: "last_messages",
+    count: CATCH_UP_DEFAULT,
+  });
+  const [showErrors, setShowErrors] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    heading.current?.focus();
+  }, []);
+
+  const taken = takenNames(members);
+  const errors = agentErrors(agent, providers, repo, taken);
+  const catchUpProblem = catchUpError(catchUp, room.hasModerator);
+  const full = activeAgents(members) >= MAX_AGENTS;
+  const blocked = hasErrors(errors) || catchUpProblem !== null || full;
+
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    setShowErrors(true);
+    setFailure(null);
+    if (blocked) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await props.onAddAgent({ agent: trimmed(agent), catchUp: catchUpOf(catchUp) });
+      props.onClose();
+    } catch (reason: unknown) {
+      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="members-add" aria-labelledby={`${id}-title`}>
+      <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
+        Add agent
+      </h2>
+      <form
+        noValidate
+        onSubmit={(event) => void submit(event)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && !busy) {
+            event.preventDefault();
+            props.onClose();
+          }
+        }}
+      >
+        <fieldset className="members-plain" disabled={busy}>
+          <AgentForm
+            value={agent}
+            providers={providers}
+            repo={repo}
+            roomHasModerator={room.hasModerator}
+            listModels={props.listModels}
+            catchUp={{ value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp }}
+            onChange={setAgent}
+            takenNames={taken}
+            showErrors={showErrors}
+          />
+          {full && (
+            <p className="field-error">
+              A room has at most {MAX_AGENTS} agents. Remove an agent before you add one.
+            </p>
+          )}
+          {showErrors && blocked && (
+            <p className="field-error" role="alert">
+              Correct the fields above, then click Add agent again.
+            </p>
+          )}
+          <div className="members-add-actions">
+            <button type="submit" className="primary" aria-disabled={blocked && showErrors}>
+              {busy ? "Adding…" : "Add agent"}
+            </button>
+            <button type="button" onClick={props.onClose}>
+              Cancel
+            </button>
+          </div>
+        </fieldset>
+      </form>
+      {failure !== null && (
+        <p className="field-error" role="alert">
+          The agent was not added:{" "}
+          <span className="members-untrusted" dir="auto">
+            {failure}
+          </span>
+        </p>
+      )}
+    </section>
+  );
+}

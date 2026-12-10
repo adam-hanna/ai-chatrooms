@@ -73,7 +73,12 @@ describe("start", () => {
     await settle(() => core.listen());
     await waitForCall(core, "listRooms");
     expect(core.log.slice(0, 2)).toEqual(["listen", "listening"]);
-    expect([...core.log.slice(2)].sort()).toEqual(["appInfo", "listProviders", "listRooms"]);
+    expect([...core.log.slice(2)].sort()).toEqual([
+      "appInfo",
+      "listProviders",
+      "listRooms",
+      "listTemplates",
+    ]);
     expect(core.calls("listProviders")).toEqual([[false]]);
 
     await settle(() => core.resolve("appInfo", INFO));

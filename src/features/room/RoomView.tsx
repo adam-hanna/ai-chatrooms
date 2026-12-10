@@ -59,6 +59,8 @@ export type MembersRoomProps = {
   onRemove: (memberId: string) => Promise<void>;
   onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
   onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
+  /** The names of the templates that exist: Save as template asks before it replaces one. */
+  templateNames: readonly string[];
 };
 
 /**
@@ -101,7 +103,11 @@ export type RoomViewProps = {
   /** Does each failed read again. */
   onReload: () => Promise<void>;
   calls: RoomCalls;
+  /** The names of the templates that exist (`list_templates`). None when it is not given. */
+  templateNames?: readonly string[];
 };
+
+const NO_NAMES: readonly string[] = [];
 
 /**
  * One room (PRD 11): the timeline in the centre with the composer below it,
@@ -186,6 +192,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     onRemove: calls.removeMember,
     onDeleteWorktree: calls.deleteWorktree,
     onSaveTemplate: calls.saveTemplate,
+    templateNames: props.templateNames ?? NO_NAMES,
   };
   const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
   // A closed room has no settings: `update_room` needs `running` or `paused`.
