@@ -926,7 +926,10 @@ async fn parallel_calls_in_one_repository_run_one_worktree_step_at_a_time() {
         assert!(f.branches(&repo).contains(&plan.branch));
     }
     let overlaps = std::fs::read_to_string(bin.join("git.overlap")).unwrap_or_default();
-    assert!(overlaps.is_empty(), "worktree runs at the same time:\n{overlaps}");
+    assert!(
+        overlaps.is_empty(),
+        "worktree runs at the same time:\n{overlaps}"
+    );
     f.assert_each_run_ended().await;
 }
 
