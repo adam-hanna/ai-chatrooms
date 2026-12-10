@@ -124,10 +124,10 @@ impl ModelLists {
                 );
             }
             Err(error) => {
-                // The text can hold a part of the output of the CLI: debug
-                // level only.
-                tracing::warn!(provider = %done.provider, "the model list failed");
-                tracing::debug!(provider = %done.provider, %error, "the model list failed");
+                // The texts of the provider and driver errors are fixed
+                // texts and shape errors, not CLI output. The command logs
+                // the same text (`commands/support.rs`).
+                tracing::warn!(provider = %done.provider, %error, "the model list failed");
                 self.cache.remove(&done.provider);
             }
         }

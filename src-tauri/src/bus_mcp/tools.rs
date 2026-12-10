@@ -193,8 +193,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
 
 /// The tools of the member of a token, for `tools/list`. It reads the member
 /// row at each call: the active moderator gets each tool, each other member
-/// the tools of [`TOOL_NAMES`]. When the read fails, the member gets the
-/// tools of [`TOOL_NAMES`]: each moderator tool checks the row again.
+/// the tools of [`TOOL_NAMES`]. When the read fails or is late, the member
+/// gets each tool: a CLI reads the list only when it connects, so a short
+/// list would take the moderator tools from a moderator for its whole
+/// session. The list grants nothing: each moderator tool checks the row
+/// again at the call.
 pub async fn tool_specs_of(store: &Store, member: &MemberRef) -> Vec<ToolSpec> {
     let names = tool_names_of(store, member).await;
     tool_specs()
@@ -207,7 +210,14 @@ pub async fn tool_specs_of(store: &Store, member: &MemberRef) -> Vec<ToolSpec> {
 async fn tool_names_of(store: &Store, member: &MemberRef) -> &'static [&'static str] {
     match read(store.members(&member.room)).await {
         Ok(roster) if is_active_moderator(&roster, member) => &MODERATOR_TOOL_NAMES,
-        Ok(_) | Err(_) => &TOOL_NAMES,
+        Ok(_) => &TOOL_NAMES,
+        Err(_) => {
+            tracing::warn!(
+                member = %member.member,
+                "cannot read the member row for the tool list; it lists each tool"
+            );
+            &MODERATOR_TOOL_NAMES
+        }
     }
 }
 
@@ -1620,11 +1630,54 @@ mod tests {
             names(tool_specs_of(&fixture.store, &foreign).await),
             TOOL_NAMES
         );
-        // A failed read gives the tools of each agent.
-        fixture.store.close().await;
+        // A removed moderator gets the tools of each agent.
+        let mut removed = Fixture::with_moderator().await;
+        let lead = removed.moderator.clone().unwrap();
+        removed
+            .writer
+            .remove_member(&lead.id, 1_700_000_001_000)
+            .await
+            .unwrap();
         assert_eq!(
-            names(tool_specs_of(&fixture.store, &moderator).await),
+            names(tool_specs_of(&removed.store, &removed.member_ref(&lead)).await),
             TOOL_NAMES
+        );
+    }
+
+    /// A failed read lists each tool, so that a moderator keeps its tools
+    /// for its session (review of PR #246, P2-1). A call of a moderator tool
+    /// still reads the row, and fails.
+    #[tokio::test]
+    async fn a_failed_read_lists_each_tool_and_a_moderator_tool_still_checks_the_row() {
+        let capture = crate::logging::capture(tracing::Level::WARN);
+        let fixture = Fixture::with_moderator().await;
+        let (hub, rx) = hub();
+        let seen = answer_moderation(rx, |_| Ok(receipt(1, &[])));
+        fixture.store.close().await;
+        let names = |specs: Vec<ToolSpec>| specs.iter().map(|spec| spec.name).collect::<Vec<_>>();
+        for member in [fixture.moderator.as_ref().unwrap(), &fixture.implementer] {
+            let caller = fixture.member_ref(member);
+            assert_eq!(
+                names(tool_specs_of(&fixture.store, &caller).await),
+                MODERATOR_TOOL_NAMES
+            );
+        }
+        let caller = fixture.member_ref(&fixture.implementer);
+        let error = call(
+            &hub,
+            &fixture.store,
+            &caller,
+            ROUTE,
+            json!({"seq": 1, "to": ["reviewer"]}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, READ_FAILED_TEXT);
+        assert!(seen.lock().unwrap().is_empty(), "no call reached the hub");
+        let text = capture.text();
+        assert!(
+            text.contains("cannot read the member row for the tool list"),
+            "{text}"
         );
     }
 
