@@ -1156,7 +1156,7 @@ fn the_handler_build_rs_and_commands_ts_have_the_same_commands() {
 }
 
 /// M2 wave 0 (issue #213): each new command calls its body, and the body
-/// gives the answer of its stub. A stub of the hub or the store rejects with
+/// gives the answer of its stub, or of its built step (#215, #219). A stub of the hub or the store rejects with
 /// `internal`. Each later M2 issue changes the case of its command here.
 #[test]
 fn each_m2_command_gives_the_answer_of_wave_0() {
@@ -1210,27 +1210,39 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
             "mark_room_read",
             commands::mark_room_read_with(core, room(), 1).await,
         );
+        // #219 builds the moderator flow. Message 1 of the room is
+        // addressed, and the room has no close proposal.
         let decision = DecisionDraft::Dismiss {
             reason: "done".into(),
         };
-        not_built(
-            "decide_message",
-            commands::decide_message_with(core, room(), 1, decision)
-                .await
-                .map(drop),
-        );
-        not_built(
-            "continue_message",
-            commands::continue_message_with(core, room(), 1)
-                .await
-                .map(drop),
-        );
-        not_built(
-            "answer_close",
-            commands::answer_close_with(core, room(), true)
-                .await
-                .map(drop),
-        );
+        let refused = [
+            (
+                "decide_message",
+                commands::decide_message_with(core, room(), 1, decision)
+                    .await
+                    .map(drop),
+                "needs no routing now",
+            ),
+            (
+                "continue_message",
+                commands::continue_message_with(core, room(), 1)
+                    .await
+                    .map(drop),
+                "not capped",
+            ),
+            (
+                "answer_close",
+                commands::answer_close_with(core, room(), true)
+                    .await
+                    .map(drop),
+                "no open close proposal",
+            ),
+        ];
+        for (name, answer, text) in refused {
+            let error = answer.expect_err(name);
+            assert_eq!(error.kind, ErrorKind::Invalid, "{name}: {error:?}");
+            assert!(error.message.contains(text), "{name}: {error:?}");
+        }
         // #215 builds the store: the room has no room events yet.
         assert_eq!(
             commands::read_room_events_with(core, room(), None, None)

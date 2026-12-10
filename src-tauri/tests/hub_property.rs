@@ -1672,9 +1672,22 @@ impl Runner {
                 panic!("{}: the hub refused a valid send: {error:?}", self.step)
             });
         self.check_receipt(&receipt, &expected);
+        // The reply decision (`docs/design-m2.md`, section 5.3): a reply of
+        // the human to a message of rule 5 answers it. The room has no
+        // moderator, so no other sender decides.
+        let answered = reply_to.filter(|reply_to| {
+            from == Who::Human && self.model.message(*reply_to).routing == RoutingState::NeedsHuman
+        });
         let seq = self.model.commit(expected);
-        self.check_send_effects(seq);
+        if let Some(answered) = answered {
+            self.model.messages[usize::try_from(answered - 1).unwrap()].routing =
+                RoutingState::Answered;
+        }
+        self.check_send_effects(seq, answered);
         self.check_message(seq).await;
+        if let Some(answered) = answered {
+            self.check_message(answered).await;
+        }
         self.check_rows(&[], &[seq]).await;
     }
 
@@ -1720,13 +1733,24 @@ impl Runner {
 
     /// A send emits its message, the pending count of each recipient, and
     /// wakes each recipient one time (design 4.1, step 5).
-    fn check_send_effects(&self, seq: Seq) {
+    /// `answered`: the message that the send answered, which the hub emits
+    /// again after the new message.
+    fn check_send_effects(&self, seq: Seq, answered: Option<Seq>) {
         self.check_no_problems();
         let effects = self.take_effects();
+        let mut appended = vec![(seq, BTreeSet::new())];
+        if let Some(answered) = answered {
+            let failed_for = self
+                .model
+                .failed_for(answered)
+                .into_iter()
+                .map(|agent| self.agents[agent].clone())
+                .collect();
+            appended.push((answered, failed_for));
+        }
         assert_eq!(
-            effects.appended,
-            vec![(seq, BTreeSet::new())],
-            "{}: one MessageAppended for the new message",
+            effects.appended, appended,
+            "{}: one MessageAppended for the new message, then the answered one",
             self.step
         );
         let recipients = &self.model.message(seq).recipients;

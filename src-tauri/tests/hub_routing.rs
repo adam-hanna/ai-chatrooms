@@ -644,7 +644,7 @@ async fn route_delivers_with_routed_by_and_the_first_decision_wins() {
     let decision = h.decision(&room, asked.seq).await.unwrap();
     assert_eq!(decision.action, DecisionAction::Route);
     assert_eq!(decision.decided_by, lead);
-    assert_eq!(decision.to, [reviewer.clone()]);
+    assert_eq!(decision.to, std::slice::from_ref(&reviewer));
     assert_eq!(h.link.take_wakes(), [reviewer]);
     let views = h.appended(asked.seq);
     assert_eq!(views.len(), 1);
@@ -1050,8 +1050,7 @@ async fn seed_capped(h: &mut Harness, room: &RoomId, from: &str, to: &[&str]) ->
         *out.lock().unwrap() = message.seq;
     })
     .await;
-    let seq = *seq.lock().unwrap();
-    seq
+    *seq.lock().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
