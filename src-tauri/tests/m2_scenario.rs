@@ -50,14 +50,16 @@ use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::{
     FakeBus, FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
+use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::EventSink;
+use ai_chatrooms::hub::HubError;
 use ai_chatrooms::model::{
     CatchUp, CatchUpKind, DecisionAction, DeliveryState, Hold, HoldReason, MemberId, MemberState,
     MemberView, MessageDraft, MessageView, NewAgent, NewMember, NewRoom, PauseReason, ProviderId,
     RoomAction, RoomEventKind, RoomId, RoomSettings, RoomState, RoutingState, TurnState,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
-use common::{HttpFakeBus, Sink, WAIT, eventually};
+use common::{HttpFakeBus, Sink, WAIT, eventually, eventually_or};
 use serde_json::json;
 
 const PROVIDER_A: &str = "fake-a";
@@ -334,10 +336,14 @@ impl Harness {
     /// Waits until each agent of the room is `idle` and has nothing pending,
     /// no delivery of the room is `pending` or `in_turn`, and no turn row of
     /// an agent is `running` (the reasons are in `m1_scenario.rs`).
+    /// At the deadline the failure text holds the state, the error, the hold
+    /// and the pending count of each member.
     async fn wait_at_rest(&self, core: &Core, room: &RoomId) {
-        self.eventually(
+        eventually_or(
+            &self.sink,
             "each agent is idle, no delivery is open and no turn runs",
             async || at_rest(core, room).await,
+            async || describe_members(core, room).await,
         )
         .await;
     }
@@ -367,6 +373,23 @@ impl Harness {
             assert_eq!(fake.violations(), Vec::<String>::new());
         }
     }
+}
+
+/// One line for each member of the room: its name, state, error, hold and
+/// pending count. A failed wait prints it.
+async fn describe_members(core: &Core, room: &RoomId) -> String {
+    let snapshot = get_room_with(core, room.clone()).await.unwrap();
+    snapshot
+        .members
+        .iter()
+        .map(|member| {
+            format!(
+                "{}: state {:?}, error {:?}, hold {:?}, pending {}",
+                member.name, member.state, member.error, member.hold, member.pending_deliveries
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 async fn at_rest(core: &Core, room: &RoomId) -> bool {
@@ -664,6 +687,9 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     let h = Harness::new(&root);
     let repo = make_repo(&h.git_env, &root);
     let core = h.start().await;
+    // The core has a git runner: `create_room` and `add_member` need it for
+    // an agent with a worktree.
+    assert!(core.git().is_some());
 
     // -----------------------------------------------------------------
     // Step 1: room A (5 agents, a moderator, worktrees on) and room B
@@ -715,12 +741,13 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     // -----------------------------------------------------------------
     assert_eq!(post(&core, &room_a, &[], UNADDRESSED).await, 1);
     h.eventually("the answer of w1", async || {
-        messages(&core, &room_a).await.len() == 2
+        messages(&core, &room_a).await.len() >= 2
     })
     .await;
     h.wait_at_rest(&core, &room_a).await;
 
     let log = messages(&core, &room_a).await;
+    assert_eq!(log.len(), 2, "the message and the answer of w1 only");
     let routed = &log[0];
     assert_eq!(routed.routing_state, RoutingState::Routed);
     let decision = routed.decision.as_ref().expect("the decision of #1");
@@ -788,7 +815,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     // cap of 4.
     let capped = i64::from(DEPTH_CAP) + 2;
     h.eventually("the loop is capped", async || {
-        messages(&core, &room_b).await.len() == capped as usize
+        messages(&core, &room_b).await.len() >= capped as usize
     })
     .await;
     h.wait_at_rest(&core, &room_b).await;
@@ -834,7 +861,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     // #10 have the depths 1 to 4, and #11 is over the cap.
     let capped_again = capped + i64::from(DEPTH_CAP) + 1;
     h.eventually("the loop is capped again", async || {
-        messages(&core, &room_b).await.len() == capped_again as usize
+        messages(&core, &room_b).await.len() >= capped_again as usize
     })
     .await;
     h.wait_at_rest(&core, &room_b).await;
@@ -855,6 +882,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         &[Item::plain(capped, PING, &ping_body(3))],
     );
     let log = messages(&core, &room_b).await;
+    assert_eq!(log.len(), capped_again as usize, "no message after #11");
     for message in &log[capped as usize..] {
         assert_eq!(
             i64::from(message.depth),
@@ -903,7 +931,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     h.wait_at_rest(&core, &room_b).await;
     let w3_task = post(&core, &room_a, &["w3"], W3_TASK).await;
     h.eventually("the answer of w3", async || {
-        messages(&core, &room_a).await.len() == 6
+        messages(&core, &room_a).await.len() >= 6
     })
     .await;
     h.wait_at_rest(&core, &room_a).await;
@@ -1148,11 +1176,11 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         kind: None,
         reply_to: None,
     };
-    assert!(
-        post_message_with(&core, room_a.clone(), draft)
-            .await
-            .is_err()
-    );
+    let refused = post_message_with(&core, room_a.clone(), draft)
+        .await
+        .expect_err("a closed room refuses the post");
+    assert_eq!(refused.kind, ErrorKind::Invalid);
+    assert_eq!(refused.message, HubError::RoomClosed.to_string());
 
     let reopened = set_room_state_with(&core, room_a.clone(), RoomAction::Reopen)
         .await
