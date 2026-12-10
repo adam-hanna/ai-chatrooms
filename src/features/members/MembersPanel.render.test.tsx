@@ -21,6 +21,7 @@ import {
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { MembersPanel } from "./MembersPanel";
 import { credentialLabel, modelLabel } from "./memberText";
+import { ROOM_PROPS } from "./testing";
 
 vi.mock("./memberText", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./memberText")>();
@@ -69,7 +70,13 @@ describe("the render count of the cards", () => {
       rev: { turnId: "r", text: "old", tool: null },
     };
     const view = render(
-      <MembersPanel members={members} providers={providers} activity={current} onRetry={onRetry} />,
+      <MembersPanel
+        members={members}
+        providers={providers}
+        activity={current}
+        onRetry={onRetry}
+        {...ROOM_PROPS}
+      />,
     );
     expect([renders("model-impl"), renders("model-rev"), renders("model-tester")]).toEqual([
       1, 1, 1,
@@ -84,6 +91,7 @@ describe("the render count of the cards", () => {
           providers={providers}
           activity={current}
           onRetry={onRetry}
+          {...ROOM_PROPS}
         />,
       );
     }
@@ -98,7 +106,13 @@ describe("the render count of the cards", () => {
     const providers = [provider("provider-a"), provider("provider-b")];
     const onRetry = vi.fn(() => Promise.resolve());
     const view = render(
-      <MembersPanel members={members} providers={providers} activity={{}} onRetry={onRetry} />,
+      <MembersPanel
+        members={members}
+        providers={providers}
+        activity={{}}
+        onRetry={onRetry}
+        {...ROOM_PROPS}
+      />,
     );
     // `credentialLabel` runs one time for each provider row.
     expect(vi.mocked(credentialLabel)).toHaveBeenCalledTimes(2);
@@ -109,6 +123,7 @@ describe("the render count of the cards", () => {
           providers={providers}
           activity={{ impl: { turnId: "t", text: `line ${index}`, tool: null } }}
           onRetry={onRetry}
+          {...ROOM_PROPS}
         />,
       );
     }
@@ -119,7 +134,13 @@ describe("the render count of the cards", () => {
     const providers = [provider("provider-a")];
     const onRetry = vi.fn(() => Promise.resolve());
     const view = render(
-      <MembersPanel members={[IMPL, REV]} providers={providers} activity={{}} onRetry={onRetry} />,
+      <MembersPanel
+        members={[IMPL, REV]}
+        providers={providers}
+        activity={{}}
+        onRetry={onRetry}
+        {...ROOM_PROPS}
+      />,
     );
     view.rerender(
       <MembersPanel
@@ -127,6 +148,7 @@ describe("the render count of the cards", () => {
         providers={providers}
         activity={{}}
         onRetry={onRetry}
+        {...ROOM_PROPS}
       />,
     );
     expect(renders("model-impl")).toBe(1);
@@ -192,6 +214,6 @@ describe("the panel in the app", () => {
       "Retry failed: The supervisor stopped.",
     );
     await settle(() => core.emit(memberChanged({ ...IMPL, state: "starting" })));
-    expect(within(impl).queryByRole("button")).toBeNull();
+    expect(within(impl).queryByRole("button", { name: /^Retry/ })).toBeNull();
   });
 });

@@ -10,6 +10,7 @@
 
 import type { CredentialState } from "../../bindings/CredentialState";
 import type { Effort } from "../../bindings/Effort";
+import type { Hold } from "../../bindings/Hold";
 import type { MemberErrorKind } from "../../bindings/MemberErrorKind";
 import type { MemberState } from "../../bindings/MemberState";
 import type { ProviderInstall } from "../../bindings/ProviderInstall";
@@ -157,6 +158,66 @@ export function routeLabel(route: Route | null): { text: string; warning: boolea
   }
 }
 
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/**
+ * A wall time (Unix milliseconds) as a local clock time, "14:05". A time on
+ * another day than `now` also gets the date: "Dec 11, 14:05".
+ */
+export function clockTime(at: number, now: Date = new Date()): string {
+  const time = new Date(at);
+  if (Number.isNaN(time.getTime())) {
+    return "an unknown time";
+  }
+  const clock = `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+  const sameDay =
+    time.getFullYear() === now.getFullYear() &&
+    time.getMonth() === now.getMonth() &&
+    time.getDate() === now.getDate();
+  return sameDay ? clock : `${MONTHS[time.getMonth()]} ${time.getDate()}, ${clock}`;
+}
+
+/**
+ * The text of the state `held` with its hold (docs/design-m2.md, 11.4).
+ * `turnLimit` is the turn limit of the room (`turnsPerAgentPerHour`). A hold
+ * that the core did not send gives "Held".
+ */
+export function holdText(hold: Hold | null, turnLimit: number, now: Date = new Date()): string {
+  if (hold === null) {
+    return STATE_LABELS.held;
+  }
+  const until = hold.until === null ? null : clockTime(hold.until, now);
+  switch (hold.reason) {
+    case "room_paused":
+      return "Held: room paused";
+    case "room_busy":
+      return "Waiting for a turn slot";
+    case "turn_limit":
+      return until === null
+        ? `Held: ${turnLimit} turns in an hour`
+        : `Held until ${until}: ${turnLimit} turns in an hour`;
+    case "rate_limited":
+      // `until` is the time of the next try (the later of the reset and the
+      // backoff, docs/design-m2.md 6.2), not the reset itself.
+      return until === null ? "Rate limited" : `Rate limited, next try at ${until}`;
+    default:
+      return notInBindings(hold.reason, STATE_LABELS.held);
+  }
+}
+
 /** What the user can do about an error of this kind. */
 export function errorHint(kind: MemberErrorKind): string {
   switch (kind) {
@@ -171,7 +232,10 @@ export function errorHint(kind: MemberErrorKind): string {
     case "worktree_failed":
       return "The app could not make the git worktree of the agent. Correct the repository, then click Retry.";
     case "rate_limited":
-      return "The provider reported a rate limit many times in a row. The messages wait. Click Retry to try again.";
+      // The message of the core already says that the provider reported a
+      // rate limit and that the messages wait (review of PR #256). The hint
+      // adds only what to do.
+      return "Wait until the limit of the provider resets, then click Retry.";
     case "other":
       return "Click Retry to try again.";
     default:
