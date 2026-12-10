@@ -912,7 +912,6 @@ async fn removing_the_moderator_clears_has_moderator() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs moderation::moderator_removed, which #219 writes"]
 async fn a_removed_moderator_leaves_each_undecided_message_to_the_human() {
     let h = Harness::new().await;
     let room = h.room_with(h.spec(&["lead", "impl"], Some("lead"))).await;

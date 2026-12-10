@@ -29,7 +29,7 @@ use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{self, AppInfo, READ_MESSAGES_LIMIT};
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
-use ai_chatrooms::error::{CommandError, ErrorKind};
+use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{
     CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED, MESSAGE_APPENDED,
     PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_EVENT, TauriSink, UiEvent,
@@ -1158,23 +1158,15 @@ fn the_handler_build_rs_and_commands_ts_have_the_same_commands() {
     );
 }
 
-/// M2 wave 0 (issue #213): each new command calls its body, and the body
-/// gives the answer of its stub. A stub of the hub or the store rejects with
-/// `internal`. Each later M2 issue changes the case of its command here.
+/// M2 wave 0 (issue #213): each new command calls its body. The issues
+/// #215, #218 and #219 built the steps, so each command gives its real
+/// answer. A later M2 issue changes the case of its command here.
 #[test]
 fn each_m2_command_gives_the_answer_of_wave_0() {
     let harness = Harness::with(HubMode::Real, None);
     let core = &*harness.core;
     let room = || RoomId::from(ROOM);
     let reviewer = || MemberId::from(REVIEWER);
-    let not_built = |name: &str, answer: Result<(), CommandError>| {
-        let error = answer.expect_err(name);
-        assert_eq!(error.kind, ErrorKind::Internal, "{name}: {error:?}");
-        assert!(
-            error.message.contains("not implemented"),
-            "{name}: {error:?}"
-        );
-    };
     let mut spec: NewRoom = serde_json::from_value(new_room_spec()).unwrap();
     // The check of a template reads the repository path.
     spec.repo_path = harness.dir.path().to_string_lossy().into_owned();
@@ -1234,27 +1226,39 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
         commands::mark_room_read_with(core, room(), 1)
             .await
             .unwrap();
+        // #219 builds the moderator flow. Message 1 of the room is
+        // addressed, and the room has no close proposal.
         let decision = DecisionDraft::Dismiss {
             reason: "done".into(),
         };
-        not_built(
-            "decide_message",
-            commands::decide_message_with(core, room(), 1, decision)
-                .await
-                .map(drop),
-        );
-        not_built(
-            "continue_message",
-            commands::continue_message_with(core, room(), 1)
-                .await
-                .map(drop),
-        );
-        not_built(
-            "answer_close",
-            commands::answer_close_with(core, room(), true)
-                .await
-                .map(drop),
-        );
+        let refused = [
+            (
+                "decide_message",
+                commands::decide_message_with(core, room(), 1, decision)
+                    .await
+                    .map(drop),
+                "needs no routing now",
+            ),
+            (
+                "continue_message",
+                commands::continue_message_with(core, room(), 1)
+                    .await
+                    .map(drop),
+                "not capped",
+            ),
+            (
+                "answer_close",
+                commands::answer_close_with(core, room(), true)
+                    .await
+                    .map(drop),
+                "no open close proposal",
+            ),
+        ];
+        for (name, answer, text) in refused {
+            let error = answer.expect_err(name);
+            assert_eq!(error.kind, ErrorKind::Invalid, "{name}: {error:?}");
+            assert!(error.message.contains(text), "{name}: {error:?}");
+        }
         // #215 builds the store: the room events of the lifecycle commands
         // above, in order.
         let kinds: Vec<RoomEventKind> = commands::read_room_events_with(core, room(), None, None)

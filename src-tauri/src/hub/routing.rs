@@ -1,17 +1,17 @@
-//! The routing decision of the hub: rules 1 to 3 and 5 of PRD 7.2, and the
-//! depth of PRD 7.1, as pure functions with no store and no channel
-//! (`docs/design.md`, section 4.1, steps 2 and 3).
+//! The routing decision of the hub: rules 2 to 5 of PRD 7.2, and the depth
+//! of PRD 7.1, as pure functions with no store and no channel
+//! (`docs/design.md`, section 4.1, steps 2 and 3; `docs/design-m2.md`,
+//! section 5.3).
 //!
-//! The hub actor (#64) is the only caller. It calls
+//! The hub actor is the only caller. It calls
 //! [`super::validate::validate_draft`] first. That function applies rule 1 (a
-//! closed room rejects the send) and resolves the names of `to`, so that
-//! [`route`] gets only a [`CheckedDraft`].
-//!
-//! M1 has no moderator. The parts of rules 2 to 4 that name the moderator are
-//! M2: `all` from the moderator, an empty `to` from the moderator, and a
-//! delivery to the moderator for an empty `to`.
+//! closed room rejects the send), resolves the names of `to`, and permits
+//! `all` only from the human and an active moderator, so that [`route`] gets
+//! only a [`CheckedDraft`]. The actor reads the facts of the room that the
+//! rules need: the active moderator. The depth cap of PRD 7.5 applies after
+//! the routing ([`cap_applies`]).
 
-use crate::model::{Member, MemberId, MemberKind, MessageKind, RoutingState};
+use crate::model::{Member, MemberId, MemberKind, Message, MessageKind, RoutingState};
 use crate::store::NewMessage;
 
 use super::HubError;
@@ -22,58 +22,154 @@ use super::validate::CheckedDraft;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routing {
     /// One delivery for each of these members, in this order. Never the
-    /// sender, never the human, no duplicate.
+    /// sender, never the human, no duplicate. For rule 4 it holds only the
+    /// moderator, and the store marks the delivery `needs_routing`.
     pub recipients: Vec<MemberId>,
     pub routing_state: RoutingState,
 }
 
 /// Applies the routing rules of PRD 7.2 to a checked draft. The first rule
-/// that matches wins.
+/// that matches wins (`docs/design-m2.md`, section 5.3).
 ///
 /// - Rule 1 (closed room) is a reject of [`super::validate::validate_draft`].
-/// - Rule 2: the kind `fyi` is stored only: no recipient, `stored_only`.
-/// - Rule 3: a `to` with a member gives one recipient for each named member,
+/// - Rule 2: the kind `fyi`, or a message of the moderator with an empty
+///   `to`, is stored only: no recipient, `stored_only`. So the moderator
+///   never gets its own message as `needs_routing`.
+/// - Rule 3: a `to` with a member gives one recipient for each named agent,
 ///   and the state `addressed`. The human is a valid name but gets no
 ///   delivery: the human reads the room log and has no turn.
-/// - Rule 5: an empty `to` from an agent gives no recipient and the state
-///   `needs_routing`. The human must name a recipient.
+/// - Rule 4: an empty `to` in a room with an active moderator gives one
+///   recipient, the moderator, and the state `needs_routing`. This applies
+///   to the human too.
+/// - Rule 5: an empty `to` in a room with no active moderator gives no
+///   recipient and the state `needs_human`. The human must name a recipient.
 ///
 /// `to` is empty also when the sender named only itself, because the sender's
-/// own name is ignored.
+/// own name is ignored. `moderator` is the active moderator of the room.
 ///
 /// # Errors
 ///
 /// [`HubError::NoRecipient`]: the human sent a `to` with no member and a kind
-/// that is not `fyi`.
-pub fn route(draft: &CheckedDraft) -> Result<Routing, HubError> {
-    if draft.kind() == MessageKind::Fyi {
+/// that is not `fyi`, in a room with no moderator.
+pub fn route(draft: &CheckedDraft, moderator: Option<&MemberId>) -> Result<Routing, HubError> {
+    let addressees = draft
+        .addressees()
+        .iter()
+        .map(|member| (&member.id, member.kind));
+    apply_rules(
+        draft.kind(),
+        draft.from(),
+        draft.from_kind(),
+        addressees,
+        moderator,
+    )
+}
+
+/// The routing of a stored message again, for Continue
+/// (`docs/design-m2.md`, section 5.5): rules 2 to 5 with the roster of now.
+/// A member of the stored `to` that is removed now gets no delivery. The
+/// stored `to` does not change.
+///
+/// # Errors
+///
+/// [`HubError::NoRecipient`]: as [`route`].
+pub fn route_again(
+    message: &Message,
+    sender: &Member,
+    roster: &[Member],
+    moderator: Option<&MemberId>,
+) -> Result<Routing, HubError> {
+    let addressees = message.to.iter().filter_map(|id| {
+        roster
+            .iter()
+            .find(|member| {
+                member.id == *id && member.removed_at.is_none() && member.id != sender.id
+            })
+            .map(|member| (&member.id, member.kind))
+    });
+    let routing = apply_rules(message.kind, &sender.id, sender.kind, addressees, moderator)?;
+    // The stored `to` named members, but each one is removed now: the
+    // message keeps the state of rule 3 with no delivery.
+    if routing.routing_state != RoutingState::Addressed && !message.to.is_empty() {
         return Ok(Routing {
             recipients: Vec::new(),
-            routing_state: RoutingState::StoredOnly,
+            routing_state: RoutingState::Addressed,
         });
     }
-    let addressees = draft.addressees();
-    if addressees.is_empty() {
-        return match draft.from_kind() {
-            MemberKind::Human => Err(HubError::NoRecipient),
-            MemberKind::Agent | MemberKind::External => Ok(Routing {
-                recipients: Vec::new(),
-                routing_state: RoutingState::NeedsRouting,
-            }),
-        };
-    }
-    Ok(Routing {
-        recipients: addressees
-            .iter()
-            // `validate_draft` already removed the sender from `to`. The
-            // second test of the sender is a guard: a sender never receives
-            // its own message (PRD 7.2), also if a later change of the
-            // check forgets it.
-            .filter(|member| member.kind != MemberKind::Human && member.id != *draft.from())
-            .map(|member| member.id.clone())
-            .collect(),
-        routing_state: RoutingState::Addressed,
+    Ok(routing)
+}
+
+/// The moderator of a room: its active agent with `is_moderator`
+/// (`docs/design-m2.md`, section 5.3). A room has at most one (section 5.7).
+pub fn moderator_of(roster: &[Member]) -> Option<&Member> {
+    roster.iter().find(|member| {
+        member.is_moderator && member.removed_at.is_none() && member.kind == MemberKind::Agent
     })
+}
+
+/// `true` when the depth cap applies to a message with this routing: after
+/// rules 3 and 4 (`docs/design-m2.md`, section 5.3). A message of rule 2 or
+/// rule 5 starts no turn, so the cap does not hold it.
+pub fn cap_applies(routing: &Routing) -> bool {
+    matches!(
+        routing.routing_state,
+        RoutingState::Addressed | RoutingState::NeedsRouting
+    )
+}
+
+/// The rules 2 to 5 for a sender and the resolved members of its `to`.
+fn apply_rules<'a>(
+    kind: MessageKind,
+    from: &MemberId,
+    from_kind: MemberKind,
+    addressees: impl Iterator<Item = (&'a MemberId, MemberKind)>,
+    moderator: Option<&MemberId>,
+) -> Result<Routing, HubError> {
+    // `validate_draft` already removed the sender from `to`. The second
+    // test of the sender is a guard: a sender never receives its own
+    // message (PRD 7.2), also if a later change of the check forgets it.
+    let addressees: Vec<(&MemberId, MemberKind)> =
+        addressees.filter(|(id, _)| *id != from).collect();
+    let stored_only = Routing {
+        recipients: Vec::new(),
+        routing_state: RoutingState::StoredOnly,
+    };
+    // Rule 2.
+    if kind == MessageKind::Fyi {
+        return Ok(stored_only);
+    }
+    let from_moderator = moderator.is_some_and(|moderator| moderator == from);
+    if addressees.is_empty() && from_moderator {
+        return Ok(stored_only);
+    }
+    // Rule 3.
+    if !addressees.is_empty() {
+        let mut recipients: Vec<MemberId> = Vec::with_capacity(addressees.len());
+        for (id, member_kind) in addressees {
+            if member_kind != MemberKind::Human && !recipients.contains(id) {
+                recipients.push(id.clone());
+            }
+        }
+        return Ok(Routing {
+            recipients,
+            routing_state: RoutingState::Addressed,
+        });
+    }
+    // Rule 4.
+    if let Some(moderator) = moderator {
+        return Ok(Routing {
+            recipients: vec![moderator.clone()],
+            routing_state: RoutingState::NeedsRouting,
+        });
+    }
+    // Rule 5.
+    match from_kind {
+        MemberKind::Human => Err(HubError::NoRecipient),
+        MemberKind::Agent | MemberKind::External => Ok(Routing {
+            recipients: Vec::new(),
+            routing_state: RoutingState::NeedsHuman,
+        }),
+    }
 }
 
 /// The depth of a new message (PRD 7.1; `docs/design.md`, section 4.1,
@@ -125,11 +221,33 @@ mod tests {
     use super::*;
     use crate::model::{ALL_MEMBERS, MessageDraft};
 
-    /// Checks and routes a draft from `sender` in the room of `roster()`.
+    /// Checks and routes a draft from `sender` in the room of `roster()`,
+    /// which has no moderator.
     fn send(sender: &str, draft: &MessageDraft) -> Result<(CheckedDraft, Routing), HubError> {
         let roster = roster();
         let checked = validate_draft(draft, &room(10), &named(&roster, sender), &roster)?;
-        let routing = route(&checked)?;
+        let routing = route(&checked, None)?;
+        Ok((checked, routing))
+    }
+
+    /// The roster of `roster()`, with `lead` as its moderator.
+    fn moderated_roster() -> Vec<Member> {
+        let mut lead = agent("lead");
+        lead.is_moderator = true;
+        let mut roster = roster();
+        roster.insert(0, lead);
+        roster
+    }
+
+    /// Checks and routes a draft from `sender` in a room whose moderator is
+    /// `lead`.
+    fn send_moderated(
+        sender: &str,
+        draft: &MessageDraft,
+    ) -> Result<(CheckedDraft, Routing), HubError> {
+        let roster = moderated_roster();
+        let checked = validate_draft(draft, &room(10), &named(&roster, sender), &roster)?;
+        let routing = route(&checked, Some(&id("lead")))?;
         Ok((checked, routing))
     }
 
@@ -226,7 +344,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            route(&checked).unwrap().recipients,
+            route(&checked, None).unwrap().recipients,
             ids(&["impl", "tester"])
         );
     }
@@ -338,26 +456,215 @@ mod tests {
         ));
     }
 
-    // ----- empty `to` (rule 5) -----
+    // ----- empty `to`: rules 4 and 5 -----
 
     #[test]
-    fn rule_5_an_empty_to_from_an_agent_needs_routing_with_no_recipient() {
+    fn rule_5_an_empty_to_from_an_agent_with_no_moderator_needs_the_human() {
         let (checked, routing) = send("impl", &draft(&[], "who can review this?")).unwrap();
         assert_eq!(
             routing,
             Routing {
                 recipients: Vec::new(),
-                routing_state: RoutingState::NeedsRouting
+                routing_state: RoutingState::NeedsHuman
             }
         );
         assert!(checked.to().is_empty());
     }
 
     #[test]
-    fn rule_5_a_to_with_only_the_sender_needs_routing() {
+    fn rule_5_a_to_with_only_the_sender_needs_the_human() {
         let (_, routing) = send("impl", &draft(&["impl", "@impl"], "note to self")).unwrap();
-        assert_eq!(routing.routing_state, RoutingState::NeedsRouting);
+        assert_eq!(routing.routing_state, RoutingState::NeedsHuman);
         assert!(routing.recipients.is_empty());
+    }
+
+    #[test]
+    fn no_rule_gives_needs_routing_with_no_moderator() {
+        for sender in ["impl", "reviewer", "tester"] {
+            for kind in MessageKind::ALL.iter().copied() {
+                if let Ok((_, routing)) = send(sender, &draft_of_kind(&[], kind)) {
+                    assert_ne!(routing.routing_state, RoutingState::NeedsRouting, "{kind}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rule_4_an_empty_to_goes_to_the_moderator_as_needs_routing() {
+        for sender in ["impl", "human"] {
+            let (checked, routing) = send_moderated(sender, &draft(&[], "who can?")).unwrap();
+            assert_eq!(
+                routing,
+                Routing {
+                    recipients: ids(&["lead"]),
+                    routing_state: RoutingState::NeedsRouting
+                },
+                "{sender}"
+            );
+            // The moderator is a recipient, not a name of `to`.
+            assert!(checked.to().is_empty());
+        }
+        let (_, routing) = send_moderated("impl", &draft(&["@impl"], "me")).unwrap();
+        assert_eq!(routing.recipients, ids(&["lead"]));
+    }
+
+    #[test]
+    fn rule_2_the_moderator_with_an_empty_to_is_stored_only() {
+        for to in [&[][..], &["lead"][..], &["@lead", "lead"][..]] {
+            let (_, routing) = send_moderated("lead", &draft(to, "a note")).unwrap();
+            assert_eq!(
+                routing,
+                Routing {
+                    recipients: Vec::new(),
+                    routing_state: RoutingState::StoredOnly
+                },
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_3_the_moderator_addresses_named_members_and_never_itself() {
+        let (_, routing) = send_moderated("lead", &draft(&["lead", "impl"], "go")).unwrap();
+        assert_eq!(routing.recipients, ids(&["impl"]));
+        assert_eq!(routing.routing_state, RoutingState::Addressed);
+        // An agent can name the moderator: rule 3, no routing label.
+        let (_, routing) = send_moderated("impl", &draft(&["lead"], "a question")).unwrap();
+        assert_eq!(routing.recipients, ids(&["lead"]));
+        assert_eq!(routing.routing_state, RoutingState::Addressed);
+    }
+
+    #[test]
+    fn all_from_the_moderator_expands_to_each_agent_but_the_moderator() {
+        let (checked, routing) = send_moderated("lead", &draft(&[ALL_MEMBERS], "plan")).unwrap();
+        assert_eq!(routing.recipients, ids(&["impl", "reviewer", "tester"]));
+        assert_eq!(routing.routing_state, RoutingState::Addressed);
+        assert_eq!(checked.to(), ids(&["impl", "reviewer", "tester"]));
+        // From the human, `all` holds the moderator.
+        let (_, routing) = send_moderated("human", &draft(&[ALL_MEMBERS], "go")).unwrap();
+        assert_eq!(
+            routing.recipients,
+            ids(&["lead", "impl", "reviewer", "tester"])
+        );
+    }
+
+    #[test]
+    fn all_from_another_agent_of_a_moderated_room_is_rejected_with_the_new_text() {
+        let error = send_moderated("impl", &draft(&[ALL_MEMBERS], "hi")).unwrap_err();
+        assert!(matches!(error, HubError::AllNotAllowed));
+        assert_eq!(
+            error.to_string(),
+            "only the human and the moderator can send to all; name the members"
+        );
+    }
+
+    #[test]
+    fn a_removed_moderator_sends_nothing_and_its_room_uses_rule_5() {
+        let mut roster = moderated_roster();
+        roster[0].removed_at = Some(9);
+        let error = validate_draft(
+            &draft(&[ALL_MEMBERS], "x"),
+            &room(1),
+            &named(&roster, "lead"),
+            &roster,
+        )
+        .unwrap_err();
+        assert!(matches!(error, HubError::MemberNotFound(_)));
+        // The actor gives no moderator for a room whose moderator is removed.
+        let checked =
+            validate_draft(&draft(&[], "x"), &room(1), &named(&roster, "impl"), &roster).unwrap();
+        assert_eq!(
+            route(&checked, None).unwrap().routing_state,
+            RoutingState::NeedsHuman
+        );
+    }
+
+    #[test]
+    fn the_cap_applies_after_rules_3_and_4_only() {
+        let routing = |state| Routing {
+            recipients: Vec::new(),
+            routing_state: state,
+        };
+        assert!(cap_applies(&routing(RoutingState::Addressed)));
+        assert!(cap_applies(&routing(RoutingState::NeedsRouting)));
+        assert!(!cap_applies(&routing(RoutingState::StoredOnly)));
+        assert!(!cap_applies(&routing(RoutingState::NeedsHuman)));
+    }
+
+    // ----- Continue: the routing again -----
+
+    fn stored(from: &str, to: &[&str], kind: MessageKind) -> Message {
+        Message {
+            room_id: crate::model::RoomId::from(ROOM),
+            seq: 4,
+            from: id(from),
+            to: ids(to),
+            kind,
+            body: "b".into(),
+            reply_to: None,
+            depth: 13,
+            urgent: false,
+            routing_state: RoutingState::Capped,
+            sent_in_turn: None,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn route_again_uses_rules_2_to_5_with_the_roster_of_now() {
+        let roster = moderated_roster();
+        let lead = Some(id("lead"));
+        let again = |message: &Message, moderator: Option<&MemberId>| {
+            let sender = named(
+                &roster,
+                &roster.iter().find(|m| m.id == message.from).unwrap().name,
+            );
+            route_again(message, &sender, &roster, moderator).unwrap()
+        };
+        let addressed = stored("impl", &["reviewer", "human"], MessageKind::Message);
+        assert_eq!(
+            again(&addressed, lead.as_ref()),
+            Routing {
+                recipients: ids(&["reviewer"]),
+                routing_state: RoutingState::Addressed
+            }
+        );
+        let empty = stored("impl", &[], MessageKind::Message);
+        assert_eq!(
+            again(&empty, lead.as_ref()),
+            Routing {
+                recipients: ids(&["lead"]),
+                routing_state: RoutingState::NeedsRouting
+            }
+        );
+        assert_eq!(again(&empty, None).routing_state, RoutingState::NeedsHuman);
+        let from_lead = stored("lead", &[], MessageKind::Message);
+        assert_eq!(
+            again(&from_lead, lead.as_ref()).routing_state,
+            RoutingState::StoredOnly
+        );
+    }
+
+    #[test]
+    fn route_again_gives_no_delivery_to_a_member_that_is_removed_now() {
+        let mut roster = moderated_roster();
+        roster[2].removed_at = Some(3); // reviewer
+        let message = stored("impl", &["reviewer"], MessageKind::Task);
+        let sender = named(&roster, "impl");
+        assert_eq!(
+            route_again(&message, &sender, &roster, Some(&id("lead"))).unwrap(),
+            Routing {
+                recipients: Vec::new(),
+                routing_state: RoutingState::Addressed
+            }
+        );
+        let message = stored("impl", &["reviewer", "tester"], MessageKind::Task);
+        assert_eq!(
+            route_again(&message, &sender, &roster, None)
+                .unwrap()
+                .recipients,
+            ids(&["tester"])
+        );
     }
 
     #[test]
@@ -384,7 +691,7 @@ mod tests {
             &roster,
         )
         .unwrap();
-        assert!(matches!(route(&checked), Err(HubError::NoRecipient)));
+        assert!(matches!(route(&checked, None), Err(HubError::NoRecipient)));
     }
 
     // ----- depth -----
@@ -477,7 +784,7 @@ mod tests {
             let bare: Vec<&str> = to.iter().map(|n| n.strip_prefix('@').unwrap_or(n)).collect();
 
             let result = validate_draft(&draft, &room(10), &sender_member, &roster)
-                .and_then(|checked| route(&checked).map(|routing| (checked, routing)));
+                .and_then(|checked| route(&checked, None).map(|routing| (checked, routing)));
 
             // Each reject has its reason in the draft.
             let first_bad = bare.iter().find(|n| {
@@ -535,7 +842,8 @@ mod tests {
                 prop_assert_eq!(routing.routing_state, RoutingState::StoredOnly);
                 prop_assert!(recipients.is_empty());
             } else if to_set.is_empty() {
-                prop_assert_eq!(routing.routing_state, RoutingState::NeedsRouting);
+                // Rule 5: the room of `roster()` has no moderator.
+                prop_assert_eq!(routing.routing_state, RoutingState::NeedsHuman);
                 prop_assert!(recipients.is_empty());
             } else {
                 prop_assert_eq!(routing.routing_state, RoutingState::Addressed);
