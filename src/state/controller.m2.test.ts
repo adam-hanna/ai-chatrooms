@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { RoomEventView } from "../bindings/RoomEventView";
+import { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import {
@@ -558,3 +559,196 @@ describe("older room events (#260, docs/design-m2.md 11.3)", () => {
     expect(controller.getState().room?.events).toEqual([roomEvent(9000, OTHER)]);
   });
 });
+
+describe("the guards and the retry of the older room event reads (#260, review of PR #264)", () => {
+  // 20 messages and 30 room events; event i has `atSeq` floor((i - 1) * 2 / 3).
+  // The core gives pages of 4 messages, the controller reads pages of 3 room
+  // events. A read of room events waits while `hold` is set.
+  type EventRead = {
+    args: [after: number | null, before: number | null, limit: number | null];
+    answer: () => void;
+    fail: (reason: unknown) => void;
+  };
+
+  function smallCore() {
+    const core = new FakeCore();
+    const truth = {
+      messages: messages(1, 20),
+      events: Array.from(
+        { length: 30 },
+        (_, index): RoomEventView => ({
+          id: index + 1,
+          roomId: ROOM_ID,
+          atSeq: Math.floor((index * 2) / 3),
+          kind: { type: "resumed" },
+          createdAt: index,
+        }),
+      ),
+    };
+    const io = {
+      hold: false,
+      /** Answers each read of room events with this page, when set (a core that does not agree with itself). */
+      fixed: null as RoomEventView[] | null,
+      reads: [] as EventRead[],
+      messageReads: 0,
+      eventReads: 0,
+    };
+    const page = (after: number | null, before: number | null, limit: number | null) => {
+      const count = Math.min(limit ?? 200, 200);
+      const all = truth.events;
+      return after !== null
+        ? all.filter((e) => e.id > after).slice(0, count)
+        : all.filter((e) => before === null || e.id < before).slice(-count);
+    };
+    const api: CoreApi = {
+      ...core.api,
+      appInfo: () => Promise.resolve(INFO),
+      listProviders: () => Promise.resolve([provider("a")]),
+      listRooms: () => Promise.resolve([summary({ lastSeq: truth.messages.length })]),
+      getRoom: () =>
+        Promise.resolve({ ...snapshot(), room: summary({ lastSeq: truth.messages.length }) }),
+      readMessages: (_, after, limit) => {
+        io.messageReads += 1;
+        const count = limit ?? 4;
+        const all = truth.messages;
+        return Promise.resolve(
+          after === null ? all.slice(-count) : all.filter((m) => m.seq > after).slice(0, count),
+        );
+      },
+      readRoomEvents: (_, after, before, limit) => {
+        io.eventReads += 1;
+        if (io.eventReads > 100) {
+          // A loop of reads: stop it, so that the test fails and does not hang.
+          return Promise.reject(new CoreError("unavailable", "too many reads"));
+        }
+        if (io.fixed !== null) {
+          return Promise.resolve(io.fixed);
+        }
+        if (!io.hold) {
+          return Promise.resolve(page(after, before, limit));
+        }
+        return new Promise((resolve, reject) => {
+          io.reads.push({
+            args: [after, before, limit],
+            answer: () => resolve(page(after, before, limit)),
+            fail: reject,
+          });
+        });
+      },
+    };
+    const controller = createCoreController(api, { readLimit: 4, eventLimit: 3 });
+    return { core, truth, io, controller };
+  }
+
+  async function startSmall() {
+    const small = smallCore();
+    small.controller.start();
+    small.core.listen();
+    await flush();
+    return small;
+  }
+
+  function take(io: { reads: EventRead[] }, index = 0): EventRead {
+    const [read] = io.reads.splice(index, 1);
+    return defined(read, `held read ${index}`);
+  }
+
+  test("an old page that answers after a resync snapshot is dropped: no gap", async () => {
+    const { core, truth, io, controller } = await startSmall();
+    // Messages 17 to 20: the room events down to `atSeq` 15 (ids 22 to 30).
+    expect(controller.getState().room?.events.map((e) => e.id)).toEqual(range(22, 30));
+    io.hold = true;
+    const older = controller.loadOlder();
+    await flush();
+    // The page before event 22 waits.
+    expect(io.reads.map((read) => read.args)).toEqual([[null, 22, 3]]);
+    // Six new room events, then a resync: its snapshot starts at event 34.
+    for (let id = 31; id <= 36; id += 1) {
+      const event: RoomEventView = { ...roomEvent(id), atSeq: 19 };
+      truth.events.push(event);
+      core.emit(roomEventOf(event));
+    }
+    await flush();
+    void controller.resync();
+    await flush();
+    take(io, 1).answer(); // The last page of the snapshot: 34 to 36.
+    await flush();
+    expect(io.reads.map((read) => read.args)).toEqual([
+      [null, 22, 3],
+      [null, 34, 3],
+    ]);
+    // The old page answers first. It must not go before event 34.
+    take(io).answer();
+    await flush();
+    expect(controller.getState().room?.events.map((e) => e.id)).toEqual(range(34, 36));
+    io.hold = false;
+    take(io).answer();
+    await older;
+    await flush();
+    const events = controller.getState().room?.events ?? [];
+    expect(events).toEqual(truth.events.slice(truth.events.length - events.length));
+    expect(eventsMissing(defined(controller.getState().room ?? undefined, "room"))).toBe(false);
+  });
+
+  test("a full page that does not move the first event gives internal, with no endless reads", async () => {
+    const small = smallCore();
+    small.io.fixed = small.truth.events.slice(-3);
+    small.controller.start();
+    small.core.listen();
+    await flush();
+    expect(small.controller.getState().readErrors.room?.kind).toBe("internal");
+    // The last page, then one page before it.
+    expect(small.io.eventReads).toBe(2);
+    await expect(small.controller.loadOlder()).rejects.toMatchObject({ kind: "internal" });
+    expect(small.io.eventReads).toBe(3);
+    // No message was added with no room events.
+    expect(small.controller.getState().room?.messages[0]?.seq).toBe(17);
+  });
+
+  test("a failed read after the snapshot: Load older reads only the room events and clears the error", async () => {
+    const small = smallCore();
+    small.truth.messages = messages(1, 4);
+    small.truth.events = small.truth.events.map((e) => ({ ...e, atSeq: Math.min(e.atSeq, 3) }));
+    small.io.hold = true;
+    small.controller.start();
+    small.core.listen();
+    await flush();
+    take(small.io).answer(); // The last page: 28 to 30.
+    await flush();
+    take(small.io).fail(new CoreError("database", "the database failed"));
+    await flush();
+    const state = () => small.controller.getState();
+    expect(state().readErrors.room?.kind).toBe("database");
+    expect(state().room?.messages[0]?.seq).toBe(1);
+    expect(eventsMissing(defined(state().room ?? undefined, "room"))).toBe(true);
+    small.io.hold = false;
+    const messageReads = small.io.messageReads;
+    await small.controller.loadOlder();
+    await flush();
+    expect(small.io.messageReads).toBe(messageReads);
+    expect(state().room?.events).toEqual(small.truth.events);
+    expect(state().room?.eventsFromStart).toBe(true);
+    expect(state().readErrors.room).toBeNull();
+  });
+
+  test("Load older reads the room events of its page first: a failed read adds no message", async () => {
+    const { io, controller } = await startSmall();
+    io.hold = true;
+    const older = controller.loadOlder();
+    await flush();
+    take(io).fail(new CoreError("database", "the database failed"));
+    await expect(older).rejects.toMatchObject({ kind: "database" });
+    expect(controller.getState().room?.messages[0]?.seq).toBe(17);
+    // A retry reads the room events, then the page.
+    io.hold = false;
+    await controller.loadOlder();
+    await flush();
+    const room = defined(controller.getState().room ?? undefined, "room");
+    expect(room.messages[0]?.seq).toBe(13);
+    expect(eventsMissing(room)).toBe(false);
+  });
+});
+
+function range(first: number, last: number): number[] {
+  return Array.from({ length: last - first + 1 }, (_, index) => first + index);
+}

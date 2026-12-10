@@ -13,7 +13,9 @@ use crate::hub::PostOrigin;
 use crate::model::{DecisionDraft, PostReceipt, RoomEventView, RoomId, RoomSummary, Seq};
 use crate::state::{Core, CoreState};
 
-/// The most room events that `read_room_events` returns.
+/// The most room events that `read_room_events` returns. `ROOM_EVENTS_LIMIT`
+/// in `src/state/controller.ts` must have the same value: the UI takes a
+/// shorter page as the first page of the room (`docs/design-m2.md`, 11.3).
 pub const READ_ROOM_EVENTS_LIMIT: u32 = 200;
 
 /// Routes or dismisses a message that needs routing, as the human.

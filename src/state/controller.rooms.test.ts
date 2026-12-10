@@ -709,7 +709,12 @@ const SWITCH_IDS = ["r1", "r2", "r3"];
 /** The page sizes of the paged mode. */
 const PAGED = { messages: 4, events: 3 };
 
-async function runSwitches(seed: number, answerAtCall: boolean, paged = false): Promise<string[]> {
+async function runSwitches(
+  seed: number,
+  answerAtCall: boolean,
+  paged = false,
+  lossless = false,
+): Promise<string[]> {
   const coreLimit = paged ? PAGED.messages : 200;
   const next = random(seed);
   const pick = <T>(list: T[]): T => defined(list[Math.floor(next() * list.length)], "item");
@@ -729,6 +734,8 @@ async function runSwitches(seed: number, answerAtCall: boolean, paged = false): 
   /** The listener of the controller (a holder: the callbacks set it). */
   const core: { handler: ((event: CoreEvent) => void) | null } = { handler: null };
   let lostPending = false;
+  /** An event was lost in this run. Until then, the cache has no gap at each step. */
+  let lostEver = false;
 
   function ask(name: SwitchCall["name"], ...args: unknown[]): Promise<never> {
     return new Promise((resolve) => {
@@ -781,8 +788,9 @@ async function runSwitches(seed: number, answerAtCall: boolean, paged = false): 
 
   /** The core sends an event, or loses it (with a resync later) when `lossy`. */
   function send(event: CoreEvent, lossy: boolean): void {
-    if (lossy && next() < 0.05) {
+    if (lossy && !lossless && next() < 0.05) {
       lostPending = true;
+      lostEver = true;
       return;
     }
     core.handler?.(event);
@@ -906,6 +914,16 @@ async function runSwitches(seed: number, answerAtCall: boolean, paged = false): 
     }
     if (state.room !== null) {
       const ids = state.room.events.map((item) => item.id);
+      if (!lostEver && state.activeRoomId !== null && ids.length > 0) {
+        // No gap: the cache holds each event of the truth between its first
+        // and its last event.
+        const truthIds = room(truth, state.activeRoomId).events.map((item) => item.id);
+        const from = truthIds.indexOf(ids[0] ?? -1);
+        const want = from < 0 ? [] : truthIds.slice(from, from + ids.length);
+        if (want.join() !== ids.join()) {
+          problems.push(`step ${step}: a gap in the events: ${ids} (truth ${truthIds})`);
+        }
+      }
       if (ids.some((id, index) => index > 0 && id <= (ids[index - 1] ?? 0))) {
         problems.push(`step ${step}: events not in id order: ${ids}`);
       }
@@ -976,17 +994,19 @@ async function runSwitches(seed: number, answerAtCall: boolean, paged = false): 
 }
 
 test.each([
-  ["at the answer", false, false],
-  ["at the call", true, false],
-  ["at the answer, paged", false, true],
-  ["at the call, paged", true, true],
+  ["at the answer", false, false, false],
+  ["at the call", true, false, false],
+  ["at the answer, paged", false, true, false],
+  ["at the call, paged", true, true, false],
+  ["at the answer, paged, no loss", false, true, true],
+  ["at the call, paged, no loss", true, true, true],
 ])(
   "switches of the room, room events and mark_room_read, answers %s, seeds 1 to 200",
-  async (_, atCall, paged) => {
+  async (_, atCall, paged, lossless) => {
     for (let seed = 1; seed <= 200; seed += 1) {
       let problems: string[];
       try {
-        problems = await runSwitches(seed, atCall, paged);
+        problems = await runSwitches(seed, atCall, paged, lossless);
       } catch (error) {
         throw new Error(`seed ${seed}: ${String(error)}`);
       }

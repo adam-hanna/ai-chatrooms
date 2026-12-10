@@ -392,13 +392,17 @@ function reduceOlder(state: UiState, roomId: string, list: MessageView[]): UiSta
  * event with `atSeq` at least the `seq` before the first cached message (with
  * no message, each event). `atSeq` never goes down in `id` order, so the
  * events before a cached event with a smaller `atSeq` are not needed.
+ * `firstSeq`: the first message to cover, by default the first cached one.
  */
-export function eventsMissing(room: RoomCache): boolean {
+export function eventsMissing(
+  room: RoomCache,
+  firstSeq: number = room.messages[0]?.seq ?? 1,
+): boolean {
   const first = room.events[0];
   if (room.eventsFromStart || first === undefined) {
     return false;
   }
-  return first.atSeq >= (room.messages[0]?.seq ?? 1) - 1;
+  return first.atSeq >= firstSeq - 1;
 }
 
 /**
