@@ -188,3 +188,129 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* M2 (docs/design-m2.md, 11.4): filters, decisions, Needs routing, room events. */
+
+.timeline-filters {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  font-size: 0.87rem;
+}
+
+.timeline-filters select {
+  max-width: 24ch;
+}
+
+.timeline-name {
+  unicode-bidi: isolate;
+}
+
+.timeline-decision,
+.timeline-needs {
+  margin-top: var(--space-1);
+  font-size: 0.87rem;
+}
+
+.timeline-decision-line {
+  margin: 0;
+  color: var(--color-muted);
+}
+
+/* A note is untrusted text: its own box with a side rule, as a body. */
+.timeline-decision-note {
+  min-width: 0;
+  margin-top: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  background: var(--color-bg);
+  border-inline-start: 3px solid var(--color-border);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  overflow: auto;
+}
+
+.timeline-needs .timeline-notice {
+  font-weight: 600;
+}
+
+.timeline-controls {
+  margin-top: var(--space-1);
+}
+
+.timeline-control-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.timeline-control-error {
+  margin: var(--space-1) 0 0;
+}
+
+.timeline-decide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-width: 40rem;
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.timeline-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.timeline-targets legend {
+  margin-bottom: var(--space-1);
+  padding: 0;
+}
+
+.timeline-target {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.timeline-decide textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.timeline-counter {
+  font-size: 0.8rem;
+}
+
+.timeline-event {
+  padding: var(--space-1) var(--space-3);
+  border-inline-start: 3px solid var(--color-border);
+  color: var(--color-muted);
+  font-size: 0.87rem;
+}
+
+.timeline-event-line {
+  margin: 0;
+}
+
+.timeline-event-line .timeline-time {
+  margin-inline-start: var(--space-2);
+}
+
+.timeline-event-depth_capped,
+.timeline-event-routing_escalated,
+.timeline-event-turn_limit_hit,
+.timeline-event-close_proposed {
+  border-inline-start-color: var(--color-warning-border);
+  color: var(--color-text);
+}

@@ -1,7 +1,17 @@
 import { describe, expect, test } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
+import type { RoomEventView } from "../../bindings/RoomEventView";
 import { HUMAN, member, message } from "../../state/testing";
-import { announcement, recipientNames } from "./describe";
+import {
+  announcement,
+  charCount,
+  decisionParts,
+  eventMatches,
+  messageMatches,
+  partsText,
+  placeEvents,
+  recipientNames,
+} from "./describe";
 
 const A = member("m-a", { name: "a" });
 const B = member("m-b", { name: "b" });
@@ -74,5 +84,89 @@ describe("announcement", () => {
     expect(announcement([], [message(1, { from: A.id })], members)).toBe(
       "New message #1 from a, message.",
     );
+  });
+});
+
+describe("charCount", () => {
+  test("counts Unicode scalar values, as the hub does", () => {
+    expect(charCount("abc")).toBe(3);
+    expect(charCount("😀😀")).toBe(2);
+    expect(charCount("é")).toBe(2);
+  });
+});
+
+describe("placeEvents", () => {
+  function event(id: number, atSeq: number): RoomEventView {
+    return { id, roomId: "room-1", atSeq, kind: { type: "resumed" }, createdAt: 1 };
+  }
+  const ids = (list: readonly RoomEventView[] | undefined) => (list ?? []).map((item) => item.id);
+
+  test("puts each event after the last shown message at or below its atSeq", () => {
+    const placed = placeEvents([event(1, 0), event(2, 3), event(3, 4), event(4, 9)], [2, 4, 6], 0);
+    expect(ids(placed.top)).toEqual([1]);
+    expect(ids(placed.after.get(2))).toEqual([2]);
+    expect(ids(placed.after.get(4))).toEqual([3]);
+    expect(ids(placed.after.get(6))).toEqual([4]);
+  });
+
+  test("leaves out each event below the lower bound", () => {
+    const placed = placeEvents([event(1, 2), event(2, 4)], [5], 4);
+    expect(ids(placed.top)).toEqual([2]);
+    expect(placed.after.size).toBe(0);
+  });
+});
+
+describe("messageMatches and eventMatches", () => {
+  const routed = message(1, {
+    from: A.id,
+    to: [],
+    kind: "task",
+    decision: { decidedBy: B.id, action: "route", to: [C.id], note: null, decidedAt: 1 },
+  });
+
+  test("a member matches as sender, recipient, decider or route target", () => {
+    for (const id of [A.id, B.id, C.id]) {
+      expect(messageMatches(routed, { member: id, kind: null })).toBe(true);
+    }
+    expect(messageMatches(routed, { member: HUMAN.id, kind: null })).toBe(false);
+  });
+
+  test("the kind matches the kind of the message; events matches only events", () => {
+    expect(messageMatches(routed, { member: null, kind: "task" })).toBe(true);
+    expect(messageMatches(routed, { member: null, kind: "message" })).toBe(false);
+    expect(messageMatches(routed, { member: null, kind: "events" })).toBe(false);
+    const joined: RoomEventView = {
+      id: 1,
+      roomId: "room-1",
+      atSeq: 0,
+      kind: { type: "member_joined", member: A.id, catchUp: "none" },
+      createdAt: 1,
+    };
+    expect(eventMatches(joined, { member: null, kind: "events" })).toBe(true);
+    expect(eventMatches(joined, { member: null, kind: "task" })).toBe(false);
+    expect(eventMatches(joined, { member: A.id, kind: null })).toBe(true);
+    expect(eventMatches(joined, { member: B.id, kind: null })).toBe(false);
+  });
+});
+
+describe("decisionParts", () => {
+  const members = byId([HUMAN, A, B, C]);
+
+  test("names the human as you, and lists the recipients", () => {
+    const parts = decisionParts(
+      { decidedBy: HUMAN.id, action: "route", to: [A.id, B.id, C.id], note: null, decidedAt: 1 },
+      members,
+      null,
+    );
+    expect(partsText(parts)).toBe("You routed this to a, b and c");
+  });
+
+  test("an unknown member shows as unknown member", () => {
+    const parts = decisionParts(
+      { decidedBy: "m-x", action: "dismiss", to: [], note: "x", decidedAt: 1 },
+      members,
+      null,
+    );
+    expect(partsText(parts)).toBe("unknown member dismissed this");
   });
 });

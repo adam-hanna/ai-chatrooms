@@ -1,9 +1,14 @@
 // Pure functions of the timeline: the text of the sender and the recipients,
-// and what the live region says. No React and no DOM.
+// what the live region says, the lines of decisions and room events, the
+// filters and the place of each room event. No React and no DOM.
 
+import type { CatchUpKind } from "../../bindings/CatchUpKind";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
+import type { RoomEventKind } from "../../bindings/RoomEventKind";
+import type { RoomEventView } from "../../bindings/RoomEventView";
+import type { RoutingDecisionView } from "../../bindings/RoutingDecisionView";
 import { isRemoved } from "../../state/members";
 
 /** The label of each kind (PRD 7.1). */
@@ -101,4 +106,286 @@ export function announcement(
     }
   }
   return parts.length > 0 ? parts.join(" ") : null;
+}
+
+// ---------------------------------------------------------------------------
+// M2: routing decisions, room events and filters (docs/design-m2.md, 11.4).
+
+/**
+ * A part of a line of text: a fixed text of the app, or a member name. The
+ * render puts each name in a `bdi`, so that a name cannot change the order
+ * of the text around it.
+ */
+export type Part = string | { name: string };
+
+/** The text of `parts`, for a test or a screen reader. */
+export function partsText(parts: readonly Part[]): string {
+  return parts.map((part) => (typeof part === "string" ? part : part.name)).join("");
+}
+
+/** The most characters of a note or a reason (the hub counts Unicode scalar values). */
+export const NOTE_LIMIT = 280;
+
+/** The count of characters as the hub counts them (Rust `chars().count()`). */
+export function charCount(text: string): number {
+  let count = 0;
+  for (const _ of text) {
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * The name of a member in a line of the timeline. The human is "you" (or
+ * "You" at the start of a sentence).
+ */
+export function actorPart(members: Record<string, MemberView>, id: string, start: boolean): Part {
+  if (members[id]?.kind === "human") {
+    return start ? "You" : "you";
+  }
+  return { name: memberName(members, id) };
+}
+
+/** The parts of a list of members: "a", "a and b", "a, b and c". */
+function listParts(members: Record<string, MemberView>, ids: readonly string[]): Part[] {
+  if (ids.length === 0) {
+    return ["nobody"];
+  }
+  const parts: Part[] = [];
+  ids.forEach((id, index) => {
+    if (index > 0) {
+      parts.push(index === ids.length - 1 ? " and " : ", ");
+    }
+    parts.push(actorPart(members, id, false));
+  });
+  return parts;
+}
+
+/**
+ * The line under a decided message (PRD 11.2), with no note: "lead routed
+ * this to reviewer", "lead dismissed this", "lead answered this in #44".
+ * `replySeq` is the seq of the reply, when the cache has it. The note or the
+ * reason shows after the line as Markdown (design 8.5).
+ */
+export function decisionParts(
+  decision: RoutingDecisionView,
+  members: Record<string, MemberView>,
+  replySeq: number | null,
+): Part[] {
+  const by = actorPart(members, decision.decidedBy, true);
+  switch (decision.action) {
+    case "route":
+      return [by, " routed this to ", ...listParts(members, decision.to)];
+    case "dismiss":
+      return [by, " dismissed this"];
+    case "reply":
+      return replySeq === null ? [by, " answered this"] : [by, ` answered this in #${replySeq}`];
+    default:
+      return unknownValue(decision.action, [by, " decided this"]);
+  }
+}
+
+/** The seq of the reply that decided message `seq` (`repliesOf`), or `null`. */
+export function replySeqOf(
+  replies: ReadonlyMap<string, number>,
+  seq: number,
+  decision: RoutingDecisionView | null,
+): number | null {
+  if (decision === null || decision.action !== "reply") {
+    return null;
+  }
+  return replies.get(replyKey(seq, decision.decidedBy)) ?? null;
+}
+
+/**
+ * The first reply of each sender to each message: the key is
+ * `replyKey(replyTo, from)`, the value the seq of the reply.
+ */
+export function repliesOf(messages: readonly MessageView[]): Map<string, number> {
+  const replies = new Map<string, number>();
+  for (const message of messages) {
+    if (message.replyTo === null) {
+      continue;
+    }
+    const key = replyKey(message.replyTo, message.from);
+    const known = replies.get(key);
+    if (known === undefined || message.seq < known) {
+      replies.set(key, message.seq);
+    }
+  }
+  return replies;
+}
+
+function replyKey(seq: number, from: string): string {
+  return `${seq}\u0000${from}`;
+}
+
+const CATCH_UP_TEXT: Record<CatchUpKind, string> = {
+  none: "",
+  last_messages: " It gets the last messages of the room with its first turn.",
+  moderator_summary: " The moderator writes a summary for it.",
+};
+
+/**
+ * The line of a room event (PRD 11.2). `time` formats a time of the core
+ * (the end of a turn limit).
+ */
+export function eventParts(
+  kind: RoomEventKind,
+  members: Record<string, MemberView>,
+  time: (millis: number) => string,
+): Part[] {
+  switch (kind.type) {
+    case "member_joined":
+      return [
+        actorPart(members, kind.member, true),
+        ` joined the room.${CATCH_UP_TEXT[kind.catchUp] ?? ""}`,
+      ];
+    case "member_left":
+      return [actorPart(members, kind.member, true), " left the room."];
+    case "paused":
+      return [
+        kind.reason === "turn_budget"
+          ? "The room paused: the turn budget is used."
+          : "You paused the room.",
+      ];
+    case "resumed":
+      return ["You resumed the room."];
+    case "closed":
+      return ["The room is closed."];
+    case "reopened":
+      return ["You reopened the room."];
+    case "depth_capped":
+      return [
+        `Message #${kind.seq} was held: its depth ${kind.depth} is over the depth cap of ${kind.cap}. No agent got it.`,
+      ];
+    case "continued":
+      return [`You continued message #${kind.seq}. It was delivered at depth 0.`];
+    case "turn_limit_hit":
+      return [
+        actorPart(members, kind.member, true),
+        ` used ${kind.limit} turns in an hour. Its deliveries wait until ${time(kind.until)}.`,
+      ];
+    case "routing_escalated":
+      return [`Nobody routed message #${kind.seq} in time. It needs you now.`];
+    case "close_proposed":
+      return [actorPart(members, kind.by, true), ` proposes to close the room (#${kind.seq}).`];
+    case "close_declined":
+      return [`You kept the room open (#${kind.seq}).`];
+    case "settings_changed":
+      return ["The room settings changed."];
+    case "brief_changed":
+      return ["The brief changed. Agents get the new brief with their next turn."];
+    default:
+      return unknownValue(kind, ["Room event."]);
+  }
+}
+
+/** The members that a room event names, for the member filter. */
+export function eventMembers(kind: RoomEventKind): string[] {
+  switch (kind.type) {
+    case "member_joined":
+    case "member_left":
+    case "turn_limit_hit":
+      return [kind.member];
+    case "close_proposed":
+      return [kind.by];
+    default:
+      return [];
+  }
+}
+
+/**
+ * The filters of the timeline (PRD 11.2). `null` is no filter. The kind
+ * `events` shows only the room events.
+ */
+export type TimelineFilter = { member: string | null; kind: MessageKind | "events" | null };
+
+export const NO_FILTER: TimelineFilter = { member: null, kind: null };
+
+export function isFiltered(filter: TimelineFilter): boolean {
+  return filter.member !== null || filter.kind !== null;
+}
+
+/**
+ * A message matches the member filter when the member sent it, gets it, or
+ * decided it, or a route sent it to the member.
+ */
+export function messageMatches(message: MessageView, filter: TimelineFilter): boolean {
+  if (filter.kind !== null && filter.kind !== message.kind) {
+    return false;
+  }
+  const id = filter.member;
+  if (id === null) {
+    return true;
+  }
+  return (
+    message.from === id ||
+    message.to.includes(id) ||
+    message.decision?.decidedBy === id ||
+    (message.decision?.to.includes(id) ?? false)
+  );
+}
+
+/** A room event matches the member filter when it names the member. */
+export function eventMatches(event: RoomEventView, filter: TimelineFilter): boolean {
+  if (filter.kind !== null && filter.kind !== "events") {
+    return false;
+  }
+  return filter.member === null || eventMembers(event.kind).includes(filter.member);
+}
+
+/** Where the room events show: at the top of the list, or after a message. */
+export type PlacedEvents = { top: RoomEventView[]; after: Map<number, RoomEventView[]> };
+
+/**
+ * Puts each event after the last shown message whose seq is at most its
+ * `atSeq` (design-m2 3.4: an event shows after the message `atSeq`). An event
+ * with `atSeq` below `lowerBound` belongs before the shown messages and is
+ * not shown. An event before the first shown message, and each event when
+ * no message shows, goes to the top. `shownSeqs` is in seq order; `events`
+ * keeps its order in each place.
+ */
+export function placeEvents(
+  events: readonly RoomEventView[],
+  shownSeqs: readonly number[],
+  lowerBound: number,
+): PlacedEvents {
+  const placed: PlacedEvents = { top: [], after: new Map() };
+  for (const event of events) {
+    if (event.atSeq < lowerBound) {
+      continue;
+    }
+    const seq = lastAtOrBelow(shownSeqs, event.atSeq);
+    if (seq === null) {
+      placed.top.push(event);
+    } else {
+      const list = placed.after.get(seq);
+      if (list === undefined) {
+        placed.after.set(seq, [event]);
+      } else {
+        list.push(event);
+      }
+    }
+  }
+  return placed;
+}
+
+function lastAtOrBelow(seqs: readonly number[], value: number): number | null {
+  let low = 0;
+  let high = seqs.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((seqs[middle] ?? Number.POSITIVE_INFINITY) <= value) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low === 0 ? null : (seqs[low - 1] ?? null);
+}
+
+/** A value that a newer core can send and this UI does not know. */
+function unknownValue<T>(_value: never, fallback: T): T {
+  return fallback;
 }

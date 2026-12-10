@@ -10,6 +10,7 @@ import { HUMAN, member, message } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { parseMentions } from "../composer/mentions";
 import { Timeline } from "../timeline/Timeline";
+import { M2_PROPS } from "../timeline/testProps";
 import type { BodyNode } from "./pipeline";
 
 /** A body with this text makes the remark plugin throw. */
@@ -83,7 +84,7 @@ function expectOneFallback(middle: string): void {
 test("a body whose parse throws shows as plain text with its header; the others keep their Markdown", () => {
   const middle = `**${BREAKS_PARSE}** and more`;
   const caught: unknown[] = [];
-  render(<Timeline messages={threeMessages(middle)} members={members} />, {
+  render(<Timeline {...M2_PROPS} messages={threeMessages(middle)} members={members} />, {
     onCaughtError: (error) => caught.push(error),
   });
   expect(caught).toHaveLength(0);
@@ -93,7 +94,7 @@ test("a body whose parse throws shows as plain text with its header; the others 
 test("a body whose render throws stops at its own boundary", () => {
   const middle = `**${BREAKS_RENDER}** and more`;
   const caught: unknown[] = [];
-  render(<Timeline messages={threeMessages(middle)} members={members} />, {
+  render(<Timeline {...M2_PROPS} messages={threeMessages(middle)} members={members} />, {
     onCaughtError: (error) => caught.push(error),
   });
   expect(caught).toHaveLength(1);

@@ -67,9 +67,12 @@ export const SEND_TIMEOUT_TEXT =
  * human, in the order of the snapshot. The human can send to each other
  * member and to `@all`. The recipients are the `@names` in the text that the
  * timeline shows outside code (`mentions.ts`). The "To" line below the text
- * box always shows the recipients that a send gives. M1 has no moderator, so
- * a message needs a recipient. An `fyi` needs none: the hub stores it and
- * gives it to no agent (PRD 7.2 rule 2). A token that is not a member name
+ * box always shows the recipients that a send gives. `@all` names each agent.
+ * With a moderator in the room (an active agent with `isModerator`), a
+ * message with no recipient goes to the moderator, which routes it (PRD 7.2
+ * rule 4, design-m2 11.4). With no moderator, a message needs a recipient
+ * (PRD 4 F4, the M1 rule). An `fyi` needs none: the hub stores it and gives
+ * it to no agent (PRD 7.2 rule 2). A token that is not a member name
  * never blocks a send. It shows in the "To" line as not a recipient, with a
  * warning when it is probably a wrong spelling of a name.
  *
@@ -139,6 +142,12 @@ export function Composer(props: {
     () => new Map(recipients.map((member) => [member.name, member.role])),
     [recipients],
   );
+  // The moderator of the room. The hub is the authority: it sends a message
+  // with no recipient to the active moderator, or refuses it.
+  const moderator = useMemo(
+    () => recipients.find((member) => member.kind === "agent" && member.isModerator)?.name ?? null,
+    [recipients],
+  );
 
   // The parse runs in the worker (`runner.ts`). While the newest text has no
   // result, the "To" line says so and Send waits: the recipients that a send
@@ -161,7 +170,9 @@ export function Composer(props: {
   const empty = text.trim().length === 0;
   const stored = kind === "fyi";
   const noRecipient = mentions.recipients.length === 0;
-  const canSend = !disabled && !sending && !empty && !checking && (stored || !noRecipient);
+  const toModerator = noRecipient && !stored && moderator !== null;
+  const canSend =
+    !disabled && !sending && !empty && !checking && (stored || !noRecipient || toModerator);
 
   useEffect(() => {
     textNow.current = text;
@@ -314,7 +325,7 @@ export function Composer(props: {
     }
   }
 
-  const route = checking ? CHECKING_TEXT : routeText(mentions, stored);
+  const route = checking ? CHECKING_TEXT : routeText(mentions, stored, moderator);
   const warning = typoWarning(mentions.unknown, names);
   const others = otherTokensText(mentions.unknown, names);
   const hint = disabled ? "The room is not running. You cannot send messages now." : null;
@@ -414,7 +425,9 @@ export function Composer(props: {
       )}
       <p
         id={ids.to}
-        className={noRecipient && !stored ? "composer-to composer-to-none" : "composer-to"}
+        className={
+          noRecipient && !stored && !toModerator ? "composer-to composer-to-none" : "composer-to"
+        }
       >
         {route}
         {others !== null && <span className="composer-others"> {others}</span>}
@@ -474,17 +487,27 @@ export function Composer(props: {
 /** The "To" line: who gets the message. */
 const NO_MENTIONS: Mentions = { recipients: [], unknown: [] };
 
+/** The "To" line with no recipient in a room with no moderator: Send waits. */
+export const NO_RECIPIENT_TEXT =
+  "To: nobody. Name an agent with @, or use @all. This room has no moderator.";
+
 /** The "To" line while the parse of the newest text runs. */
 export const CHECKING_TEXT = "To: checking the names…";
 
-export function routeText(mentions: Mentions, stored: boolean): string {
+/**
+ * The "To" line. `moderator` is the name of the moderator of the room, or
+ * `null` when the room has none.
+ */
+export function routeText(mentions: Mentions, stored: boolean, moderator: string | null): string {
   const { recipients } = mentions;
   if (stored) {
     const named = recipients.length === 0 ? "" : ` Named: ${namesText(recipients)}.`;
     return `To: nobody. An FYI is stored only: no agent gets it.${named}`;
   }
   if (recipients.length === 0) {
-    return "To: nobody. Name an agent with @, or use @all. This room has no moderator.";
+    return moderator === null
+      ? NO_RECIPIENT_TEXT
+      : `To: the moderator, ${moderator}. With no name, the message goes to the moderator, which routes it.`;
   }
   return `To: ${namesText(recipients)}.`;
 }
