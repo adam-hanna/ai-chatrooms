@@ -296,7 +296,10 @@ async fn a_first_start_refuses_a_branch_that_exists() {
     let f = Fixture::new().await;
     let repo = f.repo("repo");
     let plan = f.plan(&repo, "impl", None);
-    f.sh(&repo, &["branch", &plan.branch]);
+    // The branch has a commit of its own.
+    f.sh(&repo, &["checkout", "-q", "-b", &plan.branch]);
+    f.commit(&repo, "own.txt", "own work");
+    f.sh(&repo, &["checkout", "-q", "main"]);
     let error = f.git.ensure(&plan, true).await.unwrap_err();
     assert_eq!(error, WorktreeError::BranchExists(plan.branch.clone()));
     assert_eq!(
@@ -307,6 +310,39 @@ async fn a_first_start_refuses_a_branch_that_exists() {
         )
     );
     assert!(!plan.path.exists());
+}
+
+/// Issue #248: an app quit can stop git during a first `git worktree add`.
+/// git then keeps the branch, at the base commit. The next first start
+/// deletes that branch and adds the worktree. A branch at the base commit
+/// that another worktree uses stays.
+#[tokio::test]
+async fn a_first_start_replaces_the_branch_of_an_add_that_stopped() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    f.sh(&repo, &["branch", &plan.branch]);
+    f.git.ensure(&plan, true).await.unwrap();
+    assert_eq!(f.current_branch(&plan.path), plan.branch);
+
+    let other = f.plan(&repo, "review", None);
+    f.sh(&repo, &["branch", &other.branch]);
+    let elsewhere = f.root.join("elsewhere");
+    f.sh(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            elsewhere.to_str().unwrap(),
+            &other.branch,
+        ],
+    );
+    assert_eq!(
+        f.git.ensure(&other, true).await,
+        Err(WorktreeError::BranchExists(other.branch.clone()))
+    );
+    assert!(f.branches(&repo).contains(&other.branch));
+    f.assert_each_run_ended().await;
 }
 
 #[tokio::test]
@@ -915,7 +951,11 @@ async fn parallel_calls_in_one_repository_run_one_worktree_step_at_a_time() {
     }
     for plan in &plans {
         assert_eq!(f.current_branch(&plan.path), plan.branch);
-        assert!(git.status(plan).await.unwrap().exists);
+    }
+    // Issue #248: the calls of `status` also run at the same time.
+    let statuses = plans.iter().map(|plan| git.status(plan));
+    for status in futures::future::join_all(statuses).await {
+        assert!(status.unwrap().exists);
     }
     let removes = plans.iter().map(|plan| git.remove(plan, false));
     for result in futures::future::join_all(removes).await {
@@ -969,4 +1009,93 @@ fn the_stub_git_of_macos_counts_as_no_git() {
     assert!(!platform::git_stub_without_tools(
         "fatal: not a git repository (or any of the parent directories): .git"
     ));
+}
+
+/// Waits until the folder of the plan exists: `git worktree add` makes it
+/// before the checkout.
+async fn wait_for_folder(plan: &WorktreePlan) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !plan.path.exists() {
+        assert!(std::time::Instant::now() < deadline, "no worktree add");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Issue #248: a call of `ensure` that is dropped during its
+/// `git worktree add` keeps the lock of the repository until that git run
+/// ended. The next call for the same repository runs no worktree step
+/// before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_ensure_keeps_the_repository_lock_until_git_ends() {
+    let f = Fixture::new().await;
+    let repo = filtered_repo(&f);
+    smudge(&f, &repo, "sleep 2; cat", true);
+    let bin = overlap_git(&f);
+    let git = f.runner(&[], Some(&bin));
+    let first = f.plan(&repo, "first", None);
+    let second = f.plan(&repo, "second", None);
+    let mut dropped = Box::pin(git.ensure(&first, false));
+    tokio::select! {
+        result = &mut dropped => panic!("the add ended before the drop: {result:?}"),
+        () = wait_for_folder(&first) => {}
+    }
+    drop(dropped);
+    git.ensure(&second, true).await.unwrap();
+    let overlaps = std::fs::read_to_string(bin.join("git.overlap")).unwrap_or_default();
+    assert!(
+        overlaps.is_empty(),
+        "worktree runs at the same time:\n{overlaps}"
+    );
+    // The task of the dropped call ended its steps.
+    assert_eq!(f.current_branch(&first.path), first.branch);
+    assert_eq!(f.current_branch(&second.path), second.branch);
+    f.assert_each_run_ended().await;
+}
+
+/// Issue #248: `delete_worktree` takes no lock of the supervisor. A
+/// `remove` during an `ensure` of the same plan waits for the lock of the
+/// repository, so it never runs between the steps of the `ensure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remove_during_an_ensure_of_the_same_plan_waits_for_it() {
+    let f = Fixture::new().await;
+    let repo = filtered_repo(&f);
+    smudge(&f, &repo, "sleep 1; cat", false);
+    let plan = f.plan(&repo, "impl", None);
+    let ensure = tokio::spawn({
+        let (git, plan) = (f.git.clone(), plan.clone());
+        async move { git.ensure(&plan, true).await }
+    });
+    wait_for_folder(&plan).await;
+    f.git.remove(&plan, false).await.unwrap();
+    ensure.await.unwrap().unwrap();
+    assert!(!plan.path.exists());
+    assert!(f.branches(&repo).contains(&plan.branch));
+    f.assert_each_run_ended().await;
+}
+
+/// Review of PR #251: `toplevel` runs one git command.
+#[tokio::test]
+async fn toplevel_runs_one_git_command() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let inner = repo.join("src");
+    std::fs::create_dir_all(&inner).unwrap();
+    let bin = f.fake_git();
+    let git = f.runner(&[], Some(&bin));
+    assert_eq!(git.toplevel(&inner).await, Ok(repo.clone()));
+    let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    let plain = f.root.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let error = git.toplevel(&plain).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WorktreeError::Git {
+                step: "rev-parse",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
