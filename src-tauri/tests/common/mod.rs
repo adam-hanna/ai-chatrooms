@@ -112,17 +112,28 @@ impl EventSink for Sink {
 
 /// Waits until `check` is true. Each event of the sink checks it again, and at
 /// the latest after [`RECHECK`]. After [`WAIT`] the test fails with `what`.
-pub async fn eventually(sink: &Sink, what: &str, mut check: impl AsyncFnMut() -> bool) {
+pub async fn eventually(sink: &Sink, what: &str, check: impl AsyncFnMut() -> bool) {
+    eventually_or(sink, what, check, async || String::new()).await;
+}
+
+/// As [`eventually`], but at the deadline the failure text also holds the
+/// text of `describe`, for example the state of each member.
+pub async fn eventually_or(
+    sink: &Sink,
+    what: &str,
+    mut check: impl AsyncFnMut() -> bool,
+    mut describe: impl AsyncFnMut() -> String,
+) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let mut progress = sink.progress();
         if check().await {
             return;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no progress in {WAIT:?} while the test waits for: {what}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let details = describe().await;
+            panic!("no progress in {WAIT:?} while the test waits for: {what}\n{details}");
+        }
         let _ = tokio::time::timeout(RECHECK, progress.changed()).await;
     }
 }
