@@ -795,6 +795,10 @@ impl Hub {
                     &row, &roster, count,
                 )));
         }
+        // The reply decided a message: the moderator needs no row of it.
+        if decision.is_some() {
+            self.close_decided_rows(&roster, &mut after).await;
+        }
         // The escalation timer of rule 4 (PRD 7.3).
         self.after_post(&room, &message);
         self.refresh_quiet(&room.id, &mut after).await;
@@ -1195,7 +1199,10 @@ impl Hub {
         let mut after = After::default();
         for delivery in &changed {
             match delivery.state {
-                DeliveryState::Pending => pending = pending.saturating_add(1),
+                // A re-flagged row is not in the pending count.
+                DeliveryState::Pending if !delivery.reflagged => {
+                    pending = pending.saturating_add(1);
+                }
                 DeliveryState::Failed => {
                     let message = open.iter().find(|(open_delivery, _)| {
                         open_delivery.room_id == delivery.room_id
@@ -1222,7 +1229,7 @@ impl Hub {
                         "a delivery failed"
                     );
                 }
-                DeliveryState::InTurn | DeliveryState::Done => {}
+                DeliveryState::Pending | DeliveryState::InTurn | DeliveryState::Done => {}
             }
         }
         if !changed.is_empty() || reflagged > 0 {

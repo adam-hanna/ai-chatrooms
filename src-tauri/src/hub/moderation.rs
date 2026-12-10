@@ -205,6 +205,8 @@ impl Hub {
                     needs_human.saturating_sub(1),
                 )));
         }
+        // A decided message needs no `needs_routing` row of the moderator.
+        self.close_decided_rows(&roster, &mut after).await;
         // A route to the moderator turns its `in_turn` row into a `pending`
         // row: that can free its turn slot (`docs/design-m2.md`, section 5.5).
         if before
@@ -871,6 +873,42 @@ impl Hub {
             });
         }
         Ok(())
+    }
+
+    /// After the commit of a decision (a route, a dismiss, a reply): closes
+    /// each `pending` `needs_routing` row of the active moderator whose
+    /// message is decided (`close_decided`: `done`, no turn), and emits its
+    /// new pending count. A re-flagged row waits for no claim, so without
+    /// this step it stays `pending` until the next delivery of the
+    /// moderator, and a remove of the moderator then fails it (review of PR
+    /// #257, P2-1). A route to the moderator makes a routed row
+    /// (`needs_routing = 0`), which stays. A failure is logged: the next
+    /// claim of the moderator closes the rows.
+    pub(super) async fn close_decided_rows(&mut self, roster: &[Member], after: &mut After) {
+        let Some(moderator) = moderator_of(roster) else {
+            return;
+        };
+        match self.writer.close_decided(&moderator.id).await {
+            Ok(0) => {}
+            Ok(closed) => {
+                tracing::debug!(member = %moderator.id, closed, "the hub closed the rows of decided messages");
+                match self.pending_of(moderator).await {
+                    Ok(count) => {
+                        after
+                            .events
+                            .push(UiEvent::MemberChanged(MemberView::from_member(
+                                moderator, count,
+                            )))
+                    }
+                    Err(error) => {
+                        tracing::warn!(member = %moderator.id, %error, "cannot read the pending count of the moderator")
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(member = %moderator.id, %error, "cannot close the rows of decided messages; the next claim closes them")
+            }
+        }
     }
 
     /// Removes the deadline of a decided message.

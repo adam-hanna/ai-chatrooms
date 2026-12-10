@@ -1431,3 +1431,145 @@ async fn a_failed_delivery_of_a_routed_message_keeps_the_decision() {
     assert_eq!(last.failed_for, [impl_id]);
     assert!(last.decision.is_some());
 }
+
+/// The lead row of a message, by name.
+async fn lead_row(h: &Harness, room: &RoomId, seq: Seq) -> Delivery {
+    h.deliveries(room, seq)
+        .await
+        .into_iter()
+        .find(|(name, _)| name == "lead")
+        .map(|(_, delivery)| delivery)
+        .unwrap()
+}
+
+/// Review of PR #257, P2-1: a decision of the human (a dismiss, a reply, a
+/// route to another member) closes the re-flagged row of the moderator, with
+/// no turn. A later remove of the moderator thus fails none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decision_of_the_human_closes_the_re_flagged_row_of_the_moderator() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let dismissed = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let answered = h
+        .agent(&room, "reviewer", draft(&[], "and who?"))
+        .await
+        .unwrap();
+    let routed = h
+        .agent(&room, "impl", draft(&[], "which one?"))
+        .await
+        .unwrap();
+    let seqs = [dismissed.seq, answered.seq, routed.seq];
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    for seq in seqs {
+        let row = lead_row(&h, &room, seq).await;
+        assert_eq!(row.state, DeliveryState::Pending, "#{seq}");
+        assert!(row.reflagged, "#{seq}");
+    }
+
+    h.decide_as(&room, "human", dismissed.seq, dismiss("not needed"))
+        .await
+        .unwrap();
+    h.human(&room, reply(&["reviewer"], "you do", answered.seq))
+        .await
+        .unwrap();
+    h.decide_as(&room, "human", routed.seq, route(&["reviewer"], None))
+        .await
+        .unwrap();
+    for seq in seqs {
+        let row = lead_row(&h, &room, seq).await;
+        assert_eq!(row.state, DeliveryState::Done, "#{seq}");
+        assert_eq!(row.turn_id, None, "#{seq}: no turn took it");
+    }
+
+    h.sink.take();
+    let lead = h.id(&room, "lead").await;
+    h.hub.remove_member(lead.clone()).await.unwrap();
+    for seq in seqs {
+        assert!(
+            h.appended(seq)
+                .iter()
+                .all(|view| !view.failed_for.contains(&lead)),
+            "#{seq}"
+        );
+        assert_eq!(lead_row(&h, &room, seq).await.state, DeliveryState::Done);
+    }
+}
+
+/// A route of a re-flagged message to the moderator makes one routed row,
+/// and the pending count of the moderator grows by one (the re-flagged row
+/// was not counted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_of_a_re_flagged_message_to_the_moderator_counts_one_pending_row() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    h.sink.take();
+    h.decide_as(&room, "human", asked.seq, route(&["lead"], Some("yours")))
+        .await
+        .unwrap();
+    let lead = h.id(&room, "lead").await;
+    let counts: Vec<u32> = h
+        .sink
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::MemberChanged(view) if view.id == lead => Some(view.pending_deliveries),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts.last(), Some(&1), "{counts:?}");
+    let row = lead_row(&h, &room, asked.seq).await;
+    assert_eq!(row.state, DeliveryState::Pending);
+    assert!(!row.reflagged && !row.needs_routing);
+    let batch = h.claim(&room, "lead", "in-2").await.unwrap();
+    assert_eq!(batch.items.len(), 1);
+}
+
+/// Review of PR #257, P3-1: a retry that returns a re-flagged row and a new
+/// row adds only the new row to the pending count, as `pending_counts` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_counts_no_re_flagged_row_as_pending() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    h.human(&room, draft(&["lead"], "status?")).await.unwrap();
+    let batch = h.claim(&room, "lead", "in-2").await.unwrap();
+    assert_eq!(batch.items.len(), 2);
+    h.sink.take();
+    let lead = h.id(&room, "lead").await;
+    h.hub
+        .finish_inputs(
+            lead.clone(),
+            vec![InputId::from("in-2")],
+            Some(ai_chatrooms::model::TurnId::from("in-2")),
+            InputOutcome::Retry {
+                count_attempt: false,
+            },
+        )
+        .await
+        .unwrap();
+    let counts: Vec<u32> = h
+        .sink
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::MemberChanged(view) if view.id == lead => Some(view.pending_deliveries),
+            _ => None,
+        })
+        .collect();
+    let store_count = h
+        .store
+        .pending_counts(&room)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(member, _)| *member == lead)
+        .map_or(0, |(_, count)| count);
+    assert_eq!(store_count, 1);
+    assert_eq!(counts.last(), Some(&store_count), "{counts:?}");
+}

@@ -516,11 +516,12 @@ impl Hub {
         };
         // A routed message keeps its decision line in the UI (review of PR
         // #241, P2-2).
+        // A failed read keeps the failure events, with no decision line.
         let decisions = match self.store.decisions(room, *first, *last).await {
             Ok(decisions) => decisions,
             Err(error) => {
                 tracing::warn!(room = %room, %error, "cannot read the decisions of the messages of a removed agent");
-                return;
+                Vec::new()
             }
         };
         for seq in failed {
