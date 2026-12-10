@@ -252,6 +252,10 @@ pub enum MemberErrorKind {
     /// The worktree step of the start failed (`docs/design-m2.md`, section
     /// 6.4).
     WorktreeFailed,
+    /// The provider reported a rate limit at too many turns in a row
+    /// (`docs/design-m2.md`, section 6.2). The messages wait; Retry tries
+    /// again.
+    RateLimited,
 }
 text_enum!(MemberErrorKind {
     LoginNeeded => "login_needed",
@@ -260,6 +264,7 @@ text_enum!(MemberErrorKind {
     ProcessExited => "process_exited",
     Other => "other",
     WorktreeFailed => "worktree_failed",
+    RateLimited => "rate_limited",
 });
 
 /// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and

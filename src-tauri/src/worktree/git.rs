@@ -10,7 +10,10 @@
 //! (`<common dir>/worktrees/`) holds the lock of that repository
 //! ([`lock_repo`]). git does not support two `git worktree add` runs on one
 //! repository at the same time: one of them can fail with
-//! `failed to read .git/worktrees/<name>/commondir` (issue #253).
+//! `failed to read .git/worktrees/<name>/commondir` (issue #253). The locked
+//! steps run in a task of their own that holds the lock ([`locked`]), so a
+//! caller that drops its future does not release the lock while a git run
+//! of those steps still runs (issue #248).
 //!
 //! The manager changes only the git state of the plan: the worktree at its
 //! path (in `<repo>/.aichatrooms/worktrees/`), its branch (made by this
@@ -318,20 +321,24 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("").trim_end()
 }
 
+/// The top-level folder of the repository that holds `path`: one
+/// `git rev-parse --show-toplevel` (review of PR #251). A folder that is not
+/// in a repository gives the error of git.
+pub(super) async fn toplevel(git: &Git, path: &Path) -> Result<PathBuf, WorktreeError> {
+    let output = run_ok(
+        git,
+        Run::read(path, "rev-parse", &[os("rev-parse"), os("--show-toplevel")]),
+    )
+    .await?;
+    Ok(PathBuf::from(first_line(&output.stdout)))
+}
+
 /// The git state of a folder. It never fails: a failure is in
 /// [`RepoInfo::error`].
 pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
     let shown = path.to_string_lossy().into_owned();
-    let toplevel = match run(
-        git,
-        Run::read(path, "rev-parse", &[os("rev-parse"), os("--show-toplevel")]),
-    )
-    .await
-    {
-        Ok(output) if output.success() => first_line(&output.stdout).to_owned(),
-        Ok(output) => {
-            return RepoInfo::not_a_repo(shown, Some(output.error("rev-parse").to_string()));
-        }
+    let toplevel = match toplevel(git, path).await {
+        Ok(toplevel) => toplevel.to_string_lossy().into_owned(),
         Err(error) => return RepoInfo::not_a_repo(shown, Some(error.to_string())),
     };
     let mut info = RepoInfo {
@@ -440,6 +447,7 @@ pub(super) fn parse_worktree_list(text: &str) -> Vec<Entry> {
 }
 
 /// The repository of a plan.
+#[derive(Debug, Clone)]
 struct Repo {
     /// The real path of the common git folder. It holds the worktree list,
     /// and it is the key of [`lock_repo`].
@@ -563,6 +571,30 @@ async fn lock_repo(repo: &Repo) -> tokio::sync::OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
+/// Runs `steps` under the lock of the repository, in a task that owns the
+/// lock (issue #248). When the caller drops its future, the task still runs
+/// the steps to their end, and only then releases the lock. So another call
+/// for the same repository never starts a worktree step while a git run of
+/// a dropped call still runs. A first start of the supervisor is not
+/// dropped (`docs/design-m2.md`, section 6.4); the lock covers the other
+/// calls.
+async fn locked<T, F>(repo: &Repo, steps: F) -> Result<T, WorktreeError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, WorktreeError>> + Send + 'static,
+{
+    let guard = lock_repo(repo).await;
+    let task = tokio::spawn(async move {
+        let result = steps.await;
+        drop(guard);
+        result
+    });
+    task.await.map_err(|error| WorktreeError::Git {
+        step: "worktree lock",
+        message: error.to_string(),
+    })?
+}
+
 /// Each worktree of the repository.
 async fn worktrees(git: &Git, plan: &WorktreePlan) -> Result<Vec<Entry>, WorktreeError> {
     let output = run_ok(
@@ -578,10 +610,10 @@ async fn worktrees(git: &Git, plan: &WorktreePlan) -> Result<Vec<Entry>, Worktre
 }
 
 /// The entry of the path of the plan, if any.
-fn entry_at(entries: Vec<Entry>, repo: &Repo) -> Option<Entry> {
+fn entry_at<'a>(entries: &'a [Entry], repo: &Repo) -> Option<&'a Entry> {
     let wanted = real(&repo.path);
     entries
-        .into_iter()
+        .iter()
         .find(|entry| entry.path == repo.path || real(&entry.path) == wanted)
 }
 
@@ -717,30 +749,50 @@ pub(super) async fn ensure(
         .await
         .map_err(|error| exclude_error(error.to_string()))?
         .map_err(|error| exclude_error(error.to_string()))?;
-    let _repo_lock = lock_repo(&repo).await;
+    let (git, plan, owned) = (git.clone(), plan.clone(), repo.clone());
+    locked(&repo, async move {
+        ensure_locked(&git, &plan, &owned, first_start).await
+    })
+    .await
+}
+
+/// The steps of [`ensure`] on the worktree list. The caller holds the lock
+/// of the repository.
+async fn ensure_locked(
+    git: &Git,
+    plan: &WorktreePlan,
+    repo: &Repo,
+    first_start: bool,
+) -> Result<(), WorktreeError> {
     let folder_exists = std::fs::symlink_metadata(&repo.path).is_ok();
-    let entry = entry_at(worktrees(git, plan).await?, &repo);
+    let entries = worktrees(git, plan).await?;
+    let entry = entry_at(&entries, repo);
     if folder_exists {
         // Case 1: the worktree is on its branch, and the folder is that
         // worktree. Case 2: something else.
-        let on_branch = entry.as_ref().is_some_and(|entry| {
+        let on_branch = entry.is_some_and(|entry| {
             !entry.prunable && entry.branch.as_deref() == Some(plan.branch.as_str())
         });
-        return if on_branch && is_own_worktree(git, &repo).await? {
+        return if on_branch && is_own_worktree(git, repo).await? {
             Ok(())
         } else {
             Err(WorktreeError::PathTaken(plan.path.clone()))
         };
     }
-    let exists = branch_exists(git, plan).await?;
+    let has_entry = entry.is_some();
+    let mut exists = branch_exists(git, plan).await?;
     if exists && first_start {
-        // Case 3.
-        return Err(WorktreeError::BranchExists(plan.branch.clone()));
+        // Case 3, unless the branch is the rest of a first add that stopped
+        // (issue #248).
+        if !drop_stopped_add_branch(git, plan, repo, &entries).await? {
+            return Err(WorktreeError::BranchExists(plan.branch.clone()));
+        }
+        exists = false;
     }
     // The user deleted the folder: git still lists it. Remove that entry
     // only.
-    if entry.is_some() {
-        remove_entry(git, &repo, plan, true).await?;
+    if has_entry {
+        remove_entry(git, repo, plan, true).await?;
     }
     let path = repo.path.as_os_str();
     if exists {
@@ -757,18 +809,7 @@ pub(super) async fn ensure(
         return Ok(());
     }
     // Case 5: a new branch from the base.
-    let base = plan.base.as_deref().unwrap_or("HEAD");
-    let base_commit = if base.starts_with('-') {
-        None
-    } else {
-        commit_of(git, plan, base).await?
-    };
-    let Some(base_commit) = base_commit else {
-        return Err(WorktreeError::Git {
-            step: "worktree add",
-            message: format!("the base {base} is not a commit"),
-        });
-    };
+    let base_commit = base_commit(git, plan).await?;
     let added = run_ok(
         git,
         Run::add(
@@ -785,11 +826,90 @@ pub(super) async fn ensure(
     )
     .await;
     if let Err(error) = added {
-        undo_add(git, &repo, plan, &base_commit).await;
+        undo_add(git, repo, plan, &base_commit).await;
         return Err(error);
     }
     tracing::debug!("a worktree is added on a new branch");
     Ok(())
+}
+
+/// The commit of the base of the plan: `rooms.base_branch`, or `HEAD`.
+async fn base_commit(git: &Git, plan: &WorktreePlan) -> Result<String, WorktreeError> {
+    let base = plan.base.as_deref().unwrap_or("HEAD");
+    let commit = if base.starts_with('-') {
+        None
+    } else {
+        commit_of(git, plan, base).await?
+    };
+    commit.ok_or_else(|| WorktreeError::Git {
+        step: "worktree add",
+        message: format!("the base {base} is not a commit"),
+    })
+}
+
+/// A first start found the branch of the plan (issue #248). When it is the
+/// rest of a first `git worktree add -b` that stopped (for example at an app
+/// quit), this deletes it and returns `true`: no worktree other than the
+/// stale entry of the plan path uses it, and it points at the base commit,
+/// so it holds no commit of its own. Else it returns `false`, and the branch
+/// stays (`BranchExists`). The caller holds the lock of the repository.
+async fn drop_stopped_add_branch(
+    git: &Git,
+    plan: &WorktreePlan,
+    repo: &Repo,
+    entries: &[Entry],
+) -> Result<bool, WorktreeError> {
+    let wanted = real(&repo.path);
+    let used = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(plan.branch.as_str())
+            && entry.path != repo.path
+            && real(&entry.path) != wanted
+    });
+    if used {
+        return Ok(false);
+    }
+    let reference = format!("refs/heads/{}", plan.branch);
+    let (Some(branch_commit), Ok(base_commit)) = (
+        commit_of(git, plan, &reference).await?,
+        base_commit(git, plan).await,
+    ) else {
+        return Ok(false);
+    };
+    if branch_commit != base_commit {
+        return Ok(false);
+    }
+    let deleted = delete_branch_at(git, plan, &base_commit).await;
+    if deleted {
+        tracing::debug!("the branch of a first add that stopped is deleted");
+    }
+    Ok(deleted)
+}
+
+/// `git update-ref -d refs/heads/<branch> <commit>`: deletes the branch of
+/// the plan only when it still points at `commit`. Returns `true` when the
+/// branch is deleted. A failure is only logged.
+async fn delete_branch_at(git: &Git, plan: &WorktreePlan, commit: &str) -> bool {
+    let reference = format!("refs/heads/{}", plan.branch);
+    match run(
+        git,
+        Run::write(
+            &plan.repo,
+            "update-ref",
+            &[os("update-ref"), os("-d"), os(&reference), os(commit)],
+        ),
+    )
+    .await
+    {
+        Ok(output) if output.success() => true,
+        Ok(output) => {
+            tracing::debug!(error = %output.error("update-ref"), "the branch stays");
+            false
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the branch stays");
+            false
+        }
+    }
 }
 
 /// After a failed or stopped `worktree add -b`: git makes the branch before
@@ -825,24 +945,9 @@ async fn undo_add(git: &Git, repo: &Repo, plan: &WorktreePlan, base_commit: &str
         // Another worktree uses the branch: keep it.
         return;
     }
-    let reference = format!("refs/heads/{}", plan.branch);
-    // `update-ref -d <ref> <old>` deletes the branch only when it still
-    // points at the base commit.
-    match run(
-        git,
-        Run::write(
-            &plan.repo,
-            "update-ref",
-            &[os("update-ref"), os("-d"), os(&reference), os(base_commit)],
-        ),
-    )
-    .await
-    {
-        Ok(output) if output.success() => tracing::debug!("the branch of a failed add is deleted"),
-        Ok(output) => {
-            tracing::debug!(error = %output.error("update-ref"), "the branch of a failed add stays")
-        }
-        Err(error) => tracing::debug!(%error, "the branch of a failed add stays"),
+    // The branch is deleted only when it still points at the base commit.
+    if delete_branch_at(git, plan, base_commit).await {
+        tracing::debug!("the branch of a failed add is deleted");
     }
 }
 
@@ -854,8 +959,12 @@ pub(super) async fn status(
 ) -> Result<WorktreeStatus, WorktreeError> {
     let repo = open_repo(git, plan).await?;
     let exists = repo.path.is_dir() && {
-        let _repo_lock = lock_repo(&repo).await;
-        entry_at(worktrees(git, plan).await?, &repo).is_some_and(|entry| !entry.prunable)
+        let (git, plan, owned) = (git.clone(), plan.clone(), repo.clone());
+        locked(&repo, async move {
+            let entries = worktrees(&git, &plan).await?;
+            Ok(entry_at(&entries, &owned).is_some_and(|entry| !entry.prunable))
+        })
+        .await?
     };
     let ahead = if branch_exists(git, plan).await? {
         let base = plan.base.as_deref().unwrap_or("HEAD");
@@ -901,16 +1010,29 @@ pub(super) async fn remove(
     force: bool,
 ) -> Result<(), WorktreeError> {
     let repo = open_repo(git, plan).await?;
-    let _repo_lock = lock_repo(&repo).await;
-    let entry = entry_at(worktrees(git, plan).await?, &repo);
+    let (git, plan, owned) = (git.clone(), plan.clone(), repo.clone());
+    locked(&repo, async move {
+        remove_locked(&git, &plan, &owned, force).await
+    })
+    .await
+}
+
+/// The steps of [`remove`]. The caller holds the lock of the repository.
+async fn remove_locked(
+    git: &Git,
+    plan: &WorktreePlan,
+    repo: &Repo,
+    force: bool,
+) -> Result<(), WorktreeError> {
+    let has_entry = entry_at(&worktrees(git, plan).await?, repo).is_some();
     let folder_exists = std::fs::symlink_metadata(&repo.path).is_ok();
-    match (entry, folder_exists) {
-        (None, false) => return Ok(()),
+    match (has_entry, folder_exists) {
+        (false, false) => return Ok(()),
         // Never delete a folder that is not the worktree.
-        (None, true) => return Err(WorktreeError::PathTaken(plan.path.clone())),
-        (Some(_), false) => return remove_entry(git, &repo, plan, false).await,
-        (Some(_), true) => {
-            if !is_own_worktree(git, &repo).await? {
+        (false, true) => return Err(WorktreeError::PathTaken(plan.path.clone())),
+        (true, false) => return remove_entry(git, repo, plan, false).await,
+        (true, true) => {
+            if !is_own_worktree(git, repo).await? {
                 return Err(WorktreeError::PathTaken(plan.path.clone()));
             }
         }
@@ -918,7 +1040,7 @@ pub(super) async fn remove(
     if !force && dirty(git, &repo.path).await? {
         return Err(WorktreeError::Dirty);
     }
-    remove_entry(git, &repo, plan, force).await?;
+    remove_entry(git, repo, plan, force).await?;
     // The folder of the room goes when it holds no other worktree.
     if let Some(room_dir) = repo.path.parent() {
         let _ = std::fs::remove_dir(room_dir);

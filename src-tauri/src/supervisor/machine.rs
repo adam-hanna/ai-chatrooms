@@ -85,9 +85,11 @@
 //!   When that turn ends `Failed`, its input returns with no attempt, and
 //!   the member is `held` until the reset time and at least the backoff
 //!   ([`rate_limit_backoff`]). After [`RATE_LIMITS_BEFORE_ERROR`] holds in
-//!   a row, the next rate-limited turn puts the member in `error`, and its
-//!   input stays `pending`. Such a turn is no progress and uses no
-//!   automatic restart.
+//!   a row, the next rate-limited turn puts the member in `error`
+//!   (`RateLimited`), and its input stays `pending`. Such a turn is no
+//!   progress and uses no automatic restart. An exit during a rate-limited
+//!   hold restarts the agent, and the member goes back to `held` until the
+//!   `Timer` of the hold (review of PR #247, issue #248).
 //! - **`Stop`.** One member stops while the app runs (a closed room, a
 //!   removed member). Unlike `Shutdown`, the machine keeps sending each
 //!   failed finish, status and session end, so the actor ends only when
@@ -133,8 +135,9 @@ pub const RATE_LIMIT_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 /// Retry tries again. So an error that a driver takes for a rate limit by
 /// mistake cannot hold the member for ever (review of PR #235), and no
 /// delivery loses an attempt or fails (review of PR #247): the input of
-/// each rate-limited turn returns with no attempt. A turn that completes
-/// and a Retry of the user reset the count.
+/// each rate-limited turn returns with no attempt. A delivery turn that
+/// completes and a Retry in `error` reset the count. A Retry in `held` only
+/// claims at once: the count stays (issue #248).
 pub const RATE_LIMITS_BEFORE_ERROR: u32 = 5;
 
 /// The least wait after `in_row` rate-limited turns in a row (from 1): 60 s,
@@ -277,12 +280,17 @@ pub struct Machine {
     /// Why the member is `held`. `Some` only in the state `held`.
     hold: Option<Hold>,
     /// Rate-limited turns in a row. A delivery turn that completes and a
-    /// Retry of the user reset it. It sets the backoff and the limit of
-    /// [`RATE_LIMITS_BEFORE_ERROR`].
+    /// Retry in `error` reset it; a Retry in `held` does not. It sets the
+    /// backoff and the limit of [`RATE_LIMITS_BEFORE_ERROR`].
     rate_limits: u32,
     /// A rate-limited turn ended: the member goes to `held` and not to `idle`
     /// at the end of the step. The reset time of the CLI, when it gave one.
     rate_hold_due: Option<Option<UnixMillis>>,
+    /// A rate-limited hold that an automatic restart interrupted (issue
+    /// #248). When the restart is complete, the member goes back to `held`
+    /// with it, and not to `idle`: a claim before the reset would only hit
+    /// the limit again. The `Timer` of the hold or a Retry ends it.
+    kept_rate_hold: Option<Hold>,
     /// The member stopped by `Stop`, not by `Shutdown`: the machine keeps
     /// sending each failed finish, status and session end.
     stopped_by_stop: bool,
@@ -328,6 +336,7 @@ impl fmt::Debug for Machine {
             .field("want_claim", &self.want_claim)
             .field("hold", &self.hold)
             .field("rate_limits", &self.rate_limits)
+            .field("kept_rate_hold", &self.kept_rate_hold)
             .field("stopped_by_stop", &self.stopped_by_stop)
             .finish_non_exhaustive()
     }
@@ -365,6 +374,7 @@ impl Machine {
             hold: None,
             rate_limits: 0,
             rate_hold_due: None,
+            kept_rate_hold: None,
             stopped_by_stop: false,
             session_ended: false,
         }
@@ -1156,8 +1166,15 @@ impl Machine {
     fn on_retry(&mut self, out: &mut Vec<Effect>) {
         if self.state == MemberState::Held {
             // `docs/design-m2.md`, section 6.2: a Retry of the user claims at
-            // once, also in a rate-limited hold.
+            // once, also in a rate-limited hold. The count of rate limits
+            // stays: only a Retry in `error` resets it.
             self.want_claim = true;
+            return;
+        }
+        if self.kept_rate_hold.take().is_some() {
+            // A Retry during the restart in a rate-limited hold: the member
+            // claims when the restart is complete (issue #248).
+            Self::log(out, "Retry ends the rate-limited hold of the restart");
             return;
         }
         if self.state != MemberState::Error {
@@ -1354,11 +1371,25 @@ impl Machine {
     // ---- turns ----
 
     fn become_idle(&mut self, out: &mut Vec<Effect>) {
-        self.state = MemberState::Idle;
-        self.error = None;
-        self.hold = None;
         // The restart is complete.
         self.restarting = false;
+        self.error = None;
+        if let Some(hold) = self.kept_rate_hold.take() {
+            // Issue #248: the restart interrupted a rate-limited hold. The
+            // member waits again for the `Timer` of that hold, which the
+            // actor keeps.
+            self.state = MemberState::Held;
+            self.hold = Some(hold);
+            self.want_claim = false;
+            Self::log(
+                out,
+                "the restart is complete; the rate-limited hold goes on",
+            );
+            self.set_status(out);
+            return;
+        }
+        self.state = MemberState::Idle;
+        self.hold = None;
         self.want_claim = true;
         self.set_status(out);
     }
@@ -1376,7 +1407,7 @@ impl Machine {
                      the messages wait; Retry tries again",
                     self.rate_limits
                 );
-                self.enter_error(MemberErrorKind::Other, message, false, out);
+                self.enter_error(MemberErrorKind::RateLimited, message, false, out);
             }
             Some(resets_at) => self.enter_rate_hold(resets_at, out),
             None => self.become_idle(out),
@@ -1405,6 +1436,10 @@ impl Machine {
     fn on_timer(&mut self, out: &mut Vec<Effect>) {
         if self.state == MemberState::Held {
             self.want_claim = true;
+        } else if self.kept_rate_hold.take().is_some() {
+            // Issue #248: the time of the hold came during a restart. The
+            // member claims when the restart is complete.
+            Self::log(out, "the rate-limited hold ended during the restart");
         } else {
             Self::log(
                 out,
@@ -1469,6 +1504,8 @@ impl Machine {
         // The session works: a restart is complete.
         self.restarting = false;
         self.want_claim = false;
+        // A new hold replaces the hold that a restart kept.
+        self.kept_rate_hold = None;
         self.hold = Some(Hold {
             reason: HoldReason::RateLimited,
             until: resets_at,
@@ -2438,6 +2475,15 @@ impl Machine {
             RestartCause::TurnRunning => "prompt returned TurnRunning".to_owned(),
         };
         Self::log(out, format!("{reason}; one automatic restart"));
+        // Issue #248: an exit in a rate-limited hold does not end the hold.
+        // The member goes back to `held` when the restart is complete.
+        if self.state == MemberState::Held
+            && let Some(hold) = self
+                .hold
+                .filter(|hold| hold.reason == HoldReason::RateLimited)
+        {
+            self.kept_rate_hold = Some(hold);
+        }
         if self.state != MemberState::Starting {
             self.state = MemberState::Starting;
             self.error = None;
@@ -2463,6 +2509,7 @@ impl Machine {
         self.want_claim = false;
         self.state = MemberState::Error;
         self.hold = None;
+        self.kept_rate_hold = None;
         self.error = Some(MemberError { kind, message });
         self.set_status(out);
     }
@@ -2519,6 +2566,7 @@ impl Machine {
         self.state = MemberState::Stopped;
         self.error = None;
         self.hold = None;
+        self.kept_rate_hold = None;
         self.call = None;
         self.launch = None;
         self.new_session = None;
@@ -3358,9 +3406,10 @@ mod tests {
     }
 
     /// Review of PR #247: after `RATE_LIMITS_BEFORE_ERROR` holds in a row,
-    /// the next rate-limited turn gives `error` with a rate-limit text, and
-    /// its input returns with no attempt. No turn counts an attempt. A Retry
-    /// of the user starts the count again.
+    /// the next rate-limited turn gives `error` (`RateLimited`, issue #248)
+    /// with a rate-limit text, and its input returns with no attempt. No turn
+    /// counts an attempt. A Retry in `held` claims and keeps the count; a
+    /// Retry in `error` starts the count again.
     #[test]
     fn a_rate_limit_after_the_limit_of_holds_gives_error_and_counts_no_attempt() {
         let limit = usize::try_from(RATE_LIMITS_BEFORE_ERROR).unwrap();
@@ -3378,7 +3427,14 @@ mod tests {
             }
             assert_eq!(m.state(), MemberState::Held, "{n}");
             claim += 1;
-            assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(claim))]);
+            // Issue #248: a Retry in `held` claims at once, and the count
+            // stays.
+            let wake = if n % 2 == 0 {
+                Input::Timer
+            } else {
+                Input::Retry
+            };
+            assert_eq!(run(&mut m, wake), vec![Effect::Claim(input(claim))]);
         }
         assert_eq!(afters, [60, 120, 240, 480, 900]);
 
@@ -3398,7 +3454,7 @@ mod tests {
             .iter()
             .position(|effect| matches!(effect, Effect::SetStatus(_)))
             .unwrap();
-        assert_eq!(error_status(&effects, index), MemberErrorKind::Other);
+        assert_eq!(error_status(&effects, index), MemberErrorKind::RateLimited);
         assert_eq!(m.state(), MemberState::Error);
         let message = m.status().error.map(|error| error.message).unwrap();
         assert!(message.contains("rate limit"), "{message}");
@@ -3439,6 +3495,97 @@ mod tests {
             MemberErrorKind::ProcessExited,
             "{effects:?}"
         );
+    }
+
+    /// `docs/design-m2.md`, section 6.2: a rate-limited first turn after
+    /// `RATE_LIMITS_BEFORE_ERROR` holds in a row also gives `error` (issue
+    /// #248).
+    #[test]
+    fn a_rate_limited_first_turn_after_the_limit_of_holds_gives_error() {
+        let mut m = prompting_first_turn();
+        m.rate_limits = RATE_LIMITS_BEFORE_ERROR;
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        run(&mut m, started("t1"));
+        run(&mut m, rate_limited(None));
+        let effects = run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
+        let index = effects
+            .iter()
+            .position(|effect| matches!(effect, Effect::SetStatus(_)))
+            .unwrap();
+        assert_eq!(error_status(&effects, index), MemberErrorKind::RateLimited);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::WakeAt { .. })),
+            "{effects:?}"
+        );
+    }
+
+    /// Issue #248 (review round 1 of PR #247, P3-1): an exit during a
+    /// rate-limited hold restarts the agent, and the member goes back to
+    /// `held` with the same hold. Only the `Timer` of the hold claims.
+    #[test]
+    fn an_exit_in_a_rate_limited_hold_keeps_the_hold_over_the_restart() {
+        let limit = hold(HoldReason::RateLimited, Some(9_000));
+        let mut m = idle_resumed();
+        rate_limited_turn(&mut m, input(1), "t1", Some(9_000));
+        assert_eq!(m.status(), held_status(limit));
+        assert_eq!(
+            run(&mut m, exited()),
+            vec![
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0"))
+            ]
+        );
+        assert_eq!(run(&mut m, Input::Resumed(Ok(()))), vec![]);
+        // The restart is complete: `held` again, with no claim.
+        assert_eq!(
+            run(&mut m, ready("s0")),
+            vec![Effect::SetStatus(held_status(limit))]
+        );
+        assert_eq!(run(&mut m, Input::Wake), vec![]);
+        assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(2))]);
+        assert_eq!(m.restarts, 1);
+    }
+
+    /// Issue #248: the `Timer` of a rate-limited hold, or a Retry, during
+    /// the restart ends the hold. The member claims when the restart is
+    /// complete.
+    #[test]
+    fn a_timer_or_a_retry_during_the_restart_ends_the_kept_hold() {
+        for end in [Input::Timer, Input::Retry] {
+            let mut m = idle_resumed();
+            rate_limited_turn(&mut m, input(1), "t1", None);
+            run(&mut m, exited());
+            assert_eq!(run(&mut m, end), vec![]);
+            run(&mut m, Input::Resumed(Ok(())));
+            assert_eq!(
+                run(&mut m, ready("s0")),
+                vec![
+                    Effect::SetStatus(status(MemberState::Idle)),
+                    Effect::Claim(input(2))
+                ]
+            );
+        }
+        // A hold of the hub is not kept: the claim asks the hub again.
+        let mut m = held_resumed(hold(HoldReason::TurnLimit, Some(9_000)));
+        run(&mut m, exited());
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, ready("s0"));
+        assert_eq!(effects[0], Effect::SetStatus(status(MemberState::Idle)));
+        assert!(matches!(effects[1], Effect::Claim(_)), "{effects:?}");
+        // A failed restart gives `error`, with no hold left.
+        let mut m = idle_resumed();
+        rate_limited_turn(&mut m, input(1), "t1", None);
+        run(&mut m, exited());
+        run(&mut m, exited());
+        let effects = run(
+            &mut m,
+            Input::Resumed(Err(DriverError::Exited { code: None })),
+        );
+        assert_eq!(m.state(), MemberState::Error, "{effects:?}");
+        assert!(m.kept_rate_hold.is_none());
     }
 
     #[test]
