@@ -1067,8 +1067,12 @@ impl Hub {
             == InputOutcome::Retry {
                 count_attempt: true,
             };
+        // Each retry can fail a delivery: a counted one at its last
+        // attempt, and each one of a removed member, with no attempt
+        // (`docs/design-m2.md`, section 5.7).
+        let retry = matches!(outcome, InputOutcome::Retry { .. });
         let failed_before = match (
-            counted,
+            retry,
             open.iter().map(|(delivery, _)| delivery.seq).min(),
             open.iter().map(|(delivery, _)| delivery.seq).max(),
         ) {
@@ -2301,6 +2305,46 @@ mod tests {
         let mut failed: Vec<MemberId> = last.failed_for.clone();
         failed.sort();
         let mut expected = vec![h.id(&room, "impl").await, h.id(&room, "reviewer").await];
+        expected.sort();
+        assert_eq!(failed, expected);
+    }
+
+    /// The stopped turn of a removed member ends with a retry with no
+    /// attempt counted, and its delivery fails (`docs/design-m2.md`, section
+    /// 5.7). `failedFor` still holds the earlier failures of the message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_for_of_a_removed_member_keeps_the_earlier_failures() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl", "reviewer"]).await;
+        h.human_post(&room, draft(&["impl", "reviewer"], "one"))
+            .await
+            .unwrap();
+        for n in 0..3 {
+            let input = format!("impl-{n}");
+            h.claim(&room, "impl", &input).await.unwrap();
+            h.finish(&room, "impl", &input, retry(true)).await;
+        }
+        h.claim(&room, "reviewer", "reviewer-0").await.unwrap();
+        let reviewer = h.id(&room, "reviewer").await;
+        let mut writer = h.stop().await;
+        writer.remove_member(&reviewer, 1).await.unwrap();
+        h.restart_with(writer);
+        h.sink.take();
+        h.finish(&room, "reviewer", "reviewer-0", retry(false))
+            .await;
+        let last = h
+            .sink
+            .take()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::MessageAppended(view) => Some(view),
+                _ => None,
+            })
+            .next_back()
+            .expect("the failure of the removed member is emitted");
+        let mut failed: Vec<MemberId> = last.failed_for.clone();
+        failed.sort();
+        let mut expected = vec![h.id(&room, "impl").await, reviewer];
         expected.sort();
         assert_eq!(failed, expected);
     }
