@@ -20,6 +20,8 @@
 
 #![allow(dead_code, reason = "Each test binary uses a part of the helpers.")]
 
+pub mod record;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -130,6 +132,37 @@ pub fn provider_options(extra: &[(&str, &str)]) -> ProviderOptions {
     }
 }
 
+/// The path of the real CLI of a provider, found in the same way as
+/// `cli_env` finds it: the override variable, then `PATH` of the probe
+/// result, then the fallback paths. A test that wraps the CLI (for example
+/// with [`record::recording_cli`]) gives the wrapper to `cli_env` as a
+/// configured path. Fails with a clear text when the CLI is not found.
+pub fn real_cli(factory: &Arc<dyn DriverFactory>) -> PathBuf {
+    let env = probe_env(&[]);
+    let name = factory.descriptor().executable_name;
+    let override_path = env
+        .get(&OsString::from(
+            ai_chatrooms::cli_env::discover::override_variable(name),
+        ))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let home = env
+        .get(&OsString::from("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    ai_chatrooms::cli_env::discover(
+        name,
+        override_path.as_deref(),
+        None,
+        env.get(&OsString::from("PATH")).map(OsString::as_os_str),
+        &home,
+    )
+    .unwrap_or_else(|error| {
+        panic!("the CLI `{name}` is not found ({error:?}); install it and log in")
+    })
+    .path
+}
+
 /// A new working directory with `git init`, outside the repository.
 pub fn work_dir() -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
@@ -152,16 +185,43 @@ pub fn work_dir() -> tempfile::TempDir {
     dir
 }
 
+/// The state files of the CLIs, relative to the home directory. The CLIs
+/// themselves write them at each start (Claude Code keeps its state in
+/// `~/.claude.json`). The test code never writes them. The M2 live test
+/// reports whether they changed, and does not fail on a change.
+pub const STATE_FILES: &[&str] = &[".claude.json"];
+
 /// The size and the modification time of each settings file of the CLIs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsFiles(Vec<(&'static str, Option<(u64, SystemTime)>)>);
 
 impl SettingsFiles {
-    /// Reads the metadata of each file. It never opens a file.
+    /// Reads the metadata of each settings file. It never opens a file.
     pub fn snapshot() -> Self {
+        Self::snapshot_of(SETTINGS_FILES)
+    }
+
+    /// The names of the files that changed (size or modification time).
+    pub fn changed(&self) -> Vec<&'static str> {
+        let files: Vec<&'static str> = self.0.iter().map(|(file, _)| *file).collect();
+        let now = Self::snapshot_of_list(&files);
+        self.0
+            .iter()
+            .zip(&now.0)
+            .filter(|((_, before), (_, after))| before != after)
+            .map(|((file, _), _)| *file)
+            .collect()
+    }
+
+    /// Reads the metadata of each file of `files`. It never opens a file.
+    pub fn snapshot_of(files: &'static [&'static str]) -> Self {
+        Self::snapshot_of_list(files)
+    }
+
+    fn snapshot_of_list(files: &[&'static str]) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self(
-            SETTINGS_FILES
+            files
                 .iter()
                 .map(|file| {
                     let meta = home
@@ -760,9 +820,11 @@ impl Rig {
         (driver, receiver)
     }
 
-    /// Counts one turn of a real agent.
+    /// Counts one turn of a real agent, also in the turn meter of the run
+    /// ([`record::spend_turn`]).
     pub fn count_turn(&self) {
         self.turns.fetch_add(1, Ordering::Relaxed);
+        record::spend_turn();
     }
 
     pub fn turns(&self) -> usize {
