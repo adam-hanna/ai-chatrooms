@@ -253,6 +253,55 @@ async fn a_script_runs_in_order_and_send_calls_the_fake_bus() {
     assert!(h.control.violations().is_empty());
 }
 
+/// `docs/design-m2.md`, section 6.5: a rate-limited turn is an `Error`
+/// step with `RateLimited`, then `End(Failed)`. The driver sends the error
+/// before the `TurnCompleted { Failed }` of its turn, as a real driver does.
+#[tokio::test]
+async fn a_rate_limit_step_comes_before_the_failed_end_of_its_turn() {
+    let limit = FakeStep::Error {
+        message: "You hit your usage limit.".into(),
+        kind: ErrorKind::RateLimited {
+            resets_at: Some(1_700_000_000_000),
+        },
+        recoverable: false,
+    };
+    let mut h = harness(turn(vec![limit, FakeStep::End(StopReason::Failed)])).await;
+    started(&mut h).await;
+    let first = input("first turn");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    assert_eq!(
+        until_end(&mut h.events).await,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: turn.clone()
+            },
+            DriverEvent::Error {
+                message: "You hit your usage limit.".into(),
+                kind: ErrorKind::RateLimited {
+                    resets_at: Some(1_700_000_000_000)
+                },
+                recoverable: false
+            },
+            DriverEvent::TurnCompleted {
+                turn_id: turn,
+                stop: StopReason::Failed,
+                inputs: vec![first.id],
+            },
+        ]
+    );
+    // The driver lives on: the next prompt runs a turn.
+    let second = input("second");
+    h.driver.prompt(second).await.unwrap();
+    assert!(matches!(
+        until_end(&mut h.events).await.last(),
+        Some(DriverEvent::TurnCompleted {
+            stop: StopReason::Completed,
+            ..
+        })
+    ));
+    assert!(h.control.violations().is_empty());
+}
+
 #[tokio::test]
 async fn event_steps_after_end_arrive_after_turn_completed() {
     let call = DriverEvent::ToolCall {

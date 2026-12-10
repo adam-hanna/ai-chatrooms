@@ -122,6 +122,14 @@ impl Git {
     /// (`docs/design-m2.md`, section 9, "ensure"). `first_start`: the member
     /// has no session row.
     ///
+    /// Call `ensure` and [`Git::remove`] at most once at a time for one
+    /// plan: two calls at the same time can make the loser undo the
+    /// worktree and the branch of the winner. The supervisor holds a lock of
+    /// the member for each call (review round 2 of PR #233, P2-A). Do not
+    /// drop the future of a first start: a drop during the first
+    /// `git worktree add` leaves the branch, and the next first start gives
+    /// [`WorktreeError::BranchExists`].
+    ///
     /// # Errors
     ///
     /// Returns a [`WorktreeError`].

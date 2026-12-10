@@ -37,6 +37,22 @@
 //! the actor reads it at the next of those commands. Thus a full inbox loses
 //! no signal, and a burst of wakes gives one claim.
 //!
+//! # M2 (`docs/design-m2.md`, sections 6.2 to 6.4)
+//!
+//! - **The wake timer.** `WakeAt` sets one timer at a wall time (the
+//!   [`WallClock`] of the options), at least [`WAKE_MIN`] from now. The
+//!   actor waits at most [`WAKE_MAX`] at a time and then reads the wall time
+//!   again, so the machine gets `Timer` only at the wall time of the wake.
+//! - **The stop.** `StopDriver` drops the driver as `DropDriver` does, also
+//!   with a pending start. The actor then ends when no finish, status or
+//!   session end of the stop waits for its next try.
+//! - **The worktree step.** `Start` and `Resume` first run `ensure` of the
+//!   [`Workspace`] for a member with a worktree, one at a time for each
+//!   member. A stop lets the step of a first start end first. A failure is
+//!   `Input::WorkspaceFailed`.
+//! - **The catch-up.** The first turn of a late joiner is the text of
+//!   `render_first_turn` with the messages before its join.
+//!
 //! # The transcript and the UI (design 4.3)
 //!
 //! The actor joins text deltas into one `text` row of `turn_events`, and
@@ -68,6 +84,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -75,24 +92,28 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::MemberCommand;
 use super::card::{first_turn_text, render_instructions};
 use super::machine::{Effect, Input, Machine, SafeId, TranscriptItem, driver_error_name, step};
-use super::turn_input::{TurnMarker, redact_marker_with, render_turn_input_with};
+use super::turn_input::{
+    CatchUpInput, TurnMarker, redact_marker_with, render_first_turn, render_turn_input_with,
+};
 use crate::bus_mcp::{BusEndpoints, MemberRef};
 use crate::cli_env::{ProviderError, ProviderService};
+use crate::clock::WallClock;
 use crate::drivers::{
     AgentDriver, BusUrl, DriverContext, DriverError, DriverEvent, EVENT_CHANNEL_CAPACITY,
     ErrorKind, LaunchConfig, TurnInput,
 };
 use crate::events::{EventSink, UiEvent};
-use crate::hub::{Claim, HubHandle};
+use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
-    ActivityEvent, ActivityKind, InputId, Member, MemberError, MemberErrorKind, MemberId,
-    MemberKind, MemberState, MemberStatus, PermissionPreset, ProviderId, Room, Route, SessionId,
-    SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger,
+    ActivityEvent, ActivityKind, CatchUpKind, HoldReason, InputId, Member, MemberError,
+    MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, PermissionPreset, ProviderId,
+    Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId,
+    TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
 use crate::store::{NewTurn, SessionRow, Store, StoreError, SupervisorStore, TurnUsage};
-use crate::worktree::Git;
+use crate::worktree::{Git, WorktreeError, WorktreePlan};
 
 /// The time limit of `start` and `resume`, with the readiness check and the
 /// creation of the driver before them.
@@ -113,6 +134,13 @@ pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The longest time that `UiEvent::Activity` joins text deltas.
 pub const ACTIVITY_JOIN: Duration = Duration::from_millis(50);
+/// The shortest wait of a wake timer (`docs/design-m2.md`, section 6.2): a
+/// hold cannot make a loop of claims.
+pub const WAKE_MIN: Duration = Duration::from_secs(1);
+/// The longest wait of a wake timer before the actor reads the wall time
+/// again. A computer that sleeps stops the monotonic clock, so a long hold
+/// checks the wall time at least once each hour.
+pub const WAKE_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// The number of turns whose transcript state the actor keeps, for late
 /// events.
@@ -351,10 +379,47 @@ pub(crate) struct ActorContext {
     pub(crate) scratch_root: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
-    /// The git runner of the worktree step (`docs/design-m2.md`, section
-    /// 6.4).
-    #[expect(dead_code, reason = "the worktree step of the start reads it (#221)")]
-    pub(crate) git: Arc<Git>,
+    /// The wall clock of the wake timers: a hold has a wall time
+    /// (`docs/design-m2.md`, section 6.2).
+    pub(crate) wall: Arc<dyn WallClock>,
+    /// The worktree step of the start (`docs/design-m2.md`, section 6.4).
+    pub(crate) workspace: Arc<dyn Workspace>,
+    /// One worktree step at a time for each member.
+    pub(crate) workspace_locks: WorkspaceLocks,
+}
+
+/// The worktree step of the start (`docs/design-m2.md`, sections 6.4 and
+/// 9). The app gives [`Git`]. A test can give a fake, for example one that
+/// holds `ensure` until the test lets it go.
+#[async_trait]
+pub trait Workspace: Send + Sync {
+    /// [`Git::ensure`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WorktreeError`].
+    async fn ensure(&self, plan: &WorktreePlan, first_start: bool) -> Result<(), WorktreeError>;
+}
+
+#[async_trait]
+impl Workspace for Git {
+    async fn ensure(&self, plan: &WorktreePlan, first_start: bool) -> Result<(), WorktreeError> {
+        Git::ensure(self, plan, first_start).await
+    }
+}
+
+/// A lock for each member: the supervisor runs at most one `ensure` at a
+/// time for a member (review round 2 of PR #233, P2-A). Two calls at the
+/// same time for one plan can make the loser undo the worktree and the
+/// branch of the winner.
+#[derive(Clone, Default)]
+pub(crate) struct WorkspaceLocks(Arc<Mutex<HashMap<MemberId, Arc<tokio::sync::Mutex<()>>>>>);
+
+impl WorkspaceLocks {
+    fn of(&self, member: &MemberId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(locks.entry(member.clone()).or_default())
+    }
 }
 
 /// The one place that issues a bus URL. On `Err` the agent does not start,
@@ -480,10 +545,14 @@ impl Signals {
 /// Why an actor task ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActorExit {
-    /// After `Shutdown`, or when the manager is gone.
+    /// After `Shutdown`, or when the manager is gone, or after a `Stop`
+    /// before the actor could read the member.
     Stopped,
     /// The member is not an active agent.
     NotRunnable,
+    /// After a `Stop`: each finish, the status and (when asked) the end of
+    /// the session row succeeded (`docs/design-m2.md`, section 6.2).
+    StopDone,
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +567,9 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// The driver call that is pending.
 enum Pending {
+    /// The worktree step before `start` or `resume` (`docs/design-m2.md`,
+    /// section 6.4). It has no time limit of its own: each git run has one.
+    Workspace(Box<WorkspaceStep>),
     /// The readiness check, the bus URL and `create`, before `start` or
     /// `resume`.
     Launch(BoxFuture<LaunchStep>),
@@ -505,10 +577,32 @@ enum Pending {
     Call(BoxFuture<CallEnd>),
 }
 
+/// The worktree step of a launch that runs.
+struct WorkspaceStep {
+    future: BoxFuture<Result<(), WorktreeError>>,
+    /// The first start of the member: a drop of `ensure` during the first
+    /// `git worktree add` leaves a branch, and the next first start gives
+    /// `BranchExists` (review round 2 of PR #233, P3-B). The actor thus
+    /// lets such a step end before a stop.
+    first_start: bool,
+    call: LaunchCall,
+}
+
 #[derive(Clone)]
 enum LaunchCall {
     Start,
     Resume(SessionId),
+}
+
+/// The wake timer of `Effect::WakeAt`.
+struct WakeTimer {
+    /// The wall time of the wake.
+    target: UnixMillis,
+    /// The time of the timer on the clock of the supervisor.
+    deadline: Duration,
+    /// The wait was cut to [`WAKE_MAX`]: read the wall time again at the
+    /// deadline.
+    capped: bool,
 }
 
 /// A new driver, ready for `start` or `resume`.
@@ -552,6 +646,7 @@ impl CallEnd {
 enum Next {
     Command(Option<MemberCommand>),
     Event(Option<DriverEvent>),
+    Workspace(Result<(), WorktreeError>, LaunchCall),
     Launch(LaunchStep),
     Call(CallEnd),
     Timer,
@@ -621,6 +716,11 @@ struct Actor {
     /// The replies of the `Shutdown` commands.
     replies: Vec<oneshot::Sender<()>>,
     stopped: bool,
+    /// The wake timer of the last `WakeAt`.
+    wake: Option<WakeTimer>,
+    /// `StopDriver` ran: the actor ends when each finish, status and
+    /// session end of the stop succeeded.
+    stopping: bool,
 }
 
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
@@ -665,11 +765,25 @@ pub(crate) async fn run_actor(
                         Some(
                             MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
                         ) => {
-                            if signals
-                                .take()
+                            let inputs = signals.take();
+                            // A stop wins over a Retry (review of PR #232):
+                            // the actor has no driver and no input, so it
+                            // ends. The manager ends the session row of a
+                            // removed member (`ActorExit::Stopped`).
+                            if inputs
                                 .iter()
-                                .any(|input| matches!(input, Input::Retry))
+                                .any(|input| matches!(input, Input::Stop { .. }))
                             {
+                                tracing::info!(member = %member, "a stop before the member was read; the actor ends");
+                                let status = MemberStatus::new(MemberState::Stopped);
+                                if let Err(error) =
+                                    ctx.hub.set_member_status(member.clone(), status).await
+                                {
+                                    tracing::warn!(member = %member, %error, "cannot set the status stopped");
+                                }
+                                return ActorExit::Stopped;
+                            }
+                            if inputs.iter().any(|input| matches!(input, Input::Retry)) {
                                 break;
                             }
                         }
@@ -720,6 +834,8 @@ pub(crate) async fn run_actor(
         ready: VecDeque::new(),
         replies: Vec::new(),
         stopped: false,
+        wake: None,
+        stopping: false,
     };
     actor.run().await
 }
@@ -769,6 +885,11 @@ impl Actor {
                     tracing::info!(member = %self.id(), "the member actor stopped");
                     return ActorExit::Stopped;
                 }
+                if self.stopping && self.stop_complete() {
+                    self.flush_activity();
+                    tracing::info!(member = %self.id(), "the member actor stopped after Stop");
+                    return ActorExit::StopDone;
+                }
             }
             match self.next().await {
                 Next::Command(None) => {
@@ -785,6 +906,10 @@ impl Actor {
                     self.ready.extend(self.signals.take());
                 }
                 Next::Event(Some(event)) => self.ready.push_back(Input::Driver(event)),
+                Next::Workspace(result, call) => {
+                    self.pending = None;
+                    self.workspace_ended(result, call);
+                }
                 Next::Event(None) => {
                     // Each sender is gone, but no `Exited` came: the driver
                     // ended. Act as for an exit.
@@ -824,12 +949,56 @@ impl Actor {
     }
 
     fn next_deadline(&self) -> Option<Duration> {
-        let delayed = self.delayed.iter().map(|(deadline, _)| *deadline).min();
+        let delayed = self.delayed.iter().map(|(deadline, _)| *deadline);
         let activity = self.activity.as_ref().map(|(_, _, deadline)| *deadline);
-        match (delayed, activity) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let wake = self.wake.as_ref().map(|wake| wake.deadline);
+        delayed.chain(activity).chain(wake).min()
+    }
+
+    /// After `Stop`: no finish, status or session end of the stop waits for
+    /// its backoff or for its next try.
+    fn stop_complete(&self) -> bool {
+        let needed = |effect: &Effect| {
+            matches!(
+                effect,
+                Effect::FinishInputs { .. } | Effect::SetStatus(_) | Effect::EndSession
+            )
+        };
+        !self.delayed.iter().any(|(_, effect)| needed(effect))
+            && !self
+                .ready
+                .iter()
+                .any(|input| matches!(input, Input::EffectFailed(effect) if needed(effect)))
+    }
+
+    /// `Effect::WakeAt`: one timer at the later of `at` and `after` from
+    /// now, at least [`WAKE_MIN`] from now. It replaces the timer.
+    fn wake_at(&mut self, at: Option<UnixMillis>, after: Duration) {
+        let now = self.ctx.wall.now();
+        let after = i64::try_from(after.max(WAKE_MIN).as_millis()).unwrap_or(i64::MAX);
+        let earliest = now.saturating_add(after);
+        let target = at.map_or(earliest, |at| at.max(earliest));
+        self.arm_wake(target);
+    }
+
+    /// Sets the wake timer for the wall time `target`. The wait is at least
+    /// [`WAKE_MIN`] and at most [`WAKE_MAX`]; a longer wait reads the wall
+    /// time again at its end.
+    fn arm_wake(&mut self, target: UnixMillis) {
+        let left = target.saturating_sub(self.ctx.wall.now());
+        let wait = Duration::from_millis(u64::try_from(left).unwrap_or(0));
+        let capped = wait > WAKE_MAX;
+        let wait = wait.clamp(WAKE_MIN, WAKE_MAX);
+        tracing::debug!(
+            member = %self.id(),
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "the wake timer is set"
+        );
+        self.wake = Some(WakeTimer {
+            target,
+            deadline: self.ctx.clock.now() + wait,
+            capped,
+        });
     }
 
     fn on_timer(&mut self) {
@@ -840,6 +1009,13 @@ impl Actor {
             .is_some_and(|(_, _, deadline)| *deadline <= now)
         {
             self.flush_activity();
+        }
+        if let Some(wake) = self.wake.take_if(|wake| wake.deadline <= now) {
+            if wake.capped && self.ctx.wall.now() < wake.target {
+                self.arm_wake(wake.target);
+            } else {
+                self.ready.push_back(Input::Timer);
+            }
         }
         let mut due: Vec<(Duration, Effect)> = Vec::new();
         let mut index = 0;
@@ -867,15 +1043,17 @@ impl Actor {
         match effect {
             Effect::Start => self.begin_launch(LaunchCall::Start),
             Effect::Resume(session) => self.begin_launch(LaunchCall::Resume(session)),
-            Effect::PromptFirstTurn(input) => {
-                let text = first_turn_text().to_owned();
-                self.last_prompt = Some(LastPrompt {
-                    input: input.clone(),
-                    trigger: TurnTrigger::Start,
-                    stored: text.clone(),
-                });
-                self.begin_prompt(input, text).await;
-            }
+            Effect::PromptFirstTurn(input) => match self.first_turn_input().await {
+                Ok((text, stored)) => {
+                    self.last_prompt = Some(LastPrompt {
+                        input: input.clone(),
+                        trigger: TurnTrigger::Start,
+                        stored,
+                    });
+                    self.begin_prompt(input, text).await;
+                }
+                Err(error) => self.ready.push_back(Input::Prompted(input, Err(error))),
+            },
             Effect::Prompt(input, batch, note) => match TurnMarker::random() {
                 Ok(marker) => {
                     let text = render_turn_input_with(&batch, &marker, note);
@@ -945,7 +1123,16 @@ impl Actor {
                     }
                 }
             }
-            Effect::SetStatus(status) => {
+            Effect::SetStatus(mut status) => {
+                // A rate-limited hold shows when the member tries again: the
+                // wall time of its wake timer (`WakeAt` comes first).
+                if status.state == MemberState::Held
+                    && let Some(hold) = status.hold.as_mut()
+                    && hold.reason == HoldReason::RateLimited
+                    && let Some(wake) = &self.wake
+                {
+                    hold.until = Some(wake.target);
+                }
                 tracing::info!(
                     member = %self.id(),
                     state = status.state.as_str(),
@@ -1001,6 +1188,7 @@ impl Actor {
                 // backoff, but the agent then gets the message again: send
                 // each one once more now (design 4.2).
                 self.flush_delayed_finishes().await;
+                self.settle_workspace().await;
                 self.drop_driver().await;
                 self.flush_activity();
                 for reply in self.replies.drain(..) {
@@ -1009,16 +1197,110 @@ impl Actor {
                 self.stopped = true;
             }
             Effect::Log(text) => tracing::debug!(member = %self.id(), "{text}"),
-            // M2 (`docs/design-m2.md`, section 6.2). The machine of wave 0
-            // gives none of them. Issue #221 writes them.
-            Effect::WakeAt(_) | Effect::StopDriver | Effect::PrepareWorkspace => {
-                tracing::debug!(
-                    member = %self.id(),
-                    effect = effect_kind(&effect),
-                    "an M2 effect is not built yet; it is ignored"
-                );
+            Effect::WakeAt { at, after } => self.wake_at(at, after),
+            Effect::StopDriver => {
+                // `docs/design-m2.md`, section 6.2. A first worktree step
+                // ends first; the pending start is then dropped.
+                self.settle_workspace().await;
+                self.drop_driver().await;
+                self.wake = None;
+                self.flush_activity();
+                self.stopping = true;
             }
         }
+    }
+
+    /// Lets a worktree step of a first start end before a stop drops it
+    /// (review round 2 of PR #233, P3-B): a drop during the first
+    /// `git worktree add` leaves the branch, and the next first start gives
+    /// `BranchExists`. Each git run has its own time limit, so this ends.
+    /// A step that is not a first start can be dropped: `ensure` repairs
+    /// its worktree at the next start.
+    async fn settle_workspace(&mut self) {
+        if !matches!(&self.pending, Some(Pending::Workspace(step)) if step.first_start) {
+            return;
+        }
+        if let Some(Pending::Workspace(step)) = self.pending.take() {
+            tracing::info!(member = %self.id(), "the stop waits for the first worktree step");
+            if let Err(error) = step.future.await {
+                tracing::debug!(member = %self.id(), %error, "the worktree step failed during a stop");
+            }
+        }
+    }
+
+    /// The text of the first turn of a new session, and its copy for the
+    /// `turns` row (`docs/design-m2.md`, sections 6.4 and 7.4). A late
+    /// joiner gets the catch-up of `render_first_turn`.
+    async fn first_turn_input(&mut self) -> Result<(String, String), DriverError> {
+        let catch_up = self.member.catch_up;
+        if catch_up.kind == CatchUpKind::None {
+            let text = first_turn_text().to_owned();
+            return Ok((text.clone(), text));
+        }
+        let read_failed = |error: StoreError| {
+            DriverError::Protocol(format!("the first turn cannot be built: {error}"))
+        };
+        let count = match catch_up.kind {
+            CatchUpKind::LastMessages => catch_up.count,
+            CatchUpKind::None | CatchUpKind::ModeratorSummary => 0,
+        };
+        let messages = if count > 0 {
+            self.ctx
+                .store
+                .messages_before(&self.room.id, self.member.joined_seq, count)
+                .await
+                .map_err(read_failed)?
+        } else {
+            Vec::new()
+        };
+        let members = self
+            .ctx
+            .store
+            .members(&self.room.id)
+            .await
+            .map_err(read_failed)?;
+        let roster = members
+            .iter()
+            .filter(|row| row.removed_at.is_none())
+            .map(|row| RosterEntry {
+                name: row.name.clone(),
+                role: row.role.clone(),
+                kind: row.kind,
+                is_moderator: row.is_moderator,
+            })
+            .collect();
+        let items = messages
+            .iter()
+            .map(|message| {
+                let sender = members.iter().find(|row| row.id == message.from);
+                TurnItem {
+                    seq: message.seq,
+                    from_name: sender
+                        .map_or_else(|| message.from.to_string(), |row| row.name.clone()),
+                    from_kind: sender.map_or(MemberKind::Agent, |row| row.kind),
+                    kind: message.kind,
+                    reply_to: message.reply_to,
+                    body: message.body.clone(),
+                    routing: ItemRouting::Plain,
+                }
+            })
+            .collect();
+        let marker = TurnMarker::random().map_err(|error| {
+            DriverError::Protocol(format!(
+                "the first turn cannot be built: no random marker: {error}"
+            ))
+        })?;
+        let input = CatchUpInput {
+            room_name: self.room.name.clone(),
+            recipient_name: self.member.name.clone(),
+            roster,
+            items,
+            kind: catch_up.kind,
+        };
+        let text = render_first_turn(&input, &marker);
+        let stored = redact_marker_with(&text, &marker);
+        tracing::debug!(member = %self.id(), text = %stored, "the first turn of a late joiner");
+        Ok((text, stored))
     }
 
     // ---- effect results ----
@@ -1066,6 +1348,48 @@ impl Actor {
             self.events = None;
             self.poisoned = false;
         }
+        // `docs/design-m2.md`, section 6.4: the worktree step comes first. A
+        // member with no worktree has no plan.
+        let Some(plan) = WorktreePlan::of_member(&self.room, &self.member) else {
+            self.begin_prepare(call);
+            return;
+        };
+        // `first_start`: the member has no open session row, so the launch
+        // is a `start`.
+        let first_start = matches!(call, LaunchCall::Start);
+        let workspace = Arc::clone(&self.ctx.workspace);
+        let lock = self.ctx.workspace_locks.of(&self.member.id);
+        tracing::info!(member = %self.id(), first_start, "the worktree step of the start");
+        let future: BoxFuture<Result<(), WorktreeError>> = Box::pin(async move {
+            // At most one `ensure` at a time for each member (review round
+            // 2 of PR #233, P2-A).
+            let _guard = lock.lock().await;
+            workspace.ensure(&plan, first_start).await
+        });
+        self.pending = Some(Pending::Workspace(Box::new(WorkspaceStep {
+            future,
+            first_start,
+            call,
+        })));
+    }
+
+    /// The end of the worktree step: the rest of the launch, or
+    /// `WorkspaceFailed`.
+    fn workspace_ended(&mut self, result: Result<(), WorktreeError>, call: LaunchCall) {
+        match result {
+            Ok(()) => self.begin_prepare(call),
+            Err(error) => {
+                // The text is for the user (the member card), not a log.
+                tracing::warn!(member = %self.id(), "the worktree step of the start failed");
+                self.ready
+                    .push_back(Input::WorkspaceFailed(error.to_string()));
+            }
+        }
+    }
+
+    /// The readiness check, the bus URL, the `LaunchConfig`, `create`, then
+    /// `start` or `resume`, all in `Limits::start`.
+    fn begin_prepare(&mut self, call: LaunchCall) {
         let deadline = self.ctx.clock.now() + self.ctx.limits.start;
         let limit = self.ctx.limits.start;
         let sleep = self.ctx.clock.sleep_until(deadline);
@@ -1843,6 +2167,10 @@ async fn recv_event(events: &mut Option<mpsc::Receiver<DriverEvent>>) -> Option<
 
 async fn poll_pending(pending: &mut Option<Pending>) -> Next {
     match pending {
+        Some(Pending::Workspace(step)) => {
+            let result = step.future.as_mut().await;
+            Next::Workspace(result, step.call.clone())
+        }
         Some(Pending::Launch(future)) => Next::Launch(future.as_mut().await),
         Some(Pending::Call(future)) => Next::Call(future.as_mut().await),
         None => std::future::pending().await,
@@ -1869,9 +2197,8 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
         Effect::Log(_) => "Log",
-        Effect::WakeAt(_) => "WakeAt",
+        Effect::WakeAt { .. } => "WakeAt",
         Effect::StopDriver => "StopDriver",
-        Effect::PrepareWorkspace => "PrepareWorkspace",
     }
 }
 
@@ -1935,10 +2262,12 @@ mod tests {
             scratch_root: dir.path().join("scratch"),
             clock: Arc::new(ManualClock::new()),
             limits: Limits::default(),
-            git: Arc::new(crate::worktree::Git::new(
+            wall: Arc::new(crate::clock::ManualClock::new(1_000_000)),
+            workspace: Arc::new(crate::worktree::Git::new(
                 providers.env(),
                 Arc::clone(&spawner),
             )),
+            workspace_locks: WorkspaceLocks::default(),
         };
         let room = Room {
             id: crate::model::RoomId::from("room"),
@@ -2019,6 +2348,8 @@ mod tests {
             ready: VecDeque::new(),
             replies: Vec::new(),
             stopped: false,
+            wake: None,
+            stopping: false,
         };
         (dir, hub_rx, actor, fake)
     }

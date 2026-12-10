@@ -7,9 +7,17 @@
 //! the `CoreToken` for its whole life, so that `Core::abort` returns only when
 //! each actor has stopped.
 //!
-//! - At its start, the manager starts one actor for each agent member of each
-//!   room in `running`. A failed read is tried again after a backoff delay.
-//! - `MemberAdded` starts an actor, when the member has none.
+//! - At its start, the manager starts one actor for each active agent of each
+//!   room in `running` or `paused` (`docs/design-m2.md`, section 6.1). A
+//!   failed read is tried again after a backoff delay.
+//! - `MemberAdded` starts an actor, when the member has none. When the actor
+//!   of the member still stops (a quick Close, then Reopen), the manager
+//!   keeps a pending start and starts the new actor when the old one ended
+//!   (review of PR #239). A later `StopMember` drops the pending start.
+//! - `StopMember` sends `Stop` to the actor (`docs/design-m2.md`, section
+//!   6.3). The actor ends when its stop is complete. With no actor (a removed
+//!   member of a closed room), a task of the manager ends the open session
+//!   row of a removed member.
 //! - `ListModels` goes to `models.rs` (`ModelLists`). A model task that it
 //!   returns runs in the `JoinSet`, and its end goes back to `models.rs`.
 //! - `Wake` and `Retry` set the signal of the actor and put the command in its
@@ -39,16 +47,18 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
 use super::actor::{
-    ActorContext, ActorExit, Clock, Limits, MemberLink, TokioClock, backoff_delay, run_actor,
+    ActorContext, ActorExit, Clock, Limits, MemberLink, TokioClock, Workspace, WorkspaceLocks,
+    backoff_delay, run_actor,
 };
 use super::models::{ModelLists, ModelsDone};
 use super::{MEMBER_INBOX_CAPACITY, SupervisorCommand, SupervisorDeps, SupervisorError};
+use crate::clock::{SystemClock, WallClock};
 use crate::model::{
     InputId, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
     ProviderId, RoomState,
 };
 use crate::state::CoreToken;
-use crate::store::InputOutcome;
+use crate::store::{InputOutcome, StoreError};
 
 /// The text of the member error after its actor stopped by a panic.
 pub const ACTOR_FAILED_TEXT: &str =
@@ -60,6 +70,13 @@ pub struct SupervisorOptions {
     /// The time source of each limit and delay.
     pub clock: Arc<dyn Clock>,
     pub limits: Limits,
+    /// The wall clock of the wake timers of a hold (`docs/design-m2.md`,
+    /// section 6.2). The default is the system time. A test gives the
+    /// manual clock of the hub.
+    pub wall: Arc<dyn WallClock>,
+    /// The worktree step of the start. `None`: `SupervisorDeps::git`. A
+    /// test can give a fake.
+    pub workspace: Option<Arc<dyn Workspace>>,
 }
 
 impl Default for SupervisorOptions {
@@ -69,9 +86,29 @@ impl Default for SupervisorOptions {
 }
 
 impl SupervisorOptions {
-    /// Options with this clock and these limits.
+    /// Options with this clock and these limits, the system wall clock and
+    /// the git runner of the deps.
     pub fn new(clock: Arc<dyn Clock>, limits: Limits) -> Self {
-        Self { clock, limits }
+        Self {
+            clock,
+            limits,
+            wall: Arc::new(SystemClock),
+            workspace: None,
+        }
+    }
+
+    /// The same options with this wall clock.
+    #[must_use]
+    pub fn with_wall_clock(mut self, wall: Arc<dyn WallClock>) -> Self {
+        self.wall = wall;
+        self
+    }
+
+    /// The same options with this worktree step.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: Arc<dyn Workspace>) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 }
 
@@ -99,7 +136,9 @@ pub fn spawn_supervisor_with(
         scratch_root: deps.scratch_root,
         clock: options.clock,
         limits: options.limits,
-        git: deps.git,
+        wall: options.wall,
+        workspace: options.workspace.unwrap_or(deps.git as Arc<dyn Workspace>),
+        workspace_locks: WorkspaceLocks::default(),
     };
     let manager = Manager {
         ctx,
@@ -108,6 +147,8 @@ pub fn spawn_supervisor_with(
         tasks: JoinSet::new(),
         owners: HashMap::new(),
         crashed: HashMap::new(),
+        stopping: HashMap::new(),
+        pending_starts: HashSet::new(),
         early_retries: HashSet::new(),
         cleanups: Vec::new(),
         scan_due: None,
@@ -123,6 +164,8 @@ enum TaskEnd {
     Cleanup(MemberId),
     /// A model task of `models.rs` (`docs/design-m2.md`, section 6.6).
     Models(ModelsDone),
+    /// The session row of a removed member with no actor ended.
+    SessionEnded(MemberId),
 }
 
 /// The owner of a task of the `JoinSet`.
@@ -130,6 +173,7 @@ enum Owner {
     Actor(MemberId),
     Cleanup(MemberId),
     Models(ProviderId),
+    EndSession(MemberId),
 }
 
 /// A member whose actor stopped by a panic.
@@ -146,9 +190,18 @@ struct Manager {
     tasks: JoinSet<TaskEnd>,
     owners: HashMap<tokio::task::Id, Owner>,
     crashed: HashMap<MemberId, Crashed>,
+    /// The members whose actor got `Stop`, with `end_session` (a stop that
+    /// ends the session wins). The manager forgets a member at the end of
+    /// its actor.
+    stopping: HashMap<MemberId, bool>,
+    /// A `MemberAdded` that came while the actor of the member still
+    /// stopped: the new actor starts when the old one ended.
+    pending_starts: HashSet<MemberId>,
     /// A Retry for a member whose actor task ended, before the manager saw
     /// the end. The end decides what it does.
     early_retries: HashSet<MemberId>,
+    /// The tasks that the shutdown aborts and does not wait for: the
+    /// cleanups of a panic, the ends of a session row, the model tasks.
     cleanups: Vec<AbortHandle>,
     /// The time of the next try of the startup scan.
     scan_due: Option<Duration>,
@@ -198,10 +251,12 @@ impl Manager {
         tracing::info!("the supervisor stopped");
     }
 
-    /// Starts one actor for each agent member of each room in `running`.
+    /// Starts one actor for each active agent of each room in `running` or
+    /// `paused` (`docs/design-m2.md`, section 6.1, decision 10). The agents
+    /// of a paused room start and stay `idle` or `held`.
     async fn scan(&mut self) {
         self.scan_due = None;
-        match self.agents_of_running_rooms().await {
+        match self.agents_of_open_rooms().await {
             Ok(members) => {
                 self.scan_failures = 0;
                 for member in members {
@@ -217,10 +272,10 @@ impl Manager {
         }
     }
 
-    async fn agents_of_running_rooms(&self) -> Result<Vec<MemberId>, crate::store::StoreError> {
+    async fn agents_of_open_rooms(&self) -> Result<Vec<MemberId>, StoreError> {
         let mut agents = Vec::new();
         for room in self.ctx.store.rooms().await? {
-            if room.state != RoomState::Running {
+            if !matches!(room.state, RoomState::Running | RoomState::Paused) {
                 continue;
             }
             for member in self.ctx.store.members(&room.id).await? {
@@ -234,6 +289,12 @@ impl Manager {
 
     fn start_actor(&mut self, member: MemberId) {
         if self.actors.contains_key(&member) {
+            if self.stopping.contains_key(&member) {
+                // Review of PR #239: a Reopen while the actor of the Close
+                // still stops. Start the new actor when the old one ended.
+                tracing::debug!(member = %member, "the actor still stops; the start waits for its end");
+                self.pending_starts.insert(member);
+            }
             return;
         }
         if let Some(crashed) = self.crashed.get_mut(&member) {
@@ -276,18 +337,46 @@ impl Manager {
 
     /// Sends `Stop` to the actor of the member (`docs/design-m2.md`, section
     /// 6.3). The actor ends when its stop is complete, and `on_task_end`
-    /// forgets it.
+    /// forgets it. A pending start is dropped: the stop is the newer wish.
+    /// With no actor, `end_session` still ends the open session row (a
+    /// removed member of a closed room; review of PR #239, P2).
     fn stop_member(&mut self, member: &MemberId, end_session: bool) {
-        match self.actors.get(member) {
-            Some((link, _)) => {
-                if !link.stop(end_session) {
-                    tracing::debug!(member = %member, "a stop for a stopped actor is dropped");
-                }
+        self.pending_starts.remove(member);
+        if let Some((link, _)) = self.actors.get(member) {
+            let ends = self.stopping.entry(member.clone()).or_insert(false);
+            *ends = *ends || end_session;
+            if !link.stop(end_session) {
+                // The task ended; `on_task_end` sees the stop.
+                tracing::debug!(member = %member, "a stop for an actor that ended");
             }
-            None => {
-                tracing::debug!(member = %member, "a stop for a member with no actor is dropped")
-            }
+            return;
         }
+        if let Some(crashed) = self.crashed.get_mut(member) {
+            // No new actor after the cleanup of a panic.
+            crashed.restart_requested = false;
+        }
+        if end_session {
+            self.start_end_session(member.clone());
+        } else {
+            tracing::debug!(member = %member, "a stop for a member with no actor; nothing to do");
+        }
+    }
+
+    /// Ends the open session row of a member with no actor, and revokes its
+    /// bus token. Tries again after a backoff delay until it succeeds. The
+    /// task runs in the `JoinSet` with a core token.
+    fn start_end_session(&mut self, member: MemberId) {
+        let ctx = self.ctx.clone();
+        let token = self.token.clone();
+        let id_of_task = member.clone();
+        let handle = self.tasks.spawn(async move {
+            let _token = token;
+            end_session_of(&ctx, &id_of_task).await;
+            TaskEnd::SessionEnded(id_of_task)
+        });
+        self.owners.insert(handle.id(), Owner::EndSession(member));
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        self.cleanups.push(handle);
     }
 
     /// Gives a `ListModels` to `models.rs`, and runs the task that it
@@ -310,6 +399,10 @@ impl Manager {
             TaskEnd::Models(task.await)
         });
         self.owners.insert(handle.id(), Owner::Models(provider));
+        // The shutdown aborts a running model task at once: the drop of its
+        // driver stops the CLI process (review of PR #232, P3-3; PR #246).
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        self.cleanups.push(handle);
     }
 
     fn retry(&mut self, member: MemberId) -> Result<(), SupervisorError> {
@@ -346,9 +439,29 @@ impl Manager {
                 self.forget_actor(&member, task);
                 self.early_retries.remove(&member);
                 tracing::debug!(member = %member, ?exit, "an actor task ended");
+                // An actor that ended before its stop was complete (it could
+                // not read the member, or the member was gone) leaves the
+                // session row to the manager.
+                if self.stopping.remove(&member) == Some(true) && exit != ActorExit::StopDone {
+                    self.start_end_session(member.clone());
+                }
+                if self.pending_starts.remove(&member) {
+                    tracing::info!(member = %member, "the old actor ended; the pending start runs");
+                    self.start_actor(member);
+                }
             }
             (_, Ok(TaskEnd::Cleanup(member))) => self.cleanup_ended(member),
             (_, Ok(TaskEnd::Models(done))) => self.models.on_task_end(done),
+            (_, Ok(TaskEnd::SessionEnded(member))) => {
+                tracing::debug!(member = %member, "the session row of a stopped member ended");
+            }
+            (Some(Owner::EndSession(member)), Err(error)) => {
+                tracing::error!(
+                    member = %member,
+                    panic = error.is_panic(),
+                    "the end of a session row stopped; the row stays open"
+                );
+            }
             (Some(Owner::Models(provider)), Err(error)) => {
                 tracing::warn!(
                     provider = %provider,
@@ -364,7 +477,13 @@ impl Manager {
                     panic = error.is_panic(),
                     "the actor of a member stopped with no Shutdown; its inputs go back"
                 );
-                let restart_requested = self.early_retries.remove(&member);
+                if self.stopping.remove(&member) == Some(true) {
+                    self.start_end_session(member.clone());
+                }
+                // A start that waited for the end of the stop runs after the
+                // cleanup, as a Retry does.
+                let restart_requested =
+                    self.early_retries.remove(&member) | self.pending_starts.remove(&member);
                 self.crashed.insert(
                     member.clone(),
                     Crashed {
@@ -497,6 +616,38 @@ async fn cleanup(ctx: &ActorContext, member: &MemberId) {
             Err(error) => {
                 failures = failures.saturating_add(1);
                 tracing::warn!(member = %member, %error, "the cleanup of a stopped actor failed");
+                let delay = backoff_delay(failures);
+                ctx.clock.sleep_until(ctx.clock.now() + delay).await;
+            }
+        }
+    }
+}
+
+/// Ends the open session row of a removed member that has no actor
+/// (`docs/design-m2.md`, section 6.3), and revokes its bus token. Tries
+/// again after a backoff delay until it succeeds.
+async fn end_session_of(ctx: &ActorContext, member: &MemberId) {
+    ctx.bus.revoke(member);
+    let store = ctx.store.supervisor();
+    let mut failures = 0u32;
+    loop {
+        let result = match store.open_session_of(member).await {
+            Ok(Some(row)) => match store.end_session(&row.id).await {
+                // A row that is gone has no end to write.
+                Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
+                Err(error) => Err(error),
+            },
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => {
+                tracing::info!(member = %member, "the session row of a removed member ended");
+                return;
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                tracing::warn!(member = %member, %error, "cannot end the session row; the supervisor tries again");
                 let delay = backoff_delay(failures);
                 ctx.clock.sleep_until(ctx.clock.now() + delay).await;
             }

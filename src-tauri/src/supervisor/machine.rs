@@ -72,17 +72,37 @@
 //!   error text of a driver or a provider. IDs go through [`SafeId`], errors
 //!   through [`RedactedDriverError`] and [`RedactedProviderError`], a status
 //!   through [`RedactedStatus`].
+//!
+//! M2 (`docs/design-m2.md`, section 6.2):
+//!
+//! - **`held`.** A claim that the hub holds (`Input::ClaimHeld`) makes the
+//!   member `held`, with the hold in its status. The hub reads that hold, so
+//!   a later claim of the same hold adds no second room event. A `Wake`, a
+//!   `Retry` or a `Timer` of a held member gives one claim; a hold with a
+//!   time gives `WakeAt`. A rate-limited hold claims only at its `Timer` or
+//!   at a `Retry` of the user: a `Wake` does not end it.
+//! - **Rate limits.** A driver `Error { RateLimited }` marks the open turn.
+//!   When that turn ends `Failed`, its input returns with no attempt (up to
+//!   [`RATE_LIMITS_WITHOUT_ATTEMPT`] in a row), and the member is `held`
+//!   until the reset time and at least the backoff
+//!   ([`rate_limit_backoff`]). Such a turn is no progress and uses no
+//!   automatic restart.
+//! - **`Stop`.** One member stops while the app runs (a closed room, a
+//!   removed member). Unlike `Shutdown`, the machine keeps sending each
+//!   failed finish, status and session end, so the actor ends only when
+//!   they succeeded.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Duration;
 
 pub use super::turn_input::TurnNote;
 use crate::cli_env::ProviderError;
 use crate::drivers::{DriverError, DriverEvent, DriverResult, ErrorKind, StopReason};
 use crate::hub::TurnBatch;
 use crate::model::{
-    Hold, InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, Seq, SessionId,
-    TurnId, UnixMillis,
+    Hold, HoldReason, InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, Seq,
+    SessionId, TurnId, UnixMillis,
 };
 use crate::store::InputOutcome;
 
@@ -101,6 +121,27 @@ pub const MAX_RESTARTS_WITHOUT_TURN: u32 = MAX_RESTARTS_WITHOUT_PROGRESS;
 /// The number of tool calls with no result that the machine keeps for a late
 /// `ToolResult`.
 pub const MAX_OPEN_TOOL_CALLS: usize = 256;
+
+/// The first wait after a rate-limited turn (`docs/design-m2.md`, section
+/// 6.2). It doubles at each rate-limited turn in a row.
+pub const RATE_LIMIT_BACKOFF_FIRST: Duration = Duration::from_secs(60);
+/// The longest wait after a rate-limited turn.
+pub const RATE_LIMIT_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+/// The count of rate-limited turns in a row that count no attempt. Each
+/// later one counts one attempt of its deliveries, so that an error that a
+/// driver takes for a rate limit by mistake cannot hold a delivery for ever
+/// (review of PR #235). A turn that completes resets the count.
+pub const RATE_LIMITS_WITHOUT_ATTEMPT: u32 = 5;
+
+/// The least wait after `in_row` rate-limited turns in a row (from 1): 60 s,
+/// doubled each time, at most 15 min. The member also waits for the reset
+/// time of the CLI when it is later.
+pub fn rate_limit_backoff(in_row: u32) -> Duration {
+    let doublings = in_row.saturating_sub(1).min(8);
+    RATE_LIMIT_BACKOFF_FIRST
+        .saturating_mul(1 << doublings)
+        .min(RATE_LIMIT_BACKOFF_MAX)
+}
 
 /// The driver call that is pending.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +193,27 @@ struct Turn {
     /// of this input was pending (issue #195). At `TurnRunning` the input
     /// returns with no attempt and no restart.
     cli_ended: bool,
+    /// The driver sent `Error { RateLimited }` for this turn: `Some` with the
+    /// reset time of the CLI, when it gave one (`docs/design-m2.md`, section
+    /// 6.2).
+    rate_limited: Option<Option<UnixMillis>>,
+}
+
+impl Turn {
+    /// A turn of the input `input` that did not start yet.
+    fn new(input: InputId, first: bool, seqs: Vec<Seq>) -> Self {
+        Self {
+            input,
+            first,
+            id: None,
+            begun: false,
+            early_end: None,
+            seqs,
+            output_lost: false,
+            cli_ended: false,
+            rate_limited: None,
+        }
+    }
 }
 
 /// The state of one member actor.
@@ -208,6 +270,20 @@ pub struct Machine {
     /// the messages of one batch at most, and lives only in memory: after a
     /// restart of the core the input comes again with no note.
     lost_output: Vec<Seq>,
+    /// Why the member is `held`. `Some` only in the state `held`.
+    hold: Option<Hold>,
+    /// Rate-limited turns in a row. A delivery turn that completes resets
+    /// it. It sets the backoff and the safety net of
+    /// [`RATE_LIMITS_WITHOUT_ATTEMPT`].
+    rate_limits: u32,
+    /// A rate-limited turn ended: the member goes to `held` and not to `idle`
+    /// at the end of the step. The reset time of the CLI, when it gave one.
+    rate_hold_due: Option<Option<UnixMillis>>,
+    /// The member stopped by `Stop`, not by `Shutdown`: the machine keeps
+    /// sending each failed finish, status and session end.
+    stopped_by_stop: bool,
+    /// The `Stop` ended the session row (`EndSession` was given).
+    session_ended: bool,
 }
 
 impl fmt::Debug for Machine {
@@ -246,6 +322,9 @@ impl fmt::Debug for Machine {
             )
             .field("claim", &self.claim.as_ref().map(|id| SafeId(id.as_str())))
             .field("want_claim", &self.want_claim)
+            .field("hold", &self.hold)
+            .field("rate_limits", &self.rate_limits)
+            .field("stopped_by_stop", &self.stopped_by_stop)
             .finish_non_exhaustive()
     }
 }
@@ -279,6 +358,11 @@ impl Machine {
             want_claim: false,
             tools: HashMap::new(),
             lost_output: Vec::new(),
+            hold: None,
+            rate_limits: 0,
+            rate_hold_due: None,
+            stopped_by_stop: false,
+            session_ended: false,
         }
     }
 
@@ -292,14 +376,15 @@ impl Machine {
         self.open_session.as_ref()
     }
 
-    /// The current status. Each change of the state or the error gives it in
-    /// a `SetStatus`. A new route goes out with the next `SetStatus`.
+    /// The current status. Each change of the state, the error or the hold
+    /// gives it in a `SetStatus`. A new route goes out with the next
+    /// `SetStatus`. The hold is `Some` only in the state `held`.
     pub fn status(&self) -> MemberStatus {
         MemberStatus {
             state: self.state,
             error: self.error.clone(),
             route: self.route,
-            hold: None,
+            hold: self.hold.filter(|_| self.state == MemberState::Held),
         }
     }
 }
@@ -332,9 +417,7 @@ pub enum Input {
     /// actor gives the effect back after its backoff delay. A failed write
     /// changed nothing.
     EffectFailed(Effect),
-    // M2 (`docs/design-m2.md`, section 6.2). Until issue #221 the machine
-    // logs each one as a stray input. `ClaimHeld` also closes the claim, as
-    // `Claimed(None)` does, so that the member can claim again.
+    // M2 (`docs/design-m2.md`, section 6.2).
     /// The hub answered `Claim::Held`.
     ClaimHeld(InputId, Hold),
     /// `MemberCommand::Stop`.
@@ -343,6 +426,11 @@ pub enum Input {
     },
     /// The wake timer of `WakeAt` fired.
     Timer,
+    /// The worktree step of `Start` or `Resume` failed
+    /// (`docs/design-m2.md`, section 6.4): the text of the `WorktreeError`,
+    /// for the user. The actor made no driver. `Debug` shows only its
+    /// length: the text can hold a path or a git message.
+    WorkspaceFailed(String),
 }
 
 /// One row of the transcript of a turn: a driver event and the turn that it
@@ -416,13 +504,19 @@ pub enum Effect {
     ShutdownDriver,
     Log(String),
     // M2 (`docs/design-m2.md`, section 6.2).
-    /// One wake timer at this wall time. A new `WakeAt` replaces it.
-    WakeAt(UnixMillis),
-    /// The shutdown of the driver for a `Stop`. The actor ends when each
-    /// `FinishInputs` of the stop succeeded.
+    /// One wake timer: `Input::Timer` at the wall time `at` (`None`: now),
+    /// and at least `after` after the step. The actor waits at least 1 s. A
+    /// new `WakeAt` replaces the timer. For a rate-limited hold the actor
+    /// also writes the wall time of the wake into `Hold.until` of the next
+    /// `SetStatus`, so the UI shows when the member tries again.
+    WakeAt {
+        at: Option<UnixMillis>,
+        after: Duration,
+    },
+    /// The shutdown of the driver for a `Stop`, as `DropDriver`, also with a
+    /// pending call. The actor ends when each `FinishInputs`, `SetStatus`
+    /// and `EndSession` of the stop succeeded.
     StopDriver,
-    /// The worktree step of the start (`docs/design-m2.md`, section 6.4).
-    PrepareWorkspace,
 }
 
 /// An ID or a name from a driver or the hub, for `Debug` and `Log` texts. It
@@ -774,9 +868,12 @@ impl fmt::Debug for Effect {
             // A `Log` text holds no driver text and no body (the rule of
             // this module, and a test).
             Effect::Log(text) => f.debug_tuple("Log").field(text).finish(),
-            Effect::WakeAt(at) => f.debug_tuple("WakeAt").field(at).finish(),
+            Effect::WakeAt { at, after } => f
+                .debug_struct("WakeAt")
+                .field("at", at)
+                .field("after", after)
+                .finish(),
             Effect::StopDriver => f.write_str("StopDriver"),
-            Effect::PrepareWorkspace => f.write_str("PrepareWorkspace"),
         }
     }
 }
@@ -829,6 +926,7 @@ impl fmt::Debug for Input {
                 .field("end_session", end_session)
                 .finish(),
             Input::Timer => f.write_str("Timer"),
+            Input::WorkspaceFailed(text) => write!(f, "WorkspaceFailed(<{} bytes>)", text.len()),
         }
     }
 }
@@ -838,6 +936,9 @@ impl fmt::Debug for Input {
 pub fn step(machine: &mut Machine, input: Input) -> Vec<Effect> {
     let mut out = Vec::new();
     machine.handle(input, &mut out);
+    // A rate-limited turn makes the member `held` only at the end of the
+    // turn in this step.
+    machine.rate_hold_due = None;
     machine.advance(&mut out);
     out
 }
@@ -897,9 +998,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::EndSession => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
         Effect::Log(_) => "Log",
-        Effect::WakeAt(_) => "WakeAt",
+        Effect::WakeAt { .. } => "WakeAt",
         Effect::StopDriver => "StopDriver",
-        Effect::PrepareWorkspace => "PrepareWorkspace",
     }
 }
 
@@ -939,22 +1039,31 @@ impl Machine {
             match input {
                 // Each `Shutdown` command needs its answer.
                 Input::Shutdown => out.push(Effect::ShutdownDriver),
+                // `docs/design-m2.md`, section 6.2: after `Stop` the actor
+                // ends only when its finishes, its status and its session end
+                // succeeded, so the machine sends each failed one again.
+                Input::EffectFailed(effect) if self.stopped_by_stop => {
+                    self.on_stop_effect_failed(effect, out);
+                }
+                // A remove after a close, while the actor still stops.
+                Input::Stop { end_session: true }
+                    if self.stopped_by_stop && !self.session_ended =>
+                {
+                    self.session_ended = true;
+                    out.push(Effect::EndSession);
+                }
                 // The next startup recovers what a stopped actor left.
                 _ => Self::log(out, "the member is stopped; the input is ignored"),
             }
             return;
         }
-        if !self.begun && !matches!(input, Input::Begin | Input::Shutdown) {
+        if !self.begun && !matches!(input, Input::Begin | Input::Shutdown | Input::Stop { .. }) {
             Self::log(out, "an input before Begin is ignored");
             return;
         }
         match input {
             Input::Begin => self.on_begin(out),
-            Input::Wake => {
-                if self.state == MemberState::Idle {
-                    self.want_claim = true;
-                }
-            }
+            Input::Wake => self.on_wake(out),
             Input::Retry => self.on_retry(out),
             Input::Shutdown => self.on_shutdown(out),
             Input::ProviderFailed(error) => self.on_provider_failed(&error, out),
@@ -964,18 +1073,15 @@ impl Machine {
             Input::Claimed(input, batch) => self.on_claimed(input, batch, out),
             Input::EffectFailed(effect) => self.on_effect_failed(effect, out),
             Input::Driver(event) => self.on_event(event, out),
-            // M2 inputs of wave 0 (#213). Issue #221 writes their rows.
-            Input::ClaimHeld(input, _) => {
-                Self::log(out, "ClaimHeld is not built yet; it closes the claim");
-                self.on_claimed(input, None, out);
-            }
-            Input::Stop { .. } => Self::log(out, "Stop is not built yet; it is ignored"),
-            Input::Timer => Self::log(out, "Timer is not built yet; it is ignored"),
+            Input::ClaimHeld(input, hold) => self.on_claim_held(input, hold, out),
+            Input::Stop { end_session } => self.on_stop(end_session, out),
+            Input::Timer => self.on_timer(out),
+            Input::WorkspaceFailed(text) => self.on_workspace_failed(text, out),
         }
     }
 
-    /// The work that is due after each input: a claim in `idle`, the drop of
-    /// the driver in `error`, a `Retry` that waited for a call.
+    /// The work that is due after each input: a claim in `idle` or `held`,
+    /// the drop of the driver in `error`, a `Retry` that waited for a call.
     fn advance(&mut self, out: &mut Vec<Effect>) {
         if self.state == MemberState::Stopped || self.call.is_some() {
             return;
@@ -988,7 +1094,7 @@ impl Machine {
                     self.retry(out);
                 }
             }
-            MemberState::Idle if self.want_claim && self.claim.is_none() => {
+            MemberState::Idle | MemberState::Held if self.want_claim && self.claim.is_none() => {
                 let input = (self.next_input_id)();
                 self.claim = Some(input.clone());
                 self.want_claim = false;
@@ -1044,6 +1150,12 @@ impl Machine {
     }
 
     fn on_retry(&mut self, out: &mut Vec<Effect>) {
+        if self.state == MemberState::Held {
+            // `docs/design-m2.md`, section 6.2: a Retry of the user claims at
+            // once, also in a rate-limited hold.
+            self.want_claim = true;
+            return;
+        }
         if self.state != MemberState::Error {
             Self::log(
                 out,
@@ -1080,6 +1192,23 @@ impl Machine {
             return false;
         }
         true
+    }
+
+    /// The worktree step of the start failed (`docs/design-m2.md`, section
+    /// 6.4): `error` (`WorktreeFailed`). The actor made no driver. Retry runs
+    /// the step again. A failed git step is a definite error, also in an
+    /// automatic restart.
+    fn on_workspace_failed(&mut self, text: String, out: &mut Vec<Effect>) {
+        if !matches!(self.call, Some(Call::Launch { .. })) {
+            Self::log(out, "WorkspaceFailed with no pending start is ignored");
+            return;
+        }
+        self.call = None;
+        self.driver = false;
+        if self.state == MemberState::Error {
+            return;
+        }
+        self.enter_error(MemberErrorKind::WorktreeFailed, text, false, out);
     }
 
     fn on_provider_failed(&mut self, error: &ProviderError, out: &mut Vec<Effect>) {
@@ -1174,16 +1303,7 @@ impl Machine {
             Some(session) => {
                 self.new_session = Some((session, route));
                 let input = (self.next_input_id)();
-                self.turn = Some(Turn {
-                    input: input.clone(),
-                    first: true,
-                    id: None,
-                    begun: false,
-                    early_end: None,
-                    seqs: Vec::new(),
-                    output_lost: false,
-                    cli_ended: false,
-                });
+                self.turn = Some(Turn::new(input.clone(), true, Vec::new()));
                 self.call = Some(Call::Prompt(input.clone()));
                 out.push(Effect::PromptFirstTurn(input));
             }
@@ -1231,9 +1351,126 @@ impl Machine {
     fn become_idle(&mut self, out: &mut Vec<Effect>) {
         self.state = MemberState::Idle;
         self.error = None;
+        self.hold = None;
         // The restart is complete.
         self.restarting = false;
         self.want_claim = true;
+        self.set_status(out);
+    }
+
+    /// The end of a turn: `held` when a rate-limited turn ended in this
+    /// step, else `idle` with a claim.
+    fn after_turn(&mut self, out: &mut Vec<Effect>) {
+        match self.rate_hold_due.take() {
+            Some(resets_at) => self.enter_rate_hold(resets_at, out),
+            None => self.become_idle(out),
+        }
+    }
+
+    // ---- holds (`docs/design-m2.md`, section 6.2) ----
+
+    fn on_wake(&mut self, out: &mut Vec<Effect>) {
+        match (self.state, self.hold) {
+            (MemberState::Idle, _) => self.want_claim = true,
+            // A rate limit ends at its time, not at a new message: a claim
+            // now would only hit the limit again.
+            (
+                MemberState::Held,
+                Some(Hold {
+                    reason: HoldReason::RateLimited,
+                    ..
+                }),
+            ) => Self::log(out, "a Wake in a rate-limited hold waits for the timer"),
+            (MemberState::Held, _) => self.want_claim = true,
+            _ => {}
+        }
+    }
+
+    fn on_timer(&mut self, out: &mut Vec<Effect>) {
+        if self.state == MemberState::Held {
+            self.want_claim = true;
+        } else {
+            Self::log(
+                out,
+                format!("a Timer in the state {} is ignored", self.state.as_str()),
+            );
+        }
+    }
+
+    /// The hub held the claim (`docs/design-m2.md`, section 6.2). The member
+    /// is `held` with the hold in its status: the hub reads it, so the same
+    /// hold adds no second room event. A hold with a time wakes the member
+    /// at that time. A `Wake` that came while the claim was open still
+    /// gives one claim, as in `idle`.
+    fn on_claim_held(&mut self, input: InputId, hold: Hold, out: &mut Vec<Effect>) {
+        if self.claim.as_ref() != Some(&input) {
+            Self::log(
+                out,
+                format!(
+                    "a hold for the unknown claim {} is ignored",
+                    SafeId(input.as_str())
+                ),
+            );
+            return;
+        }
+        self.claim = None;
+        if !matches!(self.state, MemberState::Idle | MemberState::Held) {
+            // The member left `idle` while the claim was open (a turn of the
+            // CLI, a restart). It claims again when it is `idle`.
+            Self::log(
+                out,
+                format!("a hold in the state {} is ignored", self.state.as_str()),
+            );
+            return;
+        }
+        let changed = self.state != MemberState::Held || self.hold != Some(hold);
+        self.state = MemberState::Held;
+        self.hold = Some(hold);
+        if changed {
+            self.set_status(out);
+        }
+        if let Some(until) = hold.until {
+            out.push(Effect::WakeAt {
+                at: Some(until),
+                after: Duration::ZERO,
+            });
+        }
+    }
+
+    /// Counts one more rate-limited turn in a row. Returns whether that turn
+    /// counts one attempt of its deliveries (the safety net of
+    /// [`RATE_LIMITS_WITHOUT_ATTEMPT`]).
+    fn note_rate_limit(&mut self) -> bool {
+        self.rate_limits = self.rate_limits.saturating_add(1);
+        self.rate_limits > RATE_LIMITS_WITHOUT_ATTEMPT
+    }
+
+    /// A rate-limited turn ended: the member is `held` until the reset time
+    /// of the CLI and at least the backoff. The actor computes the later of
+    /// the two, so that a reset time in the past cannot make the member try
+    /// again at once (#217). `WakeAt` comes before `SetStatus`: the actor
+    /// writes the time of the wake into the hold of that status.
+    fn enter_rate_hold(&mut self, resets_at: Option<UnixMillis>, out: &mut Vec<Effect>) {
+        self.state = MemberState::Held;
+        self.error = None;
+        // The session works: a restart is complete.
+        self.restarting = false;
+        self.want_claim = false;
+        self.hold = Some(Hold {
+            reason: HoldReason::RateLimited,
+            until: resets_at,
+        });
+        Self::log(
+            out,
+            format!(
+                "a rate limit; {} in a row, the member waits",
+                self.rate_limits
+            ),
+        );
+        out.push(Effect::WakeAt {
+            at: resets_at,
+            after: rate_limit_backoff(self.rate_limits),
+        });
         self.set_status(out);
     }
 
@@ -1261,10 +1498,19 @@ impl Machine {
         }
         self.claim = None;
         let Some(batch) = batch else {
+            if self.state == MemberState::Held {
+                // Nothing waits: the hold is over (`docs/design-m2.md`,
+                // section 6.2). No new claim: a `Wake` brings the next one.
+                self.state = MemberState::Idle;
+                self.hold = None;
+                self.set_status(out);
+            }
             return;
         };
-        if self.state == MemberState::Idle && self.call.is_none() && self.driver {
+        let ready = matches!(self.state, MemberState::Idle | MemberState::Held);
+        if ready && self.call.is_none() && self.driver {
             self.state = MemberState::Running;
+            self.hold = None;
             self.want_claim = false;
             let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
             let note = if seqs.iter().any(|seq| self.lost_output.contains(seq)) {
@@ -1272,16 +1518,7 @@ impl Machine {
             } else {
                 TurnNote::Plain
             };
-            self.turn = Some(Turn {
-                input: input.clone(),
-                first: false,
-                id: None,
-                begun: false,
-                early_end: None,
-                seqs,
-                output_lost: false,
-                cli_ended: false,
-            });
+            self.turn = Some(Turn::new(input.clone(), false, seqs));
             self.call = Some(Call::Prompt(input.clone()));
             self.set_status(out);
             out.push(Effect::Prompt(input, batch, note));
@@ -1441,7 +1678,10 @@ impl Machine {
     }
 
     fn on_turn_started(&mut self, turn_id: TurnId, out: &mut Vec<Effect>) {
-        if self.turn.is_none() && self.cli_turn.is_none() && self.state == MemberState::Idle {
+        if self.turn.is_none()
+            && self.cli_turn.is_none()
+            && matches!(self.state, MemberState::Idle | MemberState::Held)
+        {
             self.begin_cli_turn(turn_id, out);
             return;
         }
@@ -1524,6 +1764,8 @@ impl Machine {
             ),
         );
         self.state = MemberState::Running;
+        // A hold ends: the claim at the end of this turn asks the hub again.
+        self.hold = None;
         self.set_status(out);
         self.open_cli_turn(turn_id, out);
     }
@@ -1620,6 +1862,8 @@ impl Machine {
         turn.id = None;
         turn.begun = false;
         turn.cli_ended = true;
+        // A rate limit of that turn is not a rate limit of the input.
+        turn.rate_limited = None;
         out.push(Effect::MarkCliTurn(turn_id.clone()));
         out.push(Effect::EndTurn {
             turn: turn_id.clone(),
@@ -1671,14 +1915,16 @@ impl Machine {
             );
         }
         if self.state == MemberState::Running && self.turn.is_none() {
-            self.become_idle(out);
+            self.after_turn(out);
         }
     }
 
     /// Finishes the input of a turn that is not a first turn at the end of
     /// a turn that lists it (design 4.2): `Done` for `Completed` and
     /// `Interrupted`, a counted retry for `Failed`. Such a turn is progress
-    /// when it did not fail.
+    /// when it did not fail. A rate-limited turn that failed returns its
+    /// input with no attempt (`docs/design-m2.md`, section 6.2), and the
+    /// member goes to `held` at the end of the step.
     fn finish_turn_inputs(
         &mut self,
         turn: Turn,
@@ -1686,8 +1932,22 @@ impl Machine {
         stop: StopReason,
         out: &mut Vec<Effect>,
     ) {
+        if stop == StopReason::Failed
+            && let Some(resets_at) = turn.rate_limited
+        {
+            let count_attempt = self.note_rate_limit();
+            self.keep_lost_output(&turn, stop);
+            self.rate_hold_due = Some(resets_at);
+            out.push(Effect::FinishInputs {
+                inputs: vec![turn.input],
+                turn: Some(turn_id),
+                outcome: InputOutcome::Retry { count_attempt },
+            });
+            return;
+        }
         if stop != StopReason::Failed {
             self.restarts = 0;
+            self.rate_limits = 0;
         }
         self.keep_lost_output(&turn, stop);
         let outcome = match stop {
@@ -1778,6 +2038,12 @@ impl Machine {
             self.keep_lost_output(&turn, stop);
             if stop == StopReason::Failed {
                 Self::log(out, "the first turn failed");
+                // `docs/design-m2.md`, section 6.2: a rate-limited first turn
+                // makes the member `held`, not `idle`.
+                if let Some(resets_at) = turn.rate_limited {
+                    self.note_rate_limit();
+                    self.rate_hold_due = Some(resets_at);
+                }
             }
         } else if inputs.contains(&turn.input) {
             // Progress: a turn with deliveries that the session handled. Only
@@ -1807,7 +2073,11 @@ impl Machine {
             });
         }
         if self.cli_turn.is_none() {
-            self.become_idle(out);
+            self.after_turn(out);
+        } else if self.rate_hold_due.take().is_some() {
+            // A turn of the CLI still runs: the member is busy until its
+            // end, and the claim after it asks again.
+            Self::log(out, "a rate limit while a turn of the CLI runs");
         }
     }
 
@@ -1883,9 +2153,8 @@ impl Machine {
             | Effect::DropDriver
             | Effect::ShutdownDriver
             | Effect::Log(_)
-            | Effect::WakeAt(_)
-            | Effect::StopDriver
-            | Effect::PrepareWorkspace => {
+            | Effect::WakeAt { .. }
+            | Effect::StopDriver => {
                 Self::log(
                     out,
                     format!("EffectFailed is not the result of {name}; it is ignored"),
@@ -1941,6 +2210,23 @@ impl Machine {
                 // its messages get the note at their next turn.
                 if let Some(turn) = self.turn.as_mut().filter(|turn| !turn.first) {
                     turn.output_lost = true;
+                }
+                self.transcript(event, out);
+            }
+            DriverEvent::Error {
+                kind: ErrorKind::RateLimited { resets_at },
+                ..
+            } => {
+                // `docs/design-m2.md`, section 6.2: mark the open turn. Its
+                // end `Failed` makes the member `held`. The latest reset time
+                // wins.
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.rate_limited = Some(match turn.rate_limited {
+                        Some(Some(known)) => Some(resets_at.map_or(known, |at| at.max(known))),
+                        _ => resets_at,
+                    });
+                } else {
+                    Self::log(out, "a rate limit with no turn of an input");
                 }
                 self.transcript(event, out);
             }
@@ -2140,6 +2426,7 @@ impl Machine {
         if self.state != MemberState::Starting {
             self.state = MemberState::Starting;
             self.error = None;
+            self.hold = None;
             self.set_status(out);
         }
         self.launch(true, out);
@@ -2160,6 +2447,7 @@ impl Machine {
         self.restarting = false;
         self.want_claim = false;
         self.state = MemberState::Error;
+        self.hold = None;
         self.error = Some(MemberError { kind, message });
         self.set_status(out);
     }
@@ -2167,6 +2455,69 @@ impl Machine {
     /// Design 4.4, "Shutdown": the inputs return to `pending` with no attempt
     /// counted, and the driver stops. The actor does not wait for a turn.
     fn on_shutdown(&mut self, out: &mut Vec<Effect>) {
+        self.end_open_work(out);
+        self.become_stopped();
+        out.push(Effect::ShutdownDriver);
+    }
+
+    /// `docs/design-m2.md`, section 6.2: one member stops while the app runs
+    /// (a closed room, a removed member). As `Shutdown`, the open turn ends
+    /// `Interrupted` and the open input and claim return with no attempt.
+    /// Then `SetStatus(stopped)`, `StopDriver` (it drops a pending start
+    /// first), and `EndSession` for a removed member. Unlike `Shutdown`, the
+    /// machine sends each failed finish, status and session end again.
+    fn on_stop(&mut self, end_session: bool, out: &mut Vec<Effect>) {
+        self.end_open_work(out);
+        self.become_stopped();
+        self.stopped_by_stop = true;
+        self.set_status(out);
+        out.push(Effect::StopDriver);
+        if end_session {
+            self.session_ended = true;
+            self.open_session = None;
+            self.open_route = None;
+            out.push(Effect::EndSession);
+        }
+    }
+
+    /// A failed effect after `Stop`: send it again, so that the actor ends
+    /// only when it succeeded.
+    fn on_stop_effect_failed(&mut self, effect: Effect, out: &mut Vec<Effect>) {
+        match effect {
+            Effect::FinishInputs { .. } | Effect::EndSession => {
+                Self::log(
+                    out,
+                    format!("{} failed after Stop; send it again", effect_name(&effect)),
+                );
+                out.push(effect);
+            }
+            Effect::SetStatus(_) => self.set_status(out),
+            other => Self::log(
+                out,
+                format!("{} failed after Stop; it is ignored", effect_name(&other)),
+            ),
+        }
+    }
+
+    /// The state `stopped`: no call, no driver, no turn.
+    fn become_stopped(&mut self) {
+        self.state = MemberState::Stopped;
+        self.error = None;
+        self.hold = None;
+        self.call = None;
+        self.launch = None;
+        self.new_session = None;
+        self.exit_seen = None;
+        self.restarting = false;
+        self.retry_pending = false;
+        self.want_claim = false;
+        self.driver = false;
+        self.tools.clear();
+    }
+
+    /// Ends the open turn and the turn of the CLI (`Interrupted`), and
+    /// returns the open input and the open claim with no attempt counted.
+    fn end_open_work(&mut self, out: &mut Vec<Effect>) {
         let mut inputs = Vec::new();
         let mut turn_id = None;
         if let Some(id) = self.cli_turn.take() {
@@ -2202,13 +2553,6 @@ impl Machine {
                 },
             });
         }
-        self.state = MemberState::Stopped;
-        self.error = None;
-        self.call = None;
-        self.launch = None;
-        self.driver = false;
-        self.tools.clear();
-        out.push(Effect::ShutdownDriver);
     }
 }
 
@@ -2684,18 +3028,518 @@ mod tests {
         assert_eq!(m.status(), status(MemberState::Running));
     }
 
-    /// The stub rule of wave 0 (#213): `ClaimHeld` closes the claim as
-    /// `Claimed(None)` does, so a later wake claims again.
-    #[test]
-    fn wave_0_claim_held_closes_the_claim_and_a_wake_claims_again() {
+    // ---- one test for each new row of `docs/design-m2.md`, section 6.2 ----
+
+    fn hold(reason: HoldReason, until: Option<UnixMillis>) -> Hold {
+        Hold { reason, until }
+    }
+
+    fn held_status(hold: Hold) -> MemberStatus {
+        MemberStatus {
+            hold: Some(hold),
+            ..status(MemberState::Held)
+        }
+    }
+
+    fn rate_limited(resets_at: Option<UnixMillis>) -> Input {
+        Input::Driver(DriverEvent::Error {
+            message: "You hit the usage limit.".to_owned(),
+            kind: ErrorKind::RateLimited { resets_at },
+            recoverable: false,
+        })
+    }
+
+    /// A resumed member that the hub held at its first claim `in-1`.
+    fn held_resumed(hold: Hold) -> Machine {
         let mut m = idle_resumed();
-        let hold = Hold {
-            reason: crate::model::HoldReason::RoomBusy,
-            until: None,
-        };
-        assert_eq!(run(&mut m, Input::ClaimHeld(input(1), hold)), vec![]);
+        run(&mut m, Input::ClaimHeld(input(1), hold));
+        assert_eq!(m.state(), MemberState::Held);
+        m
+    }
+
+    /// Runs the turn `id` of the open claim `claim`: the driver sends a rate
+    /// limit, and the turn fails. Returns the effects of the end.
+    fn rate_limited_turn(
+        m: &mut Machine,
+        claim: InputId,
+        id: &str,
+        resets_at: Option<UnixMillis>,
+    ) -> Vec<Effect> {
+        run_turn(m, claim.clone(), id);
+        run(m, rate_limited(resets_at));
+        run(m, completed(id, StopReason::Failed, vec![claim]))
+    }
+
+    #[test]
+    fn row_idle_claim_held_gives_held_with_the_hold_and_wake_at_its_time() {
+        let mut m = idle_resumed();
+        let limit = hold(HoldReason::TurnLimit, Some(5_000));
+        assert_eq!(
+            run(&mut m, Input::ClaimHeld(input(1), limit)),
+            vec![
+                Effect::SetStatus(held_status(limit)),
+                Effect::WakeAt {
+                    at: Some(5_000),
+                    after: Duration::ZERO
+                }
+            ]
+        );
+        assert_eq!(m.state(), MemberState::Held);
+        // The hub reads the hold of the status (review of PR #240).
+        assert_eq!(m.status().hold, Some(limit));
+
+        // A hold with no time sets no timer: the hub wakes the member.
+        let mut m = idle_resumed();
+        let busy = hold(HoldReason::RoomBusy, None);
+        assert_eq!(
+            run(&mut m, Input::ClaimHeld(input(1), busy)),
+            vec![Effect::SetStatus(held_status(busy))]
+        );
+    }
+
+    #[test]
+    fn row_held_wake_retry_or_timer_gives_one_claim() {
+        for signal in [Input::Wake, Input::Retry, Input::Timer] {
+            let mut m = held_resumed(hold(HoldReason::RoomBusy, None));
+            assert_eq!(run(&mut m, signal), vec![Effect::Claim(input(2))]);
+            assert_eq!(m.state(), MemberState::Held);
+            // One claim at a time: a wake while it is open waits for it.
+            assert_eq!(run(&mut m, Input::Wake), vec![]);
+        }
+        // Review of PR #240: a Wake in `held` claims, also with a time.
+        let mut m = held_resumed(hold(HoldReason::TurnLimit, Some(5_000)));
         assert_eq!(run(&mut m, Input::Wake), vec![Effect::Claim(input(2))]);
+    }
+
+    #[test]
+    fn row_held_claimed_some_gives_running_and_the_prompt() {
+        let mut m = held_resumed(hold(HoldReason::RoomPaused, None));
+        run(&mut m, Input::Wake);
+        assert_eq!(
+            run(&mut m, Input::Claimed(input(2), Some(batch()))),
+            vec![
+                Effect::SetStatus(status(MemberState::Running)),
+                Effect::Prompt(input(2), batch(), TurnNote::Plain)
+            ]
+        );
+        assert_eq!(m.status().hold, None);
+    }
+
+    #[test]
+    fn row_held_claimed_none_gives_idle() {
+        let mut m = held_resumed(hold(HoldReason::RoomPaused, None));
+        run(&mut m, Input::Wake);
+        assert_eq!(
+            run(&mut m, Input::Claimed(input(2), None)),
+            vec![Effect::SetStatus(status(MemberState::Idle))]
+        );
         assert_eq!(m.state(), MemberState::Idle);
+        // A wake that came while the claim was open claims once more.
+        let mut m = held_resumed(hold(HoldReason::RoomPaused, None));
+        run(&mut m, Input::Wake);
+        run(&mut m, Input::Wake);
+        assert_eq!(
+            run(&mut m, Input::Claimed(input(2), None)),
+            vec![
+                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::Claim(input(3))
+            ]
+        );
+    }
+
+    #[test]
+    fn row_held_claim_held_sets_the_status_only_when_the_hold_changed() {
+        let first = hold(HoldReason::TurnLimit, Some(5_000));
+        let mut m = held_resumed(first);
+        run(&mut m, Input::Timer);
+        // The same hold: no new status, so the hub adds no second event.
+        assert_eq!(
+            run(&mut m, Input::ClaimHeld(input(2), first)),
+            vec![Effect::WakeAt {
+                at: Some(5_000),
+                after: Duration::ZERO
+            }]
+        );
+        run(&mut m, Input::Wake);
+        let busy = hold(HoldReason::RoomBusy, None);
+        assert_eq!(
+            run(&mut m, Input::ClaimHeld(input(3), busy)),
+            vec![Effect::SetStatus(held_status(busy))]
+        );
+        // A hold for a claim that is not open changes nothing.
+        assert_eq!(run(&mut m, Input::ClaimHeld(input(9), first)), vec![]);
+        assert_eq!(m.status().hold, Some(busy));
+    }
+
+    #[test]
+    fn row_held_turn_started_with_no_turn_is_a_turn_of_the_cli() {
+        let mut m = held_resumed(hold(HoldReason::RoomBusy, None));
+        assert_eq!(
+            run(&mut m, started("c1")),
+            vec![
+                Effect::SetStatus(status(MemberState::Running)),
+                Effect::BeginTurn {
+                    turn: turn("c1"),
+                    input: None
+                }
+            ]
+        );
+        assert_eq!(
+            run(&mut m, completed("c1", StopReason::Completed, vec![])),
+            vec![
+                Effect::EndTurn {
+                    turn: turn("c1"),
+                    stop: StopReason::Completed
+                },
+                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::Claim(input(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn row_held_exit_login_error_and_shutdown_keep_the_m1_rows() {
+        let busy = hold(HoldReason::RoomBusy, None);
+        let mut m = held_resumed(busy);
+        let effects = run(&mut m, exited());
+        assert_eq!(
+            effects,
+            vec![
+                Effect::SetStatus(status(MemberState::Starting)),
+                Effect::DropDriver,
+                Effect::Resume(session("s0"))
+            ]
+        );
+        assert_eq!(m.status().hold, None);
+
+        let mut m = held_resumed(busy);
+        let effects = run(&mut m, Input::Driver(login_event()));
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::LoginNeeded);
+        assert_eq!(m.status().hold, None);
+
+        let mut m = held_resumed(busy);
+        assert_eq!(run(&mut m, Input::Shutdown), vec![Effect::ShutdownDriver]);
+        assert_eq!(m.status().hold, None);
+    }
+
+    #[test]
+    fn row_running_rate_limited_error_marks_the_turn_and_gives_its_transcript() {
+        let mut m = running_resumed();
+        let effects = run(&mut m, rate_limited(Some(9_000)));
+        assert!(
+            matches!(effects.as_slice(), [Effect::Transcript(item)] if item.turn == turn("t1")),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        // A marked turn that completes is a turn as each other.
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Completed, vec![input(1)]),
+        );
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: InputOutcome::Done
+        }));
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
+    #[test]
+    fn row_running_failed_marked_turn_gives_held_with_no_attempt() {
+        let mut m = idle_resumed();
+        let limit = hold(HoldReason::RateLimited, Some(9_000));
+        assert_eq!(
+            rate_limited_turn(&mut m, input(1), "t1", Some(9_000)),
+            vec![
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Failed
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: retry(false)
+                },
+                // The actor waits for the later of the reset time and the
+                // backoff, so a reset time in the past cannot loop (#217).
+                Effect::WakeAt {
+                    at: Some(9_000),
+                    after: RATE_LIMIT_BACKOFF_FIRST
+                },
+                Effect::SetStatus(held_status(limit))
+            ]
+        );
+        // A new message does not end a rate limit; the timer does.
+        assert_eq!(run(&mut m, Input::Wake), vec![]);
+        assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(2))]);
+        // A Retry of the user claims at once.
+        let mut m = idle_resumed();
+        rate_limited_turn(&mut m, input(1), "t1", None);
+        assert_eq!(run(&mut m, Input::Retry), vec![Effect::Claim(input(2))]);
+    }
+
+    #[test]
+    fn row_starting_rate_limited_first_turn_gives_held() {
+        let mut m = prompting_first_turn();
+        run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
+        run(&mut m, started("t1"));
+        run(&mut m, rate_limited(None));
+        assert_eq!(
+            run(&mut m, completed("t1", StopReason::Failed, vec![input(1)])),
+            vec![
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Failed
+                },
+                Effect::WakeAt {
+                    at: None,
+                    after: RATE_LIMIT_BACKOFF_FIRST
+                },
+                Effect::SetStatus(held_status(hold(HoldReason::RateLimited, None)))
+            ]
+        );
+        // The session is durable: the timer claims, with no new first turn.
+        assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(2))]);
+        assert_eq!(m.open_session(), Some(&session("s1")));
+    }
+
+    #[test]
+    fn the_rate_limit_backoff_doubles_to_fifteen_minutes_and_a_completed_turn_resets_it() {
+        let backoffs: Vec<u64> = (1..=7).map(|n| rate_limit_backoff(n).as_secs()).collect();
+        assert_eq!(backoffs, [60, 120, 240, 480, 900, 900, 900]);
+
+        let mut m = idle_resumed();
+        let mut claim = 1;
+        let mut afters = Vec::new();
+        let mut counted = Vec::new();
+        for n in 0..7 {
+            let effects = rate_limited_turn(&mut m, input(claim), &format!("t{n}"), None);
+            for effect in effects {
+                match effect {
+                    Effect::WakeAt { after, .. } => afters.push(after.as_secs()),
+                    Effect::FinishInputs {
+                        outcome: InputOutcome::Retry { count_attempt },
+                        ..
+                    } => counted.push(count_attempt),
+                    _ => {}
+                }
+            }
+            claim += 1;
+            assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(claim))]);
+        }
+        assert_eq!(afters, [60, 120, 240, 480, 900, 900, 900]);
+        // The safety net (review of PR #235): after
+        // `RATE_LIMITS_WITHOUT_ATTEMPT` in a row, each one counts.
+        let free = usize::try_from(RATE_LIMITS_WITHOUT_ATTEMPT).unwrap();
+        assert!(counted[..free].iter().all(|count| !count), "{counted:?}");
+        assert!(counted[free..].iter().all(|count| *count), "{counted:?}");
+
+        // A completed delivery turn resets the count.
+        run_turn(&mut m, input(claim), "ok");
+        run(
+            &mut m,
+            completed("ok", StopReason::Completed, vec![input(claim)]),
+        );
+        claim += 1;
+        let effects = rate_limited_turn(&mut m, input(claim), "again", None);
+        assert!(effects.contains(&Effect::WakeAt {
+            at: None,
+            after: RATE_LIMIT_BACKOFF_FIRST
+        }));
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![input(claim)],
+            turn: Some(turn("again")),
+            outcome: retry(false)
+        }));
+    }
+
+    /// A rate-limited turn is no progress, and it uses no automatic restart:
+    /// the restart count after it is the same as before.
+    #[test]
+    fn a_rate_limited_turn_uses_no_restart_and_is_no_progress() {
+        let mut m = idle_resumed();
+        // Two exits use two restarts.
+        for _ in 0..2 {
+            run(&mut m, exited());
+            run(&mut m, Input::Resumed(Ok(())));
+            run(&mut m, ready("s0"));
+        }
+        let claim = match m.claim.clone() {
+            Some(claim) => claim,
+            None => panic!("no open claim: {m:?}"),
+        };
+        rate_limited_turn(&mut m, claim, "t1", None);
+        assert_eq!(m.restarts, 2);
+        // The next exit uses the third restart; the one after gives error.
+        run(&mut m, exited());
+        run(&mut m, Input::Resumed(Ok(())));
+        run(&mut m, ready("s0"));
+        let effects = run(&mut m, exited());
+        assert_eq!(
+            error_status(&effects, 0),
+            MemberErrorKind::ProcessExited,
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_timer_outside_held_is_ignored() {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), None));
+        assert_eq!(run(&mut m, Input::Timer), vec![]);
+        let mut m = running_resumed();
+        assert_eq!(run(&mut m, Input::Timer), vec![]);
+    }
+
+    #[test]
+    fn row_stop_in_each_state() {
+        let stopped_with = |route| MemberStatus {
+            route,
+            ..status(MemberState::Stopped)
+        };
+        for end_session in [false, true] {
+            let tail = |route| {
+                let mut tail = vec![Effect::SetStatus(stopped_with(route)), Effect::StopDriver];
+                if end_session {
+                    tail.push(Effect::EndSession);
+                }
+                tail
+            };
+            let stop = || Input::Stop { end_session };
+
+            // Starting, with `start` pending: the actor drops the call.
+            let mut m = Machine::new(None, counter());
+            run(&mut m, Input::Begin);
+            assert_eq!(run(&mut m, stop()), tail(None));
+            assert_eq!(m.state(), MemberState::Stopped);
+
+            // Idle, with a claim that the hub did not answer.
+            let mut m = idle_resumed();
+            let mut expected = vec![Effect::FinishInputs {
+                inputs: vec![input(1)],
+                turn: None,
+                outcome: retry(false),
+            }];
+            expected.extend(tail(Some(ROUTE)));
+            assert_eq!(run(&mut m, stop()), expected);
+
+            // Running: the turn ends `Interrupted`, its input returns.
+            let mut m = running_resumed();
+            let mut expected = vec![
+                Effect::EndTurn {
+                    turn: turn("t1"),
+                    stop: StopReason::Interrupted,
+                },
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: Some(turn("t1")),
+                    outcome: retry(false),
+                },
+            ];
+            expected.extend(tail(Some(ROUTE)));
+            assert_eq!(run(&mut m, stop()), expected);
+            assert_eq!(m.status().hold, None);
+
+            // Held.
+            let mut m = held_resumed(hold(HoldReason::RoomBusy, None));
+            assert_eq!(run(&mut m, stop()), tail(Some(ROUTE)));
+            assert_eq!(m.status(), stopped_with(Some(ROUTE)));
+
+            // Error.
+            let mut m = Machine::new(None, counter());
+            run(&mut m, Input::Begin);
+            run(
+                &mut m,
+                Input::Started(Err(DriverError::LoginNeeded("x".to_owned()))),
+            );
+            assert_eq!(run(&mut m, stop()), tail(None));
+            assert_eq!(m.status().error, None);
+        }
+    }
+
+    #[test]
+    fn row_stopped_after_stop_sends_each_failed_finish_status_and_session_end_again() {
+        let mut m = running_resumed();
+        run(&mut m, Input::Stop { end_session: false });
+        let finish = Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: retry(false),
+        };
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(finish.clone())),
+            vec![finish]
+        );
+        assert_eq!(
+            run(
+                &mut m,
+                Input::EffectFailed(Effect::SetStatus(status(MemberState::Running)))
+            ),
+            vec![Effect::SetStatus(status(MemberState::Stopped))]
+        );
+        assert_eq!(
+            run(&mut m, Input::EffectFailed(Effect::EndSession)),
+            vec![Effect::EndSession]
+        );
+        // A remove after the close ends the session once.
+        assert_eq!(
+            run(&mut m, Input::Stop { end_session: true }),
+            vec![Effect::EndSession]
+        );
+        // Each other input only logs.
+        for other in [
+            Input::Wake,
+            Input::Retry,
+            Input::Timer,
+            Input::Stop { end_session: true },
+            Input::Stop { end_session: false },
+            exited(),
+            Input::Claimed(input(2), Some(batch())),
+            Input::EffectFailed(Effect::Claim(input(2))),
+        ] {
+            assert_eq!(run(&mut m, other), vec![]);
+        }
+        assert_eq!(run(&mut m, Input::Shutdown), vec![Effect::ShutdownDriver]);
+    }
+
+    #[test]
+    fn after_shutdown_a_failed_finish_is_still_ignored() {
+        let mut m = running_resumed();
+        run(&mut m, Input::Shutdown);
+        let finish = Effect::FinishInputs {
+            inputs: vec![input(1)],
+            turn: Some(turn("t1")),
+            outcome: retry(false),
+        };
+        assert_eq!(run(&mut m, Input::EffectFailed(finish)), vec![]);
+        assert_eq!(run(&mut m, Input::Stop { end_session: true }), vec![]);
+    }
+
+    #[test]
+    fn a_failed_worktree_step_gives_worktree_failed_and_retry_runs_it_again() {
+        let mut m = Machine::new(None, counter());
+        run(&mut m, Input::Begin);
+        let effects = run(
+            &mut m,
+            Input::WorkspaceFailed("the branch b exists; delete it or rename the room".into()),
+        );
+        // The actor made no driver: no `DropDriver`.
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::WorktreeFailed);
+        assert_eq!(
+            run(&mut m, Input::Retry),
+            vec![
+                Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                Effect::Start
+            ]
+        );
+        // With no pending start it is a stray.
+        let mut m = idle_resumed();
+        assert_eq!(run(&mut m, Input::WorkspaceFailed("x".into())), vec![]);
+        assert_eq!(
+            format!("{:?}", Input::WorkspaceFailed("/secret/path".into())),
+            "WorkspaceFailed(<12 bytes>)"
+        );
     }
 
     #[test]
@@ -6055,6 +6899,12 @@ mod tests {
     /// sequence of driver behaviours gives an endless number of `Start`,
     /// `Resume`, `PromptFirstTurn` or `Prompt` effects. The hub counts the
     /// attempts of each delivery as `HubWriter::finish_inputs` does.
+    ///
+    /// M2 (`docs/design-m2.md`, section 6.2, "Bound"): the hub also holds
+    /// claims (a bounded count, as a real guardrail ends), turns hit rate
+    /// limits, and a `Stop` can come at any point. Each run then ends in
+    /// `error`, at rest or `stopped`, with a bounded count of driver calls
+    /// and claims.
     mod termination {
         use std::collections::{BTreeMap, HashMap};
 
@@ -6067,10 +6917,36 @@ mod tests {
             /// Delivery number to its attempts, for each `pending` delivery.
             pending: BTreeMap<i64, u32>,
             in_turn: HashMap<InputId, Vec<(i64, u32)>>,
+            /// The claims that the hub can still hold.
+            holds_left: u32,
+        }
+
+        enum Answer {
+            Batch(Option<TurnBatch>),
+            Held(Hold),
         }
 
         impl Hub {
-            fn claim(&mut self, input: &InputId) -> Option<TurnBatch> {
+            fn claim(&mut self, input: &InputId, choice: u8) -> Answer {
+                if self.pending.is_empty() {
+                    return Answer::Batch(None);
+                }
+                if self.holds_left > 0 && choice.is_multiple_of(3) {
+                    self.holds_left -= 1;
+                    // A turn limit has a time; a busy room waits for a wake.
+                    let until = choice.is_multiple_of(2).then_some(5_000);
+                    let reason = if until.is_some() {
+                        HoldReason::TurnLimit
+                    } else {
+                        HoldReason::RoomBusy
+                    };
+                    return Answer::Held(Hold { reason, until });
+                }
+                Answer::Batch(self.take(input))
+            }
+
+            /// Claims each pending delivery, with no hold.
+            fn take(&mut self, input: &InputId) -> Option<TurnBatch> {
                 if self.pending.is_empty() {
                     return None;
                 }
@@ -6112,49 +6988,114 @@ mod tests {
             Prompt(InputId),
         }
 
+        /// The counts of one run.
+        #[derive(Debug, Default)]
+        struct Outcome {
+            /// `Start`, `Resume`, `PromptFirstTurn` and `Prompt` effects.
+            launches: usize,
+            claims: usize,
+            /// `Timer` inputs (one for each `WakeAt` at rest).
+            timers: usize,
+            /// `Wake` inputs of the hub for a hold with no time.
+            wakes: usize,
+            ended: bool,
+        }
+
+        /// The run of [`run_choices`]: how the hub and the stop behave.
+        #[derive(Debug, Clone, Copy, Default)]
+        struct Setup {
+            with_session: bool,
+            deliveries: i64,
+            holds: u32,
+            /// `Stop` after this many inputs of the run.
+            stop_at: Option<(usize, bool)>,
+        }
+
         /// Runs the machine with a driver that does what `choices` says, in a
-        /// cycle, and no input of the user. Returns the number of launch and
-        /// prompt effects and whether the run ended.
-        fn run_choices(with_session: bool, deliveries: i64, choices: &[u8]) -> (usize, bool) {
-            let mut m = Machine::new(with_session.then(|| session("s0")), counter());
+        /// cycle, and no input of the user.
+        fn run_choices(setup: Setup, choices: &[u8]) -> Outcome {
+            let mut m = Machine::new(setup.with_session.then(|| session("s0")), counter());
             let mut hub = Hub {
-                pending: (1..=deliveries).map(|seq| (seq, 0)).collect(),
+                pending: (1..=setup.deliveries).map(|seq| (seq, 0)).collect(),
                 in_turn: HashMap::new(),
+                holds_left: setup.holds,
             };
+            let mut outcome = Outcome::default();
             let mut call: Option<Call> = None;
             let mut claim: Option<InputId> = None;
             let mut cli_turn: Option<(InputId, TurnId)> = None;
+            let mut wake_armed = false;
             let mut inputs: Vec<Input> = vec![Input::Begin];
-            let mut launches = 0;
             let mut counter = 0;
             let mut next = 0;
+            let mut given = 0;
             for _ in 0..20_000 {
                 if let Some(input) = inputs.pop() {
+                    given += 1;
                     for effect in step(&mut m, input) {
                         match effect {
                             Effect::Start | Effect::Resume(_) => {
-                                launches += 1;
+                                outcome.launches += 1;
                                 call = Some(Call::Launch {
                                     resume: matches!(effect, Effect::Resume(_)),
                                 });
                                 cli_turn = None;
                             }
                             Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) => {
-                                launches += 1;
+                                outcome.launches += 1;
                                 call = Some(Call::Prompt(id));
                             }
-                            Effect::Claim(id) => claim = Some(id),
+                            Effect::Claim(id) => {
+                                outcome.claims += 1;
+                                claim = Some(id);
+                            }
                             Effect::FinishInputs {
-                                inputs, outcome, ..
-                            } => hub.finish(&inputs, outcome),
+                                inputs: finished,
+                                outcome: result,
+                                ..
+                            } => {
+                                // One channel: the hub handles an open claim
+                                // before a finish of it.
+                                if claim.as_ref().is_some_and(|open| finished.contains(open)) {
+                                    claim = None;
+                                    for id in &finished {
+                                        let _ = hub.take(id);
+                                    }
+                                }
+                                hub.finish(&finished, result);
+                            }
                             Effect::DropDriver => cli_turn = None,
+                            Effect::StopDriver => {
+                                call = None;
+                                cli_turn = None;
+                                wake_armed = false;
+                            }
+                            Effect::WakeAt { at, after } => {
+                                assert!(at.is_some() || after >= RATE_LIMIT_BACKOFF_FIRST);
+                                wake_armed = true;
+                            }
                             _ => {}
                         }
                     }
+                    if let Some((at, end_session)) = setup.stop_at
+                        && given == at
+                    {
+                        inputs.insert(0, Input::Stop { end_session });
+                    }
                     continue;
                 }
-                if m.state() == MemberState::Error {
-                    return (launches, true);
+                match m.state() {
+                    MemberState::Error => {
+                        outcome.ended = true;
+                        return outcome;
+                    }
+                    MemberState::Stopped => {
+                        // `Stop` returned each open input.
+                        assert!(hub.in_turn.is_empty(), "{m:?}");
+                        outcome.ended = true;
+                        return outcome;
+                    }
+                    _ => {}
                 }
                 let choice = choices[next % choices.len()];
                 next += 1;
@@ -6204,15 +7145,49 @@ mod tests {
                         }
                     }
                 } else if let Some(id) = claim.take() {
-                    let answer = hub.claim(&id);
-                    inputs.push(Input::Claimed(id, answer));
-                } else if let Some((input, turn_id)) = cli_turn.take() {
-                    inputs.push(match choice % 4 {
-                        0 => exited(),
-                        1 => completed(turn_id.as_str(), StopReason::Failed, vec![input]),
-                        2 => completed(turn_id.as_str(), StopReason::Interrupted, vec![input]),
-                        _ => completed(turn_id.as_str(), StopReason::Completed, vec![input]),
+                    inputs.push(match hub.claim(&id, choice) {
+                        Answer::Batch(answer) => Input::Claimed(id, answer),
+                        Answer::Held(hold) => Input::ClaimHeld(id, hold),
                     });
+                } else if let Some((input, turn_id)) = cli_turn.take() {
+                    match choice % 5 {
+                        0 => inputs.push(exited()),
+                        1 => inputs.push(completed(
+                            turn_id.as_str(),
+                            StopReason::Failed,
+                            vec![input],
+                        )),
+                        2 => inputs.push(completed(
+                            turn_id.as_str(),
+                            StopReason::Interrupted,
+                            vec![input],
+                        )),
+                        3 => inputs.push(completed(
+                            turn_id.as_str(),
+                            StopReason::Completed,
+                            vec![input],
+                        )),
+                        _ => {
+                            // A rate limit: the error, then the failed end.
+                            // The reset time can be in the past.
+                            inputs.push(completed(
+                                turn_id.as_str(),
+                                StopReason::Failed,
+                                vec![input],
+                            ));
+                            inputs.push(rate_limited(choice.is_multiple_of(2).then_some(1)));
+                        }
+                    }
+                } else if m.state() == MemberState::Held && wake_armed {
+                    // The time of the hold came.
+                    wake_armed = false;
+                    outcome.timers += 1;
+                    inputs.push(Input::Timer);
+                } else if m.state() == MemberState::Held {
+                    // A hold with no time: the hub wakes the member when it
+                    // can go on (a free slot, a resume).
+                    outcome.wakes += 1;
+                    inputs.push(Input::Wake);
                 } else if choice.is_multiple_of(3) {
                     // The process exits while the member waits.
                     inputs.push(exited());
@@ -6220,10 +7195,48 @@ mod tests {
                     // At rest: idle, no call, no claim, no turn.
                     assert_eq!(m.state(), MemberState::Idle, "{m:?}");
                     assert!(hub.in_turn.is_empty());
-                    return (launches, true);
+                    outcome.ended = true;
+                    return outcome;
                 }
             }
-            (launches, false)
+            outcome
+        }
+
+        fn check(setup: Setup, choices: &[u8]) -> Result<(), TestCaseError> {
+            let outcome = run_choices(setup, choices);
+            prop_assert!(outcome.ended, "no end after 20 000 inputs: {:?}", outcome);
+            // Each delivery has at most `MAX_DELIVERY_ATTEMPTS` counted
+            // turns and `RATE_LIMITS_WITHOUT_ATTEMPT` free rate-limited
+            // turns, and each restart at most one launch and one first turn.
+            let as_usize = |n: u32| usize::try_from(n).unwrap_or(0);
+            let per_progress = 2 * (as_usize(MAX_RESTARTS_WITHOUT_PROGRESS) + 1);
+            let turns_per_delivery =
+                as_usize(MAX_DELIVERY_ATTEMPTS) + as_usize(RATE_LIMITS_WITHOUT_ATTEMPT) + 1;
+            let bound = (usize::try_from(setup.deliveries).unwrap_or(0) + 1)
+                * turns_per_delivery
+                * (per_progress + 1);
+            prop_assert!(
+                outcome.launches <= bound,
+                "{} launches, bound {}",
+                outcome.launches,
+                bound
+            );
+            // `docs/design-m2.md`, section 6.2, "Bound": a held member makes
+            // at most one claim for each `Wake` or `Timer`, and each other
+            // claim follows a launch or a turn. The holds bound the timers
+            // and the wakes of a hold with no time.
+            prop_assert!(
+                outcome.claims <= outcome.launches + outcome.timers + outcome.wakes + 1,
+                "{:?}",
+                outcome
+            );
+            prop_assert!(outcome.wakes <= as_usize(setup.holds), "{:?}", outcome);
+            prop_assert!(
+                outcome.timers <= as_usize(setup.holds) + outcome.launches,
+                "{:?}",
+                outcome
+            );
+            Ok(())
         }
 
         proptest! {
@@ -6235,15 +7248,22 @@ mod tests {
                 deliveries in 0i64..6,
                 choices in proptest::collection::vec(any::<u8>(), 1..40),
             ) {
-                let (launches, ended) = run_choices(with_session, deliveries, &choices);
-                prop_assert!(ended, "no end after 20 000 inputs; {} launches", launches);
-                // Each delivery has at most `MAX_DELIVERY_ATTEMPTS` turns,
-                // and each restart at most one launch and one first turn.
-                let per_progress = 2 * (usize::try_from(MAX_RESTARTS_WITHOUT_PROGRESS).unwrap_or(0) + 1);
-                let bound = (usize::try_from(deliveries).unwrap_or(0) + 1)
-                    * (usize::try_from(MAX_DELIVERY_ATTEMPTS).unwrap_or(0) + 1)
-                    * (per_progress + 1);
-                prop_assert!(launches <= bound, "{} launches, bound {}", launches, bound);
+                let setup = Setup { with_session, deliveries, ..Setup::default() };
+                check(setup, &choices)?;
+            }
+
+            /// `docs/design-m2.md`, section 6.2: holds, rate limits and a
+            /// `Stop` keep the bound.
+            #[test]
+            fn holds_rate_limits_and_a_stop_end_in_error_at_rest_or_stopped(
+                with_session in any::<bool>(),
+                deliveries in 0i64..6,
+                holds in 0u32..6,
+                stop_at in proptest::option::of((1usize..200, any::<bool>())),
+                choices in proptest::collection::vec(any::<u8>(), 1..40),
+            ) {
+                let setup = Setup { with_session, deliveries, holds, stop_at };
+                check(setup, &choices)?;
             }
         }
 
@@ -6252,17 +7272,52 @@ mod tests {
         #[test]
         fn a_driver_that_always_gives_turn_running_ends_in_error() {
             for with_session in [false, true] {
-                let (launches, ended) = run_choices(with_session, 2, &[2]);
-                assert!(ended, "{with_session}");
-                assert!(launches < 40, "{with_session}: {launches}");
+                let setup = Setup {
+                    with_session,
+                    deliveries: 2,
+                    ..Setup::default()
+                };
+                let outcome = run_choices(setup, &[2]);
+                assert!(outcome.ended, "{with_session}");
+                assert!(outcome.launches < 40, "{with_session}: {outcome:?}");
             }
         }
 
         #[test]
         fn a_driver_that_always_exits_at_rest_ends_in_error() {
-            let (launches, ended) = run_choices(true, 2, &[3, 2, 2, 2, 2, 0]);
-            assert!(ended);
-            assert!(launches < 40, "{launches}");
+            let setup = Setup {
+                with_session: true,
+                deliveries: 2,
+                ..Setup::default()
+            };
+            let outcome = run_choices(setup, &[3, 2, 2, 2, 2, 0]);
+            assert!(outcome.ended);
+            assert!(outcome.launches < 40, "{outcome:?}");
+        }
+
+        /// Review of PR #235: a driver that always reports a rate limit (a
+        /// misclassified error) cannot hold a delivery for ever. After
+        /// `RATE_LIMITS_WITHOUT_ATTEMPT` free turns each one counts, so the
+        /// deliveries fail and the member is at rest.
+        #[test]
+        fn a_driver_that_always_reports_a_rate_limit_ends_at_rest() {
+            // 9: a launch that works (`9 % 5`), a turn that starts (`9 % 4`,
+            // `9 % 8`), and its rate limit (`9 % 5`).
+            for with_session in [false, true] {
+                let setup = Setup {
+                    with_session,
+                    deliveries: 3,
+                    ..Setup::default()
+                };
+                let outcome = run_choices(setup, &[9]);
+                assert!(outcome.ended, "{outcome:?}");
+                let turns = MAX_DELIVERY_ATTEMPTS + RATE_LIMITS_WITHOUT_ATTEMPT - 1;
+                assert!(
+                    outcome.timers >= usize::try_from(turns).unwrap(),
+                    "{outcome:?}"
+                );
+                assert!(outcome.launches < 60, "{outcome:?}");
+            }
         }
     }
 
@@ -6780,9 +7835,10 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::SetStatus(_) | Effect::Log(_) => {}
-                    // The machine of wave 0 gives none of them.
-                    Effect::WakeAt(_) | Effect::StopDriver | Effect::PrepareWorkspace => {
-                        panic!("{effect:?}: the M1 machine gives no M2 effect");
+                    // The inputs of this test hold no hold, no rate limit
+                    // and no stop: the machine gives no such effect.
+                    Effect::WakeAt { .. } | Effect::StopDriver => {
+                        panic!("{effect:?}: no M2 input gives this effect here");
                     }
                 }
                 if matches!(
