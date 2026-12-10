@@ -611,7 +611,7 @@ describe("the texts of the core in the app (issue #147)", () => {
     for (const part of [
       "/src/App.tsx",
       "/src/features/room/RoomView.tsx",
-      "/src/features/setup/SetupForm.tsx",
+      "/src/features/room/RoomControls.tsx",
       "/src/features/setup/providerText.ts",
       "/src/features/members/MemberCard.tsx",
       "/src/features/members/memberText.ts",

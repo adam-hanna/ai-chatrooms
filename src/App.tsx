@@ -1,25 +1,56 @@
-import type { JSX } from "react";
+import { type JSX, useCallback, useMemo } from "react";
+import type { NewRoom } from "./bindings/NewRoom";
 import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
-import { RoomView } from "./features/room/RoomView";
-import { SetupForm } from "./features/setup/SetupForm";
-import type { CoreApi } from "./state/controller";
+import { type RoomCalls, RoomView } from "./features/room/RoomView";
+import { Sidebar } from "./features/sidebar/Sidebar";
+import { Wizard } from "./features/wizard/Wizard";
+import type { CoreActions, CoreApi } from "./state/controller";
 import { useCore } from "./state/useCore";
+import "./App.css";
 
 /**
- * The app shell. It shows the startup of the core, then the setup form when no
- * room exists, else the room (design 8.3: M1 shows one room).
+ * The app shell (docs/design-m2.md, sections 11.3 and 11.4). It shows the
+ * startup of the core, then the rooms sidebar and, next to it, the active
+ * room or the New room wizard.
  */
 export function App(props: { api?: CoreApi }): JSX.Element {
   const { state, actions } = useCore(props.api);
   const appName = state.core.state === "ready" ? state.core.info.name : null;
+  const roomId = state.activeRoomId;
+  const calls = useMemo(
+    () => (roomId === null ? null : roomCalls(actions, roomId)),
+    [actions, roomId],
+  );
+  const rooms = useMemo(() => Object.values(state.rooms), [state.rooms]);
+  const createRoom = useCallback(
+    async (spec: NewRoom) => {
+      await actions.createRoom(spec);
+    },
+    [actions],
+  );
+  const showSidebar = state.core.state === "ready" && state.roomsLoaded;
 
   return (
     <div className="app">
       <header className="app-bar">
-        <span className="app-name">{appName ?? " "}</span>
+        <span className="app-name">{appName ?? " "}</span>
       </header>
-      <main className="app-main">{renderMain()}</main>
+      <div className="app-body">
+        {showSidebar && (
+          <div className="app-sidebar">
+            <Sidebar
+              rooms={rooms}
+              activeRoomId={state.view === "room" ? roomId : null}
+              onSelect={actions.selectRoom}
+              onNewRoom={actions.openWizard}
+              // The wizard holds the template list (docs/design-m2.md, 11.5).
+              onTemplates={actions.openWizard}
+            />
+          </div>
+        )}
+        <main className="app-main">{renderMain()}</main>
+      </div>
     </div>
   );
 
@@ -46,17 +77,41 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         />
       );
     }
-    if (state.activeRoomId === null) {
+    if (state.view === "wizard") {
       return (
-        <SetupForm
-          providers={state.providers}
-          providersError={state.readErrors.providers}
-          onCreate={actions.createRoom}
-          onRefreshProviders={actions.refreshProviders}
-        />
+        <div className="app-wizard">
+          <Notice
+            what="The providers could not be read"
+            error={state.readErrors.providers}
+            onRetry={actions.reload}
+          />
+          <Notice
+            what="The templates could not be read"
+            error={state.readErrors.templates}
+            onRetry={actions.reload}
+          />
+          <Wizard
+            providers={state.providers}
+            templates={state.templates}
+            api={actions.wizardApi}
+            onCreate={createRoom}
+            onCancel={actions.closeWizard}
+          />
+        </div>
       );
     }
-    const summary = state.rooms[state.activeRoomId];
+    if (roomId === null || calls === null) {
+      return (
+        <div className="panel">
+          <h1>No room yet</h1>
+          <p>Make a room and put agents in it.</p>
+          <button type="button" onClick={actions.openWizard}>
+            New room
+          </button>
+        </div>
+      );
+    }
+    const summary = state.rooms[roomId];
     if (state.room === null || summary === undefined) {
       return state.readErrors.room === null ? (
         <Status text="Reading the room…" />
@@ -70,6 +125,8 @@ export function App(props: { api?: CoreApi }): JSX.Element {
     }
     return (
       <RoomView
+        // One view for each room: a switch starts its local state again.
+        key={roomId}
         summary={summary}
         room={state.room}
         providers={state.providers}
@@ -80,9 +137,28 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         onSend={actions.postMessage}
         onRetry={actions.retryMember}
         onReload={actions.reload}
+        calls={calls}
       />
     );
   }
+}
+
+/** The calls of the room `roomId` (docs/design-m2.md, 11.5). */
+function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
+  return {
+    setRoomState: (action) => actions.setRoomState(roomId, action),
+    updateRoom: (patch) => actions.updateRoom(roomId, patch),
+    decide: (seq, decision) => actions.decideMessage(roomId, seq, decision),
+    continueMessage: (seq) => actions.continueMessage(roomId, seq),
+    answerClose: (accept) => actions.answerClose(roomId, accept),
+    addAgent: (member) => actions.addMember(roomId, member),
+    removeMember: (memberId) => actions.removeMember(memberId),
+    deleteWorktree: (memberId, force) => actions.deleteWorktree(memberId, force),
+    saveTemplate: (name, replace) => actions.saveRoomTemplate(roomId, name, replace),
+    inspectRepo: (path) => actions.inspectRepo(path),
+    listModels: (provider, refresh) => actions.listModels(provider, refresh),
+    worktreeStatus: (memberId) => actions.worktreeStatus(memberId),
+  };
 }
 
 function Status(props: { text: string }): JSX.Element {
@@ -102,6 +178,27 @@ function ReadFailed(props: {
     <div className="panel" role="alert">
       <h1>{props.what}</h1>
       <p>{errorText(props.error)}</p>
+      <button type="button" onClick={() => void props.onRetry()}>
+        Try again
+      </button>
+    </div>
+  );
+}
+
+/** A failed read above the wizard, with a control that reads again. */
+function Notice(props: {
+  what: string;
+  error: CoreError | null;
+  onRetry: () => Promise<void>;
+}): JSX.Element | null {
+  if (props.error === null) {
+    return null;
+  }
+  return (
+    <div className="notice notice-error" role="alert">
+      <span>
+        {props.what}: {errorText(props.error)}
+      </span>{" "}
       <button type="button" onClick={() => void props.onRetry()}>
         Try again
       </button>

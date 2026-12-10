@@ -1006,14 +1006,20 @@ The M1 rules of design 8.3 stay. The changes:
 ```ts
 type UiState = {   // M1 fields, then:
   rooms: Record<string, RoomSummary>;     // each room; lastSeq kept current from message://appended of any room
+  lastSeqs: Record<string, number>;       // the highest seq of message://appended of each room, also before its summary
   activeRoomId: string | null;            // the user chooses it in the sidebar
   view: "room" | "wizard";                // a UI choice, not core state
+  templates: TemplateSummary[];           // list_templates, read when the wizard opens and after a save or a delete
   room: null | { /* M1 fields */ events: RoomEventView[] };   // the active room only
 };
+type ReadName = /* M1 names */ | "templates";
 ```
 
 - The controller keeps a cache of the active room only. A switch of the room drops that cache and reads `get_room`, `read_messages` and `read_room_events` of the new room, with the hold of events of design 8.3.
 - An event of another room changes only `rooms[id]`: `room://changed` replaces the summary, `message://appended` raises `lastSeq`. Other events of other rooms are dropped.
+- `lastSeq` and `readSeq` never go back in the core. A summary from a read or an event thus keeps the larger value of the cache, of `lastSeqs` and of the summary. A `message://appended` is not held during a read of the rooms, so a `list_rooms` result can be older than it.
+- `room://event` adds the event to `room.events` in `id` order with no duplicate. A room snapshot replaces `room.events` with the last page of `read_room_events`, and drops the held room events of its room that arrived before its read.
+- The first `list_rooms` result with no room opens the wizard. A `room://changed` for a new room while no room is active shows that room (the M1 rule) in place of that wizard.
 - Unread: `lastSeq - readSeq` for each room. While the active room shows and the window is visible, the controller calls `mark_room_read` with the last cached `seq`, at most once each second.
 - Filters of the timeline (member, kind) are local state of the timeline component, not of the store.
 
@@ -1061,7 +1067,7 @@ function RoomSettings(props: { room: RoomSummary; onSave: (patch: RoomPatch) => 
   onClose: () => void }): JSX.Element;
 ```
 
-The wave 0 contracts issue makes `Wizard`, `AgentForm` and `RoomSettings` as stubs with these props (they show "not built yet"), and the three new templates files of section 2 with the texts of section 7, so that the issues of waves 2 to 4 can mount and read them. `WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
+The wave 0 contracts issue makes `Wizard`, `AgentForm` and `RoomSettings` as stubs with these props (they show "not built yet"), and the three new templates files of section 2 with the texts of section 7, so that the issues of waves 2 to 4 can mount and read them. `WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). The props of `Wizard` have no value for its first screen, so until they get one, the Templates button opens the wizard as New room does. `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
 
 ## 12. Testing plan
 

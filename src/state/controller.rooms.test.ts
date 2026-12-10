@@ -240,7 +240,12 @@ class HB {
     if (id === undefined) return;
     const room = defined(this.truth.rooms[id], `room ${id}`);
     const item = message(room.messages.length + 1, { roomId: id });
-    this.setRoom(id, { ...room, messages: [...room.messages, item] });
+    // The summary of the core holds the last `seq` (M2: the unread count).
+    this.setRoom(id, {
+      ...room,
+      summary: { ...room.summary, lastSeq: item.seq },
+      messages: [...room.messages, item],
+    });
     this.send(appended(item), lost, marker);
   }
 
@@ -466,13 +471,22 @@ class HB {
 
   async settleAll(): Promise<void> {
     await this.drain(false);
-    const active = this.state.activeRoomId;
-    if (active !== null) {
-      const room = defined(this.truth.rooms[active], `room ${active}`);
-      const item = message(room.messages.length + 1, { roomId: active });
+    // A lost event of the newest message with no resync shows at the next
+    // event (design 8.3): one more message in each room. For the active room
+    // it shows the gap; for another room it raises `lastSeq` (M2 unread).
+    for (const id of this.truth.order) {
+      const room = defined(this.truth.rooms[id], `room ${id}`);
+      const item = message(room.messages.length + 1, { roomId: id });
       this.truth = {
         ...this.truth,
-        rooms: { ...this.truth.rooms, [active]: { ...room, messages: [...room.messages, item] } },
+        rooms: {
+          ...this.truth.rooms,
+          [id]: {
+            ...room,
+            summary: { ...room.summary, lastSeq: item.seq },
+            messages: [...room.messages, item],
+          },
+        },
       };
       this.core.emit(appended(item));
     }
@@ -519,6 +533,7 @@ class HB {
       rooms: null,
       room: null,
       messages: null,
+      templates: null,
     });
     expect(this.state.providers).toEqual(this.truth.providers);
     const active = this.state.activeRoomId;

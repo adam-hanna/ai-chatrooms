@@ -112,11 +112,16 @@ class Harness {
     return this.state.room?.messages.map((item) => item.seq) ?? [];
   }
 
+  /** The summary of the room as the core gives it: `lastSeq` is the last committed `seq`. */
+  summary(): RoomSummary {
+    return { ...this.room, lastSeq: this.truth.length };
+  }
+
   model(): Model {
     return {
       messages: this.truth.slice(),
       members: Object.values(this.members),
-      room: this.room,
+      room: this.summary(),
       providers: this.providers,
     };
   }
@@ -223,7 +228,7 @@ class Harness {
       state: this.room.state === "running" ? "paused" : "running",
       name: `Review loop v${this.version}`,
     });
-    this.send(roomChanged(this.room), lost);
+    this.send(roomChanged(this.summary()), lost);
   }
 
   deliverNext(): boolean {
@@ -497,6 +502,7 @@ class Harness {
       rooms: null,
       room: null,
       messages: null,
+      templates: null,
     });
     expectSuffix(this);
     if (options.model === true) {
@@ -505,7 +511,7 @@ class Harness {
         members[item.id] = item;
       }
       expect(this.state.room?.members).toEqual(members);
-      expect(this.state.rooms[ROOM_ID]).toEqual(this.room);
+      expect(this.state.rooms[ROOM_ID]).toEqual(this.summary());
       expect(this.state.providers).toEqual(this.providers);
     }
   }
@@ -1476,11 +1482,13 @@ describe("resync (core://resync, issue #102)", () => {
     core.listen();
     await flush();
     core.resolve("appInfo", INFO);
+    // The final summary of the core holds the last `seq`.
+    const final = { ...paused, lastSeq: a.truth.length };
     core.resolve("listProviders", [provider("new")]);
-    core.resolve("listRooms", [paused]);
+    core.resolve("listRooms", [final]);
     await flush();
     core.resolve("getRoom", {
-      room: paused,
+      room: final,
       members: [HUMAN, member("impl", { state: "running" })],
     });
     core.resolve("readMessages", a.truth);

@@ -1,13 +1,31 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import {
+  addMember,
+  answerClose,
   appInfo,
+  continueMessage,
   createRoom,
+  decideMessage,
+  deleteTemplate,
+  deleteWorktree,
   getRoom,
+  getTemplate,
+  inspectRepo,
+  listModels,
   listProviders,
   listRooms,
+  listTemplates,
+  markRoomRead,
   postMessage,
   readMessages,
+  readRoomEvents,
+  removeMember,
   retryMember,
+  roomTemplate,
+  saveTemplate,
+  setRoomState,
+  updateRoom,
+  worktreeStatus,
 } from "../core/commands";
 import { onCoreEvent } from "../core/events";
 import { type CoreActions, type CoreApi, createCoreController } from "./controller";
@@ -24,11 +42,29 @@ export const coreApi: CoreApi = {
   postMessage,
   retryMember,
   onCoreEvent,
+  readRoomEvents,
+  markRoomRead,
+  setRoomState,
+  updateRoom,
+  addMember,
+  removeMember,
+  decideMessage,
+  continueMessage,
+  answerClose,
+  listTemplates,
+  getTemplate,
+  saveTemplate,
+  deleteTemplate,
+  roomTemplate,
+  inspectRepo,
+  worktreeStatus,
+  deleteWorktree,
+  listModels,
 };
 
 /**
  * Gives the state of the UI and the actions of the user. The hook listens to
- * the six events of the core first, then reads `app_info`, `list_providers`,
+ * each event of the core first, then reads `app_info`, `list_providers`,
  * `list_rooms`, and the snapshot and the messages of the active room. After a
  * gap in `seq` it reads the missing messages (`createCoreController`). On
  * `core://resync`, and when the window comes back to the front, it reads each

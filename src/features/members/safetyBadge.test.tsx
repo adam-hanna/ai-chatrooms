@@ -9,6 +9,7 @@ import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { RoomView } from "../room/RoomView";
+import { fakeRoomCalls } from "../room/testDoubles";
 import { FullAutoWarning } from "../setup/FullAuto";
 import {
   FULL_AUTO_NAME,
@@ -55,6 +56,7 @@ function renderRoom(members: MemberView[]): void {
         messages: messages(1, 2),
         activity: {},
         stale: false,
+        events: [],
       }}
       providers={[provider("provider-a")]}
       messagesError={null}
@@ -64,6 +66,7 @@ function renderRoom(members: MemberView[]): void {
       onSend={() => Promise.resolve()}
       onRetry={() => Promise.resolve()}
       onReload={() => Promise.resolve()}
+      calls={fakeRoomCalls()}
     />,
   );
 }

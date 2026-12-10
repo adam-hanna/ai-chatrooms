@@ -1,0 +1,99 @@
+// The rooms sidebar (PRD 11.1; docs/design-m2.md, sections 11.4 and 11.5).
+
+import { type JSX, useMemo } from "react";
+import type { RoomSummary } from "../../bindings/RoomSummary";
+import { roomStateLabel, unreadCount } from "../room/roomText";
+import "./sidebar.css";
+
+export type SidebarProps = {
+  rooms: RoomSummary[];
+  activeRoomId: string | null;
+  onSelect: (roomId: string) => void;
+  onNewRoom: () => void;
+  onTemplates: () => void;
+};
+
+/** The order of the rows: the order of creation. The ID breaks a tie, so the order is stable. */
+export function byCreation(a: RoomSummary, b: RoomSummary): number {
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt - b.createdAt;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * One row for each room, in the order of creation: the name, the state
+ * (Running, Paused, Quiet, Closed), the unread count (`lastSeq - readSeq`)
+ * and a badge with the count of messages that need routing. The buttons New
+ * room and Templates open the wizard. Settings is M4.
+ */
+export function Sidebar(props: SidebarProps): JSX.Element {
+  const rooms = useMemo(() => [...props.rooms].sort(byCreation), [props.rooms]);
+  return (
+    <nav className="sidebar" aria-label="Rooms">
+      <div className="sidebar-actions">
+        <button type="button" onClick={props.onNewRoom}>
+          New room
+        </button>
+        <button type="button" onClick={props.onTemplates}>
+          Templates
+        </button>
+      </div>
+      {rooms.length === 0 ? (
+        <p className="muted sidebar-empty">No rooms yet.</p>
+      ) : (
+        <ul className="sidebar-rooms">
+          {rooms.map((room) => (
+            <li key={room.id}>
+              <RoomRow
+                room={room}
+                active={room.id === props.activeRoomId}
+                onSelect={props.onSelect}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </nav>
+  );
+}
+
+function RoomRow(props: {
+  room: RoomSummary;
+  active: boolean;
+  onSelect: (roomId: string) => void;
+}): JSX.Element {
+  const { room } = props;
+  const state = roomStateLabel(room);
+  const unread = unreadCount(room);
+  return (
+    <button
+      type="button"
+      className={`sidebar-room${props.active ? " sidebar-room-active" : ""}`}
+      aria-current={props.active ? "page" : undefined}
+      onClick={() => props.onSelect(room.id)}
+    >
+      <span className="sidebar-room-name">{room.name}</span>
+      <span className="sidebar-room-facts">
+        <span className={`sidebar-room-state sidebar-room-state-${state.toLowerCase()}`}>
+          <span className="sidebar-sr-only">, </span>
+          {state}
+        </span>
+        {unread > 0 && (
+          <span className="badge sidebar-unread" data-testid="unread">
+            <span className="sidebar-sr-only">, </span>
+            {unread}
+            <span className="sidebar-sr-only"> unread</span>
+          </span>
+        )}
+        {room.needsRouting > 0 && (
+          <span className="badge badge-warning sidebar-needs-routing" data-testid="needs-routing">
+            <span className="sidebar-sr-only">, </span>
+            {room.needsRouting}
+            <span className="sidebar-sr-only"> need routing</span>
+          </span>
+        )}
+      </span>
+    </button>
+  );
+}

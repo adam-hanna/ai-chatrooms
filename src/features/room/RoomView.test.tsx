@@ -6,8 +6,9 @@ import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { FULL_AUTO_NAME, UNKNOWN_PRESET_NAME } from "../members/PresetWarningBadge";
+import { CLOSE_CONFIRM_TEXT } from "./RoomControls";
 import { RoomView, type RoomViewProps } from "./RoomView";
-import { resetSeen, seen } from "./testDoubles";
+import { fakeRoomCalls, resetSeen, seen } from "./testDoubles";
 
 // This test checks the props that RoomView gives, not the output of the parts.
 vi.mock("../timeline/Timeline", async () => ({
@@ -18,6 +19,9 @@ vi.mock("../composer/Composer", async () => ({
 }));
 vi.mock("../members/MembersPanel", async () => ({
   MembersPanel: (await import("./testDoubles")).MembersPanelDouble,
+}));
+vi.mock("../roomSettings/RoomSettings", async () => ({
+  RoomSettings: (await import("./testDoubles")).RoomSettingsDouble,
 }));
 
 beforeEach(() => {
@@ -36,6 +40,7 @@ function cache(change: Partial<RoomCache> = {}): RoomCache {
     messages: messages(1, 3),
     activity: { impl: { turnId: "t", text: "Working", tool: null } },
     stale: false,
+    events: [],
     ...change,
   };
 }
@@ -52,6 +57,7 @@ function renderRoom(change: Partial<RoomViewProps> = {}, room: Partial<RoomSumma
     onSend: vi.fn(() => Promise.resolve({ seq: 4, deliveredTo: ["impl"], toHuman: false })),
     onRetry: vi.fn(() => Promise.resolve()),
     onReload: vi.fn(() => Promise.resolve()),
+    calls: fakeRoomCalls(),
     ...change,
   };
   render(<RoomView {...props} />);
@@ -258,4 +264,221 @@ test("the timeline slot holds the timeline and the composer is below it", () => 
   expect(parts.map((part) => part.dataset.testid)).toEqual(["timeline-double", "composer-double"]);
   const members = screen.getByRole("complementary", { name: "Members" });
   expect(within(members).getByTestId("members-double")).toBeTruthy();
+});
+
+describe("the M2 props of the parts", () => {
+  test("Timeline gets the room events, the summary and the moderation calls", async () => {
+    const calls = fakeRoomCalls({
+      decide: vi.fn(() => Promise.resolve()),
+      continueMessage: vi.fn(() => Promise.resolve()),
+      answerClose: vi.fn(() => Promise.resolve()),
+    });
+    const events = [
+      { id: 1, roomId: "room-1", atSeq: 2, kind: { type: "closed" as const }, createdAt: 1 },
+    ];
+    renderRoom({ calls, room: cache({ events }) }, { needsRouting: 2 });
+    expect(seen.timeline?.events).toBe(events);
+    expect(seen.timeline?.room.needsRouting).toBe(2);
+    await seen.timeline?.onDecide(3, { action: "dismiss", reason: "done" });
+    await seen.timeline?.onContinue(4);
+    await seen.timeline?.onAnswerClose(false);
+    expect(calls.decide).toHaveBeenCalledWith(3, { action: "dismiss", reason: "done" });
+    expect(calls.continueMessage).toHaveBeenCalledWith(4);
+    expect(calls.answerClose).toHaveBeenCalledWith(false);
+  });
+
+  test("MembersPanel gets the room, the repository of inspect_repo and the member calls", async () => {
+    const info = {
+      path: "/work/repo",
+      isGit: true,
+      toplevel: "/work/repo",
+      branch: "main",
+      branches: ["main"],
+      dirty: false,
+      error: null,
+    };
+    const calls = fakeRoomCalls({
+      inspectRepo: vi.fn(() => Promise.resolve(info)),
+      removeMember: vi.fn(() => Promise.resolve()),
+      saveTemplate: vi.fn(() => Promise.resolve()),
+    });
+    renderRoom({ calls });
+    expect(seen.members?.repo).toBeNull();
+    await act(async () => undefined);
+    expect(calls.inspectRepo).toHaveBeenCalledTimes(1);
+    expect(calls.inspectRepo).toHaveBeenCalledWith("/work/repo");
+    expect(seen.members?.repo).toEqual(info);
+    expect(seen.members?.room.id).toBe("room-1");
+    await seen.members?.onRemove("impl");
+    await seen.members?.onSaveTemplate("Loop", true);
+    expect(calls.removeMember).toHaveBeenCalledWith("impl");
+    expect(calls.saveTemplate).toHaveBeenCalledWith("Loop", true);
+  });
+
+  test("a room with no repository reads none, and a failed read gives no repository", async () => {
+    const inspectRepo = vi.fn(() => Promise.reject(new CoreError("io", "no git")));
+    renderRoom({ calls: fakeRoomCalls({ inspectRepo }) }, { repoPath: null });
+    await act(async () => undefined);
+    expect(inspectRepo).not.toHaveBeenCalled();
+    cleanup();
+    renderRoom({ calls: fakeRoomCalls({ inspectRepo }) });
+    await act(async () => undefined);
+    expect(inspectRepo).toHaveBeenCalledTimes(1);
+    expect(seen.members?.repo).toBeNull();
+  });
+});
+
+describe("the room controls", () => {
+  function controls(): HTMLElement {
+    return within(roomHeader()).getByRole("group", { name: "Room controls" });
+  }
+
+  function buttons(): string[] {
+    return within(controls())
+      .getAllByRole("button")
+      .map((button) => button.textContent ?? "");
+  }
+
+  test.each([
+    ["running", ["Pause", "Close", "Room settings"]],
+    ["paused", ["Resume", "Close", "Room settings"]],
+    ["closed", ["Reopen"]],
+  ] as const)("a %s room has the buttons %j", (state, expected) => {
+    renderRoom({}, { state, pauseReason: state === "paused" ? "human" : null });
+    expect(buttons()).toEqual(expected);
+  });
+
+  test.each([
+    ["running", "Pause", "pause"],
+    ["paused", "Resume", "resume"],
+    ["closed", "Reopen", "reopen"],
+  ] as const)("in a %s room, %s sends %s", async (state, label, action) => {
+    const setRoomState = vi.fn(() => Promise.resolve());
+    renderRoom({ calls: fakeRoomCalls({ setRoomState }) }, { state });
+    await act(async () => {
+      fireEvent.click(within(controls()).getByRole("button", { name: label }));
+    });
+    expect(setRoomState).toHaveBeenCalledWith(action);
+  });
+
+  test.each(["running", "paused"] as const)(
+    "Close in a %s room asks for a confirmation first",
+    async (state) => {
+      const setRoomState = vi.fn(() => Promise.resolve());
+      renderRoom({ calls: fakeRoomCalls({ setRoomState }) }, { state });
+      fireEvent.click(within(controls()).getByRole("button", { name: "Close" }));
+      expect(setRoomState).not.toHaveBeenCalled();
+      const confirm = within(roomHeader()).getByRole("region", { name: "Close the room" });
+      expect(confirm.textContent).toContain(CLOSE_CONFIRM_TEXT);
+      expect(document.activeElement).toBe(
+        within(confirm).getByRole("button", { name: "Close the room" }),
+      );
+      // Cancel closes the question and sends nothing.
+      fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+      expect(within(roomHeader()).queryByRole("region", { name: "Close the room" })).toBeNull();
+      expect(setRoomState).not.toHaveBeenCalled();
+      fireEvent.click(within(controls()).getByRole("button", { name: "Close" }));
+      await act(async () => {
+        fireEvent.click(within(roomHeader()).getByRole("button", { name: "Close the room" }));
+      });
+      expect(setRoomState).toHaveBeenCalledWith("close");
+      expect(within(roomHeader()).queryByRole("region", { name: "Close the room" })).toBeNull();
+    },
+  );
+
+  test("an error shows near the controls, and a new action clears it", async () => {
+    let fail = true;
+    const setRoomState = vi.fn(() =>
+      fail
+        ? Promise.reject(new CoreError("invalid", "the turn budget of /Users/someone is used"))
+        : Promise.resolve(),
+    );
+    renderRoom({ calls: fakeRoomCalls({ setRoomState }) }, { state: "paused" });
+    await act(async () => {
+      fireEvent.click(within(controls()).getByRole("button", { name: "Resume" }));
+    });
+    const alert = within(roomHeader()).getByRole("alert");
+    expect(alert.textContent).toBe("the turn budget of ~ is used");
+    expect(alert.closest(".room-controls")).not.toBeNull();
+    fail = false;
+    await act(async () => {
+      fireEvent.click(within(controls()).getByRole("button", { name: "Resume" }));
+    });
+    expect(within(roomHeader()).queryByRole("alert")).toBeNull();
+  });
+
+  test("the buttons are disabled while an action runs", async () => {
+    let finish: () => void = () => undefined;
+    const setRoomState = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderRoom({ calls: fakeRoomCalls({ setRoomState }) });
+    fireEvent.click(within(controls()).getByRole("button", { name: "Pause" }));
+    expect(within(controls()).getByRole("button", { name: "Pause" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    await act(async () => finish());
+    expect(within(controls()).getByRole("button", { name: "Pause" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+
+  test.each([
+    ["human", "Paused by you"],
+    ["turn_budget", "Paused: the turn budget is used"],
+  ] as const)("a room paused for %s shows the reason", (reason, text) => {
+    renderRoom({}, { state: "paused", pauseReason: reason });
+    expect(within(roomHeader()).getByText(text)).toBeTruthy();
+    expect(within(roomHeader()).getByText("Paused")).toBeTruthy();
+  });
+
+  test("a running room shows no reason; a quiet room shows Quiet", () => {
+    renderRoom({}, { quiet: true });
+    expect(within(roomHeader()).getByText("Quiet")).toBeTruthy();
+    expect(within(roomHeader()).queryByText(/^Paused/)).toBeNull();
+  });
+
+  test("Room settings opens RoomSettings with the room and the save call", async () => {
+    const updateRoom = vi.fn(() => Promise.resolve());
+    renderRoom({ calls: fakeRoomCalls({ updateRoom }) });
+    expect(seen.roomSettings).toBeNull();
+    const toggle = within(controls()).getByRole("button", { name: "Room settings" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("region", { name: "Room settings" })).toBeTruthy();
+    expect(seen.roomSettings?.room.id).toBe("room-1");
+    const patch = { brief: "New brief", settings: null };
+    await seen.roomSettings?.onSave(patch);
+    expect(updateRoom).toHaveBeenCalledWith(patch);
+    act(() => seen.roomSettings?.onClose());
+    expect(screen.queryByRole("region", { name: "Room settings" })).toBeNull();
+  });
+
+  test("a room that closes hides its settings", () => {
+    const props: RoomViewProps = {
+      summary: summary(),
+      room: cache(),
+      providers: [],
+      messagesError: null,
+      providersError: null,
+      roomError: null,
+      onLoadOlder: () => Promise.resolve(),
+      onSend: () => Promise.resolve(),
+      onRetry: () => Promise.resolve(),
+      onReload: () => Promise.resolve(),
+      calls: fakeRoomCalls(),
+    };
+    const { rerender } = render(<RoomView {...props} />);
+    fireEvent.click(within(controls()).getByRole("button", { name: "Room settings" }));
+    expect(screen.getByRole("region", { name: "Room settings" })).toBeTruthy();
+    rerender(<RoomView {...props} summary={summary({ state: "closed" })} />);
+    expect(screen.queryByRole("region", { name: "Room settings" })).toBeNull();
+    expect(buttons()).toEqual(["Reopen"]);
+  });
 });
