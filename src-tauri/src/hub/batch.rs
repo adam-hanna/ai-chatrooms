@@ -486,6 +486,31 @@ mod tests {
         assert_eq!(h.turn("impl", "e", DONE).await.roster, None);
     }
 
+    /// Two inputs that finish out of order: the earlier input carries
+    /// older revisions, and `seen` keeps the higher ones.
+    #[tokio::test]
+    async fn seen_never_moves_back_when_inputs_finish_out_of_order() {
+        let h = Harness::new(&["impl"]).await;
+        h.add("second").await;
+        h.post(&["impl"], "first").await;
+        let older = h.claim("impl", "a").await;
+        assert_eq!(names(&older.roster.unwrap()).len(), 3);
+        h.add("third").await;
+        h.post(&["impl"], "second").await;
+        let newer = h.claim("impl", "b").await;
+        assert_eq!(names(&newer.roster.unwrap()).len(), 4);
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        let latest = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+        };
+        h.finish("impl", "b", DONE).await;
+        assert_eq!(h.seen("impl").await, latest);
+        h.finish("impl", "a", DONE).await;
+        assert_eq!(h.seen("impl").await, latest);
+        assert_eq!(h.turn("impl", "c", DONE).await.roster, None);
+    }
+
     #[tokio::test]
     async fn a_brief_change_reaches_the_next_delivery_turn_and_starts_no_turn() {
         let h = Harness::new(&["impl", "reviewer"]).await;

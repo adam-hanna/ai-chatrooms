@@ -584,8 +584,10 @@ mod tests {
             instructions.";
 
         /// Design-m2 7.4: the last line of a catch-up.
-        const CATCH_UP_END: &str =
-            "Do not call a bus tool now. Reply with the word \"ready\" and end your turn.";
+        const CATCH_UP_END: &str = "New messages arrive as your next input, each one between \
+            two lines with the marker of that input, as your instructions say. The marker is new \
+            in each input. Do not call a bus tool now. Reply with the word \"ready\" and end your \
+            turn.";
 
         /// PRD 7.4: the last line.
         const FOOTER: &str =
@@ -1371,7 +1373,7 @@ mod tests {
                  Summary, please.\n\
                  <<<{h} end #13>>>\n\
                  \n\
-                 Do not call a bus tool now. Reply with the word \"ready\" and end your turn."
+                 New messages arrive as your next input, each one between two lines with the marker of that input, as your instructions say. The marker is new in each input. Do not call a bus tool now. Reply with the word \"ready\" and end your turn."
             )
         );
         // One message.
@@ -1405,6 +1407,11 @@ mod tests {
         assert_eq!(text.lines().last(), block.lines().last());
         assert!(block.lines().nth(1).unwrap().starts_with("[members] "));
         assert!(text.lines().nth(1).unwrap().starts_with("[members] "));
+        // The last line keeps the sentences of the first turn text about the
+        // marker (PRD 8.2, step 3).
+        let first = first_turn_text();
+        let about_marker = &first[first.find("New messages").unwrap()..];
+        assert_eq!(text.lines().last(), Some(about_marker));
     }
 
     #[test]

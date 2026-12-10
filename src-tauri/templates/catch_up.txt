@@ -3,4 +3,4 @@
 
 {messages}
 
-Do not call a bus tool now. Reply with the word "ready" and end your turn.
+New messages arrive as your next input, each one between two lines with the marker of that input, as your instructions say. The marker is new in each input. Do not call a bus tool now. Reply with the word "ready" and end your turn.
