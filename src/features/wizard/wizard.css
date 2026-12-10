@@ -1,0 +1,149 @@
+/*
+ * The New room wizard (issue #225). It uses the tokens on :root and the
+ * classes muted, hint and field-error of src/styles.css. Each class here
+ * starts with "wizard", so that it does not collide with the classes of
+ * another part.
+ */
+
+.wizard {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.wizard-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.wizard-card {
+  padding: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.wizard-card h2 {
+  margin-top: 0;
+}
+
+.wizard-card summary {
+  cursor: pointer;
+}
+
+.wizard-inline {
+  display: inline;
+  margin: 0;
+}
+
+.wizard-field {
+  min-width: 0;
+  margin-bottom: var(--space-3);
+}
+
+.wizard-field > label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+
+.wizard-row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.wizard-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wizard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0 var(--space-4);
+}
+
+.wizard-agents {
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  list-style: none;
+}
+
+.wizard-agent {
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.wizard-agent:first-child {
+  border-top: 0;
+}
+
+.wizard-agent-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.wizard-agent-title {
+  margin: 0;
+  font-size: 1rem;
+  min-width: 0;
+}
+
+.wizard-agent-actions,
+.wizard-buttons {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.wizard-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.wizard-error-summary,
+.wizard-submit-error {
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-error-bg);
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius);
+}
+
+.wizard-error-summary {
+  margin-bottom: var(--space-4);
+}
+
+.wizard-error-summary ul {
+  margin: 0;
+}
+
+.wizard-submit-error {
+  align-self: stretch;
+}
+
+.wizard-warning {
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+}
+
+/* Text from the user, git or the core: it cannot change the order of the text around it. */
+.wizard-untrusted {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
