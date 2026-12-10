@@ -178,6 +178,9 @@ impl Hub {
         // The escalation timer reads the undecided messages before the
         // first command (`docs/design-m2.md`, section 5.10).
         self.arm_deadlines().await;
+        // The supervisor starts the agents now: a new session gets the
+        // context of now (`docs/design-m2.md`, section 7.1).
+        self.seen_at_startup().await;
         loop {
             let timer = match self.deadlines.first() {
                 Some((at, _, _)) => self.clock.sleep_until(*at),
@@ -302,8 +305,9 @@ impl Hub {
                 summary,
                 reply,
             } => {
-                let result = self.propose_close(&member, summary).await;
-                self.answer("propose_close", reply, result);
+                // It answers itself: a failure after its first commit has
+                // its own log line.
+                self.propose_close(&member, summary, reply).await;
             }
             HubCommand::AnswerClose {
                 room,
@@ -791,6 +795,10 @@ impl Hub {
                     &row, &roster, count,
                 )));
         }
+        // The reply decided a message: the moderator needs no row of it.
+        if decision.is_some() {
+            self.close_decided_rows(&roster, &mut after).await;
+        }
         // The escalation timer of rule 4 (PRD 7.3).
         self.after_post(&room, &message);
         self.refresh_quiet(&room.id, &mut after).await;
@@ -879,11 +887,40 @@ impl Hub {
         } else {
             0
         };
-        let pending = self.pending_of(&recipient).await?;
+        let mut result = self.gate_and_claim(&recipient, &room, input, closed).await;
+        // Closed deliveries can make the room quiet (review of PR #241), on
+        // each path, also when a later step failed.
+        if closed > 0 {
+            match &mut result {
+                Ok((_, _, after)) => self.refresh_quiet(&room.id, after).await,
+                Err(_) => {
+                    let mut after = After::default();
+                    self.refresh_quiet(&room.id, &mut after).await;
+                    self.apply(after);
+                }
+            }
+        }
+        result
+    }
+
+    /// The part of [`Self::claim_batch`] after `close_decided`: the gate,
+    /// then the claim. `closed` is the count of deliveries that
+    /// `close_decided` closed.
+    async fn gate_and_claim(
+        &mut self,
+        recipient: &Member,
+        room: &Room,
+        input: &InputId,
+        closed: u32,
+    ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
+        let member = &recipient.id;
+        // The pending count leaves out a re-flagged delivery: it starts no
+        // turn by itself (PRD 7.3).
+        let pending = self.pending_of(recipient).await?;
         // The pending count changed: the UI shows the new count, also when
         // the claim then holds or takes nothing.
         let closed_event = (closed > 0)
-            .then(|| UiEvent::MemberChanged(MemberView::from_member(&recipient, pending)));
+            .then(|| UiEvent::MemberChanged(MemberView::from_member(recipient, pending)));
         let now = self.clock.now();
         let facts = ClaimFacts {
             room_state: room.state,
@@ -904,12 +941,12 @@ impl Hub {
                 }
             }
             ClaimGate::Hold(hold) => {
-                let mut after = self.hold_claim(&room, &recipient, hold).await?;
+                let mut after = self.hold_claim(room, recipient, hold).await?;
                 after.events.extend(closed_event);
                 return Ok((Claim::Held(hold), None, after));
             }
             ClaimGate::PauseRoom => {
-                let mut after = self.pause_for_budget(&room).await?;
+                let mut after = self.pause_for_budget(room).await?;
                 after.events.extend(closed_event);
                 let hold = Hold {
                     reason: HoldReason::RoomPaused,
@@ -918,32 +955,45 @@ impl Hub {
                 return Ok((Claim::Held(hold), None, after));
             }
         }
+        let nothing = || {
+            let after = After {
+                events: closed_event.clone().into_iter().collect(),
+                ..After::default()
+            };
+            Ok((Claim::Nothing, None, after))
+        };
+        // No delivery that starts a turn: the claim takes nothing, so that a
+        // re-flagged delivery waits for the next delivery of the moderator
+        // (PRD 7.3: "The re-flag starts no turn by itself").
+        if pending == 0 {
+            return nothing();
+        }
         let roster = self.store.members(&room.id).await?;
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;
         if claimed.is_empty() {
-            let mut after = After {
-                events: closed_event.into_iter().collect(),
-                ..After::default()
-            };
-            // Closed deliveries can make the room quiet (review of PR #241).
-            if closed > 0 {
-                self.refresh_quiet(&room.id, &mut after).await;
-            }
-            return Ok((Claim::Nothing, None, after));
+            return nothing();
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
-        let batch = self.build(&recipient, &room, &roster, input, &claimed);
-        let claimed_count = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
+        let batch = self.build(recipient, room, &roster, input, &claimed);
+        // The claim also takes the re-flagged deliveries, which the pending
+        // count leaves out.
+        let claimed_count = u32::try_from(
+            claimed
+                .iter()
+                .filter(|(delivery, _)| !delivery.reflagged)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         let after = After {
             events: vec![UiEvent::MemberChanged(MemberView::from_member(
-                &recipient,
+                recipient,
                 pending.saturating_sub(claimed_count),
             ))],
             ..After::default()
         };
-        let undo = UiEvent::MemberChanged(MemberView::from_member(&recipient, pending));
+        let undo = UiEvent::MemberChanged(MemberView::from_member(recipient, pending));
         Ok((Claim::Batch(batch), Some(undo), after))
     }
 
@@ -1065,8 +1115,8 @@ impl Hub {
     }
 
     /// `FinishInputs`: the mapping of `docs/design.md`, section 4.1, then the
-    /// re-flag of the moderator, the context revisions, the first waiter of
-    /// a turn slot and the quiet flag.
+    /// re-flag of the moderator, the context revisions, each waiter of a turn
+    /// slot and the quiet flag.
     async fn finish_inputs(
         &mut self,
         member: &MemberId,
@@ -1087,17 +1137,20 @@ impl Hub {
         // attempt, and each one of a removed member, with no attempt
         // (`docs/design-m2.md`, section 5.7).
         let retry = matches!(outcome, InputOutcome::Retry { .. });
-        let failed_before = match (
+        // The decisions of the same messages: the event of a failed delivery
+        // keeps the decision line of its message (review of PR #241, P2-2).
+        let (failed_before, decisions) = match (
             retry,
             open.iter().map(|(delivery, _)| delivery.seq).min(),
             open.iter().map(|(delivery, _)| delivery.seq).max(),
         ) {
-            (true, Some(first), Some(last)) => {
+            (true, Some(first), Some(last)) => (
                 self.store
                     .failed_deliveries(&row.room_id, first, last)
-                    .await?
-            }
-            _ => Vec::new(),
+                    .await?,
+                self.store.decisions(&row.room_id, first, last).await?,
+            ),
+            _ => (Vec::new(), Vec::new()),
         };
 
         let changed = self
@@ -1124,8 +1177,12 @@ impl Hub {
         // The turn budget counts each delivery turn that started (PRD 7.5):
         // a finish with a turn ID. A batch that did not reach a turn (a
         // dropped claim, a member that left `idle`) finishes with no turn ID
-        // and counts nothing. After the commit, an error is only logged.
+        // and counts nothing. A finish that counts no attempt (a rate limit,
+        // a stop) made no progress and counts nothing: its deliveries come
+        // again, and the turn that gets them counts (`docs/design-m2.md`,
+        // section 5.5). After the commit, an error is only logged.
         if turn.is_some()
+            && got
             && !changed.is_empty()
             && let Err(error) = self.writer.add_turn_used(&row.room_id).await
         {
@@ -1133,14 +1190,19 @@ impl Hub {
         }
 
         // The re-flag of the moderator (PRD 7.3; `docs/design-m2.md`,
-        // section 5.4): a write after the commit, whose failure is logged.
+        // section 5.4): a write after the commit, whose failure is logged. A
+        // re-flagged delivery is not in the pending count, gets no wake and
+        // starts no turn by itself: the next delivery turn of the moderator
+        // takes it.
         let reflagged = self.after_finish(&row, inputs, outcome, &open).await;
-        pending = pending.saturating_add(reflagged);
 
         let mut after = After::default();
         for delivery in &changed {
             match delivery.state {
-                DeliveryState::Pending => pending = pending.saturating_add(1),
+                // A re-flagged row is not in the pending count.
+                DeliveryState::Pending if !delivery.reflagged => {
+                    pending = pending.saturating_add(1);
+                }
                 DeliveryState::Failed => {
                     let message = open.iter().find(|(open_delivery, _)| {
                         open_delivery.room_id == delivery.room_id
@@ -1153,11 +1215,12 @@ impl Hub {
                             .map(|(_, recipient)| recipient.clone())
                             .chain(std::iter::once(delivery.recipient.clone()))
                             .collect();
-                        after
-                            .events
-                            .push(UiEvent::MessageAppended(MessageView::from_message(
-                                message, failed_for,
-                            )));
+                        let decision = decisions
+                            .iter()
+                            .find(|decision| decision.seq == delivery.seq);
+                        after.events.push(UiEvent::MessageAppended(
+                            MessageView::from_message(message, failed_for).with_decision(decision),
+                        ));
                     }
                     tracing::info!(
                         room = %delivery.room_id,
@@ -1166,7 +1229,7 @@ impl Hub {
                         "a delivery failed"
                     );
                 }
-                DeliveryState::InTurn | DeliveryState::Done => {}
+                DeliveryState::Pending | DeliveryState::InTurn | DeliveryState::Done => {}
             }
         }
         if !changed.is_empty() || reflagged > 0 {
@@ -1177,9 +1240,8 @@ impl Hub {
                 )));
         }
         // After a retry the member can have deliveries to claim: the returned
-        // ones, and the ones that came while its turn ran. After a re-flag
-        // the moderator has the flagged ones.
-        if (matches!(outcome, InputOutcome::Retry { .. }) && pending > 0) || reflagged > 0 {
+        // ones, and the ones that came while its turn ran.
+        if matches!(outcome, InputOutcome::Retry { .. }) && pending > 0 {
             after.wakes.push(member.clone());
         }
         // The revisions that the agent got (`docs/design-m2.md`, section 7.1).
