@@ -23,7 +23,7 @@ use ai_chatrooms::hub::{
 use ai_chatrooms::model::{
     DecisionAction, DecisionDraft, Delivery, DeliveryState, Effort, InputId, MemberId, Message,
     MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomEventKind, RoomId,
-    RoomSettings, RoomState, RoutingDecision, RoutingState, Seq,
+    RoomAction, RoomSettings, RoomState, RoutingDecision, RoutingState, Seq,
 };
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewMessage, Store};
 use tokio::task::JoinHandle;
@@ -1203,7 +1203,6 @@ async fn a_close_proposal_is_one_at_a_time_and_a_decline_clears_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the Close of lifecycle.rs comes with #218; remove this line when it merges"]
 async fn an_accepted_close_proposal_closes_the_room() {
     let h = Harness::new().await;
     let room = h.moderated().await;
@@ -1215,4 +1214,62 @@ async fn an_accepted_close_proposal_closes_the_room() {
     let row = h.store.room(&room).await.unwrap().unwrap();
     assert_eq!(row.state, RoomState::Closed);
     assert_eq!(row.close_proposal, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_clears_the_close_proposal() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let lead = h.id(&room, "lead").await;
+    h.hub.propose_close(lead.clone(), "done".into()).await.unwrap();
+    let summary = h
+        .hub
+        .set_room_state(room.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    assert_eq!(summary.close_proposal, None);
+    assert_eq!(
+        h.store.room(&room).await.unwrap().unwrap().close_proposal,
+        None
+    );
+    let error = h.hub.answer_close(room.clone(), true).await.unwrap_err();
+    assert!(matches!(error, HubError::InvalidArguments(_)), "{error:?}");
+    // After a reopen the moderator can propose again.
+    h.hub
+        .set_room_state(room.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.hub.propose_close(lead, "done now".into()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_stops_the_escalation_and_a_reopen_arms_it_again() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.hub
+        .set_room_state(room.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.clock.advance(timeout() * 2);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    assert!(
+        !h.room_events(&room)
+            .await
+            .contains(&RoomEventKind::RoutingEscalated { seq: asked.seq })
+    );
+
+    // The reopen arms the deadline again. It is past, so it fires at once.
+    h.hub
+        .set_room_state(room.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
+    assert!(
+        h.room_events(&room)
+            .await
+            .contains(&RoomEventKind::RoutingEscalated { seq: asked.seq })
+    );
 }
