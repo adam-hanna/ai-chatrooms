@@ -31,17 +31,37 @@
 // A snapshot of the room replaces the message cache. A read of messages that
 // was in flight when a snapshot arrived gives a page and an error that are
 // older than the snapshot. The controller drops them (the room epoch).
+//
+// Several rooms (docs/design-m2.md, section 11.3): the controller keeps a
+// cache of the active room only. `selectRoom` drops it, and the table above
+// then reads the new room (`get_room`, `read_messages` and
+// `read_room_events`, with the hold of events). An event of another room
+// changes only its summary. While the active room shows and the window is
+// visible, the controller calls `mark_room_read` with the last cached `seq`,
+// at most once each `markReadIntervalMs`.
 
 import type { AppInfo } from "../bindings/AppInfo";
+import type { DecisionDraft } from "../bindings/DecisionDraft";
+import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
+import type { ModelOption } from "../bindings/ModelOption";
+import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RepoInfo } from "../bindings/RepoInfo";
+import type { RoomAction } from "../bindings/RoomAction";
+import type { RoomEventView } from "../bindings/RoomEventView";
+import type { RoomPatch } from "../bindings/RoomPatch";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import type { RoomTemplate } from "../bindings/RoomTemplate";
+import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
+import type { WizardApi } from "../features/wizard/api";
 import { EventGate } from "./gate";
 import { type Action, initialState, pageRun, type ReadName, reduce, type UiState } from "./reducer";
 
@@ -60,6 +80,29 @@ export type CoreApi = {
   postMessage(roomId: string, draft: MessageDraft): Promise<PostReceipt>;
   retryMember(memberId: string): Promise<void>;
   onCoreEvent(handler: (event: CoreEvent) => void): Promise<() => void>;
+  // M2 (docs/design-m2.md, section 11.1).
+  readRoomEvents(
+    roomId: string,
+    afterId: number | null,
+    limit: number | null,
+  ): Promise<RoomEventView[]>;
+  markRoomRead(roomId: string, seq: number): Promise<void>;
+  setRoomState(roomId: string, action: RoomAction): Promise<RoomSummary>;
+  updateRoom(roomId: string, patch: RoomPatch): Promise<RoomSummary>;
+  addMember(roomId: string, member: NewMember): Promise<MemberView>;
+  removeMember(memberId: string): Promise<void>;
+  decideMessage(roomId: string, seq: number, decision: DecisionDraft): Promise<PostReceipt>;
+  continueMessage(roomId: string, seq: number): Promise<PostReceipt>;
+  answerClose(roomId: string, accept: boolean): Promise<RoomSummary>;
+  listTemplates(): Promise<TemplateSummary[]>;
+  getTemplate(id: string): Promise<RoomTemplate>;
+  saveTemplate(name: string, spec: NewRoom, replace: boolean): Promise<TemplateSummary>;
+  deleteTemplate(id: string): Promise<void>;
+  roomTemplate(roomId: string): Promise<NewRoom>;
+  inspectRepo(path: string): Promise<RepoInfo>;
+  worktreeStatus(memberId: string): Promise<WorktreeStatus>;
+  deleteWorktree(memberId: string, force: boolean): Promise<void>;
+  listModels(provider: string, refresh: boolean): Promise<ModelOption[]>;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
@@ -79,6 +122,33 @@ export type CoreActions = {
    * error near its control.
    */
   loadOlder(): Promise<void>;
+  /**
+   * Shows a room (the sidebar). Another room drops the cache of the active
+   * room and reads the new room. It never rejects.
+   */
+  selectRoom(roomId: string): void;
+  /** Shows the New room wizard and reads the templates. */
+  openWizard(): void;
+  /** Shows the active room again. */
+  closeWizard(): void;
+  /** The calls of the wizard. `saveTemplate` and `deleteTemplate` then read the templates again. */
+  wizardApi: WizardApi;
+  // The actions of a room (docs/design-m2.md, sections 5.6 and 11.5). Each
+  // one names its room, so that a switch of the room during the call does not
+  // change its target. The core sends the changes as events.
+  setRoomState(roomId: string, action: RoomAction): Promise<void>;
+  updateRoom(roomId: string, patch: RoomPatch): Promise<void>;
+  decideMessage(roomId: string, seq: number, decision: DecisionDraft): Promise<void>;
+  continueMessage(roomId: string, seq: number): Promise<void>;
+  answerClose(roomId: string, accept: boolean): Promise<void>;
+  addMember(roomId: string, member: NewMember): Promise<void>;
+  removeMember(memberId: string): Promise<void>;
+  deleteWorktree(memberId: string, force: boolean): Promise<void>;
+  /** Saves the spec of the room as a template (`room_template`, then `save_template`). */
+  saveRoomTemplate(roomId: string, name: string, replace: boolean): Promise<void>;
+  inspectRepo(path: string): Promise<RepoInfo>;
+  listModels(provider: string, refresh: boolean): Promise<ModelOption[]>;
+  worktreeStatus(memberId: string): Promise<WorktreeStatus>;
 };
 
 /** The most messages that one `read_messages` call returns (design 8.2). */
@@ -110,7 +180,18 @@ export type ControllerOptions = {
    * snapshot keeps before its page and reads again (design 8.3). Default 2.
    */
   keepOlderPages?: number;
+  /** The shortest time between two `mark_room_read` calls. Default 1000 ms (docs/design-m2.md, 11.3). */
+  markReadIntervalMs?: number;
+  /** `true` when the window is visible. Default: `document.visibilityState`, or `true` with no DOM. */
+  isVisible?: () => boolean;
 };
+
+/** The default of `markReadIntervalMs`. */
+export const MARK_READ_INTERVAL_MS = 1000;
+
+function documentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
 
 /** The default of `keepOlderPages`. */
 export const KEEP_OLDER_PAGES = 2;
@@ -144,6 +225,8 @@ export function createCoreController(
 ): CoreController {
   const readLimit = options.readLimit ?? READ_LIMIT;
   const keepOlderLimit = (options.keepOlderPages ?? KEEP_OLDER_PAGES) * readLimit;
+  const markReadInterval = options.markReadIntervalMs ?? MARK_READ_INTERVAL_MS;
+  const isVisible = options.isVisible ?? documentVisible;
   let state = initialState;
   const listeners = new Set<() => void>();
   // One gate for each part of the state, so that a slow read of one part
@@ -202,6 +285,17 @@ export function createCoreController(
   let creating = 0;
   /** A resync came while `create_room` waited: read the room after its snapshot. */
   let roomAfterCreate = false;
+  /** The time of the last `mark_room_read` call, and the timer of the next one. */
+  let lastMarkRead = Number.NEGATIVE_INFINITY;
+  let markReadTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * The `seq` of the last `mark_room_read` call of each room, until the core
+   * answers. The summary then carries it as `readSeq`.
+   */
+  const sentRead = new Map<string, number>();
+  /** The templates read: a later read wins. */
+  let templatesTicket = 0;
+  let templatesApplied = 0;
 
   function roomIsNewer(roomId: string, time: number): boolean {
     return (roomTimes.get(roomId) ?? -1) > time;
@@ -215,11 +309,72 @@ export function createCoreController(
     if (next === state) {
       return;
     }
+    const previous = state;
     state = next;
     for (const listener of listeners) {
       listener();
     }
+    if (previous.view !== "wizard" && state.view === "wizard" && live !== null) {
+      void readTemplates();
+    }
     followUp();
+    markRead();
+  }
+
+  /**
+   * Calls `mark_room_read` with the last cached `seq` of the active room,
+   * while the room shows and the window is visible, at most once each
+   * `markReadInterval` (docs/design-m2.md, 11.3). A call that comes too soon
+   * waits for a timer. A failed call is tried again at the next change of the
+   * state after the interval.
+   */
+  function markRead(): void {
+    if (live === null || markReadTimer !== null) {
+      return;
+    }
+    const roomId = state.activeRoomId;
+    const seq = state.room?.messages.at(-1)?.seq;
+    if (roomId === null || seq === undefined || state.view !== "room" || !isVisible()) {
+      return;
+    }
+    const read = state.rooms[roomId]?.readSeq ?? 0;
+    const sent = sentRead.get(roomId);
+    if (seq <= Math.max(read, sent ?? 0)) {
+      return;
+    }
+    const wait = lastMarkRead + markReadInterval - Date.now();
+    if (wait > 0) {
+      markReadTimer = setTimeout(() => {
+        markReadTimer = null;
+        markRead();
+      }, wait);
+      return;
+    }
+    lastMarkRead = Date.now();
+    sentRead.set(roomId, seq);
+    api.markRoomRead(roomId, seq).catch(() => {
+      // The read position is not important enough for an error on the
+      // screen. Forget the call, so that a later check sends it again.
+      if (sentRead.get(roomId) === seq) {
+        if (sent === undefined) {
+          sentRead.delete(roomId);
+        } else {
+          sentRead.set(roomId, sent);
+        }
+      }
+    });
+  }
+
+  /** Reads the templates. Two reads can overlap: the later one wins. */
+  function readTemplates(): Promise<void> {
+    const ticket = ++templatesTicket;
+    return track("templates", async () => {
+      const templates = await api.listTemplates();
+      if (ticket > templatesApplied) {
+        templatesApplied = ticket;
+        dispatch({ type: "templates", templates });
+      }
+    });
   }
 
   /** Starts the read that the state needs now (the table at the top of this file). */
@@ -322,6 +477,7 @@ export function createCoreController(
   function applySnapshot(
     snapshot: RoomSnapshot,
     messages: MessageView[],
+    events: RoomEventView[],
     marks: { rooms: number; room: number; ticket: number },
     keepOlderFrom: number | null = null,
   ): boolean {
@@ -339,7 +495,7 @@ export function createCoreController(
     if (!roomIsNewer(roomId, marks.rooms)) {
       roomTimes.set(roomId, marks.rooms);
     }
-    dispatch({ type: "snapshot", snapshot: fresh, messages, keepOlderFrom });
+    dispatch({ type: "snapshot", snapshot: fresh, messages, events, keepOlderFrom });
     gates.rooms.drop(
       marks.rooms,
       (event) => event.name === "room://changed" && event.payload.id === roomId,
@@ -347,7 +503,9 @@ export function createCoreController(
     gates.room.drop(
       marks.room,
       (event) =>
-        (event.name === "member://changed" || event.name === "message://appended") &&
+        (event.name === "member://changed" ||
+          event.name === "message://appended" ||
+          event.name === "room://event") &&
         event.payload.roomId === roomId,
     );
     return true;
@@ -401,9 +559,10 @@ export function createCoreController(
         return track("room", () =>
           gated(["rooms", "room"], async () => {
             const marks = roomMarks();
-            const [snapshot, messages] = await Promise.all([
+            const [snapshot, messages, events] = await Promise.all([
               api.getRoom(roomId),
               api.readMessages(roomId, null, null),
+              api.readRoomEvents(roomId, null, null),
             ]);
             if (state.activeRoomId !== roomId) {
               // The UI shows another room now. This snapshot is not for it.
@@ -421,7 +580,7 @@ export function createCoreController(
               range !== null && windowStart !== null && windowStart <= range.to
                 ? windowStart
                 : null;
-            if (applySnapshot(snapshot, messages, marks, keepFrom)) {
+            if (applySnapshot(snapshot, messages, events, marks, keepFrom)) {
               const first = state.room?.messages[0]?.seq;
               if (
                 range !== null &&
@@ -645,6 +804,10 @@ export function createCoreController(
       if (live === token) {
         live = null;
       }
+      if (markReadTimer !== null) {
+        clearTimeout(markReadTimer);
+        markReadTimer = null;
+      }
       listening.then(
         (stop) => stop(),
         () => undefined,
@@ -660,6 +823,37 @@ export function createCoreController(
     }
   }
 
+  /** Calls the core and drops the result. The core sends the change as events. */
+  async function act(run: () => Promise<unknown>): Promise<void> {
+    await call(run);
+  }
+
+  function selectRoom(roomId: string): void {
+    if (state.activeRoomId !== roomId) {
+      // The cache of the old room goes. A read of its messages that is in
+      // flight is then old, and the older pages that the user loaded go
+      // with the cache.
+      roomEpoch += 1;
+      loaded = null;
+    }
+    dispatch({ type: "select", roomId });
+  }
+
+  const wizardApi: WizardApi = {
+    inspectRepo: (path) => call(() => api.inspectRepo(path)),
+    listModels: (provider, refresh) => call(() => api.listModels(provider, refresh)),
+    getTemplate: (id) => call(() => api.getTemplate(id)),
+    saveTemplate: async (name, spec, replace) => {
+      const saved = await call(() => api.saveTemplate(name, spec, replace));
+      void readTemplates();
+      return saved;
+    },
+    deleteTemplate: async (id) => {
+      await call(() => api.deleteTemplate(id));
+      void readTemplates();
+    },
+  };
+
   return {
     getState: () => state,
     subscribe(listener) {
@@ -671,6 +865,28 @@ export function createCoreController(
     start,
     resync,
     loadOlder,
+    selectRoom,
+    openWizard: () => dispatch({ type: "view", view: "wizard" }),
+    closeWizard: () => dispatch({ type: "view", view: "room" }),
+    wizardApi,
+    setRoomState: (roomId, action) => act(() => api.setRoomState(roomId, action)),
+    updateRoom: (roomId, patch) => act(() => api.updateRoom(roomId, patch)),
+    decideMessage: (roomId, seq, decision) => act(() => api.decideMessage(roomId, seq, decision)),
+    continueMessage: (roomId, seq) => act(() => api.continueMessage(roomId, seq)),
+    answerClose: (roomId, accept) => act(() => api.answerClose(roomId, accept)),
+    addMember: (roomId, member) => act(() => api.addMember(roomId, member)),
+    removeMember: (memberId) => act(() => api.removeMember(memberId)),
+    deleteWorktree: (memberId, force) => act(() => api.deleteWorktree(memberId, force)),
+    saveRoomTemplate: async (roomId, name, replace) => {
+      await act(async () => {
+        const spec = await api.roomTemplate(roomId);
+        await api.saveTemplate(name, spec, replace);
+      });
+      void readTemplates();
+    },
+    inspectRepo: (path) => call(() => api.inspectRepo(path)),
+    listModels: (provider, refresh) => call(() => api.listModels(provider, refresh)),
+    worktreeStatus: (memberId) => call(() => api.worktreeStatus(memberId)),
 
     createRoom: async (spec) => {
       creating += 1;
@@ -681,9 +897,11 @@ export function createCoreController(
             const snapshot = await api.createRoom(spec);
             // The events of the new room that arrived during the call are held.
             // The gate gives them to the reducer after this snapshot.
-            if (applySnapshot(snapshot, [], marks)) {
+            if (applySnapshot(snapshot, [], [], marks)) {
               loaded = null;
             }
+            // The new room replaces the wizard.
+            dispatch({ type: "view", view: "room" });
             return snapshot;
           }),
         );
@@ -726,6 +944,9 @@ export function createCoreController(
       }
       if (roomId !== null && state.room !== null && state.readErrors.messages !== null) {
         all.push(readMissing(roomId));
+      }
+      if (state.readErrors.templates !== null) {
+        all.push(readTemplates());
       }
       await Promise.all(all);
     },

@@ -3,9 +3,12 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
+import type { NewRoom } from "./bindings/NewRoom";
+import type { TemplateSummary } from "./bindings/TemplateSummary";
 import { COMMANDS } from "./core/commands";
 import { EVENTS } from "./core/events";
 import { resetSeen, seen, timelineSeqs } from "./features/room/testDoubles";
+import { DEFAULT_ROOM_SETTINGS } from "./features/roomSettings/limits";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   appended,
@@ -15,13 +18,16 @@ import {
   message,
   messages,
   provider,
+  ROOM_ID,
+  roomChanged as roomChangedEvent,
   snapshot,
   summary,
 } from "./state/testing";
 import { failOnConsoleErrors, settle, settled, settledScreen } from "./state/testingDom";
 
-// The shell tests check the props that the parts get, not their output. Issues
-// #70 and #71 replace the parts with no change to this file (design 8.4).
+// The shell tests check the props that the parts get, not their output. The
+// issues of the parts change them with no change to this file (design 8.4,
+// docs/design-m2.md 11.5). The sidebar is a part of this issue and is real.
 vi.mock("./features/timeline/Timeline", async () => ({
   Timeline: (await import("./features/room/testDoubles")).TimelineDouble,
 }));
@@ -30,6 +36,12 @@ vi.mock("./features/composer/Composer", async () => ({
 }));
 vi.mock("./features/members/MembersPanel", async () => ({
   MembersPanel: (await import("./features/room/testDoubles")).MembersPanelDouble,
+}));
+vi.mock("./features/roomSettings/RoomSettings", async () => ({
+  RoomSettings: (await import("./features/room/testDoubles")).RoomSettingsDouble,
+}));
+vi.mock("./features/wizard/Wizard", async () => ({
+  Wizard: (await import("./features/room/testDoubles")).WizardDouble,
 }));
 
 failOnConsoleErrors();
@@ -45,6 +57,22 @@ afterEach(async () => {
   await flushPromises();
   clearMocks();
 });
+
+const SPEC: NewRoom = {
+  name: "Review loop",
+  brief: "",
+  repoPath: "/work/repo",
+  baseBranch: null,
+  settings: DEFAULT_ROOM_SETTINGS,
+  agents: [],
+};
+
+const TEMPLATE: TemplateSummary = { id: "t-1", name: "Loop", agentCount: 2, brief: "" };
+
+/** The first screen that the wizard double got (`initialView`, design-m2 11.5). */
+function wizardStart(): string | undefined {
+  return seen.wizard?.initialView;
+}
 
 function element(value: HTMLElement | null | undefined): HTMLElement {
   if (value === null || value === undefined) {
@@ -140,55 +168,181 @@ describe("the shell", () => {
 });
 
 describe("no room", () => {
-  test("shows the setup form", async () => {
-    await startApp([]);
-    expect((await settledScreen()).getByRole("heading", { name: "New room" })).toBeTruthy();
-    expect(screen.getByText("Each agent runs on Full auto in this version.")).toBeTruthy();
+  test("opens the wizard with the providers and the templates", async () => {
+    const core = await startApp([]);
+    await settled(() => expect(seen.wizard).not.toBeNull());
+    expect(seen.wizard?.providers.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(core.answered.listTemplates).toEqual([[]]);
+    expect(seen.wizard?.templates).toEqual([]);
+    expect(screen.getByRole("navigation", { name: "Rooms" }).textContent).toContain(
+      "No rooms yet.",
+    );
   });
 
-  test("the form creates the room, and the app then shows it", async () => {
+  test("the wizard creates the room, and the app then shows it", async () => {
     const core = await startApp([]);
-    (await settledScreen()).getByRole("heading", { name: "New room" });
-    fireEvent.change(screen.getByLabelText("Room name"), { target: { value: "Review loop" } });
-    fireEvent.change(screen.getByLabelText("Repository path"), {
-      target: { value: "/work/repo" },
+    await settled(() => expect(seen.wizard).not.toBeNull());
+    let created: Promise<void> | undefined;
+    await settle(() => {
+      created = seen.wizard?.onCreate(SPEC);
     });
-    const names = screen.getAllByLabelText("Name");
-    fireEvent.change(element(names[0]), { target: { value: "impl" } });
-    fireEvent.change(element(names[1]), { target: { value: "rev" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create room" }));
-
-    await waitForCall(core, "createRoom");
-    expect(core.calls("createRoom")[0]?.[0].agents.map((agent) => agent.provider)).toEqual([
-      "a",
-      "b",
-    ]);
+    expect(core.calls("createRoom")).toEqual([[SPEC]]);
     await settle(() =>
       core.resolve("createRoom", snapshot([HUMAN, member("impl"), member("rev")])),
     );
+    await expect(created).resolves.toBeUndefined();
     const heading = (await settledScreen()).getByRole("heading", { name: "Review loop" });
     expect(document.activeElement).toBe(heading);
+    expect(screen.queryByTestId("wizard-double")).toBeNull();
     expect(core.log).not.toContain("getRoom");
   });
 
-  test("a refused room shows the message of the core at the form", async () => {
+  test("a refused room rejects onCreate with the CoreError, and the wizard stays", async () => {
     const core = await startApp([]);
-    (await settledScreen()).getByRole("heading", { name: "New room" });
-    fireEvent.change(screen.getByLabelText("Room name"), { target: { value: "Room" } });
-    fireEvent.change(screen.getByLabelText("Repository path"), {
-      target: { value: "/missing" },
+    await settled(() => expect(seen.wizard).not.toBeNull());
+    let created: Promise<void> | undefined;
+    await settle(() => {
+      created = seen.wizard?.onCreate(SPEC);
+      created?.catch(() => undefined);
     });
-    const names = screen.getAllByLabelText("Name");
-    fireEvent.change(element(names[0]), { target: { value: "impl" } });
-    fireEvent.change(element(names[1]), { target: { value: "rev" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create room" }));
-    await waitForCall(core, "createRoom");
     await settle(() =>
       core.reject("createRoom", { kind: "invalid", message: "/missing does not exist" }),
     );
+    await expect(created).rejects.toMatchObject({
+      kind: "invalid",
+      message: "/missing does not exist",
+    });
+    expect(screen.getByTestId("wizard-double")).toBeTruthy();
+  });
+
+  test("Cancel with no room shows New room, which opens the wizard again", async () => {
+    await startApp([]);
+    await settled(() => expect(seen.wizard).not.toBeNull());
+    await settle(() => seen.wizard?.onCancel());
+    expect(screen.queryByTestId("wizard-double")).toBeNull();
+    const main = within(element(screen.getByRole("main")));
+    await settle(() => fireEvent.click(main.getByRole("button", { name: "New room" })));
+    expect(screen.getByTestId("wizard-double")).toBeTruthy();
+  });
+
+  test("a failed read of the templates shows above the wizard, and Try again reads again", async () => {
+    const core = new FakeCore();
+    core.manual("listTemplates");
+    render(<App api={core.api} />);
+    await settle(() => core.listen());
+    await settle(() => {
+      core.resolve("appInfo", INFO);
+      core.resolve("listProviders", [provider("a")]);
+      core.resolve("listRooms", []);
+    });
+    await settle(() => core.reject("listTemplates", { kind: "database", message: "locked" }));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The templates could not be read: locked");
+    await settle(() => fireEvent.click(within(alert).getByRole("button", { name: "Try again" })));
+    await settle(() => core.resolve("listTemplates", [TEMPLATE]));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(seen.wizard?.templates).toEqual([TEMPLATE]);
+  });
+});
+
+describe("several rooms", () => {
+  const second = summary({ id: "room-2", name: "Second room", createdAt: 2 });
+  const secondSnapshot = {
+    room: second,
+    members: [{ ...HUMAN, roomId: "room-2" }, member("impl-2", { roomId: "room-2" })],
+  };
+
+  function rows(): string[] {
+    const nav = within(screen.getByRole("navigation", { name: "Rooms" }));
+    return nav.getAllByRole("listitem").map((item) => item.textContent ?? "");
+  }
+
+  test("the sidebar shows each room; a click switches the room and drops the old cache", async () => {
+    const core = await startApp([second, summary()]);
+    await showRoom(core);
+    expect(rows().map((row) => row.split(",")[0])).toEqual(["Review loop", "Second room"]);
+    const nav = within(screen.getByRole("navigation", { name: "Rooms" }));
+    expect(nav.getByRole("button", { name: /^Review loop/ }).getAttribute("aria-current")).toBe(
+      "page",
+    );
+
+    await settle(() => fireEvent.click(nav.getByRole("button", { name: /^Second room/ })));
+    // The cache of the first room is gone: the app reads the new room.
+    expect(screen.getByRole("status").textContent).toBe("Reading the room…");
+    expect(core.calls("getRoom")).toEqual([["room-2"]]);
+    expect(core.calls("readMessages")).toEqual([["room-2", null, null]]);
+    expect(core.answered.readRoomEvents?.at(-1)).toEqual(["room-2", null, null]);
+    await settle(() => {
+      core.resolve("getRoom", secondSnapshot);
+      core.resolve("readMessages", [message(1, { roomId: "room-2" })]);
+    });
+    expect((await settledScreen()).getByRole("heading", { name: "Second room" })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Second room" }));
+    expect(timelineSeqs()).toEqual([1]);
+    expect(nav.getByRole("button", { name: /^Second room/ }).getAttribute("aria-current")).toBe(
+      "page",
+    );
+  });
+
+  test("a message of another room raises its unread count; the shown room is marked read", async () => {
+    const core = await startApp([summary(), second]);
+    await showRoom(core);
+    // The room shows: the app marks its last message as read.
+    await settled(() => expect(core.answered.markRoomRead).toEqual([[ROOM_ID, 2]]));
+    await settle(() => {
+      core.emit(appended(message(1, { roomId: "room-2" })));
+      core.emit(appended(message(2, { roomId: "room-2" })));
+    });
+    const nav = within(screen.getByRole("navigation", { name: "Rooms" }));
+    const row = nav.getByRole("button", { name: /^Second room/ });
+    expect(within(row).getByTestId("unread").textContent).toBe(", 2 unread");
+    // The cache of the shown room did not change.
+    expect(timelineSeqs()).toEqual([1, 2]);
+    // The core moves the read seq: the count goes.
+    await settle(() => core.emit(roomChangedEvent({ ...second, lastSeq: 2, readSeq: 2 })));
+    expect(within(row).queryByTestId("unread")).toBeNull();
+  });
+
+  test("Templates and New room open the wizard; Cancel shows the room again", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    const nav = within(screen.getByRole("navigation", { name: "Rooms" }));
+    await settle(() => fireEvent.click(nav.getByRole("button", { name: "Templates" })));
+    expect(screen.getByTestId("wizard-double")).toBeTruthy();
+    expect(wizardStart()).toBe("templates");
+    expect(core.answered.listTemplates).toHaveLength(1);
+    // No row is current while the wizard shows.
     expect(
-      (await settledScreen()).getByText(/The core refused the room: \/missing does not exist/),
-    ).toBeTruthy();
+      nav.getByRole("button", { name: /^Review loop/ }).getAttribute("aria-current"),
+    ).toBeNull();
+    await settle(() => seen.wizard?.onCancel());
+    expect(screen.getByRole("heading", { name: "Review loop" })).toBeTruthy();
+    await settle(() => fireEvent.click(nav.getByRole("button", { name: "New room" })));
+    expect(screen.getByTestId("wizard-double")).toBeTruthy();
+    expect(wizardStart()).toBe("room");
+    // A click on the row shows the room again, with no new read.
+    await settle(() => fireEvent.click(nav.getByRole("button", { name: /^Review loop/ })));
+    expect(screen.getByRole("heading", { name: "Review loop" })).toBeTruthy();
+    expect(core.calls("getRoom")).toEqual([]);
+  });
+
+  test("the room calls go to the core with the ID of the room", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    const header = within(
+      element(screen.getByRole("heading", { name: "Review loop" }).closest("header")),
+    );
+    await settle(() => fireEvent.click(header.getByRole("button", { name: "Pause" })));
+    expect(core.calls("setRoomState")).toEqual([[ROOM_ID, "pause"]]);
+    void seen.timeline?.onContinue(7).catch(() => undefined);
+    void seen.members?.onSaveTemplate("Loop", false).catch(() => undefined);
+    void seen.members?.onRemove("impl").catch(() => undefined);
+    await settle();
+    expect(core.calls("continueMessage")).toEqual([[ROOM_ID, 7]]);
+    expect(core.calls("roomTemplate")).toEqual([[ROOM_ID]]);
+    expect(core.calls("removeMember")).toEqual([["impl"]]);
+    // RoomView reads the repository of the room once.
+    expect(core.calls("inspectRepo")).toEqual([["/work/repo"]]);
   });
 });
 
@@ -283,7 +437,7 @@ describe("a room", () => {
 });
 
 describe("with the Tauri IPC", () => {
-  test("reads through the commands and shows the setup form", async () => {
+  test("reads through the commands and shows the wizard", async () => {
     mockIPC(
       (cmd) => {
         switch (cmd) {
@@ -292,6 +446,7 @@ describe("with the Tauri IPC", () => {
           case COMMANDS.listProviders:
             return [provider("a")];
           case COMMANDS.listRooms:
+          case COMMANDS.listTemplates:
             return [];
           default:
             return undefined;
@@ -300,7 +455,7 @@ describe("with the Tauri IPC", () => {
       { shouldMockEvents: true },
     );
     render(<App />);
-    expect((await settledScreen()).getByRole("heading", { name: "New room" })).toBeTruthy();
+    await settled(() => expect(seen.wizard).not.toBeNull());
     expect(screen.getByText("Test App")).toBeTruthy();
   });
 
@@ -321,6 +476,8 @@ describe("with the Tauri IPC", () => {
             return snapshot();
           case COMMANDS.readMessages:
             return messages(1, 1);
+          case COMMANDS.readRoomEvents:
+            return [];
           default:
             return undefined;
         }

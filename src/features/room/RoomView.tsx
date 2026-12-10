@@ -1,8 +1,15 @@
-import { type JSX, useCallback, useEffect, useMemo, useRef } from "react";
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DecisionDraft } from "../../bindings/DecisionDraft";
 import type { MessageDraft } from "../../bindings/MessageDraft";
+import type { ModelOption } from "../../bindings/ModelOption";
+import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
-import type { RoomState } from "../../bindings/RoomState";
+import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RoomAction } from "../../bindings/RoomAction";
+import type { RoomEventView } from "../../bindings/RoomEventView";
+import type { RoomPatch } from "../../bindings/RoomPatch";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
@@ -11,13 +18,11 @@ import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
+import { RoomSettings } from "../roomSettings/RoomSettings";
 import { Timeline } from "../timeline/Timeline";
-
-const ROOM_STATE_LABELS: Record<RoomState, string> = {
-  running: "Running",
-  paused: "Paused",
-  closed: "Closed",
-};
+import { RoomControls } from "./RoomControls";
+import { pauseReasonText, roomStateLabel } from "./roomText";
+import "./room.css";
 
 /**
  * The paging props of `Timeline` (design 8.4). They are optional: a
@@ -28,6 +33,52 @@ export type TimelinePaging = {
   onLoadOlder?: () => Promise<void>;
   /** `true` when the core has messages older than the first one in `messages`. */
   hasOlder?: boolean;
+};
+
+/**
+ * The M2 props of `Timeline` (docs/design-m2.md, section 11.5). `RoomView`
+ * passes them with a spread, so that a `Timeline` that does not declare them
+ * yet still builds.
+ */
+export type TimelineRoomProps = {
+  events: RoomEventView[];
+  room: RoomSummary;
+  onDecide: (seq: number, decision: DecisionDraft) => Promise<void>;
+  onContinue: (seq: number) => Promise<void>;
+  onAnswerClose: (accept: boolean) => Promise<void>;
+};
+
+/** The M2 props of `MembersPanel` (docs/design-m2.md, section 11.5), passed with a spread. */
+export type MembersRoomProps = {
+  room: RoomSummary;
+  /** `RoomView` reads it once with `inspect_repo`. `null` with no repository or before the answer. */
+  repo: RepoInfo | null;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
+  onAddAgent: (member: NewMember) => Promise<void>;
+  onRemove: (memberId: string) => Promise<void>;
+  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
+};
+
+/**
+ * The calls of one room (docs/design-m2.md, sections 11.1 and 11.5). The app
+ * binds each one to the room. Each one rejects with a `CoreError`, and the
+ * part that sent it shows the message near its control.
+ */
+export type RoomCalls = {
+  setRoomState: (action: RoomAction) => Promise<void>;
+  updateRoom: (patch: RoomPatch) => Promise<void>;
+  decide: (seq: number, decision: DecisionDraft) => Promise<void>;
+  continueMessage: (seq: number) => Promise<void>;
+  answerClose: (accept: boolean) => Promise<void>;
+  addAgent: (member: NewMember) => Promise<void>;
+  removeMember: (memberId: string) => Promise<void>;
+  deleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+  saveTemplate: (name: string, replace: boolean) => Promise<void>;
+  inspectRepo: (path: string) => Promise<RepoInfo>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
 };
 
 export type RoomViewProps = {
@@ -49,6 +100,7 @@ export type RoomViewProps = {
   onRetry: (memberId: string) => Promise<void>;
   /** Does each failed read again. */
   onReload: () => Promise<void>;
+  calls: RoomCalls;
 };
 
 /**
@@ -71,12 +123,26 @@ export type RoomViewProps = {
  * member, also a removed one: it must not show a removed member as active
  * (`isRemoved` in `src/state/members.ts`).
  *
- * The props of the three parts are their whole contract. No part reads a
- * class name or an element of this file.
+ * The props of the parts are their whole contract. No part reads a class
+ * name or an element of this file.
+ *
+ * The header holds the room controls (Pause or Resume, Close, Reopen, Room
+ * settings) and the reason of a pause. Room settings opens `RoomSettings`
+ * below the controls. The app mounts one `RoomView` for each room (a `key`),
+ * so a switch of the room starts each local state again.
  */
 export function RoomView(props: RoomViewProps): JSX.Element {
-  const { summary, room, onSend } = props;
+  const { summary, room, onSend, calls } = props;
   const heading = useRef<HTMLHeadingElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // A closed room has no settings (`update_room` needs `running` or
+  // `paused`). Close them, so that Reopen does not bring them back.
+  useEffect(() => {
+    if (summary.state === "closed") {
+      setSettingsOpen(false);
+    }
+  }, [summary.state]);
+  const repo = useRepo(summary.repoPath, calls.inspectRepo);
   // Each member, also a removed one, for the members panel (it shows a
   // removed member as removed). The composer gets only the members that can
   // get a message.
@@ -99,10 +165,31 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     [onSend],
   );
 
-  // The room replaces the setup form. Move the focus to its heading.
+  // The room replaces the wizard or another room. Move the focus to its heading.
   useEffect(() => {
     heading.current?.focus();
   }, []);
+
+  const timelineRoom: TimelineRoomProps = {
+    events: room.events,
+    room: summary,
+    onDecide: calls.decide,
+    onContinue: calls.continueMessage,
+    onAnswerClose: calls.answerClose,
+  };
+  const membersRoom: MembersRoomProps = {
+    room: summary,
+    repo,
+    listModels: calls.listModels,
+    worktreeStatus: calls.worktreeStatus,
+    onAddAgent: calls.addAgent,
+    onRemove: calls.removeMember,
+    onDeleteWorktree: calls.deleteWorktree,
+    onSaveTemplate: calls.saveTemplate,
+  };
+  const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
+  // A closed room has no settings: `update_room` needs `running` or `paused`.
+  const showSettings = settingsOpen && summary.state !== "closed";
 
   return (
     <div className="room">
@@ -111,11 +198,18 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           {summary.name}
         </h1>
         <span className={`badge room-state room-state-${summary.state}`}>
-          {ROOM_STATE_LABELS[summary.state]}
+          {roomStateLabel(summary)}
         </span>
+        {pauseReason !== null && <span className="room-pause-reason">{pauseReason}</span>}
         {warnings.map((warning) => (
           <PresetWarningBadge key={warning} warning={warning} />
         ))}
+        <RoomControls
+          room={summary}
+          settingsOpen={showSettings}
+          onAction={calls.setRoomState}
+          onToggleSettings={() => setSettingsOpen((open) => !open)}
+        />
         {summary.brief.length > 0 && (
           // A long brief scrolls in a box of some lines, so that it cannot
           // take the height of the timeline. The box takes the focus, so that
@@ -123,6 +217,15 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus.
           <section className="room-brief" aria-label="Brief" tabIndex={0}>
             {summary.brief}
+          </section>
+        )}
+        {showSettings && (
+          <section className="room-settings-slot" aria-label="Room settings">
+            <RoomSettings
+              room={summary}
+              onSave={calls.updateRoom}
+              onClose={() => setSettingsOpen(false)}
+            />
           </section>
         )}
       </header>
@@ -152,7 +255,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           </div>
         )}
         <div className="room-timeline-slot">
-          <Timeline messages={room.messages} members={room.members} {...paging} />
+          <Timeline messages={room.messages} members={room.members} {...paging} {...timelineRoom} />
         </div>
         <div className="room-composer">
           <Composer members={activeMembers} disabled={summary.state !== "running"} onSend={send} />
@@ -172,8 +275,44 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           providers={props.providers}
           activity={room.activity}
           onRetry={props.onRetry}
+          {...membersRoom}
         />
       </aside>
     </div>
   );
+}
+
+/**
+ * The git state of the repository of the room, read once with
+ * `inspect_repo` (docs/design-m2.md, 11.5). `null` with no repository, until
+ * the answer, and when the read fails: the members panel then offers no
+ * worktree.
+ */
+function useRepo(
+  repoPath: string | null,
+  inspectRepo: (path: string) => Promise<RepoInfo>,
+): RepoInfo | null {
+  const [repo, setRepo] = useState<RepoInfo | null>(null);
+  // The latest function, so that a new function object does not read again.
+  const inspect = useRef(inspectRepo);
+  inspect.current = inspectRepo;
+  useEffect(() => {
+    setRepo(null);
+    if (repoPath === null) {
+      return;
+    }
+    let current = true;
+    inspect.current(repoPath).then(
+      (info) => {
+        if (current) {
+          setRepo(info);
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [repoPath]);
+  return repo;
 }

@@ -1007,15 +1007,21 @@ The M1 rules of design 8.3 stay. The changes:
 ```ts
 type UiState = {   // M1 fields, then:
   rooms: Record<string, RoomSummary>;     // each room; lastSeq kept current from message://appended of any room
+  lastSeqs: Record<string, number>;       // the highest seq of message://appended of each room, also before its summary
   activeRoomId: string | null;            // the user chooses it in the sidebar
   view: "room" | "wizard";                // a UI choice, not core state
+  templates: TemplateSummary[];           // list_templates, read when the wizard opens and after a save or a delete
   room: null | { /* M1 fields */ events: RoomEventView[] };   // the active room only
 };
+type ReadName = /* M1 names */ | "templates";
 ```
 
 - The controller keeps a cache of the active room only. A switch of the room drops that cache and reads `get_room`, `read_messages` and `read_room_events` of the new room, with the hold of events of design 8.3.
 - An event of another room changes only `rooms[id]`: `room://changed` replaces the summary, `message://appended` raises `lastSeq`. Other events of other rooms are dropped.
-- Unread: `lastSeq - readSeq` for each room. While the active room shows and the window is visible, the controller calls `mark_room_read` with the last cached `seq`, at most once each second.
+- `lastSeq` and `readSeq` never go back in the core. A summary from a read or an event thus keeps the larger value of the cache, of `lastSeqs` and of the summary. A `message://appended` is not held during a read of the rooms, so a `list_rooms` result can be older than it.
+- `room://event` adds the event to `room.events` in `id` order with no duplicate. A room snapshot replaces `room.events` with the last page of `read_room_events`, and drops the held room events of its room that arrived before its read.
+- The first `list_rooms` result with no room opens the wizard. A `room://changed` for a new room while no room is active shows that room (the M1 rule) in place of that wizard.
+- Unread: `lastSeq - readSeq` for each room. While the active room shows and the window is visible, the controller calls `mark_room_read` with the last cached `seq`, at most once each second. A mark that waits for the second checks the state again when it fires: when the room no longer shows (a switch, the wizard, a hidden window), it is dropped, so no message that showed for less than a second is marked. The sidebar shows no unread count on the row of the room that shows.
 - Filters of the timeline (member, kind) are local state of the timeline component, not of the store.
 
 ### 11.4 The parts
