@@ -1358,6 +1358,52 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
     });
 }
 
+/// Issue #225: `create_room` and `add_member` refuse an agent with a
+/// worktree when the repository path is not a git repository, before the
+/// hub gets the agent (`docs/design-m2.md`, section 10). The unit test in
+/// `commands/worktrees.rs` tests the top-level rule.
+#[test]
+fn a_worktree_needs_a_git_repository_before_the_hub_gets_the_agent() {
+    let harness = Harness::with(HubMode::Real, None);
+    let core = &*harness.core;
+    let mut spec: NewRoom = serde_json::from_value(new_room_spec()).unwrap();
+    // A temporary folder that is not a git repository.
+    spec.repo_path = harness.dir.path().to_string_lossy().into_owned();
+    harness.block_on(async {
+        let mut with_tree = spec.clone();
+        with_tree.agents[0].worktree = true;
+        let error = commands::create_room_with(core, with_tree)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(error.message.contains("not a git repository"), "{error:?}");
+        // With no worktree, the same folder is accepted.
+        commands::create_room_with(core, spec.clone())
+            .await
+            .unwrap();
+
+        // The room of the seed has the path /repo, which is not a repository.
+        let member = |worktree: bool| NewMember {
+            agent: NewAgent {
+                name: "docs".into(),
+                worktree,
+                ..spec.agents[0].clone()
+            },
+            catch_up: CatchUp::default(),
+        };
+        let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(error.message.contains("not a git repository"), "{error:?}");
+        // The refused agent did not take its name.
+        let docs = commands::add_member_with(core, RoomId::from(ROOM), member(false))
+            .await
+            .unwrap();
+        assert_eq!(docs.name, "docs");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The state of the core: starting, failed, stopping.
 // ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use tauri::State;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
+use super::worktrees::check_worktree_repo;
 use crate::error::CommandError;
 use crate::hub::PostOrigin;
 use crate::model::{
@@ -80,6 +81,9 @@ pub async fn create_room(
 }
 
 /// The body of [`create_room`]. The hub checks the spec and writes the room.
+/// When an agent has a worktree, the command first checks that the
+/// repository path is the top-level folder of a git repository
+/// (`docs/design-m2.md`, section 10): the hub runs no git.
 ///
 /// # Errors
 ///
@@ -87,6 +91,9 @@ pub async fn create_room(
 pub async fn create_room_with(core: &Core, spec: NewRoom) -> Result<RoomSnapshot, CommandError> {
     const COMMAND: &str = "create_room";
     tracing::debug!(command = COMMAND, agents = spec.agents.len(), "command");
+    if spec.agents.iter().any(|agent| agent.worktree) {
+        check_worktree_repo(core, COMMAND, &spec.repo_path).await?;
+    }
     core.hub()
         .create_room(spec)
         .await

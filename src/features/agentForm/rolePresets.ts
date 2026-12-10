@@ -1,0 +1,62 @@
+// The role presets of the agent form (PRD 11.6; docs/design-m2.md, section
+// 10). A preset fills a default prompt. The role stays free text: the user
+// can type a role that is not a preset.
+
+export type RolePreset = {
+  role: string;
+  /** The default prompt. The agent gets it after the protocol card and the brief. */
+  prompt: string;
+};
+
+/** The presets, in the order of the select. */
+export const ROLE_PRESETS: readonly RolePreset[] = [
+  {
+    role: "moderator",
+    prompt:
+      "You are the moderator of this room. Read each message that has no clear recipient, and route it to the agent that can do the work, or answer it yourself. Keep the agents on the brief. Do not write code yourself.",
+  },
+  {
+    role: "implementer",
+    prompt:
+      "You are the implementer. Write the code for the task. Keep each change small, run the tests, and tell the room what you changed and why.",
+  },
+  {
+    role: "reviewer",
+    prompt:
+      "You are the reviewer. Read each change that the room sends you. Find bugs, missing tests and unclear code, and tell the author what to fix. Approve a change only when it is correct.",
+  },
+  {
+    role: "tester",
+    prompt:
+      "You are the tester. Write and run tests for each change. Tell the room which tests fail, with the steps that make them fail.",
+  },
+  {
+    role: "researcher",
+    prompt:
+      "You are the researcher. Find the facts that the room needs: read the code, the documentation and the history. Give short answers with the sources.",
+  },
+];
+
+/** The preset of a role, or `undefined` for a free-text role. */
+export function rolePreset(role: string): RolePreset | undefined {
+  const key = role.trim().toLowerCase();
+  return ROLE_PRESETS.find((preset) => preset.role === key);
+}
+
+/** Tells if the prompt is empty or is the default prompt of a preset, so that a new preset can replace it. */
+export function isDefaultPrompt(prompt: string): boolean {
+  const text = prompt.trim();
+  return text.length === 0 || ROLE_PRESETS.some((preset) => preset.prompt === text);
+}
+
+/**
+ * The prompt after a change of the role. A preset fills its default prompt
+ * when the user did not write a prompt of their own.
+ */
+export function promptForRole(role: string, prompt: string): string {
+  const preset = rolePreset(role);
+  if (preset === undefined || !isDefaultPrompt(prompt)) {
+    return prompt;
+  }
+  return preset.prompt;
+}

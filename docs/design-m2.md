@@ -957,7 +957,7 @@ pub fn plan(repo: &str, room_name: &str, room_id: &RoomId, member: &str, base: O
 
 - **Template** = a name and a `NewRoom` (section 3.5). `templates` is not a hub table: the commands write it through `Store::save_template` and `delete_template`. The template name is unique with the case folded.
 - **Save as template** (members panel, PRD 11.4): `room_template(roomId)` builds a `NewRoom` from the room: the name, the brief, the repository path, the base branch, the settings, and each active agent with its fields. The UI asks for the template name and calls `save_template`. With a name that exists, the UI asks to replace it (`replace: true`).
-- **Validation.** `hub/validate.rs::validate_new_room` (M1) adds: at most one agent with `isModerator`; `worktree` only with a git repository (the command checks `inspect` first); the settings ranges of `SETTINGS_LIMITS`; 1 to 12 active agents, also after an Add agent (PRD 1: "2 to about 8 agents"; the cap protects the subscription; decision 12, section 15). A template is checked with the same function at save, with a placeholder room name when its name is empty.
+- **Validation.** `hub/validate.rs::validate_new_room` (M1) adds: at most one agent with `isModerator`; `worktree` only with a git repository (`create_room` and `add_member` call `inspect` first, before the hub: the repository path must be the top-level folder of its repository, the rule of section 9, "Scope" (a)); the settings ranges of `SETTINGS_LIMITS`; 1 to 12 active agents, also after an Add agent (PRD 1: "2 to about 8 agents"; the cap protects the subscription; decision 12, section 15). A template is checked with the same function at save, with a placeholder room name when its name is empty.
 - **The wizard** (PRD F1): three steps on one page. (1) Room: name, brief, repository path with `inspect_repo` (git state, branch, dirty warning), base branch select, or a template to start from. (2) Agents: a list with Add, Edit and Remove, each with the agent form. (3) Guardrails (folded by default, the PRD 7.5 defaults). Start calls `create_room`. No launch environment select (v1 has only `native`).
 - **The agent form** (PRD 11.6): name (rules of design 2.1), role (select with free text; a preset fills a default prompt from `rolePresets.ts`), moderator toggle (at most one; turning it on for one agent turns it off for the other after a confirmation, in the wizard only), provider (with its status), model (select from `list_models`, "Default of the CLI" first), effort (the levels of the model; disabled for a model with none), prompt, permission preset (shows Full auto, locked, with the badge; decision 1, section 15), worktree toggle (disabled with no git repository). Context policy is M3. Add agent uses the same form, plus the catch-up choice (Last N messages, with N; or Moderator summary, only with a moderator).
 
@@ -1036,13 +1036,16 @@ function Sidebar(props: { rooms: RoomSummary[]; activeRoomId: string | null;
 
 function Wizard(props: { providers: ProviderStatus[]; templates: TemplateSummary[];
   api: WizardApi;                                   // inspectRepo, listModels, getTemplate, saveTemplate, deleteTemplate
-  onCreate: (spec: NewRoom) => Promise<void>; onCancel: () => void }): JSX.Element;
+  onCreate: (spec: NewRoom) => Promise<void>; onCancel: () => void;
+  initialView?: "room" | "templates" }): JSX.Element;   // "templates": the Templates button
 
 function AgentForm(props: { value: NewAgent; providers: ProviderStatus[]; repo: RepoInfo | null;
   roomHasModerator: boolean;                        // the toggle asks before it moves the role
   listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
   catchUp?: { value: CatchUp; moderatorPresent: boolean; onChange: (c: CatchUp) => void };  // Add agent only
-  onChange: (value: NewAgent) => void }): JSX.Element;
+  onChange: (value: NewAgent) => void;
+  takenNames?: readonly string[];                   // the other agents, or each member of the room
+  showErrors?: boolean }): JSX.Element;             // after a submit: each error, also of a field not left yet
 
 function Timeline(props: { /* M1 props */ events: RoomEventView[]; room: RoomSummary;
   onDecide: (seq: number, decision: DecisionDraft) => Promise<void>;
