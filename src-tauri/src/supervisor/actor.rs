@@ -1212,11 +1212,14 @@ impl Actor {
     }
 
     /// Lets a worktree step of a first start end before a stop drops it
-    /// (review round 2 of PR #233, P3-B): a drop during the first
-    /// `git worktree add` leaves the branch, and the next first start gives
-    /// `BranchExists`. Each git run has its own time limit, so this ends.
-    /// A step that is not a first start can be dropped: `ensure` repairs
-    /// its worktree at the next start.
+    /// (review round 2 of PR #233, P3-B). A drop no longer stops git: the
+    /// git steps run in a task of the worktree manager that ends them
+    /// (issue #248). The wait keeps the order of the stop and a later call
+    /// of the member: the actor ends only after its first `ensure`, and the
+    /// lock of the member stays held until then. Each git run has its own
+    /// time limit, so this ends. A step that is not a first start can be
+    /// dropped: its task ends the git runs, and `ensure` repairs the
+    /// worktree at the next start.
     async fn settle_workspace(&mut self) {
         if !matches!(&self.pending, Some(Pending::Workspace(step)) if step.first_start) {
             return;

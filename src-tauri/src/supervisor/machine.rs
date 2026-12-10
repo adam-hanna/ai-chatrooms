@@ -2476,8 +2476,13 @@ impl Machine {
         };
         Self::log(out, format!("{reason}; one automatic restart"));
         // Issue #248: an exit in a rate-limited hold does not end the hold.
-        // The member goes back to `held` when the restart is complete.
+        // The member goes back to `held` when the restart is complete. A
+        // hold whose `Timer` or Retry already came (a claim is open or
+        // wanted) is over: the actor has no timer for it any more (review
+        // of PR #256, P2-1).
         if self.state == MemberState::Held
+            && self.claim.is_none()
+            && !self.want_claim
             && let Some(hold) = self
                 .hold
                 .filter(|hold| hold.reason == HoldReason::RateLimited)
@@ -3575,6 +3580,26 @@ mod tests {
         let effects = run(&mut m, ready("s0"));
         assert_eq!(effects[0], Effect::SetStatus(status(MemberState::Idle)));
         assert!(matches!(effects[1], Effect::Claim(_)), "{effects:?}");
+        // Review of PR #256, P2-1: the `Timer` came and its claim is open
+        // when the agent exits. The hold is over, so the restart does not
+        // keep it: the member is never `held` with no timer. Both orders of
+        // the claim answer and the ready event.
+        for answer_first in [true, false] {
+            let mut m = idle_resumed();
+            rate_limited_turn(&mut m, input(1), "t1", Some(9_000));
+            assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(2))]);
+            run(&mut m, exited());
+            run(&mut m, Input::Resumed(Ok(())));
+            if answer_first {
+                run(&mut m, Input::Claimed(input(2), None));
+                run(&mut m, ready("s0"));
+            } else {
+                run(&mut m, ready("s0"));
+                run(&mut m, Input::Claimed(input(2), None));
+            }
+            assert_ne!(m.state(), MemberState::Held, "{m:?}");
+            assert!(m.kept_rate_hold.is_none());
+        }
         // A failed restart gives `error`, with no hold left.
         let mut m = idle_resumed();
         rate_limited_turn(&mut m, input(1), "t1", None);
@@ -7291,6 +7316,17 @@ mod tests {
                             _ => {}
                         }
                     }
+                    // Issue #248 (review of PR #256, P2-1): a member in a
+                    // rate-limited hold with no open or wanted claim always
+                    // has a timer: a `WakeAt` came after the last `Timer`.
+                    if m.state() == MemberState::Held
+                        && m.hold
+                            .is_some_and(|hold| hold.reason == HoldReason::RateLimited)
+                        && m.claim.is_none()
+                        && !m.want_claim
+                    {
+                        assert!(wake_armed, "a rate-limited hold with no timer: {m:?}");
+                    }
                     if let Some((at, end_session)) = setup.stop_at
                         && given == at
                     {
@@ -7362,6 +7398,13 @@ mod tests {
                             }
                         }
                     }
+                } else if choice % 11 == 10
+                    && claim.is_some()
+                    && matches!(m.state(), MemberState::Idle | MemberState::Held)
+                {
+                    // The process exits while a claim is open (review of
+                    // PR #256, P2-1). The claim is answered later.
+                    inputs.push(exited());
                 } else if let Some(id) = claim.take() {
                     inputs.push(match hub.claim(&id, choice) {
                         Answer::Batch(answer) => Input::Claimed(id, answer),

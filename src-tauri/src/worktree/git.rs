@@ -578,6 +578,13 @@ async fn lock_repo(repo: &Repo) -> tokio::sync::OwnedMutexGuard<()> {
 /// a dropped call still runs. A first start of the supervisor is not
 /// dropped (`docs/design-m2.md`, section 6.4); the lock covers the other
 /// calls.
+///
+/// The task is detached on purpose (review of PR #256, P3-1): it holds no
+/// core token, and no `JoinSet` of the core owns it, so `Core::abort` does
+/// not stop it. It ends within the time limits of its git runs. At an app
+/// quit it can start a git run after `ProcessManager::stop_all`; each run
+/// is a recorded child of the spawner, so the watchdog stops it when the
+/// core ends.
 async fn locked<T, F>(repo: &Repo, steps: F) -> Result<T, WorktreeError>
 where
     T: Send + 'static,
