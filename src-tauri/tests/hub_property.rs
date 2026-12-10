@@ -42,7 +42,7 @@ use ai_chatrooms::hub::{HubError, HubHandle, PostOrigin, SupervisorLink, TurnBat
 use ai_chatrooms::model::{
     ALL_MEMBERS, Delivery, DeliveryState, HUMAN_MEMBER_NAME, InputId, MemberId, MemberKind,
     Message, MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomId,
-    RoomState, RoutingState, Seq, TurnId,
+    RoomSettings, RoomState, RoutingState, Seq, TurnId,
 };
 use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, RecoveryReport, Store, StoreError};
 use proptest::collection::vec;
@@ -58,6 +58,10 @@ const DEFAULT_CASES: u32 = 256;
 const CONCURRENT_DIVISOR: u32 = 4;
 /// The highest count of agents in the room of the sequential test.
 const MAX_AGENTS: usize = 4;
+const _: () = assert!(
+    MAX_AGENTS <= 16,
+    "the concurrency limit of the room holds no claim"
+);
 /// The name of the room of the sequential test.
 const ROOM_NAME: &str = "prop";
 
@@ -496,7 +500,13 @@ impl Harness {
                 })
                 .collect(),
             base_branch: None,
-            settings: Default::default(),
+            // The model of M1 has no limit of concurrent turns (PRD 7.5):
+            // the limit is over the count of agents, so it never holds a
+            // claim. #229 adds the M2 guardrails to the model.
+            settings: RoomSettings {
+                concurrent_turns: 16,
+                ..RoomSettings::default()
+            },
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let room = snapshot.room.id;
@@ -2457,8 +2467,21 @@ impl Runner {
                     .await;
                 if self.model.claimable(agent).is_empty() {
                     // The update changes no row, so the trigger does not fire.
+                    // A paused room holds pending deliveries before the
+                    // claim (`docs/design-m2.md`, section 5.5; issue #220).
+                    let held = self.model.paused && !self.model.pending(agent).is_empty();
                     assert!(
-                        matches!(answer, Ok(ai_chatrooms::hub::Claim::Nothing)),
+                        if held {
+                            matches!(
+                                answer,
+                                Ok(ai_chatrooms::hub::Claim::Held(ai_chatrooms::model::Hold {
+                                    reason: ai_chatrooms::model::HoldReason::RoomPaused,
+                                    until: None,
+                                }))
+                            )
+                        } else {
+                            matches!(answer, Ok(ai_chatrooms::hub::Claim::Nothing))
+                        },
                         "{}: {answer:?}",
                         self.step
                     );

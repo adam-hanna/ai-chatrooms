@@ -452,8 +452,10 @@ async fn rule_2_an_fyi_and_an_empty_to_of_the_moderator_are_stored_only() {
     assert!(h.deliveries(&room, receipt.seq).await.is_empty());
 
     // The moderator never gets its own message as needs_routing.
-    for to in [&[][..], &["lead"][..]] {
-        let receipt = h.agent(&room, "lead", draft(to, "a note")).await.unwrap();
+    // Two bodies: both drafts have the same recipients after the check
+    // (the sender is left out), so one body twice is a duplicate send.
+    for (to, body) in [(&[][..], "a note"), (&["lead"][..], "another note")] {
+        let receipt = h.agent(&room, "lead", draft(to, body)).await.unwrap();
         assert!(receipt.delivered_to.is_empty());
         assert_eq!(h.state(&room, receipt.seq).await, RoutingState::StoredOnly);
         assert!(h.deliveries(&room, receipt.seq).await.is_empty());
@@ -847,11 +849,14 @@ async fn a_reply_of_the_moderator_or_the_human_answers_the_message() {
     let plain = h.plain().await;
     let asked = h.agent(&plain, "impl", draft(&[], "who?")).await.unwrap();
     assert_eq!(h.needs_human(&plain).await, 1);
+    h.sink.take();
     h.human(&plain, reply(&["impl"], "you", asked.seq))
         .await
         .unwrap();
     assert_eq!(h.state(&plain, asked.seq).await, RoutingState::Answered);
     assert_eq!(h.needs_human(&plain).await, 0);
+    // The UI gets the new count in one `RoomChanged` (review of PR #241).
+    assert_eq!(h.room_counts(), [0]);
     // A second reply decides nothing more.
     h.human(&plain, reply(&["impl"], "again", asked.seq))
         .await

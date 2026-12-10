@@ -67,9 +67,6 @@ use crate::model::{
 use crate::store::{HubWriter, InputOutcome, Store, StoreError};
 use crate::worktree::plan;
 
-/// One hour in milliseconds: the window of the turn rate (PRD 7.5).
-const HOUR_MILLIS: UnixMillis = 3_600_000;
-
 /// The options of [`spawn_hub_with`].
 #[derive(Clone)]
 pub struct HubOptions {
@@ -838,11 +835,10 @@ impl Hub {
 
     /// `ClaimDeliveries`. When the caller dropped its reply before the
     /// answer, the deliveries go back to `pending` ([`Self::return_claim`]).
-    /// The only step between the commit of the claim and the answer that
-    /// awaits is `add_turn_used`, and its error is logged. So an error answer
-    /// always means that nothing was claimed. A claim whose caller is gone
-    /// keeps its count in `turns_used` (issue #220 decides if that is
-    /// correct for the budget).
+    /// No step that can fail comes between the commit of the claim and the
+    /// answer, so an error answer always means that nothing was claimed. A
+    /// claim adds nothing to `turns_used`: the finish of a turn that started
+    /// counts it ([`Self::finish_inputs`]), so a dropped claim does not.
     async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Claim>) {
         match self.claim_batch(member, input).await {
             Ok((Claim::Batch(batch), Some(undo), after)) => {
@@ -872,24 +868,49 @@ impl Hub {
             return Ok((Claim::Nothing, None, After::default()));
         }
         let room = self.room_row(&recipient.room_id).await?;
+        // A `needs_routing` delivery whose message is decided does not reach
+        // the moderator: it goes to `done` with no turn
+        // (`docs/design-m2.md`, section 5.4). It runs before the gate, so
+        // that the pending count of the gate leaves those rows out: a
+        // moderator whose only deliveries are decided is not held, and does
+        // not pause the room for the budget.
+        let closed = if recipient.is_moderator {
+            self.writer.close_decided(member).await?
+        } else {
+            0
+        };
+        let pending = self.pending_of(&recipient).await?;
+        // The pending count changed: the UI shows the new count, also when
+        // the claim then holds or takes nothing.
+        let closed_event = (closed > 0)
+            .then(|| UiEvent::MemberChanged(MemberView::from_member(&recipient, pending)));
         let now = self.clock.now();
         let facts = ClaimFacts {
             room_state: room.state,
             turns_used: room.turns_used,
             member_turn_starts: self
                 .store
-                .turn_starts(member, now.saturating_sub(HOUR_MILLIS))
+                .turn_starts(member, now.saturating_sub(guardrails::TURN_RATE_WINDOW))
                 .await?,
             slots_taken: self.store.turn_slots(&room.id).await?,
+            pending,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
-            ClaimGate::Open => {}
+            ClaimGate::Open => {
+                // The member waits no more, also when it passes before a
+                // waiter that came first (another wake can come first).
+                if let Some(waiters) = self.slot_waiters.get_mut(&room.id) {
+                    waiters.retain(|waiter| waiter != member);
+                }
+            }
             ClaimGate::Hold(hold) => {
-                let after = self.hold_claim(&room, &recipient, hold).await?;
+                let mut after = self.hold_claim(&room, &recipient, hold).await?;
+                after.events.extend(closed_event);
                 return Ok((Claim::Held(hold), None, after));
             }
             ClaimGate::PauseRoom => {
-                let after = self.pause_for_budget(&room).await?;
+                let mut after = self.pause_for_budget(&room).await?;
+                after.events.extend(closed_event);
                 let hold = Hold {
                     reason: HoldReason::RoomPaused,
                     until: None,
@@ -898,34 +919,21 @@ impl Hub {
             }
         }
         let roster = self.store.members(&room.id).await?;
-        // A `needs_routing` delivery whose message is decided does not reach
-        // the moderator: it goes to `done` with no turn
-        // (`docs/design-m2.md`, section 5.4).
-        let closed = if recipient.is_moderator {
-            self.writer.close_decided(member).await?
-        } else {
-            0
-        };
-        let pending = self.pending_of(&recipient).await?;
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;
         if claimed.is_empty() {
-            let mut after = After::default();
+            let mut after = After {
+                events: closed_event.into_iter().collect(),
+                ..After::default()
+            };
+            // Closed deliveries can make the room quiet (review of PR #241).
             if closed > 0 {
-                after
-                    .events
-                    .push(UiEvent::MemberChanged(MemberView::from_member(
-                        &recipient, pending,
-                    )));
+                self.refresh_quiet(&room.id, &mut after).await;
             }
             return Ok((Claim::Nothing, None, after));
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
-        // The turn budget counts each delivery turn (PRD 7.5).
-        if let Err(error) = self.writer.add_turn_used(&room.id).await {
-            tracing::warn!(room = %room.id, %error, "cannot count a turn of the room budget");
-        }
         let batch = self.build(&recipient, &room, &roster, input, &claimed);
         let claimed_count = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
         let after = After {
@@ -1037,6 +1045,14 @@ impl Hub {
                 self.events.emit(undo);
                 if !returned.is_empty() {
                     self.link.wake(member.clone());
+                    // The returned deliveries freed a turn slot.
+                    let mut after = After::default();
+                    if let Some(room) = returned.first().map(|delivery| delivery.room_id.clone()) {
+                        self.wake_slot_waiters(&room, &mut after);
+                    }
+                    for waiter in after.wakes {
+                        self.link.wake(waiter);
+                    }
                 }
             }
             // The UI already shows the claimed state.
@@ -1105,6 +1121,16 @@ impl Hub {
             self.last_turn_depths.insert(member.clone(), depth);
         }
         tracing::debug!(member = %member, ?outcome, deliveries = changed.len(), "the hub finished inputs");
+        // The turn budget counts each delivery turn that started (PRD 7.5):
+        // a finish with a turn ID. A batch that did not reach a turn (a
+        // dropped claim, a member that left `idle`) finishes with no turn ID
+        // and counts nothing. After the commit, an error is only logged.
+        if turn.is_some()
+            && !changed.is_empty()
+            && let Err(error) = self.writer.add_turn_used(&row.room_id).await
+        {
+            tracing::warn!(room = %row.room_id, %error, "cannot count a turn of the room budget");
+        }
 
         // The re-flag of the moderator (PRD 7.3; `docs/design-m2.md`,
         // section 5.4): a write after the commit, whose failure is logged.
@@ -1158,17 +1184,24 @@ impl Hub {
         }
         // The revisions that the agent got (`docs/design-m2.md`, section 7.1).
         self.finish_revs(member, inputs, outcome).await;
-        // A turn slot of the room is free: the first waiter claims again.
-        if !changed.is_empty()
-            && let Some(waiter) = self
-                .slot_waiters
-                .get_mut(&row.room_id)
-                .and_then(VecDeque::pop_front)
-        {
-            after.wakes.push(waiter);
+        // A turn slot of the room can be free: each waiter claims again.
+        if !changed.is_empty() {
+            self.wake_slot_waiters(&row.room_id, &mut after);
         }
         self.refresh_quiet(&row.room_id, &mut after).await;
         Ok(((), after))
+    }
+
+    /// Wakes each member that waits for a turn slot of the room, and empties
+    /// the queue (`docs/design-m2.md`, section 5.5). Call it at each step
+    /// that can free a slot. Each woken member claims again: the gate runs
+    /// again, and a member that still cannot run goes back to the queue. A
+    /// wake of only the first waiter is lost when that member does not take
+    /// the slot (another hold, or nothing to claim).
+    pub(super) fn wake_slot_waiters(&mut self, room: &RoomId, after: &mut After) {
+        if let Some(waiters) = self.slot_waiters.remove(room) {
+            after.wakes.extend(waiters);
+        }
     }
 
     /// `SetMemberStatus`: write the status, then show it.
@@ -2815,6 +2848,76 @@ mod tests {
             panic!("the claim gives a batch");
         };
         assert_eq!(batch.items.len(), 1);
+    }
+
+    /// Issue #220 (review of PR #232): the turn budget counts a turn only
+    /// when it started. A dropped claim and a batch that returns with no
+    /// turn ID count nothing. The finish of a turn counts one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_a_turn_that_started_adds_1_to_turns_used() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        let impl_id = h.id(&room, "impl").await;
+        let mut hub = manual_hub(&mut h).await;
+        let turns_used = |h: &Harness| {
+            let store = h.store.clone();
+            let id = room.id.clone();
+            read_now(async move { store.room(&id).await.unwrap().unwrap().turns_used })
+        };
+
+        // A dropped claim.
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let command = HubCommand::ClaimDeliveries {
+            member: impl_id.clone(),
+            input: InputId::from("i1"),
+            reply,
+        };
+        assert!(hub.handle(command).await.is_none());
+        assert_eq!(turns_used(&h), 0);
+        h.restart_with(hub.writer);
+
+        // A batch that the supervisor returns with no turn.
+        assert!(h.claim(&room, "impl", "i2").await.is_some());
+        h.hub
+            .finish_inputs(
+                impl_id.clone(),
+                vec![InputId::from("i2")],
+                None,
+                retry(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns_used(&h), 0);
+
+        // A turn that started and failed counts, as a turn that ends.
+        assert!(h.claim(&room, "impl", "i3").await.is_some());
+        h.hub
+            .finish_inputs(
+                impl_id.clone(),
+                vec![InputId::from("i3")],
+                Some(TurnId::from("t3")),
+                retry(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns_used(&h), 1);
+        assert!(h.claim(&room, "impl", "i4").await.is_some());
+        for _ in 0..2 {
+            h.hub
+                .finish_inputs(
+                    impl_id.clone(),
+                    vec![InputId::from("i4")],
+                    Some(TurnId::from("t4")),
+                    InputOutcome::Done,
+                )
+                .await
+                .unwrap();
+        }
+        // The second finish of the same input changes nothing, so it does
+        // not count the turn again.
+        assert_eq!(turns_used(&h), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

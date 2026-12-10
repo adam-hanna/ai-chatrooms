@@ -1,28 +1,33 @@
 //! The guardrails of PRD 7.5 as pure functions (`docs/design-m2.md`, section
 //! 5.5). The actor reads the facts from the store and calls them. No
 //! function here reads the store, the clock or a channel.
-//!
-//! Wave 0 (#213) gives the M1 behaviour: no depth cap, no duplicate check,
-//! the claim gate is open, and a room is never quiet. Issue #220 writes the
-//! rules.
 
 use super::HubError;
-use crate::model::{Hold, Member, MemberId, Message, Room, RoomSettings, RoomState, UnixMillis};
+use crate::model::{
+    Hold, HoldReason, Member, MemberId, MemberKind, MemberState, Message, Room, RoomSettings,
+    RoomState, UnixMillis,
+};
+
+/// The window of the turn rate: one hour (PRD 7.5, "Turns per agent per
+/// hour").
+pub const TURN_RATE_WINDOW: UnixMillis = 3_600_000;
 
 /// `true` when a message of this depth is over the depth cap and is stored
-/// `capped`, with no delivery.
+/// `capped`, with no delivery. A message at the cap passes.
 pub fn depth_capped(depth: u32, settings: &RoomSettings) -> bool {
-    let _ = (depth, settings);
-    false
+    depth > settings.depth_cap
 }
 
 /// The duplicate send check: the same sender, the same body (byte for byte),
 /// the same set of recipients after the expansion, in the window. `recent`
-/// holds the messages of the sender in the window, newest first.
+/// holds the messages of the sender in the window, newest first. The caller
+/// gives only messages of the sender; this function checks the time again,
+/// so that a message on the edge of the window passes.
 ///
 /// # Errors
 ///
-/// Returns [`HubError::DuplicateSend`].
+/// Returns [`HubError::DuplicateSend`] with the age of the earlier message in
+/// whole seconds.
 pub fn check_duplicate(
     body: &str,
     to: &[MemberId],
@@ -30,8 +35,31 @@ pub fn check_duplicate(
     settings: &RoomSettings,
     now: UnixMillis,
 ) -> Result<(), HubError> {
-    let _ = (body, to, recent, settings, now);
-    Ok(())
+    let window = UnixMillis::from(settings.duplicate_window_secs) * 1000;
+    if window == 0 {
+        return Ok(());
+    }
+    let wanted = recipient_set(to);
+    let duplicate = recent.iter().find(|message| {
+        now.saturating_sub(message.created_at) < window
+            && message.body == body
+            && recipient_set(&message.to) == wanted
+    });
+    match duplicate {
+        Some(message) => Err(HubError::DuplicateSend {
+            seconds: u64::try_from(now.saturating_sub(message.created_at).max(0) / 1000)
+                .unwrap_or(0),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The recipients as a set: the order and repeats of `to` do not count.
+fn recipient_set(to: &[MemberId]) -> Vec<&MemberId> {
+    let mut set: Vec<&MemberId> = to.iter().collect();
+    set.sort();
+    set.dedup();
+    set
 }
 
 /// The facts that the claim gate needs. The actor reads them before the
@@ -42,8 +70,11 @@ pub struct ClaimFacts {
     pub turns_used: u32,
     /// The turn starts of the member in the last hour.
     pub member_turn_starts: Vec<UnixMillis>,
-    /// The `in_turn` recipients of the room.
+    /// The `in_turn` recipients of the room: the delivery turns that run.
     pub slots_taken: Vec<MemberId>,
+    /// The `pending` deliveries of the member. With none, the claim takes
+    /// nothing, so no guardrail holds it.
+    pub pending: u32,
 }
 
 /// What the claim gate decides.
@@ -59,47 +90,424 @@ pub enum ClaimGate {
 
 /// The gate of a claim: the room state, the budget, the turn rate and the
 /// concurrency, in this order (`docs/design-m2.md`, section 5.5).
+///
+/// - A member with no `pending` delivery gives `Open` (the claim takes
+///   nothing): a guardrail holds deliveries (PRD 8.1, `held`), and the state
+///   `held` or the room event of a hold must not come for a member with
+///   nothing to deliver.
+/// - A `closed` room gives `Open`: the store claims nothing there, so the
+///   claim answers `Nothing`. A `paused` room gives `Held(RoomPaused)`.
+/// - The budget: `turns_used` counts each delivery turn that started. When
+///   it reached the budget, the claim pauses the room. While the turns that
+///   run can still reach it, the claim waits for a slot (`RoomBusy`), so that
+///   the room does not run more turns than the budget.
+/// - The turn rate: the starts of the last hour. `until` is the time at which
+///   the count falls below the limit: with the limit `n` and the starts
+///   `s` (oldest first), `s[len - n]` plus one hour. For `len == n` it is the
+///   oldest start plus one hour.
+/// - The concurrency: the slots of the other members. A member that holds a
+///   slot already does not wait for itself.
 pub fn claim_gate(
     member: &MemberId,
     facts: &ClaimFacts,
     settings: &RoomSettings,
     now: UnixMillis,
 ) -> ClaimGate {
-    let _ = (member, facts, settings, now);
+    if facts.pending == 0 {
+        return ClaimGate::Open;
+    }
+    match facts.room_state {
+        RoomState::Running => {}
+        RoomState::Closed => return ClaimGate::Open,
+        RoomState::Paused => return ClaimGate::Hold(hold(HoldReason::RoomPaused, None)),
+    }
+    let running = u32::try_from(facts.slots_taken.len()).unwrap_or(u32::MAX);
+    if let Some(budget) = settings.turn_budget {
+        if facts.turns_used >= budget {
+            return ClaimGate::PauseRoom;
+        }
+        if facts.turns_used.saturating_add(running) >= budget {
+            return ClaimGate::Hold(hold(HoldReason::RoomBusy, None));
+        }
+    }
+    let mut starts: Vec<UnixMillis> = facts
+        .member_turn_starts
+        .iter()
+        .copied()
+        .filter(|start| start.saturating_add(TURN_RATE_WINDOW) > now)
+        .collect();
+    starts.sort_unstable();
+    let limit = usize::try_from(settings.turns_per_agent_per_hour).unwrap_or(usize::MAX);
+    if starts.len() >= limit {
+        // `limit` is at least 1 (`SETTINGS_LIMITS`). A limit of 0 holds
+        // until the newest start is one hour old.
+        let index = starts.len().saturating_sub(limit.max(1));
+        let until = starts
+            .get(index)
+            .map_or(now, |start| start.saturating_add(TURN_RATE_WINDOW));
+        return ClaimGate::Hold(hold(HoldReason::TurnLimit, Some(until)));
+    }
+    let others = facts
+        .slots_taken
+        .iter()
+        .filter(|taken| *taken != member)
+        .count();
+    let concurrent = usize::try_from(settings.concurrent_turns).unwrap_or(usize::MAX);
+    if others >= concurrent {
+        return ClaimGate::Hold(hold(HoldReason::RoomBusy, None));
+    }
     ClaimGate::Open
 }
 
-/// `true` when the room is quiet: it is `running`, no agent is `starting` or
-/// `running`, and nothing is `pending` or `in_turn`. `pending` holds the
-/// count of `pending` deliveries of each member.
+fn hold(reason: HoldReason, until: Option<UnixMillis>) -> Hold {
+    Hold { reason, until }
+}
+
+/// `true` when the room is quiet: it is `running`, no active agent works
+/// (`starting`, `running`, `compacting` or `needs_approval`), and nothing is
+/// `pending` or `in_turn`. `pending` holds the count of `pending` deliveries
+/// of each member. `slots_taken` is the count of members with an `in_turn`
+/// delivery. A removed member does not count.
 pub fn is_quiet(
     room: &Room,
     members: &[Member],
     pending: &[(MemberId, u32)],
     slots_taken: usize,
 ) -> bool {
-    let _ = (room, members, pending, slots_taken);
-    false
+    if room.state != RoomState::Running || slots_taken > 0 {
+        return false;
+    }
+    if pending.iter().any(|(_, count)| *count > 0) {
+        return false;
+    }
+    !members.iter().any(|member| {
+        member.kind == MemberKind::Agent
+            && member.removed_at.is_none()
+            && matches!(
+                member.status.state,
+                MemberState::Starting
+                    | MemberState::Running
+                    | MemberState::Compacting
+                    | MemberState::NeedsApproval
+            )
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::validate::fixtures::{agent, human, room};
     use super::*;
+    use crate::model::{MemberStatus, MessageKind, PauseReason, RoutingState};
 
-    #[test]
-    fn the_wave_0_functions_keep_the_m1_behaviour() {
-        let settings = RoomSettings::default();
-        assert!(!depth_capped(1_000, &settings));
-        assert!(check_duplicate("b", &[], &[], &settings, 0).is_ok());
-        let facts = ClaimFacts {
+    const MINUTE: UnixMillis = 60_000;
+    const NOW: UnixMillis = 1_800_000_000_000;
+
+    fn id(name: &str) -> MemberId {
+        MemberId::from(format!("id-{name}"))
+    }
+
+    fn sent(body: &str, to: &[&str], created_at: UnixMillis) -> Message {
+        Message {
+            room_id: room(0).id,
+            seq: 1,
+            from: id("impl"),
+            to: to.iter().map(|name| id(name)).collect(),
+            kind: MessageKind::Message,
+            body: body.into(),
+            reply_to: None,
+            depth: 1,
+            urgent: false,
+            routing_state: RoutingState::Addressed,
+            sent_in_turn: None,
+            created_at,
+        }
+    }
+
+    fn facts(pending: u32) -> ClaimFacts {
+        ClaimFacts {
             room_state: RoomState::Running,
             turns_used: 0,
             member_turn_starts: Vec::new(),
             slots_taken: Vec::new(),
+            pending,
+        }
+    }
+
+    fn gate(facts: &ClaimFacts, settings: &RoomSettings) -> ClaimGate {
+        claim_gate(&id("impl"), facts, settings, NOW)
+    }
+
+    fn held(reason: HoldReason, until: Option<UnixMillis>) -> ClaimGate {
+        ClaimGate::Hold(Hold { reason, until })
+    }
+
+    #[test]
+    fn a_depth_over_the_cap_is_capped_and_a_depth_at_the_cap_is_not() {
+        let settings = RoomSettings {
+            depth_cap: 4,
+            ..RoomSettings::default()
         };
+        assert!(!depth_capped(0, &settings));
+        assert!(!depth_capped(4, &settings));
+        assert!(depth_capped(5, &settings));
+        assert!(!depth_capped(12, &RoomSettings::default()));
+        assert!(depth_capped(13, &RoomSettings::default()));
+    }
+
+    #[test]
+    fn the_same_body_to_the_same_set_in_the_window_is_a_duplicate() {
+        let settings = RoomSettings::default();
+        let recent = [sent("done", &["reviewer", "tester"], NOW - 12_500)];
+        let to = [id("tester"), id("reviewer"), id("tester")];
+        assert!(matches!(
+            check_duplicate("done", &to, &recent, &settings, NOW),
+            Err(HubError::DuplicateSend { seconds: 12 })
+        ));
+    }
+
+    #[test]
+    fn another_body_another_set_or_an_older_message_is_not_a_duplicate() {
+        let settings = RoomSettings::default();
+        let to = [id("reviewer")];
+        // Another body: the compare is byte for byte.
+        let recent = [sent("Done", &["reviewer"], NOW - 1_000)];
+        assert!(check_duplicate("done", &to, &recent, &settings, NOW).is_ok());
+        // Another set of recipients.
+        let recent = [sent("done", &["reviewer", "tester"], NOW - 1_000)];
+        assert!(check_duplicate("done", &to, &recent, &settings, NOW).is_ok());
+        let recent = [sent("done", &[], NOW - 1_000)];
+        assert!(check_duplicate("done", &to, &recent, &settings, NOW).is_ok());
+        // A message on the edge of the window, and an older one.
+        let recent = [
+            sent("done", &["reviewer"], NOW - MINUTE),
+            sent("done", &["reviewer"], NOW - 2 * MINUTE),
+        ];
+        assert!(check_duplicate("done", &to, &recent, &settings, NOW).is_ok());
+        // One millisecond in the window.
+        let recent = [sent("done", &["reviewer"], NOW - MINUTE + 1)];
+        assert!(matches!(
+            check_duplicate("done", &to, &recent, &settings, NOW),
+            Err(HubError::DuplicateSend { seconds: 59 })
+        ));
+    }
+
+    #[test]
+    fn a_window_of_0_turns_the_duplicate_check_off() {
+        let settings = RoomSettings {
+            duplicate_window_secs: 0,
+            ..RoomSettings::default()
+        };
+        let recent = [sent("done", &["reviewer"], NOW)];
+        assert!(check_duplicate("done", &[id("reviewer")], &recent, &settings, NOW).is_ok());
+    }
+
+    #[test]
+    fn an_empty_to_is_a_set_too() {
+        let recent = [sent("who takes this?", &[], NOW - 1_000)];
+        assert!(
+            check_duplicate(
+                "who takes this?",
+                &[],
+                &recent,
+                &RoomSettings::default(),
+                NOW
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_closed_room_opens_the_gate_and_a_paused_room_holds_each_claim() {
+        let settings = RoomSettings::default();
+        let mut closed = facts(2);
+        closed.room_state = RoomState::Closed;
+        assert_eq!(gate(&closed, &settings), ClaimGate::Open);
+        // A paused room holds before the budget.
+        let mut paused = facts(2);
+        paused.room_state = RoomState::Paused;
+        paused.turns_used = 100;
+        let budget = RoomSettings {
+            turn_budget: Some(5),
+            ..settings
+        };
+        assert_eq!(gate(&paused, &budget), held(HoldReason::RoomPaused, None));
+        // A member with nothing pending is not held: the claim takes nothing.
+        paused.pending = 0;
+        assert_eq!(gate(&paused, &budget), ClaimGate::Open);
+    }
+
+    #[test]
+    fn a_member_with_nothing_pending_is_never_held_by_a_limit() {
+        let settings = RoomSettings {
+            turn_budget: Some(1),
+            turns_per_agent_per_hour: 1,
+            concurrent_turns: 1,
+            ..RoomSettings::default()
+        };
+        let mut nothing = facts(0);
+        nothing.turns_used = 5;
+        nothing.member_turn_starts = vec![NOW - MINUTE];
+        nothing.slots_taken = vec![id("reviewer")];
+        assert_eq!(gate(&nothing, &settings), ClaimGate::Open);
+    }
+
+    #[test]
+    fn a_used_budget_pauses_the_room_and_running_turns_reserve_it() {
+        let settings = RoomSettings {
+            turn_budget: Some(3),
+            ..RoomSettings::default()
+        };
+        let mut f = facts(1);
+        f.turns_used = 2;
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        f.turns_used = 3;
+        assert_eq!(gate(&f, &settings), ClaimGate::PauseRoom);
+        f.turns_used = 7;
+        assert_eq!(gate(&f, &settings), ClaimGate::PauseRoom);
+        // Two started turns and one that runs: the running turn can use the
+        // last turn of the budget, so the claim waits for it.
+        f.turns_used = 2;
+        f.slots_taken = vec![id("reviewer")];
+        assert_eq!(gate(&f, &settings), held(HoldReason::RoomBusy, None));
+        // No budget: no limit.
+        f.turns_used = 1_000;
+        assert_eq!(gate(&f, &RoomSettings::default()), ClaimGate::Open);
+    }
+
+    #[test]
+    fn the_budget_comes_before_the_turn_rate_and_the_turn_rate_before_the_concurrency() {
+        let settings = RoomSettings {
+            turn_budget: Some(3),
+            turns_per_agent_per_hour: 1,
+            concurrent_turns: 1,
+            ..RoomSettings::default()
+        };
+        let mut f = facts(1);
+        f.turns_used = 3;
+        f.member_turn_starts = vec![NOW - MINUTE];
+        f.slots_taken = vec![id("reviewer")];
+        assert_eq!(gate(&f, &settings), ClaimGate::PauseRoom);
+        f.turns_used = 0;
         assert_eq!(
-            claim_gate(&MemberId::from("m"), &facts, &settings, 0),
+            gate(&f, &settings),
+            held(HoldReason::TurnLimit, Some(NOW - MINUTE + TURN_RATE_WINDOW))
+        );
+        f.member_turn_starts.clear();
+        assert_eq!(gate(&f, &settings), held(HoldReason::RoomBusy, None));
+    }
+
+    #[test]
+    fn the_31st_turn_in_an_hour_is_held_until_the_oldest_start_is_an_hour_old() {
+        let settings = RoomSettings::default();
+        let mut f = facts(1);
+        // 30 starts, one each minute; the oldest is 30 minutes old.
+        f.member_turn_starts = (0..30).map(|i| NOW - 30 * MINUTE + i * MINUTE).collect();
+        let oldest = NOW - 30 * MINUTE;
+        assert_eq!(
+            gate(&f, &settings),
+            held(HoldReason::TurnLimit, Some(oldest + TURN_RATE_WINDOW))
+        );
+        // 29 starts pass.
+        f.member_turn_starts.remove(0);
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        // At `until`, the oldest start is out of the window.
+        let mut f = facts(1);
+        f.member_turn_starts = (0..30).map(|i| NOW - 30 * MINUTE + i * MINUTE).collect();
+        assert_eq!(
+            claim_gate(&id("impl"), &f, &settings, oldest + TURN_RATE_WINDOW),
             ClaimGate::Open
         );
+        assert!(matches!(
+            claim_gate(&id("impl"), &f, &settings, oldest + TURN_RATE_WINDOW - 1),
+            ClaimGate::Hold(_)
+        ));
+    }
+
+    #[test]
+    fn a_lowered_turn_limit_holds_until_the_count_falls_below_it() {
+        let settings = RoomSettings {
+            turns_per_agent_per_hour: 2,
+            ..RoomSettings::default()
+        };
+        let mut f = facts(1);
+        // Five starts, newest last, given in another order.
+        let starts = [50, 10, 40, 20, 30].map(|minutes| NOW - minutes * MINUTE);
+        f.member_turn_starts = starts.to_vec();
+        // The count falls to 1 when the start of 20 minutes ago is out.
+        assert_eq!(
+            gate(&f, &settings),
+            held(
+                HoldReason::TurnLimit,
+                Some(NOW - 20 * MINUTE + TURN_RATE_WINDOW)
+            )
+        );
+        // A start older than one hour does not count.
+        f.member_turn_starts = vec![NOW - 61 * MINUTE, NOW - 70 * MINUTE, NOW - MINUTE];
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+    }
+
+    #[test]
+    fn a_fourth_claim_waits_and_a_member_with_a_slot_does_not_wait_for_itself() {
+        let settings = RoomSettings::default();
+        let mut f = facts(1);
+        f.slots_taken = vec![id("a"), id("b")];
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        f.slots_taken.push(id("c"));
+        assert_eq!(gate(&f, &settings), held(HoldReason::RoomBusy, None));
+        // The member holds one of the 3 slots: 2 others.
+        f.slots_taken = vec![id("a"), id("impl"), id("c")];
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+    }
+
+    fn quiet_room() -> (Room, Vec<Member>) {
+        (room(3), vec![agent("impl"), agent("reviewer"), human()])
+    }
+
+    #[test]
+    fn the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending() {
+        let (room, members) = quiet_room();
+        assert!(is_quiet(&room, &members, &[], 0));
+        assert!(is_quiet(&room, &members, &[(id("impl"), 0)], 0));
+        // A pending delivery or an `in_turn` delivery.
+        assert!(!is_quiet(&room, &members, &[(id("impl"), 1)], 0));
+        assert!(!is_quiet(&room, &members, &[], 1));
+    }
+
+    #[test]
+    fn an_agent_that_works_makes_the_room_not_quiet() {
+        let (room, members) = quiet_room();
+        for state in [
+            MemberState::Starting,
+            MemberState::Running,
+            MemberState::Compacting,
+            MemberState::NeedsApproval,
+        ] {
+            let mut busy = members.clone();
+            busy[1].status = MemberStatus::new(state);
+            assert!(!is_quiet(&room, &busy, &[], 0), "{state:?}");
+        }
+        // A held, failed or stopped agent does not work.
+        for state in [MemberState::Held, MemberState::Error, MemberState::Stopped] {
+            let mut other = members.clone();
+            other[1].status = MemberStatus::new(state);
+            assert!(is_quiet(&room, &other, &[], 0), "{state:?}");
+        }
+        // A removed agent does not count, and the human does not count.
+        let mut removed = members.clone();
+        removed[1].status = MemberStatus::new(MemberState::Running);
+        removed[1].removed_at = Some(NOW);
+        removed[2].status = MemberStatus::new(MemberState::Running);
+        assert!(is_quiet(&room, &removed, &[], 0));
+    }
+
+    #[test]
+    fn a_paused_or_closed_room_is_not_quiet() {
+        let (mut room, members) = quiet_room();
+        room.state = RoomState::Paused;
+        room.pause_reason = Some(PauseReason::Human);
+        assert!(!is_quiet(&room, &members, &[], 0));
+        room.state = RoomState::Closed;
+        room.pause_reason = None;
+        assert!(!is_quiet(&room, &members, &[], 0));
     }
 }

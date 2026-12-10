@@ -190,6 +190,14 @@ impl Hub {
                     needs_human.saturating_sub(1),
                 )));
         }
+        // A route to the moderator turns its `in_turn` row into a `pending`
+        // row: that can free its turn slot (`docs/design-m2.md`, section 5.5).
+        if before
+            .iter()
+            .any(|delivery| delivery.state == DeliveryState::InTurn)
+        {
+            self.wake_slot_waiters(&room.id, &mut after);
+        }
         self.refresh_quiet(&room.id, &mut after).await;
         let receipt = PostReceipt {
             seq,

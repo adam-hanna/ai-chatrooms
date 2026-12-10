@@ -108,13 +108,15 @@ pub fn moderator_of(roster: &[Member]) -> Option<&Member> {
 }
 
 /// `true` when the depth cap applies to a message with this routing: after
-/// rules 3 and 4 (`docs/design-m2.md`, section 5.3). A message of rule 2 or
-/// rule 5 starts no turn, so the cap does not hold it.
+/// rules 3 and 4, and only with a delivery (`docs/design-m2.md`, section
+/// 5.3). A message of rule 2 or rule 5, and a message of rule 3 to the human
+/// only, starts no turn, so the cap does not hold it.
 pub fn cap_applies(routing: &Routing) -> bool {
-    matches!(
-        routing.routing_state,
-        RoutingState::Addressed | RoutingState::NeedsRouting
-    )
+    !routing.recipients.is_empty()
+        && matches!(
+            routing.routing_state,
+            RoutingState::Addressed | RoutingState::NeedsRouting
+        )
 }
 
 /// The rules 2 to 5 for a sender and the resolved members of its `to`.
@@ -582,13 +584,19 @@ mod tests {
     #[test]
     fn the_cap_applies_after_rules_3_and_4_only() {
         let routing = |state| Routing {
-            recipients: Vec::new(),
+            recipients: vec![id("reviewer")],
             routing_state: state,
         };
         assert!(cap_applies(&routing(RoutingState::Addressed)));
         assert!(cap_applies(&routing(RoutingState::NeedsRouting)));
         assert!(!cap_applies(&routing(RoutingState::StoredOnly)));
         assert!(!cap_applies(&routing(RoutingState::NeedsHuman)));
+        // Rule 3 to the human only: no delivery, so no cap.
+        let to_human = Routing {
+            recipients: Vec::new(),
+            routing_state: RoutingState::Addressed,
+        };
+        assert!(!cap_applies(&to_human));
     }
 
     // ----- Continue: the routing again -----

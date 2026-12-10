@@ -38,8 +38,8 @@ use ai_chatrooms::hub::{HubCommand, HubError, HubHandle, PostOrigin, TurnBatch, 
 use ai_chatrooms::model::{
     ActivityEvent, ActivityKind, Delivery, DeliveryState, Effort, MemberErrorKind, MemberId,
     MemberKind, MemberState, MemberStatus, MessageDraft, MessageKind, NewAgent, NewRoom,
-    PermissionId, PermissionPreset, ProviderId, Room, RoomId, Route, SessionId, SessionOrigin,
-    TurnEventKind, TurnId, TurnState, TurnTrigger,
+    PermissionId, PermissionPreset, ProviderId, Room, RoomId, RoomSettings, Route, SessionId,
+    SessionOrigin, TurnEventKind, TurnId, TurnState, TurnTrigger,
 };
 use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
 use ai_chatrooms::state::{Core, CoreParts};
@@ -904,7 +904,12 @@ impl Harness {
                 })
                 .collect(),
             base_branch: None,
-            settings: Default::default(),
+            // Some tests post the same body two times on purpose. The
+            // duplicate check (PRD 7.5, #220) has its own tests.
+            settings: RoomSettings {
+                duplicate_window_secs: 0,
+                ..RoomSettings::default()
+            },
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let ids = snapshot
