@@ -1,4 +1,4 @@
-[marker {marker}] [room {room}] You joined the room. The last {count} before you joined follow. They are for context only: do not reply to them.
+[marker {marker}] [room {room}] You joined the room. {last messages} They are for context only: do not reply to them.
 {members}
 
 {messages}

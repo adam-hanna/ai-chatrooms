@@ -801,7 +801,7 @@ pub struct RosterEntry { /* M1 fields */ pub is_moderator: bool }
 The exact text. Each quoted value follows the escape rule of PRD 7.4.
 
 ```
-[marker M] [room "billing"] 3 new messages for you ("lead"), 1 needs routing.
+[marker M] [room "billing"] 3 new messages for you ("lead"), 2 need routing.
 [members] "lead" ("lead") (the moderator), "impl" ("implementer"), "human" (the human).
 [brief] The room brief changed. The new brief is between the lines <<<M brief>>> and <<<M end brief>>>. It replaces the brief of your instructions.
 
@@ -824,9 +824,9 @@ The exact text. Each quoted value follows the escape rule of PRD 7.4.
 Reply with the send tool. If no reply is needed, end your turn without sending.
 ```
 
-- The first line names the count of `needs routing` messages only when it is not 0.
+- The first line names the count of `needs routing` messages only when it is not 0: `, 1 needs routing.` for one message, `, 2 need routing.` for more.
 - The roster line lists each active member with ` (the moderator)` after the moderator's role. The card uses the same label in `{roster with roles}`.
-- The brief block comes after the roster line and the lost-output note. The marker growth rule of design 4.2 also covers the brief text. A message header can have, in this order: the kind, `reply to #N`, `needs routing` (with `, second time`), `routed to you by "name"` (with the quoted note in parentheses).
+- The brief block comes after the roster line and the lost-output note. The brief text is copied between its two lines with no change, as a body is. An empty brief gives an empty line between them. The marker growth rule of design 4.2 also covers the brief text, the name of the router and the note. A message header can have, in this order: the kind, `reply to #N`, `needs routing` (with `, second time`), `routed to you by "name"` (with the quoted note in parentheses). The name is the name of the member that decided the route, also `"human"` with no label.
 - The strict reference parser of the tests (design 4.2) learns the new forms from this text only.
 
 ### 7.3 The protocol card
@@ -865,8 +865,8 @@ pub fn render_first_turn(catch_up: &CatchUpInput, marker: &TurnMarker) -> String
 ```
 
 - `render_first_turn` gives `first_turn.txt` for `CatchUpKind::None` (the wave 0 stub does this for each kind).
-- The catch-up takes the newest messages first until the bodies hold `MAX_TURN_INPUT_BYTES`, then shows them in `seq` order. The first line names the true count.
-- `CatchUp::None`: `first_turn.txt` as in M1. `CatchUp::ModeratorSummary`: `first_turn.txt` and the line `The moderator sends you a summary of the room as your next message.`
+- The catch-up takes the newest messages first until the bodies hold `MAX_TURN_INPUT_BYTES` (always the newest one), then shows them in `seq` order. The first line names the true count: `The last 2 messages before you joined follow.`, and for one message `The last message before you joined follows.` With no message before the join, the first turn is `first_turn.txt`. The marker growth rule of design 4.2 covers the names, the roles and the bodies of the catch-up.
+- `CatchUp::None`: `first_turn.txt` as in M1. `CatchUp::ModeratorSummary`: `first_turn.txt`, a line break and the line `The moderator sends you a summary of the room as your next message.`
 - `templates/summary_request.txt`, the body of the `system` message to the moderator (section 5.7): `"{name}" joined the room. Write a short summary of the room for "{name}": the goal, the current tasks, the decisions, the open questions and the relevant commits. Send it with send(to: ["{name}"]).`
 - A `system` message has the human member as `from` (decision 8, section 15). Its header is `<<<M #50 from "human" (the human), system>>>`. The card says nothing new: the human asked for it.
 
@@ -1161,6 +1161,15 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - The merge with #219: the claim of the moderator runs `close_decided` before the gate, so that the pending count of the gate leaves the decided `needs_routing` deliveries out. A moderator whose only delivery is decided thus gets `Nothing`, also with the budget used, and the room does not pause. When the claim then takes nothing, the hub reads the quiet flag again.
 - `cap_applies` needs a delivery: a message to the human only is not capped (section 5.3).
 - Review of PR #240 (P1-1): each step that can free a turn slot wakes every waiter of the room, not only the first (section 5.5). A woken waiter that does not take the slot (another hold, nothing to claim) no longer leaves the next waiter held with a free slot, and a member that passes the gate leaves the queue. `Decide` wakes the waiters when a route frees the slot of the moderator.
+
+**Adjustments of the turn input issue (#222).** The turn input found these gaps and closed them in the code and in sections 7.2 and 7.4:
+
+- The example of section 7.2 has two messages that need routing, so its first line says `2 need routing`. The plural form is `need`.
+- The brief text is framed by the marker as a body is, with no change. The marker also grows past the brief, the name of the router and the note.
+- The catch-up names one message as `The last message before you joined follows.` With no message before the join, the first turn is `first_turn.txt`. `ModeratorSummary` puts its line after a line break.
+- The roster line lists the active members in the order of the store (the join order), so a late joiner comes after the human.
+- `finish_revs` never moves `seen` back: it writes the higher revision of each part. The hub keeps the revisions of an input only when the batch carries an update.
+- The rule of section 7.3 is also in the card of PRD 8.3, so that the template and the PRD stay equal (a test compares them).
 
 ## 14. PRD changes proposed
 
