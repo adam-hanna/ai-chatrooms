@@ -210,7 +210,9 @@ export function holdText(hold: Hold | null, turnLimit: number, now: Date = new D
         ? `Held: ${turnLimit} turns in an hour`
         : `Held until ${until}: ${turnLimit} turns in an hour`;
     case "rate_limited":
-      return until === null ? "Rate limited" : `Rate limited until ${until}`;
+      // `until` is the time of the next try (the later of the reset and the
+      // backoff, docs/design-m2.md 6.2), not the reset itself.
+      return until === null ? "Rate limited" : `Rate limited, next try at ${until}`;
     default:
       return notInBindings(hold.reason, STATE_LABELS.held);
   }

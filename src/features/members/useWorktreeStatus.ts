@@ -29,6 +29,8 @@ type Reads = {
  * (`worktreePath`), also a removed one:
  *
  * - when the member shows in the panel (also after a new mount),
+ * - when a start of the member ends: the member leaves `starting` (the
+ *   start runs `ensure`, which can make the worktree again),
  * - when a turn of the member ends: the member leaves `running`,
  * - when `refresh` asks for it (for example after Delete worktree).
  *
@@ -74,7 +76,8 @@ export function useWorktreeStatus(
       }
       now.set(member.id, member.state);
       const old = before.get(member.id);
-      if (old === undefined || (old === "running" && member.state !== "running")) {
+      const ended = (old === "running" || old === "starting") && member.state !== old;
+      if (old === undefined || ended) {
         request(member.id);
       }
     }

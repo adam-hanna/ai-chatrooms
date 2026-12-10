@@ -20,11 +20,14 @@ afterEach(() => {
   cleanup();
 });
 
-function renderSettings(onSave = vi.fn((_patch: RoomPatch) => Promise.resolve())) {
+function renderSettings(
+  onSave = vi.fn((_patch: RoomPatch) => Promise.resolve()),
+  settings: Settings = DEFAULT_ROOM_SETTINGS,
+) {
   const onClose = vi.fn();
   render(
     <RoomSettings
-      room={summary({ brief: "Fix the parser.", settings: DEFAULT_ROOM_SETTINGS })}
+      room={summary({ brief: "Fix the parser.", settings })}
       onSave={onSave}
       onClose={onClose}
     />,
@@ -103,6 +106,27 @@ describe("the form", () => {
     ).toBeTruthy();
     expect(field(label(key)).getAttribute("aria-invalid")).toBe("true");
     expect(document.activeElement).toBe(field(label(key)));
+  });
+
+  test("a typo in a set turn budget is refused, not read as no budget (review of PR #259)", async () => {
+    const { onSave } = renderSettings(undefined, { ...DEFAULT_ROOM_SETTINGS, turnBudget: 500 });
+    fireEvent.change(field(label("turnBudget")), { target: { value: "5oo" } });
+    expect(field(label("turnBudget")).value).toBe("5oo");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave).not.toHaveBeenCalled();
+    const range = SETTINGS_LIMITS.turnBudget;
+    expect(
+      screen.getByText(`Enter a whole number from ${range.min} to ${range.max}.`),
+    ).toBeTruthy();
+  });
+
+  test("clearing a set turn budget sends no budget", async () => {
+    const { onSave } = renderSettings(undefined, { ...DEFAULT_ROOM_SETTINGS, turnBudget: 500 });
+    fireEvent.change(field(label("turnBudget")), { target: { value: "" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave.mock.calls).toEqual([
+      [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, turnBudget: null } }],
+    ]);
   });
 
   test("an empty turn budget is off; another empty field is refused", async () => {

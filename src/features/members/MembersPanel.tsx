@@ -79,6 +79,9 @@ export function MembersPanel(props: {
   const addButton = useRef<HTMLButtonElement>(null);
   const templateButton = useRef<HTMLButtonElement>(null);
   const roomClosed = room.state === "closed";
+  // A removed card loses the focus of its Remove: move it to the heading.
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useCallback(() => heading.current?.focus(), []);
   // A closed room takes no new agent (`add_member` needs `running` or `paused`).
   const showAdd = open === "add" && !roomClosed;
 
@@ -99,7 +102,9 @@ export function MembersPanel(props: {
   return (
     <div className="members-panel">
       <section aria-labelledby={headingId}>
-        <h2 id={headingId}>Room members</h2>
+        <h2 id={headingId} ref={heading} tabIndex={-1}>
+          Room members
+        </h2>
         <div className="members-panel-actions">
           {!roomClosed && (
             <button
@@ -174,6 +179,7 @@ export function MembersPanel(props: {
                   onRemove={props.onRemove}
                   onDeleteWorktree={props.onDeleteWorktree}
                   onWorktreeChanged={refresh}
+                  onFocusLost={focusHeading}
                 />
               </li>
             ))}
@@ -228,6 +234,7 @@ function MemberRow(props: {
   onRemove: (memberId: string) => Promise<void>;
   onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
   onWorktreeChanged: (memberId: string) => void;
+  onFocusLost: () => void;
 }): JSX.Element {
   const { member } = props;
   if (isRemoved(member)) {
@@ -256,6 +263,7 @@ function MemberRow(props: {
           onRemove={member.kind === "agent" ? props.onRemove : undefined}
           onDeleteWorktree={props.onDeleteWorktree}
           onWorktreeChanged={props.onWorktreeChanged}
+          onFocusLost={props.onFocusLost}
         />
       );
     case "you":

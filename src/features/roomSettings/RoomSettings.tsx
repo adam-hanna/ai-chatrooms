@@ -114,10 +114,12 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
                 <label htmlFor={fieldId}>{field.label}</label>
                 <input
                   id={fieldId}
-                  type="number"
+                  // Text, not a number field: a number field gives an empty
+                  // value for a typo ("5oo"), and an empty turn budget means
+                  // "off". `checkSettings` refuses the text (review of PR #259).
+                  type="text"
                   inputMode="numeric"
-                  min={range.min}
-                  max={range.max}
+                  autoComplete="off"
                   value={settings[field.key]}
                   aria-invalid={fieldError !== undefined}
                   aria-describedby={`${fieldId}-hint${fieldError !== undefined ? ` ${fieldId}-error` : ""}`}

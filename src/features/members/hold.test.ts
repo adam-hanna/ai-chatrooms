@@ -14,7 +14,7 @@ const WITH_UNTIL = {
   room_paused: "Held: room paused",
   room_busy: "Waiting for a turn slot",
   turn_limit: "Held until 14:05: 30 turns in an hour",
-  rate_limited: "Rate limited until 14:05",
+  rate_limited: "Rate limited, next try at 14:05",
 } satisfies Record<HoldReason, string>;
 
 const WITHOUT_UNTIL = {
@@ -45,7 +45,7 @@ describe("holdText", () => {
 
   test("a time on another day also gives the date", () => {
     expect(holdText({ reason: "rate_limited", until: NEXT_DAY }, 30, NOW)).toBe(
-      "Rate limited until Dec 11, 09:00",
+      "Rate limited, next try at Dec 11, 09:00",
     );
   });
 

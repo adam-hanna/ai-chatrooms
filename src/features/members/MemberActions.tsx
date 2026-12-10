@@ -7,6 +7,7 @@ import {
   type RefObject,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -154,17 +155,52 @@ async function attempt(run: () => Promise<void>): Promise<string | null> {
   }
 }
 
-/** Remove, with a confirmation (PRD F2, docs/design-m2.md 5.7). */
+/** How long Remove stays busy after a reply, when the removed member value does not come. */
+export const REMOVE_WAIT_MS = 15_000;
+
+/**
+ * Remove, with a confirmation (PRD F2, docs/design-m2.md 5.7). After a reply
+ * with no error, the question stays busy until the card goes away (the core
+ * sends the removed member), at most `REMOVE_WAIT_MS`. When the card goes
+ * away with the focus in this control, `onFocusLost` moves the focus.
+ */
 export function RemoveControl(props: {
   member: MemberView;
   onRemove: (memberId: string) => Promise<void>;
+  onFocusLost: () => void;
 }): JSX.Element {
   const { member } = props;
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const root = useRef<HTMLDivElement>(null);
   const id = useId();
+  const focusLost = useRef(props.onFocusLost);
+  focusLost.current = props.onFocusLost;
+
+  // A layout effect cleans up before React removes the elements, so the
+  // check can see the focus.
+  useLayoutEffect(() => {
+    const element = root.current;
+    return () => {
+      if (element?.contains(document.activeElement) === true) {
+        focusLost.current();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!done) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDone(false);
+      setStep("idle");
+    }, REMOVE_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [done]);
 
   const refocus = useBackFocus(step === "idle", trigger);
 
@@ -182,11 +218,13 @@ export function RemoveControl(props: {
       setFailure(error);
       refocus();
       setStep("idle");
+    } else {
+      setDone(true);
     }
   }
 
   return (
-    <div className="member-action">
+    <div className="member-action" ref={root}>
       {step === "idle" ? (
         <button
           type="button"
@@ -210,7 +248,7 @@ export function RemoveControl(props: {
             </>
           }
           confirmLabel="Remove"
-          busy={busy}
+          busy={busy || done}
           onConfirm={() => void remove()}
           onCancel={cancel}
         />

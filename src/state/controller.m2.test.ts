@@ -373,7 +373,23 @@ describe("the room calls", () => {
     expect(core.calls("saveTemplate")).toEqual([["Loop", spec, false]]);
     core.resolve("saveTemplate", { id: "t", name: "Loop", agentCount: 0, brief: "" });
     await saved;
-    expect(core.answered.listTemplates).toHaveLength(1);
+    // One read at start, one after the save.
+    expect(core.answered.listTemplates).toHaveLength(2);
+  });
+
+  test("start reads the templates, so the members panel has their names before the wizard opens", async () => {
+    const template = { id: "t-1", name: "Loop", agentCount: 2, brief: "" };
+    const core = new FakeCore();
+    core.manual("listTemplates");
+    const controller = createCoreController(core.api, {});
+    controller.start();
+    core.listen();
+    await flush();
+    expect(core.calls("listTemplates")).toEqual([[]]);
+    core.resolve("listTemplates", [template]);
+    await flush();
+    expect(controller.getState().view).not.toBe("wizard");
+    expect(controller.getState().templates).toEqual([template]);
   });
 
   test("a refused action rejects with the CoreError of the core", async () => {

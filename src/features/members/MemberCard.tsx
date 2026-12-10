@@ -63,6 +63,8 @@ export type MemberCardProps = {
   onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
   /** Asks for a new read of the worktree status. */
   onWorktreeChanged: (memberId: string) => void;
+  /** Moves the focus when the card goes away with the focus in Remove. */
+  onFocusLost: () => void;
 };
 
 /**
@@ -179,10 +181,22 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
           card={card}
         />
       )}
+      {member.state === "held" && member.hold?.reason === "rate_limited" && (
+        <HoldRetry
+          // A new hold starts a new part.
+          key={member.hold.until ?? "none"}
+          member={member}
+          onRetry={props.onRetry}
+        />
+      )}
       {(props.onRemove !== undefined || deletable) && (
         <div className="member-actions">
           {props.onRemove !== undefined && (
-            <RemoveControl member={member} onRemove={props.onRemove} />
+            <RemoveControl
+              member={member}
+              onRemove={props.onRemove}
+              onFocusLost={props.onFocusLost}
+            />
           )}
           {deletable && (
             <DeleteWorktreeControl
@@ -322,6 +336,84 @@ function MemberErrorPart(props: {
       {/* `aria-disabled` and not `disabled`: a disabled button loses the
           keyboard focus. The click does nothing while Retry is busy. The
           name holds the agent name, because each card can have a Retry. */}
+      <button
+        type="button"
+        className="member-retry"
+        aria-label={`${busy ? "Retrying…" : "Retry"} ${member.name}`}
+        aria-disabled={busy}
+        aria-describedby={`${id}-hint`}
+        onClick={() => void retry()}
+      >
+        {busy ? "Retrying…" : "Retry"}
+      </button>
+      {failure !== null && (
+        <p className="field-error" role="alert">
+          Retry failed:{" "}
+          <span className="members-untrusted" dir="auto">
+            {failure}
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Retry for a rate-limited hold (#211; docs/design-m2.md, 6.2 and 11.4). The
+ * member tries again by itself at the time of its hold. A `Retry` of the user
+ * claims at once. The button is busy from the click until the call settles,
+ * and after a reply with no error until a new value of the member comes, at
+ * most `RETRY_WAIT_MS` (as Retry of `MemberErrorPart`).
+ */
+function HoldRetry(props: {
+  member: MemberView;
+  onRetry: (memberId: string) => Promise<boolean>;
+}): JSX.Element {
+  const { member, onRetry } = props;
+  const id = useId();
+  const running = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const latest = useRef(member);
+  useLayoutEffect(() => {
+    latest.current = member;
+  }, [member]);
+  const waiting = waitingOn !== null && waitingOn === member;
+  const busy = pending || waiting;
+
+  useEffect(() => {
+    if (!waiting || pending) {
+      return;
+    }
+    const timer = setTimeout(() => setWaitingOn(null), RETRY_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting, pending]);
+
+  async function retry(): Promise<void> {
+    if (running.current || busy) {
+      return;
+    }
+    running.current = true;
+    setPending(true);
+    setWaitingOn(null);
+    setFailure(null);
+    try {
+      const came = await onRetry(member.id);
+      setWaitingOn(came ? null : latest.current);
+    } catch (reason: unknown) {
+      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
+    } finally {
+      running.current = false;
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="member-hold-retry">
+      <p className="hint" id={`${id}-hint`}>
+        The agent tries again by itself at that time. Click Retry to try now.
+      </p>
       <button
         type="button"
         className="member-retry"

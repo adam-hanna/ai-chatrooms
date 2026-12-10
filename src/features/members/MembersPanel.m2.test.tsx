@@ -7,7 +7,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { NewMember } from "../../bindings/NewMember";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { CoreError } from "../../core/errors";
-import { HUMAN, member, provider, summary } from "../../state/testing";
+import { deferred, HUMAN, member, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { MembersPanel } from "./MembersPanel";
 import { type PanelProps, ROOM_PROPS } from "./testing";
@@ -91,7 +91,41 @@ describe("the card", () => {
         member("impl", { state: "held", hold: { reason: "rate_limited", until: until.getTime() } }),
       ],
     });
-    expect(within(card("impl")).getByText(/Rate limited until 14:05/)).toBeTruthy();
+    expect(within(card("impl")).getByText(/Rate limited, next try at 14:05/)).toBeTruthy();
+  });
+});
+
+describe("Retry of a rate-limited hold (#211)", () => {
+  test("shows Retry, and Retry calls onRetry with the member ID", async () => {
+    const onRetry = vi.fn(() => Promise.resolve());
+    renderPanel({
+      members: [member("impl", { state: "held", hold: { reason: "rate_limited", until: null } })],
+      onRetry,
+    });
+    const button = within(card("impl")).getByRole("button", { name: "Retry impl" });
+    await settle(() => fireEvent.click(button));
+    expect(onRetry.mock.calls).toEqual([["impl"]]);
+  });
+
+  test("a refused Retry shows the message of the core", async () => {
+    renderPanel({
+      members: [member("impl", { state: "held", hold: { reason: "rate_limited", until: null } })],
+      onRetry: () => Promise.reject(new CoreError("invalid", "not held")),
+    });
+    await settle(() =>
+      fireEvent.click(within(card("impl")).getByRole("button", { name: "Retry impl" })),
+    );
+    expect(within(card("impl")).getByRole("alert").textContent).toContain("not held");
+  });
+
+  test("another hold has no Retry", () => {
+    renderPanel({
+      members: [
+        member("impl", { state: "held", hold: { reason: "turn_limit", until: 1 } }),
+        member("rev", { state: "held", hold: { reason: "room_busy", until: null } }),
+      ],
+    });
+    expect(screen.queryByRole("button", { name: /^Retry/ })).toBeNull();
   });
 });
 
@@ -157,6 +191,43 @@ describe("the worktree status", () => {
     expect(worktreeStatus).toHaveBeenCalledTimes(2);
   });
 
+  test("is read again when a start ends (the start can make the worktree again)", async () => {
+    vi.useFakeTimers();
+    let exists = false;
+    const worktreeStatus = vi.fn((id: string) =>
+      Promise.resolve(status(id, { exists, dirty: exists ? false : null })),
+    );
+    const view = renderPanel({
+      members: [withWorktree("impl", { state: "starting" })],
+      worktreeStatus,
+    });
+    await settle();
+    expect(within(card("impl")).getByText("Not on disk")).toBeTruthy();
+    exists = true;
+    view.update({ members: [withWorktree("impl", { state: "idle" })] });
+    await settle(() => vi.advanceTimersByTime(WORKTREE_READ_INTERVAL_MS));
+    expect(worktreeStatus).toHaveBeenCalledTimes(2);
+    expect(within(card("impl")).queryByText("Not on disk")).toBeNull();
+  });
+
+  test("a read that runs longer than 10 s is not overlapped; the next read follows it", async () => {
+    vi.useFakeTimers();
+    const first = deferred<WorktreeStatus>();
+    const worktreeStatus = vi
+      .fn((id: string) => Promise.resolve(status(id)))
+      .mockImplementationOnce(() => first.promise);
+    const view = renderPanel({
+      members: [withWorktree("impl", { state: "running" })],
+      worktreeStatus,
+    });
+    await settle(() => vi.advanceTimersByTime(WORKTREE_READ_INTERVAL_MS + 1000));
+    view.update({ members: [withWorktree("impl", { state: "idle" })] });
+    await settle(() => vi.advanceTimersByTime(WORKTREE_READ_INTERVAL_MS));
+    expect(worktreeStatus).toHaveBeenCalledTimes(1);
+    await settle(() => first.resolve(status("impl", { ahead: 1 })));
+    expect(worktreeStatus).toHaveBeenCalledTimes(2);
+  });
+
   test("each member has its own 10 s", async () => {
     const worktreeStatus = vi.fn((id: string) => Promise.resolve(status(id)));
     const view = renderPanel({
@@ -183,6 +254,23 @@ describe("Remove", () => {
     expect(document.activeElement).toBe(within(confirm).getByRole("button", { name: "Remove" }));
     await settle(() => fireEvent.click(within(confirm).getByRole("button", { name: "Remove" })));
     expect(onRemove.mock.calls).toEqual([["impl"]]);
+  });
+
+  test("stays busy after the reply, and the focus goes to the heading when the card goes away", async () => {
+    const onRemove = vi.fn(() => Promise.resolve());
+    const view = renderPanel({ onRemove });
+    fireEvent.click(within(card("impl")).getByRole("button", { name: "Remove impl" }));
+    const confirm = within(screen.getByRole("group", { name: "Remove impl" }));
+    await settle(() => fireEvent.click(confirm.getByRole("button", { name: "Remove" })));
+    const busy = confirm.getByRole("button", { name: "Working…" });
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(busy);
+    expect(onRemove).toHaveBeenCalledTimes(1);
+    busy.focus();
+    await settle(() =>
+      view.update({ members: [HUMAN, member("impl", { removed: true, state: "stopped" })] }),
+    );
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Room members" }));
   });
 
   test("Cancel calls nothing and gives the focus back to Remove", async () => {
@@ -416,6 +504,22 @@ describe("Add agent", () => {
     await settle(() => fireEvent.click(form.getByRole("button", { name: "Cancel" })));
     expect(screen.queryByRole("region", { name: "Add agent" })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add agent" }));
+  });
+
+  test("a room with 12 active agents blocks the add", async () => {
+    const onAddAgent = vi.fn(() => Promise.resolve());
+    const agents = Array.from({ length: 12 }, (_, index) => member(`a${index}`));
+    const { form } = await openAdd({ members: [HUMAN, ...agents], onAddAgent });
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "tester" } });
+    await settle(() => fireEvent.click(form.getByRole("button", { name: "Add agent" })));
+    expect(onAddAgent).not.toHaveBeenCalled();
+    expect(form.getByText(/A room has at most 12 agents/)).toBeTruthy();
+  });
+
+  test("an open form closes when the room closes", async () => {
+    const { update } = await openAdd();
+    update({ room: summary({ state: "closed" }) });
+    expect(screen.queryByRole("region", { name: "Add agent" })).toBeNull();
   });
 
   test("a closed room has no Add agent", () => {

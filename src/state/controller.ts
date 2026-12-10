@@ -792,6 +792,9 @@ export function createCoreController(
         );
         void readPart("providers");
         void readPart("rooms");
+        // The members panel needs the template names (Save as template asks
+        // before it replaces one), also before the wizard opens.
+        void readTemplates();
       },
       (reason: unknown) => {
         if (!stopped) {
