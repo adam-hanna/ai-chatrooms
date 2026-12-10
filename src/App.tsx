@@ -4,7 +4,7 @@ import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
 import { Sidebar } from "./features/sidebar/Sidebar";
-import { Wizard } from "./features/wizard/Wizard";
+import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
 import { useCore } from "./state/useCore";
 import "./App.css";
@@ -32,10 +32,10 @@ export function App(props: { api?: CoreApi }): JSX.Element {
   const showSidebar = state.core.state === "ready" && state.roomsLoaded;
   // The first screen of the wizard: the room form, or the template list of
   // the Templates button (docs/design-m2.md, 11.5). A UI choice of the shell.
-  const [wizardStart, setWizardStart] = useState<WizardStart>({ initialView: "room" });
+  const [wizardStart, setWizardStart] = useState<WizardStart>("room");
   const openWizard = useCallback(
-    (initialView: WizardStart["initialView"]) => {
-      setWizardStart({ initialView });
+    (initialView: WizardStart) => {
+      setWizardStart(initialView);
       actions.openWizard();
     },
     [actions],
@@ -101,9 +101,8 @@ export function App(props: { api?: CoreApi }): JSX.Element {
           />
           <Wizard
             // A new first screen starts the wizard again.
-            key={wizardStart.initialView}
-            // A spread, so that a Wizard with no such prop still builds.
-            {...wizardStart}
+            key={wizardStart}
+            initialView={wizardStart}
             providers={state.providers}
             templates={state.templates}
             api={actions.wizardApi}
@@ -156,8 +155,8 @@ export function App(props: { api?: CoreApi }): JSX.Element {
   }
 }
 
-/** The optional prop of `Wizard` that chooses its first screen (docs/design-m2.md, 11.5). */
-type WizardStart = { initialView: "room" | "templates" };
+/** The first screen of the wizard (`initialView`, docs/design-m2.md 11.5). */
+type WizardStart = NonNullable<WizardProps["initialView"]>;
 
 /** The calls of the room `roomId` (docs/design-m2.md, 11.5). */
 function roomCalls(actions: CoreActions, roomId: string): RoomCalls {

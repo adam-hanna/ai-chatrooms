@@ -480,5 +480,40 @@ describe("the room controls", () => {
     rerender(<RoomView {...props} summary={summary({ state: "closed" })} />);
     expect(screen.queryByRole("region", { name: "Room settings" })).toBeNull();
     expect(buttons()).toEqual(["Reopen"]);
+    // Reopen does not bring the settings back.
+    rerender(<RoomView {...props} summary={summary({ state: "running" })} />);
+    expect(screen.queryByRole("region", { name: "Room settings" })).toBeNull();
+    expect(
+      within(controls())
+        .getByRole("button", { name: "Room settings" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  test("a room that the core closes drops the Close question; Reopen does not bring it back", () => {
+    const props: RoomViewProps = {
+      summary: summary(),
+      room: cache(),
+      providers: [],
+      messagesError: null,
+      providersError: null,
+      roomError: null,
+      onLoadOlder: () => Promise.resolve(),
+      onSend: () => Promise.resolve(),
+      onRetry: () => Promise.resolve(),
+      onReload: () => Promise.resolve(),
+      calls: fakeRoomCalls(),
+    };
+    const { rerender } = render(<RoomView {...props} />);
+    fireEvent.click(within(controls()).getByRole("button", { name: "Close" }));
+    expect(within(roomHeader()).getByRole("region", { name: "Close the room" })).toBeTruthy();
+    // An accepted close proposal closes the room with no click here.
+    rerender(<RoomView {...props} summary={summary({ state: "closed" })} />);
+    rerender(<RoomView {...props} summary={summary({ state: "running" })} />);
+    expect(within(roomHeader()).queryByRole("region", { name: "Close the room" })).toBeNull();
+    expect(within(controls()).getByRole("button", { name: "Close" })).toHaveProperty(
+      "disabled",
+      false,
+    );
   });
 });

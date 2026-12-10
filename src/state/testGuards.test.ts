@@ -612,7 +612,7 @@ describe("the texts of the core in the app (issue #147)", () => {
       "/src/App.tsx",
       "/src/features/room/RoomView.tsx",
       "/src/features/room/RoomControls.tsx",
-      "/src/features/setup/providerText.ts",
+      "/src/features/agentForm/providerText.ts",
       "/src/features/members/MemberCard.tsx",
       "/src/features/members/memberText.ts",
     ]) {

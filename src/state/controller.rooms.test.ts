@@ -11,10 +11,11 @@ import { expect, test } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
-import { createCoreController } from "./controller";
+import { type CoreApi, createCoreController } from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
 import {
   appended,
@@ -665,6 +666,273 @@ test.each(GROUPS)(
       } catch (error) {
         throw new Error(`seed ${seed}: ${String(error)}`);
       }
+    }
+  },
+  30_000,
+);
+
+// ---- Switches of the room, room events and mark_room_read (M2, PR #252) ----
+//
+// A second random test, from the review of PR #252. Three rooms. Each step is
+// a message or a room event in a random room, a switch of the room, a
+// resync, the wizard, or the answer of a random waiting call. 5% of the
+// events are lost, with a later `core://resync`. The model of the hub runs
+// `mark_room_read`: it moves `readSeq` and sends `room://changed`. After each
+// step: `lastSeq` and `readSeq` never go back, the cache holds only the
+// active room, and its events are in `id` order with no duplicate. Each
+// `mark_room_read` is for the room that shows, with a `seq` that its cache
+// holds. At the end: the cache equals the truth of the active room (messages
+// and events), each summary equals the truth, and the active room is read.
+
+type SwitchRoom = { summary: RoomSummary; messages: MessageView[]; events: RoomEventView[] };
+type SwitchTruth = Record<string, SwitchRoom>;
+type SwitchCall = {
+  name:
+    | "listProviders"
+    | "listRooms"
+    | "getRoom"
+    | "readMessages"
+    | "readRoomEvents"
+    | "markRoomRead";
+  args: unknown[];
+  truth: SwitchTruth;
+  resolve: (value: unknown) => void;
+};
+const SWITCH_IDS = ["r1", "r2", "r3"];
+
+async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[]> {
+  const next = random(seed);
+  const pick = <T>(list: T[]): T => defined(list[Math.floor(next() * list.length)], "item");
+  let eventId = 0;
+  const truth: SwitchTruth = {};
+  SWITCH_IDS.forEach((id, index) => {
+    const list = Array.from({ length: 2 + index }, (_, i) => message(i + 1, { roomId: id }));
+    truth[id] = {
+      summary: summary({ id, name: id, createdAt: index + 1, lastSeq: list.length }),
+      messages: list,
+      events: [],
+    };
+  });
+  const room = (t: SwitchTruth, id: string) => defined(t[id], `room ${id}`);
+  const waiting: SwitchCall[] = [];
+  const problems: string[] = [];
+  /** The listener of the controller (a holder: the callbacks set it). */
+  const core: { handler: ((event: CoreEvent) => void) | null } = { handler: null };
+  let lostPending = false;
+
+  function ask(name: SwitchCall["name"], ...args: unknown[]): Promise<never> {
+    return new Promise((resolve) => {
+      waiting.push({ name, args, truth: structuredClone(truth), resolve: resolve as never });
+    });
+  }
+  const unused = () => Promise.reject(new Error("not used in this test"));
+  const api: CoreApi = {
+    appInfo: () => Promise.resolve(INFO),
+    listProviders: () => ask("listProviders"),
+    listRooms: () => ask("listRooms"),
+    createRoom: unused,
+    getRoom: (id) => ask("getRoom", id),
+    readMessages: (id, after, limit) => ask("readMessages", id, after, limit),
+    postMessage: unused,
+    retryMember: unused,
+    onCoreEvent: (h) => {
+      core.handler = h;
+      return Promise.resolve(() => undefined);
+    },
+    readRoomEvents: (id, after, limit) => ask("readRoomEvents", id, after, limit),
+    markRoomRead: (id, seq) => {
+      const state = controller.getState();
+      if (
+        state.activeRoomId !== id ||
+        state.view !== "room" ||
+        (state.room?.messages.at(-1)?.seq ?? 0) < seq
+      ) {
+        problems.push(`markRoomRead(${id}, ${seq}) for a room that does not show it`);
+      }
+      return ask("markRoomRead", id, seq);
+    },
+    setRoomState: unused,
+    updateRoom: unused,
+    addMember: unused,
+    removeMember: unused,
+    decideMessage: unused,
+    continueMessage: unused,
+    answerClose: unused,
+    listTemplates: () => Promise.resolve([]),
+    getTemplate: unused,
+    saveTemplate: unused,
+    deleteTemplate: unused,
+    roomTemplate: unused,
+    inspectRepo: unused,
+    worktreeStatus: unused,
+    deleteWorktree: unused,
+    listModels: unused,
+  };
+
+  /** The core sends an event, or loses it (with a resync later) when `lossy`. */
+  function send(event: CoreEvent, lossy: boolean): void {
+    if (lossy && next() < 0.05) {
+      lostPending = true;
+      return;
+    }
+    core.handler?.(event);
+  }
+
+  function answer(index: number, lossy: boolean): void {
+    const [call] = waiting.splice(index, 1);
+    if (call === undefined) return;
+    const t = answerAtCall ? call.truth : truth;
+    switch (call.name) {
+      case "listProviders":
+        call.resolve([provider("a")]);
+        return;
+      case "listRooms":
+        call.resolve(SWITCH_IDS.map((id) => room(t, id).summary));
+        return;
+      case "getRoom": {
+        const id = call.args[0] as string;
+        call.resolve({ room: room(t, id).summary, members: [{ ...HUMAN, roomId: id }] });
+        return;
+      }
+      case "readMessages": {
+        const [id, after, limit] = call.args as [string, number | null, number | null];
+        const all = room(t, id).messages;
+        call.resolve(
+          after === null
+            ? all.slice(-(limit ?? 200))
+            : all.filter((item) => item.seq > after).slice(0, limit ?? 200),
+        );
+        return;
+      }
+      case "readRoomEvents":
+        call.resolve(room(t, call.args[0] as string).events.slice(-200));
+        return;
+      case "markRoomRead": {
+        // The hub runs it at the answer.
+        const [id, seq] = call.args as [string, number];
+        const current = room(truth, id);
+        const target = Math.min(seq, current.summary.lastSeq);
+        if (target > current.summary.readSeq) {
+          current.summary = { ...current.summary, readSeq: target };
+          send(roomChanged(current.summary), lossy);
+        }
+        call.resolve(undefined);
+        return;
+      }
+    }
+  }
+
+  const controller = createCoreController(api, { markReadIntervalMs: 0, isVisible: () => true });
+  controller.start();
+  await flush();
+  const lastSeen: Record<string, number> = {};
+  const readSeen: Record<string, number> = {};
+  for (let step = 0; step < 120; step += 1) {
+    const r = next();
+    if (r < 0.2) {
+      const current = room(truth, pick(SWITCH_IDS));
+      const item = message(current.messages.length + 1, { roomId: current.summary.id });
+      current.messages.push(item);
+      current.summary = { ...current.summary, lastSeq: item.seq };
+      send(appended(item), true);
+    } else if (r < 0.32) {
+      const current = room(truth, pick(SWITCH_IDS));
+      eventId += 1;
+      const event: RoomEventView = {
+        id: eventId,
+        roomId: current.summary.id,
+        atSeq: current.summary.lastSeq,
+        kind: { type: "resumed" },
+        createdAt: eventId,
+      };
+      current.events.push(event);
+      send({ name: "room://event", payload: event }, true);
+    } else if (r < 0.42) {
+      controller.selectRoom(pick(SWITCH_IDS));
+    } else if (r < 0.46) {
+      void controller.resync();
+    } else if (r < 0.49) {
+      if (controller.getState().view === "room") controller.openWizard();
+      else controller.closeWizard();
+    } else if (r < 0.9 && waiting.length > 0) {
+      answer(Math.floor(next() * waiting.length), true);
+    }
+    if (lostPending && next() < 0.5) {
+      lostPending = false;
+      core.handler?.({ name: "core://resync", payload: { lost: 1 } });
+    }
+    await flush();
+    const state = controller.getState();
+    for (const id of SWITCH_IDS) {
+      const value = state.rooms[id];
+      if (value === undefined) continue;
+      if (value.lastSeq < (lastSeen[id] ?? 0))
+        problems.push(`step ${step}: lastSeq of ${id} went back`);
+      if (value.readSeq < (readSeen[id] ?? 0))
+        problems.push(`step ${step}: readSeq of ${id} went back`);
+      lastSeen[id] = value.lastSeq;
+      readSeen[id] = value.readSeq;
+    }
+    if (state.room !== null) {
+      const ids = state.room.events.map((item) => item.id);
+      if (ids.some((id, index) => index > 0 && id <= (ids[index - 1] ?? 0))) {
+        problems.push(`step ${step}: events not in id order: ${ids}`);
+      }
+      if (state.room.events.some((item) => item.roomId !== state.activeRoomId)) {
+        problems.push(`step ${step}: an event of another room`);
+      }
+      if (state.room.messages.some((item) => item.roomId !== state.activeRoomId)) {
+        problems.push(`step ${step}: a message of another room`);
+      }
+    }
+  }
+  // The drain: no more losses. Deliver the resync of a loss, show the room,
+  // answer each call, then one more resync so that "answer at the call" ends
+  // on the truth.
+  if (lostPending) {
+    lostPending = false;
+    core.handler?.({ name: "core://resync", payload: { lost: 1 } });
+  }
+  controller.closeWizard();
+  for (const last of [false, true]) {
+    if (last) void controller.resync();
+    for (let round = 0; round < 50; round += 1) {
+      while (waiting.length > 0) answer(0, false);
+      await flush();
+    }
+  }
+  const state = controller.getState();
+  for (const id of SWITCH_IDS) {
+    const want = room(truth, id).summary;
+    if (state.rooms[id]?.lastSeq !== want.lastSeq) problems.push(`end: lastSeq of ${id}`);
+    if (state.rooms[id]?.readSeq !== want.readSeq) problems.push(`end: readSeq of ${id}`);
+  }
+  const active = state.activeRoomId;
+  if (active !== null) {
+    const want = room(truth, active);
+    expect(state.room?.messages, `messages of ${active}`).toEqual(want.messages);
+    expect(state.room?.events, `events of ${active}`).toEqual(want.events);
+    if (want.summary.readSeq !== want.summary.lastSeq) {
+      problems.push(`end: the active room ${active} is not read`);
+    }
+  }
+  return problems;
+}
+
+test.each([
+  ["at the answer", false],
+  ["at the call", true],
+])(
+  "switches of the room, room events and mark_room_read, answers %s, seeds 1 to 200",
+  async (_, atCall) => {
+    for (let seed = 1; seed <= 200; seed += 1) {
+      let problems: string[];
+      try {
+        problems = await runSwitches(seed, atCall);
+      } catch (error) {
+        throw new Error(`seed ${seed}: ${String(error)}`);
+      }
+      expect(problems, `seed ${seed}`).toEqual([]);
     }
   },
   30_000,

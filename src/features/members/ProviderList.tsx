@@ -1,6 +1,6 @@
 import { type JSX, memo, useId } from "react";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
-import { providerReasons, providerShortStatus } from "../setup/providerText";
+import { providerReasons, providerShortStatus } from "../agentForm/providerText";
 import { credentialLabel, installFacts } from "./memberText";
 
 /**

@@ -23,8 +23,8 @@ export function byCreation(a: RoomSummary, b: RoomSummary): number {
 
 /**
  * One row for each room, in the order of creation: the name, the state
- * (Running, Paused, Quiet, Closed), the unread count (`lastSeq - readSeq`)
- * and a badge with the count of messages that need routing. The buttons New
+ * (Running, Paused, Quiet, Closed), the unread count (`lastSeq - readSeq`;
+ * none on the row of the room that shows) and a badge with the count of messages that need routing. The buttons New
  * room and Templates open the wizard. Settings is M4.
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
@@ -65,7 +65,9 @@ function RoomRow(props: {
 }): JSX.Element {
   const { room } = props;
   const state = roomStateLabel(room);
-  const unread = unreadCount(room);
+  // The room that shows is marked read within a second (docs/design-m2.md,
+  // 11.3), so its row shows no count: it would come and go at each message.
+  const unread = props.active ? 0 : unreadCount(room);
   return (
     <button
       type="button"

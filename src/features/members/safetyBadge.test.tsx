@@ -1,16 +1,17 @@
 // The one safety badge in each place of the app: the room header, the member
-// cards, the note of the members panel and the setup form show the same badge
+// cards, the note of the members panel and the agent form show the same badge
 // for the same members (issue #129).
 
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
+import type { NewAgent } from "../../bindings/NewAgent";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
+import { AgentForm } from "../agentForm/AgentForm";
 import { RoomView } from "../room/RoomView";
 import { fakeRoomCalls } from "../room/testDoubles";
-import { FullAutoWarning } from "../setup/FullAuto";
 import {
   FULL_AUTO_NAME,
   FULL_AUTO_WARNING,
@@ -44,6 +45,17 @@ const PRESETS = {
   ask: null,
   edit_worktree: null,
 } satisfies Record<PermissionPreset, PresetWarning>;
+
+const NEW_AGENT: NewAgent = {
+  name: "impl",
+  role: "implementer",
+  provider: "provider-a",
+  model: null,
+  effort: null,
+  prompt: "",
+  isModerator: false,
+  worktree: false,
+};
 
 const NAMES = { full_auto: FULL_AUTO_NAME, unknown: UNKNOWN_PRESET_NAME } as const;
 
@@ -171,11 +183,20 @@ describe("the header and the cards show the same badge", () => {
   });
 });
 
-test("the setup form shows the same Full auto badge as a card", () => {
-  render(<FullAutoWarning />);
-  const setup = screen.getByRole("complementary", { name: "Full auto warning" });
-  const setupBadge = setup.querySelector(".member-warning");
+test("the agent form shows the same Full auto badge as a card", () => {
+  render(
+    <AgentForm
+      value={NEW_AGENT}
+      providers={[provider("provider-a")]}
+      repo={null}
+      roomHasModerator={false}
+      listModels={() => new Promise<never>(() => undefined)}
+      onChange={() => undefined}
+    />,
+  );
+  const formBadge = document.querySelector(".member-warning");
+  expect(formBadge).not.toBeNull();
   cleanup();
   renderRoom([HUMAN, member("impl")]);
-  expect(setupBadge?.outerHTML).toBe(cardBadges().get(FULL_AUTO_NAME)?.outerHTML);
+  expect(formBadge?.outerHTML).toBe(cardBadges().get(FULL_AUTO_NAME)?.outerHTML);
 });

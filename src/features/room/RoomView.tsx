@@ -135,6 +135,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend, calls } = props;
   const heading = useRef<HTMLHeadingElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // A closed room has no settings (`update_room` needs `running` or
+  // `paused`). Close them, so that Reopen does not bring them back.
+  useEffect(() => {
+    if (summary.state === "closed") {
+      setSettingsOpen(false);
+    }
+  }, [summary.state]);
   const repo = useRepo(summary.repoPath, calls.inspectRepo);
   // Each member, also a removed one, for the members panel (it shows a
   // removed member as removed). The composer gets only the members that can

@@ -1020,7 +1020,7 @@ type ReadName = /* M1 names */ | "templates";
 - `lastSeq` and `readSeq` never go back in the core. A summary from a read or an event thus keeps the larger value of the cache, of `lastSeqs` and of the summary. A `message://appended` is not held during a read of the rooms, so a `list_rooms` result can be older than it.
 - `room://event` adds the event to `room.events` in `id` order with no duplicate. A room snapshot replaces `room.events` with the last page of `read_room_events`, and drops the held room events of its room that arrived before its read.
 - The first `list_rooms` result with no room opens the wizard. A `room://changed` for a new room while no room is active shows that room (the M1 rule) in place of that wizard.
-- Unread: `lastSeq - readSeq` for each room. While the active room shows and the window is visible, the controller calls `mark_room_read` with the last cached `seq`, at most once each second.
+- Unread: `lastSeq - readSeq` for each room. While the active room shows and the window is visible, the controller calls `mark_room_read` with the last cached `seq`, at most once each second. A mark that waits for the second checks the state again when it fires: when the room no longer shows (a switch, the wizard, a hidden window), it is dropped, so no message that showed for less than a second is marked. The sidebar shows no unread count on the row of the room that shows.
 - Filters of the timeline (member, kind) are local state of the timeline component, not of the store.
 
 ### 11.4 The parts

@@ -29,6 +29,14 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
   const [confirming, setConfirming] = useState(false);
   const confirmButton = useRef<HTMLButtonElement>(null);
 
+  // A closed room has no question: the core can close the room meanwhile (an
+  // accepted close proposal). Then Reopen does not bring the question back.
+  useEffect(() => {
+    if (room.state === "closed") {
+      setConfirming(false);
+    }
+  }, [room.state]);
+
   // The question replaces the click on Close: move the focus to its answer.
   useEffect(() => {
     if (confirming) {

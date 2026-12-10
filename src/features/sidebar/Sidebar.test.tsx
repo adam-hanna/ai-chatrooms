@@ -64,6 +64,14 @@ describe("the rows", () => {
     expect(within(row("Seen")).queryByTestId("unread")).toBeNull();
   });
 
+  test("the row of the room that shows has no unread count; the badge stays", () => {
+    renderSidebar([summary({ lastSeq: 12, readSeq: 9, needsRouting: 1 })], {
+      activeRoomId: "room-1",
+    });
+    expect(within(row("Review loop")).queryByTestId("unread")).toBeNull();
+    expect(within(row("Review loop")).getByTestId("needs-routing")).toBeTruthy();
+  });
+
   test("the badge shows the count of messages that need routing; no badge when it is 0", () => {
     renderSidebar([
       summary({ id: "a", name: "Routing", needsRouting: 2 }),

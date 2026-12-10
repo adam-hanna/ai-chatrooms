@@ -70,8 +70,8 @@ const SPEC: NewRoom = {
 const TEMPLATE: TemplateSummary = { id: "t-1", name: "Loop", agentCount: 2, brief: "" };
 
 /** The first screen that the wizard double got (`initialView`, design-m2 11.5). */
-function wizardStart(): unknown {
-  return (seen.wizard as Record<string, unknown> | null)?.initialView;
+function wizardStart(): string | undefined {
+  return seen.wizard?.initialView;
 }
 
 function element(value: HTMLElement | null | undefined): HTMLElement {

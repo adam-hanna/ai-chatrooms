@@ -159,6 +159,23 @@ describe("the switch of the room", () => {
   });
 });
 
+test("a full page of a re-read of the old room that answers after the switch is dropped (the room epoch)", async () => {
+  const { core, controller } = await started({ readLimit: 3 });
+  core.emit(appended(message(9)));
+  await flush();
+  expect(core.calls("readMessages")).toEqual([[ROOM_ID, 3, 3]]);
+  controller.selectRoom(OTHER);
+  await flush();
+  // A full page: more pages can follow. It belongs to the old cache.
+  core.resolveAt("readMessages", 0, messages(4, 6));
+  await flush();
+  const state = controller.getState();
+  expect(state.readErrors.messages).toBeNull();
+  expect(state.room).toBeNull();
+  // No second page of the old room: only the read of the new room waits.
+  expect(core.calls("readMessages")).toEqual([[OTHER, null, null]]);
+});
+
 describe("a resync", () => {
   test("reads each summary and the active room with its events", async () => {
     const { core, controller } = await started();
