@@ -82,10 +82,11 @@
 //!   time gives `WakeAt`. A rate-limited hold claims only at its `Timer` or
 //!   at a `Retry` of the user: a `Wake` does not end it.
 //! - **Rate limits.** A driver `Error { RateLimited }` marks the open turn.
-//!   When that turn ends `Failed`, its input returns with no attempt (up to
-//!   [`RATE_LIMITS_WITHOUT_ATTEMPT`] in a row), and the member is `held`
-//!   until the reset time and at least the backoff
-//!   ([`rate_limit_backoff`]). Such a turn is no progress and uses no
+//!   When that turn ends `Failed`, its input returns with no attempt, and
+//!   the member is `held` until the reset time and at least the backoff
+//!   ([`rate_limit_backoff`]). After [`RATE_LIMITS_BEFORE_ERROR`] holds in
+//!   a row, the next rate-limited turn puts the member in `error`, and its
+//!   input stays `pending`. Such a turn is no progress and uses no
 //!   automatic restart.
 //! - **`Stop`.** One member stops while the app runs (a closed room, a
 //!   removed member). Unlike `Shutdown`, the machine keeps sending each
@@ -127,11 +128,14 @@ pub const MAX_OPEN_TOOL_CALLS: usize = 256;
 pub const RATE_LIMIT_BACKOFF_FIRST: Duration = Duration::from_secs(60);
 /// The longest wait after a rate-limited turn.
 pub const RATE_LIMIT_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
-/// The count of rate-limited turns in a row that count no attempt. Each
-/// later one counts one attempt of its deliveries, so that an error that a
-/// driver takes for a rate limit by mistake cannot hold a delivery for ever
-/// (review of PR #235). A turn that completes resets the count.
-pub const RATE_LIMITS_WITHOUT_ATTEMPT: u32 = 5;
+/// The count of rate-limited turns in a row that make the member `held`.
+/// The next one puts the member in `error` with a rate-limit text, and
+/// Retry tries again. So an error that a driver takes for a rate limit by
+/// mistake cannot hold the member for ever (review of PR #235), and no
+/// delivery loses an attempt or fails (review of PR #247): the input of
+/// each rate-limited turn returns with no attempt. A turn that completes
+/// and a Retry of the user reset the count.
+pub const RATE_LIMITS_BEFORE_ERROR: u32 = 5;
 
 /// The least wait after `in_row` rate-limited turns in a row (from 1): 60 s,
 /// doubled each time, at most 15 min. The member also waits for the reset
@@ -272,9 +276,9 @@ pub struct Machine {
     lost_output: Vec<Seq>,
     /// Why the member is `held`. `Some` only in the state `held`.
     hold: Option<Hold>,
-    /// Rate-limited turns in a row. A delivery turn that completes resets
-    /// it. It sets the backoff and the safety net of
-    /// [`RATE_LIMITS_WITHOUT_ATTEMPT`].
+    /// Rate-limited turns in a row. A delivery turn that completes and a
+    /// Retry of the user reset it. It sets the backoff and the limit of
+    /// [`RATE_LIMITS_BEFORE_ERROR`].
     rate_limits: u32,
     /// A rate-limited turn ended: the member goes to `held` and not to `idle`
     /// at the end of the step. The reset time of the CLI, when it gave one.
@@ -1175,6 +1179,7 @@ impl Machine {
         self.state = MemberState::Starting;
         self.error = None;
         self.restarts = 0;
+        self.rate_limits = 0;
         self.set_status(out);
         self.launch(false, out);
     }
@@ -1359,9 +1364,20 @@ impl Machine {
     }
 
     /// The end of a turn: `held` when a rate-limited turn ended in this
-    /// step, else `idle` with a claim.
+    /// step, else `idle` with a claim. After [`RATE_LIMITS_BEFORE_ERROR`]
+    /// holds in a row, `error` in place of `held`.
     fn after_turn(&mut self, out: &mut Vec<Effect>) {
         match self.rate_hold_due.take() {
+            Some(_) if self.rate_limits > RATE_LIMITS_BEFORE_ERROR => {
+                // Review of PR #247: the inputs are `pending` with no
+                // attempt; the member waits for a Retry of the user.
+                let message = format!(
+                    "the provider reported a rate limit {} times in a row; \
+                     the messages wait; Retry tries again",
+                    self.rate_limits
+                );
+                self.enter_error(MemberErrorKind::Other, message, false, out);
+            }
             Some(resets_at) => self.enter_rate_hold(resets_at, out),
             None => self.become_idle(out),
         }
@@ -1437,12 +1453,9 @@ impl Machine {
         }
     }
 
-    /// Counts one more rate-limited turn in a row. Returns whether that turn
-    /// counts one attempt of its deliveries (the safety net of
-    /// [`RATE_LIMITS_WITHOUT_ATTEMPT`]).
-    fn note_rate_limit(&mut self) -> bool {
+    /// Counts one more rate-limited turn in a row.
+    fn note_rate_limit(&mut self) {
         self.rate_limits = self.rate_limits.saturating_add(1);
-        self.rate_limits > RATE_LIMITS_WITHOUT_ATTEMPT
     }
 
     /// A rate-limited turn ended: the member is `held` until the reset time
@@ -1935,13 +1948,15 @@ impl Machine {
         if stop == StopReason::Failed
             && let Some(resets_at) = turn.rate_limited
         {
-            let count_attempt = self.note_rate_limit();
+            self.note_rate_limit();
             self.keep_lost_output(&turn, stop);
             self.rate_hold_due = Some(resets_at);
             out.push(Effect::FinishInputs {
                 inputs: vec![turn.input],
                 turn: Some(turn_id),
-                outcome: InputOutcome::Retry { count_attempt },
+                outcome: InputOutcome::Retry {
+                    count_attempt: false,
+                },
             });
             return;
         }
@@ -3311,28 +3326,17 @@ mod tests {
         let mut m = idle_resumed();
         let mut claim = 1;
         let mut afters = Vec::new();
-        let mut counted = Vec::new();
-        for n in 0..7 {
+        for n in 0..3 {
             let effects = rate_limited_turn(&mut m, input(claim), &format!("t{n}"), None);
             for effect in effects {
-                match effect {
-                    Effect::WakeAt { after, .. } => afters.push(after.as_secs()),
-                    Effect::FinishInputs {
-                        outcome: InputOutcome::Retry { count_attempt },
-                        ..
-                    } => counted.push(count_attempt),
-                    _ => {}
+                if let Effect::WakeAt { after, .. } = effect {
+                    afters.push(after.as_secs());
                 }
             }
             claim += 1;
             assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(claim))]);
         }
-        assert_eq!(afters, [60, 120, 240, 480, 900, 900, 900]);
-        // The safety net (review of PR #235): after
-        // `RATE_LIMITS_WITHOUT_ATTEMPT` in a row, each one counts.
-        let free = usize::try_from(RATE_LIMITS_WITHOUT_ATTEMPT).unwrap();
-        assert!(counted[..free].iter().all(|count| !count), "{counted:?}");
-        assert!(counted[free..].iter().all(|count| *count), "{counted:?}");
+        assert_eq!(afters, [60, 120, 240]);
 
         // A completed delivery turn resets the count.
         run_turn(&mut m, input(claim), "ok");
@@ -3351,6 +3355,61 @@ mod tests {
             turn: Some(turn("again")),
             outcome: retry(false)
         }));
+    }
+
+    /// Review of PR #247: after `RATE_LIMITS_BEFORE_ERROR` holds in a row,
+    /// the next rate-limited turn gives `error` with a rate-limit text, and
+    /// its input returns with no attempt. No turn counts an attempt. A Retry
+    /// of the user starts the count again.
+    #[test]
+    fn a_rate_limit_after_the_limit_of_holds_gives_error_and_counts_no_attempt() {
+        let limit = usize::try_from(RATE_LIMITS_BEFORE_ERROR).unwrap();
+        let mut m = idle_resumed();
+        let mut claim = 1;
+        let mut afters = Vec::new();
+        for n in 0..limit {
+            let effects = rate_limited_turn(&mut m, input(claim), &format!("t{n}"), None);
+            for effect in &effects {
+                match effect {
+                    Effect::WakeAt { after, .. } => afters.push(after.as_secs()),
+                    Effect::FinishInputs { outcome, .. } => assert_eq!(*outcome, retry(false)),
+                    _ => {}
+                }
+            }
+            assert_eq!(m.state(), MemberState::Held, "{n}");
+            claim += 1;
+            assert_eq!(run(&mut m, Input::Timer), vec![Effect::Claim(input(claim))]);
+        }
+        assert_eq!(afters, [60, 120, 240, 480, 900]);
+
+        let effects = rate_limited_turn(&mut m, input(claim), "last", None);
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![input(claim)],
+            turn: Some(turn("last")),
+            outcome: retry(false)
+        }));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::WakeAt { .. })),
+            "{effects:?}"
+        );
+        let index = effects
+            .iter()
+            .position(|effect| matches!(effect, Effect::SetStatus(_)))
+            .unwrap();
+        assert_eq!(error_status(&effects, index), MemberErrorKind::Other);
+        assert_eq!(m.state(), MemberState::Error);
+        let message = m.status().error.map(|error| error.message).unwrap();
+        assert!(message.contains("rate limit"), "{message}");
+        // No claim in `error`: the input stays `pending`.
+        assert!(m.claim.is_none());
+        assert!(run(&mut m, Input::Wake).is_empty());
+
+        // Retry starts again, and the count starts again.
+        run(&mut m, Input::Retry);
+        assert_eq!(m.rate_limits, 0);
+        assert_eq!(m.state(), MemberState::Starting);
     }
 
     /// A rate-limited turn is no progress, and it uses no automatic restart:
@@ -6919,6 +6978,8 @@ mod tests {
             in_turn: HashMap<InputId, Vec<(i64, u32)>>,
             /// The claims that the hub can still hold.
             holds_left: u32,
+            /// The finishes that counted an attempt.
+            counted: usize,
         }
 
         enum Answer {
@@ -6971,6 +7032,7 @@ mod tests {
                         match outcome {
                             InputOutcome::Done => {}
                             InputOutcome::Retry { count_attempt } => {
+                                self.counted += usize::from(count_attempt);
                                 let attempts = attempts + u32::from(count_attempt);
                                 if attempts < MAX_DELIVERY_ATTEMPTS {
                                     self.pending.insert(seq, attempts);
@@ -6998,6 +7060,10 @@ mod tests {
             timers: usize,
             /// `Wake` inputs of the hub for a hold with no time.
             wakes: usize,
+            /// `Retry { count_attempt: true }` finishes.
+            counted_attempts: usize,
+            /// The state at the end of the run.
+            final_state: Option<MemberState>,
             ended: bool,
         }
 
@@ -7019,6 +7085,7 @@ mod tests {
                 pending: (1..=setup.deliveries).map(|seq| (seq, 0)).collect(),
                 in_turn: HashMap::new(),
                 holds_left: setup.holds,
+                counted: 0,
             };
             let mut outcome = Outcome::default();
             let mut call: Option<Call> = None;
@@ -7087,12 +7154,16 @@ mod tests {
                 match m.state() {
                     MemberState::Error => {
                         outcome.ended = true;
+                        outcome.final_state = Some(m.state());
+                        outcome.counted_attempts = hub.counted;
                         return outcome;
                     }
                     MemberState::Stopped => {
                         // `Stop` returned each open input.
                         assert!(hub.in_turn.is_empty(), "{m:?}");
                         outcome.ended = true;
+                        outcome.final_state = Some(m.state());
+                        outcome.counted_attempts = hub.counted;
                         return outcome;
                     }
                     _ => {}
@@ -7196,6 +7267,8 @@ mod tests {
                     assert_eq!(m.state(), MemberState::Idle, "{m:?}");
                     assert!(hub.in_turn.is_empty());
                     outcome.ended = true;
+                    outcome.final_state = Some(m.state());
+                    outcome.counted_attempts = hub.counted;
                     return outcome;
                 }
             }
@@ -7206,12 +7279,13 @@ mod tests {
             let outcome = run_choices(setup, choices);
             prop_assert!(outcome.ended, "no end after 20 000 inputs: {:?}", outcome);
             // Each delivery has at most `MAX_DELIVERY_ATTEMPTS` counted
-            // turns and `RATE_LIMITS_WITHOUT_ATTEMPT` free rate-limited
-            // turns, and each restart at most one launch and one first turn.
+            // turns, the member at most `RATE_LIMITS_BEFORE_ERROR + 1`
+            // rate-limited turns in a row, and each restart at most one
+            // launch and one first turn.
             let as_usize = |n: u32| usize::try_from(n).unwrap_or(0);
             let per_progress = 2 * (as_usize(MAX_RESTARTS_WITHOUT_PROGRESS) + 1);
             let turns_per_delivery =
-                as_usize(MAX_DELIVERY_ATTEMPTS) + as_usize(RATE_LIMITS_WITHOUT_ATTEMPT) + 1;
+                as_usize(MAX_DELIVERY_ATTEMPTS) + as_usize(RATE_LIMITS_BEFORE_ERROR) + 2;
             let bound = (usize::try_from(setup.deliveries).unwrap_or(0) + 1)
                 * turns_per_delivery
                 * (per_progress + 1);
@@ -7295,12 +7369,12 @@ mod tests {
             assert!(outcome.launches < 40, "{outcome:?}");
         }
 
-        /// Review of PR #235: a driver that always reports a rate limit (a
-        /// misclassified error) cannot hold a delivery for ever. After
-        /// `RATE_LIMITS_WITHOUT_ATTEMPT` free turns each one counts, so the
-        /// deliveries fail and the member is at rest.
+        /// Review of PR #235 and of PR #247: a driver that always reports a
+        /// rate limit (a misclassified error) cannot hold the member for
+        /// ever. After `RATE_LIMITS_BEFORE_ERROR` holds the member is in
+        /// `error`, and no delivery counted an attempt.
         #[test]
-        fn a_driver_that_always_reports_a_rate_limit_ends_at_rest() {
+        fn a_driver_that_always_reports_a_rate_limit_ends_in_error() {
             // 9: a launch that works (`9 % 5`), a turn that starts (`9 % 4`,
             // `9 % 8`), and its rate limit (`9 % 5`).
             for with_session in [false, true] {
@@ -7311,11 +7385,13 @@ mod tests {
                 };
                 let outcome = run_choices(setup, &[9]);
                 assert!(outcome.ended, "{outcome:?}");
-                let turns = MAX_DELIVERY_ATTEMPTS + RATE_LIMITS_WITHOUT_ATTEMPT - 1;
-                assert!(
-                    outcome.timers >= usize::try_from(turns).unwrap(),
+                assert_eq!(outcome.final_state, Some(MemberState::Error), "{outcome:?}");
+                assert_eq!(
+                    outcome.timers,
+                    usize::try_from(RATE_LIMITS_BEFORE_ERROR).unwrap(),
                     "{outcome:?}"
                 );
+                assert_eq!(outcome.counted_attempts, 0, "{outcome:?}");
                 assert!(outcome.launches < 60, "{outcome:?}");
             }
         }

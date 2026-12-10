@@ -158,6 +158,15 @@ pub fn spawn_supervisor_with(
     tokio::spawn(manager.run(rx))
 }
 
+/// What a scan of the rooms finds.
+#[derive(Default)]
+struct Scan {
+    /// The active agents of each room in `running` or `paused`.
+    agents: Vec<MemberId>,
+    /// The removed agents that have an open session row.
+    removed: Vec<MemberId>,
+}
+
 /// What a task of the manager returns.
 enum TaskEnd {
     Actor(MemberId, ActorExit),
@@ -253,13 +262,19 @@ impl Manager {
 
     /// Starts one actor for each active agent of each room in `running` or
     /// `paused` (`docs/design-m2.md`, section 6.1, decision 10). The agents
-    /// of a paused room start and stay `idle` or `held`.
+    /// of a paused room start and stay `idle` or `held`. It also ends the
+    /// open session row of each removed agent: a shutdown can stop that end
+    /// before it was written (review of PR #247).
     async fn scan(&mut self) {
         self.scan_due = None;
-        match self.agents_of_open_rooms().await {
-            Ok(members) => {
+        match self.scan_rooms().await {
+            Ok(Scan { agents, removed }) => {
                 self.scan_failures = 0;
-                for member in members {
+                for member in removed {
+                    tracing::info!(member = %member, "a removed agent has an open session row; it ends");
+                    self.start_end_session(member);
+                }
+                for member in agents {
                     self.start_actor(member);
                 }
             }
@@ -272,19 +287,25 @@ impl Manager {
         }
     }
 
-    async fn agents_of_open_rooms(&self) -> Result<Vec<MemberId>, StoreError> {
-        let mut agents = Vec::new();
+    async fn scan_rooms(&self) -> Result<Scan, StoreError> {
+        let mut scan = Scan::default();
+        let sessions = self.ctx.store.supervisor();
         for room in self.ctx.store.rooms().await? {
-            if !matches!(room.state, RoomState::Running | RoomState::Paused) {
-                continue;
-            }
+            let open = matches!(room.state, RoomState::Running | RoomState::Paused);
             for member in self.ctx.store.members(&room.id).await? {
-                if member.kind == MemberKind::Agent && member.removed_at.is_none() {
-                    agents.push(member.id);
+                if member.kind != MemberKind::Agent {
+                    continue;
+                }
+                if member.removed_at.is_some() {
+                    if sessions.open_session_of(&member.id).await?.is_some() {
+                        scan.removed.push(member.id);
+                    }
+                } else if open {
+                    scan.agents.push(member.id);
                 }
             }
         }
-        Ok(agents)
+        Ok(scan)
     }
 
     fn start_actor(&mut self, member: MemberId) {
@@ -298,8 +319,10 @@ impl Manager {
             return;
         }
         if let Some(crashed) = self.crashed.get_mut(&member) {
-            // The cleanup must end first. Retry starts it after that.
+            // The cleanup must end first. The start runs after it (review
+            // of PR #247: a Reopen during the cleanup of a panic).
             if !crashed.cleanup_done {
+                crashed.restart_requested = true;
                 return;
             }
             self.crashed.remove(&member);
@@ -439,10 +462,12 @@ impl Manager {
                 self.forget_actor(&member, task);
                 self.early_retries.remove(&member);
                 tracing::debug!(member = %member, ?exit, "an actor task ended");
-                // An actor that ended before its stop was complete (it could
-                // not read the member, or the member was gone) leaves the
-                // session row to the manager.
-                if self.stopping.remove(&member) == Some(true) && exit != ActorExit::StopDone {
+                // A stop with `end_session` ends the session row here, also
+                // when the actor ended it: the actor can end with the
+                // `StopDone` of an earlier stop with no `end_session` and
+                // not read the later one (review of PR #247: a Remove during
+                // the stop of a Close). `end_session_of` is idempotent.
+                if self.stopping.remove(&member) == Some(true) {
                     self.start_end_session(member.clone());
                 }
                 if self.pending_starts.remove(&member) {
@@ -553,7 +578,9 @@ impl Manager {
             "the supervisor stops its actors"
         );
         for cleanup in self.cleanups.drain(..) {
-            // The next startup recovers what a cleanup did not do.
+            // The next startup recovers what a cleanup did not do: the hub
+            // resets the deliveries, and `scan` ends the open session row
+            // of each removed agent.
             cleanup.abort();
         }
         let deadline = self.ctx.clock.now() + self.ctx.limits.shutdown;

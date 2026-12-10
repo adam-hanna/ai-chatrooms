@@ -4631,3 +4631,157 @@ async fn a_stop_during_the_wait_after_a_failed_member_read_ends_the_actor() {
     sql(&mut conn, "ALTER TABLE sessions_away RENAME TO sessions").await;
     h.finish().await;
 }
+
+/// Review of PR #247 (P1-1): a Close, then a Remove while the stop of the
+/// Close still runs. The actor ends with the stop of the Close and does not
+/// read the stop of the Remove. The manager still ends the session row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remove_during_the_stop_of_a_close_ends_the_session_row() {
+    let h = Harness::start(config_for("a", script(vec![turn(vec![wait("g")])]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    assert!(h.open_session(a).await.is_some());
+    h.post(&room.id, "a", "one").await;
+    h.wait_turn_started(a, 2).await;
+    // The finish of the Close waits: the actor is in its stop step.
+    h.faults.hold_finishes.store(true, Ordering::SeqCst);
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.eventually("the finish of the stop waits", async || {
+        !h.faults.held_finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    h.hub.remove_member(a.clone()).await.unwrap();
+    h.hub_round_trip().await;
+    // One call to the manager after the stop of the Remove: the manager
+    // handled that stop.
+    let _ = h.supervisor.retry(a.clone()).await;
+    // The finish succeeds: the stop of the Close is complete.
+    h.faults.hold_finishes.store(false, Ordering::SeqCst);
+    for reply in h.faults.held_finishes.lock().unwrap().drain(..) {
+        let _ = reply.send(Ok(()));
+    }
+    h.wait_actor_ended(a).await;
+    h.eventually("the session row ended", async || {
+        h.open_session(a).await.is_none()
+    })
+    .await;
+    h.finish().await;
+}
+
+/// Review of PR #247 (P3-4): a shutdown can stop the end of the session row
+/// of a removed agent. The next startup ends that row and starts no actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_startup_ends_the_open_session_row_of_a_removed_agent() {
+    let h = Harness::new().await;
+    let (_, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    assert!(h.open_session(&a).await.is_some());
+    let dir = h.finish().await;
+    // The Remove wrote `removed_at`, and the end of the row did not run.
+    let mut conn = second_connection(dir.path()).await;
+    sql(
+        &mut conn,
+        &format!(
+            "UPDATE members SET removed_at = 1 WHERE id = '{}'",
+            a.as_str()
+        ),
+    )
+    .await;
+    drop(conn);
+    let h = Harness::start(Config {
+        dir: Some(dir),
+        ..Config::default()
+    })
+    .await;
+    h.eventually("the session row ended", async || {
+        h.open_session(&a).await.is_none()
+    })
+    .await;
+    assert!(h.calls(&a).is_empty(), "{:?}", h.calls(&a));
+    h.finish().await;
+}
+
+/// Review of PR #247 (P2-1): a rate-limit wait longer than the 1 h limit of
+/// the timer does not claim at that limit. The actor reads the wall time and
+/// sets the timer again until the reset time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limit_wait_longer_than_an_hour_claims_only_at_the_reset() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    const HOUR_MS: i64 = 3600 * 1000;
+    let wall = wall_now();
+    let start = wall.now();
+    let resets = start + 3 * HOUR_MS;
+    let h = Harness::start(Config {
+        wall: Some(Arc::clone(&wall)),
+        ..config_for("a", script(vec![rate_limited_turn(Some(resets))]))
+    })
+    .await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_state(a, MemberState::Held).await;
+    let prompts = h.prompts(a).len();
+    for hour in 1..=2 {
+        h.wait_sleep(|left| left == HOUR).await;
+        wall.set(start + hour * HOUR_MS);
+        h.clock.advance(HOUR);
+    }
+    // The timer is set again for the last hour, with no claim.
+    h.wait_sleep(|left| left == HOUR).await;
+    h.hub_round_trip().await;
+    assert_eq!(h.prompts(a).len(), prompts);
+    assert_eq!(h.status(a).await.state, MemberState::Held);
+    assert_eq!(
+        h.delivery(&room.id, seq, a).await.state,
+        DeliveryState::Pending
+    );
+    wall.set(resets);
+    h.clock.advance(HOUR);
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.prompts(a).len(), prompts + 1);
+    h.finish().await;
+}
+
+/// Review of PR #247 (P3-3): a Close and a Reopen while the cleanup of a
+/// panic runs. The agent starts when the cleanup ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_during_the_cleanup_of_a_panic_starts_the_agent_after_it() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let launches = h.calls(a).len();
+    // The cleanup waits at its finish.
+    h.faults.hold_finishes.store(true, Ordering::SeqCst);
+    h.factory.knobs.panic_prompts.store(1, Ordering::SeqCst);
+    h.post(&room.id, "a", "panic").await;
+    h.eventually("the finish of the cleanup waits", async || {
+        !h.faults.held_finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    for action in [RoomAction::Close, RoomAction::Reopen] {
+        h.hub
+            .set_room_state(room.id.clone(), action)
+            .await
+            .unwrap();
+    }
+    h.hub_round_trip().await;
+    // One call to the manager after the start of the Reopen.
+    let _ = h.supervisor.retry(MemberId::from("nobody")).await;
+    h.faults.hold_finishes.store(false, Ordering::SeqCst);
+    for reply in h.faults.held_finishes.lock().unwrap().drain(..) {
+        let _ = reply.send(Ok(()));
+    }
+    // A new actor starts: a new launch (the prompt that panicked is not a
+    // call of the fake), and the member is `idle`.
+    h.eventually("a new launch", async || h.calls(a).len() > launches)
+        .await;
+    h.wait_last_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
