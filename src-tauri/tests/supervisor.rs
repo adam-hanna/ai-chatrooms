@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use ai_chatrooms::bus_mcp::{BusEndpoints, BusError, MemberRef, ToolError, ToolOutcome};
 use ai_chatrooms::cli_env::{AgentEnv, ProviderOptions, ProviderService};
+use ai_chatrooms::clock::{ManualClock as WallManual, SystemClock, WallClock};
 use ai_chatrooms::drivers::fake::{
     FakeBus, FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStart, FakeStep,
     FakeTurn,
@@ -36,15 +37,16 @@ use ai_chatrooms::drivers::{
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{HubCommand, HubError, HubHandle, PostOrigin, TurnBatch, TurnItem};
 use ai_chatrooms::model::{
-    ActivityEvent, ActivityKind, Delivery, DeliveryState, Effort, MemberErrorKind, MemberId,
-    MemberKind, MemberState, MemberStatus, MessageDraft, MessageKind, NewAgent, NewRoom,
-    PermissionId, PermissionPreset, ProviderId, Room, RoomId, RoomSettings, Route, SessionId,
-    SessionOrigin, TurnEventKind, TurnId, TurnState, TurnTrigger,
+    ActivityEvent, ActivityKind, CatchUp, CatchUpKind, Delivery, DeliveryState, Effort, Hold,
+    HoldReason, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, MessageDraft,
+    MessageKind, NewAgent, NewRoom, PermissionId, PermissionPreset, ProviderId, Room, RoomAction,
+    RoomId, RoomSettings, Route, SessionId, SessionOrigin, TurnEventKind, TurnId, TurnState,
+    TurnTrigger,
 };
 use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
 use ai_chatrooms::state::{Core, CoreParts};
 use ai_chatrooms::store::{DATABASE_FILE, Store, StoreError};
-use ai_chatrooms::supervisor::actor::{Clock, Limits, ManualClock};
+use ai_chatrooms::supervisor::actor::{Clock, Limits, ManualClock, Workspace};
 use ai_chatrooms::supervisor::card::{first_turn_text, render_instructions};
 use ai_chatrooms::supervisor::manager::{
     ACTOR_FAILED_TEXT, SupervisorOptions, spawn_supervisor_with,
@@ -682,6 +684,11 @@ struct Config {
     /// Start no manager: the test only makes rooms.
     no_supervisor: bool,
     credential: Option<CredentialState>,
+    /// The wall clock of the hub and of the wake timers of the supervisor.
+    /// `None`: the system time.
+    wall: Option<Arc<WallManual>>,
+    /// The worktree step of the start. `None`: git.
+    workspace: Option<Arc<dyn Workspace>>,
 }
 
 struct Harness {
@@ -735,8 +742,18 @@ impl Harness {
         } else {
             Arc::new(supervisor.clone())
         };
-        let (hub, hub_task) =
-            ai_chatrooms::hub::spawn_hub(writer, store.clone(), link, Arc::clone(&events));
+        let (hub, hub_task) = match &config.wall {
+            Some(wall) => ai_chatrooms::hub::spawn_hub_with(
+                writer,
+                store.clone(),
+                link,
+                Arc::clone(&events),
+                ai_chatrooms::hub::HubOptions {
+                    clock: Arc::clone(wall) as Arc<dyn WallClock>,
+                },
+            ),
+            None => ai_chatrooms::hub::spawn_hub(writer, store.clone(), link, Arc::clone(&events)),
+        };
         let faults = Arc::new(HubFaults::default());
         let proxy = spawn_hub_proxy(hub.clone(), Arc::clone(&faults), progress.clone());
 
@@ -809,10 +826,16 @@ impl Harness {
                 scratch_root: dir.path().join("scratch"),
                 core_token: token,
             };
-            let options = SupervisorOptions::new(
+            let mut options = SupervisorOptions::new(
                 Arc::new(clock.clone()) as Arc<dyn Clock>,
                 Limits::default(),
             );
+            if let Some(wall) = &config.wall {
+                options = options.with_wall_clock(Arc::clone(wall) as Arc<dyn WallClock>);
+            }
+            if let Some(workspace) = &config.workspace {
+                options = options.with_workspace(Arc::clone(workspace));
+            }
             let manager = spawn_supervisor_with(supervisor_rx, deps, options);
             // The core owns the manager task, so that `Core::abort` aborts
             // it. The test learns when it ended by itself.
@@ -882,6 +905,20 @@ impl Harness {
         agents: &[&str],
         edit: impl Fn(&mut NewAgent),
     ) -> (Room, HashMap<String, MemberId>) {
+        self.room_with_settings(agents, edit, |_| {}).await
+    }
+
+    async fn room_with_settings(
+        &self,
+        agents: &[&str],
+        edit: impl Fn(&mut NewAgent),
+        edit_settings: impl Fn(&mut RoomSettings),
+    ) -> (Room, HashMap<String, MemberId>) {
+        let mut settings = RoomSettings {
+            duplicate_window_secs: 0,
+            ..RoomSettings::default()
+        };
+        edit_settings(&mut settings);
         let spec = NewRoom {
             name: format!("room-{}", uuid_like()),
             brief: "the brief of the room".to_owned(),
@@ -906,10 +943,7 @@ impl Harness {
             base_branch: None,
             // Some tests post the same body two times on purpose. The
             // duplicate check (PRD 7.5, #220) has its own tests.
-            settings: RoomSettings {
-                duplicate_window_secs: 0,
-                ..RoomSettings::default()
-            },
+            settings,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let ids = snapshot
@@ -3929,5 +3963,845 @@ async fn list_models_gives_the_models_of_the_provider_through_the_manager() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
     assert_eq!(error.message, "unknown provider nobody");
+    h.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// M2: holds, rate limits, stop and reopen, the worktree step, the catch-up
+// (issue #221; `docs/design-m2.md`, sections 6.1 to 6.5)
+// ---------------------------------------------------------------------------
+
+/// A worktree step that a test controls: `ensure` waits until the gate is
+/// open. It counts the calls, the calls that run at the same time and the
+/// calls that ended. A call whose future is dropped never ends.
+struct FakeWorkspace {
+    gate: watch::Sender<bool>,
+    state: Mutex<WorkspaceState>,
+}
+
+#[derive(Default, Debug, Clone)]
+struct WorkspaceState {
+    /// `first_start` of each call.
+    calls: Vec<bool>,
+    running: u32,
+    max_running: u32,
+    completed: u32,
+    /// The next calls that fail with `BranchExists`.
+    fail_next: u32,
+}
+
+impl FakeWorkspace {
+    fn new(open: bool) -> Arc<Self> {
+        Arc::new(Self {
+            gate: watch::Sender::new(open),
+            state: Mutex::new(WorkspaceState::default()),
+        })
+    }
+
+    fn state(&self) -> WorkspaceState {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn open(&self) {
+        self.gate.send_replace(true);
+    }
+}
+
+#[async_trait]
+impl Workspace for FakeWorkspace {
+    async fn ensure(
+        &self,
+        plan: &ai_chatrooms::worktree::WorktreePlan,
+        first_start: bool,
+    ) -> Result<(), ai_chatrooms::worktree::WorktreeError> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(first_start);
+            state.running += 1;
+            state.max_running = state.max_running.max(state.running);
+        }
+        let mut gate = self.gate.subscribe();
+        let _ = gate.wait_for(|open| *open).await;
+        let mut state = self.state.lock().unwrap();
+        state.running -= 1;
+        state.completed += 1;
+        if state.fail_next > 0 {
+            state.fail_next -= 1;
+            return Err(ai_chatrooms::worktree::WorktreeError::BranchExists(
+                plan.branch.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn rate_limit_step(resets_at: Option<i64>) -> FakeStep {
+    FakeStep::Error {
+        message: "You hit your usage limit.".to_owned(),
+        kind: ai_chatrooms::drivers::ErrorKind::RateLimited { resets_at },
+        recoverable: false,
+    }
+}
+
+fn rate_limited_turn(resets_at: Option<i64>) -> FakeTurn {
+    turn(vec![
+        rate_limit_step(resets_at),
+        FakeStep::End(StopReason::Failed),
+    ])
+}
+
+impl Harness {
+    /// The open session row of the member, as its vendor session.
+    async fn open_session(&self, member: &MemberId) -> Option<SessionId> {
+        self.store
+            .supervisor()
+            .open_session_of(member)
+            .await
+            .unwrap()
+            .map(|row| row.vendor)
+    }
+
+    /// Waits until the actor of the member ended: a Retry then finds no
+    /// actor.
+    async fn wait_actor_ended(&self, member: &MemberId) {
+        self.eventually("the actor ended", async || {
+            matches!(
+                self.supervisor.retry(member.clone()).await,
+                Err(SupervisorError::UnknownMember(_))
+            )
+        })
+        .await;
+    }
+
+    /// Waits until the store holds this state, and the last state of the
+    /// member in the events is this state too.
+    async fn wait_last_state(&self, member: &MemberId, state: MemberState) {
+        self.eventually(
+            &format!("the last state is {}", state.as_str()),
+            async || {
+                self.state_is(member, state).await
+                    && self.sink.states(member).last() == Some(&state)
+            },
+        )
+        .await;
+    }
+
+    fn calls_of(&self, member: &MemberId, call: &FakeCall) -> usize {
+        self.calls(member).iter().filter(|c| *c == call).count()
+    }
+}
+
+fn wall_now() -> Arc<WallManual> {
+    Arc::new(WallManual::new(SystemClock.now()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_held_by_room_busy_claims_at_the_wake() {
+    let h = Harness::start(config_for("a", script(vec![turn(vec![wait("a1")])]))).await;
+    let (room, ids) = h
+        .room_with_settings(
+            &["a", "b"],
+            |_| {},
+            |settings| settings.concurrent_turns = 1,
+        )
+        .await;
+    let (a, b) = (&ids["a"], &ids["b"]);
+    h.wait_state(a, MemberState::Idle).await;
+    h.wait_state(b, MemberState::Idle).await;
+    h.post(&room.id, "a", "one").await;
+    h.wait_turn_started(a, 2).await;
+    // The only turn slot is taken: the claim of `b` is held.
+    let seq = h.post(&room.id, "b", "two").await;
+    h.wait_state(b, MemberState::Held).await;
+    assert_eq!(
+        h.status(b).await.hold,
+        Some(Hold {
+            reason: HoldReason::RoomBusy,
+            until: None
+        })
+    );
+    assert_eq!(
+        h.delivery(&room.id, seq, b).await.state,
+        DeliveryState::Pending
+    );
+    // The turn of `a` ends: the hub wakes `b`, and its claim runs.
+    h.fake.release("a1");
+    h.wait_delivery(&room.id, seq, b, DeliveryState::Done).await;
+    let states = h.sink.states(b);
+    let held = states.iter().position(|s| *s == MemberState::Held).unwrap();
+    assert!(states[held..].contains(&MemberState::Running), "{states:?}");
+    h.wait_state(b, MemberState::Idle).await;
+    assert_eq!(h.status(b).await.hold, None);
+    h.finish().await;
+}
+
+/// Review of PR #240: the hold stays in the status, so a second claim
+/// during a turn-limit hold adds no second `TurnLimitHit`. The member claims
+/// at the time of the hold (a manual clock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_limit_hold_claims_at_its_time_and_adds_one_room_event() {
+    let wall = wall_now();
+    let h = Harness::start(Config {
+        wall: Some(Arc::clone(&wall)),
+        ..Config::default()
+    })
+    .await;
+    let (room, ids) = h
+        .room_with_settings(&["a"], |_| {}, |s| s.turns_per_agent_per_hour = 1)
+        .await;
+    let a = &ids["a"];
+    // The first turn is the one turn of this hour.
+    h.wait_state(a, MemberState::Idle).await;
+    let first = h.post(&room.id, "a", "one").await;
+    h.wait_state(a, MemberState::Held).await;
+    let hold = h.status(a).await.hold.unwrap();
+    assert_eq!(hold.reason, HoldReason::TurnLimit);
+    let until = hold.until.unwrap();
+    // A second message wakes the member: one more claim, the same hold.
+    let claims = h.faults.seen("claim");
+    let second = h.post(&room.id, "a", "two").await;
+    h.eventually("the second claim", async || h.faults.seen("claim") > claims)
+        .await;
+    h.hub_round_trip().await;
+    let limit_events = async || {
+        h.store
+            .room_events(&room.id, None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    ai_chatrooms::model::RoomEventKind::TurnLimitHit { .. }
+                )
+            })
+            .count()
+    };
+    assert_eq!(limit_events().await, 1);
+    assert_eq!(h.status(a).await.hold, Some(hold));
+    assert_eq!(h.prompts(a).len(), 1);
+    // The time of the hold comes.
+    h.wait_sleep(|left| left >= Duration::from_secs(3000)).await;
+    wall.set(until + 1);
+    h.clock.advance(Duration::from_secs(3601));
+    h.wait_delivery(&room.id, first, a, DeliveryState::Done)
+        .await;
+    h.wait_delivery(&room.id, second, a, DeliveryState::Done)
+        .await;
+    assert_eq!(h.prompts(a).len(), 2, "both messages in one turn");
+    h.finish().await;
+}
+
+/// `docs/design-m2.md`, sections 6.2 and 6.5: a rate-limited turn returns
+/// its deliveries with no attempt, the member is `held` with the reset time,
+/// and it claims at the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limited_turn_returns_its_deliveries_and_claims_at_the_reset() {
+    let wall = wall_now();
+    let resets = wall.now() + 10 * 60 * 1000;
+    let h = Harness::start(Config {
+        wall: Some(Arc::clone(&wall)),
+        ..config_for("a", script(vec![rate_limited_turn(Some(resets))]))
+    })
+    .await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_state(a, MemberState::Held).await;
+    assert_eq!(
+        h.status(a).await.hold,
+        Some(Hold {
+            reason: HoldReason::RateLimited,
+            until: Some(resets)
+        })
+    );
+    let delivery = h.delivery(&room.id, seq, a).await;
+    assert_eq!(
+        (delivery.state, delivery.attempts),
+        (DeliveryState::Pending, 0)
+    );
+    // A new message does not end the hold: no prompt before the reset.
+    h.post(&room.id, "a", "two").await;
+    h.hub_round_trip().await;
+    assert_eq!(h.prompts(a).len(), 2);
+    h.wait_sleep(|left| left >= Duration::from_secs(9 * 60))
+        .await;
+    wall.set(resets);
+    h.clock.advance(Duration::from_secs(10 * 60));
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.prompts(a).len(), 3);
+    // The rate-limited turn counted no attempt.
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+    h.finish().await;
+}
+
+/// Issue #217 and `docs/design-m2.md`, section 6.2: a reset time in the
+/// past waits for the backoff, and with no reset time the backoff doubles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_past_reset_time_waits_for_the_backoff_and_the_backoff_doubles() {
+    let wall = wall_now();
+    let start = wall.now();
+    let h = Harness::start(Config {
+        wall: Some(Arc::clone(&wall)),
+        ..config_for(
+            "a",
+            script(vec![
+                rate_limited_turn(Some(start - 5_000)),
+                rate_limited_turn(None),
+            ]),
+        )
+    })
+    .await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_state(a, MemberState::Held).await;
+    assert_eq!(
+        h.status(a).await.hold.and_then(|hold| hold.until),
+        Some(start + 60_000)
+    );
+    h.wait_sleep(|left| left == Duration::from_secs(60)).await;
+    wall.set(start + 60_000);
+    h.clock.advance(Duration::from_secs(60));
+    // The second rate limit in a row waits two minutes.
+    h.eventually("the second hold", async || {
+        h.status(a).await.hold.and_then(|hold| hold.until) == Some(start + 180_000)
+    })
+    .await;
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+    h.wait_sleep(|left| left == Duration::from_secs(120)).await;
+    wall.set(start + 180_000);
+    h.clock.advance(Duration::from_secs(120));
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    h.finish().await;
+}
+
+/// `docs/design-m2.md`, section 6.3: Remove in a turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_in_a_turn_returns_the_input_ends_the_session_and_ends_the_actor() {
+    let h = Harness::start(config_for("a", script(vec![turn(vec![wait("g")])]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_turn_started(a, 2).await;
+    assert!(h.open_session(a).await.is_some());
+    let revoked = h.bus.revoked(a);
+    h.hub.remove_member(a.clone()).await.unwrap();
+    h.wait_actor_ended(a).await;
+    // The open input returns with no attempt; the member is removed, so the
+    // delivery fails (`docs/design-m2.md`, section 5.7).
+    let delivery = h.delivery(&room.id, seq, a).await;
+    assert_eq!(
+        (delivery.state, delivery.attempts),
+        (DeliveryState::Failed, 0)
+    );
+    assert_eq!(h.open_session(a).await, None);
+    assert!(h.bus.revoked(a) > revoked);
+    assert_eq!(h.calls(a).last(), Some(&FakeCall::Shutdown));
+    assert_eq!(h.status(a).await.state, MemberState::Stopped);
+    let turns = h.store.supervisor().turns_of(a).await.unwrap();
+    assert_eq!(turns.last().unwrap().state, TurnState::Interrupted);
+    h.finish().await;
+}
+
+/// `docs/design-m2.md`, section 6.3: Close keeps the session row, and
+/// Reopen resumes the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_keeps_the_session_and_reopen_resumes_it() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let session = h.open_session(a).await.unwrap();
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.wait_actor_ended(a).await;
+    assert_eq!(h.status(a).await.state, MemberState::Stopped);
+    assert_eq!(h.open_session(a).await, Some(session.clone()));
+    assert_eq!(h.calls(a).last(), Some(&FakeCall::Shutdown));
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.wait_last_state(a, MemberState::Idle).await;
+    assert_eq!(h.calls_of(a, &FakeCall::Resume(session)), 1);
+    let seq = h.post(&room.id, "a", "after the reopen").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    // Remove in the closed room ends the session row with no actor (review
+    // of PR #239, P2).
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.wait_actor_ended(a).await;
+    assert!(h.open_session(a).await.is_some());
+    h.hub.remove_member(a.clone()).await.unwrap();
+    h.eventually("the session row ended", async || {
+        h.open_session(a).await.is_none()
+    })
+    .await;
+    h.finish().await;
+}
+
+/// Must fix of the owner (2026-12-09), review of PR #239: Close, then
+/// Reopen before the stop ends. The new actor starts when the old one ended,
+/// so the agent is not left `starting`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_before_the_stop_ends_starts_the_agent_after_the_stop() {
+    let h = Harness::start(config_for("a", script(vec![turn(vec![wait("g")])]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let session = h.open_session(a).await.unwrap();
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_turn_started(a, 2).await;
+    // The finish of the stop does not end: the stop waits.
+    h.faults.hold_finishes.store(true, Ordering::SeqCst);
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.eventually("the finish of the stop waits", async || {
+        !h.faults.held_finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.hub_round_trip().await;
+    // The old actor still stops: no second driver yet.
+    assert_eq!(h.calls_of(a, &FakeCall::Resume(session.clone())), 0);
+    // The finish fails one time and goes again after its backoff.
+    h.faults.hold_finishes.store(false, Ordering::SeqCst);
+    for reply in h.faults.held_finishes.lock().unwrap().drain(..) {
+        let _ = reply.send(Err(injected()));
+    }
+    h.wait_sleep(|left| left == Duration::from_secs(1)).await;
+    h.clock.advance(Duration::from_secs(1));
+    // The new actor resumes the session and runs the returned delivery.
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    h.wait_last_state(a, MemberState::Idle).await;
+    assert_eq!(h.calls_of(a, &FakeCall::Resume(session.clone())), 1);
+    // The stop returned the input with no attempt.
+    assert_eq!(h.delivery(&room.id, seq, a).await.attempts, 0);
+
+    // Close and Reopen with no wait between them.
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.eventually("the second resume", async || {
+        h.calls_of(a, &FakeCall::Resume(session.clone())) == 2
+    })
+    .await;
+    h.wait_last_state(a, MemberState::Idle).await;
+    h.finish().await;
+}
+
+/// Review round 2 of PR #233: one `ensure` at a time for each member (P2-A),
+/// and a stop does not cancel the first `ensure` (P3-B). A Reopen during
+/// that stop starts the agent after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_worktree_step_at_a_time_and_a_stop_lets_the_first_step_end() {
+    let workspace = FakeWorkspace::new(false);
+    let h = Harness::start(Config {
+        workspace: Some(Arc::clone(&workspace) as Arc<dyn Workspace>),
+        ..Config::default()
+    })
+    .await;
+    let (room, ids) = h.room_with(&["a"], |agent| agent.worktree = true).await;
+    let a = &ids["a"];
+    h.eventually("the first worktree step runs", async || {
+        workspace.state().calls.len() == 1
+    })
+    .await;
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.hub_round_trip().await;
+    // The stop waits for the step; the new actor waits for the stop.
+    assert_eq!(workspace.state().calls, [true]);
+    assert!(h.calls(a).is_empty());
+    workspace.open();
+    h.wait_last_state(a, MemberState::Idle).await;
+    let state = workspace.state();
+    assert_eq!(state.calls, [true, true], "{state:?}");
+    assert_eq!(state.max_running, 1, "{state:?}");
+    assert_eq!((state.completed, state.running), (2, 0), "{state:?}");
+    // Only the new actor made a driver.
+    assert_eq!(h.calls_of(a, &FakeCall::Start), 1);
+    h.finish().await;
+}
+
+/// `docs/design-m2.md`, section 6.4: a failed worktree step gives `error`
+/// (`WorktreeFailed`) with no driver, and Retry runs it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_worktree_step_gives_worktree_failed_and_retry_runs_it_again() {
+    let workspace = FakeWorkspace::new(true);
+    workspace.state.lock().unwrap().fail_next = 1;
+    let h = Harness::start(Config {
+        workspace: Some(Arc::clone(&workspace) as Arc<dyn Workspace>),
+        ..Config::default()
+    })
+    .await;
+    let (_, ids) = h.room_with(&["a"], |agent| agent.worktree = true).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Error).await;
+    let error = h.status(a).await.error.unwrap();
+    assert_eq!(error.kind, MemberErrorKind::WorktreeFailed);
+    assert!(error.message.contains("exists"), "{}", error.message);
+    assert!(h.calls(a).is_empty(), "no driver: {:?}", h.calls(a));
+    h.supervisor.retry(a.clone()).await.unwrap();
+    h.wait_state(a, MemberState::Idle).await;
+    assert_eq!(workspace.state().calls, [true, true]);
+    h.finish().await;
+}
+
+/// `docs/design-m2.md`, sections 6.4 and 7.4: the first turn of a late
+/// joiner is the text of `render_first_turn` with the messages before its
+/// join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    for body in ["one", "two", "three"] {
+        let seq = h.post(&room.id, "a", body).await;
+        h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    }
+    let late = h
+        .hub
+        .add_member(
+            room.id.clone(),
+            ai_chatrooms::model::NewMember {
+                agent: NewAgent {
+                    name: "late".to_owned(),
+                    role: "reviewer".to_owned(),
+                    provider: ProviderId::from(FAKE),
+                    model: None,
+                    effort: None,
+                    prompt: prompt_of("late"),
+                    is_moderator: false,
+                    worktree: false,
+                },
+                catch_up: CatchUp {
+                    kind: CatchUpKind::LastMessages,
+                    count: 2,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    h.wait_state(&late, MemberState::Idle).await;
+    let prompts = h.prompts(&late);
+    assert_eq!(prompts.len(), 1);
+    let row = h.store.member(&late).await.unwrap().unwrap();
+    let members = h.store.members(&room.id).await.unwrap();
+    let messages = h
+        .store
+        .messages_before(&room.id, row.joined_seq, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        messages.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+        ["two", "three"]
+    );
+    let input = ai_chatrooms::supervisor::turn_input::CatchUpInput {
+        room_name: room.name.clone(),
+        recipient_name: "late".to_owned(),
+        roster: members
+            .iter()
+            .filter(|m| m.removed_at.is_none())
+            .map(|m| ai_chatrooms::hub::RosterEntry {
+                name: m.name.clone(),
+                role: m.role.clone(),
+                kind: m.kind,
+                is_moderator: m.is_moderator,
+            })
+            .collect(),
+        items: messages
+            .iter()
+            .map(|message| {
+                let mut item = human_item(message.seq, &message.body);
+                item.kind = message.kind;
+                item
+            })
+            .collect(),
+        kind: CatchUpKind::LastMessages,
+    };
+    // The marker of the text, when it has one (#222 renders the catch-up).
+    let marker = if prompts[0].starts_with("[marker ") {
+        marker_of(&prompts[0])
+    } else {
+        TurnMarker::from_bytes([0; MARKER_BYTES])
+    };
+    assert_eq!(
+        prompts[0],
+        ai_chatrooms::supervisor::turn_input::render_first_turn(&input, &marker)
+    );
+    let turns = h.store.supervisor().turns_of(&late).await.unwrap();
+    assert_eq!(turns[0].trigger, TurnTrigger::Start);
+    assert_eq!(
+        turns[0].input,
+        ai_chatrooms::supervisor::turn_input::redact_marker(&prompts[0])
+    );
+    h.finish().await;
+}
+
+/// `docs/design-m2.md`, section 6.1 and decision 10: at startup the agents
+/// of a paused room start, and stay `idle` or `held`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agents_of_a_paused_room_start_at_startup_and_stay_idle_or_held() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a", "b"]).await;
+    let (a, b) = (ids["a"].clone(), ids["b"].clone());
+    h.wait_state(&a, MemberState::Idle).await;
+    h.wait_state(&b, MemberState::Idle).await;
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Pause)
+        .await
+        .unwrap();
+    let seq = h.post(&room.id, "a", "while paused").await;
+    h.wait_state(&a, MemberState::Held).await;
+    let dir = h.finish().await;
+
+    let h = Harness::start(Config {
+        dir: Some(dir),
+        ..Config::default()
+    })
+    .await;
+    h.eventually("both agents resumed", async || {
+        h.calls(&a).iter().any(|c| matches!(c, FakeCall::Resume(_)))
+            && h.calls(&b).iter().any(|c| matches!(c, FakeCall::Resume(_)))
+    })
+    .await;
+    h.wait_last_state(&a, MemberState::Held).await;
+    h.wait_last_state(&b, MemberState::Idle).await;
+    assert_eq!(
+        h.status(&a).await.hold,
+        Some(Hold {
+            reason: HoldReason::RoomPaused,
+            until: None
+        })
+    );
+    assert_eq!(
+        h.delivery(&room.id, seq, &a).await.state,
+        DeliveryState::Pending
+    );
+    assert!(h.prompts(&a).is_empty());
+    // Resume: the hub wakes the agents, and the delivery runs.
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Resume)
+        .await
+        .unwrap();
+    h.wait_delivery(&room.id, seq, &a, DeliveryState::Done)
+        .await;
+    h.finish().await;
+}
+
+/// Review of PR #232: a `Stop` while the actor waits after a failed read of
+/// the member is not dropped: the actor ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_the_wait_after_a_failed_member_read_ends_the_actor() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    // The next read of the member fails: close the room, break the reads,
+    // and reopen it.
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.wait_actor_ended(a).await;
+    // The actor reads the open session row: a missing table fails it.
+    let mut conn = second_connection(h.dir.as_ref().unwrap().path()).await;
+    sql(&mut conn, "ALTER TABLE sessions RENAME TO sessions_away").await;
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    h.eventually("the read failed", async || {
+        h.status(a)
+            .await
+            .error
+            .is_some_and(|error| error.message.contains("database"))
+    })
+    .await;
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.wait_actor_ended(a).await;
+    assert_eq!(h.status(a).await.state, MemberState::Stopped);
+    sql(&mut conn, "ALTER TABLE sessions_away RENAME TO sessions").await;
+    h.finish().await;
+}
+
+/// Review of PR #247 (P1-1): a Close, then a Remove while the stop of the
+/// Close still runs. The actor ends with the stop of the Close and does not
+/// read the stop of the Remove. The manager still ends the session row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remove_during_the_stop_of_a_close_ends_the_session_row() {
+    let h = Harness::start(config_for("a", script(vec![turn(vec![wait("g")])]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    assert!(h.open_session(a).await.is_some());
+    h.post(&room.id, "a", "one").await;
+    h.wait_turn_started(a, 2).await;
+    // The finish of the Close waits: the actor is in its stop step.
+    h.faults.hold_finishes.store(true, Ordering::SeqCst);
+    h.hub
+        .set_room_state(room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.eventually("the finish of the stop waits", async || {
+        !h.faults.held_finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    h.hub.remove_member(a.clone()).await.unwrap();
+    h.hub_round_trip().await;
+    // One call to the manager after the stop of the Remove: the manager
+    // handled that stop.
+    let _ = h.supervisor.retry(a.clone()).await;
+    // The finish succeeds: the stop of the Close is complete.
+    h.faults.hold_finishes.store(false, Ordering::SeqCst);
+    for reply in h.faults.held_finishes.lock().unwrap().drain(..) {
+        let _ = reply.send(Ok(()));
+    }
+    h.wait_actor_ended(a).await;
+    h.eventually("the session row ended", async || {
+        h.open_session(a).await.is_none()
+    })
+    .await;
+    h.finish().await;
+}
+
+/// Review of PR #247 (P3-4): a shutdown can stop the end of the session row
+/// of a removed agent. The next startup ends that row and starts no actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_startup_ends_the_open_session_row_of_a_removed_agent() {
+    let h = Harness::new().await;
+    let (_, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    assert!(h.open_session(&a).await.is_some());
+    let dir = h.finish().await;
+    // The Remove wrote `removed_at`, and the end of the row did not run.
+    let mut conn = second_connection(dir.path()).await;
+    sql(
+        &mut conn,
+        &format!(
+            "UPDATE members SET removed_at = 1 WHERE id = '{}'",
+            a.as_str()
+        ),
+    )
+    .await;
+    drop(conn);
+    let h = Harness::start(Config {
+        dir: Some(dir),
+        ..Config::default()
+    })
+    .await;
+    h.eventually("the session row ended", async || {
+        h.open_session(&a).await.is_none()
+    })
+    .await;
+    assert!(h.calls(&a).is_empty(), "{:?}", h.calls(&a));
+    h.finish().await;
+}
+
+/// Review of PR #247 (P2-1): a rate-limit wait longer than the 1 h limit of
+/// the timer does not claim at that limit. The actor reads the wall time and
+/// sets the timer again until the reset time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limit_wait_longer_than_an_hour_claims_only_at_the_reset() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    const HOUR_MS: i64 = 3600 * 1000;
+    let wall = wall_now();
+    let start = wall.now();
+    let resets = start + 3 * HOUR_MS;
+    let h = Harness::start(Config {
+        wall: Some(Arc::clone(&wall)),
+        ..config_for("a", script(vec![rate_limited_turn(Some(resets))]))
+    })
+    .await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "one").await;
+    h.wait_state(a, MemberState::Held).await;
+    let prompts = h.prompts(a).len();
+    for hour in 1..=2 {
+        h.wait_sleep(|left| left == HOUR).await;
+        wall.set(start + hour * HOUR_MS);
+        h.clock.advance(HOUR);
+    }
+    // The timer is set again for the last hour, with no claim.
+    h.wait_sleep(|left| left == HOUR).await;
+    h.hub_round_trip().await;
+    assert_eq!(h.prompts(a).len(), prompts);
+    assert_eq!(h.status(a).await.state, MemberState::Held);
+    assert_eq!(
+        h.delivery(&room.id, seq, a).await.state,
+        DeliveryState::Pending
+    );
+    wall.set(resets);
+    h.clock.advance(HOUR);
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(h.prompts(a).len(), prompts + 1);
+    h.finish().await;
+}
+
+/// Review of PR #247 (P3-3): a Close and a Reopen while the cleanup of a
+/// panic runs. The agent starts when the cleanup ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_during_the_cleanup_of_a_panic_starts_the_agent_after_it() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let launches = h.calls(a).len();
+    // The cleanup waits at its finish.
+    h.faults.hold_finishes.store(true, Ordering::SeqCst);
+    h.factory.knobs.panic_prompts.store(1, Ordering::SeqCst);
+    h.post(&room.id, "a", "panic").await;
+    h.eventually("the finish of the cleanup waits", async || {
+        !h.faults.held_finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    for action in [RoomAction::Close, RoomAction::Reopen] {
+        h.hub.set_room_state(room.id.clone(), action).await.unwrap();
+    }
+    h.hub_round_trip().await;
+    // One call to the manager after the start of the Reopen.
+    let _ = h.supervisor.retry(MemberId::from("nobody")).await;
+    h.faults.hold_finishes.store(false, Ordering::SeqCst);
+    for reply in h.faults.held_finishes.lock().unwrap().drain(..) {
+        let _ = reply.send(Ok(()));
+    }
+    // A new actor starts: a new launch (the prompt that panicked is not a
+    // call of the fake), and the member is `idle`.
+    h.eventually("a new launch", async || h.calls(a).len() > launches)
+        .await;
+    h.wait_last_state(a, MemberState::Idle).await;
     h.finish().await;
 }

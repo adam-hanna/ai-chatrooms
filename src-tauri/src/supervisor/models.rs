@@ -343,10 +343,12 @@ mod tests {
             scratch_root: dir.path().join("scratch"),
             clock: Arc::new(clock.clone()),
             limits: Limits::default(),
-            git: Arc::new(crate::worktree::Git::new(
+            wall: Arc::new(crate::clock::ManualClock::new(1_000_000)),
+            workspace: Arc::new(crate::worktree::Git::new(
                 providers.env(),
                 Arc::clone(&spawner) as Arc<dyn ProcessSpawner>,
             )),
+            workspace_locks: crate::supervisor::actor::WorkspaceLocks::default(),
         };
         Setup {
             _dir: dir,

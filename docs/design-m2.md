@@ -697,49 +697,62 @@ pub enum Input {   // M1 values, then:
     ClaimHeld(InputId, Hold),              // the hub answered Claim::Held
     Stop { end_session: bool },
     Timer,                                 // the wake timer of WakeAt fired
+    WorkspaceFailed(String),               // the worktree step of section 6.4 failed (#221)
 }
 pub enum Effect {  // M1 values, then:
-    WakeAt(UnixMillis),                    // one timer; a new WakeAt replaces it
+    WakeAt { at: Option<UnixMillis>,       // one timer at the later of `at` and `after` from
+             after: Duration },            // the step (at least 1 s); a new WakeAt replaces it
     StopDriver,                            // shutdown of the driver, then the actor ends when
-                                           // each FinishInputs of the stop succeeded
-    PrepareWorkspace,                      // the worktree step of section 6.4
+                                           // each FinishInputs, SetStatus and EndSession of
+                                           // the stop succeeded
 }
 ```
+
+The worktree step is a part of the pending call of `Start` and `Resume` (section 6.4), so the machine needs no effect of its own for it (#221 removed `PrepareWorkspace`). A failed step gives `WorkspaceFailed` with the text of the `WorktreeError`. `Debug` of that input shows only the length of the text.
 
 The actor maps `Claim::Batch` to `Claimed(id, Some)`, `Claim::Nothing` to `Claimed(id, None)` and `Claim::Held` to `ClaimHeld`. So the M1 rows of `Claimed` stay as they are.
 
 | State | Input | Next state | Effects |
 | --- | --- | --- | --- |
-| `idle` | `ClaimHeld(hold)` | `held` | `SetStatus` (with `hold`), `WakeAt(until)` when `until` is set |
-| `held` | `Wake`, `Retry` or `Timer` | `held` | `Claim` |
+| `idle` | `ClaimHeld(hold)` | `held` | `SetStatus` (with `hold`), `WakeAt { at: until, after: 0 }` when `until` is set |
+| `held` | `Wake`, `Retry` or `Timer` | `held` | `Claim`. In a `RateLimited` hold a `Wake` gives nothing: only the `Timer` or a `Retry` claims (#221) |
 | `held` | `Claimed(Some(batch))` | `running` | `SetStatus`, `Prompt` (the M1 row of `idle`) |
 | `held` | `Claimed(None)` | `idle` | `SetStatus` |
-| `held` | `ClaimHeld(hold)` | `held` | `SetStatus` when the hold changed, `WakeAt` |
+| `held` | `ClaimHeld(hold)` | `held` | `SetStatus` when the hold changed, `WakeAt` when `until` is set |
 | `held` | `TurnStarted` with no turn open (a turn of the CLI) | `running` | as the M1 row of `idle` |
 | `held` | `Exited`, a login error, `Shutdown` | as the M1 rows of "any" | as the M1 rows |
-| `running` | `Error { kind: RateLimited { resets_at } }` of the open turn | `running` | `Transcript`. The machine marks the turn. |
-| `running` | `TurnCompleted { Failed }` of a marked turn | `held` (`RateLimited`) | `EndTurn`, `FinishInputs(Retry, no count)`, `SetStatus`, `WakeAt(resets_at, else the backoff)` |
-| `starting` | the first turn ends `Failed` and is marked | `held` (`RateLimited`) | `EndTurn`, `SetStatus`, `WakeAt` |
+| `running` | `Error { kind: RateLimited { resets_at } }` of the open turn | `running` | `Transcript`. The machine marks the turn (the latest reset time wins). |
+| `running` | `TurnCompleted { Failed }` of a marked turn | `held` (`RateLimited`) | `EndTurn`, `FinishInputs(Retry, no count)`, `WakeAt { at: resets_at, after: the backoff }`, `SetStatus` |
+| `running` | `TurnCompleted { Failed }` of a marked turn after 5 holds in a row | `error` (`Other`, a rate-limit text) | `EndTurn`, `FinishInputs(Retry, no count)`, `SetStatus` |
+| `starting` | the first turn ends `Failed` and is marked | `held` (`RateLimited`) | `EndTurn`, `WakeAt`, `SetStatus` |
 | any but `stopped` | `Stop { end_session }` | `stopped` | `EndTurn(Interrupted)` for an open turn, `FinishInputs(Retry, no count)` for the open input and the open claim, `SetStatus(stopped)`, `StopDriver`, then `EndSession` when `end_session` |
-| `stopped` (after `Stop`) | `EffectFailed(FinishInputs)` | `stopped` | `FinishInputs` again (unlike `Shutdown`, design 4.2) |
+| `stopped` (after `Stop`) | `EffectFailed(FinishInputs)`, `EffectFailed(EndSession)` | `stopped` | the same effect again (unlike `Shutdown`, design 4.2) |
+| `stopped` (after `Stop`) | `EffectFailed(SetStatus)` | `stopped` | `SetStatus(stopped)` |
+| `stopped` (after `Stop` with no `end_session`) | `Stop { end_session: true }` (a remove after a close), when the actor reads it before it ends | `stopped` | `EndSession`. The manager also ends the row (section 6.3), so the end does not depend on this row. |
 | `stopped` (after `Stop`) | any other input | `stopped` | `Log` |
 
-- **The rate-limit backoff.** With no reset time: 60 s, doubled at each rate-limited turn in a row, at most 15 min, and back to 60 s after a turn that completes. A rate-limited turn counts no attempt and no automatic restart, and it is no progress. `Retry` of the user claims at once.
-- **Time.** `WakeAt` holds a wall time, because the hub gives `Hold.until` in wall time. The actor turns it into a delay with the system time at the step (at least 1 s, at most 1 h; a longer hold wakes and claims again) and waits with its `Clock`, so a test moves the time as in M1.
-- **Bound.** The termination property of design 4.2 gets a rule: each `WakeAt` is at least 1 s after the step, and a held member makes at most one claim for each `Wake`, `Retry` or `Timer`. Thus a hold does not make a loop of claims.
-- **`Stop` versus `Shutdown`.** `Shutdown` means "the app quits", and the machine then ignores failed finishes (design 4.2). `Stop` is for one member while the app runs: the actor keeps sending its `FinishInputs` with the backoff until they succeed, and only then ends. The manager removes the actor at its end. A `Stop` during the start (a pending `Start` or `Resume`) drops the pending call first.
+- **The rate-limit backoff.** 60 s, doubled at each rate-limited turn in a row, at most 15 min, and back to 60 s after a delivery turn that completes (progress). The member wakes at the later of `resets_at` and the backoff, so a reset time in the past (#217) cannot make it try again at once. A rate-limited turn counts no attempt and no automatic restart, and it is no progress. `Retry` of the user claims at once.
+- **The limit of holds** (review of PR #235 and of PR #247). No rate-limited turn counts an attempt. After 5 rate-limited holds in a row (`RATE_LIMITS_BEFORE_ERROR`, about 30 min of backoff with no reset time), the next rate-limited turn puts the member in `error` (`Other`, with a text that names the rate limit), and Retry tries again. Its input returns with no attempt, so each delivery stays `pending` and no message is lost. So an error that a driver takes for a rate limit by mistake cannot hold the member for ever, and a long usage limit with no reset time does not fail a delivery. A completed delivery turn and a Retry of the user reset the count. A `RateLimited` kind of `MemberErrorKind` is a follow-up (the model is not a file of #221).
+- **Time.** `WakeAt` holds a wall time, because the hub gives `Hold.until` in wall time. The actor computes the wall time of the wake (the later of `at` and the wall time now plus `after`, at least 1 s) with its `WallClock` (`SupervisorOptions::wall`, the system time in the app). It turns that into a delay (at least 1 s, at most 1 h) and waits with its `Clock`, so a test moves the time as in M1. A delay that was cut to 1 h reads the wall time again at its end and waits again: the machine gets `Timer` only at the wall time of the wake, so a rate-limited member never claims before its reset (#221 changed "a longer hold wakes and claims again"). For a `RateLimited` hold the actor writes the wall time of the wake into `Hold.until` of the `SetStatus` that follows the `WakeAt`, so the UI shows when the member tries again.
+- **The hold in the status.** `MemberStatus.hold` is the hold of the machine in `held`. The hub reads it: a claim of the same `TurnLimit` hold adds no second `TurnLimitHit` (review of PR #240).
+- **Bound.** The termination property of design 4.2 gets a rule: each `WakeAt` is at least 1 s after the step, and a held member makes at most one claim for each `Wake`, `Retry` or `Timer`. Thus a hold does not make a loop of claims. The property test also runs hub holds, rate limits and a `Stop` at any point.
+- **`Stop` versus `Shutdown`.** `Shutdown` means "the app quits", and the machine then ignores failed finishes (design 4.2). `Stop` is for one member while the app runs: the actor keeps sending its `FinishInputs`, `SetStatus` and `EndSession` with the backoff until they succeed, and only then ends. The manager removes the actor at its end. A `Stop` during the start (a pending `Start` or `Resume`) drops the pending call first, but a worktree step of a first start ends first (section 6.4).
 
 ### 6.3 Close, reopen and remove
 
 - `stop_member(m, false)` (Close): the actor stops as above. The session row stays open. The member is `stopped`.
-- `member_added(m)` (Reopen): a new actor starts. It has an open session row, so it calls `resume` (the M1 row "(new), open session row"). The resume sends the full launch settings, with the current card (design 2.2).
-- `stop_member(m, true)` (Remove): as Close, then `EndSession`. The bus token is revoked at `StopDriver` (design 4.2).
+- `member_added(m)` (Reopen): a new actor starts. It has an open session row, so it calls `resume` (the M1 row "(new), open session row"). The resume sends the full launch settings, with the current card (design 2.2). When the actor of the Close still stops, the manager keeps a pending start and starts the new actor when the old one ended (review of PR #239). A later `stop_member` drops the pending start. So a quick Close and Reopen never leaves the agent `starting` with no actor, and two actors of one member never run at the same time.
+- `stop_member(m, true)` (Remove): as Close, then `EndSession`. The bus token is revoked at `StopDriver` (design 4.2). With no actor (a removed member of a closed room, or an actor that ended before its stop was complete), a task of the manager ends the open session row and revokes the token, with the backoff until it succeeds (review of PR #239, P2). The manager also runs this task at the end of each actor that got a `stop_member(m, true)`, also when the actor ended with the stop of an earlier Close and did not read the Remove (review of PR #247, P1-1). The task is idempotent. A shutdown aborts the task. At the next startup the scan ends the open session row of each removed agent.
+- A `member_added(m)` during the cleanup of a panic sets the restart of the cleanup, so the agent starts when the cleanup ended (review of PR #247).
+- A `Stop` while the actor waits for a Retry after a failed read of its member ends the actor (review of PR #232). The manager then ends the session row when the stop asked for it.
 
 ### 6.4 The start sequence
 
 PRD 8.2 with two M2 steps. The actor does them in the pending call of `Start` and `Resume`, before `BusEndpoints::issue`:
 
-1. **Worktree** (`PrepareWorkspace` inside the call). When `members.worktree_path` is set, the actor calls `git.ensure(plan, first_start)`. `first_start` is true when the member has no session row. A failure gives `error` with `WorktreeFailed` and the text of the `WorktreeError`. Retry runs it again. The working directory of the `LaunchConfig` is `members.cwd`, which the hub set to the worktree path (section 9).
+1. **Worktree.** When `members.worktree_path` is set, the actor calls `git.ensure(plan, first_start)` first, before the readiness check. `first_start` is true for a `Start` (the member has no open session row). The step has no limit of its own (each git run has one, section 9); `Limits::start` counts from its end. A failure gives `WorkspaceFailed`: `error` with `WorktreeFailed` and the text of the `WorktreeError`, with no driver. Retry runs it again. The working directory of the `LaunchConfig` is `members.cwd`, which the hub set to the worktree path (section 9).
+   - **One `ensure` at a time for each member** (review round 2 of PR #233, P2-A). The actor holds a lock of the member for the call, and a new actor of a member starts only when the old one ended (section 6.3).
+   - **No cancel of a first `ensure`** (P3-B). A `Stop` or a `Shutdown` lets the step of a first start end before it drops the pending call: a drop during the first `git worktree add` would leave the branch, and the next first start would give `BranchExists`. A step that is not a first start can be dropped, because `ensure` repairs the worktree at the next start. When the manager aborts an actor at the time limit of `Shutdown`, the step can still stop: then the text of `BranchExists` tells the user how to recover ("delete it or rename the room").
 2. **The first turn of a late joiner.** When `members.catch_up.kind` is not `None` and the member has no session row, `PromptFirstTurn` sends the text of section 7.4 (catch-up) in place of `first_turn.txt`. The last line of the catch-up keeps the sentences of `first_turn.txt` about the marker, so PRD 8.2 step 3 holds. The actor reads the messages with `Store::messages_before(room, joined_seq, count)`.
 
 ### 6.5 Rate and usage limits (#211, #206)
@@ -932,6 +945,7 @@ pub fn plan(repo: &str, room_name: &str, room_id: &RoomId, member: &str, base: O
 
 - **Names** (decisions 2 and 3, section 15). Path: `<repo>/.aichatrooms/worktrees/<slug>/<member>`. Branch: `aichatrooms/<slug>/<member>`. The slug is the room name in lowercase ASCII letters, digits and hyphens (each run of other characters becomes one hyphen, no hyphen at the start or end, at most 32 characters, `room` when empty), then `-` and the last 6 hex characters of the room ID (the random part of the UUID v7). Thus two rooms with one name, or a branch that an old database left, do not collide. A member name already matches `[a-z0-9-]{1,24}`. `plan.rs` is a pure module that the hub may import (it runs no git); it is the only part of `worktree` that the hub sees.
 - **Creation.** The hub writes `worktree_path`, `branch` and `cwd` (the worktree path) when it creates the member with `worktree: true`. The supervisor runs `ensure` at each start (section 6.4).
+- **One call at a time for each member** (review round 2 of PR #233, P2-A). Two calls of `ensure` or `remove` for one plan at the same time can make the loser undo the worktree and the branch of the winner. The supervisor calls `ensure` at most once at a time for each member, and does not drop a first `ensure` (section 6.4). `delete_worktree` calls `remove` only for a removed member or a member of a closed room (`InUse`). Known limit: `delete_worktree` does not take the lock of the supervisor. While the stop of such a member waits for its first `ensure` (at most the time limit of git), a `remove` can run at the same time.
 - **Scope.** The manager changes only the git state of the plan: the worktree at its path, its branch, and the exclude line. It never runs a command that changes each worktree of the repository, such as `git worktree prune`: a worktree of the user on a disk that is not mounted would lose its entry. Before each step, it checks: (a) `plan.repo` is the top-level folder of its repository (`rev-parse --show-toplevel`), else `NotARepo`, because the exclude line hides only `/.aichatrooms/` at the top; (b) the path is `<repo>/.aichatrooms/worktrees/<one folder>/<one folder>` and no folder after `<repo>` is a symbolic link, else `PathTaken`; (c) the branch starts with `aichatrooms/`. A path from an old row or a link in the repository thus never makes git write or delete outside the folder of the app.
 - **`ensure`:** (1) the path is a worktree of the repository on the branch, git does not mark it `prunable`, and its top-level folder is the path itself: OK. (2) The path exists and is something else: `PathTaken`. (3) `first_start` and the branch exists: `BranchExists`. (4) Not `first_start` and the branch exists with no worktree (the user deleted the folder): `git worktree remove --force <path>` when git still lists the path (it removes that entry only), then `git worktree add <path> <branch>`. (5) Else `git worktree add -b <branch> <path> <commit>`, where `<commit>` is the commit of `rooms.base_branch`, or of `HEAD` when it is `NULL`. git makes the branch before the checkout. When the add fails or passes its limit, `ensure` removes the entry of the path if git left one, and deletes the branch with `git update-ref -d <branch> <commit>` when no other worktree uses it. That command deletes it only when it still points at the base commit. Thus Retry, which is again a first start, does not give `BranchExists`. The first `ensure` for a repository adds the line `/.aichatrooms/` to `<git dir>/info/exclude` when no line of that file has it, so the worktrees do not show in `git status` of the main checkout (decision 2, section 15).
 - **Failure cases.** Not a git repository: the wizard shows it (`inspect`) and disables the worktree toggle (PRD 11.6); at a start it is `NotARepo`, and the member goes to `error` (`WorktreeFailed`). A dirty main checkout: `worktree add` works from the last commit of the base. The wizard says that uncommitted changes are not in the worktrees. The branch exists: `BranchExists`, with the text "the branch … exists; delete it or rename the room". git not found: `GitNotFound`, with the text of the install command.
@@ -1166,6 +1180,16 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - The merge with #219: the claim of the moderator runs `close_decided` before the gate, so that the pending count of the gate leaves the decided `needs_routing` deliveries out. A moderator whose only delivery is decided thus gets `Nothing`, also with the budget used, and the room does not pause. When the claim then takes nothing, the hub reads the quiet flag again.
 - `cap_applies` needs a delivery: a message to the human only is not capped (section 5.3).
 - Review of PR #240 (P1-1): each step that can free a turn slot wakes every waiter of the room, not only the first (section 5.5). A woken waiter that does not take the slot (another hold, nothing to claim) no longer leaves the next waiter held with a free slot, and a member that passes the gate leaves the queue. `Decide` wakes the waiters when a route frees the slot of the moderator.
+
+**Adjustments of the supervisor issue (#221).** The holds, the stop and the worktree step found these gaps and closed them in the code and in sections 6.2 to 6.4 and 9:
+
+- `Effect::WakeAt` is `{ at: Option<UnixMillis>, after: Duration }`: the machine reads no clock, so it cannot compute "the later of the reset time and the backoff" itself (#217). The actor does.
+- `Effect::PrepareWorkspace` is gone: the step is a part of the pending call. `Input::WorkspaceFailed(String)` is new.
+- `SupervisorOptions` gets `wall` (the wall clock of the wake timers) and `workspace` (a fake worktree step for tests), with `with_wall_clock` and `with_workspace`. `SupervisorOptions::new` keeps its signature.
+- A `Wake` does not end a `RateLimited` hold; the actor reads the wall time again at a 1 h wait instead of a `Timer`; the actor writes the time of the wake into `Hold.until` of a rate-limited status (section 6.2).
+- The limit of repeated rate limits (review of PR #235 and of PR #247): after `RATE_LIMITS_BEFORE_ERROR` (5) holds in a row, `error` with Retry, and no attempt counted.
+- After `Stop`, a failed `SetStatus` or `EndSession` goes again too, and a `Stop { end_session: true }` after a `Stop` with no `end_session` ends the session.
+- The manager keeps a pending start for a Reopen during a stop, ends the session row of a removed member with no actor and at the end of its actor, and ends the open session rows of removed agents at startup (section 6.3).
 
 **Adjustments of the turn input issue (#222).** The turn input found these gaps and closed them in the code and in sections 7.2 and 7.4:
 
