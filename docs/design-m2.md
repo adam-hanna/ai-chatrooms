@@ -1067,7 +1067,7 @@ function RoomSettings(props: { room: RoomSummary; onSave: (patch: RoomPatch) => 
   onClose: () => void }): JSX.Element;
 ```
 
-The wave 0 contracts issue makes `Wizard`, `AgentForm` and `RoomSettings` as stubs with these props (they show "not built yet"), and the three new templates files of section 2 with the texts of section 7, so that the issues of waves 2 to 4 can mount and read them. `WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). The props of `Wizard` have no value for its first screen, so until they get one, the Templates button opens the wizard as New room does. `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
+The wave 0 contracts issue makes `Wizard`, `AgentForm` and `RoomSettings` as stubs with these props (they show "not built yet"), and the three new templates files of section 2 with the texts of section 7, so that the issues of waves 2 to 4 can mount and read them. `WizardApi` is a type of `src/features/wizard/api.ts` with the five calls above; the controller gives an object of that type. The Templates button of the sidebar opens the wizard on its template list (start from a template, delete a template). `features/templates/` holds the template list and the Save as template dialog, which the wizard and the members panel use. Each callback rejects with a `CoreError`, and the part shows the message near its control.
 
 ## 12. Testing plan
 

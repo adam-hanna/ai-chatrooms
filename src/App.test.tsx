@@ -69,6 +69,11 @@ const SPEC: NewRoom = {
 
 const TEMPLATE: TemplateSummary = { id: "t-1", name: "Loop", agentCount: 2, brief: "" };
 
+/** The first screen that the wizard double got (`initialView`, design-m2 11.5). */
+function wizardStart(): unknown {
+  return (seen.wizard as Record<string, unknown> | null)?.initialView;
+}
+
 function element(value: HTMLElement | null | undefined): HTMLElement {
   if (value === null || value === undefined) {
     throw new Error("the element does not exist");
@@ -304,6 +309,7 @@ describe("several rooms", () => {
     const nav = within(screen.getByRole("navigation", { name: "Rooms" }));
     await settle(() => fireEvent.click(nav.getByRole("button", { name: "Templates" })));
     expect(screen.getByTestId("wizard-double")).toBeTruthy();
+    expect(wizardStart()).toBe("templates");
     expect(core.answered.listTemplates).toHaveLength(1);
     // No row is current while the wizard shows.
     expect(
@@ -313,6 +319,7 @@ describe("several rooms", () => {
     expect(screen.getByRole("heading", { name: "Review loop" })).toBeTruthy();
     await settle(() => fireEvent.click(nav.getByRole("button", { name: "New room" })));
     expect(screen.getByTestId("wizard-double")).toBeTruthy();
+    expect(wizardStart()).toBe("room");
     // A click on the row shows the room again, with no new read.
     await settle(() => fireEvent.click(nav.getByRole("button", { name: /^Review loop/ })));
     expect(screen.getByRole("heading", { name: "Review loop" })).toBeTruthy();
