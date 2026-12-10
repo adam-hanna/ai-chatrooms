@@ -651,6 +651,101 @@ async fn running_turns_reserve_the_budget_and_a_turn_with_no_start_counts_nothin
     assert_eq!(h.claim("a", "a2").await, held(HoldReason::RoomPaused, None));
 }
 
+/// Issue #244: a rate-limited turn made no progress. The supervisor returns
+/// its input with no attempt, so the turn adds nothing to `turns_used`, and
+/// the turn rate leaves its row out (design-m2 5.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limited_turn_counts_against_no_budget_and_no_turn_rate() {
+    let settings = RoomSettings {
+        turn_budget: Some(1),
+        turns_per_agent_per_hour: 1,
+        ..RoomSettings::default()
+    };
+    let h = Harness::new(&["a"], settings).await;
+    let a = h.id("a").await;
+    h.human_post(&["a"], "go").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    // The turn starts (its row), then fails on a rate limit.
+    h.write_turn_starts("a", 1).await;
+    assert_eq!(h.store.turn_starts(&a, 0).await.unwrap().len(), 1);
+    h.hub
+        .finish_inputs(
+            a.clone(),
+            vec![InputId::from("a1")],
+            Some(TurnId::from("rate-a-0")),
+            InputOutcome::Retry {
+                count_attempt: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.room_row().await.turns_used, 0);
+    assert!(h.store.turn_starts(&a, 0).await.unwrap().is_empty());
+
+    // The delivery comes again: the budget of 1 and the rate of 1 hold
+    // nothing, and the turn that gets it counts.
+    assert_eq!(h.turn("a", "a2").await, 1);
+    assert_eq!(h.room_row().await.turns_used, 1);
+    h.human_post(&["a"], "more").await.unwrap();
+    assert_eq!(h.claim("a", "a3").await, held(HoldReason::RoomPaused, None));
+}
+
+/// Review of PR #257, P2-2: a `Done` turn and a counted `Retry` made
+/// progress. Their rows keep `counted = 1`, so the turn rate counts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_done_turn_and_a_counted_retry_still_count_for_the_turn_rate() {
+    let settings = RoomSettings {
+        turns_per_agent_per_hour: 3,
+        ..RoomSettings::default()
+    };
+    let h = Harness::new(&["a"], settings).await;
+    let a = h.id("a").await;
+    h.human_post(&["a"], "one").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    // The rows of the two turns, as the supervisor writes them.
+    h.write_turn_starts("a", 2).await;
+    h.hub
+        .finish_inputs(
+            a.clone(),
+            vec![InputId::from("a1")],
+            Some(TurnId::from("rate-a-0")),
+            InputOutcome::Done,
+        )
+        .await
+        .unwrap();
+    h.human_post(&["a"], "two").await.unwrap();
+    assert!(h.claim("a", "a2").await.is_batch());
+    h.hub
+        .finish_inputs(
+            a.clone(),
+            vec![InputId::from("a2")],
+            Some(TurnId::from("rate-a-1")),
+            InputOutcome::Retry {
+                count_attempt: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.store.turn_starts(&a, 0).await.unwrap().len(), 2);
+    assert_eq!(h.room_row().await.turns_used, 2);
+    // With a limit of 2, the two turns hold the retried delivery.
+    let patch = RoomPatch {
+        brief: None,
+        settings: Some(RoomSettings {
+            turns_per_agent_per_hour: 2,
+            ..settings
+        }),
+    };
+    h.hub.update_room(h.room.id.clone(), patch).await.unwrap();
+    assert!(matches!(
+        h.claim("a", "a3").await,
+        Claim::Held(Hold {
+            reason: HoldReason::TurnLimit,
+            ..
+        })
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // A paused room
 

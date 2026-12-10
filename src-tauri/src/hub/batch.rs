@@ -8,11 +8,15 @@
 //! that each input carries (`input_revs`). When the agent got the input
 //! (`Done` or a counted `Retry`), [`Hub::finish_revs`] writes them to
 //! `members.seen`. A retry with no attempt, a crash and a restart keep the
-//! old `seen`, so the change comes again: a repeat, never a loss.
+//! old `seen`, so the change comes again: a repeat, never a loss. At startup
+//! and at a reopen, an agent that starts a new session gets the revisions of
+//! now as its `seen` ([`Hub::seen_at_start`]).
 
 use super::actor::Hub;
 use super::{ItemRouting, RosterEntry, TurnBatch, TurnItem};
-use crate::model::{ContextRevs, Delivery, InputId, Member, MemberId, MemberKind, Message, Room};
+use crate::model::{
+    ContextRevs, Delivery, InputId, Member, MemberId, MemberKind, Message, Room, RoomState,
+};
 use crate::store::InputOutcome;
 
 impl Hub {
@@ -125,6 +129,60 @@ impl Hub {
             tracing::warn!(member = %member, %error, "cannot write the context revisions of a member; the update comes again");
         }
     }
+
+    /// At startup, before the first command: [`Self::seen_at_start`] for
+    /// each room that is not `closed`, because the supervisor starts the
+    /// agents of those rooms (`docs/design-m2.md`, sections 6.3 and 7.1). A
+    /// failed read is logged: the update then comes one more time.
+    pub(super) async fn seen_at_startup(&mut self) {
+        let rooms = match self.store.rooms().await {
+            Ok(rooms) => rooms,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the rooms for the context revisions; the update comes again");
+                return;
+            }
+        };
+        for room in rooms.iter().filter(|room| room.state != RoomState::Closed) {
+            match self.store.members(&room.id).await {
+                Ok(members) => self.seen_at_start(room, &members).await,
+                Err(error) => {
+                    tracing::warn!(room = %room.id, %error, "cannot read the members for the context revisions; the update comes again");
+                }
+            }
+        }
+    }
+
+    /// The hub learns that the agents of the room start: at startup and at
+    /// a reopen. An active agent with no open session row starts a new
+    /// session, whose protocol card holds the revisions of the room now, so
+    /// its `seen` becomes those revisions (`docs/design-m2.md`, section
+    /// 7.1). An agent with an open session row resumes, and keeps its
+    /// `seen`. The card is read after this step, and the revisions never
+    /// move back, so `seen` is never ahead of the card. A failure is logged:
+    /// the update then comes one more time, which is no loss.
+    pub(super) async fn seen_at_start(&mut self, room: &Room, members: &[Member]) {
+        let now = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+        };
+        let sessions = self.store.supervisor();
+        for member in members.iter().filter(|member| {
+            member.kind == MemberKind::Agent && member.removed_at.is_none() && member.seen != now
+        }) {
+            match sessions.open_session_of(&member.id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let next = max_revs(member.seen, now);
+                    if let Err(error) = self.writer.set_seen(&member.id, &next).await {
+                        tracing::warn!(member = %member.id, %error, "cannot write the context revisions of a new session; the update comes again");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(member = %member.id, %error, "cannot read the session of a member; the update comes again");
+                }
+            }
+        }
+    }
 }
 
 /// The higher revision of each part.
@@ -187,8 +245,8 @@ mod tests {
     };
     use crate::model::{
         CatchUp, CatchUpKind, ContextRevs, DecisionDraft, InputId, MemberId, MemberKind,
-        MessageDraft, NewAgent, NewMember, NewRoom, ProviderId, RoomId, RoomPatch, RoomSettings,
-        TurnId,
+        MessageDraft, NewAgent, NewMember, NewRoom, ProviderId, RoomAction, RoomId, RoomPatch,
+        RoomSettings, Route, SessionId, SessionOrigin, TurnId,
     };
     use crate::store::{DATABASE_FILE, InputOutcome, Store};
 
@@ -377,6 +435,21 @@ mod tests {
             batch
         }
 
+        /// An open session row of the agent: its actor resumes at a start.
+        async fn open_session(&self, name: &str) {
+            let id = self.id(name).await;
+            self.store
+                .supervisor()
+                .open_session(
+                    &id,
+                    &SessionId::from(format!("vendor-{name}")),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+        }
+
         async fn add(&self, name: &str) {
             let member = NewMember {
                 agent: agent(name, false),
@@ -465,9 +538,54 @@ mod tests {
         assert_eq!((batch.roster, batch.brief), (None, None));
     }
 
+    /// Design-m2 7.1: at a restart and at a reopen, an agent with no open
+    /// session row starts a new session, whose card holds the revisions of
+    /// now. Its `seen` becomes those revisions, so its first delivery turn
+    /// has no update. An agent that resumes keeps its `seen`.
+    #[tokio::test]
+    async fn a_new_session_at_a_restart_or_a_reopen_sets_seen() {
+        let mut h = Harness::new(&["impl", "reviewer"]).await;
+        h.open_session("reviewer").await;
+        h.add("late").await;
+        h.set_brief("a new brief").await;
+        let resumed = h.seen("reviewer").await;
+        h.restart().await;
+        // A command waits for the startup steps of the hub.
+        h.hub.mark_read(h.room.clone(), 0).await.unwrap();
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        let now = ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+        };
+        assert_eq!(h.seen("impl").await, now);
+        assert_eq!(h.seen("reviewer").await, resumed);
+        assert_ne!(resumed, now);
+        let batch = h.turn("impl", "a", DONE).await;
+        assert_eq!((batch.roster, batch.brief), (None, None));
+        let batch = h.turn("reviewer", "b", DONE).await;
+        assert!(batch.roster.is_some() && batch.brief.is_some());
+
+        // A reopen: the same rule.
+        h.set_brief("the brief before the close").await;
+        h.hub
+            .set_room_state(h.room.clone(), RoomAction::Close)
+            .await
+            .unwrap();
+        h.hub
+            .set_room_state(h.room.clone(), RoomAction::Reopen)
+            .await
+            .unwrap();
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        assert_eq!(h.seen("impl").await.brief, room.brief_rev);
+        assert_eq!(h.seen("reviewer").await.brief, now.brief);
+        assert!(now.brief < room.brief_rev);
+    }
+
     #[tokio::test]
     async fn a_restart_of_the_hub_brings_the_update_again() {
         let mut h = Harness::new(&["impl"]).await;
+        // The agent resumes its session at each restart, so its `seen` stays.
+        h.open_session("impl").await;
         h.add("late").await;
         h.post(&["impl"], "first").await;
         assert!(h.claim("impl", "a").await.roster.is_some());
@@ -553,10 +671,22 @@ mod tests {
             first.items[0].routing,
             ItemRouting::NeedsRouting { again: false }
         );
-        // The turn ends with no decision: the re-flag brings it again.
+        // The turn ends with no decision: the re-flag brings it again with
+        // the next delivery of the moderator. It starts no turn by itself
+        // (PRD 7.3), so a claim with nothing else gives nothing.
         h.finish("lead", "a", DONE).await;
+        let lead = h.id("lead").await;
+        let alone = h
+            .hub
+            .claim_deliveries(lead, InputId::from("alone"))
+            .await
+            .unwrap();
+        assert!(matches!(alone, Claim::Nothing), "{alone:?}");
+        h.post(&["lead"], "status?").await;
         let second = h.claim("lead", "b").await;
         assert_eq!(second.needs_routing, 1);
+        assert_eq!(second.items.len(), 2);
+        assert_eq!(second.items[0].seq, first.items[0].seq);
         assert_eq!(
             second.items[0].routing,
             ItemRouting::NeedsRouting { again: true }

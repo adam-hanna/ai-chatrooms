@@ -325,7 +325,9 @@ impl HubWriter {
     /// - `Retry { count_attempt: true }` sets `pending`, clears the input ID
     ///   and adds one attempt. At `MAX_DELIVERY_ATTEMPTS` it sets `failed`.
     /// - `Retry { count_attempt: false }` sets `pending` and clears the input
-    ///   ID.
+    ///   ID. With a turn ID, it also sets `turns.counted = 0` for that turn of
+    ///   the member: the turn made no progress, and the turn rate leaves it
+    ///   out (`docs/design-m2.md`, section 5.5).
     /// - Each `Retry` of a removed member sets `failed` with no attempt and
     ///   clears the input ID (`docs/design-m2.md`, section 5.7).
     ///
@@ -408,6 +410,22 @@ impl HubWriter {
             .iter()
             .map(rows::delivery_from_row)
             .collect::<StoreResult<Vec<_>>>()?;
+        // A turn whose input returns with no attempt made no progress (a rate
+        // limit, a stop): the turn rate leaves it out (`docs/design-m2.md`,
+        // section 5.5). The supervisor writes the row, so it can be missing.
+        if let (
+            Some(turn),
+            InputOutcome::Retry {
+                count_attempt: false,
+            },
+        ) = (turn, outcome)
+        {
+            sqlx::query("UPDATE turns SET counted = 0 WHERE id = ? AND member_id = ?")
+                .bind(turn.as_str())
+                .bind(member.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         changed.sort_by(|a, b| (&a.room_id, a.seq).cmp(&(&b.room_id, b.seq)));
         Ok(changed)

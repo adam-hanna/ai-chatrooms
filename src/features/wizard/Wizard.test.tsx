@@ -328,6 +328,20 @@ describe("a new room from scratch", () => {
     expect(details.open).toBe(true);
   });
 
+  test("a typo in the turn budget is refused, not read as no budget (review of PR #259)", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.change(text("Turn budget"), { target: { value: "5oo" } });
+    expect((text("Turn budget") as HTMLInputElement).value).toBe("5oo");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(text("Turn budget").getAttribute("aria-invalid")).toBe("true");
+  });
+
   test("a refusal of the core shows its message near Start", async () => {
     const { onCreate } = renderWizard({
       onCreate: () => Promise.reject(new CoreError("invalid", "a room named Parser exists")),

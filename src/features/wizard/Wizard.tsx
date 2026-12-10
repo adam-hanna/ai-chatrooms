@@ -594,10 +594,12 @@ export function Wizard(props: WizardProps): JSX.Element {
                       <label htmlFor={fieldId}>{field.label}</label>
                       <input
                         id={fieldId}
-                        type="number"
+                        // Text, not a number field: a number field gives an
+                        // empty value for a typo ("5oo"), and an empty turn
+                        // budget means "off". The check refuses the text.
+                        type="text"
                         inputMode="numeric"
-                        min={range.min}
-                        max={range.max}
+                        autoComplete="off"
                         value={draft.settings[field.key]}
                         aria-invalid={error !== undefined}
                         aria-describedby={`${fieldId}-hint${error !== undefined ? ` ${fieldId}-error` : ""}`}
