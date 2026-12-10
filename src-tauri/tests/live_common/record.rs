@@ -141,19 +141,37 @@ pub fn result_heading(test: &str) {
     append("results.md", &format!("\n## {test}\n\n"));
 }
 
-/// Installs a global log subscriber that writes the log of the core to
-/// `core.log` in the output folder: `RUST_LOG`, else `ai_chatrooms=debug`.
-/// The debug level holds message bodies; the file stays in the output folder.
-/// The test checks the file for a bus token. A second call does nothing.
-pub fn init_log_file() -> PathBuf {
-    static LOG: OnceLock<PathBuf> = OnceLock::new();
-    LOG.get_or_init(|| {
-        let path = out_dir().join("core.log");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .unwrap();
+/// The raw log file of the live test that runs, in its temporary directory.
+/// `None` between two tests.
+static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// The writer of the global log subscriber: it writes to [`LOG_FILE`].
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut file) = LOG_FILE.lock()
+            && let Some(file) = file.as_mut()
+        {
+            let _ = file.write_all(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Starts the log of the core for one test. The raw lines go to `path`,
+/// which must be in the temporary directory of the test: at the debug level
+/// they hold message bodies, stderr lines of the CLIs and paths. The first
+/// call installs the global subscriber (`RUST_LOG`, else
+/// `ai_chatrooms=debug`). [`finish_log`] writes a scrubbed copy to the output
+/// folder.
+pub fn start_log(path: &Path) {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
         let filter = std::env::var("RUST_LOG")
             .ok()
             .filter(|value| !value.is_empty())
@@ -161,35 +179,130 @@ pub fn init_log_file() -> PathBuf {
         let _ = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-            .with_writer(Mutex::new(file))
+            .with_writer(|| LogWriter)
             .try_init();
-        path
-    })
-    .clone()
+    });
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    *LOG_FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
 }
 
-/// The line numbers (from 1) of the log file that hold text in the form of a
-/// bus token: a bus URL with a token, or 64 hex characters.
-pub fn token_lines_in_log() -> Vec<usize> {
-    let text = std::fs::read_to_string(init_log_file()).unwrap_or_default();
+/// Ends the log of a test: closes the raw file at `path`, finds its lines
+/// with a bus token, and writes a scrubbed copy to `core-<test>.log` of the
+/// output folder (not when the scrub leaves a leak). Returns the line numbers
+/// (from 1) of the raw lines with a token. It never panics: a guard calls it
+/// while a failed test unwinds.
+pub fn finish_log(test: &str, path: &Path) -> Vec<usize> {
+    *LOG_FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
     let scrubber = Scrubber::get();
-    text.lines()
+    let lines = raw
+        .lines()
         .enumerate()
         .filter(|(_, line)| scrubber.has_token(line))
         .map(|(index, _)| index + 1)
+        .collect();
+    let clean = scrubber.scrub(&raw);
+    let leaks = scrubber.leaks(&clean);
+    if leaks.is_empty() {
+        if let Err(error) = std::fs::write(out_dir().join(format!("core-{test}.log")), clean) {
+            eprintln!("LIVE output: cannot write the core log: {error}");
+        }
+    } else {
+        eprintln!("LIVE output: core-{test}.log not written: it still holds {leaks:?}");
+    }
+    lines
+}
+
+/// Each file of the output folder that holds data that the scrub must
+/// remove, with the kinds of data.
+pub fn leaks_in_output() -> Vec<String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(out_dir(), &mut files);
+    let scrubber = Scrubber::get();
+    files
+        .iter()
+        .filter_map(|file| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let leaks = scrubber.leaks(&text);
+            (!leaks.is_empty()).then(|| {
+                let name = file.strip_prefix(out_dir()).unwrap_or(file);
+                format!("{}: {leaks:?}", name.display())
+            })
+        })
         .collect()
+}
+
+/// A live test that runs. The live tests share the turn meter and the log,
+/// so they must run one at a time (`--test-threads=1`).
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds the place of the one live test that runs. Drop it at the end.
+pub struct OneAtATime;
+
+impl Drop for OneAtATime {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Fails when another live test of this binary runs at the same time.
+pub fn one_at_a_time(test: &str) -> OneAtATime {
+    assert!(
+        !RUNNING.swap(true, Ordering::SeqCst),
+        "{test}: another live test runs at the same time; run with --test-threads=1"
+    );
+    OneAtATime
 }
 
 // ---------------------------------------------------------------------------
 // The scrub
 // ---------------------------------------------------------------------------
 
+/// The keys whose values the scrub removes: account facts (`account`,
+/// `organization`) and the personal setup of the user in the `initialize`
+/// reply and in `system/init` of Claude Code (the committed fixtures removed
+/// them: "they hold facts of the account").
+const REMOVED_KEYS: &[&str] = &[
+    "account",
+    "agents",
+    "commands",
+    "organization",
+    "plugins",
+    "skills",
+    "slash_commands",
+];
+
 /// Removes tokens and personal data from a text. The replacement texts are
 /// those of the committed fixtures (`tests/fixtures/codex-0.158.0/README.md`):
-/// `/HOME`, `EMAIL`, `HOST`, `PLAN`.
+/// `/HOME`, `EMAIL`, `HOST`, `PLAN`; and `USER` for the user name.
 pub struct Scrubber {
     home: Vec<String>,
+    /// The home path with `-` for `/`, as in a project slug of Claude Code.
+    home_dash: Vec<String>,
     host: Vec<String>,
+    /// The user names, as whole words.
+    users: Option<Regex>,
     url_token: Regex,
     hex_token: Regex,
     tmp: Regex,
@@ -201,18 +314,27 @@ pub struct Scrubber {
 }
 
 impl Scrubber {
-    /// The scrubber of this machine: the home directory and the host name of
-    /// the user. The first call runs `hostname` one time.
+    /// The scrubber of this machine: the home directory, the host name and
+    /// the user name. The first call runs `hostname` one time.
     pub fn get() -> &'static Self {
         static SCRUBBER: OnceLock<Scrubber> = OnceLock::new();
         SCRUBBER.get_or_init(|| {
             let mut home = Vec::new();
+            let mut users = Vec::new();
             if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
                 let path = PathBuf::from(&value);
                 if let Ok(real) = path.canonicalize() {
                     home.push(real.to_string_lossy().into_owned());
                 }
+                if let Some(last) = path.file_name() {
+                    users.push(last.to_string_lossy().into_owned());
+                }
                 home.push(path.to_string_lossy().into_owned());
+            }
+            for var in ["USER", "LOGNAME"] {
+                if let Ok(name) = std::env::var(var) {
+                    users.push(name);
+                }
             }
             let mut host = Vec::new();
             if let Ok(output) = std::process::Command::new("hostname")
@@ -225,25 +347,38 @@ impl Scrubber {
                 }
                 host.push(name);
             }
-            Self::with(home, host)
+            Self::with(home, host, users)
         })
     }
 
-    /// A scrubber for these home directories and host names.
-    pub fn with(mut home: Vec<String>, mut host: Vec<String>) -> Self {
+    /// A scrubber for these home directories, host names and user names.
+    pub fn with(mut home: Vec<String>, mut host: Vec<String>, mut users: Vec<String>) -> Self {
         home.retain(|path| path.len() > 1);
         home.sort_by_key(|path| std::cmp::Reverse(path.len()));
         home.dedup();
+        let mut home_dash: Vec<String> = home.iter().map(|path| path.replace('/', "-")).collect();
+        home_dash.dedup();
         // A short name can be a part of a common word.
         host.retain(|name| name.len() >= 5);
         host.sort_by_key(|name| std::cmp::Reverse(name.len()));
         host.dedup();
+        users.retain(|name| name.len() >= 3);
+        users.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        users.dedup();
+        let users = (!users.is_empty()).then(|| {
+            let names: Vec<String> = users.iter().map(|name| regex::escape(name)).collect();
+            Regex::new(&format!(r"\b(?:{})\b", names.join("|"))).unwrap()
+        });
         Self {
             home,
+            home_dash,
             host,
+            users,
             // The bus URL is `http://127.0.0.1:<port>/mcp/<64 hex>`.
             url_token: Regex::new(r"/mcp/[0-9a-fA-F]{16,}").unwrap(),
-            hex_token: Regex::new(r"(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)").unwrap(),
+            // A token is 64 hex characters. A longer run is also removed,
+            // so that two tokens next to each other go too.
+            hex_token: Regex::new(r"[0-9a-fA-F]{64,}").unwrap(),
             tmp: Regex::new(r"(/private)?/var/folders/[^/]+/[^/]+/T").unwrap(),
             email: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
                 .unwrap(),
@@ -252,7 +387,7 @@ impl Scrubber {
             )
             .unwrap(),
             ids: Regex::new(
-                r#""(chatgptAccountId|accountId|account_id|accountUuid|account_uuid|installationId|orgId|org_id|organizationId|organization_id|organizationUuid|organization_uuid|organization|orgName|organizationName|organization_name|userId|user_id|userEmail)"\s*:\s*"[^"]*""#,
+                r#""(chatgptAccountId|accountId|account_id|accountUuid|account_uuid|installationId|orgId|org_id|organizationId|organization_id|organizationUuid|organization_uuid|orgName|organizationName|organization_name|userId|user_id|userEmail)"\s*:\s*"[^"]*""#,
             )
             .unwrap(),
             server_name: Regex::new(r#""serverName"\s*:\s*"([^"]*)""#).unwrap(),
@@ -262,18 +397,17 @@ impl Scrubber {
 
     /// The text with each token and each piece of personal data replaced.
     pub fn scrub(&self, text: &str) -> String {
-        let mut out = self
-            .url_token
-            .replace_all(text, "/mcp/<token>")
-            .into_owned();
+        let mut out = remove_values(text, REMOVED_KEYS);
         out = self
-            .hex_token
-            .replace_all(&out, |caps: &Captures<'_>| {
-                format!("{}<token>{}", &caps[1], &caps[2])
-            })
+            .url_token
+            .replace_all(&out, "/mcp/<token>")
             .into_owned();
+        out = self.hex_token.replace_all(&out, "<token>").into_owned();
         for home in &self.home {
             out = out.replace(home.as_str(), "/HOME");
+        }
+        for dash in &self.home_dash {
+            out = out.replace(dash.as_str(), "-HOME");
         }
         out = self.tmp.replace_all(&out, "/TMP").into_owned();
         out = self.email.replace_all(&out, "EMAIL").into_owned();
@@ -308,6 +442,9 @@ impl Scrubber {
         for host in &self.host {
             out = out.replace(host.as_str(), "HOST");
         }
+        if let Some(users) = &self.users {
+            out = users.replace_all(&out, "USER").into_owned();
+        }
         out
     }
 
@@ -326,14 +463,126 @@ impl Scrubber {
         if self.email.is_match(text) {
             found.push("an e-mail address");
         }
-        if self.home.iter().any(|home| text.contains(home.as_str())) {
+        if self.home.iter().any(|home| text.contains(home.as_str()))
+            || self
+                .home_dash
+                .iter()
+                .any(|dash| text.contains(dash.as_str()))
+        {
             found.push("the home directory");
         }
         if self.host.iter().any(|host| text.contains(host.as_str())) {
             found.push("the host name");
         }
+        if self
+            .users
+            .as_ref()
+            .is_some_and(|users| users.is_match(text))
+        {
+            found.push("the user name");
+        }
+        if REMOVED_KEYS
+            .iter()
+            .any(|key| remove_values(text, &[key]) != text)
+        {
+            found.push("account facts or the setup of the user");
+        }
         found
     }
+}
+
+/// The index after the JSON value that starts at `start` (an object, an
+/// array, a string, or a plain value).
+fn value_end(bytes: &[u8], start: usize) -> usize {
+    let skip_string = |mut i: usize| {
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' {
+                i += 1;
+            }
+            i += 1;
+        }
+        (i + 1).min(bytes.len())
+    };
+    match bytes.get(start) {
+        Some(b'{' | b'[') => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        i = skip_string(i);
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return i + 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            bytes.len()
+        }
+        Some(b'"') => skip_string(start),
+        _ => {
+            let mut i = start;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']') {
+                i += 1;
+            }
+            i
+        }
+    }
+}
+
+/// Replaces the value of each key of `keys` (anywhere in a JSON text) with
+/// `"REMOVED"`, or `"REMOVED (<n> items)"` for a list. A value that is
+/// already a `"REMOVED..."` text stays. The other text, and the order of the
+/// keys, stay as they are.
+fn remove_values(text: &str, keys: &[&str]) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut last) = (0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i = value_end(bytes, i);
+        let end = i.saturating_sub(1).max(start + 1).min(text.len());
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let key = text.get(start + 1..end).unwrap_or("");
+        if j >= bytes.len() || bytes[j] != b':' || !keys.contains(&key) {
+            continue;
+        }
+        let mut k = j + 1;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        let stop = value_end(bytes, k);
+        let value = &text[k..stop];
+        if value.starts_with("\"REMOVED") {
+            i = stop;
+            continue;
+        }
+        let replacement = match serde_json::from_str::<serde_json::Value>(value) {
+            Ok(serde_json::Value::Array(items)) => format!("\"REMOVED ({} items)\"", items.len()),
+            _ => "\"REMOVED\"".to_owned(),
+        };
+        out.push_str(&text[last..k]);
+        out.push_str(&replacement);
+        last = stop;
+        i = stop;
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -660,6 +909,8 @@ pub struct RecordSummary {
     pub new_kinds: Vec<(String, String, usize)>,
     /// The count of raw stdout lines that held a bus token.
     pub token_lines: usize,
+    /// The count of recorded Claude processes.
+    pub claude_processes: usize,
 }
 
 /// Writes a scrubbed copy of each recording of `dir` to
@@ -755,6 +1006,7 @@ pub fn save_recordings(
         }
     }
     let processes = counts.values().sum::<usize>();
+    summary.claude_processes = counts.get("claude").copied().unwrap_or(0);
     result(
         &format!("{test} recordings"),
         &format!(
@@ -772,8 +1024,11 @@ pub fn save_recordings(
     if summary.argv_faults.is_empty() {
         result(
             &format!("{test} launch arguments"),
-            "each Claude process has --strict-mcp-config and no --bare; no argument holds a bus \
-             token",
+            &format!(
+                "each of the {} recorded Claude processes has --strict-mcp-config and no --bare; \
+                 no argument holds a bus token",
+                summary.claude_processes
+            ),
         );
     } else {
         result(

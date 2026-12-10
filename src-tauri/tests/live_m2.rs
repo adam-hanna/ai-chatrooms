@@ -62,17 +62,17 @@ use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
     ActivityKind, CatchUp, CatchUpKind, DecisionAction, DeliveryState, Effort, HoldReason,
     MemberId, MemberState, MessageDraft, MessageView, NewAgent, NewMember, NewRoom, ProviderId,
-    ProviderInstall, RoomAction, RoomEventKind, RoomId, RoomSettings, RoutingState, TurnState,
-    TurnTrigger,
+    ProviderInstall, RoomAction, RoomEventKind, RoomId, RoomSettings, RoomState, RoutingState,
+    TurnState, TurnTrigger, UnixMillis,
 };
 use ai_chatrooms::process::platform::{self, IdentityCheck};
 use ai_chatrooms::process::{ProcessIdentity, ProcessManager, Signal};
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use ai_chatrooms::store::TurnRow;
 use live_common::record::{
-    RecordSummary, TURN_CAP, check_turn_cap, init_log_file, key_offsets, recorded_raw,
-    recording_cli, result, result_block, result_heading, save_recordings, set_turns,
-    token_lines_in_log, turns_spent, version_number,
+    RecordSummary, TURN_CAP, check_turn_cap, finish_log, key_offsets, leaks_in_output,
+    one_at_a_time, recorded_raw, recording_cli, result, result_block, result_heading,
+    save_recordings, set_turns, start_log, turns_spent, version_number,
 };
 use live_common::{
     EVENT_LIMIT, Rig, STATE_FILES, SettingsFiles, Sink, TURN_LIMIT, input, is_turn_end, key_order,
@@ -88,6 +88,18 @@ const STEP_LIMIT: Duration = Duration::from_secs(600);
 
 /// The time between two checks of a wait.
 const POLL: Duration = Duration::from_millis(500);
+
+/// The longest time of the whole scenario test.
+const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
+
+/// The longest hold of a member for a rate limit before the test stops.
+const HOLD_LIMIT: Duration = Duration::from_secs(120);
+
+fn unix_millis() -> UnixMillis {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as UnixMillis)
+}
 
 /// The guardrails of both rooms (#230): depth cap 3, a budget of 25 delivery
 /// turns.
@@ -192,47 +204,70 @@ impl Drop for CoreGuard {
     }
 }
 
-/// Writes the scrubbed recordings to the output folder, also when the test
-/// fails (a failed run is often the one with a new CLI output, for example a
-/// rate limit). Declare it after the temporary directory that holds the raw
-/// records, so that it drops first.
+/// Writes the scrubbed recordings and the scrubbed core log to the output
+/// folder, also when the test fails (a failed run is often the one with a
+/// new CLI output, for example a rate limit). Declare it after the temporary
+/// directories that hold the raw records and the raw log, so that it drops
+/// first.
 struct RecordGuard {
     test: &'static str,
     /// A label and a folder of raw records.
     dirs: Vec<(String, PathBuf)>,
+    /// The raw log of the core, in a temporary directory.
+    log: PathBuf,
     /// The version number of each provider.
     versions: BTreeMap<String, String>,
     done: bool,
 }
 
+/// What the end of a test found in the recordings and the core log.
+struct Saved {
+    /// The lines of the raw core log with a bus token.
+    log_token_lines: Vec<usize>,
+}
+
 impl RecordGuard {
-    fn new(test: &'static str) -> Self {
+    /// Starts the raw core log of the test in `log_dir` (a temporary
+    /// directory).
+    fn new(test: &'static str, log_dir: &Path) -> Self {
+        let log = log_dir.join("core.log");
+        start_log(&log);
         Self {
             test,
             dirs: Vec::new(),
+            log,
             versions: BTreeMap::new(),
             done: false,
         }
     }
 
-    fn save(&self) -> Vec<RecordSummary> {
-        self.dirs
+    fn save(&self) -> (Vec<RecordSummary>, Vec<usize>) {
+        let summaries = self
+            .dirs
             .iter()
             .map(|(label, dir)| {
                 save_recordings(&format!("{}/{label}", self.test), dir, &self.versions)
             })
-            .collect()
+            .collect();
+        (summaries, finish_log(self.test, &self.log))
     }
 
-    /// Saves the recordings, and fails on a broken launch rule.
-    fn finish(mut self) {
+    /// Saves the recordings and the log. Fails on a broken launch rule, and
+    /// when no Claude process was recorded (the check would then be empty).
+    fn finish(mut self) -> Saved {
         self.done = true;
-        let faults: Vec<String> = self
-            .save()
+        let (summaries, log_token_lines) = self.save();
+        let claude: usize = summaries
+            .iter()
+            .map(|summary| summary.claude_processes)
+            .sum();
+        let faults: Vec<String> = summaries
             .into_iter()
             .flat_map(|summary| summary.argv_faults)
             .collect();
         assert!(faults.is_empty(), "launch arguments: {faults:?}");
+        assert!(claude > 0, "no Claude process was recorded");
+        Saved { log_token_lines }
     }
 }
 
@@ -264,8 +299,8 @@ fn versions_of(statuses: &[ai_chatrooms::model::ProviderStatus]) -> BTreeMap<Str
 /// The checks at the end of each test that are not about the agents: no
 /// token in the core log, the settings files did not change, and the state
 /// files (reported only).
-fn end_checks(test: &str, settings: &SettingsFiles, state: &SettingsFiles) {
-    let lines = token_lines_in_log();
+fn end_checks(test: &str, saved: &Saved, settings: &SettingsFiles, state: &SettingsFiles) {
+    let lines = saved.log_token_lines.clone();
     result(
         &format!("{test} core log"),
         &if lines.is_empty() {
@@ -277,6 +312,21 @@ fn end_checks(test: &str, settings: &SettingsFiles, state: &SettingsFiles) {
     assert!(
         lines.is_empty(),
         "the core log holds a bus token at the lines {lines:?}"
+    );
+    let leaks = leaks_in_output();
+    result(
+        &format!("{test} output folder"),
+        &if leaks.is_empty() {
+            "the scrub check found no token, e-mail, home path, host name, user name or account \
+             fact in any file"
+                .to_owned()
+        } else {
+            format!("LEAKS: {leaks:?}")
+        },
+    );
+    assert!(
+        leaks.is_empty(),
+        "the output folder holds data to remove: {leaks:?}"
     );
     settings.assert_same();
     result(
@@ -308,21 +358,70 @@ fn end_checks(test: &str, settings: &SettingsFiles, state: &SettingsFiles) {
 fn m2_0_the_record_helpers_scrub_and_sort_with_no_process() {
     use live_common::record::{Scrubber, is_limit_kind, known_kinds, line_kind};
 
+    // Fake data only: the user "someone" on the host "someones-laptop".
     let token = "ab".repeat(32);
     let scrubber = Scrubber::with(
         vec!["/Users/someone".to_owned()],
         vec!["someones-laptop".to_owned()],
+        vec!["someone".to_owned(), "someone".to_owned(), "ab".to_owned()],
     );
     let raw = format!(
         r#"{{"url":"http://127.0.0.1:4000/mcp/{token}","cwd":"/Users/someone/x","email":"a.b@example.com","planType":"pro","accountId":"acc-1","serverName":"someones-laptop","note":"on someones-laptop","bare":"{token}","d":"cf-ray: 9abc-XYZ, more"}}"#
     );
-    assert_eq!(scrubber.leaks(&raw).len(), 4, "{:?}", scrubber.leaks(&raw));
+    assert_eq!(
+        scrubber.leaks(&raw),
+        [
+            "a bus token",
+            "an e-mail address",
+            "the home directory",
+            "the host name",
+            "the user name"
+        ]
+    );
     let clean = scrubber.scrub(&raw);
     assert_eq!(scrubber.leaks(&clean), Vec::<&str>::new(), "{clean}");
     assert_eq!(
         clean,
         r#"{"url":"http://127.0.0.1:4000/mcp/<token>","cwd":"/HOME/x","email":"EMAIL","planType":"PLAN","accountId":"REMOVED","serverName":"HOST","note":"on HOST","bare":"<token>","d":"cf-ray: SCRUBBED, more"}"#
     );
+    // Each probe of the review of PR #266: the input, then the scrubbed
+    // text. Each input leaks; no output leaks.
+    let probes = [
+        (
+            "-rw-r--r--  1 someone  staff  33 Dec 10 13:11 hello.py".to_owned(),
+            "-rw-r--r--  1 USER  staff  33 Dec 10 13:11 hello.py".to_owned(),
+        ),
+        (
+            "/HOME/.claude/projects/-Users-someone-apps-x/1.jsonl".to_owned(),
+            "/HOME/.claude/projects/-HOME-apps-x/1.jsonl".to_owned(),
+        ),
+        (
+            r#"{"organization":{"uuid":"u-1","name":"Acme Corp"},"account":{"email":"x@y.com","organization":"Acme"},"n":1}"#.to_owned(),
+            r#"{"organization":"REMOVED","account":"REMOVED","n":1}"#.to_owned(),
+        ),
+        (
+            r#"{"type":"system","subtype":"init","slash_commands":["a","b"],"skills":[],"plugins":[{"name":"p","path":"/x/p"}],"agents": ["x"],"model":"m"}"#.to_owned(),
+            r#"{"type":"system","subtype":"init","slash_commands":"REMOVED (2 items)","skills":"REMOVED (0 items)","plugins":"REMOVED (1 items)","agents": "REMOVED (1 items)","model":"m"}"#.to_owned(),
+        ),
+        (
+            r#"{"response":{"commands":[{"name":"c","description":"d, e"}],"models":[]}}"#.to_owned(),
+            r#"{"response":{"commands":"REMOVED (1 items)","models":[]}}"#.to_owned(),
+        ),
+        (
+            format!("two tokens {token}.{token} and {token}{token}"),
+            "two tokens <token>.<token> and <token>".to_owned(),
+        ),
+    ];
+    for (input, expected) in &probes {
+        assert!(!scrubber.leaks(input).is_empty(), "{input}");
+        let output = scrubber.scrub(input);
+        assert_eq!(&output, expected);
+        assert_eq!(scrubber.leaks(&output), Vec::<&str>::new(), "{output}");
+    }
+    // A key in a text value stays; a word that holds a user name stays.
+    let quoted = r#"{"text":"the key \"agents\": is text","w":"someones and absent"}"#;
+    assert_eq!(scrubber.scrub(quoted), quoted);
+    assert_eq!(scrubber.leaks(quoted), Vec::<&str>::new());
     // A path of the vendor docs is not a token, and the bus server name
     // stays.
     let docs = r#"{"u":"https://code.claude.com/docs/en/mcp/configuration","serverName":"room"}"#;
@@ -501,9 +600,13 @@ struct Scenario<'a> {
     /// The turns of the run before this test.
     base_turns: usize,
     events_read: usize,
-    held: BTreeSet<MemberId>,
+    /// Each member that is held for a rate limit now: since when, and the
+    /// time of the end of the hold when the CLI gave it.
+    held: BTreeMap<MemberId, (Instant, Option<UnixMillis>)>,
     ever_held: BTreeSet<MemberId>,
     errors: usize,
+    /// The end of the time of the whole test.
+    deadline: Instant,
 }
 
 impl Scenario<'_> {
@@ -623,9 +726,45 @@ impl Scenario<'_> {
         panic!("{reason}\n{state}");
     }
 
-    /// One check of a wait: the turn meter and the hard stop, the new error
-    /// texts and holds (#206), and a member in `error` or a `failed`
-    /// delivery, which fail the test at once.
+    /// The count of `failed` deliveries of a member in each room.
+    async fn failed_deliveries_of(&self, member: &MemberId) -> usize {
+        let mut failed = 0;
+        for room in &self.rooms {
+            for message in messages(self.core, room).await {
+                failed += self
+                    .core
+                    .store()
+                    .deliveries(room, message.seq)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|delivery| {
+                        delivery.recipient == *member && delivery.state == DeliveryState::Failed
+                    })
+                    .count();
+            }
+        }
+        failed
+    }
+
+    /// The #206 line of a member that was held for a rate limit.
+    async fn rate_limit_line(&self, member: &MemberId) -> usize {
+        let failed = self.failed_deliveries_of(member).await;
+        result(
+            "#206",
+            &format!(
+                "{} ({}) was held for a rate limit; failed deliveries of it: {failed}",
+                self.name(member),
+                self.provider(member)
+            ),
+        );
+        failed
+    }
+
+    /// One check of a wait: the turn meter and the hard stop, the time of
+    /// the test, the new error texts and holds (#206), a room paused at its
+    /// turn budget, a long rate-limit hold, a member in `error` or a
+    /// `failed` delivery. Each of these stops the test at once.
     async fn watch(&mut self) {
         note_processes(self.core, &self.seen);
         let own = self.turn_rows().await.len();
@@ -637,9 +776,38 @@ impl Scenario<'_> {
             ))
             .await;
         }
+        if Instant::now() >= self.deadline {
+            self.stop_and_fail(format!("the test did not end in {RUN_LIMIT:?}"))
+                .await;
+        }
         self.read_events();
+        // A hold for a rate limit is the answer of #206: write its line. A
+        // short hold (the backoff of the supervisor) can end; a long one
+        // ends the test, so that it does not wait for the step limit.
+        let now = unix_millis();
+        let long_hold = self.held.iter().find_map(|(member, (since, until))| {
+            let long = since.elapsed() >= HOLD_LIMIT
+                || until.is_some_and(|until| until - now >= HOLD_LIMIT.as_millis() as i64);
+            long.then(|| member.clone())
+        });
+        if let Some(member) = long_hold {
+            let failed = self.rate_limit_line(&member).await;
+            self.stop_and_fail(format!(
+                "{} is held for a rate limit for more than {HOLD_LIMIT:?} (failed deliveries of \
+                 it: {failed})",
+                self.name(&member)
+            ))
+            .await;
+        }
         for room in self.rooms.clone() {
             let snapshot = get_room_with(self.core, room.clone()).await.unwrap();
+            if snapshot.room.state == RoomState::Paused {
+                self.stop_and_fail(format!(
+                    "room {} paused ({:?}); the room turn budget is {ROOM_TURN_BUDGET}",
+                    snapshot.room.name, snapshot.room.pause_reason
+                ))
+                .await;
+            }
             if let Some(member) = snapshot
                 .members
                 .iter()
@@ -694,7 +862,9 @@ impl Scenario<'_> {
                     let limited = view
                         .hold
                         .is_some_and(|hold| hold.reason == HoldReason::RateLimited);
-                    if limited && self.held.insert(view.id.clone()) {
+                    if limited && !self.held.contains_key(&view.id) {
+                        let until = view.hold.and_then(|hold| hold.until);
+                        self.held.insert(view.id.clone(), (Instant::now(), until));
                         self.ever_held.insert(view.id.clone());
                         result(
                             "#206 rate limit",
@@ -705,7 +875,7 @@ impl Scenario<'_> {
                                 view.hold.and_then(|hold| hold.until)
                             ),
                         );
-                    } else if !limited && self.held.remove(&view.id) {
+                    } else if !limited && self.held.remove(&view.id).is_some() {
                         result(
                             "#206 rate limit",
                             &format!("{} is no longer held: {:?}", view.name, view.state),
@@ -794,8 +964,10 @@ async fn m2_1_two_rooms_with_real_agents() {
     if !live(TEST) {
         return;
     }
+    // The models first: with no model variable, no process starts.
+    let (claude_model, codex_model) = (model_of(CLAUDE), model_of(CODEX));
+    let _one = one_at_a_time(TEST);
     let started = Instant::now();
-    init_log_file();
     result_heading(TEST);
     // The first turns (9), the route (2), two capped loops (8), the late
     // joiner (1): about 20, more when an agent sends more.
@@ -806,7 +978,7 @@ async fn m2_1_two_rooms_with_real_agents() {
     let repo = repo_with_commit();
     let sink = Arc::new(Sink::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut records = RecordGuard::new("m2_1");
+    let mut records = RecordGuard::new("m2_1", data.path());
     let record_dir = data.path().join("records");
     records.dirs.push(("rooms".to_owned(), record_dir.clone()));
 
@@ -857,9 +1029,7 @@ async fn m2_1_two_rooms_with_real_agents() {
         &format!("{TEST} CLIs"),
         &format!(
             "versions {:?}; models: claude {}, codex {}; effort low",
-            records.versions,
-            model_of(CLAUDE),
-            model_of(CODEX)
+            records.versions, claude_model, codex_model
         ),
     );
 
@@ -901,9 +1071,10 @@ async fn m2_1_two_rooms_with_real_agents() {
         members: BTreeMap::new(),
         base_turns: turns_spent(),
         events_read: 0,
-        held: BTreeSet::new(),
+        held: BTreeMap::new(),
         ever_held: BTreeSet::new(),
         errors: 0,
+        deadline: started + RUN_LIMIT,
     };
     run.read_members().await;
     run.wait_at_rest("step 1: each agent of both rooms is idle after its first turn")
@@ -999,9 +1170,26 @@ async fn m2_1_two_rooms_with_real_agents() {
             .any(|message| message.seq > unaddressed && targets.contains(&message.from))
     })
     .await;
+    // The routed worker got the message with the routed-by header
+    // (design-m2 7.2).
+    let header = format!("routed to you by \"{LEAD}\"");
+    let mut with_header = false;
+    for target in &targets {
+        for row in core.store().supervisor().turns_of(target).await.unwrap() {
+            with_header |= row.trigger != TurnTrigger::Start
+                && row
+                    .input
+                    .contains(&format!("#{unaddressed} from \"human\""))
+                && row.input.contains(&header);
+        }
+    }
+    assert!(with_header, "the routed worker got the routed-by header");
     result(
         "M2 step 2",
-        &format!("the routed worker {routed_to:?} answered; the decision is in read_messages"),
+        &format!(
+            "the routed worker {routed_to:?} got #{unaddressed} with the header `{header}` and \
+             answered; the decision is in read_messages"
+        ),
     );
 
     let capped_in = async |room: &RoomId, after: i64| -> Option<MessageView> {
@@ -1097,6 +1285,7 @@ async fn m2_1_two_rooms_with_real_agents() {
     // -----------------------------------------------------------------
     // Step 4: a late joiner with the catch-up "last 5 messages".
     // -----------------------------------------------------------------
+    let before_join = messages(&core, &room_a).await.len();
     let joined = add_member_with(
         &core,
         room_a.clone(),
@@ -1115,12 +1304,23 @@ async fn m2_1_two_rooms_with_real_agents() {
     run.wait_at_rest("step 4: the late joiner did its first turn")
         .await;
     let late_turns = core.store().supervisor().turns_of(&late).await.unwrap();
+    let catch_up = late_turns
+        .iter()
+        .filter(|turn| turn.trigger == TurnTrigger::Start)
+        .find(|turn| turn.input.contains("You joined the room"))
+        .expect("the first turn of late is the catch-up");
+    // Each message of the catch-up ends with a line `<<<<marker> end #<seq>>>>`.
+    let expected = before_join.min(CATCH_UP_COUNT as usize);
+    let items = catch_up.input.matches(" end #").count();
+    assert_eq!(
+        items, expected,
+        "the catch-up holds the last {expected} messages"
+    );
     assert!(
-        late_turns
-            .iter()
-            .filter(|turn| turn.trigger == TurnTrigger::Start)
-            .any(|turn| turn.input.contains("You joined the room")),
-        "the first turn of late is the catch-up"
+        catch_up
+            .input
+            .contains(&format!("The last {expected} messages before you joined")),
+        "the catch-up header names {expected} messages"
     );
     assert!(
         room_events(&core, &room_a)
@@ -1143,8 +1343,9 @@ async fn m2_1_two_rooms_with_real_agents() {
     result(
         "M2 step 4",
         &format!(
-            "late joined with the catch-up of the last {CATCH_UP_COUNT} messages (first turn \
-             input in the catch-up form, room event MemberJoined), and answered the task #{task}"
+            "late joined with the catch-up \"last {CATCH_UP_COUNT}\": its first turn held \
+             {items} messages ({before_join} in the room), room event MemberJoined; it answered \
+             the task #{task}"
         ),
     );
 
@@ -1206,28 +1407,7 @@ async fn m2_1_two_rooms_with_real_agents() {
         );
     } else {
         for member in run.ever_held.clone() {
-            let mut failed = 0;
-            for room in [&room_a, &room_b] {
-                for message in messages(&core, room).await {
-                    failed += core
-                        .store()
-                        .deliveries(room, message.seq)
-                        .await
-                        .unwrap()
-                        .iter()
-                        .filter(|delivery| {
-                            delivery.recipient == member && delivery.state == DeliveryState::Failed
-                        })
-                        .count();
-                }
-            }
-            result(
-                "#206",
-                &format!(
-                    "{} was held for a rate limit; failed deliveries of it: {failed}",
-                    run.name(&member)
-                ),
-            );
+            let failed = run.rate_limit_line(&member).await;
             assert_eq!(failed, 0, "a rate limit fails no delivery");
         }
     }
@@ -1255,8 +1435,8 @@ async fn m2_1_two_rooms_with_real_agents() {
         &format!("{TEST} processes"),
         &format!("{} processes seen, none left", processes.len()),
     );
-    records.finish();
-    end_checks(TEST, &settings, &state);
+    let saved = records.finish();
+    end_checks(TEST, &saved, &settings, &state);
     println!(
         "LIVE {TEST}: passed; {total} turns (run total {}); {:.0?}",
         turns_spent(),
@@ -1325,16 +1505,37 @@ fn long_result(lines: &[String]) {
         return;
     };
     let offsets = key_offsets(longest, &["terminal_reason", "is_error", "result", "type"]);
+    let at = |key: &str| {
+        offsets
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, at)| *at)
+    };
+    // The driver reads only the start of a line that is too long, and takes a
+    // start with a top-level `terminal_reason` and no `type` as a `result`
+    // (#170). The facts that matter: what comes before the text.
+    let before = |key: &str| match (at(key), at("result")) {
+        (Some(key_at), Some(text_at)) => {
+            if key_at < text_at {
+                "yes"
+            } else {
+                "no"
+            }
+        }
+        _ => "the key is missing",
+    };
     result_block(
         "#182 key order of the longest result line",
         &[
             format!(
-                "bytes {}; byte offsets of the top-level keys: {offsets:?}; terminal_reason in \
-                 the first 8 KiB: {}",
-                longest.len(),
-                offsets
-                    .iter()
-                    .any(|(key, at)| key == "terminal_reason" && *at < 8192)
+                "bytes {}; byte offsets of the top-level keys: {offsets:?}",
+                longest.len()
+            ),
+            format!(
+                "before the result text: terminal_reason {}, is_error {}, type {}",
+                before("terminal_reason"),
+                before("is_error"),
+                before("type")
             ),
             format!("keys: {:?}", key_order(longest)),
         ],
@@ -1347,23 +1548,33 @@ async fn m2_2_claude_queued_input_at_an_exit_and_recordings() {
     if !live(TEST) {
         return;
     }
-    init_log_file();
+    // The model first: with no model variable, no process starts.
+    let wanted = model_of(CLAUDE);
+    let _one = one_at_a_time(TEST);
     result_heading(TEST);
     // The first turn, the queued input, the turn of the CLI, a turn after the
     // resume, the question.
     check_turn_cap(5, TEST);
     let settings = SettingsFiles::snapshot();
     let state = SettingsFiles::snapshot_of(STATE_FILES);
-    let rig = Rig::new(claude::factory::new_factory(), &[AGENT], &[]).await;
-    let mut records = RecordGuard::new("m2_2");
-    let first_dir = rig.data.path().join("records-first");
-    let resume_dir = rig.data.path().join("records-resume");
+    // The raw log and the raw records. The guard drops after the rig (which
+    // stops each process) and before this directory.
+    let temp = tempfile::tempdir().unwrap();
+    let mut records = RecordGuard::new("m2_2", temp.path());
+    let first_dir = temp.path().join("records-first");
+    let resume_dir = temp.path().join("records-resume");
     records.dirs.push(("first".to_owned(), first_dir.clone()));
     records.dirs.push(("resume".to_owned(), resume_dir.clone()));
+    let rig = Rig::new(claude::factory::new_factory(), &[AGENT], &[]).await;
     records.versions = versions_of(&rig.service.statuses());
     let member = rig.member(AGENT);
     std::fs::write(rig.work.path().join("wait.sh"), WAIT_SH).unwrap();
     let (model, effort) = live_common::model(&rig, &member).await;
+    assert_eq!(
+        model.as_deref(),
+        Some(wanted.as_str()),
+        "the test runs on the model of the variable"
+    );
     let first_cli = recording_cli(&first_dir, CLAUDE, &rig.executable);
     let cfg = rig.config(&member, model.clone(), effort, INSTRUCTIONS);
     let (mut driver, mut events, session) = started(&rig, &member, &cfg, Some(&first_cli)).await;
@@ -1372,7 +1583,15 @@ async fn m2_2_claude_queued_input_at_an_exit_and_recordings() {
     // The first turn starts a background task and ends.
     let out = turn(&rig, &mut driver, &mut events, "i1", FIRST).await;
     assert_eq!(stop_of(&out), Some(StopReason::Completed));
-    let at_result = raw_first().len();
+    // The index after the `result` line: the lines that came in the same
+    // read as the `result` are after it.
+    let at_result = {
+        let lines = raw_first();
+        lines
+            .iter()
+            .rposition(|line| kind(line).starts_with("result/"))
+            .map_or(lines.len(), |at| at + 1)
+    };
 
     // #182 item 4: what the CLI prints after the `result` while the task
     // runs. When the task ends, write the next prompt at once, so that it is
@@ -1477,10 +1696,28 @@ async fn m2_2_claude_queued_input_at_an_exit_and_recordings() {
                     live_common::briefs(&after)
                 );
             } else {
+                let tool_call = matches!(cli.last(), Some(DriverEvent::ToolCall { .. }));
+                let why = match (tool_call, cli_turn.is_some()) {
+                    (true, _) => {
+                        // A tool call with no separate turn of the CLI: the
+                        // CLI may have run its own turn as a part of the
+                        // turn of the input. Count it.
+                        rig.count_turn();
+                        "the driver reported no separate turn of the CLI, and `sh wait.sh` ran in \
+                         the turn of the input, so the input started before an exit"
+                    }
+                    (false, true) => {
+                        "the turn of the CLI ended with no call of `sh wait.sh`, so the input \
+                         started after it, before an exit"
+                    }
+                    (false, false) => {
+                        "the input ran with no turn of the CLI before it, so it started before an \
+                         exit"
+                    }
+                };
                 result(
                     "#204 P3-2",
-                    "not answered in this run: the turn of the CLI ended with no tool call, so \
-                     the input started before an exit. Run the test again.",
+                    &format!("not answered in this run: {why}. Run the test again."),
                 );
                 let prompt_done = cli.iter().any(|event| {
                     matches!(event, DriverEvent::TurnCompleted { turn_id, .. } if *turn_id == prompt_turn)
@@ -1581,10 +1818,10 @@ async fn m2_2_claude_queued_input_at_an_exit_and_recordings() {
     let mut lines = recorded_raw(&first_dir, CLAUDE);
     lines.extend(recorded_raw(&resume_dir, CLAUDE));
     long_result(&lines);
-    records.finish();
+    let saved = records.finish();
     let turns = rig.turns();
     rig.finish(TEST).await;
-    end_checks(TEST, &settings, &state);
+    end_checks(TEST, &saved, &settings, &state);
     result(
         &format!("{TEST} turns"),
         &format!("{turns} turns (run total {})", turns_spent()),
