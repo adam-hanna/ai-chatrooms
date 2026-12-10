@@ -21,37 +21,56 @@
 //! size limit of a claim). It does not call the code under test, and it
 //! states the limits itself.
 //!
-//! No assertion depends on time, and no test sleeps. Each case is
-//! deterministic for its list of operations. No wait of the test depends on a
-//! correct hub: a wait for a hold also ends when the held command answers,
-//! and a case that hangs anyway fails after `CASE_LIMIT` with its operations.
-//! Set `PROPTEST_CASES` for a long run, for example
-//! `PROPTEST_CASES=5000 pnpm --dir <worktree> test:rust -- --test hub_property`.
+//! A second model, at the end of the file, covers the operations of M2
+//! (`docs/design-m2.md`, section 12; issue #229): the moderator, the room
+//! lifecycle, the guardrails and the routing timeout on a manual clock. Its
+//! header gives its checks.
+//!
+//! No assertion depends on time, and no test sleeps. Each case of the M1
+//! model is deterministic for its list of operations; the M2 model reads the
+//! two values that the store takes from the system time. No wait of the test
+//! depends on a correct hub: a wait for a hold also ends when the held
+//! command answers, and a case that hangs anyway fails after `CASE_LIMIT`
+//! with its operations. Set `HUB_PROPERTY_CASES` for a long run, for example
+//! `HUB_PROPERTY_CASES=5000 pnpm --dir <worktree> test:rust --test hub_property`:
+//! the sequential M1 test runs that count, and the concurrent test and the
+//! M2 test each run a quarter of it. `PROPTEST_CASES` also works, but proptest
+//! applies it after this file, so each test then runs exactly that count.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
+use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
 use ai_chatrooms::events::{EventSink, UiEvent};
-use ai_chatrooms::hub::{HubError, HubHandle, PostOrigin, SupervisorLink, TurnBatch, spawn_hub};
-use ai_chatrooms::model::{
-    ALL_MEMBERS, Delivery, DeliveryState, HUMAN_MEMBER_NAME, InputId, MemberId, MemberKind,
-    Message, MessageDraft, MessageKind, NewAgent, NewRoom, PostReceipt, ProviderId, RoomId,
-    RoomSettings, RoomState, RoutingState, Seq, TurnId,
+use ai_chatrooms::hub::{
+    Claim, HubError, HubHandle, HubOptions, ItemRouting, PostOrigin, SupervisorLink, TurnBatch,
+    spawn_hub_with,
 };
-use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, RecoveryReport, Store, StoreError};
+use ai_chatrooms::model::{
+    ALL_MEMBERS, DecisionAction, DecisionDraft, Delivery, DeliveryState, HUMAN_MEMBER_NAME, Hold,
+    HoldReason, InputId, MemberId, MemberKind, Message, MessageDraft, MessageKind, NewAgent,
+    NewRoom, PauseReason, PostReceipt, ProviderId, RoomAction, RoomId, RoomPatch, RoomSettings,
+    RoomState, Route, RoutingState, Seq, SessionId, SessionOrigin, SessionRowId, TurnId,
+    TurnTrigger, UnixMillis,
+};
+use ai_chatrooms::store::{
+    DATABASE_FILE, InputOutcome, NewTurn, RecoveryReport, Store, StoreError,
+};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-/// The count of cases of the sequential test when `PROPTEST_CASES` is not set.
+/// The count of cases of the sequential test when `HUB_PROPERTY_CASES` is not
+/// set.
 const DEFAULT_CASES: u32 = 256;
 /// The count of cases of the concurrent test is this part of the count of the
 /// sequential test.
@@ -82,9 +101,11 @@ const CLAIM_LIMIT: usize = 64 * 1024;
 /// of the other sizes are more than the limit.
 const LARGE_BODIES: [usize; 4] = [MAX_BODY, MAX_BODY / 2, 22 * 1024 + 7, 27_000];
 
-/// The proptest settings. `PROPTEST_CASES` replaces the default count.
+/// The proptest settings. `HUB_PROPERTY_CASES` replaces the default count.
+/// proptest applies `PROPTEST_CASES` after this function, so that variable
+/// gives each test the same count.
 fn config(default_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
+    let cases = std::env::var("HUB_PROPERTY_CASES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default_cases);
@@ -197,6 +218,10 @@ struct Recorder {
     arm: Mutex<Option<Arm>>,
     /// The room of each agent. A member never changes its room.
     rooms: Mutex<BTreeMap<MemberId, RoomId>>,
+    /// The M2 test: a wake with no pending delivery is correct. `Resume`,
+    /// new settings and a free turn slot wake members with nothing to claim
+    /// (`docs/design-m2.md`, sections 5.5 and 5.6).
+    any_wake: AtomicBool,
 }
 
 impl Recorder {
@@ -263,7 +288,10 @@ impl SupervisorLink for Recorder {
         // pending delivery. The test also gets the `next_seq` of the room, so
         // that it can prove that the wake of a send came after its commit.
         let mut next_seq = 0;
-        if let Some(store) = self.store() {
+        if let Some(store) = self
+            .store()
+            .filter(|_| !self.any_wake.load(Ordering::Relaxed))
+        {
             let room = lock(&self.rooms).get(&member).cloned();
             let read = read_now(async {
                 let Some(room) = room else {
@@ -430,6 +458,7 @@ fn launch(
     store: &Store,
     rec: &Arc<Recorder>,
     room_state: Option<(RoomId, RoomState)>,
+    clock: Option<Arc<ManualClock>>,
 ) -> impl Future<Output = (HubHandle, JoinHandle<()>, RecoveryReport)> {
     let store = store.clone();
     let rec = Arc::clone(rec);
@@ -442,7 +471,11 @@ fn launch(
         *lock(&rec.store) = Some(store.clone());
         let link: Arc<dyn SupervisorLink> = Arc::clone(&rec) as Arc<dyn SupervisorLink>;
         let events: Arc<dyn EventSink> = Arc::clone(&rec) as Arc<dyn EventSink>;
-        let (hub, task) = spawn_hub(writer, store, link, events);
+        let clock: Arc<dyn WallClock> = match clock {
+            Some(clock) => clock,
+            None => Arc::new(SystemClock),
+        };
+        let (hub, task) = spawn_hub_with(writer, store, link, events, HubOptions { clock });
         (hub, task, report)
     }
 }
@@ -454,16 +487,22 @@ struct Harness {
     hub: HubHandle,
     task: Option<JoinHandle<()>>,
     rec: Arc<Recorder>,
+    /// The wall clock of the hub: `None` for the system clock.
+    clock: Option<Arc<ManualClock>>,
 }
 
 impl Harness {
     async fn open() -> Self {
+        Self::open_with(None).await
+    }
+
+    async fn open_with(clock: Option<Arc<ManualClock>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DATABASE_FILE);
         std::fs::write(&path, template().await).unwrap();
         let store = Store::open(&path).await.unwrap();
         let rec = Arc::new(Recorder::default());
-        let (hub, task, report) = launch(&store, &rec, None).await;
+        let (hub, task, report) = launch(&store, &rec, None, clock.clone()).await;
         assert_eq!(report, RecoveryReport::default());
         Self {
             dir,
@@ -472,6 +511,7 @@ impl Harness {
             hub,
             task: Some(task),
             rec,
+            clock,
         }
     }
 
@@ -482,31 +522,47 @@ impl Harness {
     /// Makes a room with these agents. Returns the room, the human and the
     /// agents in the order of `agents`.
     async fn room(&self, name: &str, agents: &[String]) -> (RoomId, MemberId, Vec<MemberId>) {
+        // The model of M1 has no limit of concurrent turns and no depth cap
+        // (PRD 7.5): the limits are over what a case can reach, so they
+        // never hold a claim or cap a message. The M2 test models them.
+        let settings = RoomSettings {
+            concurrent_turns: 16,
+            depth_cap: 100,
+            ..RoomSettings::default()
+        };
+        self.room_with(name, agents, None, settings).await
+    }
+
+    /// Makes a room with these agents, the agent `moderator` as its
+    /// moderator, and these settings. Returns the room, the human and the
+    /// agents in the order of `agents`.
+    async fn room_with(
+        &self,
+        name: &str,
+        agents: &[String],
+        moderator: Option<usize>,
+        settings: RoomSettings,
+    ) -> (RoomId, MemberId, Vec<MemberId>) {
         let spec = NewRoom {
             name: name.to_owned(),
             brief: String::new(),
             repo_path: self.dir.path().to_str().unwrap().to_owned(),
             agents: agents
                 .iter()
-                .map(|agent| NewAgent {
+                .enumerate()
+                .map(|(index, agent)| NewAgent {
                     name: agent.clone(),
                     role: "worker".to_owned(),
                     provider: ProviderId::from("test-provider"),
                     model: None,
                     effort: None,
                     prompt: String::new(),
-                    is_moderator: false,
+                    is_moderator: moderator == Some(index),
                     worktree: false,
                 })
                 .collect(),
             base_branch: None,
-            // The model of M1 has no limit of concurrent turns (PRD 7.5):
-            // the limit is over the count of agents, so it never holds a
-            // claim. #229 adds the M2 guardrails to the model.
-            settings: RoomSettings {
-                concurrent_turns: 16,
-                ..RoomSettings::default()
-            },
+            settings,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let room = snapshot.room.id;
@@ -552,7 +608,7 @@ impl Harness {
         *lock(&self.rec.store) = None;
         drop(self.store.take());
         let store = Store::open(&self.path).await.unwrap();
-        let (hub, task, report) = launch(&store, &self.rec, room_state).await;
+        let (hub, task, report) = launch(&store, &self.rec, room_state, self.clock.clone()).await;
         self.store = Some(store);
         self.hub = hub;
         self.task = Some(task);
@@ -1788,14 +1844,13 @@ impl Runner {
 
     async fn claim(&mut self, agent: usize) {
         let input = self.model.new_input();
-        let batch = self
+        let answer = self
             .h
             .hub
             .claim_deliveries(self.agents[agent].clone(), InputId::from(input.as_str()))
             .await
-            .unwrap_or_else(|error| panic!("{}: the claim failed: {error:?}", self.step))
-            .into_batch();
-        self.check_batch(agent, batch.as_ref());
+            .unwrap_or_else(|error| panic!("{}: the claim failed: {error:?}", self.step));
+        self.check_claim(agent, &answer);
         let seqs = self.model.claim(agent, &input);
         if !seqs.is_empty() {
             self.model.open[agent].push_back(OpenInput {
@@ -1820,17 +1875,45 @@ impl Runner {
         self.check_rows(&[agent], &[]).await;
     }
 
+    /// The answer of a claim (`docs/design-m2.md`, section 5.5). A paused
+    /// room holds the pending deliveries: `Held(RoomPaused)`. A member with
+    /// no pending delivery gets `Nothing`, also in a paused room. The room
+    /// of the M1 test has no budget, no turn rows and no limit of concurrent
+    /// turns that a case can reach, so no other hold comes.
+    fn check_claim(&self, agent: usize, answer: &Claim) {
+        let held = self.model.paused && !self.model.pending(agent).is_empty();
+        match answer {
+            Claim::Batch(batch) => self.check_batch(agent, batch),
+            Claim::Nothing => {
+                let expected = self.model.claimable(agent);
+                assert!(
+                    expected.is_empty() && !held,
+                    "{}: the claim answered Nothing, the model has pending {expected:?} (held: {held})",
+                    self.step
+                );
+            }
+            Claim::Held(hold) => {
+                assert!(
+                    held,
+                    "{}: the claim answered {hold:?}, but the room is not paused or the member has nothing pending",
+                    self.step
+                );
+                assert_eq!(
+                    *hold,
+                    Hold {
+                        reason: HoldReason::RoomPaused,
+                        until: None
+                    },
+                    "{}: the hold of a paused room",
+                    self.step
+                );
+            }
+        }
+    }
+
     /// The batch holds each pending delivery of the agent, in `seq` order.
-    fn check_batch(&self, agent: usize, batch: Option<&TurnBatch>) {
+    fn check_batch(&self, agent: usize, batch: &TurnBatch) {
         let expected = self.model.claimable(agent);
-        let Some(batch) = batch else {
-            assert!(
-                expected.is_empty(),
-                "{}: the claim answered None, the model has pending {expected:?}",
-                self.step
-            );
-            return;
-        };
         let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
         // Check 6: no message of an earlier open input of the agent.
         for open in &self.model.open[agent] {
@@ -2913,5 +2996,2679 @@ proptest! {
         plans in vec(vec(concurrent_send(), 1..=25), 4),
     ) {
         run_with_limit(&plans.clone(), run_concurrent(plans));
+    }
+}
+
+// ===== M2: the moderator, the room lifecycle and the guardrails =====
+//
+// Issue #229 (`docs/design-m2.md`, section 12). A second model plays a room
+// with an optional moderator and random settings against the real hub, with
+// a manual wall clock. The operations: sends of the human and the agents
+// (with the reply decision and duplicates), claims, finishes, route,
+// dismiss, Continue, the close proposal, pause, resume, close, reopen, the
+// remove of a member, new settings, time that passes (the routing timeout
+// and the turn rate) and crashes.
+//
+// After each operation the test reads each row of the room with its own
+// SQLite connection and compares it with the model: the room, the members,
+// each message, each delivery, each decision and each turn row. It also
+// compares the answer, the wakes and the pending count of each
+// `MemberChanged` event. Then it checks liveness: an idle agent whose claim
+// the gate opens has a wake (or a timer of its turn rate hold) that makes
+// the supervisor claim (review of PR #240). At the end a drain plays the
+// supervisor and the human until nothing is pending: `seq` has no gaps and
+// each delivery is `done` or `failed`.
+//
+// Two values come from the system time and not from the manual clock: the
+// `created_at` of a message and the `started_at` of a turn row. The model
+// reads them from the rows and uses them as the hub does: in the duplicate
+// check, in the turn rate and in the deadline that a restart computes
+// (`docs/design-m2.md`, section 5.4).
+
+/// The count of cases of the M2 test when `HUB_PROPERTY_CASES` is not set.
+const M2_DEFAULT_CASES: u32 = 128;
+/// The count of cases of the M2 test is this part of `HUB_PROPERTY_CASES`.
+const M2_DIVISOR: u32 = 4;
+/// The highest count of agents in the room of the M2 test.
+const M2_MAX_AGENTS: usize = 4;
+const SECOND: UnixMillis = 1_000;
+/// The window of the turn rate (PRD 7.5, "Turns per agent per hour").
+const HOUR: UnixMillis = 3_600 * SECOND;
+/// The steps of the manual clock. No sum of a few steps is near the
+/// duplicate window (60 s) or the turn rate window (1 h), so the small part
+/// of real time in `created_at` and `started_at` does not change a result
+/// from run to run.
+const STEPS: [UnixMillis; 4] = [7 * SECOND, 95 * SECOND, 310 * SECOND, 3_700 * SECOND];
+
+fn m2_config() -> ProptestConfig {
+    let base = config(M2_DEFAULT_CASES * M2_DIVISOR);
+    ProptestConfig {
+        cases: (base.cases / M2_DIVISOR).max(1),
+        ..base
+    }
+}
+
+/// A name in a `to` or a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum To {
+    Agent(usize),
+    Human,
+    All,
+}
+
+/// Who calls a decision or a close proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    Human,
+    /// The agent with `is_moderator` (agent 0 in a room with no moderator),
+    /// also when it is removed.
+    Moderator,
+    Agent(usize),
+}
+
+/// Indexes into the values of each setting (`settings_of`).
+#[derive(Debug, Clone, Copy)]
+struct SettingsPick {
+    depth_cap: u8,
+    turns: u8,
+    concurrent: u8,
+    budget: u8,
+    duplicate: bool,
+    short_timeout: bool,
+}
+
+fn settings_of(pick: SettingsPick) -> RoomSettings {
+    let at = |values: &[u32], index: u8| values[usize::from(index) % values.len()];
+    // A budget holds before the turn rate, so most rooms have none: then
+    // the turn rate holds too.
+    let budgets = [None, None, None, Some(1), Some(3)];
+    RoomSettings {
+        depth_cap: at(&[1, 1, 2, 100], pick.depth_cap),
+        turns_per_agent_per_hour: at(&[1, 1, 2, 600], pick.turns),
+        concurrent_turns: at(&[1, 2, 3, 16], pick.concurrent),
+        turn_budget: budgets[usize::from(pick.budget) % budgets.len()],
+        duplicate_window_secs: if pick.duplicate { 60 } else { 0 },
+        routing_timeout_secs: if pick.short_timeout { 30 } else { 300 },
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Op2 {
+    /// `from`: `None` for the human. `repeat`: send the body and the names
+    /// of the last send of the same sender again (the duplicate check).
+    Send {
+        from: Option<usize>,
+        to: Vec<To>,
+        fyi: bool,
+        reply_to: Option<u8>,
+        repeat: bool,
+    },
+    /// `start`: the supervisor writes a turn row for the batch.
+    Claim {
+        agent: usize,
+        start: bool,
+    },
+    /// One whole turn of the agent: a claim, and with a batch a send to
+    /// `to` in the turn (`to` empty: no send) and the end of the turn. It
+    /// makes chains of messages, so that the depth cap and the re-flag
+    /// come often. `decide`: the moderator decides one `needs_routing`
+    /// item of its batch in the turn (a pick and a route, `None` for a
+    /// dismiss), as it does through the bus.
+    Turn {
+        agent: usize,
+        to: Vec<To>,
+        outcome: Outcome,
+        decide: Option<(u8, Option<Vec<To>>)>,
+    },
+    Finish {
+        agent: usize,
+        outcome: Outcome,
+        picks: Vec<u8>,
+    },
+    /// `route`: `None` for a dismiss. `undecided`: pick an undecided
+    /// message when one exists.
+    Decide {
+        by: Caller,
+        pick: u8,
+        undecided: bool,
+        route: Option<Vec<To>>,
+        note: bool,
+    },
+    /// `capped`: pick a capped message when one exists.
+    Continue {
+        pick: u8,
+        capped: bool,
+    },
+    ProposeClose {
+        by: Caller,
+    },
+    AnswerClose {
+        accept: bool,
+    },
+    Room(RoomAction),
+    Remove {
+        agent: usize,
+    },
+    Settings(SettingsPick),
+    Advance(u8),
+    Crash,
+}
+
+#[derive(Debug, Clone)]
+struct Case2 {
+    agents: usize,
+    moderator: Option<usize>,
+    settings: SettingsPick,
+    ops: Vec<Op2>,
+}
+
+fn settings_pick() -> impl Strategy<Value = SettingsPick> {
+    (
+        any::<u8>(),
+        any::<u8>(),
+        any::<u8>(),
+        any::<u8>(),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(depth_cap, turns, concurrent, budget, duplicate, short_timeout)| SettingsPick {
+                depth_cap,
+                turns,
+                concurrent,
+                budget,
+                duplicate,
+                short_timeout,
+            },
+        )
+}
+
+fn op2() -> impl Strategy<Value = Op2> {
+    let agent = || 0..M2_MAX_AGENTS;
+    let name = || {
+        prop_oneof![
+            6 => (0..M2_MAX_AGENTS).prop_map(To::Agent),
+            1 => Just(To::Human),
+            1 => Just(To::All),
+        ]
+    };
+    let outcome = prop_oneof![
+        3 => Just(Outcome::Done),
+        2 => Just(Outcome::CountedRetry),
+        1 => Just(Outcome::UncountedRetry),
+    ];
+    let caller = prop_oneof![
+        3 => Just(Caller::Human),
+        3 => Just(Caller::Moderator),
+        1 => (0..M2_MAX_AGENTS).prop_map(Caller::Agent),
+    ];
+    let proposer = prop_oneof![
+        3 => Just(Caller::Moderator),
+        1 => (0..M2_MAX_AGENTS).prop_map(Caller::Agent),
+    ];
+    // A closed room refuses most operations, so a reopen comes soon.
+    let action = prop_oneof![
+        3 => Just(RoomAction::Pause),
+        3 => Just(RoomAction::Resume),
+        1 => Just(RoomAction::Close),
+        5 => Just(RoomAction::Reopen),
+    ];
+    prop_oneof![
+        7 => (
+            proptest::option::weighted(0.6, agent()),
+            vec(name(), 0..=3),
+            proptest::bool::weighted(0.1),
+            proptest::option::weighted(0.25, any::<u8>()),
+            proptest::bool::weighted(0.15),
+        )
+            .prop_map(|(from, to, fyi, reply_to, repeat)| Op2::Send { from, to, fyi, reply_to, repeat }),
+        4 => (agent(), proptest::bool::weighted(0.85))
+            .prop_map(|(agent, start)| Op2::Claim { agent, start }),
+        6 => (
+            agent(),
+            vec(name(), 0..=2),
+            outcome.clone(),
+            proptest::option::weighted(
+                0.6,
+                (any::<u8>(), proptest::option::weighted(0.5, vec(name(), 1..=2))),
+            ),
+        )
+            .prop_map(|(agent, to, outcome, decide)| Op2::Turn { agent, to, outcome, decide }),
+        4 => (agent(), outcome, vec(any::<u8>(), 1..=2))
+            .prop_map(|(agent, outcome, picks)| Op2::Finish { agent, outcome, picks }),
+        4 => (
+            caller,
+            any::<u8>(),
+            proptest::bool::weighted(0.85),
+            proptest::option::weighted(0.6, vec(name(), 1..=2)),
+            any::<bool>(),
+        )
+            .prop_map(|(by, pick, undecided, route, note)| Op2::Decide { by, pick, undecided, route, note }),
+        3 => (any::<u8>(), proptest::bool::weighted(0.95))
+            .prop_map(|(pick, capped)| Op2::Continue { pick, capped }),
+        2 => proposer.prop_map(|by| Op2::ProposeClose { by }),
+        2 => proptest::bool::weighted(0.6).prop_map(|accept| Op2::AnswerClose { accept }),
+        3 => action.prop_map(Op2::Room),
+        1 => agent().prop_map(|agent| Op2::Remove { agent }),
+        1 => settings_pick().prop_map(Op2::Settings),
+        2 => any::<u8>().prop_map(Op2::Advance),
+        1 => Just(Op2::Crash),
+    ]
+}
+
+fn case2() -> impl Strategy<Value = Case2> {
+    (
+        2..=M2_MAX_AGENTS,
+        proptest::option::weighted(0.75, 0..M2_MAX_AGENTS),
+        settings_pick(),
+        vec(op2(), 1..=40),
+    )
+        .prop_map(|(agents, moderator, settings, ops)| Case2 {
+            agents,
+            moderator: moderator.map(|index| index % agents),
+            settings,
+            ops,
+        })
+}
+
+// ----- The M2 model -----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Del2 {
+    state: DeliveryState,
+    attempts: u32,
+    input: Option<String>,
+    turn: Option<String>,
+    needs_routing: bool,
+    reflagged: bool,
+    routed_by: Option<Who>,
+    route_note: Option<String>,
+}
+
+impl Del2 {
+    fn new(needs_routing: bool) -> Self {
+        Self {
+            state: DeliveryState::Pending,
+            attempts: 0,
+            input: None,
+            turn: None,
+            needs_routing,
+            reflagged: false,
+            routed_by: None,
+            route_note: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Msg2 {
+    from: Who,
+    to: Vec<Who>,
+    kind: MessageKind,
+    body: String,
+    reply_to: Option<Seq>,
+    depth: u32,
+    routing: RoutingState,
+    /// From the row: the store writes the system time.
+    created_at: UnixMillis,
+    decision: Option<(Who, &'static str)>,
+}
+
+#[derive(Debug, Clone)]
+struct Turn2 {
+    id: String,
+    member: usize,
+    /// From the row: the store writes the system time.
+    started_at: UnixMillis,
+    counted: bool,
+}
+
+/// The room events that move a routing deadline (`docs/design-m2.md`,
+/// section 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ev {
+    Closed,
+    Reopened,
+    Continued(Seq),
+}
+
+#[derive(Debug, Clone)]
+struct RoomEv {
+    kind: Ev,
+    at: UnixMillis,
+    at_seq: Seq,
+}
+
+#[derive(Debug, Clone)]
+struct Open2 {
+    id: String,
+    turn: Option<String>,
+}
+
+/// What the claim gate gives (`docs/design-m2.md`, section 5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// No pending delivery that starts a turn, a closed room, or a removed
+    /// member.
+    Nothing,
+    Paused,
+    /// The turn budget is used: the claim pauses the room.
+    PauseRoom,
+    Busy,
+    TurnLimit(UnixMillis),
+    Open,
+}
+
+/// The answer of a command, by name, for the comparison with the hub.
+fn error_name(error: &HubError) -> String {
+    match error {
+        HubError::RoomClosed => "RoomClosed".to_owned(),
+        HubError::UnknownMember { .. } => "UnknownMember".to_owned(),
+        HubError::AllNotAllowed => "AllNotAllowed".to_owned(),
+        HubError::NoRecipient => "NoRecipient".to_owned(),
+        HubError::MemberNotFound(_) => "MemberNotFound".to_owned(),
+        HubError::InvalidArguments(_) => "InvalidArguments".to_owned(),
+        HubError::DuplicateSend { .. } => "DuplicateSend".to_owned(),
+        HubError::NotModerator => "NotModerator".to_owned(),
+        HubError::NotUndecided { seq, state } => format!("NotUndecided({seq}, {state})"),
+        HubError::AlreadyDecided { seq, .. } => format!("AlreadyDecided({seq})"),
+        HubError::NoRouteTarget => "NoRouteTarget".to_owned(),
+        HubError::UnknownSeq(seq) => format!("UnknownSeq({seq})"),
+        HubError::CloseProposalOpen(seq) => format!("CloseProposalOpen({seq})"),
+        HubError::InvalidRoomState { state } => format!("InvalidRoomState({state})"),
+        HubError::TurnBudgetReached { budget } => format!("TurnBudgetReached({budget})"),
+        other => format!("another error: {other:?}"),
+    }
+}
+
+#[derive(Debug)]
+struct Model2 {
+    n: usize,
+    /// The agent with `is_moderator`, also when it is removed.
+    moderator: Option<usize>,
+    removed: Vec<bool>,
+    settings: RoomSettings,
+    state: RoomState,
+    pause_reason: Option<PauseReason>,
+    turns_used: u32,
+    close_proposal: Option<Seq>,
+    messages: Vec<Msg2>,
+    deliveries: BTreeMap<(Seq, usize), Del2>,
+    open: Vec<VecDeque<Open2>>,
+    last_turn_depth: Vec<Option<u32>>,
+    turns: Vec<Turn2>,
+    events: Vec<RoomEv>,
+    deadlines: BTreeMap<Seq, UnixMillis>,
+    /// `slot_waiters` of the hub, in order.
+    waiters: VecDeque<usize>,
+    /// The state of each agent row.
+    agent_state: Vec<String>,
+    /// The supervisor: a wake (or the end of a turn, or a start) came after
+    /// the last claim, so the actor claims.
+    armed: Vec<bool>,
+    /// The supervisor: the time of a turn rate hold, at which the actor
+    /// claims again.
+    timer: Vec<Option<UnixMillis>>,
+    now: UnixMillis,
+    inputs: u64,
+}
+
+impl Model2 {
+    fn active_moderator(&self) -> Option<usize> {
+        self.moderator.filter(|agent| !self.removed[*agent])
+    }
+
+    fn len(&self) -> Seq {
+        Seq::try_from(self.messages.len()).unwrap()
+    }
+
+    fn msg(&self, seq: Seq) -> &Msg2 {
+        &self.messages[usize::try_from(seq - 1).unwrap()]
+    }
+
+    fn msg_mut(&mut self, seq: Seq) -> &mut Msg2 {
+        &mut self.messages[usize::try_from(seq - 1).unwrap()]
+    }
+
+    fn is_undecided(&self, seq: Seq) -> bool {
+        let message = self.msg(seq);
+        message.decision.is_none()
+            && matches!(
+                message.routing,
+                RoutingState::NeedsRouting | RoutingState::NeedsHuman
+            )
+    }
+
+    fn timeout(&self) -> UnixMillis {
+        UnixMillis::from(self.settings.routing_timeout_secs) * SECOND
+    }
+
+    /// The pending deliveries of the agent that start a turn: a re-flagged
+    /// one does not (PRD 7.3, #244).
+    fn pending_count(&self, agent: usize) -> u32 {
+        let count = self
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.state == DeliveryState::Pending && !del.reflagged
+            })
+            .count();
+        u32::try_from(count).unwrap()
+    }
+
+    /// The members with an `in_turn` delivery: the turn slots of the room.
+    fn slots(&self) -> BTreeSet<usize> {
+        self.deliveries
+            .iter()
+            .filter(|(_, del)| del.state == DeliveryState::InTurn)
+            .map(|((_, recipient), _)| *recipient)
+            .collect()
+    }
+
+    fn in_turn_depths(&self, agent: usize) -> Vec<u32> {
+        self.deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.state == DeliveryState::InTurn
+            })
+            .map(|((seq, _), _)| self.msg(*seq).depth)
+            .collect()
+    }
+
+    /// PRD 7.1: 0 for the human. For an agent: 1 plus the highest depth of
+    /// its `in_turn` deliveries, else of its last delivery turn, else 1.
+    fn depth_of(&self, from: Who) -> u32 {
+        match from {
+            Who::Human => 0,
+            Who::Agent(agent) => {
+                1 + self
+                    .in_turn_depths(agent)
+                    .into_iter()
+                    .max()
+                    .or(self.last_turn_depth[agent])
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    /// The `pending` `needs_routing` rows of the moderator whose message has
+    /// a decision: `close_decided` sets them `done` with no turn
+    /// (`docs/design-m2.md`, section 5.4). Returns the count.
+    fn close_decided(&mut self, moderator: usize) -> usize {
+        let decided: Vec<Seq> = self
+            .deliveries
+            .iter()
+            .filter(|((seq, recipient), del)| {
+                *recipient == moderator
+                    && del.state == DeliveryState::Pending
+                    && del.needs_routing
+                    && self.msg(*seq).decision.is_some()
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        for seq in &decided {
+            self.deliveries.get_mut(&(*seq, moderator)).unwrap().state = DeliveryState::Done;
+        }
+        decided.len()
+    }
+
+    /// The turn starts of the agent that the turn rate counts now: counted
+    /// rows in the last hour, oldest first.
+    fn turn_starts(&self, agent: usize) -> Vec<UnixMillis> {
+        let since = self.now.saturating_sub(HOUR);
+        let mut starts: Vec<UnixMillis> = self
+            .turns
+            .iter()
+            .filter(|turn| {
+                turn.member == agent
+                    && turn.counted
+                    && turn.started_at >= since
+                    && turn.started_at + HOUR > self.now
+            })
+            .map(|turn| turn.started_at)
+            .collect();
+        starts.sort_unstable();
+        starts
+    }
+
+    /// The gate of a claim of the agent, after `close_decided`
+    /// (`docs/design-m2.md`, section 5.5): the room state, the budget, the
+    /// turn rate, the concurrency.
+    fn gate(&self, agent: usize) -> Gate {
+        if self.removed[agent] {
+            return Gate::Nothing;
+        }
+        let moderator = self.moderator == Some(agent);
+        let pending = self
+            .deliveries
+            .iter()
+            .filter(|((seq, recipient), del)| {
+                *recipient == agent
+                    && del.state == DeliveryState::Pending
+                    && !del.reflagged
+                    && !(moderator && del.needs_routing && self.msg(*seq).decision.is_some())
+            })
+            .count();
+        if pending == 0 {
+            return Gate::Nothing;
+        }
+        match self.state {
+            RoomState::Closed => return Gate::Nothing,
+            RoomState::Paused => return Gate::Paused,
+            RoomState::Running => {}
+        }
+        let slots = self.slots();
+        let running = u32::try_from(slots.len()).unwrap();
+        if let Some(budget) = self.settings.turn_budget {
+            if self.turns_used >= budget {
+                return Gate::PauseRoom;
+            }
+            if self.turns_used + running >= budget {
+                return Gate::Busy;
+            }
+        }
+        let starts = self.turn_starts(agent);
+        let limit = usize::try_from(self.settings.turns_per_agent_per_hour).unwrap();
+        if starts.len() >= limit {
+            return Gate::TurnLimit(starts[starts.len() - limit] + HOUR);
+        }
+        let others = slots.iter().filter(|slot| **slot != agent).count();
+        if others >= usize::try_from(self.settings.concurrent_turns).unwrap() {
+            return Gate::Busy;
+        }
+        Gate::Open
+    }
+
+    /// The deadline of an undecided message after a restart, a reopen or a
+    /// new timeout (`docs/design-m2.md`, section 5.4, `wait_deadline`).
+    fn wait_deadline(&self, seq: Seq) -> UnixMillis {
+        let continued = self
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, event)| event.kind == Ev::Continued(seq));
+        let (start, after) = match continued {
+            Some((index, event)) => (event.at, Some(index)),
+            None => (self.msg(seq).created_at, None),
+        };
+        let mut closed_time = 0;
+        let mut closed_at: Option<UnixMillis> = None;
+        for (index, event) in self.events.iter().enumerate() {
+            if after.is_some_and(|after| index <= after) || event.at_seq < seq {
+                continue;
+            }
+            match event.kind {
+                Ev::Closed => {
+                    closed_at.get_or_insert(event.at);
+                }
+                Ev::Reopened => {
+                    if let Some(at) = closed_at.take() {
+                        closed_time += event.at - at;
+                    }
+                }
+                Ev::Continued(_) => {}
+            }
+        }
+        start + self.timeout() + closed_time
+    }
+
+    /// The deadlines of the room again: each `needs_routing` message. With
+    /// no active moderator each one is due now.
+    fn rearm(&mut self) {
+        let has_moderator = self.active_moderator().is_some();
+        let seqs: Vec<Seq> = (1..=self.len())
+            .filter(|seq| self.msg(*seq).routing == RoutingState::NeedsRouting)
+            .collect();
+        self.deadlines = seqs
+            .into_iter()
+            .map(|seq| {
+                let at = if has_moderator {
+                    self.wait_deadline(seq)
+                } else {
+                    self.now
+                };
+                (seq, at)
+            })
+            .collect();
+    }
+
+    /// The timer of the hub: each due deadline goes, and a message that is
+    /// still `needs_routing` goes to `needs_human` (PRD 7.3).
+    fn fire_due(&mut self) {
+        let due: Vec<Seq> = self
+            .deadlines
+            .iter()
+            .filter(|(_, at)| **at <= self.now)
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in due {
+            self.deadlines.remove(&seq);
+            if self.state != RoomState::Closed
+                && self.msg(seq).routing == RoutingState::NeedsRouting
+            {
+                self.msg_mut(seq).routing = RoutingState::NeedsHuman;
+            }
+        }
+    }
+
+    fn event(&mut self, kind: Ev) {
+        self.events.push(RoomEv {
+            kind,
+            at: self.now,
+            at_seq: self.len(),
+        });
+    }
+
+    fn active_agents(&self) -> Vec<usize> {
+        (0..self.n).filter(|agent| !self.removed[*agent]).collect()
+    }
+}
+
+// ----- The rows of the room, read with a connection of the test -----
+
+/// One delivery row, with names for the members.
+type DelRow = (
+    Seq,
+    String,
+    String,
+    u32,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
+/// One message row, with names for the members: seq, from, to, kind, body,
+/// reply_to, depth, routing state.
+type MsgRow = (
+    Seq,
+    String,
+    Vec<String>,
+    String,
+    String,
+    Option<Seq>,
+    u32,
+    String,
+);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Rows {
+    room: (String, Option<String>, Seq, u32, Option<Seq>),
+    /// Name, state, removed.
+    members: Vec<(String, String, bool)>,
+    messages: Vec<MsgRow>,
+    deliveries: Vec<DelRow>,
+    /// Seq, decided by, action.
+    decisions: Vec<(Seq, String, String)>,
+    /// ID, member, counted.
+    turns: Vec<(String, String, bool)>,
+}
+
+struct Runner2 {
+    h: Harness,
+    clock: Arc<ManualClock>,
+    raw: sqlx::SqliteConnection,
+    room: RoomId,
+    human: MemberId,
+    agents: Vec<MemberId>,
+    names: Vec<String>,
+    sessions: Vec<SessionRowId>,
+    model: Model2,
+    bodies: u64,
+    /// The last committed send of each sender: its names and its body.
+    last_sent: BTreeMap<Who, (Vec<String>, String)>,
+    step: String,
+}
+
+impl Runner2 {
+    async fn start(case: &Case2) -> Self {
+        let start = SystemClock.now();
+        let clock = Arc::new(ManualClock::new(start));
+        let h = Harness::open_with(Some(Arc::clone(&clock))).await;
+        h.rec.any_wake.store(true, Ordering::Relaxed);
+        let names: Vec<String> = (0..case.agents).map(|index| format!("a{index}")).collect();
+        let settings = settings_of(case.settings);
+        let (room, human, agents) = h
+            .room_with(ROOM_NAME, &names, case.moderator, settings)
+            .await;
+        let mut sessions = Vec::new();
+        for (index, agent) in agents.iter().enumerate() {
+            let session = h
+                .store()
+                .supervisor()
+                .open_session(
+                    agent,
+                    &SessionId::from(format!("session-{index}")),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+            sessions.push(session);
+        }
+        let raw = {
+            use sqlx::Connection;
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&h.path);
+            sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap()
+        };
+        let n = case.agents;
+        let model = Model2 {
+            n,
+            moderator: case.moderator,
+            removed: vec![false; n],
+            settings,
+            state: RoomState::Running,
+            pause_reason: None,
+            turns_used: 0,
+            close_proposal: None,
+            messages: Vec::new(),
+            deliveries: BTreeMap::new(),
+            open: vec![VecDeque::new(); n],
+            last_turn_depth: vec![None; n],
+            turns: Vec::new(),
+            events: Vec::new(),
+            deadlines: BTreeMap::new(),
+            waiters: VecDeque::new(),
+            agent_state: Vec::new(),
+            // The supervisor starts each actor, and each one claims.
+            armed: vec![true; n],
+            timer: vec![None; n],
+            now: start,
+            inputs: 0,
+        };
+        let mut runner = Self {
+            h,
+            clock,
+            raw,
+            room,
+            human,
+            agents,
+            names,
+            sessions,
+            model,
+            bodies: 0,
+            last_sent: BTreeMap::new(),
+            step: "start".to_owned(),
+        };
+        // The state of each agent row after the creation of the room.
+        let rows = runner.read_rows().await;
+        runner.model.agent_state = rows
+            .members
+            .iter()
+            .filter(|(name, _, _)| name != HUMAN_MEMBER_NAME)
+            .map(|(_, state, _)| state.clone())
+            .collect();
+        runner.h.rec.take_seen();
+        runner.check(&[]).await;
+        runner
+    }
+
+    fn n(&self) -> usize {
+        self.model.n
+    }
+
+    fn name(&self, who: Who) -> String {
+        match who {
+            Who::Human => HUMAN_MEMBER_NAME.to_owned(),
+            Who::Agent(agent) => self.names[agent].clone(),
+        }
+    }
+
+    fn who(&self, id: &str) -> Who {
+        if self.human.0 == id {
+            return Who::Human;
+        }
+        let agent = self
+            .agents
+            .iter()
+            .position(|agent| agent.0 == id)
+            .unwrap_or_else(|| panic!("{}: the member {id} is not in the room", self.step));
+        Who::Agent(agent)
+    }
+
+    fn name_of_id(&self, id: &str) -> String {
+        self.name(self.who(id))
+    }
+
+    fn origin(&self, who: Who) -> PostOrigin {
+        match who {
+            Who::Human => PostOrigin::Human {
+                room: self.room.clone(),
+            },
+            Who::Agent(agent) => PostOrigin::Member(self.agents[agent].clone()),
+        }
+    }
+
+    fn body(&mut self, prefix: &str) -> String {
+        self.bodies += 1;
+        format!("{prefix}{}", self.bodies)
+    }
+
+    fn new_input(&mut self) -> String {
+        self.model.inputs += 1;
+        format!("in-{}", self.model.inputs)
+    }
+
+    /// The name of one entry of a `to` or a route.
+    fn to_name(&self, to: To) -> String {
+        match to {
+            To::Agent(index) => self.names[index % self.n()].clone(),
+            To::Human => HUMAN_MEMBER_NAME.to_owned(),
+            To::All => ALL_MEMBERS.to_owned(),
+        }
+    }
+
+    // ----- The rows -----
+
+    async fn read_rows(&mut self) -> Rows {
+        let room_id = self.room.0.clone();
+        let room: (String, Option<String>, Seq, i64, Option<Seq>) = sqlx::query_as(
+            "SELECT state, pause_reason, next_seq, turns_used, close_proposal_seq \
+             FROM rooms WHERE id = ?",
+        )
+        .bind(&room_id)
+        .fetch_one(&mut self.raw)
+        .await
+        .unwrap();
+        let members: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT name, state, removed_at IS NOT NULL FROM members \
+             WHERE room_id = ? ORDER BY name",
+        )
+        .bind(&room_id)
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        #[allow(clippy::type_complexity)]
+        let messages: Vec<(
+            Seq,
+            String,
+            String,
+            String,
+            String,
+            Option<Seq>,
+            i64,
+            String,
+        )> = sqlx::query_as(
+            "SELECT seq, from_member, to_json, kind, body, reply_to, depth, routing_state \
+                 FROM messages WHERE room_id = ? ORDER BY seq",
+        )
+        .bind(&room_id)
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        #[allow(clippy::type_complexity)]
+        let deliveries: Vec<(
+            Seq,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT seq, recipient, state, attempts, input_id, turn_id, needs_routing, \
+               reflagged, routed_by, route_note FROM deliveries WHERE room_id = ?",
+        )
+        .bind(&room_id)
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        let decisions: Vec<(Seq, String, String)> = sqlx::query_as(
+            "SELECT seq, decided_by, action FROM routing_decisions WHERE room_id = ? ORDER BY seq",
+        )
+        .bind(&room_id)
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        let turns: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT t.id, t.member_id, t.counted FROM turns t \
+             JOIN members m ON m.id = t.member_id WHERE m.room_id = ? ORDER BY t.id",
+        )
+        .bind(&room_id)
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+
+        let ids = |text: &str| -> Vec<String> {
+            serde_json::from_str::<Vec<String>>(text)
+                .unwrap()
+                .iter()
+                .map(|id| self.name_of_id(id))
+                .collect()
+        };
+        let mut deliveries: Vec<DelRow> = deliveries
+            .into_iter()
+            .map(|row| {
+                (
+                    row.0,
+                    self.name_of_id(&row.1),
+                    row.2,
+                    u32::try_from(row.3).unwrap(),
+                    row.4,
+                    row.5,
+                    row.6,
+                    row.7,
+                    row.8.map(|id| self.name_of_id(&id)),
+                    row.9,
+                )
+            })
+            .collect();
+        deliveries.sort();
+        Rows {
+            room: (
+                room.0,
+                room.1,
+                room.2,
+                u32::try_from(room.3).unwrap(),
+                room.4,
+            ),
+            members,
+            messages: messages
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.0,
+                        self.name_of_id(&row.1),
+                        ids(&row.2),
+                        row.3,
+                        row.4,
+                        row.5,
+                        u32::try_from(row.6).unwrap(),
+                        row.7,
+                    )
+                })
+                .collect(),
+            deliveries,
+            decisions: decisions
+                .into_iter()
+                .map(|(seq, by, action)| (seq, self.name_of_id(&by), action))
+                .collect(),
+            turns: turns
+                .into_iter()
+                .map(|(id, member, counted)| (id, self.name_of_id(&member), counted))
+                .collect(),
+        }
+    }
+
+    /// The rows that the model gives.
+    fn expected_rows(&self) -> Rows {
+        let model = &self.model;
+        let mut members: Vec<(String, String, bool)> = (0..self.n())
+            .map(|agent| {
+                (
+                    self.names[agent].clone(),
+                    model.agent_state[agent].clone(),
+                    model.removed[agent],
+                )
+            })
+            .collect();
+        members.push((HUMAN_MEMBER_NAME.to_owned(), "idle".to_owned(), false));
+        members.sort();
+        let mut deliveries: Vec<DelRow> = model
+            .deliveries
+            .iter()
+            .map(|((seq, agent), del)| {
+                (
+                    *seq,
+                    self.names[*agent].clone(),
+                    del.state.as_str().to_owned(),
+                    del.attempts,
+                    del.input.clone(),
+                    del.turn.clone(),
+                    del.needs_routing,
+                    del.reflagged,
+                    del.routed_by.map(|who| self.name(who)),
+                    del.route_note.clone(),
+                )
+            })
+            .collect();
+        deliveries.sort();
+        let mut turns: Vec<(String, String, bool)> = model
+            .turns
+            .iter()
+            .map(|turn| {
+                (
+                    turn.id.clone(),
+                    self.names[turn.member].clone(),
+                    turn.counted,
+                )
+            })
+            .collect();
+        turns.sort();
+        Rows {
+            room: (
+                model.state.as_str().to_owned(),
+                model.pause_reason.map(|reason| reason.as_str().to_owned()),
+                model.len() + 1,
+                model.turns_used,
+                model.close_proposal,
+            ),
+            members,
+            messages: model
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    (
+                        Seq::try_from(index).unwrap() + 1,
+                        self.name(message.from),
+                        message.to.iter().map(|who| self.name(*who)).collect(),
+                        message.kind.as_str().to_owned(),
+                        message.body.clone(),
+                        message.reply_to,
+                        message.depth,
+                        message.routing.as_str().to_owned(),
+                    )
+                })
+                .collect(),
+            deliveries,
+            decisions: model
+                .messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, message)| {
+                    message.decision.map(|(by, action)| {
+                        (
+                            Seq::try_from(index).unwrap() + 1,
+                            self.name(by),
+                            action.to_owned(),
+                        )
+                    })
+                })
+                .collect(),
+            turns,
+        }
+    }
+
+    /// The rows of the store are the rows of the model, and the checks of
+    /// issue #229 hold.
+    async fn check_rows(&mut self) {
+        let rows = self.read_rows().await;
+        let expected = self.expected_rows();
+        // Readable parts first: a failure names the part.
+        assert_eq!(
+            rows.room, expected.room,
+            "{}: the room row (state, pause reason, next_seq, turns_used, close proposal)",
+            self.step
+        );
+        let seqs: Vec<Seq> = rows.messages.iter().map(|row| row.0).collect();
+        let no_gap: Vec<Seq> = (1..rows.room.2).collect();
+        assert_eq!(
+            seqs, no_gap,
+            "{}: the seq values are 1 to n with no gap, and next_seq is n + 1",
+            self.step
+        );
+        assert_eq!(
+            rows.messages, expected.messages,
+            "{}: the messages",
+            self.step
+        );
+        assert_eq!(
+            rows.decisions, expected.decisions,
+            "{}: the decisions",
+            self.step
+        );
+        assert_eq!(
+            rows.deliveries, expected.deliveries,
+            "{}: the deliveries",
+            self.step
+        );
+        assert_eq!(rows.members, expected.members, "{}: the members", self.step);
+        assert_eq!(rows.turns, expected.turns, "{}: the turn rows", self.step);
+
+        // Issue #229: no delivery of a removed member stays `pending`.
+        for row in &rows.deliveries {
+            let removed = rows
+                .members
+                .iter()
+                .any(|(name, _, removed)| *name == row.1 && *removed);
+            assert!(
+                !(removed && row.2 == DeliveryState::Pending.as_str()),
+                "{}: the removed member {} has a pending delivery of message {}",
+                self.step,
+                row.1,
+                row.0
+            );
+        }
+        // Issue #229: a decided message has exactly one decision row, and a
+        // message with no decision has none.
+        for message in &rows.messages {
+            let decided = [
+                RoutingState::Routed,
+                RoutingState::Dismissed,
+                RoutingState::Answered,
+            ]
+            .iter()
+            .any(|state| state.as_str() == message.7);
+            let count = rows
+                .decisions
+                .iter()
+                .filter(|row| row.0 == message.0)
+                .count();
+            assert_eq!(
+                count,
+                usize::from(decided),
+                "{}: message {} is {} and has {count} decision rows",
+                self.step,
+                message.0,
+                message.7
+            );
+            // Section 5.4 (review of PR #257, P2-1, and of PR #261): a
+            // decided message has no `pending` `needs_routing` delivery.
+            // Each decision closes the `pending` ones, and a retry,
+            // `recover` and a remove close a row that was `in_turn` at the
+            // decision. Such a row would get no turn, and a later remove
+            // would fail it.
+            if decided {
+                let open = rows.deliveries.iter().any(|row| {
+                    row.0 == message.0 && row.2 == DeliveryState::Pending.as_str() && row.6
+                });
+                assert!(
+                    !open,
+                    "{}: the decided message {} has a pending needs_routing delivery",
+                    self.step, message.0
+                );
+            }
+        }
+    }
+
+    /// The effects of the operation: the problems of the hooks, the wakes
+    /// and the last pending count of each member.
+    fn check_effects(&mut self, wakes: Vec<usize>) {
+        let problems = self.h.rec.take_problems();
+        assert!(
+            problems.is_empty(),
+            "{}: the hooks found broken rules: {problems:#?}",
+            self.step
+        );
+        let mut seen_wakes = Vec::new();
+        let mut last_pending: BTreeMap<MemberId, u32> = BTreeMap::new();
+        for seen in self.h.rec.take_seen() {
+            match seen {
+                Seen::Wake { member, .. } => seen_wakes.push(member),
+                Seen::Pending { member, count } => {
+                    last_pending.insert(member, count);
+                }
+                Seen::Appended { room, .. } => {
+                    assert_eq!(room, self.room, "{}: an event of another room", self.step);
+                }
+            }
+        }
+        let mut expected: Vec<String> = wakes
+            .iter()
+            .map(|agent| self.names[*agent].clone())
+            .collect();
+        expected.sort();
+        let mut actual: Vec<String> = seen_wakes.iter().map(|id| self.name_of_id(&id.0)).collect();
+        actual.sort();
+        assert_eq!(actual, expected, "{}: the wakes", self.step);
+        for member in &seen_wakes {
+            if let Who::Agent(agent) = self.who(&member.0) {
+                self.model.armed[agent] = true;
+            }
+        }
+        for (member, count) in last_pending {
+            let Who::Agent(agent) = self.who(&member.0) else {
+                panic!("{}: MemberChanged for the human", self.step);
+            };
+            assert_eq!(
+                count,
+                self.model.pending_count(agent),
+                "{}: the last MemberChanged of {} shows a wrong pending count",
+                self.step,
+                self.names[agent]
+            );
+        }
+    }
+
+    /// Liveness (review of PR #240): an idle active agent with pending
+    /// deliveries in a running room gets a claim. When the gate opens, or
+    /// when the claim would pause the room for the budget or write a turn
+    /// rate hold, the agent has a wake since its last claim, the end of its
+    /// turn, or a timer of a turn rate hold. When it waits for a turn slot,
+    /// it is in `slot_waiters`. Else no claim comes: its deliveries wait for
+    /// ever, or the room stays `running` with a used budget and the human
+    /// sees no reason.
+    fn check_liveness(&self) {
+        for agent in self.model.active_agents() {
+            if !self.model.open[agent].is_empty() {
+                continue;
+            }
+            let gate = self.model.gate(agent);
+            let claims = self.model.armed[agent] || self.model.timer[agent].is_some();
+            let ok = match gate {
+                Gate::Open | Gate::PauseRoom | Gate::TurnLimit(_) => claims,
+                Gate::Busy => claims || self.model.waiters.contains(&agent),
+                Gate::Nothing | Gate::Paused => true,
+            };
+            assert!(
+                ok,
+                "{}: {} is idle with {} pending deliveries and the gate {gate:?}, but nothing makes it claim (no wake since its last claim)",
+                self.step,
+                self.names[agent],
+                self.model.pending_count(agent)
+            );
+        }
+    }
+
+    /// The end of each operation: a barrier command, so that the hub handled
+    /// each due deadline (the timer goes before the next command), then the
+    /// checks.
+    async fn check(&mut self, wakes: &[usize]) {
+        self.h
+            .hub
+            .mark_read(self.room.clone(), 0)
+            .await
+            .unwrap_or_else(|error| panic!("{}: the barrier failed: {error:?}", self.step));
+        self.model.fire_due();
+        self.check_effects(wakes.to_vec());
+        self.check_rows().await;
+        self.check_liveness();
+    }
+
+    /// A refused command: the error, then no change.
+    async fn refused<T: std::fmt::Debug>(&mut self, answer: Result<T, HubError>, expected: &str) {
+        match answer {
+            Err(error) => assert_eq!(
+                error_name(&error),
+                expected,
+                "{}: the error {error:?}",
+                self.step
+            ),
+            Ok(value) => panic!(
+                "{}: the hub accepted the command ({value:?}); the model expects {expected}",
+                self.step
+            ),
+        }
+        self.check(&[]).await;
+    }
+
+    fn accepted<T>(&self, answer: Result<T, HubError>) -> T {
+        answer.unwrap_or_else(|error| {
+            panic!(
+                "{}: the hub refused a command that the model accepts: {error:?}",
+                self.step
+            )
+        })
+    }
+
+    // ----- Operations -----
+
+    async fn run(&mut self, index: usize, op: &Op2) {
+        self.step = format!("op {index} ({op:?})");
+        match op {
+            Op2::Send {
+                from,
+                to,
+                fyi,
+                reply_to,
+                repeat,
+            } => {
+                let from = from.map_or(Who::Human, |agent| Who::Agent(agent % self.n()));
+                self.send(from, to, *fyi, *reply_to, *repeat).await;
+            }
+            Op2::Claim { agent, start } => self.claim(agent % self.n(), *start).await,
+            Op2::Turn {
+                agent,
+                to,
+                outcome,
+                decide,
+            } => {
+                let agent = agent % self.n();
+                let before = self.model.open[agent].len();
+                self.claim(agent, true).await;
+                if self.model.open[agent].len() > before {
+                    let input = self.model.open[agent].back().unwrap().id.clone();
+                    // The moderator decides an item of its batch in the
+                    // turn: its row is `in_turn` at the decision.
+                    let items: Vec<Seq> = self
+                        .model
+                        .deliveries
+                        .iter()
+                        .filter(|((_, recipient), del)| {
+                            *recipient == agent
+                                && del.needs_routing
+                                && del.input.as_deref() == Some(input.as_str())
+                        })
+                        .map(|((seq, _), _)| *seq)
+                        .collect();
+                    if let Some((pick, route)) = decide
+                        && !items.is_empty()
+                    {
+                        let seq = items[usize::from(*pick) % items.len()];
+                        self.step.push_str(": the decision");
+                        self.decide_seq(Caller::Agent(agent), seq, route.as_deref(), false)
+                            .await;
+                    }
+                    if !to.is_empty() {
+                        self.step.push_str(": the send");
+                        self.send(Who::Agent(agent), to, false, None, false).await;
+                    }
+                    self.step.push_str(": the finish");
+                    self.finish(agent, vec![input], *outcome).await;
+                }
+            }
+            Op2::Finish {
+                agent,
+                outcome,
+                picks,
+            } => {
+                let agent = agent % self.n();
+                let open: Vec<String> = self.model.open[agent]
+                    .iter()
+                    .map(|open| open.id.clone())
+                    .collect();
+                let inputs: Vec<String> = if open.is_empty() {
+                    vec![self.new_input()]
+                } else {
+                    let mut inputs: Vec<String> = Vec::new();
+                    for pick in picks {
+                        let input = open[usize::from(*pick) % open.len()].clone();
+                        if !inputs.contains(&input) {
+                            inputs.push(input);
+                        }
+                    }
+                    inputs
+                };
+                self.finish(agent, inputs, *outcome).await;
+            }
+            Op2::Decide {
+                by,
+                pick,
+                undecided,
+                route,
+                note,
+            } => {
+                let by = self.caller(*by);
+                self.decide(by, *pick, *undecided, route.as_deref(), *note)
+                    .await;
+            }
+            Op2::Continue { pick, capped } => self.continue_message(*pick, *capped).await,
+            Op2::ProposeClose { by } => match self.caller(*by) {
+                Caller::Agent(agent) => self.propose_close(agent).await,
+                Caller::Human | Caller::Moderator => unreachable!("an agent proposes"),
+            },
+            Op2::AnswerClose { accept } => self.answer_close(*accept).await,
+            Op2::Room(action) => self.room_action(*action).await,
+            Op2::Remove { agent } => self.remove(agent % self.n()).await,
+            Op2::Settings(pick) => self.update_settings(settings_of(*pick)).await,
+            Op2::Advance(step) => {
+                let by = STEPS[usize::from(*step) % STEPS.len()];
+                self.advance(by).await;
+            }
+            Op2::Crash => self.crash().await,
+        }
+    }
+
+    /// The caller of an operation: `Moderator` becomes the agent with
+    /// `is_moderator`, and each agent index is taken modulo the count of
+    /// agents.
+    fn caller(&self, by: Caller) -> Caller {
+        match by {
+            Caller::Human => Caller::Human,
+            Caller::Moderator => Caller::Agent(self.model.moderator.unwrap_or(0)),
+            Caller::Agent(agent) => Caller::Agent(agent % self.n()),
+        }
+    }
+
+    async fn advance(&mut self, by: UnixMillis) {
+        self.clock.advance(by);
+        self.model.now += by;
+        self.check(&[]).await;
+    }
+
+    /// The `to` of a valid draft (`resolve_names`), or the error.
+    fn resolve(&self, from: Who, names: &[To]) -> Result<Vec<Who>, String> {
+        let mut to: Vec<Who> = Vec::new();
+        let mut add = |who: Who| {
+            if who != from && !to.contains(&who) {
+                to.push(who);
+            }
+        };
+        for name in names {
+            match *name {
+                To::All => {
+                    if let Who::Agent(agent) = from
+                        && self.model.active_moderator() != Some(agent)
+                    {
+                        return Err("AllNotAllowed".to_owned());
+                    }
+                    for agent in self.model.active_agents() {
+                        add(Who::Agent(agent));
+                    }
+                }
+                To::Human => add(Who::Human),
+                To::Agent(index) => {
+                    let agent = index % self.n();
+                    if self.model.removed[agent] {
+                        return Err("UnknownMember".to_owned());
+                    }
+                    add(Who::Agent(agent));
+                }
+            }
+        }
+        Ok(to)
+    }
+
+    async fn send(&mut self, from: Who, to: &[To], fyi: bool, reply_to: Option<u8>, repeat: bool) {
+        let last = self.last_sent.get(&from).filter(|_| repeat).cloned();
+        let (names, body) = match last {
+            Some(last) => last,
+            None => (
+                to.iter().map(|to| self.to_name(*to)).collect(),
+                self.body("m"),
+            ),
+        };
+        // The names as entries of `To`, for the model.
+        let entries: Vec<To> = names
+            .iter()
+            .map(|name| {
+                if name == ALL_MEMBERS {
+                    To::All
+                } else if name == HUMAN_MEMBER_NAME {
+                    To::Human
+                } else {
+                    To::Agent(self.names.iter().position(|known| known == name).unwrap())
+                }
+            })
+            .collect();
+        let reply_to = reply_to
+            .filter(|_| self.model.len() > 0)
+            .map(|pick| Seq::from(pick) % self.model.len() + 1);
+        let kind = if fyi {
+            MessageKind::Fyi
+        } else {
+            MessageKind::Message
+        };
+        let draft = MessageDraft {
+            to: names.clone(),
+            body: body.clone(),
+            kind: fyi.then_some(MessageKind::Fyi),
+            reply_to,
+        };
+        let answer = self.h.hub.post(self.origin(from), draft).await;
+
+        // The model, in the order of the hub (`post` in `actor.rs`).
+        let err = |text: &str| Some(text.to_owned());
+        let mut error: Option<String> = None;
+        if let Who::Agent(agent) = from
+            && self.model.removed[agent]
+        {
+            error = err("MemberNotFound");
+        } else if self.model.state == RoomState::Closed {
+            error = err("RoomClosed");
+        }
+        let resolved = match &error {
+            Some(_) => Vec::new(),
+            None => match self.resolve(from, &entries) {
+                Ok(to) => to,
+                Err(text) => {
+                    error = Some(text);
+                    Vec::new()
+                }
+            },
+        };
+        let to_set: BTreeSet<Who> = resolved.iter().copied().collect();
+        if error.is_none() && self.model.settings.duplicate_window_secs > 0 {
+            let window = UnixMillis::from(self.model.settings.duplicate_window_secs) * SECOND;
+            let now = self.model.now;
+            let duplicate = self.model.messages.iter().any(|message| {
+                message.from == from
+                    && message.body == body
+                    && message.created_at >= now - window
+                    && now.saturating_sub(message.created_at) < window
+                    && message.to.iter().copied().collect::<BTreeSet<Who>>() == to_set
+            });
+            if duplicate {
+                error = err("DuplicateSend");
+            }
+        }
+        let moderator = self.model.active_moderator();
+        let from_moderator = matches!(from, Who::Agent(agent) if moderator == Some(agent));
+        let (mut routing, mut recipients) =
+            if kind == MessageKind::Fyi || (resolved.is_empty() && from_moderator) {
+                (RoutingState::StoredOnly, Vec::new())
+            } else if !resolved.is_empty() {
+                let agents: Vec<usize> = resolved
+                    .iter()
+                    .filter_map(|who| match who {
+                        Who::Agent(agent) => Some(*agent),
+                        Who::Human => None,
+                    })
+                    .collect();
+                (RoutingState::Addressed, agents)
+            } else if let Some(moderator) = moderator {
+                (RoutingState::NeedsRouting, vec![moderator])
+            } else {
+                if from == Who::Human && error.is_none() {
+                    error = err("NoRecipient");
+                }
+                (RoutingState::NeedsHuman, Vec::new())
+            };
+        if let Some(expected) = error {
+            self.refused(answer, &expected).await;
+            return;
+        }
+        let receipt = self.accepted(answer);
+
+        let depth = self.model.depth_of(from);
+        if !recipients.is_empty()
+            && matches!(
+                routing,
+                RoutingState::Addressed | RoutingState::NeedsRouting
+            )
+            && depth > self.model.settings.depth_cap
+        {
+            routing = RoutingState::Capped;
+            recipients.clear();
+        }
+        // The reply decision (`docs/design-m2.md`, section 5.3).
+        let decides = from == Who::Human || from_moderator;
+        let answered = reply_to.filter(|seq| decides && self.model.is_undecided(*seq));
+        let seq = self.model.len() + 1;
+        assert_eq!(receipt.seq, seq, "{}: the seq of the receipt", self.step);
+        let delivered: Vec<String> = recipients
+            .iter()
+            .map(|agent| self.names[*agent].clone())
+            .collect();
+        assert_eq!(
+            receipt.delivered_to, delivered,
+            "{}: delivered_to",
+            self.step
+        );
+        assert_eq!(
+            receipt.to_human,
+            resolved.contains(&Who::Human),
+            "{}: to_human",
+            self.step
+        );
+
+        let created_at = self.created_at(seq).await;
+        self.model.messages.push(Msg2 {
+            from,
+            to: resolved,
+            kind,
+            body: body.clone(),
+            reply_to,
+            depth,
+            routing,
+            created_at,
+            decision: None,
+        });
+        for agent in &recipients {
+            self.model.deliveries.insert(
+                (seq, *agent),
+                Del2::new(routing == RoutingState::NeedsRouting),
+            );
+        }
+        if let Some(answered) = answered {
+            let message = self.model.msg_mut(answered);
+            message.routing = RoutingState::Answered;
+            message.decision = Some((from, DecisionAction::Reply.as_str()));
+            self.model.deadlines.remove(&answered);
+            if let Some(moderator) = moderator {
+                self.model.close_decided(moderator);
+            }
+        }
+        if routing == RoutingState::NeedsRouting {
+            let at = self.model.now + self.model.timeout();
+            self.model.deadlines.insert(seq, at);
+        }
+        self.last_sent.insert(from, (names, body));
+        self.check(&recipients).await;
+    }
+
+    /// The `created_at` of a message row: the store writes the system time.
+    async fn created_at(&mut self, seq: Seq) -> UnixMillis {
+        sqlx::query_scalar("SELECT created_at FROM messages WHERE room_id = ? AND seq = ?")
+            .bind(&self.room.0)
+            .bind(seq)
+            .fetch_one(&mut self.raw)
+            .await
+            .unwrap()
+    }
+
+    async fn claim(&mut self, agent: usize, start: bool) {
+        let input = self.new_input();
+        let answer = self
+            .h
+            .hub
+            .claim_deliveries(self.agents[agent].clone(), InputId::from(input.as_str()))
+            .await;
+        let answer = self.accepted(answer);
+        // The model: `close_decided` of the moderator, then the gate.
+        let model = &mut self.model;
+        model.armed[agent] = false;
+        model.timer[agent] = None;
+        if !model.removed[agent] && model.moderator == Some(agent) {
+            model.close_decided(agent);
+        }
+        let gate = model.gate(agent);
+        let held = |reason, until| Hold { reason, until };
+        let expected = match gate {
+            // The gate of the hub opens for a member with nothing pending
+            // and in a closed room, so the member leaves `slot_waiters`. A
+            // removed member does not reach the gate.
+            Gate::Nothing => {
+                if !model.removed[agent] {
+                    model.waiters.retain(|waiter| *waiter != agent);
+                }
+                None
+            }
+            Gate::Paused => Some(held(HoldReason::RoomPaused, None)),
+            Gate::PauseRoom => {
+                model.state = RoomState::Paused;
+                model.pause_reason = Some(PauseReason::TurnBudget);
+                Some(held(HoldReason::RoomPaused, None))
+            }
+            Gate::Busy => {
+                if !model.waiters.contains(&agent) {
+                    model.waiters.push_back(agent);
+                }
+                Some(held(HoldReason::RoomBusy, None))
+            }
+            Gate::TurnLimit(until) => {
+                model.timer[agent] = Some(until);
+                Some(held(HoldReason::TurnLimit, Some(until)))
+            }
+            Gate::Open => {
+                model.waiters.retain(|waiter| *waiter != agent);
+                None
+            }
+        };
+        match (&answer, gate) {
+            (Claim::Batch(batch), Gate::Open) => {
+                self.take_batch(agent, &input, batch, start).await;
+            }
+            (Claim::Nothing, Gate::Nothing) => {}
+            (Claim::Held(hold), _) if Some(*hold) == expected => {}
+            _ => panic!(
+                "{}: the claim of {} answered {answer:?}; the model expects the gate {gate:?}",
+                self.step, self.names[agent]
+            ),
+        }
+        self.check(&[]).await;
+    }
+
+    /// A batch: each `pending` delivery of the agent, also the re-flagged
+    /// ones, in `seq` order, with the routing labels of section 7.2.
+    async fn take_batch(&mut self, agent: usize, input: &str, batch: &TurnBatch, start: bool) {
+        let claimed: Vec<Seq> = self
+            .model
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.state == DeliveryState::Pending
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
+        assert_eq!(
+            seqs, claimed,
+            "{}: the batch of {}",
+            self.step, self.names[agent]
+        );
+        let mut needs_routing = 0;
+        for item in &batch.items {
+            let del = &self.model.deliveries[&(item.seq, agent)];
+            let message = self.model.msg(item.seq);
+            let label = if del.needs_routing {
+                needs_routing += 1;
+                ItemRouting::NeedsRouting {
+                    again: del.reflagged,
+                }
+            } else if let Some(by) = del.routed_by {
+                ItemRouting::RoutedBy {
+                    name: self.name(by),
+                    note: del.route_note.clone(),
+                }
+            } else {
+                ItemRouting::Plain
+            };
+            assert_eq!(
+                item.routing, label,
+                "{}: the label of item {}",
+                self.step, item.seq
+            );
+            assert_eq!(
+                item.body, message.body,
+                "{}: the body of item {}",
+                self.step, item.seq
+            );
+            assert_eq!(
+                item.from_name,
+                self.name(message.from),
+                "{}: from_name",
+                self.step
+            );
+        }
+        assert_eq!(
+            batch.needs_routing, needs_routing,
+            "{}: needs_routing of the batch",
+            self.step
+        );
+        for seq in &claimed {
+            let del = self.model.deliveries.get_mut(&(*seq, agent)).unwrap();
+            del.state = DeliveryState::InTurn;
+            del.input = Some(input.to_owned());
+        }
+        let turn = if start {
+            let id = format!("turn-{input}");
+            let supervisor = self.h.store().supervisor();
+            supervisor
+                .begin_turn(&NewTurn {
+                    id: TurnId::from(id.as_str()),
+                    member: self.agents[agent].clone(),
+                    session: self.sessions[agent].clone(),
+                    trigger: TurnTrigger::Delivery,
+                    input: String::new(),
+                })
+                .await
+                .unwrap();
+            let started_at: UnixMillis =
+                sqlx::query_scalar("SELECT started_at FROM turns WHERE id = ?")
+                    .bind(&id)
+                    .fetch_one(&mut self.raw)
+                    .await
+                    .unwrap();
+            self.model.turns.push(Turn2 {
+                id: id.clone(),
+                member: agent,
+                started_at,
+                counted: true,
+            });
+            Some(id)
+        } else {
+            None
+        };
+        self.model.open[agent].push_back(Open2 {
+            id: input.to_owned(),
+            turn,
+        });
+    }
+
+    async fn finish(&mut self, agent: usize, inputs: Vec<String>, outcome: Outcome) {
+        // The turn of the first input, as the supervisor names the turn of
+        // a steered input.
+        let turn = self.model.open[agent]
+            .iter()
+            .find(|open| open.id == inputs[0])
+            .and_then(|open| open.turn.clone());
+        let answer = self
+            .h
+            .hub
+            .finish_inputs(
+                self.agents[agent].clone(),
+                inputs
+                    .iter()
+                    .map(|input| InputId::from(input.as_str()))
+                    .collect(),
+                turn.as_deref().map(TurnId::from),
+                outcome.input_outcome(),
+            )
+            .await;
+        self.accepted(answer);
+
+        let model = &mut self.model;
+        let named: Vec<Seq> = model
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent
+                    && del.state == DeliveryState::InTurn
+                    && del
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| inputs.contains(input))
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        let got = matches!(outcome, Outcome::Done | Outcome::CountedRetry);
+        if got && let Some(depth) = named.iter().map(|seq| model.msg(*seq).depth).max() {
+            model.last_turn_depth[agent] = Some(depth);
+        }
+        let removed = model.removed[agent];
+        let mut reflag = Vec::new();
+        for seq in &named {
+            let decided = model.msg(*seq).decision.is_some();
+            let del = model.deliveries.get_mut(&(*seq, agent)).unwrap();
+            // A retry closes a `needs_routing` row of a decided message: it
+            // goes neither back to `pending` nor to `failed` (section 5.4,
+            // review of PR #261).
+            if outcome != Outcome::Done && del.needs_routing && decided {
+                del.state = DeliveryState::Done;
+                del.input = None;
+                continue;
+            }
+            if removed && outcome != Outcome::Done {
+                del.state = DeliveryState::Failed;
+                del.input = None;
+                continue;
+            }
+            match outcome {
+                Outcome::Done => {
+                    del.state = DeliveryState::Done;
+                    del.turn.clone_from(&turn);
+                    if del.needs_routing && !del.reflagged {
+                        reflag.push(*seq);
+                    }
+                }
+                Outcome::CountedRetry => {
+                    del.attempts += 1;
+                    del.input = None;
+                    del.state = if del.attempts >= ATTEMPTS_TO_FAIL {
+                        DeliveryState::Failed
+                    } else {
+                        DeliveryState::Pending
+                    };
+                }
+                Outcome::UncountedRetry => {
+                    del.state = DeliveryState::Pending;
+                    del.input = None;
+                }
+            }
+        }
+        if outcome == Outcome::UncountedRetry
+            && let Some(turn) = &turn
+        {
+            for row in model
+                .turns
+                .iter_mut()
+                .filter(|row| row.id == *turn && row.member == agent)
+            {
+                row.counted = false;
+            }
+        }
+        if turn.is_some() && got && !named.is_empty() {
+            model.turns_used += 1;
+        }
+        // The re-flag (PRD 7.3): at `Done` of the moderator, each
+        // `needs_routing` delivery of the inputs whose message is undecided
+        // goes back to `pending` one time.
+        if outcome == Outcome::Done && model.moderator == Some(agent) && !removed {
+            for seq in reflag {
+                if matches!(
+                    model.msg(seq).routing,
+                    RoutingState::NeedsRouting | RoutingState::NeedsHuman
+                ) {
+                    let del = model.deliveries.get_mut(&(seq, agent)).unwrap();
+                    del.state = DeliveryState::Pending;
+                    del.reflagged = true;
+                    del.input = None;
+                    del.turn = None;
+                }
+            }
+        }
+        let mut wakes = Vec::new();
+        if outcome != Outcome::Done && model.pending_count(agent) > 0 {
+            wakes.push(agent);
+        }
+        if !named.is_empty() {
+            wakes.extend(model.waiters.drain(..));
+        }
+        let had_open = !model.open[agent].is_empty();
+        model.open[agent].retain(|open| !inputs.contains(&open.id));
+        // The supervisor claims after each turn.
+        if had_open && model.open[agent].is_empty() {
+            model.armed[agent] = true;
+        }
+        self.check(&wakes).await;
+    }
+
+    /// The undecided, capped or other message that an operation names.
+    fn pick_seq(&self, pick: u8, prefer: impl Fn(&Msg2) -> bool, preferred: bool) -> Option<Seq> {
+        let len = self.model.len();
+        if len == 0 {
+            return None;
+        }
+        let matching: Vec<Seq> = (1..=len)
+            .filter(|seq| prefer(self.model.msg(*seq)))
+            .collect();
+        if preferred && !matching.is_empty() {
+            return Some(matching[usize::from(pick) % matching.len()]);
+        }
+        // Sometimes a seq after the last message.
+        Some(Seq::from(pick) % (len + 1) + 1)
+    }
+
+    async fn decide(
+        &mut self,
+        by: Caller,
+        pick: u8,
+        undecided: bool,
+        route: Option<&[To]>,
+        note: bool,
+    ) {
+        let Some(seq) = self.pick_seq(
+            pick,
+            |message| {
+                message.decision.is_none()
+                    && matches!(
+                        message.routing,
+                        RoutingState::NeedsRouting | RoutingState::NeedsHuman
+                    )
+            },
+            undecided,
+        ) else {
+            return;
+        };
+        self.decide_seq(by, seq, route, note).await;
+    }
+
+    async fn decide_seq(&mut self, by: Caller, seq: Seq, route: Option<&[To]>, note: bool) {
+        let note = note.then(|| self.body("note-"));
+        let decision = match route {
+            Some(names) => DecisionDraft::Route {
+                to: names.iter().map(|to| self.to_name(*to)).collect(),
+                note: note.clone(),
+            },
+            None => DecisionDraft::Dismiss {
+                reason: "no one needs it".to_owned(),
+            },
+        };
+        // `Self::caller` resolved `Moderator`.
+        let caller = match by {
+            Caller::Human | Caller::Moderator => Who::Human,
+            Caller::Agent(agent) => Who::Agent(agent),
+        };
+        let origin = self.origin(caller);
+        let answer = self
+            .h
+            .hub
+            .decide(origin, self.room.clone(), seq, decision)
+            .await;
+
+        // The checks of `decide`, in their order (`docs/design-m2.md`,
+        // section 5.4, "Errors of Decide").
+        let model = &self.model;
+        let error = if matches!(by, Caller::Agent(agent) if model.removed[agent]) {
+            Some("MemberNotFound".to_owned())
+        } else if model.state == RoomState::Closed {
+            Some("InvalidRoomState(closed)".to_owned())
+        } else if matches!(by, Caller::Agent(agent) if model.moderator != Some(agent)) {
+            Some("NotModerator".to_owned())
+        } else if seq > model.len() {
+            Some(format!("UnknownSeq({seq})"))
+        } else if model.msg(seq).decision.is_some() {
+            Some(format!("AlreadyDecided({seq})"))
+        } else if !model.is_undecided(seq) {
+            Some(format!("NotUndecided({seq}, {})", model.msg(seq).routing))
+        } else {
+            None
+        };
+        if let Some(expected) = error {
+            self.refused(answer, &expected).await;
+            return;
+        }
+        let from = self.model.msg(seq).from;
+        let targets: Result<Vec<Who>, &str> = match route {
+            None => Ok(Vec::new()),
+            Some(names) => {
+                let mut targets: Vec<Who> = Vec::new();
+                let mut unknown = false;
+                for name in names {
+                    let mut add = |who: Who| {
+                        if who != from && who != caller && !targets.contains(&who) {
+                            targets.push(who);
+                        }
+                    };
+                    match *name {
+                        To::All => {
+                            for agent in self.model.active_agents() {
+                                add(Who::Agent(agent));
+                            }
+                        }
+                        To::Human => add(Who::Human),
+                        To::Agent(index) => {
+                            let agent = index % self.n();
+                            if self.model.removed[agent] {
+                                unknown = true;
+                                break;
+                            }
+                            add(Who::Agent(agent));
+                        }
+                    }
+                }
+                if unknown {
+                    Err("UnknownMember")
+                } else if targets.is_empty() {
+                    Err("NoRouteTarget")
+                } else {
+                    Ok(targets)
+                }
+            }
+        };
+        let targets = match targets {
+            Ok(targets) => targets,
+            Err(expected) => {
+                self.refused(answer, expected).await;
+                return;
+            }
+        };
+        let receipt = self.accepted(answer);
+        let recipients: Vec<usize> = targets
+            .iter()
+            .filter_map(|who| match who {
+                Who::Agent(agent) => Some(*agent),
+                Who::Human => None,
+            })
+            .collect();
+        assert_eq!(receipt.seq, seq, "{}: the seq of the receipt", self.step);
+        let delivered: Vec<String> = recipients
+            .iter()
+            .map(|agent| self.names[*agent].clone())
+            .collect();
+        assert_eq!(
+            receipt.delivered_to, delivered,
+            "{}: delivered_to",
+            self.step
+        );
+        assert_eq!(
+            receipt.to_human,
+            targets.contains(&Who::Human),
+            "{}: to_human",
+            self.step
+        );
+
+        let model = &mut self.model;
+        let in_turn_before = model
+            .deliveries
+            .range((seq, 0)..(seq + 1, 0))
+            .any(|(_, del)| del.state == DeliveryState::InTurn);
+        let (state, action) = if route.is_some() {
+            (RoutingState::Routed, DecisionAction::Route)
+        } else {
+            (RoutingState::Dismissed, DecisionAction::Dismiss)
+        };
+        let message = model.msg_mut(seq);
+        message.routing = state;
+        message.decision = Some((caller, action.as_str()));
+        for agent in &recipients {
+            model.deliveries.insert(
+                (seq, *agent),
+                Del2 {
+                    routed_by: Some(caller),
+                    route_note: note.clone(),
+                    ..Del2::new(false)
+                },
+            );
+        }
+        model.deadlines.remove(&seq);
+        if let Some(moderator) = model.active_moderator() {
+            model.close_decided(moderator);
+        }
+        let mut wakes = recipients.clone();
+        // A route can turn the `in_turn` row of the moderator into a routed
+        // `pending` row, which frees its turn slot. A dismiss changes no
+        // delivery.
+        if !recipients.is_empty() && in_turn_before {
+            wakes.extend(model.waiters.drain(..));
+        }
+        self.check(&wakes).await;
+    }
+
+    async fn continue_message(&mut self, pick: u8, capped: bool) {
+        let Some(seq) = self.pick_seq(
+            pick,
+            |message| message.routing == RoutingState::Capped,
+            capped,
+        ) else {
+            return;
+        };
+        let answer = self.h.hub.continue_message(self.room.clone(), seq).await;
+        let model = &self.model;
+        let error = if model.state == RoomState::Closed {
+            Some("InvalidRoomState(closed)".to_owned())
+        } else if seq > model.len() {
+            Some(format!("UnknownSeq({seq})"))
+        } else if model.msg(seq).routing != RoutingState::Capped {
+            Some("InvalidArguments".to_owned())
+        } else {
+            None
+        };
+        if let Some(expected) = error {
+            self.refused(answer, &expected).await;
+            return;
+        }
+        let receipt = self.accepted(answer);
+        // `route_again`: rules 2 to 5 with the roster of now.
+        let message = model.msg(seq).clone();
+        let moderator = model.active_moderator();
+        let addressees: Vec<Who> = message
+            .to
+            .iter()
+            .copied()
+            .filter(|who| {
+                *who != message.from && !matches!(who, Who::Agent(agent) if model.removed[*agent])
+            })
+            .collect();
+        let from_moderator = matches!(message.from, Who::Agent(agent) if moderator == Some(agent));
+        let (mut routing, mut recipients) =
+            if message.kind == MessageKind::Fyi || (addressees.is_empty() && from_moderator) {
+                (RoutingState::StoredOnly, Vec::new())
+            } else if !addressees.is_empty() {
+                let agents: Vec<usize> = addressees
+                    .iter()
+                    .filter_map(|who| match who {
+                        Who::Agent(agent) => Some(*agent),
+                        Who::Human => None,
+                    })
+                    .collect();
+                (RoutingState::Addressed, agents)
+            } else if let Some(moderator) = moderator {
+                (RoutingState::NeedsRouting, vec![moderator])
+            } else {
+                (RoutingState::NeedsHuman, Vec::new())
+            };
+        if routing != RoutingState::Addressed && !message.to.is_empty() {
+            routing = RoutingState::Addressed;
+            recipients.clear();
+        }
+        assert_eq!(receipt.seq, seq, "{}: the seq of the receipt", self.step);
+        let delivered: Vec<String> = recipients
+            .iter()
+            .map(|agent| self.names[*agent].clone())
+            .collect();
+        assert_eq!(
+            receipt.delivered_to, delivered,
+            "{}: delivered_to",
+            self.step
+        );
+
+        let model = &mut self.model;
+        let row = model.msg_mut(seq);
+        row.depth = 0;
+        row.routing = routing;
+        for agent in &recipients {
+            model.deliveries.insert(
+                (seq, *agent),
+                Del2::new(routing == RoutingState::NeedsRouting),
+            );
+        }
+        model.event(Ev::Continued(seq));
+        if routing == RoutingState::NeedsRouting {
+            let at = model.now + model.timeout();
+            model.deadlines.insert(seq, at);
+        }
+        self.check(&recipients).await;
+    }
+
+    async fn propose_close(&mut self, agent: usize) {
+        let body = self.body("summary-");
+        let answer = self
+            .h
+            .hub
+            .propose_close(self.agents[agent].clone(), body.clone())
+            .await;
+        let model = &self.model;
+        let error = if model.removed[agent] {
+            Some("MemberNotFound".to_owned())
+        } else if model.active_moderator() != Some(agent) {
+            Some("NotModerator".to_owned())
+        } else if model.state == RoomState::Closed {
+            Some("InvalidRoomState(closed)".to_owned())
+        } else {
+            model
+                .close_proposal
+                .map(|seq| format!("CloseProposalOpen({seq})"))
+        };
+        if let Some(expected) = error {
+            self.refused(answer, &expected).await;
+            return;
+        }
+        let receipt = self.accepted(answer);
+        let seq = self.model.len() + 1;
+        assert_eq!(receipt.seq, seq, "{}: the seq of the proposal", self.step);
+        let depth = self.model.depth_of(Who::Agent(agent));
+        let created_at = self.created_at(seq).await;
+        self.model.messages.push(Msg2 {
+            from: Who::Agent(agent),
+            to: vec![Who::Human],
+            kind: MessageKind::Result,
+            body,
+            reply_to: None,
+            depth,
+            routing: RoutingState::Addressed,
+            created_at,
+            decision: None,
+        });
+        self.model.close_proposal = Some(seq);
+        self.check(&[]).await;
+    }
+
+    async fn answer_close(&mut self, accept: bool) {
+        let answer = self.h.hub.answer_close(self.room.clone(), accept).await;
+        if self.model.close_proposal.is_none() {
+            self.refused(answer, "InvalidArguments").await;
+            return;
+        }
+        self.accepted(answer);
+        if accept {
+            self.close_room();
+        } else {
+            self.model.close_proposal = None;
+        }
+        self.check(&[]).await;
+    }
+
+    /// `Close` in the model: the proposal, the deadlines and the slot
+    /// waiters go (`docs/design-m2.md`, section 5.6).
+    fn close_room(&mut self) {
+        let model = &mut self.model;
+        model.close_proposal = None;
+        model.state = RoomState::Closed;
+        model.pause_reason = None;
+        model.waiters.clear();
+        model.deadlines.clear();
+        model.event(Ev::Closed);
+    }
+
+    async fn room_action(&mut self, action: RoomAction) {
+        let answer = self.h.hub.set_room_state(self.room.clone(), action).await;
+        let model = &self.model;
+        let from_ok = match action {
+            RoomAction::Pause => model.state == RoomState::Running,
+            RoomAction::Resume => model.state == RoomState::Paused,
+            RoomAction::Close => model.state != RoomState::Closed,
+            RoomAction::Reopen => model.state == RoomState::Closed,
+        };
+        if !from_ok {
+            let expected = format!("InvalidRoomState({})", model.state);
+            self.refused(answer, &expected).await;
+            return;
+        }
+        if action == RoomAction::Resume
+            && let Some(budget) = model.settings.turn_budget
+            && model.turns_used >= budget
+        {
+            self.refused(answer, &format!("TurnBudgetReached({budget})"))
+                .await;
+            return;
+        }
+        self.accepted(answer);
+        let mut wakes = Vec::new();
+        match action {
+            RoomAction::Pause => {
+                self.model.state = RoomState::Paused;
+                self.model.pause_reason = Some(PauseReason::Human);
+            }
+            RoomAction::Resume => {
+                self.model.state = RoomState::Running;
+                self.model.pause_reason = None;
+                wakes = self.model.active_agents();
+            }
+            RoomAction::Close => self.close_room(),
+            RoomAction::Reopen => {
+                let model = &mut self.model;
+                model.state = RoomState::Running;
+                model.event(Ev::Reopened);
+                for agent in model.active_agents() {
+                    model.agent_state[agent] = "starting".to_owned();
+                    // `member_added`: the actor starts and claims.
+                    model.armed[agent] = true;
+                }
+                model.rearm();
+            }
+        }
+        self.check(&wakes).await;
+    }
+
+    async fn remove(&mut self, agent: usize) {
+        let answer = self.h.hub.remove_member(self.agents[agent].clone()).await;
+        if self.model.removed[agent] {
+            self.refused(answer, "MemberNotFound").await;
+            return;
+        }
+        self.accepted(answer);
+        let model = &mut self.model;
+        model.removed[agent] = true;
+        for ((seq, recipient), del) in &mut model.deliveries {
+            if *recipient == agent && del.state == DeliveryState::Pending {
+                let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
+                    .decision
+                    .is_some();
+                del.state = if del.needs_routing && decided {
+                    DeliveryState::Done
+                } else {
+                    DeliveryState::Failed
+                };
+                del.input = None;
+            }
+        }
+        model.last_turn_depth[agent] = None;
+        model.waiters.retain(|waiter| *waiter != agent);
+        model.armed[agent] = false;
+        model.timer[agent] = None;
+        // A removed moderator: each `needs_routing` message goes to the
+        // human at once (`docs/design-m2.md`, section 5.4).
+        if model.moderator == Some(agent) {
+            model.deadlines.clear();
+            if model.state != RoomState::Closed {
+                for message in &mut model.messages {
+                    if message.routing == RoutingState::NeedsRouting {
+                        message.routing = RoutingState::NeedsHuman;
+                    }
+                }
+            }
+        }
+        self.check(&[]).await;
+    }
+
+    async fn update_settings(&mut self, settings: RoomSettings) {
+        let patch = RoomPatch {
+            brief: None,
+            settings: Some(settings),
+        };
+        let answer = self.h.hub.update_room(self.room.clone(), patch).await;
+        if self.model.state == RoomState::Closed {
+            self.refused(answer, "InvalidRoomState(closed)").await;
+            return;
+        }
+        self.accepted(answer);
+        let model = &mut self.model;
+        let mut wakes = Vec::new();
+        if settings != model.settings {
+            let timeout_changed =
+                settings.routing_timeout_secs != model.settings.routing_timeout_secs;
+            model.settings = settings;
+            wakes = model.active_agents();
+            if timeout_changed {
+                model.rearm();
+            }
+        }
+        self.check(&wakes).await;
+    }
+
+    /// The hub crashes while it waits; the store opens again and `recover`
+    /// runs (`docs/design-m2.md`, sections 4.2 and 5.10).
+    async fn crash(&mut self) {
+        let report = self.h.crash(None).await;
+        let model = &mut self.model;
+        let mut expected = RecoveryReport::default();
+        for ((seq, recipient), del) in &mut model.deliveries {
+            if del.state != DeliveryState::InTurn {
+                continue;
+            }
+            del.input = None;
+            let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
+                .decision
+                .is_some();
+            if del.needs_routing && decided {
+                // Closed, with no attempt; the report does not count it.
+                del.state = DeliveryState::Done;
+            } else if model.removed[*recipient] {
+                del.state = DeliveryState::Failed;
+                expected.failed += 1;
+            } else {
+                del.attempts += 1;
+                if del.attempts >= ATTEMPTS_TO_FAIL {
+                    del.state = DeliveryState::Failed;
+                    expected.failed += 1;
+                } else {
+                    del.state = DeliveryState::Pending;
+                    expected.reset_to_pending += 1;
+                }
+            }
+        }
+        assert_eq!(report, expected, "{}: the report of recover", self.step);
+        // Each active agent of a room that is not closed starts again, also
+        // in a paused room (review of PR #255); an agent of a closed room is
+        // stopped.
+        let closed = model.state == RoomState::Closed;
+        for agent in model.active_agents() {
+            model.agent_state[agent] = if closed { "stopped" } else { "starting" }.to_owned();
+            model.armed[agent] = !closed;
+            model.timer[agent] = None;
+        }
+        for open in &mut model.open {
+            open.clear();
+        }
+        model.last_turn_depth.fill(None);
+        model.waiters.clear();
+        if closed {
+            model.deadlines.clear();
+        } else {
+            model.rearm();
+        }
+        self.check(&[]).await;
+    }
+
+    /// The drain: the human decides each undecided message and lifts each
+    /// limit, then the supervisor claims and finishes until no agent has a
+    /// reason to claim. Each step goes through the checks.
+    async fn drain(&mut self) {
+        self.step = "drain: no limits".to_owned();
+        if self.model.state == RoomState::Closed {
+            self.room_action(RoomAction::Reopen).await;
+        }
+        let open = RoomSettings {
+            turn_budget: None,
+            turns_per_agent_per_hour: 600,
+            concurrent_turns: 16,
+            ..self.model.settings
+        };
+        self.update_settings(open).await;
+        if self.model.state == RoomState::Paused {
+            self.room_action(RoomAction::Resume).await;
+        }
+        let undecided: Vec<Seq> = (1..=self.model.len())
+            .filter(|seq| self.model.is_undecided(*seq))
+            .collect();
+        for seq in undecided {
+            self.step = format!("drain: dismiss {seq}");
+            // `pick_seq` with `pick = seq - 1` and no preference names `seq`.
+            let pick = u8::try_from(seq - 1).unwrap();
+            self.decide(Caller::Human, pick, false, None, false).await;
+        }
+        for round in 0..8 {
+            let mut progress = false;
+            for agent in 0..self.n() {
+                self.step = format!("drain round {round}: {}", self.names[agent]);
+                let open: Vec<String> = self.model.open[agent]
+                    .iter()
+                    .map(|open| open.id.clone())
+                    .collect();
+                if !open.is_empty() {
+                    self.finish(agent, open, Outcome::Done).await;
+                    progress = true;
+                }
+                if self.model.armed[agent] {
+                    self.claim(agent, true).await;
+                    if let Some(open) = self.model.open[agent].front() {
+                        let input = open.id.clone();
+                        self.finish(agent, vec![input], Outcome::Done).await;
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    /// The checks of PRD 13 after the drain: each delivery is `done` or
+    /// `failed`, and a failed delivery of an active member has all its
+    /// attempts.
+    async fn check_end(&mut self) {
+        self.step = "the end".to_owned();
+        let rows = self.read_rows().await;
+        for row in &rows.deliveries {
+            let at = format!("message {} for {}", row.0, row.1);
+            assert!(
+                row.2 == DeliveryState::Done.as_str() || row.2 == DeliveryState::Failed.as_str(),
+                "after the drain the delivery of {at} is {}, not done or failed",
+                row.2
+            );
+            let removed = rows
+                .members
+                .iter()
+                .any(|(name, _, removed)| *name == row.1 && *removed);
+            if row.2 == DeliveryState::Failed.as_str() && !removed {
+                assert_eq!(
+                    row.3, ATTEMPTS_TO_FAIL,
+                    "a failed delivery of {at} has {ATTEMPTS_TO_FAIL} attempts"
+                );
+            }
+        }
+    }
+}
+
+async fn run_case2(case: Case2) {
+    let mut runner = Runner2::start(&case).await;
+    for (index, op) in case.ops.iter().enumerate() {
+        runner.run(index, op).await;
+    }
+    runner.drain().await;
+    runner.check_end().await;
+    {
+        use sqlx::Connection;
+        let Runner2 { h, raw, .. } = runner;
+        raw.close().await.unwrap();
+        h.close().await;
+    }
+}
+
+proptest! {
+    #![proptest_config(m2_config())]
+
+    /// PRD 13 for M2 (issue #229): under the moderator operations, the room
+    /// lifecycle, the guardrails, time and crashes, `seq` has no gaps, each
+    /// row follows the model, an idle agent with work and a free slot is
+    /// always made to claim, and each delivery ends `done` or `failed`.
+    #[test]
+    fn m2_operations_keep_seq_the_deliveries_and_the_decisions_correct(case in case2()) {
+        run_with_limit(&case.clone(), run_case2(case));
+    }
+}
+
+/// Settings with no limit that a case can reach.
+fn no_limits() -> SettingsPick {
+    SettingsPick {
+        depth_cap: 3,
+        turns: 3,
+        concurrent: 3,
+        budget: 0,
+        duplicate: false,
+        short_timeout: false,
+    }
+}
+
+fn human_send_to_nobody() -> Op2 {
+    Op2::Send {
+        from: None,
+        to: Vec::new(),
+        fyi: false,
+        reply_to: None,
+        repeat: false,
+    }
+}
+
+fn human_dismiss_of_message_1() -> Op2 {
+    Op2::Decide {
+        by: Caller::Human,
+        pick: 0,
+        undecided: true,
+        route: None,
+        note: false,
+    }
+}
+
+/// A `needs_routing` delivery that is `in_turn` when its message is decided
+/// never goes back to `pending` and never fails: a retry (also a re-flagged
+/// row), a crash and a remove close it (`docs/design-m2.md`, section 5.4;
+/// review of PR #261). The random cases seldom make these sequences.
+#[test]
+fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
+    let retry = |agent| Op2::Finish {
+        agent,
+        outcome: Outcome::CountedRetry,
+        picks: vec![0],
+    };
+    let cases = [
+        // The sequence of the review: a re-flagged row is `in_turn` at the
+        // decision, then the turn ends with a retry.
+        vec![
+            human_send_to_nobody(),
+            Op2::Turn {
+                agent: 0,
+                to: Vec::new(),
+                outcome: Outcome::Done,
+                decide: None,
+            },
+            Op2::Send {
+                from: Some(1),
+                to: vec![To::Agent(0)],
+                fyi: false,
+                reply_to: None,
+                repeat: false,
+            },
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            retry(0),
+        ],
+        // A retry, then a remove of the moderator.
+        vec![
+            human_send_to_nobody(),
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            retry(0),
+            Op2::Remove { agent: 0 },
+        ],
+        // A remove of the moderator while its row is `in_turn`, then the
+        // retry of the stop.
+        vec![
+            human_send_to_nobody(),
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            Op2::Remove { agent: 0 },
+            retry(0),
+        ],
+        // A crash after the decision.
+        vec![
+            human_send_to_nobody(),
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            Op2::Crash,
+        ],
+        // The moderator decides in its own turn, and the turn fails.
+        vec![
+            human_send_to_nobody(),
+            Op2::Turn {
+                agent: 0,
+                to: Vec::new(),
+                outcome: Outcome::UncountedRetry,
+                decide: Some((0, Some(vec![To::Agent(1)]))),
+            },
+        ],
+    ];
+    for ops in cases {
+        let case = Case2 {
+            agents: 2,
+            moderator: Some(0),
+            settings: no_limits(),
+            ops,
+        };
+        run_with_limit(&case.clone(), run_case2(case));
     }
 }

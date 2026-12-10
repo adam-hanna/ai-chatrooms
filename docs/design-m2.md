@@ -340,11 +340,13 @@ impl HubWriter {
         -> StoreResult<Vec<(Delivery, Message)>>;
     /// Startup. M1 rules, and: an `in_turn` delivery of a removed member goes to `failed`
     /// with no attempt; each agent of a closed room that is not removed gets `stopped`
-    /// (it has no process after a crash; review of PR #239).
+    /// (it has no process after a crash; review of PR #239). A `needs_routing` delivery of a
+    /// decided message goes to `done` with no attempt, and the report does not count it (5.4).
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport>;
     /// M1, and: each `Retry` of a removed member sets `failed` with no attempt (section 5.7).
     /// A `Retry` with no attempt and a turn ID also sets `turns.counted = 0` for that turn
-    /// of the member, in the same transaction (section 5.5, #244).
+    /// of the member, in the same transaction (section 5.5, #244). Each `Retry` sets a
+    /// `needs_routing` delivery of a decided message to `done` with no attempt (section 5.4).
     pub async fn finish_inputs(&mut self, member: &MemberId, inputs: &[InputId],
                                turn: Option<&TurnId>, outcome: InputOutcome)
         -> StoreResult<Vec<Delivery>>;
@@ -374,9 +376,9 @@ impl HubWriter {
     /// roster and the brief. `Conflict`: the name is taken (also by a removed member),
     /// or a second active moderator.
     pub async fn add_member(&mut self, member: &Member) -> StoreResult<Room>;
-    /// removed_at, roster_rev + 1, each `pending` delivery of the member to `failed`.
-    /// Returns the seq of each message whose delivery failed, in order. `Conflict`
-    /// when the member is removed.
+    /// removed_at, roster_rev + 1, each `pending` delivery of the member to `failed`, but a
+    /// `needs_routing` delivery of a decided message to `done` (section 5.4). Returns the seq
+    /// of each message whose delivery failed, in order. `Conflict` when the member is removed.
     pub async fn remove_member(&mut self, member: &MemberId, at: UnixMillis) -> StoreResult<Vec<Seq>>;
     pub async fn set_seen(&mut self, member: &MemberId, seen: &ContextRevs) -> StoreResult<()>;
 
@@ -428,7 +430,7 @@ impl Store {
 }
 ```
 
-**Removed members.** A removed member receives and decides nothing. `append_message`, `append_reply`, `decide` and `release_capped` give `Conflict` for a removed recipient or decider, and write nothing. The hub checks "active member" first (section 5.7), so the store is the last guard. The store does not check the sender: the bus and the hub refuse each call of a removed member (design 5.1), and the tests of `read_log` append the history of a removed member. `claim_deliveries` gives a removed member nothing, `reflag` does not bring back its delivery, and `remove_member`, `finish_inputs` (`Retry`) and `recover` set its open deliveries to `failed`. So no delivery of a removed member stays `pending`.
+**Removed members.** A removed member receives and decides nothing. `append_message`, `append_reply`, `decide` and `release_capped` give `Conflict` for a removed recipient or decider, and write nothing. The hub checks "active member" first (section 5.7), so the store is the last guard. The store does not check the sender: the bus and the hub refuse each call of a removed member (design 5.1), and the tests of `read_log` append the history of a removed member. `claim_deliveries` gives a removed member nothing, `reflag` does not bring back its delivery, and `remove_member`, `finish_inputs` (`Retry`) and `recover` set its open deliveries to `failed`, except a `needs_routing` delivery of a decided message, which goes to `done` (section 5.4). So no delivery of a removed member stays `pending`.
 
 `pending_counts` (design 3.3) leaves out a re-flagged delivery (`reflagged = 1`): it starts no turn by itself (section 5.4, #244). So the gate, the quiet flag and `MemberView.pendingDeliveries` do not count it.
 
@@ -567,7 +569,7 @@ pub fn cap_applies(routing: &Routing) -> bool;               // rules 3 and 4 on
   Each row gets `needs_routing = 0`, `reflagged = 0`, attempts 0, no input, no turn, `routed_by` and `route_note`. One small cost of the `in_turn` row: the hub computes the depth of a send from the `in_turn` deliveries of the sender, so a send of the moderator in that same turn does not count this message. A decision of the human cannot make a loop, so the cost is small.
   `close_decided` closes only a `needs_routing` delivery, so it keeps the routed delivery.
 - **The moderator's turn input** marks each `needs_routing` delivery (section 7.2). The claim leaves out a `needs_routing` delivery whose message is decided and closes it (`close_decided`, state `done`, no turn).
-- **Re-flag.** At `FinishInputs(Done)` of the moderator, each `needs_routing` delivery of the input whose message is still undecided and has `reflagged = 0` goes back to `pending` with `reflagged = 1`, not to `done`. The re-flag starts no turn by itself (PRD 7.3, #244): the hub sends no wake, `pending_counts` leaves the row out, and a claim of the moderator with no other `pending` delivery gives `Nothing` and claims nothing. So the claim of the supervisor after the turn (design 4.2) does not take it. The next delivery to the moderator wakes it, and that claim takes all its `pending` rows, so the turn holds the re-flagged message with the label "second time". At the second `Done` it goes to `done`, and the message waits for the timeout. With no other delivery, the timeout sends the message to the human, and the row waits for the next turn of the moderator. A `Retry` keeps the M1 rules. A route of the message to the moderator makes the row a routed row (`reflagged = 0`), which starts a turn. Each other decision (a dismiss, a route to other members, a reply) closes the `pending` `needs_routing` rows of the moderator whose message is decided (`close_decided`: `done`, no turn) after its commit, so a re-flagged row does not stay `pending` until a later remove fails it (review of PR #257).
+- **Re-flag.** At `FinishInputs(Done)` of the moderator, each `needs_routing` delivery of the input whose message is still undecided and has `reflagged = 0` goes back to `pending` with `reflagged = 1`, not to `done`. The re-flag starts no turn by itself (PRD 7.3, #244): the hub sends no wake, `pending_counts` leaves the row out, and a claim of the moderator with no other `pending` delivery gives `Nothing` and claims nothing. So the claim of the supervisor after the turn (design 4.2) does not take it. The next delivery to the moderator wakes it, and that claim takes all its `pending` rows, so the turn holds the re-flagged message with the label "second time". At the second `Done` it goes to `done`, and the message waits for the timeout. With no other delivery, the timeout sends the message to the human, and the row waits for the next turn of the moderator. A `Retry` keeps the M1 rules. A route of the message to the moderator makes the row a routed row (`reflagged = 0`), which starts a turn. Each other decision (a dismiss, a route to other members, a reply) closes the `pending` `needs_routing` rows of the moderator whose message is decided (`close_decided`: `done`, no turn) after its commit, so a re-flagged row does not stay `pending` until a later remove fails it (review of PR #257). A `needs_routing` row that is `in_turn` at the decision never goes back to `pending` and never fails: a `Retry` (also at the last attempt), `recover` and a remove of the moderator set a `needs_routing` row of a decided message to `done`, with no attempt and no turn (review of PR #261).
 - **Timeout.** At rule 4 the hub adds the deadline `now + routing_timeout_secs`, where `now` is the time of the hub clock at the commit (the store takes `created_at` from the system time). A Continue to rule 4 counts from the Continue. At the deadline, a message that is still `needs_routing` goes to `needs_human`, with the room event `RoutingEscalated`, `MessageAppended` and `RoomChanged` (the count). The moderator can still decide it after that.
 - **The deadline after a restart, a reopen and a new timeout** (#244, review of PR #241, P3-3). The hub computes a deadline again from the store at startup (each room that is not `closed`), at a reopen, and when `UpdateRoom` changes `routing_timeout_secs`. The rule (`wait_deadline` in `moderation.rs`):
   - The wait starts at the post (`created_at`), or at the last `Continued` room event of the message. So a restart does not make the timeout of a continued message shorter.
