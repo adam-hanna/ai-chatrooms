@@ -90,8 +90,9 @@ impl HubWriter {
     /// in `in_turn` of a removed member goes to `failed` with no attempt
     /// (`docs/design-m2.md`, section 4.2). The input ID of each one is
     /// cleared. Each agent member of a room that is not closed gets the
-    /// status `starting`, with no error and no route. A removed member and a
-    /// member of a closed room keep their status.
+    /// status `starting`, and each agent member of a closed room gets the
+    /// status `stopped`, each with no error, no route and no hold, in the same
+    /// transaction. A removed member and a human keep their status.
     ///
     /// # Errors
     ///
@@ -126,16 +127,24 @@ impl HubWriter {
             }
         }
 
+        // An agent of a room that is not closed starts again. An agent of a
+        // closed room has no process after a crash (review of PR #239).
         let starting = MemberStatus::new(MemberState::Starting);
+        let stopped = MemberStatus::new(MemberState::Stopped);
         sqlx::query(
-            "UPDATE members SET state = ?1, status_json = ?2 \
-             WHERE kind = ?3 AND removed_at IS NULL \
-               AND room_id IN (SELECT id FROM rooms WHERE state != ?4)",
+            "UPDATE members SET \
+               state = CASE WHEN room_id IN (SELECT id FROM rooms WHERE state = ?5) \
+                 THEN ?3 ELSE ?1 END, \
+               status_json = CASE WHEN room_id IN (SELECT id FROM rooms WHERE state = ?5) \
+                 THEN ?4 ELSE ?2 END \
+             WHERE kind = ?6 AND removed_at IS NULL",
         )
         .bind(starting.state.as_str())
         .bind(rows::status_json(&starting)?)
-        .bind(MemberKind::Agent.as_str())
+        .bind(stopped.state.as_str())
+        .bind(rows::status_json(&stopped)?)
         .bind(RoomState::Closed.as_str())
+        .bind(MemberKind::Agent.as_str())
         .execute(&mut *tx)
         .await?;
 
@@ -2074,7 +2083,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recover_resets_in_turn_deliveries_and_restarts_the_agents_of_open_rooms() {
+    async fn recover_resets_in_turn_deliveries_restarts_open_rooms_and_stops_closed_rooms() {
         let (_dir, store, mut writer) = open().await;
         let room = room("alpha");
         let h = human(&room);
@@ -2101,9 +2110,11 @@ mod tests {
             .await
             .unwrap();
         let closed = super::testing::room("closed");
-        let sleeper = agent(&closed, "sleeper");
+        let (closed_h, sleeper) = (human(&closed), agent(&closed, "sleeper"));
+        let mut gone = agent(&closed, "gone");
+        gone.removed_at = Some(5);
         writer
-            .create_room(&closed, std::slice::from_ref(&sleeper))
+            .create_room(&closed, &[closed_h.clone(), sleeper.clone(), gone.clone()])
             .await
             .unwrap();
         writer
@@ -2164,7 +2175,9 @@ mod tests {
             route: Some(Route::Subscription),
             hold: None,
         };
-        for member in [&h, &fresh, &tired, &finished, &waiting, &removed, &sleeper] {
+        for member in [
+            &h, &fresh, &tired, &finished, &waiting, &removed, &closed_h, &sleeper, &gone,
+        ] {
             writer.set_member_status(&member.id, &busy).await.unwrap();
         }
 
@@ -2211,9 +2224,25 @@ mod tests {
                 member.name
             );
         }
-        // The human, a removed agent and an agent of a closed room keep their
-        // status.
-        for member in [&h, &removed, &sleeper] {
+        // Each agent of the closed room is stopped, with no error: it has no
+        // process after a crash.
+        let status = store.member(&sleeper.id).await.unwrap().unwrap().status;
+        assert_eq!(status, MemberStatus::new(MemberState::Stopped));
+        // The state column agrees with the status.
+        for (member, state) in [
+            (&fresh, MemberState::Starting),
+            (&sleeper, MemberState::Stopped),
+        ] {
+            let column: String = sqlx::query_scalar("SELECT state FROM members WHERE id = ?")
+                .bind(member.id.as_str())
+                .fetch_one(&store.reader)
+                .await
+                .unwrap();
+            assert_eq!(column, state.as_str(), "{}", member.name);
+        }
+        // The humans and the removed agents keep their status, also in the
+        // closed room.
+        for member in [&h, &removed, &closed_h, &gone] {
             let status = store.member(&member.id).await.unwrap().unwrap().status;
             assert_eq!(status, busy, "{}", member.name);
         }
@@ -3520,7 +3549,7 @@ mod tests {
                 .unwrap();
         }
         r.writer.remove_member(&a.id, 5).await.unwrap();
-        // A stopped member of a closed room keeps its status.
+        // A stopped member of a closed room stays stopped.
         let closed = super::testing::room("closed");
         let sleeper = agent(&closed, "sleeper");
         r.writer

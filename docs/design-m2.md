@@ -338,7 +338,8 @@ impl HubWriter {
     pub async fn claim_deliveries(&mut self, member: &MemberId, input: &InputId)
         -> StoreResult<Vec<(Delivery, Message)>>;
     /// Startup. M1 rules, and: an `in_turn` delivery of a removed member goes to `failed`
-    /// with no attempt; a member of a closed room keeps its state (`stopped`).
+    /// with no attempt; each agent of a closed room that is not removed gets `stopped`
+    /// (it has no process after a crash; review of PR #239).
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport>;
     /// M1, and: each `Retry` of a removed member sets `failed` with no attempt (section 5.7).
     /// A `Retry` with no attempt and a turn ID also sets `turns.counted = 0` for that turn
