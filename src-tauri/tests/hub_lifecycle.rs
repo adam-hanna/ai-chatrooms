@@ -883,6 +883,53 @@ async fn the_turn_of_a_removed_member_ends_with_its_delivery_failed() {
     assert_eq!(failed_for, vec![impl_id]);
 }
 
+/// Remove is permitted in each room state (`docs/design-m2.md`, section
+/// 13). Review of PR #239, P3-1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_in_a_closed_room_fails_the_pending_deliveries_and_reopen_skips_the_member() {
+    let h = Harness::new().await;
+    let room = h.room(&["impl", "review"]).await;
+    let impl_id = h.id(&room, "impl").await;
+    let review = h.id(&room, "review").await;
+    let seq = h.post(&room, &["impl"], "for impl").await;
+    h.act(&room, RoomAction::Close).await.unwrap();
+    let before = h.room_row(&room.id).await;
+    h.take_events();
+    h.link.take();
+
+    h.hub.remove_member(impl_id.clone()).await.unwrap();
+
+    assert_eq!(
+        h.delivery_state(&room, seq, "impl").await,
+        DeliveryState::Failed
+    );
+    assert!(h.member(&room, "impl").await.removed_at.is_some());
+    let after = h.room_row(&room.id).await;
+    assert_eq!(after.state, RoomState::Closed);
+    assert_eq!(after.roster_rev, before.roster_rev + 1);
+    let events = h.take_events();
+    assert_eq!(
+        room_events_of(&events),
+        vec![RoomEventKind::MemberLeft {
+            member: impl_id.clone()
+        }]
+    );
+    let failed_for = events
+        .iter()
+        .find_map(|event| match event {
+            UiEvent::MessageAppended(view) if view.seq == seq => Some(view.failed_for.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(failed_for, vec![impl_id.clone()]);
+    assert_eq!(h.link.take(), vec![Signal::Stop(impl_id.clone(), true)]);
+
+    // Reopen starts only the agent that stays.
+    h.act(&room, RoomAction::Reopen).await.unwrap();
+    assert_eq!(h.link.take(), vec![Signal::Added(review.clone())]);
+    assert_eq!(h.claim(&room, "impl", "late").await, Claim::Nothing);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_human_cannot_be_removed() {
     let h = Harness::new().await;
