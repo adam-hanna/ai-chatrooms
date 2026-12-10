@@ -41,7 +41,12 @@ type Calls = {
   readMessages: [roomId: string, afterSeq: number | null, limit: number | null];
   postMessage: [roomId: string, draft: MessageDraft];
   retryMember: [memberId: string];
-  readRoomEvents: [roomId: string, afterId: number | null, limit: number | null];
+  readRoomEvents: [
+    roomId: string,
+    afterId: number | null,
+    beforeId: number | null,
+    limit: number | null,
+  ];
   markRoomRead: [roomId: string, seq: number];
   setRoomState: [roomId: string, action: RoomAction];
   updateRoom: [roomId: string, patch: RoomPatch];
@@ -157,7 +162,8 @@ export class FakeCore {
     readMessages: (roomId, afterSeq, limit) => this.call("readMessages", roomId, afterSeq, limit),
     postMessage: (roomId, draft) => this.call("postMessage", roomId, draft),
     retryMember: (memberId) => this.call("retryMember", memberId),
-    readRoomEvents: (roomId, afterId, limit) => this.call("readRoomEvents", roomId, afterId, limit),
+    readRoomEvents: (roomId, afterId, beforeId, limit) =>
+      this.call("readRoomEvents", roomId, afterId, beforeId, limit),
     markRoomRead: (roomId, seq) => this.call("markRoomRead", roomId, seq),
     setRoomState: (roomId, action) => this.call("setRoomState", roomId, action),
     updateRoom: (roomId, patch) => this.call("updateRoom", roomId, patch),

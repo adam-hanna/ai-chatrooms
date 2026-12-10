@@ -420,6 +420,8 @@ impl Store {
     pub async fn decisions(&self, room: &RoomId, first: Seq, last: Seq) -> StoreResult<Vec<RoutingDecision>>;
     pub async fn room_events(&self, room: &RoomId, after_id: Option<i64>, limit: u32)
         -> StoreResult<Vec<RoomEvent>>;
+    pub async fn room_events_before(&self, room: &RoomId, before_id: i64, limit: u32)
+        -> StoreResult<Vec<RoomEvent>>;   // the last `limit` events with id < before_id, in order (#260)
     pub async fn undecided(&self) -> StoreResult<Vec<(RoomId, Seq, UnixMillis)>>;   // needs_routing only, also of closed rooms
     pub async fn needs_human_count(&self, room: &RoomId) -> StoreResult<u32>;
     pub async fn recent_messages_of(&self, room: &RoomId, from: &MemberId, since: UnixMillis)
@@ -1004,7 +1006,7 @@ pub fn plan(repo: &str, room_name: &str, room_id: &RoomId, member: &str, base: O
 | `decide_message` | `{ roomId, seq, decision: DecisionDraft }` | `PostReceipt` | moderation |
 | `continue_message` | `{ roomId, seq }` | `PostReceipt` | moderation |
 | `answer_close` | `{ roomId, accept }` | `RoomSummary` | moderation |
-| `read_room_events` | `{ roomId, afterId: number \| null, limit: number \| null }` | `RoomEventView[]` (at most 200) | moderation |
+| `read_room_events` | `{ roomId, afterId: number \| null, beforeId: number \| null, limit: number \| null }` | `RoomEventView[]` (at most 200, in `id` order) | moderation |
 | `list_templates` | none | `TemplateSummary[]` | templates |
 | `get_template` | `{ id }` | `RoomTemplate` | templates |
 | `save_template` | `{ name, spec: NewRoom, replace }` | `TemplateSummary` | templates |
@@ -1014,6 +1016,8 @@ pub fn plan(repo: &str, room_name: &str, room_id: &RoomId, member: &str, base: O
 | `worktree_status` | `{ memberId }` | `WorktreeStatus` | worktrees |
 | `delete_worktree` | `{ memberId, force }` | `null` | worktrees |
 | `list_models` | `{ provider, refresh }` | `ModelOption[]` | providers |
+
+`read_room_events` gives the events with `id > afterId`, or the last `limit` events with `id < beforeId`, or with neither the last `limit` events. `afterId` and `beforeId` together are `invalid` (#260).
 
 The rules of design 8.2 apply: each command calls `<name>_with(core, ..)`, and rejects with `CommandError` (`invalid` for a `HubError` that the user can correct).
 
@@ -1038,7 +1042,7 @@ type UiState = {   // M1 fields, then:
   activeRoomId: string | null;            // the user chooses it in the sidebar
   view: "room" | "wizard";                // a UI choice, not core state
   templates: TemplateSummary[];           // list_templates, read at start, when the wizard opens and after a save or a delete
-  room: null | { /* M1 fields */ events: RoomEventView[] };   // the active room only
+  room: null | { /* M1 fields */ events: RoomEventView[]; eventsFromStart: boolean };   // the active room only
 };
 type ReadName = /* M1 names */ | "templates";
 ```
@@ -1046,7 +1050,9 @@ type ReadName = /* M1 names */ | "templates";
 - The controller keeps a cache of the active room only. A switch of the room drops that cache and reads `get_room`, `read_messages` and `read_room_events` of the new room, with the hold of events of design 8.3.
 - An event of another room changes only `rooms[id]`: `room://changed` replaces the summary, `message://appended` raises `lastSeq`. Other events of other rooms are dropped.
 - `lastSeq` and `readSeq` never go back in the core. A summary from a read or an event thus keeps the larger value of the cache, of `lastSeqs` and of the summary. A `message://appended` is not held during a read of the rooms, so a `list_rooms` result can be older than it.
-- `room://event` adds the event to `room.events` in `id` order with no duplicate. A room snapshot replaces `room.events` with the last page of `read_room_events`, and drops the held room events of its room that arrived before its read.
+- `room://event` adds the event to `room.events` in `id` order with no duplicate. A room snapshot replaces `room.events` with the last page of `read_room_events`, and drops the held room events of its room that arrived before its read. A page with fewer than 200 events holds the first event of the room: `eventsFromStart` is then `true`.
+- Paging of room events (#260). `room.events` has no gap, and it holds each room event that the timeline can show: each event with `atSeq` at least the `seq` before the first cached message (with no cached message, each event). `atSeq` never goes down in `id` order, so the events before a cached event with a smaller `atSeq` are not needed. After a room snapshot, and in each "Load older messages" before its page of messages, the controller reads `read_room_events` with `beforeId` = the `id` of the first cached event, and puts the page before that event, until the first cached event has a smaller `atSeq` or `eventsFromStart` is `true`. Thus a page of messages and its room events show together, and a failed read adds no message. Live events go only after the cache, so these reads need no hold of events: after a snapshot they run after the hold. A snapshot or a switch of the room during such a read drops its page. An error of these reads after a snapshot is the error of the room read, until a later read fills the cache. "Load older messages" also shows while room events of the cached messages are missing, and then reads only the room events.
+- The page size: the UI constant `ROOM_EVENTS_LIMIT` must equal the cap of `read_room_events` in the core (`READ_ROOM_EVENTS_LIMIT`, 200), because a page with fewer events marks the start of the room. Change both together.
 - The first `list_rooms` result with no room opens the wizard. A `room://changed` for a new room while no room is active shows that room (the M1 rule) in place of that wizard.
 - Unread: `lastSeq - readSeq` for each room. While the active room shows and the window is visible, the controller calls `mark_room_read` with the last cached `seq`, at most once each second. A mark that waits for the second checks the state again when it fires: when the room no longer shows (a switch, the wizard, a hidden window), it is dropped, so no message that showed for less than a second is marked. The sidebar shows no unread count on the row of the room that shows.
 - Filters of the timeline (member, kind) are local state of the timeline component, not of the store.

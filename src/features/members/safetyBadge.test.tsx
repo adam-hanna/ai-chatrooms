@@ -69,6 +69,7 @@ function renderRoom(members: MemberView[]): void {
         activity: {},
         stale: false,
         events: [],
+        eventsFromStart: true,
       }}
       providers={[provider("provider-a")]}
       messagesError={null}

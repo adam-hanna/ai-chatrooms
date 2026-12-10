@@ -9,6 +9,7 @@ import { COMMANDS } from "./core/commands";
 import { EVENTS } from "./core/events";
 import { resetSeen, seen, timelineSeqs } from "./features/room/testDoubles";
 import { DEFAULT_ROOM_SETTINGS } from "./features/roomSettings/limits";
+import { ROOM_EVENTS_LIMIT } from "./state/controller";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   appended,
@@ -272,7 +273,7 @@ describe("several rooms", () => {
     expect(screen.getByRole("status").textContent).toBe("Reading the room…");
     expect(core.calls("getRoom")).toEqual([["room-2"]]);
     expect(core.calls("readMessages")).toEqual([["room-2", null, null]]);
-    expect(core.answered.readRoomEvents?.at(-1)).toEqual(["room-2", null, null]);
+    expect(core.answered.readRoomEvents?.at(-1)).toEqual(["room-2", null, null, ROOM_EVENTS_LIMIT]);
     await settle(() => {
       core.resolve("getRoom", secondSnapshot);
       core.resolve("readMessages", [message(1, { roomId: "room-2" })]);

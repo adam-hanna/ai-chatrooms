@@ -526,7 +526,7 @@ async fn delivery(
 }
 
 async fn room_events(core: &Core, room: &RoomId) -> Vec<RoomEventKind> {
-    read_room_events_with(core, room.clone(), None, None)
+    read_room_events_with(core, room.clone(), None, None, None)
         .await
         .unwrap()
         .into_iter()
