@@ -6,11 +6,18 @@
 //! `GIT_OPTIONAL_LOCKS=0`. git output goes only to the error texts and to
 //! debug logs.
 //!
+//! Each step that reads or changes the worktree list of a repository
+//! (`<common dir>/worktrees/`) holds the lock of that repository
+//! ([`lock_repo`]). git does not support two `git worktree add` runs on one
+//! repository at the same time: one of them can fail with
+//! `failed to read .git/worktrees/<name>/commondir` (issue #253).
+//!
 //! The manager changes only the git state of the plan: the worktree at its
 //! path (in `<repo>/.aichatrooms/worktrees/`), its branch (made by this
 //! manager) and the exclude line. It never runs a command that changes each
 //! worktree of the repository, such as `git worktree prune`.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -434,6 +441,8 @@ pub(super) fn parse_worktree_list(text: &str) -> Vec<Entry> {
 
 /// The repository of a plan.
 struct Repo {
+    /// The real path of the common git folder. It holds the worktree list,
+    /// and it is the key of [`lock_repo`].
     common_dir: PathBuf,
     /// The worktree path of the plan, under the real path of the repository,
     /// so that it compares with the paths that git prints.
@@ -524,13 +533,34 @@ async fn open_repo(git: &Git, plan: &WorktreePlan) -> Result<Repo, WorktreeError
     }
     let common_dir = PathBuf::from(common_dir);
     // A relative common directory is relative to the folder of `-C`.
-    let common_dir = if common_dir.is_absolute() {
+    let common_dir = real(&if common_dir.is_absolute() {
         common_dir
     } else {
         real_repo.join(common_dir)
-    };
+    });
     let path = check_layout(plan, &real_repo)?;
     Ok(Repo { common_dir, path })
+}
+
+/// One async lock for each repository, keyed by the real path of its common
+/// git folder. An entry that no call holds or waits for is removed at the
+/// next lookup.
+static REPO_LOCKS: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Waits for the lock of the repository. Each git step that reads or changes
+/// the worktree list (`worktree list`, `worktree add`, `worktree remove`,
+/// and the checks between them) runs under it, so two members of one
+/// repository never run them at the same time. The key is the common git
+/// folder and not the top-level folder: a linked worktree of the user and
+/// its main checkout share one worktree list.
+async fn lock_repo(repo: &Repo) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = REPO_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(locks.entry(repo.common_dir.clone()).or_default())
+    };
+    lock.lock_owned().await
 }
 
 /// Each worktree of the repository.
@@ -687,6 +717,7 @@ pub(super) async fn ensure(
         .await
         .map_err(|error| exclude_error(error.to_string()))?
         .map_err(|error| exclude_error(error.to_string()))?;
+    let _repo_lock = lock_repo(&repo).await;
     let folder_exists = std::fs::symlink_metadata(&repo.path).is_ok();
     let entry = entry_at(worktrees(git, plan).await?, &repo);
     if folder_exists {
@@ -765,7 +796,8 @@ pub(super) async fn ensure(
 /// the checkout and keeps it. This removes the entry of the plan path, if
 /// git left one, and deletes the branch when no worktree uses it and it
 /// still points at the base commit. Then a retry on a first start does not
-/// give `BranchExists`. Each failure here is only logged.
+/// give `BranchExists`. Each failure here is only logged. The caller holds
+/// the lock of the repository.
 async fn undo_add(git: &Git, repo: &Repo, plan: &WorktreePlan, base_commit: &str) {
     let entries = match worktrees(git, plan).await {
         Ok(entries) => entries,
@@ -821,8 +853,10 @@ pub(super) async fn status(
     plan: &WorktreePlan,
 ) -> Result<WorktreeStatus, WorktreeError> {
     let repo = open_repo(git, plan).await?;
-    let exists = repo.path.is_dir()
-        && entry_at(worktrees(git, plan).await?, &repo).is_some_and(|entry| !entry.prunable);
+    let exists = repo.path.is_dir() && {
+        let _repo_lock = lock_repo(&repo).await;
+        entry_at(worktrees(git, plan).await?, &repo).is_some_and(|entry| !entry.prunable)
+    };
     let ahead = if branch_exists(git, plan).await? {
         let base = plan.base.as_deref().unwrap_or("HEAD");
         let range = format!("{base}..{}", plan.branch);
@@ -867,6 +901,7 @@ pub(super) async fn remove(
     force: bool,
 ) -> Result<(), WorktreeError> {
     let repo = open_repo(git, plan).await?;
+    let _repo_lock = lock_repo(&repo).await;
     let entry = entry_at(worktrees(git, plan).await?, &repo);
     let folder_exists = std::fs::symlink_metadata(&repo.path).is_ok();
     match (entry, folder_exists) {
