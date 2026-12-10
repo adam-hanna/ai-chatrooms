@@ -26,10 +26,12 @@ import { type PresetWarning, presetWarning } from "../members/presetWarning";
 import { CloseControls, ContinueControl, Parts, RoutingControls } from "./Controls";
 import {
   announcement,
+  controlSeq,
   decisionParts,
   eventMatches,
   eventParts,
   isFiltered,
+  isUndecided,
   KIND_LABELS,
   memberName,
   messageMatches,
@@ -69,11 +71,12 @@ const JUMP_MARGIN = 8;
 export const NEEDS_ROUTING_MODERATOR_TEXT = "Needs routing: the moderator has it.";
 
 /**
- * The notice on a `needs_human` message: no moderator decides it. A message
- * of M1 that nobody named is `needs_human` after the migration, so it shows
- * this notice too.
+ * The notice on a `needs_human` message: no moderator decides it (design-m2
+ * 3.1). That is the case with no moderator (rule 5), after the timeout, after
+ * the removal of the moderator, and for a message of M1 that nobody named
+ * (the migration sets it to `needs_human`).
  */
-export const NEEDS_ROUTING_HUMAN_TEXT = "Needs routing: no agent got this message.";
+export const NEEDS_ROUTING_HUMAN_TEXT = "Needs routing: no moderator decides it.";
 
 /** The notice on a `capped` message (design-m2 5.5). */
 export const CAPPED_TEXT =
@@ -210,9 +213,19 @@ function TimelineView(props: TimelineProps): JSX.Element {
   const { members, room } = props;
   const all = useMemo(() => inSeqOrder(props.messages), [props.messages]);
   const [filter, setFilter] = useState<TimelineFilter>(NO_FILTER);
+  const moderator = useMemo(
+    () =>
+      Object.values(members).find(
+        (member) => member.kind === "agent" && member.isModerator && !isRemoved(member),
+      )?.id ?? null,
+    [members],
+  );
   const messages = useMemo(
-    () => (isFiltered(filter) ? all.filter((message) => messageMatches(message, filter)) : all),
-    [all, filter],
+    () =>
+      isFiltered(filter)
+        ? all.filter((message) => messageMatches(message, filter, moderator))
+        : all,
+    [all, filter, moderator],
   );
   const replies = useMemo(() => repliesOf(all), [all]);
   const states = useMemo(
@@ -240,9 +253,16 @@ function TimelineView(props: TimelineProps): JSX.Element {
   const shownEvents = useMemo(
     () =>
       isFiltered(filter)
-        ? props.events.filter((event) => eventMatches(event, filter))
+        ? props.events.filter((event) => {
+            if (eventMatches(event, filter)) {
+              return true;
+            }
+            // An event with a control shows when its message shows.
+            const seq = controlSeq(event.kind);
+            return seq !== null && messages[firstIndexAtOrAfter(messages, seq)]?.seq === seq;
+          })
         : props.events,
-    [props.events, filter],
+    [props.events, filter, messages],
   );
 
   // The scroll state. Refs, because the scroll handler and the layout effect
@@ -344,7 +364,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
     if (stick.current) {
       setSeenSeq(lastSeqRef.current);
     }
-  }, [shown, members, seen, shownEvents]);
+  }, [shown, members, seen, shownEvents, room.closeProposal, room.state]);
 
   // Each row that comes near the view gets its Markdown (a margin of one view
   // above and below). jsdom has no IntersectionObserver: there only the last
@@ -549,7 +569,11 @@ function TimelineView(props: TimelineProps): JSX.Element {
       event={event}
       members={members}
       today={today}
-      capped={event.kind.type === "depth_capped" && states.get(event.kind.seq) === "capped"}
+      capped={
+        event.kind.type === "depth_capped" &&
+        states.get(event.kind.seq) === "capped" &&
+        room.state !== "closed"
+      }
       proposalOpen={
         event.kind.type === "close_proposed" &&
         room.closeProposal === event.kind.seq &&
@@ -690,10 +714,7 @@ const NO_TARGETS: readonly string[] = [];
 function rowOf(message: MessageView, context: RowContext, formatted: boolean): Row {
   const { members, firstSeq, lastSeq, today } = context;
   const sender = members[message.from];
-  const undecided =
-    message.decision === null &&
-    (message.routingState === "needs_routing" || message.routingState === "needs_human");
-  const needs = undecided
+  const needs = isUndecided(message)
     ? message.routingState === "needs_routing"
       ? "moderator"
       : "human"
@@ -799,6 +820,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 
 const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
   const { row, onJump, onDecide } = props;
+  const article = useRef<HTMLElement>(null);
   const classes = ["timeline-message", `timeline-message-${row.kind}`];
   if (row.kind === "fyi") {
     classes.push("muted");
@@ -810,6 +832,7 @@ const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
   return (
     <li className="timeline-item" data-seq={row.seq}>
       <article
+        ref={article}
         className={classes.join(" ")}
         tabIndex={-1}
         aria-label={`Message #${row.seq} from ${row.senderName}`}
@@ -838,7 +861,13 @@ const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
               {row.needs === "moderator" ? NEEDS_ROUTING_MODERATOR_TEXT : NEEDS_ROUTING_HUMAN_TEXT}
             </p>
             {row.decidable && (
-              <RoutingControls seq={row.seq} targets={row.targets} onDecide={onDecide} />
+              <RoutingControls
+                seq={row.seq}
+                targets={row.targets}
+                onDecide={onDecide}
+                // The controls go away: keep the focus on this message.
+                onDone={() => article.current?.focus()}
+              />
             )}
           </div>
         )}
@@ -908,17 +937,20 @@ function EventItem(props: {
   const { event, members } = props;
   const parts = eventParts(event.kind, members, (millis) => timeText(millis, props.today));
   const kind = event.kind;
+  const box = useRef<HTMLDivElement>(null);
+  // The controls go away after a call: keep the focus on this event.
+  const focusEvent = () => box.current?.focus();
   return (
     <li className="timeline-item timeline-event-item" data-event-id={event.id}>
-      <div className={`timeline-event timeline-event-${kind.type}`}>
+      <div ref={box} className={`timeline-event timeline-event-${kind.type}`} tabIndex={-1}>
         <p className="timeline-event-line">
           <Parts parts={parts} /> <Time millis={event.createdAt} today={props.today} />
         </p>
         {kind.type === "depth_capped" && props.capped && (
-          <ContinueControl seq={kind.seq} onContinue={props.onContinue} />
+          <ContinueControl seq={kind.seq} onContinue={props.onContinue} onDone={focusEvent} />
         )}
         {kind.type === "close_proposed" && props.proposalOpen && (
-          <CloseControls onAnswerClose={props.onAnswerClose} />
+          <CloseControls onAnswerClose={props.onAnswerClose} onDone={focusEvent} />
         )}
       </div>
     </li>

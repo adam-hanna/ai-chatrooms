@@ -258,7 +258,8 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           <Timeline messages={room.messages} members={room.members} {...paging} {...timelineRoom} />
         </div>
         <div className="room-composer">
-          <Composer members={activeMembers} disabled={summary.state !== "running"} onSend={send} />
+          {/* PRD F7: a paused room keeps the messages queued, so only a closed room refuses a post. */}
+          <Composer members={activeMembers} disabled={summary.state === "closed"} onSend={send} />
         </div>
       </section>
       <aside className="room-members" aria-label="Members">

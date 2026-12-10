@@ -124,7 +124,8 @@ describe("the props of the parts", () => {
 
   test.each([
     ["running", false],
-    ["paused", true],
+    // PRD F7: messages keep queuing in a paused room, so the human can still post.
+    ["paused", false],
     ["closed", true],
   ] as const)("Composer is disabled when the room is %s: %s", (state, disabled) => {
     renderRoom({}, { state });

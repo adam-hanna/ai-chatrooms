@@ -60,6 +60,13 @@ function useCall(): {
   return { busy, error, run, clear: () => setError(null) };
 }
 
+/** Calls `onDone` after a call that the core took. */
+async function finish(done: Promise<boolean>, onDone: (() => void) | undefined): Promise<void> {
+  if (await done) {
+    onDone?.();
+  }
+}
+
 function CallError(props: { id: string; error: string | null }): JSX.Element | null {
   if (props.error === null) {
     return null;
@@ -94,6 +101,8 @@ export function RoutingControls(props: {
   seq: number;
   targets: readonly string[];
   onDecide: (seq: number, decision: DecisionDraft) => Promise<void>;
+  /** Called after a decision that the core took: the controls then go away. */
+  onDone?: () => void;
 }): JSX.Element {
   const { seq, targets, onDecide } = props;
   const id = useId();
@@ -140,6 +149,7 @@ export function RoutingControls(props: {
       setPicked([]);
       setNote("");
       setReason("");
+      props.onDone?.();
     }
   }
 
@@ -149,6 +159,7 @@ export function RoutingControls(props: {
       <div className="timeline-control-buttons">
         <button
           type="button"
+          aria-label={`Route message #${seq}`}
           aria-expanded={open === "route"}
           aria-controls={open === "route" ? `${id}-form` : undefined}
           disabled={call.busy}
@@ -158,6 +169,7 @@ export function RoutingControls(props: {
         </button>
         <button
           type="button"
+          aria-label={`Dismiss message #${seq}`}
           aria-expanded={open === "dismiss"}
           aria-controls={open === "dismiss" ? `${id}-form` : undefined}
           disabled={call.busy}
@@ -253,6 +265,7 @@ export function RoutingControls(props: {
 export function ContinueControl(props: {
   seq: number;
   onContinue: (seq: number) => Promise<void>;
+  onDone?: () => void;
 }): JSX.Element {
   const id = useId();
   const call = useCall();
@@ -262,10 +275,16 @@ export function ContinueControl(props: {
         <button
           type="button"
           className="primary"
+          aria-label={`Continue message #${props.seq}`}
           aria-busy={call.busy}
           aria-describedby={call.error === null ? undefined : id}
           disabled={call.busy}
-          onClick={() => void call.run(() => props.onContinue(props.seq))}
+          onClick={() =>
+            void finish(
+              call.run(() => props.onContinue(props.seq)),
+              props.onDone,
+            )
+          }
         >
           Continue
         </button>
@@ -278,6 +297,7 @@ export function ContinueControl(props: {
 /** Accept and Keep open on a close proposal while it is open (design-m2 5.8). */
 export function CloseControls(props: {
   onAnswerClose: (accept: boolean) => Promise<void>;
+  onDone?: () => void;
 }): JSX.Element {
   const id = useId();
   const call = useCall();
@@ -290,7 +310,12 @@ export function CloseControls(props: {
           className="primary"
           aria-describedby={describedBy}
           disabled={call.busy}
-          onClick={() => void call.run(() => props.onAnswerClose(true))}
+          onClick={() =>
+            void finish(
+              call.run(() => props.onAnswerClose(true)),
+              props.onDone,
+            )
+          }
         >
           Accept
         </button>
@@ -298,7 +323,12 @@ export function CloseControls(props: {
           type="button"
           aria-describedby={describedBy}
           disabled={call.busy}
-          onClick={() => void call.run(() => props.onAnswerClose(false))}
+          onClick={() =>
+            void finish(
+              call.run(() => props.onAnswerClose(false)),
+              props.onDone,
+            )
+          }
         >
           Keep open
         </button>

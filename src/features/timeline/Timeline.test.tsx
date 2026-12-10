@@ -139,7 +139,7 @@ describe("messages", () => {
     expect(row(2).classList).not.toContain("muted");
   });
 
-  test("a needs_human message (also one migrated from M1) says that no agent got it", () => {
+  test("a needs_human message (also one migrated from M1) says that no moderator decides it", () => {
     renderTimeline([
       message(1, { from: HUMAN.id, to: [], routingState: "needs_human" }),
       fromImpl(2),

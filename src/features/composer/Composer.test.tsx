@@ -6,7 +6,13 @@ import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { Markdown } from "../markdown/Markdown";
-import { Composer, NO_RECIPIENT_TEXT, SEND_TIME_LIMIT_MS, SEND_TIMEOUT_TEXT } from "./Composer";
+import {
+  Composer,
+  DISABLED_TEXT,
+  NO_RECIPIENT_TEXT,
+  SEND_TIME_LIMIT_MS,
+  SEND_TIMEOUT_TEXT,
+} from "./Composer";
 import { tokensOf } from "./mentions";
 
 failOnConsoleErrors();
@@ -332,11 +338,11 @@ describe("send", () => {
     expect(document.activeElement).toBe(textBox());
   });
 
-  test("when the room does not run, Send is disabled and a hint says why", async () => {
+  test("when the room is closed, Send is disabled and a hint says why", async () => {
     const { onSend } = renderComposer({ disabled: true });
     type("@impl go");
     expect(sendButton().disabled).toBe(true);
-    expect(screen.getByText(/The room is not running/)).not.toBeNull();
+    expect(screen.getByText(DISABLED_TEXT)).not.toBeNull();
     pressEnter();
     await settle();
     expect(onSend).not.toHaveBeenCalled();

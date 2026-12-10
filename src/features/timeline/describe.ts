@@ -309,9 +309,15 @@ export function isFiltered(filter: TimelineFilter): boolean {
 
 /**
  * A message matches the member filter when the member sent it, gets it, or
- * decided it, or a route sent it to the member.
+ * decided it, or a route sent it to the member. An undecided message also
+ * matches the moderator (`moderator`, its member ID, or `null`): the
+ * moderator has a delivery of it (design-m2 5.4).
  */
-export function messageMatches(message: MessageView, filter: TimelineFilter): boolean {
+export function messageMatches(
+  message: MessageView,
+  filter: TimelineFilter,
+  moderator: string | null = null,
+): boolean {
   if (filter.kind !== null && filter.kind !== message.kind) {
     return false;
   }
@@ -323,8 +329,27 @@ export function messageMatches(message: MessageView, filter: TimelineFilter): bo
     message.from === id ||
     message.to.includes(id) ||
     message.decision?.decidedBy === id ||
-    (message.decision?.to.includes(id) ?? false)
+    (message.decision?.to.includes(id) ?? false) ||
+    (id === moderator && isUndecided(message))
   );
+}
+
+/** The message needs routing: `needs_routing` or `needs_human`, with no decision. */
+export function isUndecided(message: MessageView): boolean {
+  return (
+    message.decision === null &&
+    (message.routingState === "needs_routing" || message.routingState === "needs_human")
+  );
+}
+
+/**
+ * The seq of the message of a room event that can carry a control of the
+ * human (Continue, or Accept and Keep open), else `null`. The timeline shows
+ * such an event when its message shows, so that a filter never hides the
+ * control of a message that shows.
+ */
+export function controlSeq(kind: RoomEventKind): number | null {
+  return kind.type === "depth_capped" || kind.type === "close_proposed" ? kind.seq : null;
 }
 
 /** A room event matches the member filter when it names the member. */

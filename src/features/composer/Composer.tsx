@@ -79,7 +79,8 @@ export const SEND_TIMEOUT_TEXT =
  * `onSend` gets `to` as member names (design 8.1), the kind, and
  * `replyTo: null`. It rejects with a `CoreError`: the message shows below the
  * text box, and the text stays. `disabled` is `true` when the room does not
- * take messages: the human can still write, but cannot send. A send with no
+ * take messages (a closed room; a paused room keeps them queued, PRD F7): the
+ * human can still write, but cannot send. A send with no
  * answer after `SEND_TIME_LIMIT_MS` stops to lock the composer.
  *
  * Keys: Enter sends, Shift+Enter adds a line. Enter that ends an input method
@@ -328,7 +329,7 @@ export function Composer(props: {
   const route = checking ? CHECKING_TEXT : routeText(mentions, stored, moderator);
   const warning = typoWarning(mentions.unknown, names);
   const others = otherTokensText(mentions.unknown, names);
-  const hint = disabled ? "The room is not running. You cannot send messages now." : null;
+  const hint = disabled ? DISABLED_TEXT : null;
   const describedBy = [
     error === null ? null : ids.error,
     timedOut ? ids.notice : null,
@@ -486,6 +487,9 @@ export function Composer(props: {
 
 /** The "To" line: who gets the message. */
 const NO_MENTIONS: Mentions = { recipients: [], unknown: [] };
+
+/** The hint while the room takes no message (a closed room). */
+export const DISABLED_TEXT = "The room is closed. You cannot send messages now.";
 
 /** The "To" line with no recipient in a room with no moderator: Send waits. */
 export const NO_RECIPIENT_TEXT =
