@@ -878,6 +878,9 @@ async fn a_decided_needs_routing_delivery_does_not_reach_the_moderator() {
     assert_eq!(lead.turn_id, None, "no turn took it");
 }
 
+/// PRD 7.3: "The re-flag starts no turn by itself". The re-flagged delivery
+/// gets no wake, is not in the pending count, and the claim after the turn
+/// gives nothing. The next delivery turn of the moderator takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undecided_message_is_flagged_again_one_time() {
     let h = Harness::new().await;
@@ -886,15 +889,38 @@ async fn an_undecided_message_is_flagged_again_one_time() {
     let batch = h.claim(&room, "lead", "in-1").await.unwrap();
     assert_eq!(batch.items[0].seq, asked.seq);
     h.link.take();
+    h.sink.take();
     h.finish(&room, "lead", "in-1").await;
     let lead = &h.deliveries(&room, asked.seq).await[0].1;
     assert_eq!(lead.state, DeliveryState::Pending);
     assert!(lead.reflagged);
     assert!(lead.needs_routing);
-    assert_eq!(h.link.take_wakes(), [h.id(&room, "lead").await]);
+    assert!(h.link.take_wakes().is_empty(), "the re-flag wakes nobody");
+    let lead_id = h.id(&room, "lead").await;
+    let counts: Vec<u32> = h
+        .sink
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::MemberChanged(view) if view.id == lead_id => Some(view.pending_deliveries),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts.last(), Some(&0), "{counts:?}");
+    let pending = h.store.pending_counts(&room).await.unwrap();
+    assert!(!pending.iter().any(|(member, _)| *member == lead_id));
+    // The claim after the turn takes nothing.
+    assert!(h.claim(&room, "lead", "in-after").await.is_none());
+    assert_eq!(
+        h.deliveries(&room, asked.seq).await[0].1.state,
+        DeliveryState::Pending
+    );
 
+    // The next delivery of the moderator brings it, labelled again.
+    h.human(&room, draft(&["lead"], "status?")).await.unwrap();
     let batch = h.claim(&room, "lead", "in-2").await.unwrap();
-    assert_eq!(batch.items[0].seq, asked.seq);
+    let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
+    assert_eq!(seqs, [asked.seq, asked.seq + 1]);
     h.finish(&room, "lead", "in-2").await;
     let lead = &h.deliveries(&room, asked.seq).await[0].1;
     assert_eq!(lead.state, DeliveryState::Done);
@@ -1252,7 +1278,7 @@ async fn a_close_clears_the_close_proposal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_stops_the_escalation_and_a_reopen_arms_it_again() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let room = h.moderated().await;
     let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
     h.hub
@@ -1268,11 +1294,19 @@ async fn a_close_stops_the_escalation_and_a_reopen_arms_it_again() {
             .contains(&RoomEventKind::RoutingEscalated { seq: asked.seq })
     );
 
-    // The reopen arms the deadline again. It is past, so it fires at once.
+    // The reopen arms the deadline again. The time that the room was
+    // closed does not count (design-m2 5.4), also after a restart.
     h.hub
         .set_room_state(room.clone(), RoomAction::Reopen)
         .await
         .unwrap();
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    h.restart().await;
+    h.clock.advance(timeout() - RESTART_MARGIN);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    h.clock.advance(RESTART_MARGIN * 2);
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
     assert!(
@@ -1280,4 +1314,262 @@ async fn a_close_stops_the_escalation_and_a_reopen_arms_it_again() {
             .await
             .contains(&RoomEventKind::RoutingEscalated { seq: asked.seq })
     );
+}
+
+// ----- Issue #244: deadlines after a restart, a reopen and a new timeout -----
+
+/// A Continue to rule 4 counts from the Continue. A restart reads the time
+/// of the `Continued` room event, so the timeout stays the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_keeps_the_timeout_of_a_continued_message() {
+    let mut h = Harness::new().await;
+    let room = h.moderated().await;
+    let capped = seed_capped(&mut h, &room, "impl", &[]).await;
+    // The message is old when the human continues it.
+    h.clock.advance(timeout() * 3);
+    h.hub.continue_message(room.clone(), capped).await.unwrap();
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsRouting);
+    h.restart().await;
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsRouting);
+    h.clock.advance(timeout() - 1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsRouting);
+    h.clock.advance(1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, capped).await, RoutingState::NeedsHuman);
+}
+
+/// A new `routing_timeout_secs` applies at once to each message that waits,
+/// from the same start: a lower one, then a higher one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_timeout_applies_to_the_messages_that_wait() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let first = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let second = h
+        .agent(&room, "reviewer", draft(&[], "and who?"))
+        .await
+        .unwrap();
+    let with_timeout = |secs: u32| ai_chatrooms::model::RoomPatch {
+        brief: None,
+        settings: Some(RoomSettings {
+            routing_timeout_secs: secs,
+            ..RoomSettings::default()
+        }),
+    };
+    // Higher: the old deadline does not fire.
+    let higher = RoomSettings::default().routing_timeout_secs * 2;
+    h.hub
+        .update_room(room.clone(), with_timeout(higher))
+        .await
+        .unwrap();
+    h.clock.advance(timeout() + RESTART_MARGIN);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, first.seq).await, RoutingState::NeedsRouting);
+    // Lower than the time that passed: each message goes to the human now.
+    h.hub
+        .update_room(room.clone(), with_timeout(60))
+        .await
+        .unwrap();
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, first.seq).await, RoutingState::NeedsHuman);
+    assert_eq!(h.state(&room, second.seq).await, RoutingState::NeedsHuman);
+}
+
+/// The event of a failed delivery keeps the decision of a routed message
+/// (review of PR #241, P2-2): after the last attempt, and at a remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_delivery_of_a_routed_message_keeps_the_decision() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.decide_as(
+        &room,
+        "lead",
+        asked.seq,
+        route(&["reviewer"], Some("yours")),
+    )
+    .await
+    .unwrap();
+    let reviewer = h.id(&room, "reviewer").await;
+    for attempt in 0..3 {
+        let input = format!("try-{attempt}");
+        h.claim(&room, "reviewer", &input).await.unwrap();
+        h.sink.take();
+        h.hub
+            .finish_inputs(
+                reviewer.clone(),
+                vec![InputId::from(input.as_str())],
+                Some(ai_chatrooms::model::TurnId::from(input.as_str())),
+                InputOutcome::Retry {
+                    count_attempt: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let failed = h.appended(asked.seq);
+    let last = failed.last().unwrap();
+    assert_eq!(last.failed_for, [reviewer]);
+    let decision = last.decision.as_ref().unwrap();
+    assert_eq!(decision.note.as_deref(), Some("yours"));
+
+    // A remove: the pending delivery of the routed message fails.
+    let next = h
+        .agent(&room, "reviewer", draft(&[], "and?"))
+        .await
+        .unwrap();
+    h.decide_as(&room, "human", next.seq, route(&["impl"], None))
+        .await
+        .unwrap();
+    h.sink.take();
+    let impl_id = h.id(&room, "impl").await;
+    h.hub.remove_member(impl_id.clone()).await.unwrap();
+    let failed = h.appended(next.seq);
+    let last = failed.last().unwrap();
+    assert_eq!(last.failed_for, [impl_id]);
+    assert!(last.decision.is_some());
+}
+
+/// The lead row of a message, by name.
+async fn lead_row(h: &Harness, room: &RoomId, seq: Seq) -> Delivery {
+    h.deliveries(room, seq)
+        .await
+        .into_iter()
+        .find(|(name, _)| name == "lead")
+        .map(|(_, delivery)| delivery)
+        .unwrap()
+}
+
+/// Review of PR #257, P2-1: a decision of the human (a dismiss, a reply, a
+/// route to another member) closes the re-flagged row of the moderator, with
+/// no turn. A later remove of the moderator thus fails none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decision_of_the_human_closes_the_re_flagged_row_of_the_moderator() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let dismissed = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let answered = h
+        .agent(&room, "reviewer", draft(&[], "and who?"))
+        .await
+        .unwrap();
+    let routed = h
+        .agent(&room, "impl", draft(&[], "which one?"))
+        .await
+        .unwrap();
+    let seqs = [dismissed.seq, answered.seq, routed.seq];
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    for seq in seqs {
+        let row = lead_row(&h, &room, seq).await;
+        assert_eq!(row.state, DeliveryState::Pending, "#{seq}");
+        assert!(row.reflagged, "#{seq}");
+    }
+
+    h.decide_as(&room, "human", dismissed.seq, dismiss("not needed"))
+        .await
+        .unwrap();
+    h.human(&room, reply(&["reviewer"], "you do", answered.seq))
+        .await
+        .unwrap();
+    h.decide_as(&room, "human", routed.seq, route(&["reviewer"], None))
+        .await
+        .unwrap();
+    for seq in seqs {
+        let row = lead_row(&h, &room, seq).await;
+        assert_eq!(row.state, DeliveryState::Done, "#{seq}");
+        assert_eq!(row.turn_id, None, "#{seq}: no turn took it");
+    }
+
+    h.sink.take();
+    let lead = h.id(&room, "lead").await;
+    h.hub.remove_member(lead.clone()).await.unwrap();
+    for seq in seqs {
+        assert!(
+            h.appended(seq)
+                .iter()
+                .all(|view| !view.failed_for.contains(&lead)),
+            "#{seq}"
+        );
+        assert_eq!(lead_row(&h, &room, seq).await.state, DeliveryState::Done);
+    }
+}
+
+/// A route of a re-flagged message to the moderator makes one routed row,
+/// and the pending count of the moderator grows by one (the re-flagged row
+/// was not counted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_of_a_re_flagged_message_to_the_moderator_counts_one_pending_row() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    h.sink.take();
+    h.decide_as(&room, "human", asked.seq, route(&["lead"], Some("yours")))
+        .await
+        .unwrap();
+    let lead = h.id(&room, "lead").await;
+    let counts: Vec<u32> = h
+        .sink
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::MemberChanged(view) if view.id == lead => Some(view.pending_deliveries),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts.last(), Some(&1), "{counts:?}");
+    let row = lead_row(&h, &room, asked.seq).await;
+    assert_eq!(row.state, DeliveryState::Pending);
+    assert!(!row.reflagged && !row.needs_routing);
+    let batch = h.claim(&room, "lead", "in-2").await.unwrap();
+    assert_eq!(batch.items.len(), 1);
+}
+
+/// Review of PR #257, P3-1: a retry that returns a re-flagged row and a new
+/// row adds only the new row to the pending count, as `pending_counts` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_counts_no_re_flagged_row_as_pending() {
+    let h = Harness::new().await;
+    let room = h.moderated().await;
+    h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    h.claim(&room, "lead", "in-1").await.unwrap();
+    h.finish(&room, "lead", "in-1").await;
+    h.human(&room, draft(&["lead"], "status?")).await.unwrap();
+    let batch = h.claim(&room, "lead", "in-2").await.unwrap();
+    assert_eq!(batch.items.len(), 2);
+    h.sink.take();
+    let lead = h.id(&room, "lead").await;
+    h.hub
+        .finish_inputs(
+            lead.clone(),
+            vec![InputId::from("in-2")],
+            Some(ai_chatrooms::model::TurnId::from("in-2")),
+            InputOutcome::Retry {
+                count_attempt: false,
+            },
+        )
+        .await
+        .unwrap();
+    let counts: Vec<u32> = h
+        .sink
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::MemberChanged(view) if view.id == lead => Some(view.pending_deliveries),
+            _ => None,
+        })
+        .collect();
+    let store_count = h
+        .store
+        .pending_counts(&room)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(member, _)| *member == lead)
+        .map_or(0, |(_, count)| count);
+    assert_eq!(store_count, 1);
+    assert_eq!(counts.last(), Some(&store_count), "{counts:?}");
 }

@@ -71,6 +71,9 @@ impl Hub {
         }
         let brief = patch.brief.filter(|brief| *brief != row.brief);
         let settings = patch.settings.filter(|settings| *settings != row.settings);
+        let timeout_changed = settings.as_ref().is_some_and(|settings| {
+            settings.routing_timeout_secs != row.settings.routing_timeout_secs
+        });
         let members = self.store.members(room).await?;
         let needs_human = self.store.needs_human_count(room).await?;
         if brief.is_none() && settings.is_none() {
@@ -103,6 +106,11 @@ impl Hub {
                 .filter(|member| is_active_agent(member))
                 .map(|member| member.id.clone())
                 .collect();
+        }
+        // A new timeout applies at once to each message that waits, from the
+        // same start (`docs/design-m2.md`, section 5.4).
+        if timeout_changed && let Err(error) = self.rearm_room(&updated).await {
+            tracing::warn!(room = %room, %error, "cannot apply the new routing timeout; the old deadlines stay");
         }
         let summary = RoomSummary::from_room(&updated, &members, needs_human);
         let summary = self.changed(summary, &mut after).await;
@@ -228,6 +236,9 @@ impl Hub {
                 if let Err(error) = self.rearm_room(&updated).await {
                     tracing::warn!(room = %room, %error, "cannot add the routing deadlines of a reopened room");
                 }
+                // An agent with no open session row starts a new session,
+                // whose card holds the revisions of now (section 7.1).
+                self.seen_at_start(&updated, &members).await;
             }
         }
         let summary = RoomSummary::from_room(&updated, &members, needs_human);
@@ -487,11 +498,11 @@ impl Hub {
         Ok(((), after))
     }
 
-    /// Adds a `MessageAppended` with its full `failedFor` for each message
-    /// whose delivery failed at a remove. The reads come after the commit,
-    /// because only the store knows which deliveries were `pending`. A
-    /// failed read is logged: the timeline then shows the failure at the
-    /// next read of the messages.
+    /// Adds a `MessageAppended` with its full `failedFor` and its decision
+    /// for each message whose delivery failed at a remove. The reads come
+    /// after the commit, because only the store knows which deliveries were
+    /// `pending`. A failed read is logged: the timeline then shows the
+    /// failure at the next read of the messages.
     async fn failed_views(&self, room: &RoomId, failed: &[Seq], after: &mut After) {
         let (Some(first), Some(last)) = (failed.first(), failed.last()) else {
             return;
@@ -501,6 +512,16 @@ impl Hub {
             Err(error) => {
                 tracing::warn!(room = %room, %error, "cannot read the failed deliveries of a removed agent");
                 return;
+            }
+        };
+        // A routed message keeps its decision line in the UI (review of PR
+        // #241, P2-2).
+        // A failed read keeps the failure events, with no decision line.
+        let decisions = match self.store.decisions(room, *first, *last).await {
+            Ok(decisions) => decisions,
+            Err(error) => {
+                tracing::warn!(room = %room, %error, "cannot read the decisions of the messages of a removed agent");
+                Vec::new()
             }
         };
         for seq in failed {
@@ -519,11 +540,10 @@ impl Hub {
                 .filter(|(of, _)| of == seq)
                 .map(|(_, recipient)| recipient.clone())
                 .collect();
-            after
-                .events
-                .push(UiEvent::MessageAppended(MessageView::from_message(
-                    &message, recipients,
-                )));
+            let decision = decisions.iter().find(|decision| decision.seq == *seq);
+            after.events.push(UiEvent::MessageAppended(
+                MessageView::from_message(&message, recipients).with_decision(decision),
+            ));
         }
     }
 
