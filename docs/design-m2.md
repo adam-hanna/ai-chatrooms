@@ -377,8 +377,8 @@ impl HubWriter {
     /// or a second active moderator.
     pub async fn add_member(&mut self, member: &Member) -> StoreResult<Room>;
     /// removed_at, roster_rev + 1, each `pending` delivery of the member to `failed`, but a
-    /// `needs_routing` delivery of a decided message to `done` (section 5.4). Returns the seq of each message whose delivery failed, in order. `Conflict`
-    /// when the member is removed.
+    /// `needs_routing` delivery of a decided message to `done` (section 5.4). Returns the seq
+    /// of each message whose delivery failed, in order. `Conflict` when the member is removed.
     pub async fn remove_member(&mut self, member: &MemberId, at: UnixMillis) -> StoreResult<Vec<Seq>>;
     pub async fn set_seen(&mut self, member: &MemberId, seen: &ContextRevs) -> StoreResult<()>;
 
@@ -430,7 +430,7 @@ impl Store {
 }
 ```
 
-**Removed members.** A removed member receives and decides nothing. `append_message`, `append_reply`, `decide` and `release_capped` give `Conflict` for a removed recipient or decider, and write nothing. The hub checks "active member" first (section 5.7), so the store is the last guard. The store does not check the sender: the bus and the hub refuse each call of a removed member (design 5.1), and the tests of `read_log` append the history of a removed member. `claim_deliveries` gives a removed member nothing, `reflag` does not bring back its delivery, and `remove_member`, `finish_inputs` (`Retry`) and `recover` set its open deliveries to `failed`. So no delivery of a removed member stays `pending`.
+**Removed members.** A removed member receives and decides nothing. `append_message`, `append_reply`, `decide` and `release_capped` give `Conflict` for a removed recipient or decider, and write nothing. The hub checks "active member" first (section 5.7), so the store is the last guard. The store does not check the sender: the bus and the hub refuse each call of a removed member (design 5.1), and the tests of `read_log` append the history of a removed member. `claim_deliveries` gives a removed member nothing, `reflag` does not bring back its delivery, and `remove_member`, `finish_inputs` (`Retry`) and `recover` set its open deliveries to `failed`, except a `needs_routing` delivery of a decided message, which goes to `done` (section 5.4). So no delivery of a removed member stays `pending`.
 
 `pending_counts` (design 3.3) leaves out a re-flagged delivery (`reflagged = 1`): it starts no turn by itself (section 5.4, #244). So the gate, the quiet flag and `MemberView.pendingDeliveries` do not count it.
 

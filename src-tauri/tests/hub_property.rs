@@ -5629,6 +5629,18 @@ fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
             retry(0),
             Op2::Remove { agent: 0 },
         ],
+        // A remove of the moderator while its row is `in_turn`, then the
+        // retry of the stop.
+        vec![
+            human_send_to_nobody(),
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            Op2::Remove { agent: 0 },
+            retry(0),
+        ],
         // A crash after the decision.
         vec![
             human_send_to_nobody(),
