@@ -1152,7 +1152,7 @@ const STUBS_218: &[&str] = &[];
 const STUBS_219: &[&str] = &[];
 
 /// Issue #223: the model list.
-const STUBS_223: &[&str] = &["supervisor/models.rs"];
+const STUBS_223: &[&str] = &[];
 
 /// The rule of the source check itself: a pattern passes, and an arm that
 /// returns the variant does not (review of PR #160, P2-3).
