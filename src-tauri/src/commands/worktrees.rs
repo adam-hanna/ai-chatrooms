@@ -121,6 +121,78 @@ pub async fn delete_worktree_with(
         .map_err(|error| worktree_error(COMMAND, error))
 }
 
+/// Checks the repository of an agent with a worktree before the hub gets
+/// the agent (`docs/design-m2.md`, sections 9 and 10): `repo_path` must be
+/// the top-level folder of a git repository. `create_room` and `add_member`
+/// call it, so that a bad folder fails at once, not at the start of the
+/// agent (`NotARepo`), and so that a refused Add agent does not take the
+/// name. A path that is not absolute is left to the hub, which refuses it
+/// with its own text. A path that is not a folder that exists gets its own
+/// text, not "not a git repository".
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] of the kind `invalid` for a folder that is not
+/// the top-level folder of a git repository, and of the kind `internal` when
+/// the core has no git runner.
+pub(super) async fn check_worktree_repo(
+    core: &Core,
+    command: &'static str,
+    repo_path: &str,
+) -> Result<(), CommandError> {
+    let path = Path::new(repo_path);
+    if !path.is_absolute() {
+        return Ok(());
+    }
+    if !path.is_dir() {
+        tracing::debug!(command, "the repository of a worktree is not a folder");
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "the repository path is not a folder that exists; choose the folder of a git \
+             repository",
+        ));
+    }
+    let info = git_of(core)?.inspect(path).await;
+    match worktree_repo_error(&info, path) {
+        None => Ok(()),
+        Some(text) => {
+            // The text can name the account: the log has no path.
+            tracing::debug!(command, "the repository of a worktree is refused");
+            Err(CommandError::new(ErrorKind::Invalid, text))
+        }
+    }
+}
+
+/// Why an agent cannot have a worktree in `repo_path`, or `None`. The rule is
+/// the rule of `Git::ensure` (`open_repo`): the real path of the folder is
+/// the real path of the top-level folder of its repository. The text of
+/// git (`RepoInfo::error`) follows, so that git not found (with the install
+/// hint) and a time limit are not shown only as "not a git repository".
+fn worktree_repo_error(info: &RepoInfo, repo_path: &Path) -> Option<String> {
+    let not_git = || {
+        let text = "the repository path is not a git repository; choose a git repository, or \
+                    turn off the worktree of each agent";
+        match info.error.as_deref() {
+            Some(error) if !error.trim().is_empty() => format!("{text} ({})", error.trim()),
+            _ => text.to_owned(),
+        }
+    };
+    if !info.is_git {
+        return Some(not_git());
+    }
+    let Some(toplevel) = info.toplevel.as_deref() else {
+        return Some(not_git());
+    };
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if real(Path::new(toplevel)) == real(repo_path) {
+        return None;
+    }
+    Some(format!(
+        "the repository path is a folder inside a git repository; use the top-level folder \
+         {toplevel}"
+    ))
+}
+
 /// The git runner of the core.
 fn git_of(core: &Core) -> Result<&Arc<Git>, CommandError> {
     core.git()
@@ -171,4 +243,53 @@ fn worktree_error(command: &'static str, error: WorktreeError) -> CommandError {
     // A git message can hold a path: the log gets it at debug level only.
     tracing::debug!(command, kind = ?mapped.kind, "the command failed");
     mapped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(is_git: bool, toplevel: Option<&Path>) -> RepoInfo {
+        RepoInfo {
+            path: String::new(),
+            is_git,
+            toplevel: toplevel.map(|path| path.to_string_lossy().into_owned()),
+            branch: Some("main".into()),
+            branches: vec!["main".into()],
+            dirty: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_worktree_needs_the_top_level_folder_of_a_git_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let inner = top.join("src");
+        std::fs::create_dir(&inner).unwrap();
+
+        // The top-level folder, also by another spelling of the same folder.
+        assert_eq!(worktree_repo_error(&info(true, Some(top)), top), None);
+        let real_top = std::fs::canonicalize(top).unwrap();
+        assert_eq!(worktree_repo_error(&info(true, Some(&real_top)), top), None);
+
+        // A folder inside the repository.
+        let error = worktree_repo_error(&info(true, Some(top)), &inner).unwrap();
+        assert!(error.contains("top-level folder"), "{error}");
+
+        // Not a repository, also with no top-level folder.
+        for refused in [info(false, None), info(true, None)] {
+            let error = worktree_repo_error(&refused, top).unwrap();
+            assert!(error.contains("not a git repository"), "{error}");
+        }
+
+        // The text of git follows, for example the install hint.
+        let mut no_git = info(false, None);
+        no_git.error = Some("git was not found; install it".into());
+        let error = worktree_repo_error(&no_git, top).unwrap();
+        assert!(
+            error.ends_with("(git was not found; install it)"),
+            "{error}"
+        );
+    }
 }

@@ -7,7 +7,8 @@
 
 use tauri::State;
 
-use super::support::{hub_error, ready};
+use super::support::{hub_error, ready, store_error};
+use super::worktrees::check_worktree_repo;
 use crate::error::CommandError;
 use crate::model::{
     MemberId, MemberView, NewMember, RoomAction, RoomId, RoomPatch, RoomSummary, Seq,
@@ -102,7 +103,10 @@ pub async fn add_member(
     add_member_with(&*ready(&core, "add_member").await?, room_id, member).await
 }
 
-/// The body of [`add_member`].
+/// The body of [`add_member`]. For an agent with a worktree, the command
+/// first checks that the repository path of the room is the top-level
+/// folder of a git repository (`docs/design-m2.md`, section 10). A refused
+/// agent thus does not take its name: a name stays taken after a remove.
 ///
 /// # Errors
 ///
@@ -114,6 +118,18 @@ pub async fn add_member_with(
 ) -> Result<MemberView, CommandError> {
     const COMMAND: &str = "add_member";
     tracing::debug!(command = COMMAND, room = %room_id, name = %member.agent.name, "command");
+    if member.agent.worktree {
+        // An unknown room, or a room with no repository path: the hub
+        // gives the error.
+        let room = core
+            .store()
+            .room(&room_id)
+            .await
+            .map_err(|error| store_error(COMMAND, error))?;
+        if let Some(repo_path) = room.and_then(|room| room.repo_path) {
+            check_worktree_repo(core, COMMAND, &repo_path).await?;
+        }
+    }
     core.hub()
         .add_member(room_id, member)
         .await

@@ -1,0 +1,677 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { ModelOption } from "../../bindings/ModelOption";
+import type { NewRoom } from "../../bindings/NewRoom";
+import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RoomTemplate } from "../../bindings/RoomTemplate";
+import type { TemplateSummary } from "../../bindings/TemplateSummary";
+import { CoreError } from "../../core/errors";
+import { deferred, provider } from "../../state/testing";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
+import type { WizardApi } from "./api";
+import { MAX_AGENTS } from "./draft";
+import { Wizard, type WizardProps } from "./Wizard";
+
+failOnConsoleErrors();
+
+afterEach(() => {
+  cleanup();
+});
+
+const READY_A = provider("a", { displayName: "Alpha CLI" });
+const READY_B = provider("b", { displayName: "Beta CLI" });
+
+const MODELS: ModelOption[] = [
+  { id: "big", displayName: "Big", isDefault: true, effortLevels: ["low", "high"] },
+];
+
+function repoInfo(change: Partial<RepoInfo> = {}): RepoInfo {
+  return {
+    path: "/repo",
+    isGit: true,
+    toplevel: "/repo",
+    branch: "main",
+    branches: ["develop", "main"],
+    dirty: false,
+    error: null,
+    ...change,
+  };
+}
+
+const NOT_GIT = repoInfo({
+  isGit: false,
+  toplevel: null,
+  branch: null,
+  branches: [],
+  error: "fatal: not a git repository",
+});
+
+const TEMPLATE_SPEC: NewRoom = {
+  name: "Parser",
+  brief: "Write a parser.",
+  repoPath: "/repo",
+  baseBranch: "develop",
+  settings: { ...DEFAULT_ROOM_SETTINGS, depthCap: 5, turnBudget: 200 },
+  agents: [
+    {
+      name: "lead",
+      role: "moderator",
+      provider: "a",
+      model: "big",
+      effort: "low",
+      prompt: "Lead the room.",
+      isModerator: true,
+      worktree: false,
+    },
+    {
+      name: "impl",
+      role: "implementer",
+      provider: "b",
+      model: null,
+      effort: null,
+      prompt: "Write code.",
+      isModerator: false,
+      worktree: true,
+    },
+  ],
+};
+
+const TEMPLATE: RoomTemplate = { id: "t1", name: "Review pair", spec: TEMPLATE_SPEC };
+const SUMMARY: TemplateSummary = { id: "t1", name: "Review pair", agentCount: 2, brief: "b" };
+
+function makeApi(change: Partial<WizardApi> = {}) {
+  return {
+    inspectRepo: vi.fn(change.inspectRepo ?? (() => Promise.resolve(repoInfo()))),
+    listModels: vi.fn(change.listModels ?? (() => Promise.resolve(MODELS))),
+    getTemplate: vi.fn(change.getTemplate ?? (() => Promise.resolve(TEMPLATE))),
+    saveTemplate: vi.fn(
+      change.saveTemplate ??
+        ((name: string, spec: NewRoom) =>
+          Promise.resolve({ id: "t2", name, agentCount: spec.agents.length, brief: spec.brief })),
+    ),
+    deleteTemplate: vi.fn(change.deleteTemplate ?? (() => Promise.resolve())),
+  };
+}
+
+function renderWizard(props: Partial<WizardProps> & { api?: ReturnType<typeof makeApi> } = {}) {
+  const api = props.api ?? makeApi();
+  const onCreate = vi.fn(props.onCreate ?? (() => Promise.resolve()));
+  const onCancel = vi.fn();
+  const view = render(
+    <Wizard
+      providers={props.providers ?? [READY_A, READY_B]}
+      templates={props.templates ?? []}
+      api={api}
+      onCreate={onCreate}
+      onCancel={onCancel}
+      initialView={props.initialView}
+    />,
+  );
+  return { ...view, api, onCreate, onCancel };
+}
+
+function text(label: string, container: HTMLElement = document.body): HTMLInputElement {
+  const element = within(container).getByLabelText(label);
+  if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+    throw new Error(`${label} is not a text field`);
+  }
+  return element as HTMLInputElement;
+}
+
+function agentItem(index: number): HTMLElement {
+  return screen.getByRole("listitem", { name: new RegExp(`^Agent ${index}:`) });
+}
+
+async function fillRoom(path = "/repo"): Promise<void> {
+  fireEvent.change(text("Room name"), { target: { value: "Parser" } });
+  fireEvent.change(text("Brief"), { target: { value: "Write a parser." } });
+  fireEvent.change(text("Repository path"), { target: { value: path } });
+  fireEvent.blur(text("Repository path"));
+  await settle();
+}
+
+function nameAgent(index: number, name: string): void {
+  fireEvent.change(text("Name", agentItem(index)), { target: { value: name } });
+}
+
+function lastSpec(onCreate: ReturnType<typeof renderWizard>["onCreate"]): NewRoom {
+  const call = onCreate.mock.calls.at(-1);
+  if (call === undefined) throw new Error("onCreate was not called");
+  return call[0];
+}
+
+// The fields of a generated binding type, read from src/bindings/.
+const bindings = import.meta.glob<string>(
+  ["../../bindings/NewRoom.ts", "../../bindings/NewAgent.ts", "../../bindings/RoomSettings.ts"],
+  { query: "?raw", import: "default", eager: true },
+);
+
+function bindingFields(name: string): string[] {
+  const source = bindings[`../../bindings/${name}.ts`];
+  if (source === undefined) throw new Error(`no binding ${name}`);
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const body = code.slice(code.indexOf("= {") + 3, code.lastIndexOf("}"));
+  return body
+    .split(",")
+    .map((part) => part.split(":")[0]?.trim() ?? "")
+    .filter((field) => field.length > 0)
+    .sort();
+}
+
+/** Checks a spec against the bindings and the rules of `hub/validate.rs`. */
+function expectAcceptedSpec(spec: NewRoom, providerIds: string[]): void {
+  // The JSON has exactly the fields of the bindings: no key of the form, no missing field.
+  const json = JSON.parse(JSON.stringify(spec)) as Record<string, unknown>;
+  expect(Object.keys(json).sort()).toEqual(bindingFields("NewRoom"));
+  expect(Object.keys(spec.settings).sort()).toEqual(bindingFields("RoomSettings"));
+  for (const agent of spec.agents) {
+    expect(Object.keys(agent).sort()).toEqual(bindingFields("NewAgent"));
+    expect(agent.name).toMatch(/^[a-z0-9-]{1,24}$/);
+    expect(["all", "human"]).not.toContain(agent.name);
+    expect(providerIds).toContain(agent.provider);
+  }
+  expect(new Set(spec.agents.map((agent) => agent.name)).size).toBe(spec.agents.length);
+  expect(spec.agents.length).toBeGreaterThan(0);
+  expect(spec.agents.length).toBeLessThanOrEqual(MAX_AGENTS);
+  expect(spec.agents.filter((agent) => agent.isModerator).length).toBeLessThanOrEqual(1);
+  expect(spec.name.trim()).toBe(spec.name);
+  expect(spec.name.length).toBeGreaterThan(0);
+  expect(spec.repoPath.startsWith("/")).toBe(true);
+  for (const [key, range] of Object.entries(SETTINGS_LIMITS)) {
+    const value = spec.settings[key as keyof typeof spec.settings];
+    if (value === null) continue;
+    expect(value).toBeGreaterThanOrEqual(range.min);
+    expect(value).toBeLessThanOrEqual(range.max);
+  }
+}
+
+describe("a new room from scratch", () => {
+  test("Start sends a NewRoom that the core accepts", async () => {
+    const { api, onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" }));
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const spec = lastSpec(onCreate);
+    expectAcceptedSpec(spec, ["a", "b"]);
+    expect(spec).toEqual({
+      name: "Parser",
+      brief: "Write a parser.",
+      repoPath: "/repo",
+      baseBranch: "develop",
+      settings: DEFAULT_ROOM_SETTINGS,
+      agents: [
+        {
+          name: "impl",
+          role: "",
+          provider: "a",
+          model: null,
+          effort: null,
+          prompt: "",
+          isModerator: false,
+          worktree: true,
+        },
+        {
+          name: "reviewer",
+          role: "",
+          provider: "b",
+          model: null,
+          effort: null,
+          prompt: "",
+          isModerator: false,
+          worktree: false,
+        },
+      ],
+    });
+  });
+
+  test("a folder inside a repository becomes the top-level folder, and the wizard says so", async () => {
+    const api = makeApi({
+      inspectRepo: () => Promise.resolve(repoInfo({ path: "/repo/src" })),
+    });
+    renderWizard({ api });
+    await settle();
+    await fillRoom("/repo/src");
+    expect(text("Repository path").value).toBe("/repo");
+    expect(screen.getByText(/The path that you gave was \/repo\/src\./)).toBeTruthy();
+    // The git state is of the new path: the worktree toggle stays enabled.
+    const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
+    expect((toggle as HTMLInputElement).disabled).toBe(false);
+  });
+
+  test("a dirty main checkout shows a warning", async () => {
+    const api = makeApi({ inspectRepo: () => Promise.resolve(repoInfo({ dirty: true })) });
+    renderWizard({ api });
+    await settle();
+    await fillRoom();
+    expect(screen.getByText(/changes that are not committed/)).toBeTruthy();
+  });
+
+  test("a folder that is not a git repository disables the worktree toggles", async () => {
+    const api = makeApi({ inspectRepo: () => Promise.resolve(NOT_GIT) });
+    renderWizard({ api });
+    await settle();
+    await fillRoom("/plain");
+    expect(screen.getByText(/^This folder is not a git repository/)).toBeTruthy();
+    expect(screen.queryByLabelText("Base branch")).toBeNull();
+    for (const index of [1, 2]) {
+      const toggle = within(agentItem(index)).getByRole("checkbox", { name: "Own git worktree" });
+      expect((toggle as HTMLInputElement).disabled).toBe(true);
+    }
+  });
+
+  test("an edit of the path drops the old git state", async () => {
+    renderWizard();
+    await settle();
+    await fillRoom();
+    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
+    const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
+    expect((toggle as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByLabelText("Base branch")).toBeNull();
+  });
+
+  test("an inspect_repo failure shows its message", async () => {
+    const api = makeApi({
+      inspectRepo: () => Promise.reject(new CoreError("internal", "git did not answer")),
+    });
+    renderWizard({ api });
+    await settle();
+    await fillRoom();
+    expect(screen.getByText("The folder could not be checked: git did not answer")).toBeTruthy();
+  });
+
+  test("Start with errors shows each error and sends nothing", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    fireEvent.click(within(agentItem(1)).getByRole("button", { name: "Done with agent 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(onCreate).not.toHaveBeenCalled();
+    const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
+    expect(document.activeElement).toBe(summary);
+    const items = within(summary)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent);
+    expect(items).toEqual([
+      "Room name: Enter a room name.",
+      "Repository path: Enter the path of the repository.",
+      "Agent 1: Enter a name.",
+      "Agent 2: Enter a name.",
+    ]);
+    // The agent with an error opens again.
+    expect(within(agentItem(1)).getByLabelText("Name")).toBeTruthy();
+  });
+
+  test("a guardrail out of its range opens the guardrails and shows the error", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.change(text("Depth cap"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(onCreate).not.toHaveBeenCalled();
+    const range = SETTINGS_LIMITS.depthCap;
+    expect(
+      screen.getAllByText(new RegExp(`from ${range.min} to ${range.max}\\.$`)).length,
+    ).toBeGreaterThan(0);
+    const details = text("Depth cap").closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(true);
+  });
+
+  test("a refusal of the core shows its message near Start", async () => {
+    const { onCreate } = renderWizard({
+      onCreate: () => Promise.reject(new CoreError("invalid", "a room named Parser exists")),
+    });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The core refused the room: a room named Parser exists",
+    );
+    expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
+  test("Add agent adds an agent up to the limit, and Remove removes one", async () => {
+    renderWizard();
+    await settle();
+    for (let count = 2; count < MAX_AGENTS; count += 1) {
+      fireEvent.click(screen.getByRole("button", { name: "Add agent" }));
+    }
+    await settle();
+    expect(screen.getAllByRole("listitem", { name: /^Agent \d+:/ })).toHaveLength(MAX_AGENTS);
+    expect((screen.getByRole("button", { name: "Add agent" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove agent 1" }));
+    expect(screen.getAllByRole("listitem", { name: /^Agent \d+:/ })).toHaveLength(MAX_AGENTS - 1);
+  });
+
+  test("the moderator toggle moves the role to another agent after a confirmation", async () => {
+    renderWizard();
+    await settle();
+    const moderator = (index: number) =>
+      within(agentItem(index)).getByRole("checkbox", { name: "Moderator" }) as HTMLInputElement;
+    fireEvent.click(moderator(1));
+    expect(moderator(1).checked).toBe(true);
+
+    fireEvent.click(moderator(2));
+    expect(moderator(2).checked).toBe(false);
+    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Make moderator" }));
+    expect(moderator(2).checked).toBe(true);
+    expect(moderator(1).checked).toBe(false);
+  });
+
+  test("Cancel calls onCancel", async () => {
+    const { onCancel } = renderWizard();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  test("the wizard has no launch environment select", async () => {
+    renderWizard();
+    await settle();
+    expect(screen.queryByLabelText(/launch environment/i)).toBeNull();
+  });
+});
+
+describe("Start uses a checked path (review of PR #251, P2-1)", () => {
+  test("Start right after Use waits for the check, and sends the top-level folder", async () => {
+    const check = deferred<RepoInfo>();
+    const api = makeApi({ inspectRepo: () => check.promise });
+    const template: RoomTemplate = {
+      ...TEMPLATE,
+      spec: { ...TEMPLATE_SPEC, repoPath: "/repo/sub", baseBranch: "develop" },
+    };
+    api.getTemplate.mockImplementation(() => Promise.resolve(template));
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    // The check of the template path runs: nothing goes to the core yet.
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(api.inspectRepo).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
+
+    await settle(() =>
+      check.resolve(repoInfo({ path: "/repo/sub", toplevel: "/repo", branches: ["main"] })),
+    );
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const spec = lastSpec(onCreate);
+    expect(spec.repoPath).toBe("/repo");
+    // The repository has no branch "develop".
+    expect(spec.baseBranch).toBeNull();
+  });
+
+  test("Enter in the path field checks the path before the core gets it", async () => {
+    const api = makeApi({
+      inspectRepo: () => Promise.resolve(repoInfo({ path: "/repo/src" })),
+    });
+    const { onCreate } = renderWizard({ api });
+    await settle();
+    fireEvent.change(text("Room name"), { target: { value: "Parser" } });
+    fireEvent.change(text("Repository path"), { target: { value: "/repo/src" } });
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    // Enter submits the form with no blur.
+    fireEvent.submit(text("Repository path").closest("form") as HTMLFormElement);
+    await settle();
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo/src");
+    expect(lastSpec(onCreate).repoPath).toBe("/repo");
+  });
+
+  test("a failed check sends no base branch", async () => {
+    let fail = false;
+    const api = makeApi({
+      inspectRepo: () =>
+        fail
+          ? Promise.reject(new CoreError("internal", "git failed"))
+          : Promise.resolve(repoInfo()),
+    });
+    const { onCreate } = renderWizard({ api });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+
+  test("an edit of the path clears the base branch", async () => {
+    const { onCreate, api } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
+    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
+    fireEvent.change(text("Repository path"), { target: { value: "/repo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(api.inspectRepo).toHaveBeenCalledTimes(1);
+    expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+});
+
+describe("Full auto is visible (review of PR #251, P2-2)", () => {
+  test("after Use, each closed agent row and the room show Full auto", async () => {
+    renderWizard({ templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    for (const index of [1, 2]) {
+      const row = agentItem(index);
+      expect(within(row).queryByLabelText("Name")).toBeNull();
+      expect(
+        within(row).getByText("Full auto: this agent runs commands without asking"),
+      ).toBeTruthy();
+    }
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain("Each agent runs on Full auto in this version.");
+  });
+});
+
+describe("the focus", () => {
+  test("Escape closes the Save as template dialog, and the focus goes back", async () => {
+    const { api } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
+    const dialog = screen.getByRole("dialog", { name: "Save as template" });
+    fireEvent.keyDown(text("Template name", dialog), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save as template" }));
+    expect(api.saveTemplate).not.toHaveBeenCalled();
+  });
+
+  test("the Cancel of the moderator question gives the focus back to the toggle", async () => {
+    renderWizard();
+    await settle();
+    const moderator = (index: number) =>
+      within(agentItem(index)).getByRole("checkbox", { name: "Moderator" });
+    fireEvent.click(moderator(1));
+    fireEvent.click(moderator(2));
+    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(moderator(2));
+  });
+});
+
+describe("templates", () => {
+  test("Use fills the form from the template, and Start sends its spec", async () => {
+    const { api, onCreate } = renderWizard({ templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    expect(api.getTemplate).toHaveBeenCalledWith("t1");
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
+    expect(text("Room name").value).toBe("Parser");
+    expect(text("Brief").value).toBe("Write a parser.");
+    expect(text("Repository path").value).toBe("/repo");
+    expect((screen.getByLabelText("Base branch") as HTMLSelectElement).value).toBe("develop");
+    expect(agentItem(1).textContent).toContain("lead");
+    expect(agentItem(2).textContent).toContain("impl");
+    expect(screen.getByText(/the values of the template "Review pair"/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(lastSpec(onCreate)).toEqual(TEMPLATE_SPEC);
+    expectAcceptedSpec(lastSpec(onCreate), ["a", "b"]);
+  });
+
+  test("a template with a worktree and a folder that is not a repository turns the worktree off", async () => {
+    const api = makeApi({ inspectRepo: () => Promise.resolve(NOT_GIT) });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(lastSpec(onCreate).agents.map((agent) => agent.worktree)).toEqual([false, false]);
+    expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+
+  test("a getTemplate failure shows its message at the template", async () => {
+    const api = makeApi({
+      getTemplate: () => Promise.reject(new CoreError("not_found", "no template t1")),
+    });
+    renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The template could not be read: no template t1",
+    );
+  });
+
+  test("Save as template saves the form as a template", async () => {
+    const { api } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
+    const dialog = screen.getByRole("dialog", { name: "Save as template" });
+    const name = text("Template name", dialog);
+    expect(name.value).toBe("Parser");
+    expect(document.activeElement).toBe(name);
+    fireEvent.change(name, { target: { value: "Pair" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await settle();
+    expect(api.saveTemplate).toHaveBeenCalledTimes(1);
+    const [savedName, spec, replace] = api.saveTemplate.mock.calls[0] ?? [];
+    expect(savedName).toBe("Pair");
+    expect(replace).toBe(false);
+    expectAcceptedSpec(spec as NewRoom, ["a", "b"]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The new template shows in the list.
+    expect(screen.getByText("Pair")).toBeTruthy();
+  });
+
+  test("a template name that exists asks to replace it", async () => {
+    const api = makeApi({
+      saveTemplate: (name, spec) =>
+        Promise.resolve({ id: "t1", name, agentCount: spec.agents.length, brief: spec.brief }),
+    });
+    renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
+    const dialog = screen.getByRole("dialog", { name: "Save as template" });
+    fireEvent.change(text("Template name", dialog), { target: { value: "review PAIR" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await settle();
+    expect(api.saveTemplate).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", { name: "Replace the template" });
+    expect(confirm.textContent).toContain("Review pair");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Replace" }));
+    await settle();
+    expect(api.saveTemplate).toHaveBeenCalledTimes(1);
+    expect(api.saveTemplate.mock.calls[0]?.[0]).toBe("review PAIR");
+    expect(api.saveTemplate.mock.calls[0]?.[2]).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // One row: the replaced template.
+    expect(screen.getAllByRole("button", { name: "Use" })).toHaveLength(1);
+    expect(screen.getByText("review PAIR")).toBeTruthy();
+  });
+
+  test("a saveTemplate failure keeps the dialog and shows the message", async () => {
+    const api = makeApi({
+      saveTemplate: () => Promise.reject(new CoreError("invalid", "the template needs a name")),
+    });
+    renderWizard({ api });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
+    const dialog = screen.getByRole("dialog", { name: "Save as template" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await settle();
+    expect(within(dialog).getByRole("alert").textContent).toBe(
+      "The template was not saved: the template needs a name",
+    );
+  });
+
+  test("Save as template with errors in the form shows them and opens no dialog", async () => {
+    const { api } = renderWizard();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("Correct these fields:")).toBeTruthy();
+    // A template may have no room name.
+    expect(screen.queryByText("Room name: Enter a room name.")).toBeNull();
+    expect(api.saveTemplate).not.toHaveBeenCalled();
+  });
+
+  test("Delete asks, then deletes the template", async () => {
+    const { api } = renderWizard({ templates: [SUMMARY] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(api.deleteTemplate).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", { name: "Delete the template Review pair" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete the template" }));
+    await settle();
+    expect(api.deleteTemplate).toHaveBeenCalledWith("t1");
+    expect(screen.queryByText("Review pair")).toBeNull();
+  });
+
+  test("the Templates button opens the wizard on its template list", async () => {
+    renderWizard({ templates: [SUMMARY], initialView: "templates" });
+    await settle();
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: "Start from a template" }),
+    );
+  });
+});
