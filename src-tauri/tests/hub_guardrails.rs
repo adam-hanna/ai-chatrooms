@@ -11,10 +11,6 @@
 //! The pure rules of each guardrail have their own tests in
 //! `src/hub/guardrails.rs`.
 //!
-//! Some steps need the hub steps of other M2 issues: `Continue`, the close
-//! proposal and the timeout (#219, `moderation.rs`), and `Resume` and the
-//! room settings (#218, `lifecycle.rs`). Their tests have `#[ignore]` with
-//! the issue until that issue merges.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -25,10 +21,10 @@ use ai_chatrooms::hub::{
     Claim, HubError, HubHandle, HubOptions, PostOrigin, SupervisorLink, spawn_hub_with,
 };
 use ai_chatrooms::model::{
-    DeliveryState, Hold, HoldReason, InputId, Member, MemberId, MemberKind, MemberState,
-    MemberStatus, MessageDraft, MessageKind, NewAgent, NewRoom, PauseReason, ProviderId, Room,
-    RoomAction, RoomEventKind, RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq,
-    SessionId, SessionOrigin, TurnId, TurnTrigger, UnixMillis,
+    DecisionDraft, DeliveryState, Hold, HoldReason, InputId, Member, MemberId, MemberKind,
+    MemberState, MemberStatus, MessageDraft, MessageKind, NewAgent, NewRoom, PauseReason,
+    ProviderId, Room, RoomAction, RoomEventKind, RoomPatch, RoomSettings, RoomState, Route,
+    RoutingState, Seq, SessionId, SessionOrigin, TurnId, TurnTrigger, UnixMillis,
 };
 use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, NewTurn, Store};
 use tokio::sync::watch;
@@ -387,7 +383,6 @@ async fn a_message_over_the_depth_cap_is_stored_capped_with_no_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs #219: continue_capped in hub/moderation.rs"]
 async fn a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_delivers_it_at_depth_0()
  {
     let h = Harness::new(&["a", "b"], cap_of(2)).await;
@@ -461,7 +456,6 @@ async fn the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs #218: update_room in hub/lifecycle.rs"]
 async fn a_raised_turn_limit_and_a_wake_free_a_held_claim() {
     let settings = RoomSettings {
         turns_per_agent_per_hour: 2,
@@ -568,7 +562,6 @@ async fn the_room_pauses_when_the_turn_budget_is_used() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs #218: set_room_state and update_room in hub/lifecycle.rs"]
 async fn the_room_pauses_when_the_turn_budget_is_used_and_resume_needs_a_higher_budget() {
     let h = Harness::new(&["a", "b"], budget_of(2)).await;
     use_the_budget(&h).await;
@@ -639,7 +632,6 @@ async fn a_paused_room_answers_held_room_paused_to_a_claim() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs #218: set_room_state in hub/lifecycle.rs"]
 async fn a_room_that_the_human_paused_holds_each_claim() {
     let h = Harness::new(&["a"], RoomSettings::default()).await;
     h.human_post(&["a"], "go").await.unwrap();
@@ -709,7 +701,6 @@ async fn a_window_of_0_turns_the_duplicate_check_off() {
 // Undecided routing
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs #219: on_deadline in hub/moderation.rs"]
 async fn an_undecided_message_goes_to_the_human_after_the_timeout() {
     let settings = RoomSettings {
         routing_timeout_secs: 30,
@@ -790,7 +781,6 @@ async fn a_new_room_is_not_quiet_while_an_agent_starts() {
 // Closing
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs #219: propose_close and answer_close in hub/moderation.rs"]
 async fn close_room_posts_a_proposal_and_only_the_human_closes_the_room() {
     let h = Harness::with_moderator(&["mod", "a"], Some("mod"), RoomSettings::default()).await;
     let moderator = h.id("mod").await;
@@ -830,4 +820,107 @@ async fn close_room_posts_a_proposal_and_only_the_human_closes_the_room() {
     // The human accepts.
     h.hub.answer_close(h.room.id.clone(), true).await.unwrap();
     assert_eq!(h.room_row().await.state, RoomState::Closed);
+}
+
+// ---------------------------------------------------------------------------
+// The place of the depth cap in the post flow (review of PR #241)
+
+/// Gives `b` and the moderator `m` a turn whose input has depth 1, so that
+/// each message they send in it has depth 2, over the cap of 1.
+async fn deep_turns(h: &Harness, receivers: &[&str]) {
+    h.human_post(&["a"], "start").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    h.agent_post("a", receivers, "hop").await.unwrap();
+    h.finish("a", "a1").await;
+    for name in receivers {
+        assert!(
+            h.claim(name, &format!("{name}1")).await.is_batch(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_depth_cap_holds_only_a_message_that_starts_a_turn() {
+    let h = Harness::with_moderator(&["a", "b", "m"], Some("m"), cap_of(1)).await;
+    deep_turns(&h, &["b", "m"]).await;
+    let fyi = MessageDraft {
+        kind: Some(MessageKind::Fyi),
+        ..draft(&["a"], "status")
+    };
+    let b = PostOrigin::Member(h.id("b").await);
+    let posted = |seq: Result<ai_chatrooms::model::PostReceipt, HubError>| seq.unwrap().seq;
+    // Rule 2 (fyi): stored only, not capped.
+    let seq = posted(h.hub.post(b.clone(), fyi).await);
+    assert_eq!(h.message(seq).await.depth, 2);
+    assert_eq!(h.message(seq).await.routing_state, RoutingState::StoredOnly);
+    // Rule 2 (the moderator with an empty `to`): stored only, not capped.
+    let seq = h.agent_post("m", &[], "a note").await.unwrap();
+    assert_eq!(h.message(seq).await.depth, 2);
+    assert_eq!(h.message(seq).await.routing_state, RoutingState::StoredOnly);
+    // Rule 3 to the human only: no delivery, so not capped (design-m2 5.3).
+    let seq = h.agent_post("b", &["human"], "a report").await.unwrap();
+    assert_eq!(h.message(seq).await.routing_state, RoutingState::Addressed);
+    // Rule 3 to an agent and rule 4: capped.
+    let seq = h.agent_post("b", &["a"], "to a").await.unwrap();
+    assert_eq!(h.message(seq).await.routing_state, RoutingState::Capped);
+    let seq = h.agent_post("b", &[], "who takes this?").await.unwrap();
+    assert_eq!(h.message(seq).await.routing_state, RoutingState::Capped);
+    assert!(
+        h.store
+            .deliveries(&h.room.id, seq)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deep_message_of_rule_5_is_not_capped() {
+    let h = Harness::new(&["a", "b"], cap_of(1)).await;
+    deep_turns(&h, &["b"]).await;
+    let seq = h.agent_post("b", &[], "who takes this?").await.unwrap();
+    let message = h.message(seq).await;
+    assert_eq!(message.depth, 2);
+    assert_eq!(message.routing_state, RoutingState::NeedsHuman);
+}
+
+// ---------------------------------------------------------------------------
+// The claim of the moderator and the gate (merge with #219)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_does_not_pause() {
+    let h = Harness::with_moderator(&["m", "a"], Some("m"), budget_of(1)).await;
+    // `a` uses the budget in its turn, and asks with an empty `to` (rule 4).
+    h.human_post(&["a"], "go").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let asked = h.agent_post("a", &[], "who reviews this?").await.unwrap();
+    h.finish("a", "a1").await;
+    assert_eq!(h.room_row().await.turns_used, 1);
+    // The human dismisses it: the delivery of the moderator is decided.
+    h.hub
+        .decide(
+            PostOrigin::Human {
+                room: h.room.id.clone(),
+            },
+            h.room.id.clone(),
+            asked,
+            DecisionDraft::Dismiss {
+                reason: "not needed".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.claim("m", "m1").await, Claim::Nothing);
+    let room = h.room_row().await;
+    assert_eq!(room.state, RoomState::Running);
+    assert_eq!(room.pause_reason, None);
+    let m = h.id("m").await;
+    let deliveries = h.store.deliveries(&h.room.id, asked).await.unwrap();
+    let delivery = deliveries
+        .iter()
+        .find(|delivery| delivery.recipient == m)
+        .unwrap();
+    assert_eq!(delivery.state, DeliveryState::Done);
+    assert!(h.room_row().await.quiet, "nothing waits: the room is quiet");
 }

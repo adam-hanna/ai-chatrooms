@@ -495,18 +495,28 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
 | `lifecycle::{update_room, set_room_state, add_member, remove_member, mark_read}` | `lifecycle.rs` | the dispatch | `NotImplemented` |
 | `moderation::{decide, continue_capped, propose_close, answer_close}` | `moderation.rs` | the dispatch | `NotImplemented` |
 | `moderation::after_post(room, message)` (deadline for rule 4) | `moderation.rs` | the `Post` flow | nothing |
-| `moderation::after_finish(member, inputs, outcome, after)` (re-flag) | `moderation.rs` | `FinishInputs` | nothing |
+| `moderation::after_finish(member, inputs, outcome, open) -> u32` (re-flag; `open` holds the `in_turn` deliveries before the finish; returns the count that went back to `pending`) | `moderation.rs` | `FinishInputs` | nothing |
 | `moderation::rearm_room(room)`, `moderation::moderator_removed(room, member, after)` | `moderation.rs` | `lifecycle.rs` (reopen, remove) | nothing |
 | `moderation::on_deadline()` | `moderation.rs` | the timer branch of the loop | removes each due deadline, so that the loop does not call it again at once |
+| `moderation::arm_deadlines()` (#219) | `moderation.rs` | `run`, before the first command | |
 | `guardrails::{depth_capped, check_duplicate, claim_gate, is_quiet}` | `guardrails.rs` | the `Post` and claim flows, `lifecycle.rs` | M1 behaviour (`false`, `Ok`, `Open`, `false`) |
 | `batch::build(member, room, roster, input, claimed) -> TurnBatch` (sync: `roster` is read before the claim, so no step that can fail comes between the commit of the claim and its answer) | `batch.rs` | the claim flow | the M1 batch |
 | `batch::finish_revs(member, inputs, outcome)` (section 7.1) | `batch.rs` | `FinishInputs` | nothing |
 
-`HubHandle` gets one method for each new command, with the same name in snake case. `Continue` is the exception: its method is `continue_message`, because `continue` is a keyword. `Claim` has the helpers `is_batch` and `into_batch`. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. A deadline is one step, as a command is. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
+`HubHandle` gets one method for each new command, with the same name in snake case. `Continue` is the exception: its method is `continue_message`, because `continue` is a keyword. `Claim` has the helpers `is_batch` and `into_batch`. `spawn_hub` gives a `SystemClock`. The loop of the hub is a `select!` of the next command and `clock.sleep_until(first deadline)`. The `select!` is `biased` with the timer first: a due deadline goes before the next command, so the order does not depend on chance. A deadline is one step, as a command is. `clock.rs` also has `ManualClock` (`set`, `advance`) for the tests. The rules of design 4.1 stay: the hub reads the rows that it needs before its write, emits and wakes after the commit, and then answers.
 
 ### 5.3 Routing rules (PRD 7.2)
 
-`hub/routing.rs::route` applies the first rule that matches. The input is a `CheckedDraft` and the room facts that the actor reads: the moderator (an active member with `is_moderator`) and the settings.
+`hub/routing.rs::route` applies the first rule that matches. The input is a `CheckedDraft` and the room fact that the actor reads: the moderator (an active member with `is_moderator`). The rules read no setting; the depth cap applies after them.
+
+```rust
+pub fn route(draft: &CheckedDraft, moderator: Option<&MemberId>) -> Result<Routing, HubError>;
+/// Continue: rules 2 to 5 for a stored message with the roster of now.
+pub fn route_again(message: &Message, sender: &Member, roster: &[Member],
+                   moderator: Option<&MemberId>) -> Result<Routing, HubError>;
+pub fn moderator_of(roster: &[Member]) -> Option<&Member>;   // the active moderator
+pub fn cap_applies(routing: &Routing) -> bool;               // rules 3 and 4 only
+```
 
 | # | Condition | Deliveries | `routing_state` |
 | --- | --- | --- | --- |
@@ -516,7 +526,7 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
 | 4 | `to` is empty and the room has a moderator | One to the moderator with `needs_routing = 1` | `needs_routing` |
 | 5 | `to` is empty and the room has no moderator | None | `needs_human` |
 
-- **The depth cap** (section 5.5) applies after rules 3 and 4: a message whose depth is over `depth_cap` is stored `capped`, with no delivery.
+- **The depth cap** (section 5.5) applies after rules 3 and 4, and only to a message with a delivery: a message whose depth is over `depth_cap` is stored `capped`, with no delivery. A message of rule 3 to the human only starts no turn, so it is not capped (#220, review of PR #241). A message of rule 2 or rule 5 starts no turn, so the cap does not hold it.
 - The human with an empty `to`: rule 4 when the room has a moderator, else `NoRecipient` (PRD F4; M1 behaviour).
 - `all` from an agent that is not the moderator: `AllNotAllowed`, with the new text of section 5.11.
 - A paused room: the rules are the same. The claim holds the deliveries (section 5.6).
@@ -549,8 +559,9 @@ pub fn spawn_hub_with(writer: HubWriter, store: Store, link: Arc<dyn SupervisorL
   `close_decided` closes only a `needs_routing` delivery, so it keeps the routed delivery.
 - **The moderator's turn input** marks each `needs_routing` delivery (section 7.2). The claim leaves out a `needs_routing` delivery whose message is decided and closes it (`close_decided`, state `done`, no turn).
 - **Re-flag.** At `FinishInputs(Done)` of the moderator, each `needs_routing` delivery of the input whose message is still undecided and has `reflagged = 0` goes back to `pending` with `reflagged = 1`, not to `done`. The supervisor claims again after the turn (design 4.2), so the next turn of the moderator holds it with the label "second time". At the second `Done` it goes to `done`, and the message waits for the timeout. A `Retry` keeps the M1 rules.
-- **Timeout.** At rule 4 the hub adds the deadline `created_at + routing_timeout_secs`. At startup it reads `Store::undecided` and adds a deadline for each message of a room that is not `closed`. At the deadline, a message that is still `needs_routing` goes to `needs_human`, with the room event `RoutingEscalated`, `MessageAppended` and `RoomChanged` (the count). The moderator can still decide it after that.
-- **A removed moderator.** Each undecided message of the room goes to `needs_human` at once. The moderator's `pending` deliveries go to `failed` (section 5.7).
+- **Timeout.** At rule 4 the hub adds the deadline `now + routing_timeout_secs`, where `now` is the time of the hub clock at the commit (the store takes `created_at` from the system time). A Continue to rule 4 counts from the Continue. At startup it reads `Store::undecided` and adds a deadline `created_at + routing_timeout_secs` for each message of a room that is not `closed`. A room with no active moderator gets deadlines that are due now: a crash between the remove of the moderator and the escalation thus loses no time (review of PR #234). At the deadline, a message that is still `needs_routing` goes to `needs_human`, with the room event `RoutingEscalated`, `MessageAppended` and `RoomChanged` (the count). The moderator can still decide it after that.
+- **A removed moderator.** Each undecided message of the room goes to `needs_human` at once. The moderator's `pending` deliveries go to `failed` (section 5.7). A step that fails is logged, and its message gets a deadline that is due now. A reopen of a room with no active moderator does the same.
+- **Errors of Decide** (#219). The checks run in this order: the caller is an active member of the room (else `MemberNotFound`); the room is not `closed` (else `InvalidRoomState`); the caller is the moderator or the human (`NotModerator`); the message (`UnknownSeq`); a decision row (`AlreadyDecided`); the state (`NotUndecided`); the note or the reason; the targets. A note with no visible character is no note. A dismiss with no visible character in its reason gives `InvalidArguments`. The note check is the body check of `validate_draft`.
 - **The moderator does not get other traffic.** PRD 7.3 stays: no delivery for messages that members address to each other.
 
 ### 5.5 Guardrails (PRD 7.5)
@@ -576,7 +587,7 @@ pub fn is_quiet(room: &Room, members: &[Member], pending: &[(MemberId, u32)],
 
 | Guardrail | Where it is enforced | Effect | Unit test (`tests/hub_guardrails.rs`) |
 | --- | --- | --- | --- |
-| Depth cap (12) | `Post` and `Decide`, after the routing | The message is stored `capped` with no delivery, and the room event `DepthCapped`. `Continue` (the human) sets its depth to 0, routes it again by rules 3 to 5, and adds `Continued`. | `a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_delivers_it_at_depth_0` |
+| Depth cap (12) | `Post`, after the routing (not at `Decide`: see below) | The message is stored `capped` with no delivery, and the room event `DepthCapped`. `Continue` (the human) sets its depth to 0, routes it again by rules 3 to 5, and adds `Continued`. | `a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_delivers_it_at_depth_0` |
 | Turns per agent per hour (30) | `ClaimDeliveries` | `Claim::Held(TurnLimit, until)`: `until` is the oldest turn start of the hour plus one hour. The first hold of an episode adds `TurnLimitHit`. Turns of each trigger count. | `the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old` |
 | Concurrent turns per room (3) | `ClaimDeliveries` | `Claim::Held(RoomBusy)` when 3 other members of the room have a delivery `in_turn`. The member goes to `slot_waiters`. A `FinishInputs` that frees a slot wakes the first waiter. First turns and turns of the CLI do not take a slot (decision 9, section 15). | `a_fourth_claim_waits_and_the_end_of_a_turn_wakes_it` |
 | Room turn budget (off) | `ClaimDeliveries`, `FinishInputs` | Each delivery turn that started adds 1 to `turns_used`: a `FinishInputs` with a turn ID that changes a delivery. A claim adds nothing, so a dropped claim and a batch that returns with no turn count nothing. When `turns_used` reached the budget, the claim pauses the room (`PauseReason::TurnBudget`, room event `Paused`) and answers `Held(RoomPaused)`. While `turns_used` plus the running delivery turns (the slots) reaches the budget, the claim answers `Held(RoomBusy)` and waits in `slot_waiters`, so that the room runs no more turns than the budget. `Resume` is refused while the budget is reached (`TurnBudgetReached`). | `the_room_pauses_when_the_turn_budget_is_used_and_resume_needs_a_higher_budget` |
@@ -585,7 +596,9 @@ pub fn is_quiet(room: &Room, members: &[Member], pending: &[(MemberId, u32)],
 | Quiet room | After each `Post`, `FinishInputs`, `SetMemberStatus` and state change of the room | `rooms.quiet` and `RoomChanged` when it changes. Quiet: the room is `running`, no active agent is `starting`, `running`, `compacting` or `needs_approval`, nothing is `pending` or `in_turn`. A desktop notification is M4. | `the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending` |
 | Closing (human confirms) | `ProposeClose`, `AnswerClose` | Section 5.8 | `close_room_posts_a_proposal_and_only_the_human_closes_the_room` |
 
-The order in `ClaimDeliveries`: the room state (`closed` gives `Nothing`, `paused` gives `Held(RoomPaused)`), the budget, the turn rate, the concurrency, then the claim. A claim that gives `Held` writes nothing but the room events above. A member with no `pending` delivery is not held, also in a paused room: its claim gives `Nothing`, so the room event `TurnLimitHit` and the state `held` come only for deliveries that wait (PRD 8.1, `held`: "Deliveries withheld"). A post to the member wakes it, and its claim then gives the hold. For a `closed` room, `claim_gate` gives `Open` and the store claims nothing, so the claim answers `Nothing`.
+**The depth cap does not apply at `Decide`** (#219, review of PR #234). A route is not a hop: the depth of the message does not change, so a message of rule 4 over the cap is `capped` at its post and is never undecided. A message of rule 5 is not capped (it starts no turn), so a deep `needs_human` message can be undecided, and a route delivers it over the cap. The next hop is capped, so no loop is possible. Only a lower cap after the post can put an undecided message over the cap. Then the route delivers it, and the cap holds the next message of each recipient (its depth is one more). Thus a capped message never has a decision, and `release_capped` never meets one. The store accepts `capped` for a route decision; the hub does not use it. `Continue` of a message that is not `capped` (also a second `Continue`) gives `InvalidArguments`.
+
+The order in `ClaimDeliveries`: the room state (`closed` gives `Nothing`, `paused` gives `Held(RoomPaused)`), the budget, the turn rate, the concurrency, then the claim. A claim that gives `Held` writes nothing but the room events above. Before the gate, the claim of the moderator closes its `needs_routing` deliveries whose message is decided (`close_decided`, section 5.4), so that the pending count of the gate leaves them out. A member with no `pending` delivery is not held, also in a paused room: its claim gives `Nothing`, so the room event `TurnLimitHit` and the state `held` come only for deliveries that wait (PRD 8.1, `held`: "Deliveries withheld"). A post to the member wakes it, and its claim then gives the hold. For a `closed` room, `claim_gate` gives `Open` and the store claims nothing, so the claim answers `Nothing`.
 
 ### 5.6 Room lifecycle (PRD F7)
 
@@ -625,7 +638,7 @@ The hub inserts the member (`joined_seq` = the next `seq`, `roster_rev + 1`, `se
 
 ### 5.8 The close proposal
 
-`close_room(summary)` from the moderator (`ProposeClose`) appends a message from the moderator, kind `result`, `to: ["human"]`, with the summary as the body. It sets `rooms.close_proposal_seq` and adds the room event `CloseProposed`. A second proposal while one is open gives `CloseProposalOpen(seq)`. The human answers with `AnswerClose`: `accept: true` runs `Close`; `accept: false` clears the proposal and adds `CloseDeclined`.
+`close_room(summary)` from the moderator (`ProposeClose`) appends a message from the moderator, kind `result`, `to: ["human"]`, with the summary as the body. It sets `rooms.close_proposal_seq` and adds the room event `CloseProposed`. A second proposal while one is open gives `CloseProposalOpen(seq)`. The human answers with `AnswerClose`: `accept: true` runs `Close`; `accept: false` clears the proposal and adds `CloseDeclined`. `AnswerClose` with no open proposal gives `InvalidArguments`. Only the active moderator proposes (`NotModerator`). The proposal message has no delivery, so the depth cap and the duplicate check do not apply to it. The store writes the message and `close_proposal_seq` in two transactions: when the second one fails, the hub emits the committed message and answers the store error, and the moderator can propose again.
 
 ### 5.9 Quiet, unread and the needs-routing count
 
@@ -1103,6 +1116,17 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
   - A hook that a file of another issue calls has `#[allow(dead_code)]`, not `#[expect(dead_code)]`: an unfulfilled `expect` fails the build of the caller, which does not own the file. The owner of the file removes the `allow`.
   - The stub files of each issue are in their own `const` in `tests/m1_scenario.rs`. An issue makes only its own list empty.
 
+**Adjustments of the moderator issue (#219).** The routing and moderator flow found these gaps and closed them in the code and in sections 5.2 to 5.8:
+
+- `route` takes the moderator and no settings. `route_again`, `moderator_of` and `cap_applies` are new pure functions of `routing.rs` (section 5.3).
+- The depth cap applies only after rules 3 and 4, and not at `Decide` (section 5.5).
+- `after_finish` gets the `in_turn` deliveries that the finish read and returns the count of re-flagged deliveries, so that `FinishInputs` emits one `MemberChanged` with the right count and wakes the moderator.
+- The deadline of a post uses the hub clock, because the store takes `created_at` from the system time. `ManualClock` is in `clock.rs`.
+- At startup and at a reopen, a room with no active moderator escalates its undecided messages at once (review of PR #234).
+- The loop is `biased` with the timer first (section 5.2).
+- The claim of a moderator runs `close_decided` after the claim gate and before the claim. When it closes deliveries and the claim gets nothing, the claim emits `MemberChanged` with the new count.
+- M1 routing rule 5 wrote `needs_routing` with no moderator. Now no row gets `needs_routing` without a moderator: rule 5 gives `needs_human`. The model of `tests/hub_property.rs` changes in the same way.
+
 **Adjustments of the store issue (#215).** The store found these gaps and closed them in the code and in section 4.2:
 
 - `finish_inputs` with `Retry` of a removed member sets `failed` with no attempt. Section 5.7 asks for it, and only the store can do it in the transaction of the outcome.
@@ -1117,6 +1141,16 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - `recent_messages_of` sorts by `created_at`, then by `seq`, both newest first. Two messages in one millisecond thus have a fixed order, and a test checks it.
 - `save_template` trims the name in the command and refuses an empty name (`invalid`). The store compares the names with the full case folded (`to_uppercase().to_lowercase()`, so `ß` equals `SS`).
 
+**Adjustments of the lifecycle issue (#218).** The lifecycle found these gaps and closed them in `hub/lifecycle.rs` and `hub/validate.rs`:
+
+- **The main commit.** Each lifecycle command has one main commit (`set_room_state`, `update_room`, `add_member`, `remove_member`, `set_read_seq`). The writes after it (the room event, the status `starting` at a reopen, the summary request) are separate writes. Their failure is logged, and the command answers with the committed change, as `pause_for_budget` does.
+- **Close** clears an open close proposal before the state write: `set_room_state` does not clear it. A failure of the state write then leaves a running room with no proposal. Close also drops the deadlines and the slot waiters of the room in memory. Reopen calls `rearm_room` for the deadlines.
+- **`UpdateRoom`.** A part that is equal to the current value is no change: no write, no room event. Only new settings wake the agents (section 5.6). A brief change wakes nobody: it starts no turn (section 7.1).
+- **Remove.** Only an agent can be removed (`InvalidArguments` for the human). A removed member gives `MemberNotFound`. Remove is permitted in each room state. The `failedFor` of each failed delivery is read after the commit, because only the store knows which deliveries were `pending`.
+- **`validate_new_member`** gives `InvalidRoom` with the text to correct, as `validate_new_room` does. It does not check that the repository is a git repository: the hub runs no git. The worktree step of the start gives `NotARepo` (section 6.4).
+- **`validate_settings`** gives `InvalidSettings` with the field in camelCase, as the UI names it: `depthCap must be 1 to 100; it is 0`. `validate_new_room` also calls it.
+- **Open for #219.** `FinishInputs` computes the earlier failures of `failedFor` only for a counted `Retry`. A `Retry` with no count of a removed member (the stop) thus emits `failedFor` with that member only, and drops the earlier failures of other recipients of the same message. The fix is one condition in `actor.rs`: also read them when the member is removed.
+
 **Adjustments of the guardrails issue (#220).** The guardrails found these gaps and closed them in the code and in section 5.5:
 
 - The turn budget counts a delivery turn when it started (review of PR #232): `FinishInputs` with a turn ID adds 1, and a claim adds nothing. A claim whose caller dropped its reply, or a batch that the supervisor returns with no turn, thus counts nothing. The running delivery turns reserve the rest of the budget, so a claim waits for them (`Held(RoomBusy)`). A turn that runs when the core crashes does not count. The change is in `hub/actor.rs` (owner #219): the claim no longer calls `add_turn_used`, and `finish_inputs` does.
@@ -1124,6 +1158,8 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - The turn rate holds until the count of starts in the last hour falls below the limit: `until` is the start at index `len - limit` (oldest first) plus one hour. With `len == limit` it is the oldest start plus one hour, as in the table. A lowered limit thus gives a correct `until`.
 - Quiet: `compacting` and `needs_approval` are work, as `starting` and `running` are. A removed agent and the human do not count.
 - The duplicate check compares the recipients as a set. `check_duplicate` checks the window again, so a message on the edge of the window (exactly `duplicate_window_secs` old) passes.
+- The merge with #219: the claim of the moderator runs `close_decided` before the gate, so that the pending count of the gate leaves the decided `needs_routing` deliveries out. A moderator whose only delivery is decided thus gets `Nothing`, also with the budget used, and the room does not pause. When the claim then takes nothing, the hub reads the quiet flag again.
+- `cap_applies` needs a delivery: a message to the human only is not capped (section 5.3).
 
 ## 14. PRD changes proposed
 
