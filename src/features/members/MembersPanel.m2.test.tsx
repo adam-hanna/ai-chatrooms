@@ -4,6 +4,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
+import type { NewMember } from "../../bindings/NewMember";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { CoreError } from "../../core/errors";
 import { HUMAN, member, provider, summary } from "../../state/testing";
@@ -368,7 +369,7 @@ describe("Add agent", () => {
   });
 
   test("Moderator summary goes with count 0 when the room has a moderator", async () => {
-    const onAddAgent = vi.fn(() => Promise.resolve());
+    const onAddAgent = vi.fn((_member: NewMember) => Promise.resolve());
     const { form } = await openAdd({ room: summary({ hasModerator: true }), onAddAgent });
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "tester" } });
     fireEvent.click(form.getByLabelText("A summary from the moderator"));
