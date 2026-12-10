@@ -23,8 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Captures, Regex};
 
-/// The variable that sets the output folder. With no variable, the folder
-/// is `src-tauri/target/tmp/live/<test binary>-<unix seconds>/`.
+/// The variable that sets the output folder. It must name a new or empty
+/// folder: the end of each test checks each file in it. With no variable,
+/// the folder is `src-tauri/target/tmp/live/<test binary>-<unix seconds>/`.
 pub const OUT_VAR: &str = "AICHATROOMS_LIVE_OUT";
 
 /// The most real turns of one run of a live test binary (issue #230). The
@@ -68,8 +69,13 @@ pub fn out_dir() -> &'static Path {
     DIR.get_or_init(|| {
         let dir = match std::env::var_os(OUT_VAR).filter(|value| !value.is_empty()) {
             Some(dir) => {
+                let dir = PathBuf::from(dir);
+                assert!(
+                    std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none()),
+                    "{OUT_VAR} must name a new or empty folder"
+                );
                 println!("LIVE output folder: the folder of {OUT_VAR}");
-                PathBuf::from(dir)
+                dir
             }
             None => {
                 let secs = SystemTime::now()
@@ -89,7 +95,7 @@ pub fn out_dir() -> &'static Path {
                     .join(format!("{binary}-{secs}"));
                 println!(
                     "LIVE output folder: src-tauri/target/tmp/live/{binary}-{secs}/ (results.md, \
-                     records/, core.log)"
+                     records/, core-<test>.log)"
                 );
                 dir
             }
@@ -198,11 +204,16 @@ pub fn start_log(path: &Path) {
 /// (from 1) of the raw lines with a token. It never panics: a guard calls it
 /// while a failed test unwinds.
 pub fn finish_log(test: &str, path: &Path) -> Vec<usize> {
+    finish_log_in(Scrubber::get(), out_dir(), test, path)
+}
+
+/// [`finish_log`] with a given scrubber and output folder (a test with no
+/// CLI uses it).
+pub fn finish_log_in(scrubber: &Scrubber, out: &Path, test: &str, path: &Path) -> Vec<usize> {
     *LOG_FILE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let raw = std::fs::read_to_string(path).unwrap_or_default();
-    let scrubber = Scrubber::get();
     let lines = raw
         .lines()
         .enumerate()
@@ -212,7 +223,7 @@ pub fn finish_log(test: &str, path: &Path) -> Vec<usize> {
     let clean = scrubber.scrub(&raw);
     let leaks = scrubber.leaks(&clean);
     if leaks.is_empty() {
-        if let Err(error) = std::fs::write(out_dir().join(format!("core-{test}.log")), clean) {
+        if let Err(error) = std::fs::write(out.join(format!("core-{test}.log")), clean) {
             eprintln!("LIVE output: cannot write the core log: {error}");
         }
     } else {
@@ -224,6 +235,11 @@ pub fn finish_log(test: &str, path: &Path) -> Vec<usize> {
 /// Each file of the output folder that holds data that the scrub must
 /// remove, with the kinds of data.
 pub fn leaks_in_output() -> Vec<String> {
+    leaks_in(Scrubber::get(), out_dir())
+}
+
+/// [`leaks_in_output`] with a given scrubber and folder.
+pub fn leaks_in(scrubber: &Scrubber, root: &Path) -> Vec<String> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -238,15 +254,14 @@ pub fn leaks_in_output() -> Vec<String> {
         }
     }
     let mut files = Vec::new();
-    walk(out_dir(), &mut files);
-    let scrubber = Scrubber::get();
+    walk(root, &mut files);
     files
         .iter()
         .filter_map(|file| {
             let text = std::fs::read_to_string(file).unwrap_or_default();
             let leaks = scrubber.leaks(&text);
             (!leaks.is_empty()).then(|| {
-                let name = file.strip_prefix(out_dir()).unwrap_or(file);
+                let name = file.strip_prefix(root).unwrap_or(file);
                 format!("{}: {leaks:?}", name.display())
             })
         })
@@ -286,11 +301,13 @@ pub fn one_at_a_time(test: &str) -> OneAtATime {
 const REMOVED_KEYS: &[&str] = &[
     "account",
     "agents",
+    "available_output_styles",
     "commands",
     "organization",
     "plugins",
     "skills",
     "slash_commands",
+    "terminal_slash_commands",
 ];
 
 /// Removes tokens and personal data from a text. The replacement texts are
@@ -367,7 +384,9 @@ impl Scrubber {
         users.dedup();
         let users = (!users.is_empty()).then(|| {
             let names: Vec<String> = users.iter().map(|name| regex::escape(name)).collect();
-            Regex::new(&format!(r"\b(?:{})\b", names.join("|"))).unwrap()
+            // Case-insensitive. A letter next to the name makes another
+            // word; `_`, a digit or a sign does not.
+            Regex::new(&format!(r"(?i)(^|[^a-z])(?:{})([^a-z]|$)", names.join("|"))).unwrap()
         });
         Self {
             home,
@@ -395,9 +414,21 @@ impl Scrubber {
         }
     }
 
-    /// The text with each token and each piece of personal data replaced.
+    /// The text with each token and each piece of personal data replaced,
+    /// one line at a time (a line that is not JSON does not change the next
+    /// line).
     pub fn scrub(&self, text: &str) -> String {
-        let mut out = remove_values(text, REMOVED_KEYS);
+        text.split_inclusive('\n')
+            .map(|line| match line.strip_suffix('\n') {
+                Some(body) => format!("{}\n", self.scrub_line(body)),
+                None => self.scrub_line(line),
+            })
+            .collect()
+    }
+
+    fn scrub_line(&self, line: &str) -> String {
+        let line = personal_reply(line).unwrap_or_else(|| line.to_owned());
+        let mut out = remove_values(&line, REMOVED_KEYS);
         out = self
             .url_token
             .replace_all(&out, "/mcp/<token>")
@@ -443,7 +474,15 @@ impl Scrubber {
             out = out.replace(host.as_str(), "HOST");
         }
         if let Some(users) = &self.users {
-            out = users.replace_all(&out, "USER").into_owned();
+            // Two names with one character between them: the first match
+            // takes that character, so replace again.
+            for _ in 0..3 {
+                let next = users.replace_all(&out, "${1}USER${2}").into_owned();
+                if next == out {
+                    break;
+                }
+                out = next;
+            }
         }
         out
     }
@@ -454,9 +493,25 @@ impl Scrubber {
         self.url_token.is_match(text) || self.hex_token.is_match(text)
     }
 
-    /// The kinds of data that a scrubbed text must not hold and still holds.
+    /// The kinds of data that a scrubbed text must not hold and still holds,
+    /// from each line.
     pub fn leaks(&self, text: &str) -> Vec<&'static str> {
         let mut found = Vec::new();
+        for line in text.lines() {
+            for kind in self.leaks_in_line(line) {
+                if !found.contains(&kind) {
+                    found.push(kind);
+                }
+            }
+        }
+        found
+    }
+
+    fn leaks_in_line(&self, text: &str) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        if personal_reply(text).is_some() {
+            found.push("the configuration or the setup of the user");
+        }
         if self.has_token(text) {
             found.push("a bus token");
         }
@@ -489,6 +544,42 @@ impl Scrubber {
         }
         found
     }
+}
+
+/// A JSON line that is a whole reply with the configuration or the setup of
+/// the user, with that part replaced, as the committed fixtures do
+/// (`docs/drivers.md`, "Never log"):
+/// - the Codex `config/read` reply (`result.config`): the `result` becomes
+///   `"REMOVED (config/read)"`;
+/// - the Claude `initialize` reply (`response.response` with `account`,
+///   `commands`, `agents` or `available_output_styles`): that object becomes
+///   `"REMOVED (initialize)"`.
+///
+/// `None` for each other line.
+fn personal_reply(line: &str) -> Option<String> {
+    if !line.contains("\"config\"") && !line.contains("\"response\"") {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if value
+        .get("result")
+        .and_then(|result| result.get("config"))
+        .is_some()
+    {
+        value["result"] = serde_json::json!("REMOVED (config/read)");
+        return Some(value.to_string());
+    }
+    let inner = value
+        .get("response")
+        .and_then(|response| response.get("response"))?;
+    if ["account", "commands", "agents", "available_output_styles"]
+        .iter()
+        .any(|key| inner.get(key).is_some())
+    {
+        value["response"]["response"] = serde_json::json!("REMOVED (initialize)");
+        return Some(value.to_string());
+    }
+    None
 }
 
 /// The index after the JSON value that starts at `start` (an object, an

@@ -279,6 +279,17 @@ impl Drop for RecordGuard {
                 self.test
             );
             let _ = self.save();
+            let leaks = leaks_in_output();
+            if !leaks.is_empty() {
+                println!(
+                    "LIVE {}: the output folder holds data to remove: {leaks:?}",
+                    self.test
+                );
+                result(
+                    &format!("{} output folder", self.test),
+                    &format!("LEAKS: {leaks:?}"),
+                );
+            }
         }
     }
 }
@@ -418,6 +429,35 @@ fn m2_0_the_record_helpers_scrub_and_sort_with_no_process() {
         assert_eq!(&output, expected);
         assert_eq!(scrubber.leaks(&output), Vec::<&str>::new(), "{output}");
     }
+    // The probes of round 2: the whole `config/read` result and the whole
+    // `initialize` reply go; the user name in other cases and forms goes.
+    let config_read = r#"{"id":4,"result":{"config":{"mcp_servers":{"gh":{"command":"gh-mcp","env":{"GITHUB_TOKEN":"ghp_FAKEFAKEFAKE"}},"api":{"url":"https://x.invalid","bearer_token":"FAKE-BEARER"}},"projects":{"/work/secret-project":{"trust_level":"trusted"}}},"origins":{},"layers":[]}}"#;
+    let initialize = r#"{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"commands":[],"available_output_styles":["mine"],"models":[]}}}"#;
+    for (input, expected) in [
+        (config_read, r#"{"id":4,"result":"REMOVED (config/read)"}"#),
+        (
+            initialize,
+            r#"{"response":{"request_id":"r1","response":"REMOVED (initialize)","subtype":"success"},"type":"control_response"}"#,
+        ),
+        (
+            r#"{"terminal_slash_commands":["mine"],"x":"Someone SOMEONE someone_backup someone2 someone-someone"}"#,
+            r#"{"terminal_slash_commands":"REMOVED (1 items)","x":"USER USER USER_backup USER2 USER-USER"}"#,
+        ),
+    ] {
+        assert!(!scrubber.leaks(input).is_empty(), "{input}");
+        assert_eq!(scrubber.scrub(input), expected);
+        assert_eq!(scrubber.leaks(expected), Vec::<&str>::new(), "{expected}");
+    }
+    // A line that is not JSON does not hide the next line.
+    let two = "can't \"parse\n{\"account\":{\"name\":\"Acme\"}}\n";
+    assert_eq!(
+        scrubber.leaks(two),
+        ["account facts or the setup of the user"]
+    );
+    assert_eq!(
+        scrubber.scrub(two),
+        "can't \"parse\n{\"account\":\"REMOVED\"}\n"
+    );
     // A key in a text value stays; a word that holds a user name stays.
     let quoted = r#"{"text":"the key \"agents\": is text","w":"someones and absent"}"#;
     assert_eq!(scrubber.scrub(quoted), quoted);
@@ -500,6 +540,46 @@ fn m2_0_the_record_helpers_scrub_and_sort_with_no_process() {
     }
 }
 
+/// The scrubbed copy of the core log and the leak check of a folder, with a
+/// fake scrubber and a temporary folder. This test starts no process.
+#[test]
+fn m2_0_the_log_copy_and_the_folder_check_with_no_process() {
+    use live_common::record::{Scrubber, finish_log_in, leaks_in};
+
+    let scrubber = Scrubber::with(
+        vec!["/Users/someone".to_owned()],
+        vec!["someones-laptop".to_owned()],
+        vec!["someone".to_owned()],
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let raw = temp.path().join("core.log");
+    let token = "cd".repeat(32);
+    std::fs::write(
+        &raw,
+        format!(
+            "found the CLI at /Users/someone/.local/bin/claude\nuser someone, a@b.example\nurl \
+             http://127.0.0.1:1/mcp/{token}\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(finish_log_in(&scrubber, &out, "t", &raw), [3]);
+    let copy = std::fs::read_to_string(out.join("core-t.log")).unwrap();
+    assert_eq!(
+        copy,
+        "found the CLI at /HOME/.local/bin/claude\nuser USER, EMAIL\nurl \
+         http://127.0.0.1:1/mcp/<token>\n"
+    );
+    assert_eq!(leaks_in(&scrubber, &out), Vec::<String>::new());
+    std::fs::create_dir(out.join("records")).unwrap();
+    std::fs::write(out.join("records/x.jsonl"), "/Users/someone/x\n").unwrap();
+    assert_eq!(
+        leaks_in(&scrubber, &out),
+        ["records/x.jsonl: [\"the home directory\", \"the user name\"]"]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The scenario
 // ---------------------------------------------------------------------------
@@ -526,7 +606,7 @@ async fn messages(core: &Core, room: &RoomId) -> Vec<MessageView> {
 }
 
 async fn room_events(core: &Core, room: &RoomId) -> Vec<RoomEventKind> {
-    read_room_events_with(core, room.clone(), None, None)
+    read_room_events_with(core, room.clone(), None, None, None)
         .await
         .unwrap()
         .into_iter()
@@ -1818,9 +1898,10 @@ async fn m2_2_claude_queued_input_at_an_exit_and_recordings() {
     let mut lines = recorded_raw(&first_dir, CLAUDE);
     lines.extend(recorded_raw(&resume_dir, CLAUDE));
     long_result(&lines);
-    let saved = records.finish();
     let turns = rig.turns();
+    // The log also holds the lines of the shutdown.
     rig.finish(TEST).await;
+    let saved = records.finish();
     end_checks(TEST, &saved, &settings, &state);
     result(
         &format!("{TEST} turns"),
