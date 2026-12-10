@@ -287,7 +287,13 @@ describe("message://appended", () => {
   });
 
   test("an event older than the cache is ignored", () => {
-    const before = loaded(messages(5, 6));
+    const before = run(
+      initialState,
+      { type: "rooms", rooms: [summary({ lastSeq: 6 })] },
+      { type: "snapshot", snapshot: snapshot(), messages: messages(5, 6) },
+      { type: "event", event: appended(message(6)) },
+    );
+    expect(before.lastSeqs).toEqual({ [ROOM_ID]: 6 });
     const after = reduce(before, { type: "event", event: appended(message(2)) });
     expect(after).toBe(before);
   });
@@ -302,13 +308,15 @@ describe("message://appended", () => {
     expect(state.room?.stale).toBe(true);
   });
 
-  test("a message of another room is ignored", () => {
+  test("a message of another room changes only the last seq of that room", () => {
     const before = loaded();
     const after = reduce(before, {
       type: "event",
       event: appended(message(4, { roomId: "room-2" })),
     });
-    expect(after).toBe(before);
+    expect(after.room).toBe(before.room);
+    expect(after.rooms).toBe(before.rooms);
+    expect(after.lastSeqs).toEqual({ "room-2": 4 });
   });
 });
 
@@ -670,7 +678,9 @@ describe("events before the first snapshot (listen first, then read)", () => {
       { type: "event", event: memberChanged(member("impl", { state: "running" })) },
       { type: "event", event: activityEvent(activity("impl", "text", { text: "x" })) },
     );
-    expect(state).toBe(before);
+    // Only the summary changes: `lastSeq` follows the message (docs/design-m2.md, 11.3).
+    expect(state.room).toBe(before.room);
+    expect(state.rooms[ROOM_ID]).toEqual({ ...summary(), lastSeq: 1 });
     state = reduce(state, { type: "snapshot", snapshot: snapshot(), messages: messages(1, 1) });
     expect(seqs(state)).toEqual([1]);
   });

@@ -25,7 +25,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use ai_chatrooms::MAIN_WINDOW;
-use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
+use ai_chatrooms::cli_env::{AgentEnv, ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{self, AppInfo, READ_MESSAGES_LIMIT};
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
@@ -765,11 +765,25 @@ impl Harness {
         supervisor: Option<SupervisorAnswer>,
         setup: impl FnOnce(&Unstarted) -> T,
     ) -> (Self, T) {
+        Self::start(hub, supervisor, None, setup)
+    }
+
+    /// A harness with the real hub whose git runner has `git_env`.
+    fn with_git_env(git_env: Arc<AgentEnv>) -> Self {
+        Self::start(HubMode::Real, None, Some(git_env), |_| ()).0
+    }
+
+    fn start<T>(
+        hub: HubMode,
+        supervisor: Option<SupervisorAnswer>,
+        git_env: Option<Arc<AgentEnv>>,
+        setup: impl FnOnce(&Unstarted) -> T,
+    ) -> (Self, T) {
         let early = Unstarted::new();
         let listeners = setup(&early);
         let start = listen(&early, PROVIDERS_CHANGED);
         let (app, window) = early.into_app();
-        let (core, writer, dir) = build_core(&app, hub, supervisor);
+        let (core, writer, dir) = build_core_with_git(&app, hub, supervisor, git_env);
         start
             .recv_timeout(LIMIT)
             .expect("the provider service sends its statuses at the start");
@@ -801,6 +815,17 @@ fn build_core(
     app: &App<MockRuntime>,
     hub: HubMode,
     supervisor: Option<SupervisorAnswer>,
+) -> (Arc<Core>, Option<HubWriter>, TempDir) {
+    build_core_with_git(app, hub, supervisor, None)
+}
+
+/// [`build_core`] with the environment of the git runner. `None`: the
+/// environment of the provider service.
+fn build_core_with_git(
+    app: &App<MockRuntime>,
+    hub: HubMode,
+    supervisor: Option<SupervisorAnswer>,
+    git_env: Option<Arc<AgentEnv>>,
 ) -> (Arc<Core>, Option<HubWriter>, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let events: Arc<dyn EventSink> = Arc::new(TauriSink::new(app.handle().clone()));
@@ -851,7 +876,7 @@ fn build_core(
             None => drop(supervisor_rx),
         }
         let git = Arc::new(ai_chatrooms::worktree::Git::new(
-            providers.env(),
+            git_env.unwrap_or_else(|| providers.env()),
             ai_chatrooms::process::ProcessManager::without_watchdog(store.process_log()),
         ));
         let parts = CoreParts::new(
@@ -1355,6 +1380,131 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
             .await
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unavailable, "{error:?}");
+    });
+}
+
+/// Issue #225: `create_room` and `add_member` refuse an agent with a
+/// worktree when the repository path is not a git repository, before the
+/// hub gets the agent (`docs/design-m2.md`, section 10). The unit test in
+/// `commands/worktrees.rs` tests the top-level rule.
+#[test]
+fn a_worktree_needs_a_git_repository_before_the_hub_gets_the_agent() {
+    let harness = Harness::with(HubMode::Real, None);
+    let core = &*harness.core;
+    let mut spec: NewRoom = serde_json::from_value(new_room_spec()).unwrap();
+    // A temporary folder that is not a git repository.
+    spec.repo_path = harness.dir.path().to_string_lossy().into_owned();
+    harness.block_on(async {
+        let mut with_tree = spec.clone();
+        with_tree.agents[0].worktree = true;
+        let error = commands::create_room_with(core, with_tree)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(error.message.contains("not a git repository"), "{error:?}");
+        // With no worktree, the same folder is accepted.
+        commands::create_room_with(core, spec.clone())
+            .await
+            .unwrap();
+
+        // The room of the seed has the path /repo, which is not a folder.
+        let member = |worktree: bool| NewMember {
+            agent: NewAgent {
+                name: "docs".into(),
+                worktree,
+                ..spec.agents[0].clone()
+            },
+            catch_up: CatchUp::default(),
+        };
+        let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(
+            error.message.contains("not a folder that exists"),
+            "{error:?}"
+        );
+        // The refused agent did not take its name.
+        let docs = commands::add_member_with(core, RoomId::from(ROOM), member(false))
+            .await
+            .unwrap();
+        assert_eq!(docs.name, "docs");
+    });
+}
+
+/// The variables of a git run with no configuration of the user: a throwaway
+/// `HOME`, no system or global configuration, and `GIT_CEILING_DIRECTORIES`
+/// at `root`, so that a temporary folder inside a repository cannot change
+/// the result (as `worktree/tests.rs`).
+fn isolated_git_vars(root: &Path) -> BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let global = root.join("gitconfig");
+    fs::write(&global, "").unwrap();
+    [
+        ("PATH", std::env::var_os("PATH").unwrap_or_default()),
+        ("HOME", home.into_os_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".into()),
+        ("GIT_CONFIG_GLOBAL", global.into_os_string()),
+        ("GIT_CEILING_DIRECTORIES", root.as_os_str().to_owned()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.into(), value))
+    .collect()
+}
+
+/// Review of PR #251, P2-3: the check of `create_room` with a real git
+/// repository. The top-level folder and a symbolic link to it are accepted
+/// (the rule of `Git::ensure`). A folder inside the repository and the
+/// `.git` folder are refused.
+#[test]
+fn a_worktree_is_accepted_only_in_the_top_level_folder_of_a_real_repository() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(scratch.path()).unwrap();
+    let vars = isolated_git_vars(&root);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "--quiet"])
+        .env_clear()
+        .envs(&vars)
+        .status()
+        .unwrap();
+    assert!(init.success(), "git init failed");
+
+    let harness = Harness::with_git_env(Arc::new(AgentEnv::from_vars(vars)));
+    let core = &*harness.core;
+    let spec_at = |path: &Path, name: &str| {
+        let mut spec: NewRoom = serde_json::from_value(new_room_spec()).unwrap();
+        name.clone_into(&mut spec.name);
+        spec.repo_path = path.to_string_lossy().into_owned();
+        spec.agents[0].worktree = true;
+        spec
+    };
+    harness.block_on(async {
+        commands::create_room_with(core, spec_at(&repo, "top"))
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            commands::create_room_with(core, spec_at(&link, "link"))
+                .await
+                .unwrap();
+        }
+        for (path, name, text) in [
+            (repo.join("src"), "inner", "top-level folder"),
+            (repo.join(".git"), "git-dir", "not a git repository"),
+        ] {
+            let error = commands::create_room_with(core, spec_at(&path, name))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{name}: {error:?}");
+            assert!(error.message.contains(text), "{name}: {error:?}");
+        }
     });
 }
 

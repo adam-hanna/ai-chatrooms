@@ -1,0 +1,40 @@
+/* The layout of the shell: the rooms sidebar next to the main part. */
+
+.app-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.app-sidebar {
+  display: flex;
+  flex: 0 0 240px;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.app-sidebar > * {
+  flex: 1 1 auto;
+}
+
+.app-body > .app-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app-wizard {
+  min-height: 0;
+}
+
+/* A small window: the sidebar goes above the main part, with a fixed height that scrolls. */
+@media (max-width: 720px) {
+  .app-body {
+    flex-direction: column;
+  }
+
+  .app-sidebar {
+    flex: none;
+    max-height: 30vh;
+    border-bottom: 1px solid var(--color-border);
+  }
+}

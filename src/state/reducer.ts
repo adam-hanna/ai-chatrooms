@@ -16,8 +16,10 @@ import type { AppInfo } from "../bindings/AppInfo";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import type { TemplateSummary } from "../bindings/TemplateSummary";
 import { shortenHomePaths } from "../core/coreText";
 import type { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -33,10 +35,19 @@ export type RoomCache = {
   activity: Record<string, MemberActivity>;
   /** A gap in `seq` was seen. The hook reads the messages again. */
   stale: boolean;
+  /**
+   * The room events of the room, in `id` order, with no duplicate
+   * (docs/design-m2.md, section 11.3). The snapshot gives the last page of
+   * `read_room_events`, and `room://event` adds each new event.
+   */
+  events: RoomEventView[];
 };
 
+/** The main part of the window: the active room or the New room wizard. A UI choice, not core state. */
+export type View = "room" | "wizard";
+
 /** The reads of the core that the hook does. Each one has its own error. */
-export type ReadName = "providers" | "rooms" | "room" | "messages";
+export type ReadName = "providers" | "rooms" | "room" | "messages" | "templates";
 
 export type UiState = {
   core:
@@ -44,12 +55,27 @@ export type UiState = {
     | { state: "ready"; info: AppInfo }
     | { state: "failed"; error: CoreError };
   providers: ProviderStatus[];
+  /**
+   * The summary of each room (docs/design-m2.md, section 11.3). `lastSeq` is
+   * kept current from `message://appended` of each room, so the unread count
+   * of a room is `lastSeq - readSeq`.
+   */
   rooms: Record<string, RoomSummary>;
+  /**
+   * The highest `seq` of `message://appended` of each room, also of a room
+   * whose summary the UI does not have yet. Each summary that a read gives
+   * takes at least this `lastSeq`.
+   */
+  lastSeqs: Record<string, number>;
   /** `true` after the first `list_rooms` result. Before it, the UI does not know if a room exists. */
   roomsLoaded: boolean;
+  /** The room that the user chose in the sidebar. */
   activeRoomId: string | null;
   /** The cache of the room `activeRoomId`. `null` until its snapshot arrives. */
   room: RoomCache | null;
+  view: View;
+  /** The room templates, for the wizard. The controller reads them when the wizard opens. */
+  templates: TemplateSummary[];
   /** The last error of each read. A read that succeeds clears its error. */
   readErrors: Record<ReadName, CoreError | null>;
 };
@@ -64,8 +90,18 @@ export type Action =
       type: "snapshot";
       snapshot: RoomSnapshot;
       messages: MessageView[];
+      /** The last page of `read_room_events`. Absent: no room events. */
+      events?: RoomEventView[];
       keepOlderFrom?: number | null;
     }
+  /**
+   * The user chooses a room in the sidebar. Another room drops the cache of
+   * the active room: the controller then reads the new room. The view
+   * becomes `room`.
+   */
+  | { type: "select"; roomId: string }
+  | { type: "view"; view: View }
+  | { type: "templates"; templates: TemplateSummary[] }
   | { type: "event"; event: CoreEvent }
   | { type: "rooms"; rooms: RoomSummary[] }
   | { type: "providers"; providers: ProviderStatus[] }
@@ -97,10 +133,13 @@ export const initialState: UiState = {
   core: { state: "starting" },
   providers: [],
   rooms: {},
+  lastSeqs: {},
   roomsLoaded: false,
   activeRoomId: null,
   room: null,
-  readErrors: { providers: null, rooms: null, room: null, messages: null },
+  view: "room",
+  templates: [],
+  readErrors: { providers: null, rooms: null, room: null, messages: null, templates: null },
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -112,7 +151,19 @@ export function reduce(state: UiState, action: Action): UiState {
     case "rooms":
       return reduceRooms(state, action.rooms);
     case "snapshot":
-      return reduceSnapshot(state, action.snapshot, action.messages, action.keepOlderFrom ?? null);
+      return reduceSnapshot(
+        state,
+        action.snapshot,
+        action.messages,
+        action.events ?? [],
+        action.keepOlderFrom ?? null,
+      );
+    case "select":
+      return reduceSelect(state, action.roomId);
+    case "view":
+      return state.view === action.view ? state : { ...state, view: action.view };
+    case "templates":
+      return { ...withReadError(state, "templates", null), templates: action.templates };
     case "messages":
       return reduceMessages(state, action.roomId, action.messages, action.complete);
     case "older":
@@ -135,20 +186,50 @@ function withReadError(state: UiState, read: ReadName, error: CoreError | null):
   return { ...state, readErrors: { ...state.readErrors, [read]: error } };
 }
 
+/**
+ * The summary `fresh` with the counters of the cache that are newer.
+ * `lastSeq` and `readSeq` never go back in the core, so the larger value is
+ * always the newer one. A summary that a read gave can be older than the last
+ * `message://appended` (docs/design-m2.md, 11.3): the event is not held during
+ * a read of the rooms.
+ */
+function mergeSummary(state: UiState, fresh: RoomSummary): RoomSummary {
+  const current = state.rooms[fresh.id];
+  const lastSeq = Math.max(fresh.lastSeq, current?.lastSeq ?? 0, state.lastSeqs[fresh.id] ?? 0);
+  const readSeq = Math.max(fresh.readSeq, current?.readSeq ?? 0);
+  return lastSeq === fresh.lastSeq && readSeq === fresh.readSeq
+    ? fresh
+    : { ...fresh, lastSeq, readSeq };
+}
+
 function reduceRooms(state: UiState, list: RoomSummary[]): UiState {
   const rooms: Record<string, RoomSummary> = {};
   for (const room of list) {
-    rooms[room.id] = room;
+    rooms[room.id] = mergeSummary(state, room);
   }
-  // M1 shows one room: the first room of `list_rooms` (design 8.3).
+  // With no room chosen, show the first room of `list_rooms` (design 8.3).
   const activeRoomId = state.activeRoomId ?? list[0]?.id ?? null;
+  // The first list with no room opens the wizard: the user has a room to make.
+  const view: View = !state.roomsLoaded && list.length === 0 ? "wizard" : state.view;
   return {
     ...withReadError(state, "rooms", null),
     rooms,
     roomsLoaded: true,
     activeRoomId,
+    view,
     room: activeRoomId === state.activeRoomId ? state.room : null,
   };
+}
+
+function reduceSelect(state: UiState, roomId: string): UiState {
+  if (state.activeRoomId === roomId) {
+    return state.view === "room" ? state : { ...state, view: "room" };
+  }
+  // The controller keeps a cache of the active room only (docs/design-m2.md,
+  // 11.3). Drop it, and the errors of its reads.
+  let next = withReadError(state, "room", null);
+  next = withReadError(next, "messages", null);
+  return { ...next, activeRoomId: roomId, room: null, view: "room" };
 }
 
 /**
@@ -166,6 +247,7 @@ function reduceSnapshot(
   state: UiState,
   snapshot: RoomSnapshot,
   list: MessageView[],
+  eventList: RoomEventView[],
   keepOlderFrom: number | null,
 ): UiState {
   const roomId = snapshot.room.id;
@@ -206,9 +288,15 @@ function reduceSnapshot(
   next = withReadError(next, "messages", null);
   return {
     ...next,
-    rooms: { ...state.rooms, [roomId]: snapshot.room },
+    rooms: { ...state.rooms, [roomId]: mergeSummary(state, snapshot.room) },
     activeRoomId: roomId,
-    room: { members, messages, activity, stale: gap },
+    room: {
+      members,
+      messages,
+      activity,
+      stale: gap,
+      events: sortEvents(eventList.filter((event) => event.roomId === roomId)),
+    },
   };
 }
 
@@ -340,18 +428,18 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       // The controller reads each snapshot again. The event itself changes no state.
       return state;
     case "room://event":
-      // M2 wave 0 (#213): the timeline of room events comes in a later issue.
-      return state;
+      return reduceRoomEvent(state, event.payload);
   }
 }
 
 function reduceRoomChanged(state: UiState, summary: RoomSummary): UiState {
-  const rooms = { ...state.rooms, [summary.id]: summary };
-  // A room that appears while the UI shows no room becomes the active room.
-  // The hook then reads its snapshot. Before the first `list_rooms` result,
-  // that result decides.
+  const rooms = { ...state.rooms, [summary.id]: mergeSummary(state, summary) };
+  // A room that appears while the UI shows no room becomes the active room,
+  // and it replaces the wizard that the empty list opened: the list was older
+  // than the room. The hook then reads its snapshot. Before the first
+  // `list_rooms` result, that result decides.
   if (state.roomsLoaded && state.activeRoomId === null) {
-    return { ...state, rooms, activeRoomId: summary.id, room: null };
+    return { ...state, rooms, activeRoomId: summary.id, room: null, view: "room" };
   }
   return { ...state, rooms };
 }
@@ -364,7 +452,55 @@ function reduceMemberChanged(state: UiState, member: MemberView): UiState {
   return { ...state, room: { ...room, members: { ...room.members, [member.id]: member } } };
 }
 
+/** Sorts room events by `id` and removes duplicates: a later item replaces an earlier one. */
+function sortEvents(list: RoomEventView[]): RoomEventView[] {
+  const byId = new Map<number, RoomEventView>();
+  for (const event of list) {
+    byId.set(event.id, event);
+  }
+  return [...byId.values()].sort((a, b) => a.id - b.id);
+}
+
+function reduceRoomEvent(state: UiState, event: RoomEventView): UiState {
+  const room = state.room;
+  // A room event of another room is dropped (docs/design-m2.md, 11.3).
+  if (room === null || event.roomId !== state.activeRoomId) {
+    return state;
+  }
+  const last = room.events.at(-1);
+  const events =
+    last === undefined || last.id < event.id
+      ? [...room.events, event]
+      : sortEvents([...room.events, event]);
+  return { ...state, room: { ...room, events } };
+}
+
+/**
+ * Raises `lastSeq` of the summary of the room of `message` (each room,
+ * docs/design-m2.md, 11.3). An event of an older message changes nothing.
+ */
+function raiseLastSeq(state: UiState, message: MessageView): UiState {
+  const roomId = message.roomId;
+  if ((state.lastSeqs[roomId] ?? 0) >= message.seq) {
+    return state;
+  }
+  const lastSeqs = { ...state.lastSeqs, [roomId]: message.seq };
+  const current = state.rooms[roomId];
+  if (current === undefined || current.lastSeq >= message.seq) {
+    return { ...state, lastSeqs };
+  }
+  return {
+    ...state,
+    lastSeqs,
+    rooms: { ...state.rooms, [roomId]: { ...current, lastSeq: message.seq } },
+  };
+}
+
 function reduceMessageAppended(state: UiState, message: MessageView): UiState {
+  return appendToRoom(raiseLastSeq(state, message), message);
+}
+
+function appendToRoom(state: UiState, message: MessageView): UiState {
   const room = state.room;
   if (room === null || message.roomId !== state.activeRoomId) {
     return state;
