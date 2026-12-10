@@ -8,7 +8,14 @@ import type { RoomEventKind } from "../bindings/RoomEventKind";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
-import { type Action, initialState, reduce, type UiState } from "./reducer";
+import {
+  type Action,
+  eventsMissing,
+  initialState,
+  type RoomCache,
+  reduce,
+  type UiState,
+} from "./reducer";
 import {
   activity,
   activityEvent,
@@ -24,6 +31,13 @@ import {
 } from "./testing";
 
 const OTHER = "room-2";
+
+function defined(room: RoomCache | null | undefined): RoomCache {
+  if (room === null || room === undefined) {
+    throw new Error("no room cache");
+  }
+  return room;
+}
 
 function run(state: UiState, ...actions: Action[]): UiState {
   return actions.reduce(reduce, state);
@@ -189,6 +203,59 @@ describe("room events", () => {
   test("a room event before the snapshot changes nothing", () => {
     const before = reduce(initialState, { type: "rooms", rooms: [summary()] });
     expect(reduce(before, { type: "event", event: roomEvent(1) })).toBe(before);
+  });
+
+  test("an older page goes before the first event, with no duplicate and no event of another room (#260)", () => {
+    // Messages 1 to 3; the events have `atSeq` equal to their id.
+    const page = run(twoRooms(), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(1, 3),
+      events: [roomEvent(5).payload, roomEvent(6).payload],
+      eventsFromStart: false,
+    });
+    expect(page.room?.eventsFromStart).toBe(false);
+    expect(eventsMissing(defined(page.room))).toBe(true);
+    const older = reduce(page, {
+      type: "olderEvents",
+      roomId: ROOM_ID,
+      events: [
+        roomEvent(2).payload,
+        roomEvent(3, OTHER).payload,
+        roomEvent(4).payload,
+        roomEvent(5).payload,
+      ],
+      fromStart: false,
+    });
+    expect(older.room?.events.map((item) => item.id)).toEqual([2, 4, 5, 6]);
+    expect(eventsMissing(defined(older.room))).toBe(true);
+    const start = reduce(older, {
+      type: "olderEvents",
+      roomId: ROOM_ID,
+      events: [roomEvent(1).payload],
+      fromStart: true,
+    });
+    expect(start.room?.events.map((item) => item.id)).toEqual([1, 2, 4, 5, 6]);
+    expect(start.room?.eventsFromStart).toBe(true);
+    expect(eventsMissing(defined(start.room))).toBe(false);
+    // A page of another room changes nothing.
+    expect(reduce(older, { type: "olderEvents", roomId: OTHER, events: [], fromStart: true })).toBe(
+      older,
+    );
+  });
+
+  test("no room event is missing once the first cached event comes before the first message", () => {
+    const state = run(twoRooms(), {
+      type: "snapshot",
+      snapshot: snapshot(),
+      messages: messages(3, 5),
+      // `atSeq` 1 is before message 2, the one before the first cached message.
+      events: [roomEvent(1).payload, roomEvent(4).payload],
+      eventsFromStart: false,
+    });
+    expect(eventsMissing(defined(state.room))).toBe(false);
+    // A snapshot with no `eventsFromStart` holds each event of the room.
+    expect(twoRooms().room?.eventsFromStart).toBe(true);
   });
 });
 

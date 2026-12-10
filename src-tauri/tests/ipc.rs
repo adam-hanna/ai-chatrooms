@@ -1286,12 +1286,19 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
         }
         // #215 builds the store: the room events of the lifecycle commands
         // above, in order.
-        let kinds: Vec<RoomEventKind> = commands::read_room_events_with(core, room(), None, None)
+        let all = commands::read_room_events_with(core, room(), None, None, None)
             .await
-            .unwrap()
-            .into_iter()
-            .map(|event| event.kind)
-            .collect();
+            .unwrap();
+        // #260: `beforeId` gives the page before an event, in `id` order.
+        // `afterId` and `beforeId` together are `invalid`.
+        let last = all.last().map(|event| event.id);
+        let before = commands::read_room_events_with(core, room(), None, last, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(before, all[all.len() - 3..all.len() - 1].to_vec());
+        let both = commands::read_room_events_with(core, room(), Some(0), last, None).await;
+        assert_eq!(both.unwrap_err().kind, ErrorKind::Invalid);
+        let kinds: Vec<RoomEventKind> = all.into_iter().map(|event| event.kind).collect();
         assert_eq!(
             kinds,
             vec![

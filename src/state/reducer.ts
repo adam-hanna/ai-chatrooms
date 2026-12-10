@@ -36,11 +36,14 @@ export type RoomCache = {
   /** A gap in `seq` was seen. The hook reads the messages again. */
   stale: boolean;
   /**
-   * The room events of the room, in `id` order, with no duplicate
+   * The room events of the room, in `id` order, with no duplicate and no gap
    * (docs/design-m2.md, section 11.3). The snapshot gives the last page of
-   * `read_room_events`, and `room://event` adds each new event.
+   * `read_room_events`, `room://event` adds each new event, and the
+   * controller puts the older pages before the first one.
    */
   events: RoomEventView[];
+  /** `true` when `events` starts at the first room event of the room: no older event exists. */
+  eventsFromStart: boolean;
 };
 
 /** The main part of the window: the active room or the New room wizard. A UI choice, not core state. */
@@ -92,6 +95,8 @@ export type Action =
       messages: MessageView[];
       /** The last page of `read_room_events`. Absent: no room events. */
       events?: RoomEventView[];
+      /** The page holds the first room event of the room. Absent: `true`. */
+      eventsFromStart?: boolean;
       keepOlderFrom?: number | null;
     }
   /**
@@ -117,6 +122,12 @@ export type Action =
    * the first cached message with no gap go before it. `stale` does not change.
    */
   | { type: "older"; roomId: string; messages: MessageView[] }
+  /**
+   * The page of `read_room_events` before the first cached room event. Its
+   * events go before that event. `fromStart`: the page holds the first room
+   * event of the room.
+   */
+  | { type: "olderEvents"; roomId: string; events: RoomEventView[]; fromStart: boolean }
   /**
    * A page that reads cached messages again (after a snapshot kept them). It
    * replaces each cached message with the same `seq` and adds none.
@@ -156,6 +167,7 @@ export function reduce(state: UiState, action: Action): UiState {
         action.snapshot,
         action.messages,
         action.events ?? [],
+        action.eventsFromStart ?? true,
         action.keepOlderFrom ?? null,
       );
     case "select":
@@ -168,6 +180,8 @@ export function reduce(state: UiState, action: Action): UiState {
       return reduceMessages(state, action.roomId, action.messages, action.complete);
     case "older":
       return reduceOlder(state, action.roomId, action.messages);
+    case "olderEvents":
+      return reduceOlderEvents(state, action.roomId, action.events, action.fromStart);
     case "refresh":
       return reduceRefresh(state, action.roomId, action.messages);
     case "reading":
@@ -248,6 +262,7 @@ function reduceSnapshot(
   snapshot: RoomSnapshot,
   list: MessageView[],
   eventList: RoomEventView[],
+  eventsFromStart: boolean,
   keepOlderFrom: number | null,
 ): UiState {
   const roomId = snapshot.room.id;
@@ -296,6 +311,7 @@ function reduceSnapshot(
       activity,
       stale: gap,
       events: sortEvents(eventList.filter((event) => event.roomId === roomId)),
+      eventsFromStart,
     },
   };
 }
@@ -368,6 +384,48 @@ function reduceOlder(state: UiState, roomId: string, list: MessageView[]): UiSta
   }
   older.reverse();
   return { ...state, room: { ...room, messages: [...older, ...room.messages] } };
+}
+
+/**
+ * `true` when the core can have a room event that the timeline can show and
+ * the cache does not hold (docs/design-m2.md, 11.3). The timeline shows each
+ * event with `atSeq` at least the `seq` before the first cached message (with
+ * no message, each event). `atSeq` never goes down in `id` order, so the
+ * events before a cached event with a smaller `atSeq` are not needed.
+ */
+export function eventsMissing(room: RoomCache): boolean {
+  const first = room.events[0];
+  if (room.eventsFromStart || first === undefined) {
+    return false;
+  }
+  return first.atSeq >= (room.messages[0]?.seq ?? 1) - 1;
+}
+
+/**
+ * Puts a page of older room events before the first cached event. The page
+ * is the last events before that event, so it joins the cache with no gap.
+ * An event of the page that is not older than the first cached event is
+ * dropped.
+ */
+function reduceOlderEvents(
+  state: UiState,
+  roomId: string,
+  list: RoomEventView[],
+  fromStart: boolean,
+): UiState {
+  const room = state.room;
+  if (room === null || state.activeRoomId !== roomId) {
+    return state;
+  }
+  const first = room.events[0]?.id ?? Number.POSITIVE_INFINITY;
+  const older = sortEvents(list.filter((event) => event.roomId === roomId && event.id < first));
+  if (older.length === 0 && room.eventsFromStart === fromStart) {
+    return state;
+  }
+  return {
+    ...state,
+    room: { ...room, events: [...older, ...room.events], eventsFromStart: fromStart },
+  };
 }
 
 /**

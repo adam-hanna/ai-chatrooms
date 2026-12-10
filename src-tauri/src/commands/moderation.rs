@@ -8,7 +8,7 @@
 use tauri::State;
 
 use super::support::{hub_error, ready, store_error};
-use crate::error::CommandError;
+use crate::error::{CommandError, ErrorKind};
 use crate::hub::PostOrigin;
 use crate::model::{DecisionDraft, PostReceipt, RoomEventView, RoomId, RoomSummary, Seq};
 use crate::state::{Core, CoreState};
@@ -126,8 +126,11 @@ pub async fn answer_close_with(
         .map_err(|error| hub_error(COMMAND, error))
 }
 
-/// Returns the room events with `id > afterId`, in order. With no `afterId`,
-/// the last `limit` events. At most [`READ_ROOM_EVENTS_LIMIT`] events.
+/// Returns the room events with `id > afterId`, in order. With `beforeId`,
+/// the last `limit` events with `id < beforeId` (the page before the oldest
+/// event that the UI has). With neither, the last `limit` events. At most
+/// [`READ_ROOM_EVENTS_LIMIT`] events. `afterId` and `beforeId` together are
+/// `invalid`.
 ///
 /// # Errors
 ///
@@ -137,12 +140,14 @@ pub async fn read_room_events(
     core: State<'_, CoreState>,
     room_id: RoomId,
     after_id: Option<i64>,
+    before_id: Option<i64>,
     limit: Option<u32>,
 ) -> Result<Vec<RoomEventView>, CommandError> {
     read_room_events_with(
         &*ready(&core, "read_room_events").await?,
         room_id,
         after_id,
+        before_id,
         limit,
     )
     .await
@@ -158,17 +163,25 @@ pub async fn read_room_events_with(
     core: &Core,
     room_id: RoomId,
     after_id: Option<i64>,
+    before_id: Option<i64>,
     limit: Option<u32>,
 ) -> Result<Vec<RoomEventView>, CommandError> {
     const COMMAND: &str = "read_room_events";
     let limit = limit.map_or(READ_ROOM_EVENTS_LIMIT, |limit| {
         limit.min(READ_ROOM_EVENTS_LIMIT)
     });
-    tracing::debug!(command = COMMAND, room = %room_id, ?after_id, limit, "command");
-    let events = core
-        .store()
-        .room_events(&room_id, after_id, limit)
-        .await
-        .map_err(|error| store_error(COMMAND, error))?;
+    tracing::debug!(command = COMMAND, room = %room_id, ?after_id, ?before_id, limit, "command");
+    let store = core.store();
+    let events = match (after_id, before_id) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::new(
+                ErrorKind::Invalid,
+                "give afterId or beforeId, not both",
+            ));
+        }
+        (None, Some(before)) => store.room_events_before(&room_id, before, limit).await,
+        (after, None) => store.room_events(&room_id, after, limit).await,
+    }
+    .map_err(|error| store_error(COMMAND, error))?;
     Ok(events.iter().map(RoomEventView::from_event).collect())
 }

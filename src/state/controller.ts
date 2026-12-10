@@ -39,6 +39,12 @@
 // changes only its summary. While the active room shows and the window is
 // visible, the controller calls `mark_room_read` with the last cached `seq`,
 // at most once each `markReadIntervalMs`.
+//
+// Room events (docs/design-m2.md, section 11.3): the cache holds each room
+// event that the timeline can show, with no gap. After a snapshot and after
+// `loadOlder`, the controller reads the pages of room events before the first
+// cached event (`read_room_events` with `beforeId`) until the first cached
+// event comes before the first cached message (`eventsMissing`).
 
 import type { AppInfo } from "../bindings/AppInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
@@ -63,7 +69,15 @@ import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
 import type { WizardApi } from "../features/wizard/api";
 import { EventGate } from "./gate";
-import { type Action, initialState, pageRun, type ReadName, reduce, type UiState } from "./reducer";
+import {
+  type Action,
+  eventsMissing,
+  initialState,
+  pageRun,
+  type ReadName,
+  reduce,
+  type UiState,
+} from "./reducer";
 
 /** The commands and the events that the UI uses. */
 export type CoreApi = {
@@ -84,6 +98,7 @@ export type CoreApi = {
   readRoomEvents(
     roomId: string,
     afterId: number | null,
+    beforeId: number | null,
     limit: number | null,
   ): Promise<RoomEventView[]>;
   markRoomRead(roomId: string, seq: number): Promise<void>;
@@ -118,8 +133,8 @@ export type CoreActions = {
   reload(): Promise<void>;
   /**
    * Reads the page of messages before the oldest cached message and puts it
-   * before that message. Rejects with a `CoreError`. The timeline shows the
-   * error near its control.
+   * before that message, then the room events of those messages. Rejects with
+   * a `CoreError`. The timeline shows the error near its control.
    */
   loadOlder(): Promise<void>;
   /**
@@ -154,6 +169,9 @@ export type CoreActions = {
 /** The most messages that one `read_messages` call returns (design 8.2). */
 export const READ_LIMIT = 200;
 
+/** The most room events that one `read_room_events` call returns (docs/design-m2.md, 11.1). */
+export const ROOM_EVENTS_LIMIT = 200;
+
 export type CoreController = CoreActions & {
   getState(): UiState;
   /** Calls `listener` after each change of the state. Returns the function that stops it. */
@@ -180,6 +198,12 @@ export type ControllerOptions = {
    * snapshot keeps before its page and reads again (design 8.3). Default 2.
    */
   keepOlderPages?: number;
+  /**
+   * The page size of `read_room_events`. Default `ROOM_EVENTS_LIMIT`, the most
+   * that the core returns: a page with fewer events is the first page of the
+   * room. Tests use a small value.
+   */
+  eventLimit?: number;
   /** The shortest time between two `mark_room_read` calls. Default 1000 ms (docs/design-m2.md, 11.3). */
   markReadIntervalMs?: number;
   /** `true` when the window is visible. Default: `document.visibilityState`, or `true` with no DOM. */
@@ -225,6 +249,7 @@ export function createCoreController(
 ): CoreController {
   const readLimit = options.readLimit ?? READ_LIMIT;
   const keepOlderLimit = (options.keepOlderPages ?? KEEP_OLDER_PAGES) * readLimit;
+  const eventLimit = Math.min(options.eventLimit ?? ROOM_EVENTS_LIMIT, ROOM_EVENTS_LIMIT);
   const markReadInterval = options.markReadIntervalMs ?? MARK_READ_INTERVAL_MS;
   const isVisible = options.isVisible ?? documentVisible;
   let state = initialState;
@@ -466,13 +491,13 @@ export function createCoreController(
   }
 
   /**
-   * Applies a snapshot of the room, then drops the held events that it covers:
-   * each room, member and message event of that room that arrived before the
-   * read was sent. Live activity is not in a snapshot, so it stays held.
-   */
-  /**
    * Applies a snapshot of a room, unless a newer snapshot of that room was
-   * applied before. Returns `false` when it drops the snapshot.
+   * applied before. Returns `false` when it drops the snapshot. Then drops
+   * the held events that it covers: each room, member and message event of
+   * that room that arrived before the read was sent. Live activity is not in
+   * a snapshot, so it stays held. `events` is the last page of
+   * `read_room_events`: with fewer than `eventLimit` events, it holds the
+   * first room event of the room.
    */
   function applySnapshot(
     snapshot: RoomSnapshot,
@@ -495,7 +520,14 @@ export function createCoreController(
     if (!roomIsNewer(roomId, marks.rooms)) {
       roomTimes.set(roomId, marks.rooms);
     }
-    dispatch({ type: "snapshot", snapshot: fresh, messages, events, keepOlderFrom });
+    dispatch({
+      type: "snapshot",
+      snapshot: fresh,
+      messages,
+      events,
+      eventsFromStart: events.length < eventLimit,
+      keepOlderFrom,
+    });
     gates.rooms.drop(
       marks.rooms,
       (event) => event.name === "room://changed" && event.payload.id === roomId,
@@ -562,7 +594,7 @@ export function createCoreController(
             const [snapshot, messages, events] = await Promise.all([
               api.getRoom(roomId),
               api.readMessages(roomId, null, null),
-              api.readRoomEvents(roomId, null, null),
+              api.readRoomEvents(roomId, null, null, eventLimit),
             ]);
             if (state.activeRoomId !== roomId) {
               // The UI shows another room now. This snapshot is not for it.
@@ -593,6 +625,7 @@ export function createCoreController(
               } else {
                 loaded = null;
               }
+              await readOlderEvents(roomId);
             }
           }),
         );
@@ -634,6 +667,49 @@ export function createCoreController(
         throw new CoreError("internal", `The messages after #${afterSeq} are missing.`);
       }
       afterSeq = last;
+    }
+  }
+
+  /**
+   * Reads the pages of room events before the first cached event until the
+   * cache holds each room event that the timeline can show (`eventsMissing`
+   * is `false`; docs/design-m2.md, 11.3). Each page is the last events before
+   * the first cached event, so it joins the cache with no gap and no
+   * duplicate. Live events only go after the cache, so no hold is needed. A
+   * snapshot or a switch of the room during a read drops its page.
+   */
+  async function readOlderEvents(roomId: string): Promise<void> {
+    for (;;) {
+      const room = state.room;
+      const first = room?.events[0];
+      if (state.activeRoomId !== roomId || room === null || first === undefined) {
+        return;
+      }
+      if (!eventsMissing(room)) {
+        return;
+      }
+      const epoch = roomEpoch;
+      const list = await api.readRoomEvents(roomId, null, first.id, eventLimit);
+      if (roomEpoch !== epoch || state.activeRoomId !== roomId) {
+        return;
+      }
+      if (state.room?.events[0]?.id !== first.id) {
+        // Another read put its page first meanwhile. Check again.
+        continue;
+      }
+      dispatch({
+        type: "olderEvents",
+        roomId,
+        events: list,
+        fromStart: list.length < eventLimit,
+      });
+      // Each read must move the first cached event, or reach the first event
+      // of the room. A full page that does neither comes from a core that
+      // does not agree with itself.
+      const now = state.room;
+      if (now !== null && now.events[0]?.id === first.id && !now.eventsFromStart) {
+        throw new CoreError("internal", `The room events before #${first.id} are missing.`);
+      }
     }
   }
 
@@ -744,24 +820,29 @@ export function createCoreController(
     const run = call(async () => {
       const roomId = state.activeRoomId;
       const first = state.room?.messages[0]?.seq;
-      if (roomId === null || first === undefined || first <= 1) {
+      if (roomId === null) {
         return;
       }
-      const epoch = roomEpoch;
-      const limit = Math.min(readLimit, first - 1);
-      await gated(["room"], async () => {
-        const list = await api.readMessages(roomId, first - 1 - limit, limit);
-        if (roomEpoch !== epoch) {
-          // A snapshot replaced the cache meanwhile. The user can ask again.
-          return;
-        }
-        dispatch({ type: "older", roomId, messages: list });
-        const now = state.room?.messages[0]?.seq ?? first;
-        if (now >= first) {
-          throw new CoreError("internal", `The messages before #${first} are missing.`);
-        }
-        loaded = { from: now, to: loaded?.to ?? first - 1 };
-      });
+      if (first !== undefined && first > 1) {
+        const epoch = roomEpoch;
+        const limit = Math.min(readLimit, first - 1);
+        await gated(["room"], async () => {
+          const list = await api.readMessages(roomId, first - 1 - limit, limit);
+          if (roomEpoch !== epoch) {
+            // A snapshot replaced the cache meanwhile. The user can ask again.
+            return;
+          }
+          dispatch({ type: "older", roomId, messages: list });
+          const now = state.room?.messages[0]?.seq ?? first;
+          if (now >= first) {
+            throw new CoreError("internal", `The messages before #${first} are missing.`);
+          }
+          loaded = { from: now, to: loaded?.to ?? first - 1 };
+        });
+      }
+      // The room events of the new older messages (docs/design-m2.md, 11.3).
+      // With all messages cached, a call reads only the missing room events.
+      await readOlderEvents(roomId);
     }).finally(() => {
       readingOlder = null;
     });

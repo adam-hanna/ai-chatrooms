@@ -17,6 +17,7 @@ import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { type CoreApi, createCoreController } from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
+import { eventsMissing } from "./reducer";
 import {
   appended,
   flushPromises,
@@ -683,6 +684,11 @@ test.each(GROUPS)(
 // `mark_room_read` is for the room that shows, with a `seq` that its cache
 // holds. At the end: the cache equals the truth of the active room (messages
 // and events), each summary equals the truth, and the active room is read.
+//
+// The paged mode (#260): the core gives pages of 4 messages and the controller
+// reads pages of 3 room events, and a step can be "Load older messages". At
+// the end, the cache holds the newest messages and room events of the active
+// room with no gap, and each room event that the timeline can show.
 
 type SwitchRoom = { summary: RoomSummary; messages: MessageView[]; events: RoomEventView[] };
 type SwitchTruth = Record<string, SwitchRoom>;
@@ -700,7 +706,11 @@ type SwitchCall = {
 };
 const SWITCH_IDS = ["r1", "r2", "r3"];
 
-async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[]> {
+/** The page sizes of the paged mode. */
+const PAGED = { messages: 4, events: 3 };
+
+async function runSwitches(seed: number, answerAtCall: boolean, paged = false): Promise<string[]> {
+  const coreLimit = paged ? PAGED.messages : 200;
   const next = random(seed);
   const pick = <T>(list: T[]): T => defined(list[Math.floor(next() * list.length)], "item");
   let eventId = 0;
@@ -739,7 +749,7 @@ async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[
       core.handler = h;
       return Promise.resolve(() => undefined);
     },
-    readRoomEvents: (id, after, limit) => ask("readRoomEvents", id, after, limit),
+    readRoomEvents: (id, after, before, limit) => ask("readRoomEvents", id, after, before, limit),
     markRoomRead: (id, seq) => {
       const state = controller.getState();
       if (
@@ -799,14 +809,27 @@ async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[
         const all = room(t, id).messages;
         call.resolve(
           after === null
-            ? all.slice(-(limit ?? 200))
-            : all.filter((item) => item.seq > after).slice(0, limit ?? 200),
+            ? all.slice(-(limit ?? coreLimit))
+            : all.filter((item) => item.seq > after).slice(0, limit ?? coreLimit),
         );
         return;
       }
-      case "readRoomEvents":
-        call.resolve(room(t, call.args[0] as string).events.slice(-200));
+      case "readRoomEvents": {
+        const [id, after, before, limit] = call.args as [
+          string,
+          number | null,
+          number | null,
+          number | null,
+        ];
+        const all = room(t, id).events;
+        const count = Math.min(limit ?? 200, 200);
+        call.resolve(
+          after !== null
+            ? all.filter((item) => item.id > after).slice(0, count)
+            : all.filter((item) => before === null || item.id < before).slice(-count),
+        );
         return;
+      }
       case "markRoomRead": {
         // The hub runs it at the answer.
         const [id, seq] = call.args as [string, number];
@@ -822,7 +845,11 @@ async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[
     }
   }
 
-  const controller = createCoreController(api, { markReadIntervalMs: 0, isVisible: () => true });
+  const controller = createCoreController(api, {
+    markReadIntervalMs: 0,
+    isVisible: () => true,
+    ...(paged ? { readLimit: PAGED.messages, eventLimit: PAGED.events, keepOlderPages: 1 } : {}),
+  });
   controller.start();
   await flush();
   const lastSeen: Record<string, number> = {};
@@ -854,6 +881,10 @@ async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[
     } else if (r < 0.49) {
       if (controller.getState().view === "room") controller.openWizard();
       else controller.closeWizard();
+    } else if (paged && r < 0.55) {
+      controller.loadOlder().catch((error: unknown) => {
+        problems.push(`step ${step}: loadOlder failed: ${String(error)}`);
+      });
     } else if (r < 0.9 && waiting.length > 0) {
       answer(Math.floor(next() * waiting.length), true);
     }
@@ -910,8 +941,33 @@ async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[
   const active = state.activeRoomId;
   if (active !== null) {
     const want = room(truth, active);
-    expect(state.room?.messages, `messages of ${active}`).toEqual(want.messages);
-    expect(state.room?.events, `events of ${active}`).toEqual(want.events);
+    const cache = defined(state.room ?? undefined, "the cache of the active room");
+    if (paged) {
+      // The newest messages and room events with no gap, and each room event
+      // that the timeline can show.
+      expect(cache.messages.length, `messages of ${active}`).toBeGreaterThanOrEqual(
+        Math.min(PAGED.messages, want.messages.length),
+      );
+      expect(cache.messages, `messages of ${active}`).toEqual(
+        want.messages.slice(want.messages.length - cache.messages.length),
+      );
+      expect(cache.events, `events of ${active}`).toEqual(
+        want.events.slice(want.events.length - cache.events.length),
+      );
+      const from = (cache.messages[0]?.seq ?? 1) - 1;
+      const shown = want.events.filter((item) => item.atSeq >= from);
+      expect(
+        cache.events.filter((item) => item.atSeq >= from),
+        `shown events of ${active}`,
+      ).toEqual(shown);
+      expect(eventsMissing(cache), `events missing in ${active}`).toBe(false);
+      if (cache.eventsFromStart) {
+        expect(cache.events, `all events of ${active}`).toEqual(want.events);
+      }
+    } else {
+      expect(cache.messages, `messages of ${active}`).toEqual(want.messages);
+      expect(cache.events, `events of ${active}`).toEqual(want.events);
+    }
     if (want.summary.readSeq !== want.summary.lastSeq) {
       problems.push(`end: the active room ${active} is not read`);
     }
@@ -920,15 +976,17 @@ async function runSwitches(seed: number, answerAtCall: boolean): Promise<string[
 }
 
 test.each([
-  ["at the answer", false],
-  ["at the call", true],
+  ["at the answer", false, false],
+  ["at the call", true, false],
+  ["at the answer, paged", false, true],
+  ["at the call, paged", true, true],
 ])(
   "switches of the room, room events and mark_room_read, answers %s, seeds 1 to 200",
-  async (_, atCall) => {
+  async (_, atCall, paged) => {
     for (let seed = 1; seed <= 200; seed += 1) {
       let problems: string[];
       try {
-        problems = await runSwitches(seed, atCall);
+        problems = await runSwitches(seed, atCall, paged);
       } catch (error) {
         throw new Error(`seed ${seed}: ${String(error)}`);
       }

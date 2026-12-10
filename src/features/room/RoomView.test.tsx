@@ -41,6 +41,7 @@ function cache(change: Partial<RoomCache> = {}): RoomCache {
     activity: { impl: { turnId: "t", text: "Working", tool: null } },
     stale: false,
     events: [],
+    eventsFromStart: true,
     ...change,
   };
 }

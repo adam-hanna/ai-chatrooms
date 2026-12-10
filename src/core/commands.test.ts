@@ -124,7 +124,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await decideMessage("r1", 2, decision);
   await continueMessage("r1", 2);
   await answerClose("r1", true);
-  await readRoomEvents("r1", null, 10);
+  await readRoomEvents("r1", null, 5, 10);
   await listTemplates();
   await getTemplate("t1");
   await saveTemplate("t", SPEC, false);
@@ -151,7 +151,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "decide_message", args: { roomId: "r1", seq: 2, decision } },
     { cmd: "continue_message", args: { roomId: "r1", seq: 2 } },
     { cmd: "answer_close", args: { roomId: "r1", accept: true } },
-    { cmd: "read_room_events", args: { roomId: "r1", afterId: null, limit: 10 } },
+    { cmd: "read_room_events", args: { roomId: "r1", afterId: null, beforeId: 5, limit: 10 } },
     { cmd: "list_templates", args: {} },
     { cmd: "get_template", args: { id: "t1" } },
     { cmd: "save_template", args: { name: "t", spec: SPEC, replace: false } },

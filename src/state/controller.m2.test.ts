@@ -9,8 +9,16 @@ import type { NewRoom } from "../bindings/NewRoom";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
-import { type ControllerOptions, createCoreController, MARK_READ_INTERVAL_MS } from "./controller";
+import {
+  type ControllerOptions,
+  type CoreApi,
+  type CoreController,
+  createCoreController,
+  MARK_READ_INTERVAL_MS,
+  ROOM_EVENTS_LIMIT,
+} from "./controller";
 import { FakeCore, INFO } from "./fakeCore";
+import { eventsMissing } from "./reducer";
 import {
   appended,
   flushPromises,
@@ -49,6 +57,13 @@ const NEW_MEMBER: NewMember = {
 
 function roomEvent(id: number, roomId = ROOM_ID): RoomEventView {
   return { id, roomId, atSeq: 1, kind: { type: "resumed" }, createdAt: id };
+}
+
+function defined<T>(value: T | undefined, what: string): T {
+  if (value === undefined) {
+    throw new Error(`${what} is missing`);
+  }
+  return value;
 }
 
 function roomEventOf(payload: RoomEventView): CoreEvent {
@@ -91,7 +106,7 @@ describe("the switch of the room", () => {
     await flush();
     expect(core.calls("getRoom")).toEqual([[OTHER]]);
     expect(core.calls("readMessages")).toEqual([[OTHER, null, null]]);
-    expect(core.calls("readRoomEvents")).toEqual([[OTHER, null, null]]);
+    expect(core.calls("readRoomEvents")).toEqual([[OTHER, null, null, ROOM_EVENTS_LIMIT]]);
     core.resolve("getRoom", OTHER_SNAPSHOT);
     core.resolve("readMessages", [message(1, { roomId: OTHER })]);
     core.resolve("readRoomEvents", [roomEvent(4, OTHER)]);
@@ -184,7 +199,7 @@ describe("a resync", () => {
     expect(core.calls("listProviders")).toEqual([[false]]);
     expect(core.calls("listRooms")).toEqual([[]]);
     expect(core.calls("getRoom")).toEqual([[ROOM_ID]]);
-    expect(core.calls("readRoomEvents")).toEqual([[ROOM_ID, null, null]]);
+    expect(core.calls("readRoomEvents")).toEqual([[ROOM_ID, null, null, ROOM_EVENTS_LIMIT]]);
     core.resolve("listProviders", [provider("a")]);
     core.resolve("listRooms", [
       summary({ lastSeq: 4 }),
@@ -400,5 +415,146 @@ describe("the room calls", () => {
       kind: "invalid",
       message: "the turn budget is used",
     });
+  });
+});
+
+describe("older room events (#260, docs/design-m2.md 11.3)", () => {
+  // 700 messages and 900 room events of the room: 20 before the first
+  // message, then about 5 for each 4 messages. The ids have gaps (the events
+  // of other rooms). The core gives pages of 200, as the real core does.
+  const MESSAGES = messages(1, 700);
+  const EVENTS: RoomEventView[] = Array.from({ length: 900 }, (_, index) => ({
+    id: 2 * index + 1,
+    roomId: ROOM_ID,
+    atSeq: index < 20 ? 0 : Math.floor(((index - 20) * 700) / 880) + 1,
+    kind: { type: "resumed" },
+    createdAt: index,
+  }));
+
+  function paged() {
+    const core = new FakeCore();
+    const truth = { events: [...EVENTS] };
+    const eventCalls: (number | null)[][] = [];
+    const api: CoreApi = {
+      ...core.api,
+      appInfo: () => Promise.resolve(INFO),
+      listProviders: () => Promise.resolve([provider("a")]),
+      listRooms: () => Promise.resolve([summary({ lastSeq: 700 }), OTHER_SUMMARY]),
+      getRoom: (id) =>
+        Promise.resolve(
+          id === ROOM_ID ? { ...snapshot(), room: summary({ lastSeq: 700 }) } : OTHER_SNAPSHOT,
+        ),
+      readMessages: (id, after, limit) => {
+        const all = id === ROOM_ID ? MESSAGES : [];
+        const count = Math.min(limit ?? 200, 200);
+        return Promise.resolve(
+          after === null ? all.slice(-count) : all.filter((m) => m.seq > after).slice(0, count),
+        );
+      },
+      readRoomEvents: (id, after, before, limit) => {
+        eventCalls.push([after, before, limit]);
+        const all = id === ROOM_ID ? truth.events : [];
+        const count = Math.min(limit ?? 200, 200);
+        return Promise.resolve(
+          after !== null
+            ? all.filter((e) => e.id > after).slice(0, count)
+            : all.filter((e) => before === null || e.id < before).slice(-count),
+        );
+      },
+    };
+    const controller = createCoreController(api);
+    return { core, truth, eventCalls, controller };
+  }
+
+  /** The cache holds the newest room events with no gap, and each one that the timeline can show. */
+  function expectCovered(controller: CoreController, truth: RoomEventView[]): void {
+    const room = controller.getState().room;
+    expect(room).not.toBeNull();
+    const events = room?.events ?? [];
+    expect(events).toEqual(truth.slice(truth.length - events.length));
+    const from = (room?.messages[0]?.seq ?? 1) - 1;
+    expect(events.filter((e) => e.atSeq >= from)).toEqual(truth.filter((e) => e.atSeq >= from));
+    expect(room !== null && eventsMissing(room)).toBe(false);
+  }
+
+  test("a snapshot and each Load older read the room events of the cached messages, page by page", async () => {
+    const { core, truth, eventCalls, controller } = paged();
+    controller.start();
+    core.listen();
+    await flush();
+    const state = () => controller.getState();
+    expect(state().room?.messages[0]?.seq).toBe(501);
+    // More than one page of room events belongs to the last 200 messages.
+    expect(EVENTS.filter((e) => e.atSeq >= 500).length).toBeGreaterThan(ROOM_EVENTS_LIMIT);
+    expectCovered(controller, truth.events);
+    expect(state().room?.eventsFromStart).toBe(false);
+    expect(eventCalls.slice(0, 2)).toEqual([
+      [null, null, ROOM_EVENTS_LIMIT],
+      [null, defined(EVENTS[700], "event").id, ROOM_EVENTS_LIMIT],
+    ]);
+
+    // A live room event goes after the cache.
+    const live: RoomEventView = { ...roomEvent(5000), atSeq: 700 };
+    truth.events.push(live);
+    core.emit(roomEventOf(live));
+    await flush();
+    expectCovered(controller, truth.events);
+
+    await controller.loadOlder();
+    await flush();
+    expect(state().room?.messages[0]?.seq).toBe(301);
+    expectCovered(controller, truth.events);
+
+    await controller.loadOlder();
+    await controller.loadOlder();
+    await flush();
+    expect(state().room?.messages[0]?.seq).toBe(1);
+    // Each room event, also those before the first message, once and in id order.
+    expect(state().room?.events).toEqual(truth.events);
+    expect(state().room?.eventsFromStart).toBe(true);
+    // Five pages of 200 for 900 events: each page once.
+    expect(eventCalls.length).toBe(5);
+    expect(eventCalls.slice(1).every(([after]) => after === null)).toBe(true);
+
+    // A switch drops the cache. The way back reads the last pages again.
+    controller.selectRoom(OTHER);
+    await flush();
+    expect(state().room?.events).toEqual([]);
+    controller.selectRoom(ROOM_ID);
+    await flush();
+    expect(state().room?.messages[0]?.seq).toBe(501);
+    expectCovered(controller, truth.events);
+  });
+
+  test("an older page of room events of a room that is no longer active is dropped", async () => {
+    const core = new FakeCore();
+    core.manual("readRoomEvents");
+    const full = EVENTS.slice(-ROOM_EVENTS_LIMIT);
+    const controller = createCoreController(core.api);
+    controller.start();
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    core.resolve("listProviders", [provider("a")]);
+    core.resolve("listRooms", [summary({ lastSeq: 700 }), OTHER_SUMMARY]);
+    await flush();
+    core.resolve("getRoom", { ...snapshot(), room: summary({ lastSeq: 700 }) });
+    core.resolve("readMessages", MESSAGES.slice(-200));
+    core.resolve("readRoomEvents", full);
+    await flush();
+    // The page before the first cached event waits.
+    expect(core.calls("readRoomEvents")).toEqual([
+      [ROOM_ID, null, defined(full[0], "event").id, ROOM_EVENTS_LIMIT],
+    ]);
+    controller.selectRoom(OTHER);
+    core.resolve("readRoomEvents", EVENTS.slice(-2 * ROOM_EVENTS_LIMIT, -ROOM_EVENTS_LIMIT));
+    await flush();
+    expect(controller.getState().activeRoomId).toBe(OTHER);
+    expect(controller.getState().room).toBeNull();
+    core.resolve("getRoom", OTHER_SNAPSHOT);
+    core.resolve("readMessages", []);
+    core.resolve("readRoomEvents", [roomEvent(9000, OTHER)]);
+    await flush();
+    expect(controller.getState().room?.events).toEqual([roomEvent(9000, OTHER)]);
   });
 });
