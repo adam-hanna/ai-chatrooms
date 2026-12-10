@@ -44,7 +44,10 @@ use ai_chatrooms::model::{
     Room, RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState, RoomSummary, Route,
     RoutingState, StopReason, TurnId,
 };
-use ai_chatrooms::model::{CatchUp, DecisionDraft, NewMember, RoomAction, RoomPatch, TemplateId};
+use ai_chatrooms::model::{
+    CatchUp, CatchUpKind, DecisionDraft, NewAgent, NewMember, PauseReason, RoomAction, RoomPatch,
+    TemplateId,
+};
 use ai_chatrooms::state::{self, Core, CoreParts, CoreState};
 use ai_chatrooms::store::{self, HubWriter, InputOutcome, NewMessage, Store, StoreError};
 use ai_chatrooms::supervisor::{SupervisorCommand, SupervisorError, supervisor_channel};
@@ -1176,40 +1179,61 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
     // The check of a template reads the repository path.
     spec.repo_path = harness.dir.path().to_string_lossy().into_owned();
     harness.block_on(async {
+        // #218: the lifecycle commands answer from the real hub
+        // (`tests/hub_lifecycle.rs` tests each rule).
         let patch = RoomPatch {
             brief: Some("b".into()),
             settings: None,
         };
-        not_built(
-            "update_room",
-            commands::update_room_with(core, room(), patch)
-                .await
-                .map(drop),
-        );
-        not_built(
-            "set_room_state",
-            commands::set_room_state_with(core, room(), RoomAction::Pause)
-                .await
-                .map(drop),
-        );
-        let member = NewMember {
-            agent: spec.agents[0].clone(),
+        let summary = commands::update_room_with(core, room(), patch)
+            .await
+            .unwrap();
+        assert_eq!(summary.brief, "b");
+        let paused = commands::set_room_state_with(core, room(), RoomAction::Pause)
+            .await
+            .unwrap();
+        assert_eq!(paused.state, RoomState::Paused);
+        let error = commands::set_room_state_with(core, room(), RoomAction::Pause)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        commands::set_room_state_with(core, room(), RoomAction::Resume)
+            .await
+            .unwrap();
+        // A name of the room is refused with `invalid`.
+        let taken = NewMember {
+            agent: NewAgent {
+                name: "reviewer".into(),
+                ..spec.agents[0].clone()
+            },
             catch_up: CatchUp::default(),
         };
-        not_built(
-            "add_member",
-            commands::add_member_with(core, room(), member)
-                .await
-                .map(drop),
-        );
-        not_built(
-            "remove_member",
-            commands::remove_member_with(core, reviewer()).await,
-        );
-        not_built(
-            "mark_room_read",
-            commands::mark_room_read_with(core, room(), 1).await,
-        );
+        let error = commands::add_member_with(core, room(), taken)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        let member = NewMember {
+            agent: NewAgent {
+                name: "docs".into(),
+                ..spec.agents[0].clone()
+            },
+            catch_up: CatchUp::default(),
+        };
+        let docs = commands::add_member_with(core, room(), member)
+            .await
+            .unwrap();
+        assert_eq!(docs.name, "docs");
+        let docs_id = docs.id;
+        commands::remove_member_with(core, docs_id.clone())
+            .await
+            .unwrap();
+        let error = commands::remove_member_with(core, docs_id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+        commands::mark_room_read_with(core, room(), 1)
+            .await
+            .unwrap();
         let decision = DecisionDraft::Dismiss {
             reason: "done".into(),
         };
@@ -1231,12 +1255,28 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
                 .await
                 .map(drop),
         );
-        // #215 builds the store: the room has no room events yet.
+        // #215 builds the store: the room events of the lifecycle commands
+        // above, in order.
+        let kinds: Vec<RoomEventKind> = commands::read_room_events_with(core, room(), None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
         assert_eq!(
-            commands::read_room_events_with(core, room(), None, None)
-                .await
-                .unwrap(),
-            vec![]
+            kinds,
+            vec![
+                RoomEventKind::BriefChanged,
+                RoomEventKind::Paused {
+                    reason: PauseReason::Human
+                },
+                RoomEventKind::Resumed,
+                RoomEventKind::MemberJoined {
+                    member: docs_id.clone(),
+                    catch_up: CatchUpKind::None
+                },
+                RoomEventKind::MemberLeft { member: docs_id },
+            ]
         );
         // #215: the templates.
         assert_eq!(commands::list_templates_with(core).await.unwrap(), vec![]);

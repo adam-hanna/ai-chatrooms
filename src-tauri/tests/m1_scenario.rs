@@ -1146,7 +1146,7 @@ const M2_STUB_FILES: &[&[&str]] = &[STUBS_215, STUBS_218, STUBS_219, STUBS_223];
 const STUBS_215: &[&str] = &[];
 
 /// Issue #218: the room lifecycle.
-const STUBS_218: &[&str] = &["hub/lifecycle.rs"];
+const STUBS_218: &[&str] = &[];
 
 /// Issue #219: the moderator flow.
 const STUBS_219: &[&str] = &["hub/moderation.rs"];
