@@ -26,7 +26,7 @@ use ai_chatrooms::model::{
     ProviderId, Room, RoomAction, RoomEventKind, RoomPatch, RoomSettings, RoomState, Route,
     RoutingState, Seq, SessionId, SessionOrigin, TurnId, TurnTrigger, UnixMillis,
 };
-use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, NewTurn, Store};
+use ai_chatrooms::store::{DATABASE_FILE, InputOutcome, NewTurn, RecoveryReport, Store};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -98,14 +98,32 @@ impl SupervisorLink for Link {
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     store: Store,
     clock: Arc<ManualClock>,
     link: Arc<Link>,
     sink: Arc<RecordingSink>,
     hub: HubHandle,
-    _task: JoinHandle<()>,
+    task: JoinHandle<()>,
     room: Room,
+}
+
+fn spawn(
+    store: &Store,
+    clock: &Arc<ManualClock>,
+    link: &Arc<Link>,
+    sink: &Arc<RecordingSink>,
+    writer: ai_chatrooms::store::HubWriter,
+) -> (HubHandle, JoinHandle<()>) {
+    spawn_hub_with(
+        writer,
+        store.clone(),
+        Arc::clone(link) as Arc<dyn SupervisorLink>,
+        Arc::clone(sink) as Arc<dyn EventSink>,
+        HubOptions {
+            clock: Arc::clone(clock) as Arc<dyn WallClock>,
+        },
+    )
 }
 
 impl Harness {
@@ -127,15 +145,7 @@ impl Harness {
         let clock = ManualClock::new(SystemClock.now());
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
-        let (hub, task) = spawn_hub_with(
-            writer,
-            store.clone(),
-            Arc::clone(&link) as Arc<dyn SupervisorLink>,
-            Arc::clone(&sink) as Arc<dyn EventSink>,
-            HubOptions {
-                clock: Arc::clone(&clock) as Arc<dyn WallClock>,
-            },
-        );
+        let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
         let spec = NewRoom {
             name: "guardrails".into(),
             brief: String::new(),
@@ -159,13 +169,13 @@ impl Harness {
         let snapshot = hub.create_room(spec).await.unwrap();
         let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
         let h = Self {
-            _dir: dir,
+            dir,
             store,
             clock,
             link,
             sink,
             hub,
-            _task: task,
+            task,
             room,
         };
         for name in agents {
@@ -174,6 +184,23 @@ impl Harness {
         h.link.take_wakes();
         h.sink.take();
         h
+    }
+
+    /// A crash and a start of the core: the hub stops, a new store opens the
+    /// same database, `recover` runs, and a new hub starts (design 4.4).
+    async fn restart(&mut self) -> RecoveryReport {
+        self.hub.shutdown().await;
+        (&mut self.task).await.unwrap();
+        self.store.close().await;
+        self.store = Store::open(&self.dir.path().join(DATABASE_FILE))
+            .await
+            .unwrap();
+        let mut writer = self.store.take_hub_writer().unwrap();
+        let report = writer.recover().await.unwrap();
+        let (hub, task) = spawn(&self.store, &self.clock, &self.link, &self.sink, writer);
+        self.hub = hub;
+        self.task = task;
+        report
     }
 
     async fn member(&self, name: &str) -> Member {
@@ -270,7 +297,8 @@ impl Harness {
     }
 
     /// Writes `count` turn rows of the member, as the supervisor does at
-    /// each `TurnStarted`.
+    /// each `TurnStarted`. The triggers change from row to row: each turn
+    /// counts for the turn rate (PRD 7.5).
     async fn write_turn_starts(&self, name: &str, count: usize) {
         let member = self.id(name).await;
         let supervisor = self.store.supervisor();
@@ -289,7 +317,7 @@ impl Harness {
                     id: TurnId::from(format!("rate-{name}-{index}")),
                     member: member.clone(),
                     session: session.clone(),
-                    trigger: TurnTrigger::Delivery,
+                    trigger: TRIGGERS[index % TRIGGERS.len()],
                     input: String::new(),
                 })
                 .await
@@ -308,6 +336,17 @@ impl Harness {
             .collect()
     }
 }
+
+/// The triggers of [`Harness::write_turn_starts`]: a first turn, a delivery
+/// turn, a turn that the CLI started, and the others.
+const TRIGGERS: [TurnTrigger; 6] = [
+    TurnTrigger::Start,
+    TurnTrigger::Delivery,
+    TurnTrigger::Cli,
+    TurnTrigger::Compact,
+    TurnTrigger::Handoff,
+    TurnTrigger::Human,
+];
 
 fn draft(to: &[&str], body: &str) -> MessageDraft {
     MessageDraft {
@@ -654,11 +693,12 @@ async fn the_same_body_to_the_same_members_in_60_s_is_refused() {
     let first = h.agent_post("a", &["b", "c"], "done").await.unwrap();
     let before = h.room_row().await.next_seq;
     h.clock.advance(12_000);
+    // The store writes `created_at` with the system time, and the manual
+    // clock started before the set-up: the age comes from the row.
+    let age = (h.clock.now() - h.message(first).await.created_at) / 1000;
     assert!(matches!(
         h.agent_post("a", &["c", "b"], "done").await,
-        // The store writes `created_at` with the system time, a few
-        // milliseconds after the start of the manual clock.
-        Err(HubError::DuplicateSend { seconds }) if (11..=12).contains(&seconds)
+        Err(HubError::DuplicateSend { seconds }) if i64::try_from(seconds).unwrap() == age
     ));
     assert_eq!(h.room_row().await.next_seq, before, "nothing is stored");
     // Another recipient set, another body, another sender: each passes.
@@ -923,4 +963,137 @@ async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_do
         .unwrap();
     assert_eq!(delivery.state, DeliveryState::Done);
     assert!(h.room_row().await.quiet, "nothing waits: the room is quiet");
+}
+
+// ---------------------------------------------------------------------------
+// Slot waiters: no wake is lost (review of PR #240, P1-1 and P2-1)
+
+fn one_slot() -> RoomSettings {
+    RoomSettings {
+        concurrent_turns: 1,
+        ..RoomSettings::default()
+    }
+}
+
+/// `a` runs; `b` and `c` wait for the one slot. Each has one pending
+/// delivery.
+async fn two_waiters(h: &Harness) {
+    for name in ["a", "b", "c"] {
+        h.human_post(&[name], &format!("task of {name}"))
+            .await
+            .unwrap();
+    }
+    assert!(h.claim("a", "a1").await.is_batch());
+    assert_eq!(h.claim("b", "b1").await, held(HoldReason::RoomBusy, None));
+    assert_eq!(h.claim("c", "c1").await, held(HoldReason::RoomBusy, None));
+    h.link.take_wakes();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiter_that_another_member_passes_is_woken_at_the_next_free_slot() {
+    let h = Harness::new(&["a", "b", "c"], one_slot()).await;
+    two_waiters(&h).await;
+    let (b, c) = (h.id("b").await, h.id("c").await);
+    h.finish("a", "a1").await;
+    let wakes = h.link.take_wakes();
+    assert!(wakes.contains(&b) && wakes.contains(&c), "{wakes:?}");
+    // `c` claims first and takes the slot; `b` waits again.
+    assert!(h.claim("c", "c2").await.is_batch());
+    assert_eq!(h.claim("b", "b2").await, held(HoldReason::RoomBusy, None));
+    // The end of the turn of `c` wakes `b`, and `b` takes the slot.
+    h.finish("c", "c2").await;
+    assert_eq!(h.link.take_wakes(), std::slice::from_ref(&b));
+    assert!(h.claim("b", "b3").await.is_batch());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_waiter_runs_when_a_woken_waiter_does_not_take_the_slot() {
+    let settings = RoomSettings {
+        turns_per_agent_per_hour: 1,
+        ..one_slot()
+    };
+    let h = Harness::new(&["a", "b", "c"], settings).await;
+    two_waiters(&h).await;
+    // `b` gets a turn that its CLI started: it reaches its turn rate.
+    h.write_turn_starts("b", 1).await;
+    h.finish("a", "a1").await;
+    let c = h.id("c").await;
+    assert!(h.link.take_wakes().contains(&c));
+    assert!(matches!(
+        h.claim("b", "b2").await,
+        Claim::Held(Hold {
+            reason: HoldReason::TurnLimit,
+            ..
+        })
+    ));
+    // The slot is free, so `c` runs.
+    assert!(h.claim("c", "c2").await.is_batch());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_waiter_gets_no_stale_wake_after_close_and_reopen() {
+    let h = Harness::new(&["a", "b"], one_slot()).await;
+    h.human_post(&["a"], "task of a").await.unwrap();
+    h.human_post(&["b"], "task of b").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    assert_eq!(h.claim("b", "b1").await, held(HoldReason::RoomBusy, None));
+    for action in [RoomAction::Close, RoomAction::Reopen] {
+        h.hub
+            .set_room_state(h.room.id.clone(), action)
+            .await
+            .unwrap();
+    }
+    h.link.take_wakes();
+    // The old turn of `a` ends after the reopen. The close emptied the
+    // queue of the room: nobody gets a wake from it.
+    h.finish("a", "a1").await;
+    assert_eq!(h.link.take_wakes(), Vec::<MemberId>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_to_the_moderator_in_its_turn_wakes_the_slot_waiters() {
+    let h = Harness::with_moderator(&["m", "a"], Some("m"), one_slot()).await;
+    // `a` asks with an empty `to`; the moderator takes it in a turn.
+    h.human_post(&["a"], "go").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let asked = h.agent_post("a", &[], "who reviews this?").await.unwrap();
+    h.finish("a", "a1").await;
+    assert!(h.claim("m", "m1").await.is_batch());
+    h.human_post(&["a"], "and this").await.unwrap();
+    assert_eq!(h.claim("a", "a2").await, held(HoldReason::RoomBusy, None));
+    h.link.take_wakes();
+    // The human routes the message to the moderator: its `in_turn` row
+    // becomes `pending`, so its slot is free.
+    h.hub
+        .decide(
+            PostOrigin::Human {
+                room: h.room.id.clone(),
+            },
+            h.room.id.clone(),
+            asked,
+            DecisionDraft::Route {
+                to: vec!["m".into()],
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+    let a = h.id("a").await;
+    assert!(h.link.take_wakes().contains(&a));
+    assert!(h.claim("a", "a3").await.is_batch());
+}
+
+// ---------------------------------------------------------------------------
+// The budget and a crash (review of PR #240, P3-5)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_runs_at_a_crash_counts_nothing_and_its_delivery_comes_again() {
+    let mut h = Harness::new(&["a"], budget_of(1)).await;
+    h.human_post(&["a"], "go").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let report = h.restart().await;
+    assert_eq!(report.reset_to_pending, 1, "{report:?}");
+    assert_eq!(h.room_row().await.turns_used, 0);
+    assert_eq!(h.turn("a", "a2").await, 1);
+    assert_eq!(h.room_row().await.turns_used, 1);
 }

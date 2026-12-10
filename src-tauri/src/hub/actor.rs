@@ -896,7 +896,13 @@ impl Hub {
             pending,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
-            ClaimGate::Open => {}
+            ClaimGate::Open => {
+                // The member waits no more, also when it passes before a
+                // waiter that came first (another wake can come first).
+                if let Some(waiters) = self.slot_waiters.get_mut(&room.id) {
+                    waiters.retain(|waiter| waiter != member);
+                }
+            }
             ClaimGate::Hold(hold) => {
                 let mut after = self.hold_claim(&room, &recipient, hold).await?;
                 after.events.extend(closed_event);
@@ -1039,6 +1045,14 @@ impl Hub {
                 self.events.emit(undo);
                 if !returned.is_empty() {
                     self.link.wake(member.clone());
+                    // The returned deliveries freed a turn slot.
+                    let mut after = After::default();
+                    if let Some(room) = returned.first().map(|delivery| delivery.room_id.clone()) {
+                        self.wake_slot_waiters(&room, &mut after);
+                    }
+                    for waiter in after.wakes {
+                        self.link.wake(waiter);
+                    }
                 }
             }
             // The UI already shows the claimed state.
@@ -1170,17 +1184,24 @@ impl Hub {
         }
         // The revisions that the agent got (`docs/design-m2.md`, section 7.1).
         self.finish_revs(member, inputs, outcome).await;
-        // A turn slot of the room is free: the first waiter claims again.
-        if !changed.is_empty()
-            && let Some(waiter) = self
-                .slot_waiters
-                .get_mut(&row.room_id)
-                .and_then(VecDeque::pop_front)
-        {
-            after.wakes.push(waiter);
+        // A turn slot of the room can be free: each waiter claims again.
+        if !changed.is_empty() {
+            self.wake_slot_waiters(&row.room_id, &mut after);
         }
         self.refresh_quiet(&row.room_id, &mut after).await;
         Ok(((), after))
+    }
+
+    /// Wakes each member that waits for a turn slot of the room, and empties
+    /// the queue (`docs/design-m2.md`, section 5.5). Call it at each step
+    /// that can free a slot. Each woken member claims again: the gate runs
+    /// again, and a member that still cannot run goes back to the queue. A
+    /// wake of only the first waiter is lost when that member does not take
+    /// the slot (another hold, or nothing to claim).
+    pub(super) fn wake_slot_waiters(&mut self, room: &RoomId, after: &mut After) {
+        if let Some(waiters) = self.slot_waiters.remove(room) {
+            after.wakes.extend(waiters);
+        }
     }
 
     /// `SetMemberStatus`: write the status, then show it.
@@ -2883,15 +2904,19 @@ mod tests {
             .unwrap();
         assert_eq!(turns_used(&h), 1);
         assert!(h.claim(&room, "impl", "i4").await.is_some());
-        h.hub
-            .finish_inputs(
-                impl_id,
-                vec![InputId::from("i4")],
-                Some(TurnId::from("t4")),
-                InputOutcome::Done,
-            )
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            h.hub
+                .finish_inputs(
+                    impl_id.clone(),
+                    vec![InputId::from("i4")],
+                    Some(TurnId::from("t4")),
+                    InputOutcome::Done,
+                )
+                .await
+                .unwrap();
+        }
+        // The second finish of the same input changes nothing, so it does
+        // not count the turn again.
         assert_eq!(turns_used(&h), 2);
     }
 
