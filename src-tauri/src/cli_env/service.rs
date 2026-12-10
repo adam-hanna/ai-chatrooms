@@ -1437,11 +1437,21 @@ mod tests {
         );
         let check = async {
             let (cli_process, started) = record_when_written(&pid_file).await;
-            let open = fixture.store.process_log().open_children().await.unwrap();
-            let row = open
-                .iter()
-                .find(|row| row.pid == Some(cli_process.pid))
-                .unwrap_or_else(|| panic!("no open row for the CLI: {open:?}"));
+            // The script writes its pid file before the spawner writes the pid
+            // into the row, so wait for the row (with a time limit).
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let (open, index) = loop {
+                let open = fixture.store.process_log().open_children().await.unwrap();
+                if let Some(index) = open.iter().position(|row| row.pid == Some(cli_process.pid)) {
+                    break (open, index);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no open row for the CLI: {open:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let row = &open[index];
             assert_eq!(row.owner, "provider:p");
             assert_eq!(row.started_at_us, Some(cli_process.started_at_us));
             let live = fixture.manager.live_children();
