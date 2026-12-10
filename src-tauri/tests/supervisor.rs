@@ -4789,10 +4789,7 @@ async fn a_reopen_during_the_cleanup_of_a_panic_starts_the_agent_after_it() {
     })
     .await;
     for action in [RoomAction::Close, RoomAction::Reopen] {
-        h.hub
-            .set_room_state(room.id.clone(), action)
-            .await
-            .unwrap();
+        h.hub.set_room_state(room.id.clone(), action).await.unwrap();
     }
     h.hub_round_trip().await;
     // One call to the manager after the start of the Reopen.
