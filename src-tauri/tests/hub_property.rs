@@ -31,9 +31,11 @@
 //! two values that the store takes from the system time. No wait of the test
 //! depends on a correct hub: a wait for a hold also ends when the held
 //! command answers, and a case that hangs anyway fails after `CASE_LIMIT`
-//! with its operations. Set `PROPTEST_CASES` for a long run, for example
-//! `PROPTEST_CASES=5000 pnpm --dir <worktree> test:rust -- --test hub_property`.
-//! The M2 test runs a quarter of that count.
+//! with its operations. Set `HUB_PROPERTY_CASES` for a long run, for example
+//! `HUB_PROPERTY_CASES=5000 pnpm --dir <worktree> test:rust --test hub_property`:
+//! the sequential M1 test runs that count, and the concurrent test and the
+//! M2 test each run a quarter of it. `PROPTEST_CASES` also works, but proptest
+//! applies it after this file, so each test then runs exactly that count.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
@@ -67,7 +69,8 @@ use proptest::test_runner::FileFailurePersistence;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-/// The count of cases of the sequential test when `PROPTEST_CASES` is not set.
+/// The count of cases of the sequential test when `HUB_PROPERTY_CASES` is not
+/// set.
 const DEFAULT_CASES: u32 = 256;
 /// The count of cases of the concurrent test is this part of the count of the
 /// sequential test.
@@ -98,9 +101,11 @@ const CLAIM_LIMIT: usize = 64 * 1024;
 /// of the other sizes are more than the limit.
 const LARGE_BODIES: [usize; 4] = [MAX_BODY, MAX_BODY / 2, 22 * 1024 + 7, 27_000];
 
-/// The proptest settings. `PROPTEST_CASES` replaces the default count.
+/// The proptest settings. `HUB_PROPERTY_CASES` replaces the default count.
+/// proptest applies `PROPTEST_CASES` after this function, so that variable
+/// gives each test the same count.
 fn config(default_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
+    let cases = std::env::var("HUB_PROPERTY_CASES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default_cases);
@@ -3020,9 +3025,9 @@ proptest! {
 // check, in the turn rate and in the deadline that a restart computes
 // (`docs/design-m2.md`, section 5.4).
 
-/// The count of cases of the M2 test when `PROPTEST_CASES` is not set.
-const M2_DEFAULT_CASES: u32 = 64;
-/// The count of cases of the M2 test is this part of `PROPTEST_CASES`.
+/// The count of cases of the M2 test when `HUB_PROPERTY_CASES` is not set.
+const M2_DEFAULT_CASES: u32 = 128;
+/// The count of cases of the M2 test is this part of `HUB_PROPERTY_CASES`.
 const M2_DIVISOR: u32 = 4;
 /// The highest count of agents in the room of the M2 test.
 const M2_MAX_AGENTS: usize = 4;
@@ -3074,7 +3079,9 @@ struct SettingsPick {
 
 fn settings_of(pick: SettingsPick) -> RoomSettings {
     let at = |values: &[u32], index: u8| values[usize::from(index) % values.len()];
-    let budgets = [None, Some(1), Some(2), Some(4)];
+    // A budget holds before the turn rate, so most rooms have none: then
+    // the turn rate holds too.
+    let budgets = [None, None, None, Some(1), Some(3)];
     RoomSettings {
         depth_cap: at(&[1, 1, 2, 100], pick.depth_cap),
         turns_per_agent_per_hour: at(&[1, 1, 2, 600], pick.turns),
@@ -3104,11 +3111,14 @@ enum Op2 {
     /// One whole turn of the agent: a claim, and with a batch a send to
     /// `to` in the turn (`to` empty: no send) and the end of the turn. It
     /// makes chains of messages, so that the depth cap and the re-flag
-    /// come often.
+    /// come often. `decide`: the moderator decides one `needs_routing`
+    /// item of its batch in the turn (a pick and a route, `None` for a
+    /// dismiss), as it does through the bus.
     Turn {
         agent: usize,
         to: Vec<To>,
         outcome: Outcome,
+        decide: Option<(u8, Option<Vec<To>>)>,
     },
     Finish {
         agent: usize,
@@ -3214,8 +3224,16 @@ fn op2() -> impl Strategy<Value = Op2> {
             .prop_map(|(from, to, fyi, reply_to, repeat)| Op2::Send { from, to, fyi, reply_to, repeat }),
         4 => (agent(), proptest::bool::weighted(0.85))
             .prop_map(|(agent, start)| Op2::Claim { agent, start }),
-        5 => (agent(), vec(name(), 0..=2), outcome.clone())
-            .prop_map(|(agent, to, outcome)| Op2::Turn { agent, to, outcome }),
+        6 => (
+            agent(),
+            vec(name(), 0..=2),
+            outcome.clone(),
+            proptest::option::weighted(
+                0.6,
+                (any::<u8>(), proptest::option::weighted(0.5, vec(name(), 1..=2))),
+            ),
+        )
+            .prop_map(|(agent, to, outcome, decide)| Op2::Turn { agent, to, outcome, decide }),
         4 => (agent(), outcome, vec(any::<u8>(), 1..=2))
             .prop_map(|(agent, outcome, picks)| Op2::Finish { agent, outcome, picks }),
         4 => (
@@ -3226,10 +3244,10 @@ fn op2() -> impl Strategy<Value = Op2> {
             any::<bool>(),
         )
             .prop_map(|(by, pick, undecided, route, note)| Op2::Decide { by, pick, undecided, route, note }),
-        2 => (any::<u8>(), proptest::bool::weighted(0.85))
+        3 => (any::<u8>(), proptest::bool::weighted(0.95))
             .prop_map(|(pick, capped)| Op2::Continue { pick, capped }),
-        1 => proposer.prop_map(|by| Op2::ProposeClose { by }),
-        1 => proptest::bool::weighted(0.3).prop_map(|accept| Op2::AnswerClose { accept }),
+        2 => proposer.prop_map(|by| Op2::ProposeClose { by }),
+        2 => proptest::bool::weighted(0.6).prop_map(|accept| Op2::AnswerClose { accept }),
         3 => action.prop_map(Op2::Room),
         1 => agent().prop_map(|agent| Op2::Remove { agent }),
         1 => settings_pick().prop_map(Op2::Settings),
@@ -4143,19 +4161,19 @@ impl Runner2 {
                 message.0,
                 message.7
             );
-            // Review of PR #257, P2-1: a decided message has no `pending`
-            // re-flagged delivery. Such a row gets no wake, so it would wait
-            // until the next delivery of the moderator: each decision closes
-            // it. A `needs_routing` row that a retry returns to `pending`
-            // after the decision is not re-flagged: the retry wakes the
-            // moderator, and its claim closes the row (section 5.4).
+            // Section 5.4 (review of PR #257, P2-1, and of PR #261): a
+            // decided message has no `pending` `needs_routing` delivery.
+            // Each decision closes the `pending` ones, and a retry,
+            // `recover` and a remove close a row that was `in_turn` at the
+            // decision. Such a row would get no turn, and a later remove
+            // would fail it.
             if decided {
                 let open = rows.deliveries.iter().any(|row| {
-                    row.0 == message.0 && row.2 == DeliveryState::Pending.as_str() && row.7
+                    row.0 == message.0 && row.2 == DeliveryState::Pending.as_str() && row.6
                 });
                 assert!(
                     !open,
-                    "{}: the decided message {} has a pending re-flagged delivery",
+                    "{}: the decided message {} has a pending needs_routing delivery",
                     self.step, message.0
                 );
             }
@@ -4211,24 +4229,33 @@ impl Runner2 {
         }
     }
 
-    /// Liveness (review of PR #240): an idle active agent whose claim the
-    /// gate opens has a wake since its last claim, the end of its turn, or
-    /// a timer of a turn rate hold. Else no claim comes and its deliveries
-    /// wait for ever.
+    /// Liveness (review of PR #240): an idle active agent with pending
+    /// deliveries in a running room gets a claim. When the gate opens, or
+    /// when the claim would pause the room for the budget or write a turn
+    /// rate hold, the agent has a wake since its last claim, the end of its
+    /// turn, or a timer of a turn rate hold. When it waits for a turn slot,
+    /// it is in `slot_waiters`. Else no claim comes: its deliveries wait for
+    /// ever, or the room stays `running` with a used budget and the human
+    /// sees no reason.
     fn check_liveness(&self) {
         for agent in self.model.active_agents() {
             if !self.model.open[agent].is_empty() {
                 continue;
             }
-            if self.model.gate(agent) == Gate::Open {
-                assert!(
-                    self.model.armed[agent] || self.model.timer[agent].is_some(),
-                    "{}: {} is idle with {} pending deliveries and a free turn slot, but nothing makes it claim (no wake since its last claim)",
-                    self.step,
-                    self.names[agent],
-                    self.model.pending_count(agent)
-                );
-            }
+            let gate = self.model.gate(agent);
+            let claims = self.model.armed[agent] || self.model.timer[agent].is_some();
+            let ok = match gate {
+                Gate::Open | Gate::PauseRoom | Gate::TurnLimit(_) => claims,
+                Gate::Busy => claims || self.model.waiters.contains(&agent),
+                Gate::Nothing | Gate::Paused => true,
+            };
+            assert!(
+                ok,
+                "{}: {} is idle with {} pending deliveries and the gate {gate:?}, but nothing makes it claim (no wake since its last claim)",
+                self.step,
+                self.names[agent],
+                self.model.pending_count(agent)
+            );
         }
     }
 
@@ -4289,12 +4316,38 @@ impl Runner2 {
                 self.send(from, to, *fyi, *reply_to, *repeat).await;
             }
             Op2::Claim { agent, start } => self.claim(agent % self.n(), *start).await,
-            Op2::Turn { agent, to, outcome } => {
+            Op2::Turn {
+                agent,
+                to,
+                outcome,
+                decide,
+            } => {
                 let agent = agent % self.n();
                 let before = self.model.open[agent].len();
                 self.claim(agent, true).await;
                 if self.model.open[agent].len() > before {
                     let input = self.model.open[agent].back().unwrap().id.clone();
+                    // The moderator decides an item of its batch in the
+                    // turn: its row is `in_turn` at the decision.
+                    let items: Vec<Seq> = self
+                        .model
+                        .deliveries
+                        .iter()
+                        .filter(|((_, recipient), del)| {
+                            *recipient == agent
+                                && del.needs_routing
+                                && del.input.as_deref() == Some(input.as_str())
+                        })
+                        .map(|((seq, _), _)| *seq)
+                        .collect();
+                    if let Some((pick, route)) = decide
+                        && !items.is_empty()
+                    {
+                        let seq = items[usize::from(*pick) % items.len()];
+                        self.step.push_str(": the decision");
+                        self.decide_seq(Caller::Agent(agent), seq, route.as_deref(), false)
+                            .await;
+                    }
                     if !to.is_empty() {
                         self.step.push_str(": the send");
                         self.send(Who::Agent(agent), to, false, None, false).await;
@@ -4785,7 +4838,16 @@ impl Runner2 {
         let removed = model.removed[agent];
         let mut reflag = Vec::new();
         for seq in &named {
+            let decided = model.msg(*seq).decision.is_some();
             let del = model.deliveries.get_mut(&(*seq, agent)).unwrap();
+            // A retry closes a `needs_routing` row of a decided message: it
+            // goes neither back to `pending` nor to `failed` (section 5.4,
+            // review of PR #261).
+            if outcome != Outcome::Done && del.needs_routing && decided {
+                del.state = DeliveryState::Done;
+                del.input = None;
+                continue;
+            }
             if removed && outcome != Outcome::Done {
                 del.state = DeliveryState::Failed;
                 del.input = None;
@@ -4898,6 +4960,10 @@ impl Runner2 {
         ) else {
             return;
         };
+        self.decide_seq(by, seq, route, note).await;
+    }
+
+    async fn decide_seq(&mut self, by: Caller, seq: Seq, route: Option<&[To]>, note: bool) {
         let note = note.then(|| self.body("note-"));
         let decision = match route {
             Some(names) => DecisionDraft::Route {
@@ -5264,9 +5330,16 @@ impl Runner2 {
         self.accepted(answer);
         let model = &mut self.model;
         model.removed[agent] = true;
-        for ((_, recipient), del) in &mut model.deliveries {
+        for ((seq, recipient), del) in &mut model.deliveries {
             if *recipient == agent && del.state == DeliveryState::Pending {
-                del.state = DeliveryState::Failed;
+                let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
+                    .decision
+                    .is_some();
+                del.state = if del.needs_routing && decided {
+                    DeliveryState::Done
+                } else {
+                    DeliveryState::Failed
+                };
                 del.input = None;
             }
         }
@@ -5320,12 +5393,18 @@ impl Runner2 {
         let report = self.h.crash(None).await;
         let model = &mut self.model;
         let mut expected = RecoveryReport::default();
-        for ((_, recipient), del) in &mut model.deliveries {
+        for ((seq, recipient), del) in &mut model.deliveries {
             if del.state != DeliveryState::InTurn {
                 continue;
             }
             del.input = None;
-            if model.removed[*recipient] {
+            let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
+                .decision
+                .is_some();
+            if del.needs_routing && decided {
+                // Closed, with no attempt; the report does not count it.
+                del.state = DeliveryState::Done;
+            } else if model.removed[*recipient] {
                 del.state = DeliveryState::Failed;
                 expected.failed += 1;
             } else {
@@ -5467,6 +5546,117 @@ proptest! {
     /// always made to claim, and each delivery ends `done` or `failed`.
     #[test]
     fn m2_operations_keep_seq_the_deliveries_and_the_decisions_correct(case in case2()) {
+        run_with_limit(&case.clone(), run_case2(case));
+    }
+}
+
+/// Settings with no limit that a case can reach.
+fn no_limits() -> SettingsPick {
+    SettingsPick {
+        depth_cap: 3,
+        turns: 3,
+        concurrent: 3,
+        budget: 0,
+        duplicate: false,
+        short_timeout: false,
+    }
+}
+
+fn human_send_to_nobody() -> Op2 {
+    Op2::Send {
+        from: None,
+        to: Vec::new(),
+        fyi: false,
+        reply_to: None,
+        repeat: false,
+    }
+}
+
+fn human_dismiss_of_message_1() -> Op2 {
+    Op2::Decide {
+        by: Caller::Human,
+        pick: 0,
+        undecided: true,
+        route: None,
+        note: false,
+    }
+}
+
+/// A `needs_routing` delivery that is `in_turn` when its message is decided
+/// never goes back to `pending` and never fails: a retry (also a re-flagged
+/// row), a crash and a remove close it (`docs/design-m2.md`, section 5.4;
+/// review of PR #261). The random cases seldom make these sequences.
+#[test]
+fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
+    let retry = |agent| Op2::Finish {
+        agent,
+        outcome: Outcome::CountedRetry,
+        picks: vec![0],
+    };
+    let cases = [
+        // The sequence of the review: a re-flagged row is `in_turn` at the
+        // decision, then the turn ends with a retry.
+        vec![
+            human_send_to_nobody(),
+            Op2::Turn {
+                agent: 0,
+                to: Vec::new(),
+                outcome: Outcome::Done,
+                decide: None,
+            },
+            Op2::Send {
+                from: Some(1),
+                to: vec![To::Agent(0)],
+                fyi: false,
+                reply_to: None,
+                repeat: false,
+            },
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            retry(0),
+        ],
+        // A retry, then a remove of the moderator.
+        vec![
+            human_send_to_nobody(),
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            retry(0),
+            Op2::Remove { agent: 0 },
+        ],
+        // A crash after the decision.
+        vec![
+            human_send_to_nobody(),
+            Op2::Claim {
+                agent: 0,
+                start: true,
+            },
+            human_dismiss_of_message_1(),
+            Op2::Crash,
+        ],
+        // The moderator decides in its own turn, and the turn fails.
+        vec![
+            human_send_to_nobody(),
+            Op2::Turn {
+                agent: 0,
+                to: Vec::new(),
+                outcome: Outcome::UncountedRetry,
+                decide: Some((0, Some(vec![To::Agent(1)]))),
+            },
+        ],
+    ];
+    for ops in cases {
+        let case = Case2 {
+            agents: 2,
+            moderator: Some(0),
+            settings: no_limits(),
+            ops,
+        };
         run_with_limit(&case.clone(), run_case2(case));
     }
 }

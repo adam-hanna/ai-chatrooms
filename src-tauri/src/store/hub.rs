@@ -80,6 +80,19 @@ macro_rules! returning_delivery {
     };
 }
 
+/// The SQL condition of a delivery row of the moderator whose message is
+/// decided: a `needs_routing` row with a decision row. Such a row never goes
+/// back to `pending` and never fails: each write that would do it (a retry,
+/// `recover`, a remove) sets it `done` with no turn and no attempt, as
+/// `close_decided` does (`docs/design-m2.md`, section 5.4; review of PR
+/// #261). `done` is a literal, as the state literals of `read.rs`.
+macro_rules! decided_routing_row {
+    () => {
+        "(deliveries.needs_routing = 1 AND EXISTS (SELECT 1 FROM routing_decisions rd \
+          WHERE rd.room_id = deliveries.room_id AND rd.seq = deliveries.seq))"
+    };
+}
+
 impl HubWriter {
     pub(super) fn new(writer: SqlitePool) -> Self {
         Self { writer }
@@ -88,7 +101,9 @@ impl HubWriter {
     /// Startup. Each delivery in `in_turn` goes to `pending` with
     /// `attempts + 1`, or to `failed` at `MAX_DELIVERY_ATTEMPTS`. A delivery
     /// in `in_turn` of a removed member goes to `failed` with no attempt
-    /// (`docs/design-m2.md`, section 4.2). The input ID of each one is
+    /// (`docs/design-m2.md`, section 4.2). A `needs_routing` delivery whose
+    /// message is decided goes to `done` with no attempt, and the report
+    /// does not count it (section 5.4). The input ID of each one is
     /// cleared. Each agent member of a room that is not closed gets the
     /// status `starting`, and each agent member of a closed room gets the
     /// status `stopped`, each with no error, no route and no hold, in the same
@@ -100,17 +115,23 @@ impl HubWriter {
     pub async fn recover(&mut self) -> StoreResult<RecoveryReport> {
         let mut tx = rows::begin_write(&self.writer).await?;
         // Each expression of `SET` reads the values before the update.
-        let states: Vec<String> = sqlx::query_scalar(
+        let states: Vec<String> = sqlx::query_scalar(concat!(
             "UPDATE deliveries SET \
-               state = CASE WHEN EXISTS (SELECT 1 FROM members m \
+               state = CASE WHEN ",
+            decided_routing_row!(),
+            " THEN 'done' \
+                 WHEN EXISTS (SELECT 1 FROM members m \
                    WHERE m.id = deliveries.recipient AND m.removed_at IS NOT NULL) THEN ?2 \
                  WHEN attempts + 1 >= ?1 THEN ?2 ELSE ?3 END, \
-               attempts = CASE WHEN EXISTS (SELECT 1 FROM members m \
+               attempts = CASE WHEN ",
+            decided_routing_row!(),
+            " THEN attempts \
+                 WHEN EXISTS (SELECT 1 FROM members m \
                    WHERE m.id = deliveries.recipient AND m.removed_at IS NOT NULL) THEN attempts \
                  ELSE attempts + 1 END, \
                input_id = NULL \
              WHERE state = ?4 RETURNING state",
-        )
+        ))
         .bind(i64::from(MAX_DELIVERY_ATTEMPTS))
         .bind(DeliveryState::Failed.as_str())
         .bind(DeliveryState::Pending.as_str())
@@ -122,7 +143,7 @@ impl HubWriter {
         for state in states {
             if state == DeliveryState::Failed.as_str() {
                 report.failed += 1;
-            } else {
+            } else if state == DeliveryState::Pending.as_str() {
                 report.reset_to_pending += 1;
             }
         }
@@ -330,6 +351,10 @@ impl HubWriter {
     ///   out (`docs/design-m2.md`, section 5.5).
     /// - Each `Retry` of a removed member sets `failed` with no attempt and
     ///   clears the input ID (`docs/design-m2.md`, section 5.7).
+    /// - Each `Retry` sets a `needs_routing` delivery whose message is decided
+    ///   to `done`, with no attempt and no turn, and clears the input ID: the
+    ///   moderator needs it no more (section 5.4). It goes neither back to
+    ///   `pending` nor to `failed`.
     ///
     /// # Errors
     ///
@@ -356,7 +381,9 @@ impl HubWriter {
         // the new values of the outcome.
         let query = match outcome {
             _ if fail => sqlx::query(concat!(
-                "UPDATE deliveries SET state = ?4, input_id = NULL \
+                "UPDATE deliveries SET state = CASE WHEN ",
+                decided_routing_row!(),
+                " THEN 'done' ELSE ?4 END, input_id = NULL \
                  WHERE recipient = ?1 AND state = ?2 \
                    AND input_id IN (SELECT value FROM json_each(?3))",
                 returning_delivery!()
@@ -371,8 +398,12 @@ impl HubWriter {
                 count_attempt: true,
             } => sqlx::query(concat!(
                 "UPDATE deliveries SET \
-                   state = CASE WHEN attempts + 1 >= ?4 THEN ?5 ELSE ?6 END, \
-                   attempts = attempts + 1, input_id = NULL \
+                   state = CASE WHEN ",
+                decided_routing_row!(),
+                " THEN 'done' WHEN attempts + 1 >= ?4 THEN ?5 ELSE ?6 END, \
+                   attempts = CASE WHEN ",
+                decided_routing_row!(),
+                " THEN attempts ELSE attempts + 1 END, input_id = NULL \
                  WHERE recipient = ?1 AND state = ?2 \
                    AND input_id IN (SELECT value FROM json_each(?3))",
                 returning_delivery!()
@@ -380,7 +411,9 @@ impl HubWriter {
             InputOutcome::Retry {
                 count_attempt: false,
             } => sqlx::query(concat!(
-                "UPDATE deliveries SET state = ?4, input_id = NULL \
+                "UPDATE deliveries SET state = CASE WHEN ",
+                decided_routing_row!(),
+                " THEN 'done' ELSE ?4 END, input_id = NULL \
                  WHERE recipient = ?1 AND state = ?2 \
                    AND input_id IN (SELECT value FROM json_each(?3))",
                 returning_delivery!()
@@ -696,7 +729,9 @@ impl HubWriter {
     /// Sets `removed_at`, adds 1 to `roster_rev`, and sets each `pending`
     /// delivery of the member to `failed`. Returns the `seq` of each message
     /// whose delivery failed, in order. A delivery in `in_turn` stays: its
-    /// turn ends with `finish_inputs`.
+    /// turn ends with `finish_inputs`. A `pending` `needs_routing` delivery
+    /// whose message is decided goes to `done`, not to `failed`, and is not
+    /// in the result (`docs/design-m2.md`, section 5.4).
     ///
     /// # Errors
     ///
@@ -734,16 +769,23 @@ impl HubWriter {
         .bind(member.as_str())
         .execute(&mut *tx)
         .await?;
-        let mut failed: Vec<Seq> = sqlx::query_scalar(
-            "UPDATE deliveries SET state = ?, input_id = NULL \
-             WHERE recipient = ? AND state = ? RETURNING seq",
-        )
+        let changed: Vec<(Seq, String)> = sqlx::query_as(concat!(
+            "UPDATE deliveries SET state = CASE WHEN ",
+            decided_routing_row!(),
+            " THEN 'done' ELSE ?1 END, input_id = NULL \
+             WHERE recipient = ?2 AND state = ?3 RETURNING seq, state"
+        ))
         .bind(DeliveryState::Failed.as_str())
         .bind(member.as_str())
         .bind(DeliveryState::Pending.as_str())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
+        let mut failed: Vec<Seq> = changed
+            .into_iter()
+            .filter(|(_, state)| state == DeliveryState::Failed.as_str())
+            .map(|(seq, _)| seq)
+            .collect();
         failed.sort_unstable();
         Ok(failed)
     }
@@ -3744,6 +3786,166 @@ mod tests {
         assert_eq!(state(open).await.state, DeliveryState::Pending);
         assert_eq!(state(addressed).await.state, DeliveryState::Pending);
         assert_eq!(r.writer.close_decided(&lead.id).await.unwrap(), 0);
+    }
+
+    /// The writes of a decided `needs_routing` row use the literal `'done'`.
+    #[test]
+    fn the_literal_done_is_the_text_of_the_done_state() {
+        assert_eq!(DeliveryState::Done.as_str(), "done");
+    }
+
+    /// A retry never puts a `needs_routing` delivery of a decided message
+    /// back to `pending`, and never fails it: it is `done` with no attempt
+    /// and no turn (`docs/design-m2.md`, section 5.4; review of PR #261).
+    #[tokio::test]
+    async fn a_retry_closes_the_needs_routing_delivery_of_a_decided_message() {
+        let mut r = m2_room().await;
+        let (h, lead) = (r.h.clone(), r.lead.clone());
+        let decided = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let open = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let counted = InputOutcome::Retry {
+            count_attempt: true,
+        };
+        for index in 0..2 {
+            let input = InputId::from(format!("in-{index}"));
+            r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
+            r.writer
+                .finish_inputs(&lead.id, &[input], None, counted)
+                .await
+                .unwrap();
+        }
+        // The third attempt: the decided row is closed, the other one fails.
+        let input = InputId::from("in-2");
+        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
+        let dismiss = r.decision(decided, &h, DecisionAction::Dismiss);
+        r.writer
+            .decide(&dismiss, &[], RoutingState::Dismissed)
+            .await
+            .unwrap();
+        let changed = r
+            .writer
+            .finish_inputs(&lead.id, &[input], Some(&TurnId::from("t")), counted)
+            .await
+            .unwrap();
+        let states: Vec<(Seq, DeliveryState)> = changed
+            .iter()
+            .map(|delivery| (delivery.seq, delivery.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (decided, DeliveryState::Done),
+                (open, DeliveryState::Failed)
+            ]
+        );
+        let closed = delivery_of(&r, decided, &lead).await;
+        assert_eq!(
+            (closed.attempts, closed.input_id, closed.turn_id),
+            (2, None, None)
+        );
+
+        // A retry with no attempt closes it too.
+        let second = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let input = InputId::from("in-3");
+        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
+        let dismiss = r.decision(second, &h, DecisionAction::Dismiss);
+        r.writer
+            .decide(&dismiss, &[], RoutingState::Dismissed)
+            .await
+            .unwrap();
+        r.writer
+            .finish_inputs(
+                &lead.id,
+                &[input],
+                None,
+                InputOutcome::Retry {
+                    count_attempt: false,
+                },
+            )
+            .await
+            .unwrap();
+        let closed = delivery_of(&r, second, &lead).await;
+        assert_eq!(
+            (closed.state, closed.attempts, closed.input_id),
+            (DeliveryState::Done, 0, None)
+        );
+    }
+
+    /// `recover`, the remove of the moderator and a retry of the removed
+    /// moderator close the `needs_routing` delivery of a decided message:
+    /// it is not `pending` and not `failed` (review of PR #261).
+    #[tokio::test]
+    async fn recover_and_remove_close_the_needs_routing_delivery_of_a_decided_message() {
+        let mut r = m2_room().await;
+        let (h, lead) = (r.h.clone(), r.lead.clone());
+        let dismiss = |r: &M2Room, seq| r.decision(seq, &h, DecisionAction::Dismiss);
+
+        // `in_turn` at a crash.
+        let crashed = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        r.writer
+            .claim_deliveries(&lead.id, &InputId::from("in-1"))
+            .await
+            .unwrap();
+        let decision = dismiss(&r, crashed);
+        r.writer
+            .decide(&decision, &[], RoutingState::Dismissed)
+            .await
+            .unwrap();
+        assert_eq!(r.writer.recover().await.unwrap(), RecoveryReport::default());
+        let closed = delivery_of(&r, crashed, &lead).await;
+        assert_eq!(
+            (closed.state, closed.attempts, closed.input_id),
+            (DeliveryState::Done, 0, None)
+        );
+
+        // `in_turn` at the remove: the retry of the stop closes it.
+        let running = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let other = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let input = InputId::from("in-2");
+        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
+        let decision = dismiss(&r, running);
+        r.writer
+            .decide(&decision, &[], RoutingState::Dismissed)
+            .await
+            .unwrap();
+        // `pending` at the remove.
+        let waiting = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let undecided = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let decision = dismiss(&r, waiting);
+        r.writer
+            .decide(&decision, &[], RoutingState::Dismissed)
+            .await
+            .unwrap();
+
+        let failed = r.writer.remove_member(&lead.id, 5).await.unwrap();
+        assert_eq!(failed, [undecided]);
+        assert_eq!(
+            delivery_of(&r, waiting, &lead).await.state,
+            DeliveryState::Done
+        );
+        assert_eq!(
+            delivery_of(&r, undecided, &lead).await.state,
+            DeliveryState::Failed
+        );
+        r.writer
+            .finish_inputs(
+                &lead.id,
+                &[input],
+                None,
+                InputOutcome::Retry {
+                    count_attempt: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            delivery_of(&r, running, &lead).await.state,
+            DeliveryState::Done
+        );
+        assert_eq!(
+            delivery_of(&r, other, &lead).await.state,
+            DeliveryState::Failed
+        );
     }
 
     #[tokio::test]
