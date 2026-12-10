@@ -230,7 +230,10 @@ export function errorHint(kind: MemberErrorKind): string {
     case "worktree_failed":
       return "The app could not make the git worktree of the agent. Correct the repository, then click Retry.";
     case "rate_limited":
-      return "The provider reported a rate limit many times in a row. The messages wait. Click Retry to try again.";
+      // The message of the core already says that the provider reported a
+      // rate limit and that the messages wait (review of PR #256). The hint
+      // adds only what to do.
+      return "Wait until the limit of the provider resets, then click Retry.";
     case "other":
       return "Click Retry to try again.";
     default:
