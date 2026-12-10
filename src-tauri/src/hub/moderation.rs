@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use super::actor::{After, Hub};
 use super::routing::{moderator_of, route, route_again};
 use super::validate::validate_draft;
-use super::{HubError, PostOrigin};
+use super::{HubError, PostOrigin, Reply};
 use crate::events::UiEvent;
 use crate::model::{
     ALL_MEMBERS, DecisionAction, DecisionDraft, Delivery, DeliveryState, HUMAN_MEMBER_NAME,
     InputId, MAX_NOTE_CHARS, Member, MemberId, MemberKind, MemberView, Message, MessageDraft,
-    MessageKind, MessageView, PostReceipt, Room, RoomAction, RoomEventKind, RoomId, RoomState,
-    RoomSummary, RoutingDecision, RoutingState, Seq, UnixMillis,
+    MessageKind, MessageView, PostReceipt, Room, RoomAction, RoomEvent, RoomEventKind, RoomId,
+    RoomState, RoomSummary, RoutingDecision, RoutingState, Seq, UnixMillis,
 };
 use crate::store::{InputOutcome, StoreError};
 
@@ -40,8 +40,19 @@ use crate::store::{InputOutcome, StoreError};
 /// error, in milliseconds.
 const ESCALATION_RETRY_MILLIS: UnixMillis = 30_000;
 
+/// The page size of the read of the room events for the deadlines.
+const ROOM_EVENT_PAGE: u32 = 500;
+
 /// The longest member name that an error text repeats, in characters.
 const MAX_ECHOED_NAME_CHARS: usize = 48;
+
+/// The result of a close proposal that passed its checks.
+enum Proposal {
+    /// The message and the open proposal are committed.
+    Open(PostReceipt, After),
+    /// Only the message is committed: the write of the proposal failed.
+    MessageOnly(After, StoreError),
+}
 
 /// A message that a reply of the moderator or the human decides
 /// (`docs/design-m2.md`, section 5.3, "The reply decision").
@@ -167,8 +178,12 @@ impl Hub {
             MessageView::from_message(&decided, failed_for).with_decision(Some(&decision)),
         ));
         for recipient in &recipients {
+            // A re-flagged row is not in the pending count; the routed row
+            // is (`reflagged = 0`).
             let had_pending = before.iter().any(|delivery| {
-                delivery.recipient == recipient.id && delivery.state == DeliveryState::Pending
+                delivery.recipient == recipient.id
+                    && delivery.state == DeliveryState::Pending
+                    && !delivery.reflagged
             });
             let count = pending.entry(recipient.id.clone()).or_default();
             if !had_pending {
@@ -350,12 +365,37 @@ impl Hub {
     ///
     /// The store writes the message and the proposal in two transactions.
     /// When the second one fails, the message stays: the hub emits it and
-    /// answers the store error, and the moderator can propose again.
+    /// answers the store error, and the moderator can propose again. That
+    /// answer has its own log line, because the command changed the room.
     pub(super) async fn propose_close(
         &mut self,
         member: &MemberId,
         summary: String,
-    ) -> Result<(PostReceipt, After), HubError> {
+        reply: Reply<PostReceipt>,
+    ) {
+        match self.try_propose_close(member, summary).await {
+            Ok(Proposal::Open(receipt, after)) => {
+                self.answer("propose_close", reply, Ok((receipt, after)));
+            }
+            Ok(Proposal::MessageOnly(after, error)) => {
+                tracing::error!(
+                    member = %member,
+                    %error,
+                    "the store failed after the close proposal message was committed; the message stays, and the proposal is not open"
+                );
+                // The message is committed: show it, then answer the error.
+                self.apply(after);
+                let _ = reply.send(Err(error.into()));
+            }
+            Err(error) => self.answer("propose_close", reply, Err(error)),
+        }
+    }
+
+    async fn try_propose_close(
+        &mut self,
+        member: &MemberId,
+        summary: String,
+    ) -> Result<Proposal, HubError> {
         let sender = self.member_row(member).await?;
         if sender.removed_at.is_some() {
             return Err(HubError::MemberNotFound(member.clone()));
@@ -400,9 +440,7 @@ impl Hub {
             .set_close_proposal(&room.id, Some(message.seq))
             .await
         {
-            // The message is committed: show it, then answer the error.
-            self.apply(after);
-            return Err(error.into());
+            return Ok(Proposal::MessageOnly(after, error));
         }
         tracing::info!(room = %room.id, seq = message.seq, "the moderator proposed to close the room");
 
@@ -426,7 +464,7 @@ impl Hub {
             delivered_to: Vec::new(),
             to_human: true,
         };
-        Ok((receipt, after))
+        Ok(Proposal::Open(receipt, after))
     }
 
     /// `AnswerClose`: `accept: true` closes the room (the `Close` of
@@ -464,8 +502,8 @@ impl Hub {
     /// After the commit of a post: a message of rule 4 gets the deadline
     /// `now + routing_timeout_secs` in `deadlines`. `now` is the time of the
     /// hub clock at the commit, which is the `created_at` of the message
-    /// within the time of one write. A restart reads `created_at` instead
-    /// ([`Self::arm_deadlines`]).
+    /// within the time of one write. A restart computes the deadline again
+    /// from the store ([`Self::arm_deadlines`], [`wait_deadline`]).
     pub(super) fn after_post(&mut self, room: &Room, message: &Message) {
         if message.routing_state == RoutingState::NeedsRouting {
             let at = self.clock.now().saturating_add(timeout_millis(room));
@@ -477,8 +515,10 @@ impl Hub {
     /// After the commit of `FinishInputs`: the re-flag of PRD 7.3. At `Done`
     /// of the moderator, each `needs_routing` delivery of the inputs whose
     /// message is still undecided and has `reflagged = 0` goes back to
-    /// `pending` with `reflagged = 1`. The next turn of the moderator holds
-    /// it with the label "second time"; at the second `Done` it stays
+    /// `pending` with `reflagged = 1`. It starts no turn by itself (PRD 7.3):
+    /// the pending count leaves it out and nothing wakes the moderator. The
+    /// next delivery turn of the moderator holds it with the label "second
+    /// time"; at the second `Done` it stays
     /// `done`, and the message waits for its deadline. `open` holds the
     /// `in_turn` deliveries of the member as they were before the finish.
     /// Returns the count of deliveries that went back to `pending`. A
@@ -525,32 +565,37 @@ impl Hub {
         count
     }
 
-    /// At a reopen: adds the deadline of each undecided message of the room
-    /// again (`Store::undecided`). A room with no active moderator gets
-    /// deadlines that are due now: its messages go to the human at once.
+    /// Arms the deadlines of the room again: at a reopen, and when
+    /// `UpdateRoom` changes `routing_timeout_secs`. It reads first, and only
+    /// then drops the old deadlines of the room, so a failed read keeps them.
+    /// A room with no active moderator gets deadlines that are due now: its
+    /// messages go to the human at once. Each other deadline follows
+    /// [`wait_deadline`].
     pub(super) async fn rearm_room(&mut self, room: &Room) -> Result<(), HubError> {
         let roster = self.store.members(&room.id).await?;
         let has_moderator = moderator_of(&roster).is_some();
-        let now = self.clock.now();
-        for (room_id, seq, created_at) in self.store.undecided().await? {
-            if room_id == room.id {
-                let at = if has_moderator {
-                    created_at.saturating_add(timeout_millis(room))
-                } else {
-                    now
-                };
-                self.deadlines.insert((at, room_id, seq));
-            }
+        let undecided: Vec<(Seq, UnixMillis)> = self
+            .store
+            .undecided()
+            .await?
+            .into_iter()
+            .filter(|(room_id, _, _)| *room_id == room.id)
+            .map(|(_, seq, created_at)| (seq, created_at))
+            .collect();
+        let deadlines = self.room_deadlines(room, has_moderator, &undecided).await;
+        self.deadlines.retain(|(_, room_id, _)| *room_id != room.id);
+        for (at, seq) in deadlines {
+            self.deadlines.insert((at, room.id.clone(), seq));
         }
         Ok(())
     }
 
     /// At startup, before the first command: the deadline of each undecided
     /// message of each room that is not `closed` (`docs/design-m2.md`,
-    /// section 5.10). A deadline in the past fires at once. A room whose
-    /// moderator is removed gets deadlines that are due now, so a crash
-    /// between the remove and the escalation loses no time. A failed read
-    /// is logged: the messages then wait for the human or the next start.
+    /// sections 5.4 and 5.10). A deadline in the past fires at once. A room
+    /// whose moderator is removed gets deadlines that are due now, so a crash
+    /// between the remove and the escalation loses no time. A failed read is
+    /// logged: the messages then wait for the human or the next start.
     pub(super) async fn arm_deadlines(&mut self) {
         let undecided = match self.store.undecided().await {
             Ok(undecided) => undecided,
@@ -559,32 +604,26 @@ impl Hub {
                 return;
             }
         };
-        // For each room that is not closed: the room and "it has an active
-        // moderator".
-        let mut rooms: HashMap<RoomId, Option<(Room, bool)>> = HashMap::new();
-        for (room_id, seq, _) in &undecided {
-            if !rooms.contains_key(room_id) {
-                let row = match self.armable_room(room_id).await {
-                    Ok(row) => row,
-                    Err(error) => {
-                        tracing::error!(room = %room_id, seq, %error, "cannot arm the routing timeout of a room");
-                        None
-                    }
-                };
-                rooms.insert(room_id.clone(), row);
+        // The messages of each room, in the order of the rooms.
+        let mut by_room: Vec<(RoomId, Vec<(Seq, UnixMillis)>)> = Vec::new();
+        for (room_id, seq, created_at) in undecided {
+            match by_room.last_mut() {
+                Some((last, messages)) if *last == room_id => messages.push((seq, created_at)),
+                _ => by_room.push((room_id, vec![(seq, created_at)])),
             }
         }
-        let now = self.clock.now();
-        for (room_id, seq, created_at) in undecided {
-            let Some(Some((room, has_moderator))) = rooms.get(&room_id) else {
-                continue;
+        for (room_id, messages) in by_room {
+            let (room, has_moderator) = match self.armable_room(&room_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::error!(room = %room_id, %error, "cannot arm the routing timeout of a room");
+                    continue;
+                }
             };
-            let at = if *has_moderator {
-                created_at.saturating_add(timeout_millis(room))
-            } else {
-                now
-            };
-            self.deadlines.insert((at, room_id, seq));
+            for (at, seq) in self.room_deadlines(&room, has_moderator, &messages).await {
+                self.deadlines.insert((at, room_id.clone(), seq));
+            }
         }
     }
 
@@ -600,10 +639,62 @@ impl Hub {
         Ok(Some((row, has_moderator)))
     }
 
+    /// The deadline of each of these undecided messages of the room, as
+    /// `(at, seq)`. With no active moderator each one is due now. Else each
+    /// one follows [`wait_deadline`] with the room events. When the read of
+    /// the room events fails, the hub logs it and counts from `created_at`:
+    /// the timeout then can be shorter, never longer.
+    async fn room_deadlines(
+        &self,
+        room: &Room,
+        has_moderator: bool,
+        undecided: &[(Seq, UnixMillis)],
+    ) -> Vec<(UnixMillis, Seq)> {
+        let now = self.clock.now();
+        if !has_moderator {
+            return undecided.iter().map(|(seq, _)| (now, *seq)).collect();
+        }
+        let events = if undecided.is_empty() {
+            Vec::new()
+        } else {
+            match self.all_room_events(&room.id).await {
+                Ok(events) => events,
+                Err(error) => {
+                    tracing::warn!(room = %room.id, %error, "cannot read the room events; the routing timeout counts from the post");
+                    Vec::new()
+                }
+            }
+        };
+        let timeout = timeout_millis(room);
+        undecided
+            .iter()
+            .map(|(seq, created_at)| (wait_deadline(*seq, *created_at, &events, timeout), *seq))
+            .collect()
+    }
+
+    /// Each room event of the room, in order.
+    async fn all_room_events(&self, room: &RoomId) -> Result<Vec<RoomEvent>, HubError> {
+        let mut events: Vec<RoomEvent> = Vec::new();
+        loop {
+            let after = events.last().map_or(0, |event| event.id);
+            let page = self
+                .store
+                .room_events(room, Some(after), ROOM_EVENT_PAGE)
+                .await?;
+            let full = page.len() >= ROOM_EVENT_PAGE as usize;
+            events.extend(page);
+            if !full {
+                return Ok(events);
+            }
+        }
+    }
+
     /// At the remove of the moderator: each undecided message of the room
-    /// goes to `needs_human` at once, with its events in `after`. A failed
-    /// step is logged, and that message gets a deadline that is due now, so
-    /// the timer tries it again.
+    /// goes to `needs_human` at once, with its events in `after`. It reads
+    /// the messages first, and only then drops the deadlines of the room: a
+    /// failed read keeps them, so the timer still escalates. A failed step
+    /// is logged, and that message gets a deadline that is due now, so the
+    /// timer tries it again.
     pub(super) async fn moderator_removed(
         &mut self,
         room: &Room,
@@ -611,15 +702,15 @@ impl Hub {
         after: &mut After,
     ) -> Result<(), HubError> {
         tracing::info!(room = %room.id, member = %member, "the moderator left; its messages go to the human");
-        self.deadlines.retain(|(_, room_id, _)| *room_id != room.id);
-        let now = self.clock.now();
         let undecided = match self.store.undecided().await {
             Ok(undecided) => undecided,
             Err(error) => {
-                tracing::error!(room = %room.id, %error, "cannot read the messages that need routing");
+                tracing::error!(room = %room.id, %error, "cannot read the messages that need routing; their deadlines stay");
                 return Ok(());
             }
         };
+        self.deadlines.retain(|(_, room_id, _)| *room_id != room.id);
+        let now = self.clock.now();
         for (room_id, seq, _) in undecided {
             if room_id != room.id {
                 continue;
@@ -811,6 +902,49 @@ fn is_undecided(state: RoutingState) -> bool {
 /// The routing timeout of a room in milliseconds (PRD 7.5).
 fn timeout_millis(room: &Room) -> UnixMillis {
     UnixMillis::from(room.settings.routing_timeout_secs).saturating_mul(1000)
+}
+
+/// The deadline of one undecided message (`docs/design-m2.md`, section
+/// 5.4, "Timeout"), from the room events of its room in order.
+///
+/// The wait starts at the post (`created_at`), or at the last `Continued`
+/// event of the message. The time that the room was closed after the start
+/// does not count: each `Closed` event after the start, up to the next
+/// `Reopened` event, moves the deadline later. A `Closed` event with no
+/// `Reopened` after it adds nothing, because a closed room has no deadlines.
+/// A room event is after the post when its `at_seq` is at least the `seq`
+/// of the message, and after a Continue when its ID is higher. The time
+/// that the app did not run counts: nothing records it.
+fn wait_deadline(
+    seq: Seq,
+    created_at: UnixMillis,
+    events: &[RoomEvent],
+    timeout: UnixMillis,
+) -> UnixMillis {
+    let continued = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, RoomEventKind::Continued { seq: of } if of == seq));
+    let (start, after_id) = continued.map_or((created_at, 0), |event| (event.created_at, event.id));
+    let mut closed_time: UnixMillis = 0;
+    let mut closed_at: Option<UnixMillis> = None;
+    for event in events
+        .iter()
+        .filter(|event| event.id > after_id && event.at_seq >= seq)
+    {
+        match event.kind {
+            RoomEventKind::Closed => {
+                closed_at.get_or_insert(event.created_at);
+            }
+            RoomEventKind::Reopened => {
+                if let Some(at) = closed_at.take() {
+                    closed_time = closed_time.saturating_add(event.created_at.saturating_sub(at));
+                }
+            }
+            _ => {}
+        }
+    }
+    start.saturating_add(timeout).saturating_add(closed_time)
 }
 
 /// The member that decides: the human of the room, or the member of the

@@ -43,8 +43,12 @@ const MEMBERS_OF_ROOM: &str = concat!(
 /// `pending` deliveries of each member (the index `deliveries_by_recipient`).
 /// A member is in one room, so its deliveries are deliveries of that room. A
 /// test checks the query plan.
+///
+/// A re-flagged delivery (`reflagged = 1`) is not counted: it waits for the
+/// next turn of the moderator and starts no turn by itself (PRD 7.3;
+/// `docs/design-m2.md`, section 5.4).
 const PENDING_COUNTS: &str = "SELECT m.id AS recipient, COUNT(*) AS pending FROM members m \
-     JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 \
+     JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 AND d.reflagged = 0 \
      WHERE m.room_id = ?1 GROUP BY m.id ORDER BY m.id";
 
 impl Store {
@@ -168,7 +172,8 @@ impl Store {
     }
 
     /// The count of `pending` deliveries of each member of the room that has
-    /// one or more, in the order of the member IDs.
+    /// one or more, in the order of the member IDs. A re-flagged delivery is
+    /// not counted: it starts no turn by itself (PRD 7.3).
     ///
     /// # Errors
     ///
@@ -421,8 +426,9 @@ impl Store {
     }
 
     /// The start time of each turn of the member with `started_at >= since`,
-    /// oldest first: the turn rate of PRD 7.5. It reads the index
-    /// `turns_by_member`.
+    /// oldest first: the turn rate of PRD 7.5. A turn that made no progress
+    /// (`counted = 0`, [`super::HubWriter::finish_inputs`]) is left out. It
+    /// reads the index `turns_by_member`.
     ///
     /// # Errors
     ///
@@ -497,8 +503,10 @@ const RECENT_MESSAGES_OF: &str = concat!(
 );
 
 /// The query of [`Store::turn_starts`].
-const TURN_STARTS: &str =
-    "SELECT started_at FROM turns WHERE member_id = ? AND started_at >= ? ORDER BY started_at";
+/// A turn with `counted = 0` made no progress (a rate limit), so the turn
+/// rate leaves it out (`docs/design-m2.md`, section 5.5).
+const TURN_STARTS: &str = "SELECT started_at FROM turns \
+     WHERE member_id = ? AND started_at >= ? AND counted = 1 ORDER BY started_at";
 
 /// [`Store::room_snapshot`] awaits it after the read of the room and before
 /// the other reads. Outside the tests it does nothing.
