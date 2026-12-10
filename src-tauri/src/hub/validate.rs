@@ -1,7 +1,8 @@
-//! The checks of the hub: a `NewRoom`, and a `MessageDraft` against its room
-//! and roster (PRD 7.1, PRD 9, PRD 11.6; `docs/design.md`, section 4.1,
-//! step 1). Pure functions, except the check that the repository directory
-//! exists.
+//! The checks of the hub: a `NewRoom`, a `NewMember` and the room settings,
+//! and a `MessageDraft` against its room and roster (PRD 7.1, PRD 7.5, PRD 9,
+//! PRD 11.6; `docs/design.md`, section 4.1, step 1; `docs/design-m2.md`,
+//! section 10). Pure functions, except the check that the repository
+//! directory exists.
 //!
 //! The hub actor (#64) is the only caller. Agents are not trusted: each text
 //! of a draft can be hostile. A [`CheckedDraft`] exists only as the result of
@@ -12,8 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::model::{
-    ALL_MEMBERS, HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_NAME_LEN, Member, MemberId, MemberKind,
-    MessageDraft, MessageKind, NewRoom, Room, RoomId, RoomState, Seq,
+    ALL_MEMBERS, CatchUpKind, HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_CATCH_UP_COUNT, MAX_NAME_LEN,
+    Member, MemberId, MemberKind, MessageDraft, MessageKind, NewMember, NewRoom, Room, RoomId,
+    RoomSettings, RoomState, SETTINGS_LIMITS, Seq,
 };
 
 use super::HubError;
@@ -126,13 +128,20 @@ impl CheckedDraft {
 /// - The room has at least one agent.
 /// - Each agent name matches `[a-z0-9-]{1,24}`, is unique in the room, and is
 ///   not `all` or `human`. Each agent has a provider.
+/// - The room has at most [`MAX_AGENTS`] agents, and at most one of them is
+///   the moderator (`docs/design-m2.md`, section 10).
+/// - The settings are in their ranges ([`validate_settings`]).
 /// - `repo_path` is an absolute path of a directory that exists. This is the
-///   only check that reads the file system.
+///   only check that reads the file system. That the path is a git
+///   repository, for an agent with a worktree, is a check of the command
+///   (`inspect_repo`) and of the worktree step of the start: the hub runs no
+///   git.
 ///
 /// # Errors
 ///
-/// [`HubError::InvalidRoom`] with a text that tells what to correct. The
-/// first rule that fails gives the error.
+/// [`HubError::InvalidRoom`] with a text that tells what to correct, or
+/// [`HubError::InvalidSettings`] for the settings. The first rule that fails
+/// gives the error.
 pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Result<(), HubError> {
     check_room_name(&spec.name, existing_room_names)?;
     if spec.agents.is_empty() {
@@ -154,7 +163,183 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
             )));
         }
     }
+    if spec.agents.len() > MAX_AGENTS {
+        return Err(invalid_room(format!(
+            "the room has {} agents; the limit is {MAX_AGENTS}",
+            spec.agents.len()
+        )));
+    }
+    let moderators = spec
+        .agents
+        .iter()
+        .filter(|agent| agent.is_moderator)
+        .count();
+    if moderators > 1 {
+        return Err(invalid_room(format!(
+            "{moderators} agents are the moderator; a room has at most one moderator"
+        )));
+    }
+    validate_settings(&spec.settings)?;
     check_repo_path(&spec.repo_path)
+}
+
+/// The most active agents in one room (PRD 1; `docs/design-m2.md`, section
+/// 10 and section 15, decision 12). The cap protects the subscription.
+pub const MAX_AGENTS: usize = 12;
+
+/// Checks each field of the room settings against [`SETTINGS_LIMITS`]
+/// (PRD 7.5; `docs/design-m2.md`, section 3.2).
+///
+/// # Errors
+///
+/// [`HubError::InvalidSettings`] for the first field out of its range. The
+/// text names the field as the UI names it, and its range.
+pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
+    let limits = SETTINGS_LIMITS;
+    let fields = [
+        ("depthCap", settings.depth_cap, limits.depth_cap),
+        (
+            "turnsPerAgentPerHour",
+            settings.turns_per_agent_per_hour,
+            limits.turns_per_agent_per_hour,
+        ),
+        (
+            "concurrentTurns",
+            settings.concurrent_turns,
+            limits.concurrent_turns,
+        ),
+        (
+            "duplicateWindowSecs",
+            settings.duplicate_window_secs,
+            limits.duplicate_window_secs,
+        ),
+        (
+            "routingTimeoutSecs",
+            settings.routing_timeout_secs,
+            limits.routing_timeout_secs,
+        ),
+    ];
+    for (name, value, range) in fields {
+        if !range.contains(value) {
+            return Err(HubError::InvalidSettings(format!(
+                "{name} must be {} to {}; it is {value}",
+                range.min, range.max
+            )));
+        }
+    }
+    if let Some(budget) = settings.turn_budget
+        && !limits.turn_budget.contains(budget)
+    {
+        return Err(HubError::InvalidSettings(format!(
+            "turnBudget must be {} to {}, or off; it is {budget}",
+            limits.turn_budget.min, limits.turn_budget.max
+        )));
+    }
+    Ok(())
+}
+
+/// Checks an agent that the human adds to a room that exists (PRD 4 F2,
+/// PRD 11.6; `docs/design-m2.md`, sections 5.7 and 10).
+///
+/// `roster` holds each member of the room, also the removed ones. The
+/// caller checks the state of the room.
+///
+/// The rules, in this order:
+///
+/// - The agent name follows the rules of [`validate_new_room`], and the
+///   agent has a provider.
+/// - No member of the room has the name, also no removed member
+///   (`docs/design-m2.md`, section 15, decision 11).
+/// - The room has fewer than [`MAX_AGENTS`] active agents.
+/// - The agent is the moderator only when the room has no active moderator
+///   (decision 5: a change of the moderator is M3).
+/// - The agent has a worktree only when the room has a repository path.
+///   That the path is a git repository is a check of the worktree step of
+///   the start (`WorktreeError::NotARepo`): the hub runs no git.
+/// - `LastMessages` has a count of 1 to [`MAX_CATCH_UP_COUNT`].
+///   `ModeratorSummary` needs an active moderator that is not the new agent.
+///
+/// # Errors
+///
+/// [`HubError::InvalidRoom`] with a text that tells what to correct. The
+/// first rule that fails gives the error.
+pub fn validate_new_member(
+    member: &NewMember,
+    room: &Room,
+    roster: &[Member],
+) -> Result<(), HubError> {
+    let agent = &member.agent;
+    check_agent_name(&agent.name)?;
+    if agent.provider.as_str().trim().is_empty() {
+        return Err(invalid_room(format!(
+            "the agent \"{}\" has no provider; select a provider",
+            agent.name
+        )));
+    }
+    if let Some(taken) = roster
+        .iter()
+        .find(|existing| existing.room_id == room.id && existing.name == agent.name)
+    {
+        return Err(invalid_room(if taken.removed_at.is_some() {
+            format!(
+                "a removed agent of this room had the name \"{}\"; use a different name",
+                agent.name
+            )
+        } else {
+            format!(
+                "the room has a member with the name \"{}\"; use a different name",
+                agent.name
+            )
+        }));
+    }
+    let active: Vec<&Member> = roster
+        .iter()
+        .filter(|existing| {
+            existing.room_id == room.id
+                && existing.kind == MemberKind::Agent
+                && existing.removed_at.is_none()
+        })
+        .collect();
+    if active.len() >= MAX_AGENTS {
+        return Err(invalid_room(format!(
+            "the room has {} agents; the limit is {MAX_AGENTS}. Remove an agent first",
+            active.len()
+        )));
+    }
+    let moderator = active.iter().find(|existing| existing.is_moderator);
+    if agent.is_moderator
+        && let Some(moderator) = moderator
+    {
+        return Err(invalid_room(format!(
+            "the room has the moderator \"{}\"; a room has at most one moderator",
+            moderator.name
+        )));
+    }
+    if agent.worktree && room.repo_path.as_deref().is_none_or(str::is_empty) {
+        return Err(invalid_room(
+            "the room has no repository; turn off the worktree of the agent",
+        ));
+    }
+    match member.catch_up.kind {
+        CatchUpKind::None => {}
+        CatchUpKind::LastMessages => {
+            let count = member.catch_up.count;
+            if !(1..=MAX_CATCH_UP_COUNT).contains(&count) {
+                return Err(invalid_room(format!(
+                    "the catch-up has {count} messages; use 1 to {MAX_CATCH_UP_COUNT}"
+                )));
+            }
+        }
+        CatchUpKind::ModeratorSummary => {
+            if agent.is_moderator || moderator.is_none() {
+                return Err(invalid_room(
+                    "a moderator summary needs a moderator in the room other than the new agent; \
+                     select another catch-up",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks a draft from `sender` against its room and the roster of the room
@@ -2671,5 +2856,283 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod m2_tests {
+    //! The M2 checks: the settings, the additions of `validate_new_room`,
+    //! and `validate_new_member` (`docs/design-m2.md`, sections 5.7 and 10).
+
+    use std::path::Path;
+
+    use super::fixtures::*;
+    use super::*;
+    use crate::model::{CatchUp, NewAgent, ProviderId};
+
+    fn new_agent(name: &str) -> NewAgent {
+        NewAgent {
+            name: name.into(),
+            role: "implementer".into(),
+            provider: ProviderId::from("test-provider"),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            is_moderator: false,
+            worktree: false,
+        }
+    }
+
+    fn spec(dir: &Path, names: &[&str]) -> NewRoom {
+        NewRoom {
+            name: "billing".into(),
+            brief: String::new(),
+            repo_path: dir.to_string_lossy().into_owned(),
+            agents: names.iter().map(|name| new_agent(name)).collect(),
+            base_branch: None,
+            settings: RoomSettings::default(),
+        }
+    }
+
+    fn joiner(name: &str, catch_up: CatchUp) -> NewMember {
+        NewMember {
+            agent: new_agent(name),
+            catch_up,
+        }
+    }
+
+    fn none() -> CatchUp {
+        CatchUp {
+            kind: CatchUpKind::None,
+            count: 0,
+        }
+    }
+
+    fn member_err(member: &NewMember, room: &Room, roster: &[Member]) -> String {
+        let error = validate_new_member(member, room, roster).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        error.to_string()
+    }
+
+    #[test]
+    fn each_settings_field_is_checked_at_both_ends_of_its_range() {
+        validate_settings(&RoomSettings::default()).unwrap();
+        let l = SETTINGS_LIMITS;
+        type Set = fn(&mut RoomSettings, u32);
+        let fields: [(&str, crate::model::SettingRange, Set); 6] = [
+            ("depthCap", l.depth_cap, |s, v| s.depth_cap = v),
+            (
+                "turnsPerAgentPerHour",
+                l.turns_per_agent_per_hour,
+                |s, v| {
+                    s.turns_per_agent_per_hour = v;
+                },
+            ),
+            ("concurrentTurns", l.concurrent_turns, |s, v| {
+                s.concurrent_turns = v;
+            }),
+            ("duplicateWindowSecs", l.duplicate_window_secs, |s, v| {
+                s.duplicate_window_secs = v;
+            }),
+            ("routingTimeoutSecs", l.routing_timeout_secs, |s, v| {
+                s.routing_timeout_secs = v;
+            }),
+            ("turnBudget", l.turn_budget, |s, v| s.turn_budget = Some(v)),
+        ];
+        for (name, range, set) in fields {
+            for good in [range.min, range.max] {
+                let mut settings = RoomSettings::default();
+                set(&mut settings, good);
+                validate_settings(&settings).unwrap();
+            }
+            let mut bad = vec![range.max + 1];
+            if range.min > 0 {
+                bad.push(range.min - 1);
+            }
+            for value in bad {
+                let mut settings = RoomSettings::default();
+                set(&mut settings, value);
+                let error = validate_settings(&settings).unwrap_err();
+                assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+                let text = error.to_string();
+                assert!(
+                    text.starts_with(&format!("{name} must be {} to {}", range.min, range.max)),
+                    "{text}"
+                );
+                assert!(text.ends_with(&format!("it is {value}")), "{text}");
+            }
+        }
+        // No budget is always permitted.
+        validate_settings(&RoomSettings {
+            turn_budget: None,
+            ..RoomSettings::default()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_room_has_at_most_12_agents_and_one_moderator() {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (1..=13).map(|n| format!("a{n}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        validate_new_room(&spec(dir.path(), &refs[..MAX_AGENTS]), &[]).unwrap();
+        let error = validate_new_room(&spec(dir.path(), &refs), &[]).unwrap_err();
+        assert_eq!(error.to_string(), "the room has 13 agents; the limit is 12");
+
+        let mut two = spec(dir.path(), &["lead", "impl", "review"]);
+        two.agents[0].is_moderator = true;
+        validate_new_room(&two, &[]).unwrap();
+        two.agents[2].is_moderator = true;
+        let error = validate_new_room(&two, &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "2 agents are the moderator; a room has at most one moderator"
+        );
+    }
+
+    #[test]
+    fn a_new_room_with_a_setting_out_of_range_gives_invalid_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(dir.path(), &["impl"]);
+        s.settings.depth_cap = 0;
+        let error = validate_new_room(&s, &[]).unwrap_err();
+        assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_valid_new_member_passes() {
+        let mut roster = roster();
+        roster[0].is_moderator = true;
+        for catch_up in [
+            none(),
+            CatchUp {
+                kind: CatchUpKind::LastMessages,
+                count: 1,
+            },
+            CatchUp {
+                kind: CatchUpKind::LastMessages,
+                count: MAX_CATCH_UP_COUNT,
+            },
+            CatchUp {
+                kind: CatchUpKind::ModeratorSummary,
+                count: 0,
+            },
+        ] {
+            validate_new_member(&joiner("docs", catch_up), &room(3), &roster).unwrap();
+        }
+        let mut with_tree = joiner("docs", none());
+        with_tree.agent.worktree = true;
+        validate_new_member(&with_tree, &room(3), &roster).unwrap();
+    }
+
+    #[test]
+    fn a_new_member_has_a_valid_name_and_a_provider() {
+        let roster = roster();
+        for name in ["", "Docs", "all", "human", &"x".repeat(25)] {
+            member_err(&joiner(name, none()), &room(0), &roster);
+        }
+        let mut no_provider = joiner("docs", none());
+        no_provider.agent.provider = ProviderId::from(" ");
+        assert_eq!(
+            member_err(&no_provider, &room(0), &roster),
+            "the agent \"docs\" has no provider; select a provider"
+        );
+    }
+
+    #[test]
+    fn the_name_of_a_member_or_of_a_removed_member_is_refused() {
+        let mut roster = roster();
+        assert_eq!(
+            member_err(&joiner("impl", none()), &room(0), &roster),
+            "the room has a member with the name \"impl\"; use a different name"
+        );
+        roster[0].removed_at = Some(5);
+        assert_eq!(
+            member_err(&joiner("impl", none()), &room(0), &roster),
+            "a removed agent of this room had the name \"impl\"; use a different name"
+        );
+    }
+
+    #[test]
+    fn the_13th_active_agent_is_refused_and_a_removed_agent_does_not_count() {
+        let mut roster: Vec<Member> = (1..=MAX_AGENTS).map(|n| agent(&format!("a{n}"))).collect();
+        roster.push(human());
+        assert_eq!(
+            member_err(&joiner("docs", none()), &room(0), &roster),
+            "the room has 12 agents; the limit is 12. Remove an agent first"
+        );
+        roster[0].removed_at = Some(1);
+        validate_new_member(&joiner("docs", none()), &room(0), &roster).unwrap();
+    }
+
+    #[test]
+    fn a_second_moderator_is_refused_and_a_removed_moderator_does_not_count() {
+        let mut roster = roster();
+        roster[1].is_moderator = true;
+        let mut lead = joiner("lead", none());
+        lead.agent.is_moderator = true;
+        assert_eq!(
+            member_err(&lead, &room(0), &roster),
+            "the room has the moderator \"reviewer\"; a room has at most one moderator"
+        );
+        roster[1].removed_at = Some(1);
+        validate_new_member(&lead, &room(0), &roster).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_needs_a_repository_path() {
+        let mut r = room(0);
+        r.repo_path = None;
+        let mut with_tree = joiner("docs", none());
+        with_tree.agent.worktree = true;
+        assert_eq!(
+            member_err(&with_tree, &r, &roster()),
+            "the room has no repository; turn off the worktree of the agent"
+        );
+        validate_new_member(&joiner("docs", none()), &r, &roster()).unwrap();
+    }
+
+    #[test]
+    fn the_catch_up_count_is_1_to_50() {
+        for count in [0, MAX_CATCH_UP_COUNT + 1] {
+            let member = joiner(
+                "docs",
+                CatchUp {
+                    kind: CatchUpKind::LastMessages,
+                    count,
+                },
+            );
+            assert_eq!(
+                member_err(&member, &room(0), &roster()),
+                format!("the catch-up has {count} messages; use 1 to 50")
+            );
+        }
+    }
+
+    #[test]
+    fn a_moderator_summary_needs_a_moderator_that_is_not_the_new_agent() {
+        let summary = CatchUp {
+            kind: CatchUpKind::ModeratorSummary,
+            count: 0,
+        };
+        let text = "a moderator summary needs a moderator in the room other than the new agent; \
+                    select another catch-up";
+        // No moderator.
+        let mut roster = roster();
+        assert_eq!(
+            member_err(&joiner("docs", summary), &room(0), &roster),
+            text
+        );
+        // The new agent is the moderator.
+        let mut lead = joiner("lead", summary);
+        lead.agent.is_moderator = true;
+        assert_eq!(member_err(&lead, &room(0), &roster), text);
+        // A removed moderator is no moderator.
+        roster[0].is_moderator = true;
+        roster[0].removed_at = Some(1);
+        assert_eq!(
+            member_err(&joiner("docs", summary), &room(0), &roster),
+            text
+        );
     }
 }

@@ -1116,6 +1116,16 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - `recent_messages_of` sorts by `created_at`, then by `seq`, both newest first. Two messages in one millisecond thus have a fixed order, and a test checks it.
 - `save_template` trims the name in the command and refuses an empty name (`invalid`). The store compares the names with the full case folded (`to_uppercase().to_lowercase()`, so `ß` equals `SS`).
 
+**Adjustments of the lifecycle issue (#218).** The lifecycle found these gaps and closed them in `hub/lifecycle.rs` and `hub/validate.rs`:
+
+- **The main commit.** Each lifecycle command has one main commit (`set_room_state`, `update_room`, `add_member`, `remove_member`, `set_read_seq`). The writes after it (the room event, the status `starting` at a reopen, the summary request) are separate writes. Their failure is logged, and the command answers with the committed change, as `pause_for_budget` does.
+- **Close** clears an open close proposal before the state write: `set_room_state` does not clear it. A failure of the state write then leaves a running room with no proposal. Close also drops the deadlines and the slot waiters of the room in memory. Reopen calls `rearm_room` for the deadlines.
+- **`UpdateRoom`.** A part that is equal to the current value is no change: no write, no room event. Only new settings wake the agents (section 5.6). A brief change wakes nobody: it starts no turn (section 7.1).
+- **Remove.** Only an agent can be removed (`InvalidArguments` for the human). A removed member gives `MemberNotFound`. Remove is permitted in each room state. The `failedFor` of each failed delivery is read after the commit, because only the store knows which deliveries were `pending`.
+- **`validate_new_member`** gives `InvalidRoom` with the text to correct, as `validate_new_room` does. It does not check that the repository is a git repository: the hub runs no git. The worktree step of the start gives `NotARepo` (section 6.4).
+- **`validate_settings`** gives `InvalidSettings` with the field in camelCase, as the UI names it: `depthCap must be 1 to 100; it is 0`. `validate_new_room` also calls it.
+- **Open for #219.** `FinishInputs` computes the earlier failures of `failedFor` only for a counted `Retry`. A `Retry` with no count of a removed member (the stop) thus emits `failedFor` with that member only, and drops the earlier failures of other recipients of the same message. The fix is one condition in `actor.rs`: also read them when the member is removed.
+
 ## 14. PRD changes proposed
 
 The owner accepted these changes on 2026-12-09 (section 15). The contracts issue (wave 0) makes them in the PRD.
