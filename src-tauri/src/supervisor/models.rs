@@ -315,6 +315,7 @@ mod tests {
                 ..provider.descriptor().clone()
             },
             fail: std::sync::atomic::AtomicBool::new(false),
+            shutdown_called: Arc::new(tokio::sync::Notify::new()),
         });
         let events: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
         let providers = ProviderService::start_with(
@@ -381,6 +382,9 @@ mod tests {
     struct StandInFactory {
         descriptor: ProviderDescriptor,
         fail: std::sync::atomic::AtomicBool,
+        /// Gets a permit when a driver of the factory starts its `shutdown`.
+        /// The task then has the result of `list_models`.
+        shutdown_called: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
@@ -409,6 +413,7 @@ mod tests {
             Ok(Box::new(StandInDriver {
                 _child: child,
                 fail: self.fail.load(std::sync::atomic::Ordering::SeqCst),
+                shutdown_called: Arc::clone(&self.shutdown_called),
             }))
         }
     }
@@ -417,6 +422,7 @@ mod tests {
         /// The drop of the driver drops it, and that stops the child.
         _child: ManagedChild,
         fail: bool,
+        shutdown_called: Arc<tokio::sync::Notify>,
     }
 
     fn not_used() -> DriverError {
@@ -466,6 +472,7 @@ mod tests {
         }
         /// Never returns: only the drop stops the child.
         async fn shutdown(&mut self) -> DriverResult<()> {
+            self.shutdown_called.notify_one();
             std::future::pending().await
         }
     }
@@ -602,10 +609,18 @@ mod tests {
         let (task, answer) = request(&mut lists, &setup, STAND_IN, false);
         let done = task.unwrap();
         // Its `shutdown` never returns: the limit ends it, and the drop of
-        // the driver stops the child.
+        // the driver stops the child. Move the clock only when `shutdown`
+        // started (issue #249). Before that, the limit and the error of
+        // `list_models` can be ready at the same poll, and `select!` then
+        // picks one of them at random: the answer is the timeout text.
         let run = tokio::spawn(done);
         wait_for_children(&setup, 1).await;
-        setup.clock.wait_for_sleep(|_| true).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            setup.stand_in.shutdown_called.notified(),
+        )
+        .await
+        .expect("the task calls shutdown after the failed list");
         setup.clock.advance(setup.ctx.limits.start);
         lists.on_task_end(run.await.unwrap());
         assert_eq!(
