@@ -724,19 +724,19 @@ async fn an_undecided_message_goes_to_the_human_after_the_timeout() {
     );
     // At the timeout the message waits for the human.
     h.clock.advance(1_000);
+    // The hub runs the deadline in its own task. The state and the room
+    // event are two writes, so the test waits for both.
+    let escalated = RoomEventKind::RoutingEscalated { seq };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while h.message(seq).await.routing_state != RoutingState::NeedsHuman {
+    while h.message(seq).await.routing_state != RoutingState::NeedsHuman
+        || !h.room_events().await.contains(&escalated)
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the timeout fires after the manual clock moves"
         );
         tokio::task::yield_now().await;
     }
-    assert!(
-        h.room_events()
-            .await
-            .contains(&RoomEventKind::RoutingEscalated { seq })
-    );
 }
 
 // ---------------------------------------------------------------------------
