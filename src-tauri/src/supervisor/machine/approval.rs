@@ -110,6 +110,18 @@ impl ApprovalPart {
         }
     }
 
+    /// The permission IDs of the open requests, for the property tests.
+    #[cfg(test)]
+    pub(super) fn open_ids(&self) -> Vec<PermissionId> {
+        self.open.iter().map(|request| request.id.clone()).collect()
+    }
+
+    /// No request of a turn is known, for the property tests.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.answered.is_empty() && self.resume_state.is_none()
+    }
+
     /// A request of the running turn has this permission ID.
     fn knows(&self, id: &PermissionId) -> bool {
         self.open
@@ -180,20 +192,15 @@ impl Machine {
         }
         if self.stop_asked() {
             // Decision 13: the human stopped this turn. A new request of the
-            // turn gets the same answer as the requests at the stop.
+            // turn gets the same answer as the requests at the stop. Its row
+            // says `app`: the human did not see this request (section 10.2).
             Self::log(out, "a permission request after Stop turn is denied");
             out.push(Effect::AnswerPermission {
                 id,
                 decision: Decision::DenyAndStop,
                 record: None,
             });
-            self.permission_log(
-                &entry,
-                None,
-                ApprovalState::Denied,
-                PermissionBy::Human,
-                out,
-            );
+            self.permission_log(&entry, None, ApprovalState::Denied, PermissionBy::App, out);
             self.approval.answered.push(entry);
             return;
         }
@@ -337,20 +344,10 @@ impl Machine {
                 (Decision::Deny { reason }, ApprovalState::Denied, false)
             }
         };
-        if remember
-            && !self
-                .approval
-                .rules
-                .iter()
-                .any(|rule| rule.match_key == request.key)
-        {
-            // Section 7.2: the rule applies at once.
-            self.approval.rules.push(ApprovalRule {
-                id: approval.clone(),
-                tool: request.tool.clone(),
-                match_key: request.key.clone(),
-            });
-        }
+        // Section 7.2: an "Always allow" rule goes into the machine only when
+        // the store has written it. The actor then reads the rules again
+        // (`Input::RulesChanged`), so a rule with no row never allows a
+        // request (review round 1 of PR #297, P2-1).
         out.push(Effect::AnswerPermission {
             id: request.id.clone(),
             decision,
@@ -535,6 +532,12 @@ impl Machine {
             } => {
                 // The store did not write the answer, so the driver got
                 // none. The request opens again for the human (section 10.2).
+                // A rule of the answer has no row, also when the request
+                // ended meanwhile: it must not stay (review round 1 of PR
+                // #297, P2-1).
+                if remember {
+                    self.approval.rules.retain(|rule| rule.id != approval);
+                }
                 let Some(index) = self
                     .approval
                     .answered
@@ -545,9 +548,6 @@ impl Machine {
                     return;
                 };
                 let request = self.approval.answered.remove(index);
-                if remember {
-                    self.approval.rules.retain(|rule| rule.id != approval);
-                }
                 Self::log(
                     out,
                     format!(
@@ -944,7 +944,14 @@ mod tests {
                 record: Some((ApprovalId::from("a1"), ApprovalState::Allowed, true)),
             }
         );
+        // The rule applies only when its row is written: the actor then
+        // reads the rules again.
         let effects = main(step(&mut m, request("p2", "ls")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+        step(&mut m, opened("p2", "a2"));
+        step(&mut m, answer("a2", ApprovalAnswer::AllowOnce));
+        step(&mut m, Input::RulesChanged(vec![rule("a1", "ls")]));
+        let effects = main(step(&mut m, request("p4", "ls")));
         assert_eq!(
             effects[1],
             log(Some("a1"), ApprovalState::Allowed, PermissionBy::Rule)
@@ -1128,6 +1135,57 @@ mod tests {
         assert!(
             matches!(effects[0], Effect::AnswerPermission { .. }),
             "{effects:?}"
+        );
+    }
+
+    /// Review round 1 of PR #297, P2-1: the failed record of an Always allow
+    /// answer arrives after the request closed. No rule allows the next
+    /// request with the same key.
+    #[test]
+    fn a_failed_rule_record_after_the_close_leaves_no_rule() {
+        let mut m = running(Vec::new());
+        step(&mut m, request("p1", "ls"));
+        step(&mut m, opened("p1", "a1"));
+        let failed = step(&mut m, answer("a1", ApprovalAnswer::AlwaysAllow))
+            .into_iter()
+            .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
+            .unwrap();
+        step(&mut m, closed("p1"));
+        step(&mut m, Input::EffectFailed(failed));
+        let effects = main(step(&mut m, request("p2", "ls")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+        // Also when a rule of the store came first.
+        let mut m = running(Vec::new());
+        step(&mut m, request("p1", "ls"));
+        step(&mut m, opened("p1", "a1"));
+        let failed = step(&mut m, answer("a1", ApprovalAnswer::AlwaysAllow))
+            .into_iter()
+            .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
+            .unwrap();
+        step(&mut m, Input::RulesChanged(vec![rule("a1", "ls")]));
+        step(&mut m, closed("p1"));
+        step(&mut m, Input::EffectFailed(failed));
+        let effects = main(step(&mut m, request("p2", "ls")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+    }
+
+    /// The request after Stop turn: the human did not see it, so its row
+    /// says `app` (section 10.2).
+    #[test]
+    fn a_request_after_stop_turn_is_denied_by_the_app() {
+        let mut m = running(Vec::new());
+        step(&mut m, Input::StopTurn);
+        let effects = main(step(&mut m, request("p1", "ls")));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::AnswerPermission {
+                    id: PermissionId::from("p1"),
+                    decision: Decision::DenyAndStop,
+                    record: None,
+                },
+                log(None, ApprovalState::Denied, PermissionBy::App),
+            ]
         );
     }
 

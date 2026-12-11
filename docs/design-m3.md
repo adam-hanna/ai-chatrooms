@@ -648,7 +648,7 @@ The actor reads `Store::start_facts` at its start and gives it to `Machine::with
 ### 7.2 "Always allow" rules
 
 - A rule is an `approvals` row with `remember = 1`, `state = allowed`, `revoked_at` `NULL` (PRD 10). Its `match_key` is the `key` of its request.
-- The actor reads the rules of its member at its start (`Store::approval_rules`) and gives them to the machine. A new rule of an answer goes into the machine at once. `RulesChanged` (a revoke) reads them again.
+- The actor reads the rules of its member at its start (`Store::approval_rules`) and gives them to the machine. A new rule of an answer goes into the machine when the store has written its row: the actor then reads the rules again and gives `RulesChanged`, as for a revoke. A rule whose record failed thus never allows a request (#278).
 - A request matches a rule when the `key` is equal (decision 5). The machine then answers `Allow` with no row in the tray, and writes one `Permission` transcript event that names the rule.
 - A rule belongs to one member. It lives as long as the member, over each restart, resume and handoff. The user removes it in the Edit dialog (section 13.5).
 
@@ -810,7 +810,9 @@ For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFr
 | other | `StopTurn` | as before | the reply gets `NotRunning` |
 
 - **Why the deny first (decision 13).** An interrupt while the CLI waits for the answer was not tested when this was decided (C4; the second run of C7 later showed that Codex takes it). If the CLI does not take it, the turn never ends, and the tray has no row left to answer. The deny-and-stop answer of each CLI (Claude `interrupt: true`, Codex `cancel`) ends the wait and the turn in one step. The interrupt after the answers covers a CLI that ignores the stop member of the answer. A row that the store could not record keeps its request open, and the human can answer it again.
-- **The deliveries of a stopped turn go to `done`.** The agent got them (they are in its session), and the human stopped the work on purpose. With `Retry` the member would claim the same messages at once and do the same work again (PRD F4: "the user stops the turn and then posts"). Section 16, item 9.
+- **A request after Stop turn.** While the stop is asked, a new request of the turn gets `DenyAndStop` at once, with no tray row. Its `permission` row has `by: app`: the human did not see this request (#278).
+- **The end of the stop.** Each end of the turn ends the stop and closes its requests, also the ends of issue #195 (a turn of the CLI that ended while the `prompt` call was pending, and `TurnRunning` from `prompt`).
+- **The deliveries of a stopped turn go to `done`.** The agent got them (they are in its session), and the human stopped the work on purpose. With `Retry` the member would claim the same messages at once and do the same work again (PRD F4: "the user stops the turn and then posts"). Section 16, item 9. This also holds for a stopped turn that ends `Failed`: its deliveries go to `done` with no attempt (#278).
 - A turn of the CLI (#195) can be stopped too. It has no inputs.
 - A compaction step and the handoff request turn are not stoppable in M3 (`NotRunning`): an interrupt of a Codex compaction turn is not tested (#10, "Not tested").
 

@@ -395,4 +395,112 @@ mod tests {
         assert_eq!(m.state(), MemberState::Idle);
         assert!(!m.stop_asked());
     }
+
+    /// Section 10.2 (review round 1 of PR #297): after Stop turn, a turn
+    /// that ends `Failed` finishes its delivery as done, with no attempt.
+    #[test]
+    fn a_stopped_turn_that_fails_finishes_its_delivery_as_done() {
+        let mut m = running(true);
+        step(&mut m, Input::StopTurn);
+        let effects = main(step(
+            &mut m,
+            Input::Driver(DriverEvent::TurnCompleted {
+                turn_id: TurnId::from("t1"),
+                stop: StopReason::Failed,
+                inputs: vec![InputId::from("in-1")],
+            }),
+        ));
+        assert!(effects.contains(&Effect::EndTurn {
+            turn: TurnId::from("t1"),
+            stop: StopReason::Failed,
+        }));
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![InputId::from("in-1")],
+                turn: Some(TurnId::from("t1")),
+                outcome: InputOutcome::Done,
+            }),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+        // With no stop, a failed turn counts an attempt (M1).
+        let mut m = running(true);
+        let effects = main(step(
+            &mut m,
+            Input::Driver(DriverEvent::TurnCompleted {
+                turn_id: TurnId::from("t1"),
+                stop: StopReason::Failed,
+                inputs: vec![InputId::from("in-1")],
+            }),
+        ));
+        assert!(effects.contains(&Effect::FinishInputs {
+            inputs: vec![InputId::from("in-1")],
+            turn: Some(TurnId::from("t1")),
+            outcome: InputOutcome::Retry {
+                count_attempt: true
+            },
+        }));
+    }
+
+    /// Review round 1 of PR #297, P1-1: a turn that the CLI started while
+    /// the prompt waited (issue #195) ends, then the prompt returns
+    /// `TurnRunning`. The stop and the requests of that turn end with it.
+    #[test]
+    fn the_turn_paths_of_issue_195_end_the_stop_and_the_requests() {
+        for stop_first in [true, false] {
+            let mut m = idle(true);
+            step(&mut m, Input::Claimed(InputId::from("in-1"), Some(batch())));
+            if stop_first {
+                step(&mut m, Input::StopTurn);
+            }
+            step(
+                &mut m,
+                Input::Driver(DriverEvent::TurnStarted {
+                    turn_id: TurnId::from("c1"),
+                }),
+            );
+            if !stop_first {
+                step(&mut m, request("p1"));
+                assert_eq!(m.state(), MemberState::NeedsApproval);
+                step(&mut m, Input::StopTurn);
+            }
+            let effects = main(step(
+                &mut m,
+                Input::Driver(DriverEvent::TurnCompleted {
+                    turn_id: TurnId::from("c1"),
+                    stop: StopReason::Completed,
+                    inputs: Vec::new(),
+                }),
+            ));
+            // The tentative turn ended: its stop and its requests end.
+            assert!(!m.stop_asked());
+            if !stop_first {
+                assert_eq!(effects[0], Effect::CloseApprovals(None), "{effects:?}");
+            }
+            assert_eq!(m.state(), MemberState::Running);
+            step(
+                &mut m,
+                Input::Prompted(
+                    InputId::from("in-1"),
+                    Err(crate::drivers::DriverError::TurnRunning),
+                ),
+            );
+            assert_eq!(m.state(), MemberState::Idle);
+            assert!(!m.stop_asked());
+            // The next turn gets no stop of the human.
+            step(&mut m, Input::Claimed(InputId::from("in-2"), Some(batch())));
+            step(
+                &mut m,
+                Input::Prompted(InputId::from("in-2"), Ok(TurnId::from("t2"))),
+            );
+            step(
+                &mut m,
+                Input::Driver(DriverEvent::TurnStarted {
+                    turn_id: TurnId::from("t2"),
+                }),
+            );
+            let effects = main(step(&mut m, request("p2")));
+            assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+        }
+    }
 }

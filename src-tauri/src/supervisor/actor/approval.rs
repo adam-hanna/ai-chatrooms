@@ -159,6 +159,13 @@ pub(super) async fn answer(
             Ok(row) => {
                 actor.effect_ok("AnswerPermission");
                 emit(actor, &row);
+                if *remember {
+                    // Section 7.2: the new rule goes into the machine now
+                    // that its row exists. A failed or refused record gives
+                    // no rule (review round 1 of PR #297, P2-1).
+                    let rules = rules(&actor.ctx.store, &actor.member.id).await;
+                    actor.ready.push_back(Input::RulesChanged(rules));
+                }
             }
             Err(StoreError::Conflict(_)) => {
                 // Section 7.3: the request ended before the answer.
