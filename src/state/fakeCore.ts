@@ -5,9 +5,15 @@
 // The commands of `AUTO_ANSWERS` answer at once with a default value, so that
 // the M1 tests need no change for the M2 reads (`read_room_events`,
 // `mark_room_read`, `list_templates`). A test that controls one of them calls
-// `manual(name)` first.
+// `manual(name)` first. The M3 reads of the start (`list_approvals`,
+// `get_agent_defaults`) also answer at once.
 
+import type { AgentDefaults } from "../bindings/AgentDefaults";
+import type { AgentSettings } from "../bindings/AgentSettings";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
+import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
+import type { ApprovalView } from "../bindings/ApprovalView";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -24,13 +30,24 @@ import type { RoomPatch } from "../bindings/RoomPatch";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
+import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import type { CoreEvent } from "../core/events";
 import type { CoreApi } from "./controller";
 import { type Deferred, deferred } from "./testing";
 
 export const INFO: AppInfo = { name: "Test App", version: "1.2.3", schemaVersion: 2 };
+
+/** The defaults for new agents that `get_agent_defaults` gives until a test calls `manual`. */
+export const AGENT_DEFAULTS: AgentDefaults = {
+  permissionPreset: "edit_worktree",
+  workerPolicy: "compact",
+  moderatorPolicy: "restart",
+  compactThreshold: 75,
+  worktree: true,
+};
 
 type Calls = {
   appInfo: [];
@@ -64,6 +81,20 @@ type Calls = {
   worktreeStatus: [memberId: string];
   deleteWorktree: [memberId: string, force: boolean];
   listModels: [provider: string, refresh: boolean];
+  listApprovals: [];
+  answerApproval: [approvalId: string, answer: ApprovalAnswer];
+  listApprovalRules: [memberId: string];
+  revokeApprovalRule: [ruleId: string];
+  compactMember: [memberId: string, keep: string | null];
+  restartMember: [memberId: string];
+  stopTurn: [memberId: string];
+  startFresh: [memberId: string];
+  editMember: [memberId: string, settings: AgentSettings];
+  listSessions: [roomId: string, provider: string];
+  describeSession: [provider: string, sessionId: string];
+  readTranscript: [memberId: string, beforeTurnId: string | null, limit: number | null];
+  getAgentDefaults: [];
+  setAgentDefaults: [defaults: AgentDefaults];
 };
 
 type Results = {
@@ -93,6 +124,20 @@ type Results = {
   worktreeStatus: WorktreeStatus;
   deleteWorktree: undefined;
   listModels: ModelOption[];
+  listApprovals: ApprovalView[];
+  answerApproval: undefined;
+  listApprovalRules: ApprovalRuleView[];
+  revokeApprovalRule: undefined;
+  compactMember: undefined;
+  restartMember: undefined;
+  stopTurn: undefined;
+  startFresh: undefined;
+  editMember: MemberView;
+  listSessions: SessionOption[];
+  describeSession: SessionOption;
+  readTranscript: TranscriptTurn[];
+  getAgentDefaults: AgentDefaults;
+  setAgentDefaults: AgentDefaults;
 };
 
 export type CommandName = keyof Calls;
@@ -102,6 +147,8 @@ const AUTO_ANSWERS: { [Name in CommandName]?: () => Results[Name] } = {
   readRoomEvents: () => [],
   markRoomRead: () => undefined,
   listTemplates: () => [],
+  listApprovals: () => [],
+  getAgentDefaults: () => AGENT_DEFAULTS,
 };
 
 type Pending<Name extends CommandName> = { args: Calls[Name]; reply: Deferred<Results[Name]> };
@@ -142,6 +189,20 @@ export class FakeCore {
     worktreeStatus: [],
     deleteWorktree: [],
     listModels: [],
+    listApprovals: [],
+    answerApproval: [],
+    listApprovalRules: [],
+    revokeApprovalRule: [],
+    compactMember: [],
+    restartMember: [],
+    stopTurn: [],
+    startFresh: [],
+    editMember: [],
+    listSessions: [],
+    describeSession: [],
+    readTranscript: [],
+    getAgentDefaults: [],
+    setAgentDefaults: [],
   };
   /** The commands that answer at once. */
   private readonly auto = new Set<CommandName>(Object.keys(AUTO_ANSWERS) as CommandName[]);
@@ -181,6 +242,21 @@ export class FakeCore {
     worktreeStatus: (memberId) => this.call("worktreeStatus", memberId),
     deleteWorktree: (memberId, force) => this.call("deleteWorktree", memberId, force),
     listModels: (provider, refresh) => this.call("listModels", provider, refresh),
+    listApprovals: () => this.call("listApprovals"),
+    answerApproval: (approvalId, answer) => this.call("answerApproval", approvalId, answer),
+    listApprovalRules: (memberId) => this.call("listApprovalRules", memberId),
+    revokeApprovalRule: (ruleId) => this.call("revokeApprovalRule", ruleId),
+    compactMember: (memberId, keep) => this.call("compactMember", memberId, keep),
+    restartMember: (memberId) => this.call("restartMember", memberId),
+    stopTurn: (memberId) => this.call("stopTurn", memberId),
+    startFresh: (memberId) => this.call("startFresh", memberId),
+    editMember: (memberId, settings) => this.call("editMember", memberId, settings),
+    listSessions: (roomId, provider) => this.call("listSessions", roomId, provider),
+    describeSession: (provider, sessionId) => this.call("describeSession", provider, sessionId),
+    readTranscript: (memberId, beforeTurnId, limit) =>
+      this.call("readTranscript", memberId, beforeTurnId, limit),
+    getAgentDefaults: () => this.call("getAgentDefaults"),
+    setAgentDefaults: (defaults) => this.call("setAgentDefaults", defaults),
   };
 
   /** The command waits for the test from now on, as each other command does. */

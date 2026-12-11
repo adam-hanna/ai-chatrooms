@@ -1,0 +1,377 @@
+// The approvals tray (PRD 11.7; docs/design-m3.md, sections 7 and 13.4).
+
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { ApprovalAnswer } from "../../bindings/ApprovalAnswer";
+import type { ApprovalView } from "../../bindings/ApprovalView";
+import { CoreError } from "../../core/errors";
+import { approval, deferred, member, ROOM_ID, summary } from "../../state/testing";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { ApprovalsTray, type ApprovalsTrayProps } from "./ApprovalsTray";
+
+failOnConsoleErrors();
+
+afterEach(() => {
+  cleanup();
+});
+
+const ROOMS = { [ROOM_ID]: summary() };
+const MEMBERS = { impl: member("impl"), rev: member("rev") };
+
+function setup(
+  approvals: ApprovalView[],
+  onAnswer = vi.fn((_id: string, _answer: ApprovalAnswer) => Promise.resolve()),
+) {
+  const props = (list: ApprovalView[]): ApprovalsTrayProps => ({
+    approvals: list,
+    rooms: ROOMS,
+    members: (id) => MEMBERS[id as keyof typeof MEMBERS] ?? null,
+    onAnswer,
+  });
+  const view = render(<ApprovalsTray {...props(approvals)} />);
+  return {
+    onAnswer,
+    update: (list: ApprovalView[]) => view.rerender(<ApprovalsTray {...props(list)} />),
+  };
+}
+
+function openTray(): HTMLElement {
+  fireEvent.click(screen.getByRole("button", { name: /^Approvals/ }));
+  return screen.getByRole("region", { name: "Approvals" });
+}
+
+/** The request whose command is `echo <id>` (the input of `approval(id)`). */
+function item(id: string): HTMLElement {
+  const found = screen
+    .getAllByRole("article")
+    .find((article) => article.textContent?.includes(`echo ${id}`));
+  if (found === undefined) {
+    throw new Error(`no request ${id}`);
+  }
+  return found;
+}
+
+describe("the button and the fields", () => {
+  test("the button shows the count, and the tray opens with the focus on the first request", () => {
+    setup([approval("a"), approval("b", { createdAt: 101 })]);
+    const button = screen.getByRole("button", { name: /^Approvals/ });
+    expect(button.textContent).toBe("Approvals 2");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    openTray();
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(item("a"));
+  });
+
+  test("with no request the tray says so", () => {
+    setup([]);
+    const tray = openTray();
+    expect(tray.textContent).toContain("No request waits for an answer.");
+  });
+
+  test("each field: room, agent, tool, command, working directory, and the note as a warning", () => {
+    setup([
+      approval("a", {
+        tool: "commandExecution",
+        input: JSON.stringify({ command: "touch x", cwd: "/work/repo", reason: "needed" }),
+        cwd: "/Users/someone/work",
+        note: "After Allow, this command runs with no sandbox.",
+      }),
+    ]);
+    openTray();
+    const request = screen.getByRole("article");
+    const title = within(request).getByRole("heading");
+    expect(title.textContent).toContain("impl");
+    expect(title.textContent).toContain("in Review loop");
+    expect(title.textContent).toContain("commandExecution");
+    expect(within(request).getByRole("region", { name: "Command" }).textContent).toBe("touch x");
+    // Each field of the input that the view does not show in its own form shows as JSON.
+    const other = within(request).getByRole("region", { name: "Other fields" }).textContent;
+    expect(other).toContain('"cwd": "/work/repo"');
+    expect(other).toContain('"reason": "needed"');
+    expect(request.textContent).toContain("Working directory~/work");
+    expect(request.textContent).not.toContain("someone");
+    const note = request.querySelector(".approval-note");
+    expect(note?.textContent).toBe("Warning: After Allow, this command runs with no sandbox.");
+    // The exact action that Always allow matches (decision 5).
+    expect(request.textContent).toContain(
+      "Always allow lets impl use commandExecution with this exact input again",
+    );
+    expect(within(request).getByRole("region", { name: "Exact input" }).textContent).toBe(
+      JSON.stringify({ command: "touch x", cwd: "/work/repo", reason: "needed" }),
+    );
+  });
+
+  test("a file change shows its paths with their diffs", () => {
+    setup([
+      approval("a", {
+        tool: "fileChange",
+        input: JSON.stringify({
+          changes: [
+            { path: "/work/repo/a.txt", kind: { type: "add" }, diff: "+hello\n" },
+            {
+              path: "/work/repo/b.txt",
+              kind: { type: "update", move_path: null },
+              diff: "-x\n+y\n",
+            },
+          ],
+        }),
+      }),
+    ]);
+    openTray();
+    const request = screen.getByRole("article");
+    expect(request.textContent).toContain("/work/repo/a.txt");
+    expect(request.textContent).toContain("add");
+    expect(
+      within(request).getByRole("region", { name: "Diff: /work/repo/b.txt" }).textContent,
+    ).toBe("-x\n+y\n");
+  });
+
+  test("an unknown agent or room still shows the request", () => {
+    setup([approval("a", { memberId: "gone", roomId: "room-9" })]);
+    openTray();
+    const title = within(screen.getByRole("article")).getByRole("heading").textContent;
+    expect(title).toContain("Unknown agent");
+    expect(title).toContain("Unknown room");
+  });
+});
+
+describe("several requests", () => {
+  test("several open requests of one member show each, and each answer names its own request", async () => {
+    const { onAnswer } = setup([
+      approval("a", { createdAt: 1 }),
+      approval("b", { createdAt: 2 }),
+      approval("c", { createdAt: 3 }),
+    ]);
+    openTray();
+    expect(screen.getAllByRole("article")).toHaveLength(3);
+    await settle(() =>
+      fireEvent.click(within(item("b")).getByRole("button", { name: "Allow once" })),
+    );
+    expect(onAnswer.mock.calls).toEqual([["b", { kind: "allow_once" }]]);
+  });
+
+  test("the arrow keys move between the requests, also from a button", () => {
+    setup([approval("a", { createdAt: 1 }), approval("b", { createdAt: 2 })]);
+    openTray();
+    fireEvent.keyDown(item("a"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(item("b"));
+    fireEvent.keyDown(item("b"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(item("b"));
+    const allow = within(item("b")).getByRole("button", { name: "Allow once" });
+    allow.focus();
+    fireEvent.keyDown(allow, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(item("a"));
+  });
+
+  test("a request that leaves while it has the focus gives the focus to the request at its place", () => {
+    const { update } = setup([approval("a", { createdAt: 1 }), approval("b", { createdAt: 2 })]);
+    openTray();
+    expect(document.activeElement).toBe(item("a"));
+    update([approval("b", { createdAt: 2 })]);
+    expect(document.activeElement).toBe(item("b"));
+    update([]);
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Open requests" }));
+  });
+});
+
+describe("the answers", () => {
+  test("Allow once and Always allow", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Allow once" })));
+    expect(onAnswer).toHaveBeenLastCalledWith("a", { kind: "allow_once" });
+    // The row stays until the core sends its change.
+    expect(screen.getByRole("article").textContent).toContain("The answer was sent.");
+    expect(
+      (screen.getByRole("button", { name: "Always allow for this agent" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
+
+  test("Always allow sends always_allow", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    await settle(() =>
+      fireEvent.click(screen.getByRole("button", { name: "Always allow for this agent" })),
+    );
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "always_allow" }]]);
+  });
+
+  test("Deny opens the reason field, and Deny there sends the reason", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    fireEvent.click(screen.getByRole("button", { name: "Deny…" }));
+    const field = screen.getByLabelText("Reason for the agent (optional)");
+    expect(document.activeElement).toBe(field);
+    fireEvent.change(field, { target: { value: "  use the test helper  " } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Deny" })));
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "deny", reason: "use the test helper" }]]);
+  });
+
+  test("an empty reason denies with no reason, and Escape closes the field", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    fireEvent.click(screen.getByRole("button", { name: "Deny…" }));
+    fireEvent.keyDown(screen.getByLabelText("Reason for the agent (optional)"), { key: "Escape" });
+    expect(screen.queryByLabelText("Reason for the agent (optional)")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("article"));
+    // The panel stays open.
+    expect(screen.getByRole("region", { name: "Approvals" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Deny…" }));
+    await settle(() =>
+      fireEvent.keyDown(screen.getByLabelText("Reason for the agent (optional)"), {
+        key: "Enter",
+      }),
+    );
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "deny", reason: null }]]);
+  });
+});
+
+describe("the keys", () => {
+  test("A allows once", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    await settle(() => fireEvent.keyDown(item("a"), { key: "a" }));
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "allow_once" }]]);
+  });
+
+  test("D opens the reason field, the letters go into it, and Enter denies", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    fireEvent.keyDown(item("a"), { key: "D" });
+    const field = screen.getByLabelText("Reason for the agent (optional)");
+    expect(document.activeElement).toBe(field);
+    // A key in the field is text, not an answer.
+    fireEvent.keyDown(field, { key: "a" });
+    fireEvent.change(field, { target: { value: "no" } });
+    await settle(() => fireEvent.keyDown(field, { key: "Enter" }));
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "deny", reason: "no" }]]);
+  });
+
+  test("A with a modifier, and A on a button, do nothing; Always allow has no key", async () => {
+    const { onAnswer } = setup([approval("a")]);
+    openTray();
+    await settle(() => fireEvent.keyDown(item("a"), { key: "a", metaKey: true }));
+    const button = screen.getByRole("button", { name: "Allow once" });
+    await settle(() => fireEvent.keyDown(button, { key: "a" }));
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  test("Escape closes the tray and gives the focus to the button", () => {
+    setup([approval("a")]);
+    openTray();
+    fireEvent.keyDown(item("a"), { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Approvals" })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Approvals/ }));
+  });
+});
+
+describe("a request that ends", () => {
+  test("a request that closes while its reason field is open leaves a note", async () => {
+    const { update, onAnswer } = setup([approval("a"), approval("b", { createdAt: 101 })]);
+    openTray();
+    fireEvent.keyDown(item("a"), { key: "d" });
+    await settle(() => update([approval("b", { createdAt: 101 })]));
+    const note = screen.getByRole("alert");
+    expect(note.textContent).toContain(
+      "The request of impl in Review loop (Bash) ended before your answer.",
+    );
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(onAnswer).not.toHaveBeenCalled();
+    fireEvent.click(within(note).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a request that closes during a deny leaves the tray with the error text", async () => {
+    const reply = deferred<void>();
+    const { update } = setup(
+      [approval("a")],
+      vi.fn(() => reply.promise),
+    );
+    openTray();
+    fireEvent.keyDown(item("a"), { key: "d" });
+    await settle(() =>
+      fireEvent.keyDown(screen.getByLabelText("Reason for the agent (optional)"), {
+        key: "Enter",
+      }),
+    );
+    expect(screen.getByRole("status").textContent).toBe("Sending the answer…");
+    // The turn ends: the core closes the request, and then refuses the answer.
+    await settle(() => update([]));
+    await settle(() =>
+      reply.reject(new CoreError("invalid", "this request ended before the answer")),
+    );
+    const note = screen.getByRole("alert");
+    expect(note.textContent).toContain(
+      "The request of impl in Review loop (Bash) ended before the answer: this request ended before the answer",
+    );
+    expect(screen.queryByRole("article")).toBeNull();
+  });
+
+  test("NotAnswerable while the store still shows the request: the row stays with the error, and can answer again", async () => {
+    const reply = deferred<void>();
+    const onAnswer = vi.fn(() => reply.promise);
+    setup([approval("a")], onAnswer);
+    openTray();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Allow once" })));
+    await settle(() => reply.reject(new CoreError("invalid", "the request is not answerable now")));
+    const request = screen.getByRole("article");
+    expect(within(request).getByRole("alert").textContent).toBe(
+      "The answer was not sent: the request is not answerable now",
+    );
+    const allow = within(request).getByRole("button", { name: "Allow once" }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(false);
+    onAnswer.mockImplementation(() => Promise.resolve());
+    await settle(() => fireEvent.click(allow));
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+    expect(within(request).queryByRole("alert")).toBeNull();
+  });
+
+  test("an answer that the core took: the row goes with no note when its change comes", async () => {
+    const { update } = setup([approval("a")]);
+    openTray();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Allow once" })));
+    await settle(() => update([]));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("region", { name: "Approvals" }).textContent).toContain(
+      "No request waits for an answer.",
+    );
+  });
+});
+
+describe("long and hostile input", () => {
+  test("markup shows as text, and hidden characters show as code points", () => {
+    const hostile = '<img src=x onerror="alert(1)"><b>bold</b> rm -rf ‮exe.sh​';
+    setup([
+      approval("a", {
+        tool: "Bash<script>",
+        input: JSON.stringify({ command: hostile }),
+        note: "<i>note</i>",
+      }),
+    ]);
+    const tray = openTray();
+    expect(tray.querySelector("img, b, i, script")).toBeNull();
+    const command = screen.getByRole("region", { name: "Command" }).textContent;
+    expect(command).toBe('<img src=x onerror="alert(1)"><b>bold</b> rm -rf [U+202E]exe.sh[U+200B]');
+    expect(tray.textContent).toContain("Bash<script>");
+    expect(tray.textContent).toContain("Warning: <i>note</i>");
+  });
+
+  test("a long input sits in a box with a limited height that scrolls", () => {
+    const long = `${"x".repeat(20_000)}\n${"line\n".repeat(2_000)}`;
+    setup([approval("a", { input: JSON.stringify({ command: long }) })]);
+    openTray();
+    const box = screen.getByRole("region", { name: "Command" });
+    expect(box.classList.contains("approval-text")).toBe(true);
+    // The box takes the focus, so that the keyboard can scroll it.
+    expect(box.tabIndex).toBe(0);
+    // The whole input shows: nothing is cut.
+    expect(box.textContent).toBe(long);
+  });
+
+  test("an input that is not JSON shows as it is", () => {
+    setup([approval("a", { input: "not json <b>" })]);
+    openTray();
+    expect(screen.getByRole("region", { name: "Input" }).textContent).toBe("not json <b>");
+  });
+});
