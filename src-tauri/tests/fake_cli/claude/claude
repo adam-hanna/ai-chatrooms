@@ -95,6 +95,7 @@ outformat=""
 allowed=""
 card=""
 snapshot=""
+prompt_tool=""
 strict=0
 print=0
 verbose=0
@@ -112,6 +113,7 @@ for arg in "$@"; do
         --allowedTools) allowed="$arg" ;;
         --append-system-prompt-file) card="$arg" ;;
         --system-prompt-snapshot) snapshot="$arg" ;;
+        --permission-prompt-tool) prompt_tool="$arg" ;;
     esac
     # A variadic flag takes each value up to the next flag.
     case "$prev2" in
@@ -153,7 +155,11 @@ if [ -n "$session" ]; then
     [ -n "$mcp" ] || fail "--mcp-config is missing"
     [ -n "$card" ] || fail "--append-system-prompt-file is missing"
     [ "$snapshot" = off ] || fail "--system-prompt-snapshot is not off"
-    [ "$mode" = bypassPermissions ] || fail "the permission mode is not bypassPermissions"
+    case "$mode" in
+        default|acceptEdits|bypassPermissions) ;;
+        *) fail "the permission mode $mode is not a mode of a preset" ;;
+    esac
+    [ "$prompt_tool" = stdio ] || fail "--permission-prompt-tool is not stdio"
     [ "$allowed" = mcp__room ] || fail "--allowedTools is not mcp__room"
 fi
 
@@ -540,12 +546,154 @@ on_user() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# M3 (#274): control requests, permission requests and /compact
+# ---------------------------------------------------------------------------
+
+success() {
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$1" "$2"
+}
+
+# The value of a string key of a stdin line (the first match).
+field() {
+    printf '%s\n' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+}
+
+cur_model="default"
+cur_effort="medium"
+pending=""
+
+# The reply of `get_context_usage`: the real reply has setup lists too.
+on_context_usage() {
+    success "$(request_id "$1")" '{"maxTokens":400000,"totalTokens":4242,"memoryFiles":[{"path":"/HOME/SETUP-LIST-SECRET"}]}'
+}
+
+on_set_model() {
+    rid=$(request_id "$1")
+    model=$(field model "$1")
+    if [ "$model" = no-such-model ]; then
+        printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Model not found","error_code":"not_found"}}\n' "$rid"
+        return
+    fi
+    cur_model="$model"
+    success "$rid" "{\"model\":\"fake-$model\"}"
+}
+
+on_flag_settings() {
+    effort=$(field effortLevel "$1")
+    [ "$scenario" = effort_ignored ] || cur_effort="$effort"
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$(request_id "$1")"
+}
+
+# `get_settings` holds the settings files of the user (never logged).
+on_get_settings() {
+    success "$(request_id "$1")" "{\"effective\":{\"env\":{\"SETTINGS\":\"SETTINGS-SECRET\"}},\"applied\":{\"model\":\"fake-$cur_model\",\"effort\":\"$cur_effort\"}}"
+}
+
+on_permission_mode() {
+    mode=$(field mode "$1")
+    success "$(request_id "$1")" "{\"mode\":\"$mode\"}"
+    printf '{"type":"system","subtype":"status","status":null,"permissionMode":"%s","session_id":"%s"}\n' "$mode" "$session"
+}
+
+# The result of a turn of the scenario `permission`.
+permission_result() {
+    printf '{"type":"result","subtype":"%s","is_error":%s,"terminal_reason":"%s","num_turns":2,"result":"","session_id":"%s","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":100,"cache_creation_input_tokens":0}}\n' "$1" "$2" "$3" "$session"
+}
+
+tool_result() {
+    printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_p1","is_error":%s,"content":"%s"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$1" "$2" "$session"
+}
+
+# The scenario `permission`: the turn asks for `touch p.txt` and waits.
+permission_turn() {
+    replay | sed -n '1p'
+    printf '{"type":"assistant","message":{"id":"msg_p1","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_p1","name":"Bash","input":{"command":"touch p.txt","description":"Create p.txt"}}],"usage":{"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":0,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
+    printf '{"type":"control_request","request_id":"req-p1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"touch p.txt","description":"Create p.txt"},"description":"Create p.txt","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"touch p.txt"}],"behavior":"allow","destination":"localSettings"}],"tool_use_id":"toolu_p1"}}\n'
+    pending="req-p1"
+}
+
+on_answer() {
+    rid=$(field request_id "$1")
+    [ "$rid" = "$pending" ] || fail "an answer to a request that does not wait"
+    case "$1" in
+        *'updatedPermissions'*) fail "an answer with updatedPermissions" ;;
+    esac
+    pending=""
+    case "$1" in
+        *'"behavior":"allow"'*)
+            note "ANSWER allow"
+            tool_result false "done"
+            permission_result success false completed
+            ;;
+        *'"interrupt":true'*)
+            note "ANSWER deny-stop"
+            tool_result true "The user doesn't want to proceed with this tool use."
+            permission_result error_during_execution true aborted_streaming
+            ;;
+        *'"behavior":"deny"'*)
+            note "ANSWER deny"
+            tool_result true "$(field message "$1")"
+            permission_result success false completed
+            ;;
+        *) fail "an answer with no behavior" ;;
+    esac
+}
+
+on_interrupt() {
+    rid=$(request_id "$1")
+    if [ -n "$pending" ]; then
+        # C4 of #271: the cancel of the waiting request comes first.
+        printf '{"type":"control_cancel_request","request_id":"%s"}\n' "$pending"
+        pending=""
+        success "$rid" '{"still_queued":[],"cancelled":[]}'
+        permission_result error_during_execution true aborted_streaming
+        return
+    fi
+    success "$rid" '{"still_queued":[],"cancelled":[]}'
+}
+
+# `/compact <keep>` (docs/drivers.md, "`/compact` as a user message"): the
+# lines of `context/manual-long-lived` with the session of this process.
+on_compact() {
+    uuid=$(user_uuid "$1")
+    lifecycle "$uuid" queued
+    if [ "$scenario" = compact_noop ]; then
+        replay | sed -n '1p'
+        printf '{"type":"assistant","message":{"id":"msg_c","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Error: No messages to compact"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"compact","session_id":"%s"}\n' "$session"
+        return
+    fi
+    compact_file="$fixtures/context/manual-long-lived/stdout.jsonl"
+    compact_session=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$compact_file")
+    sed -n '9,15p' "$compact_file" \
+        | sed -e "s/$compact_session/$session/g" \
+              -e 's/"mcp_servers":\[\]/"mcp_servers":[{"name":"room","status":"connected","source":"dynamic"}]/'
+}
+
 while IFS= read -r line || [ -n "$line" ]; do
     note "IN $line"
     case "$line" in
         *'"subtype":"initialize"'*) on_initialize "$line" ;;
         *'"subtype":"mcp_status"'*) on_mcp_status "$line" ;;
-        *'"type":"user"'*) on_user "$line" ;;
+        *'"subtype":"get_context_usage"'*) on_context_usage "$line" ;;
+        *'"subtype":"set_model"'*) on_set_model "$line" ;;
+        *'"subtype":"apply_flag_settings"'*) on_flag_settings "$line" ;;
+        *'"subtype":"get_settings"'*) on_get_settings "$line" ;;
+        *'"subtype":"set_permission_mode"'*) on_permission_mode "$line" ;;
+        *'"subtype":"interrupt"'*) on_interrupt "$line" ;;
+        *'"type":"control_response"'*) on_answer "$line" ;;
+        *'"content":"/compact'*) on_compact "$line" ;;
+        *'"type":"user"'*)
+            if [ "$scenario" = permission ]; then
+                uuid=$(user_uuid "$line")
+                lifecycle "$uuid" queued
+                lifecycle "$uuid" started
+                permission_turn
+            else
+                on_user "$line"
+            fi
+            ;;
         *) fail "an unknown stdin line" ;;
     esac
 done

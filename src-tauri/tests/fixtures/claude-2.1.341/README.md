@@ -2,7 +2,7 @@
 
 The live checks of M3 (issue #271, `src-tauri/tests/live_m3_checks.rs`) recorded these runs on 11 December 2026, on a subscription login, with the model `haiku` and the effort `low`. `docs/drivers.md`, "M3 live checks (#271)", gives the results.
 
-The version 2.1.341 is not in `TESTED_VERSIONS` of `src/drivers/claude/parser.rs`. Thus the parser tests do not replay these files yet. The test `the_fixtures_hold_no_personal_data` checks them. A later issue that builds the permission requests of the Claude driver (design-m3 5.2) can add the version, together with the fixtures that the other tests need.
+The version 2.1.341 is in `TESTED_VERSIONS` of `src/drivers/claude/parser.rs` since issue #274. The parser tests replay these files (each line is a known type, each turn ends one time, and the tests of C3 and C4), and the test `the_fixtures_hold_no_personal_data` checks them. The other fixture kinds (the turn control, the bus and the context of #3 to #6) are recorded on 2.1.335 only.
 
 ## Changes to the copies
 

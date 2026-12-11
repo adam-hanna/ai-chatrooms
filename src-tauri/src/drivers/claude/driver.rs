@@ -31,6 +31,14 @@
 //! the events of one line before it reads the next line, so the reader stops
 //! when the supervisor is slow, and no event is lost.
 //!
+//! M3 (`docs/design-m3.md`, section 5.2): the reader gives each
+//! `can_use_tool` request to the supervisor and keeps it open until the
+//! answer, a `control_cancel_request`, the end of the turn or the exit. It
+//! denies by itself a request that it cannot read whole (#263). The driver
+//! writes `interrupt`, the answers, `/compact`, `set_model`,
+//! `set_permission_mode` and one `get_context_usage` request for each
+//! process (and after `set_model`) to stdin.
+//!
 //! The IDs that go to the CLI are UUIDv4, as in each spike: the session ID
 //! and the `uuid` of each user message. The driver maps the `uuid` of a
 //! message back to the `InputId` of the supervisor.
@@ -54,20 +62,25 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::launch::{self, Launch, LaunchFiles, SessionArg};
+use super::launch::{self, Launch, LaunchFiles, SessionArg, permission_mode};
 use super::parser::{
-    InitInfo, LOST_LINE_PREFIX_BYTES, Parsed, RouteProblem, ServerState, StreamParser, bus_status,
-    models_from_initialize, route_from_account, split_mcp_servers,
+    InitInfo, LOST_LINE_PREFIX_BYTES, PERMISSION_REQUEST, Parsed, RouteProblem, ServerState,
+    StreamParser, bus_status, models_from_initialize, route_from_account, split_mcp_servers,
+};
+use super::permissions::{
+    NO_TURN_MESSAGE, TOO_LARGE_MESSAGE, UNREADABLE_MESSAGE, answer_payload, deny_payload, match_key,
 };
 use super::protocol::{
-    ControlBody, ControlFailure, MAX_ERROR_BYTES, MAX_LINE_BYTES, ProtocolError, control_request,
-    plain_name, redact_bus_urls, truncate, user_message,
+    ControlBody, ControlFailure, ControlRequest, MAX_ERROR_BYTES, MAX_LINE_BYTES, ProtocolError,
+    control_request, control_success, plain_name, redact_bus_urls, truncate, user_message,
 };
+use super::sessions;
 use crate::bus_mcp::SERVER_NAME;
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverContext, DriverError, DriverEvent, DriverResult,
-    ErrorKind, LaunchConfig, ModelInfo, SessionSummary, StartCheck, StopReason, TurnInput,
+    ErrorKind, LaunchConfig, ModelInfo, PermissionRequest, SessionSummary, StartCheck, StopReason,
+    TurnInput,
 };
 use crate::model::{
     Effort, InputId, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId,
@@ -98,9 +111,6 @@ pub const MAX_STDERR_LINE: usize = 8 * 1024;
 
 /// The number of stderr lines that the driver keeps.
 const STDERR_TAIL_LINES: usize = 8;
-
-/// The subtype of a permission request of the CLI (M3).
-const PERMISSION_REQUEST: &str = "can_use_tool";
 
 /// The prefix of the name of each launch directory in `scratch_dir`.
 pub const LAUNCH_DIR_PREFIX: &str = "claude-";
@@ -149,6 +159,9 @@ pub struct Limits {
     pub stop_grace: Duration,
     /// The longest time of a whole stop, `stop_grace` included.
     pub stop_limit: Duration,
+    /// M3: the wait for the end of a `/compact` step. The spikes measured
+    /// 4 s to 6 s for a context of 11 000 tokens (#6).
+    pub compact: Duration,
 }
 
 impl Default for Limits {
@@ -166,6 +179,7 @@ impl Default for Limits {
             exit_wait: Duration::from_secs(5),
             stop_grace: Duration::from_secs(3),
             stop_limit: Duration::from_secs(8),
+            compact: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -242,9 +256,27 @@ struct State {
     /// later line of the turn gave an event or a request: the lost line can
     /// be the `result`.
     line_dropped: bool,
-    /// A permission request of the CLI (`can_use_tool`, M3) waits in the
-    /// running turn.
-    cli_request_open: bool,
+    /// The `can_use_tool` requests of the running turn that wait for an
+    /// answer, in the order of arrival (M3). While one waits, the turn gets
+    /// no silence warning (PRD 8.6).
+    requests: Vec<OpenRequest>,
+    /// The stdin of the process, for the answers that the reader writes by
+    /// itself (#263). The driver writes its own lines through the session.
+    writer: Option<mpsc::Sender<WriteRequest>>,
+    /// M3: `maxTokens` of the last `get_context_usage` reply: the window
+    /// that the CLI fills before it compacts (`docs/design-m3.md`, 5.2).
+    window: Option<u64>,
+    /// The ID of the `get_context_usage` request that waits for its reply.
+    window_request: Option<String>,
+    /// A `get_context_usage` request is due after the next turn: the first
+    /// turn of the process, and the first turn after `set_model`.
+    window_due: bool,
+    /// A turn ended since the request became due. The request goes out with
+    /// the next prompt, at most one time (C6 of #271: each request makes the
+    /// counting calls of the full form).
+    turn_since_due: bool,
+    /// `compact` waits for the `result` of its `/compact` step.
+    compact: Option<oneshot::Sender<bool>>,
     /// The running turn had a `system/init` that passed its checks.
     init_seen: bool,
     /// A check before `SessionReady` failed: the reason for `start`.
@@ -303,6 +335,8 @@ impl State {
         self.outbox.clear();
         self.flushed = self.pushed;
         self.pending.clear();
+        self.compact = None;
+        self.writer = None;
     }
 
     /// Asks the process task to stop the process, with no wait.
@@ -333,7 +367,7 @@ impl State {
         self.last_event = Some(Instant::now());
         self.silence_warned = false;
         self.line_dropped = false;
-        self.cli_request_open = false;
+        self.requests.clear();
         self.init_seen = false;
     }
 
@@ -346,14 +380,74 @@ impl State {
         self.turn_error_sent = false;
         self.silence_warned = false;
         self.line_dropped = false;
-        self.cli_request_open = false;
+        self.requests.clear();
         self.init_seen = false;
+        self.turn_since_due = true;
     }
 
     /// A line of the running turn is lost: it can be the `result`.
     fn line_lost(&mut self) {
         if self.parser.running_turn().is_some() {
             self.line_dropped = true;
+        }
+    }
+
+    /// Sends `PermissionClosed` for each open request: the turn ended, or
+    /// the process exited (`docs/design-m3.md`, section 5.1).
+    fn close_requests(&mut self) {
+        for request in std::mem::take(&mut self.requests) {
+            self.push(DriverEvent::PermissionClosed {
+                id: PermissionId::from(request.id),
+            });
+        }
+    }
+
+    /// The open request `id` ended with no answer of the driver. When no
+    /// request waits any more, the silence of PRD 8.6 counts again from now.
+    fn close_request(&mut self, id: &str) -> bool {
+        let Some(position) = self.requests.iter().position(|open| open.id == id) else {
+            return false;
+        };
+        self.requests.remove(position);
+        self.push(DriverEvent::PermissionClosed {
+            id: PermissionId::from(id),
+        });
+        true
+    }
+
+    /// Writes one answer line from the reader. It does not wait: the write
+    /// task writes it after the lines before it.
+    fn send_line(&self, line: String) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        let (done, _) = oneshot::channel();
+        match writer.try_send(WriteRequest { line, done }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let writer = writer.clone();
+                    handle.spawn(async move {
+                        let _ = writer.send(request).await;
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("claude: stdin is closed; an answer is not written");
+            }
+        }
+    }
+
+    /// Denies a `can_use_tool` request that the driver cannot give to the
+    /// supervisor (#263). `warn`: also a recoverable `Error` with the text.
+    fn deny_by_driver(&mut self, request_id: &str, message: &str, warn: bool) {
+        self.send_line(control_success(request_id, &deny_payload(message)));
+        if warn && self.ready {
+            self.push(DriverEvent::Error {
+                message: message.to_owned(),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            });
         }
     }
 
@@ -435,6 +529,16 @@ struct StopRequest;
 struct WriteRequest {
     line: String,
     done: oneshot::Sender<io::Result<()>>,
+}
+
+/// A `can_use_tool` request that waits for the answer of the supervisor.
+struct OpenRequest {
+    /// The `request_id`: the `PermissionId` of the request.
+    id: String,
+    /// The exact input: `allow` sends it back as `updatedInput`.
+    input: Value,
+    /// The `tool_use_id` of the call: its `ToolResult` closes the request.
+    tool_use_id: Option<String>,
 }
 
 /// The private directory of the launch files. A drop removes it.
@@ -541,6 +645,8 @@ impl Session {
             State {
                 session_id: plan.session_id,
                 stop: Some(stop_tx),
+                writer: Some(write_tx.clone()),
+                window_due: true,
                 ..State::default()
             },
         ));
@@ -882,7 +988,7 @@ fn next_timer(state: &State, limits: &Limits) -> Option<(Instant, Timer)> {
         _ => None,
     };
     let silence = match state.last_event {
-        Some(last) if !state.silence_warned && !state.cli_request_open => {
+        Some(last) if !state.silence_warned && state.requests.is_empty() => {
             Some((last + limits.silence_warning, Timer::Silence))
         }
         _ => None,
@@ -1108,6 +1214,8 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     .map(|wire| state.input_of(wire))
                     .collect();
                 let stop = verdict_of_turn(state, stop);
+                // A request of the turn ends with the turn (5.1).
+                state.close_requests();
                 state.end_turn();
                 state.push(DriverEvent::TurnCompleted {
                     turn_id,
@@ -1124,15 +1232,50 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                 state.begin_turn();
                 state.push(DriverEvent::TurnStarted { turn_id });
             }
+            // M3: the meter of the turn gets the window of the CLI, when the
+            // driver has it (`docs/design-m3.md`, section 5.2, "Context").
+            Parsed::Event(DriverEvent::Usage {
+                context_tokens,
+                context_window,
+                input,
+                output,
+            }) => {
+                state.line_dropped = false;
+                let context_window = context_window.or(state.window);
+                state.push(DriverEvent::Usage {
+                    context_tokens,
+                    context_window,
+                    input,
+                    output,
+                });
+            }
             Parsed::Event(event) => {
                 // A later event of the turn shows that the lost line was not
                 // the `result` (review round 2 of PR #125). A
                 // `command_lifecycle` or `control_response` line can come
                 // after a lost `result`, and it gives no event.
                 state.line_dropped = false;
+                // The tool call of a request ended: the request ended too.
+                let ended = match &event {
+                    DriverEvent::ToolResult { id, .. } => state
+                        .requests
+                        .iter()
+                        .find(|open| open.tool_use_id.as_deref() == Some(id.as_str()))
+                        .map(|open| open.id.clone()),
+                    _ => None,
+                };
+                if let Some(request) = ended {
+                    state.close_request(&request);
+                }
                 state.push(event);
             }
             Parsed::Init(info) => check_init(state, &info),
+            Parsed::Control(reply)
+                if state.window_request.as_deref() == Some(reply.request_id.as_str()) =>
+            {
+                state.window_request = None;
+                on_context_usage(state, reply.outcome);
+            }
             Parsed::Control(reply) => match state.pending.remove(&reply.request_id) {
                 Some(waiter) => {
                     let _ = waiter.send(reply.outcome);
@@ -1142,11 +1285,14 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     "claude: a control reply that no call waits for"
                 ),
             },
-            // M1 passes no permission route, so the CLI sends no
-            // `can_use_tool` request (`docs/drivers.md`, "With no route: the
-            // CLI denies"). PRD 8.6: a permission request that waits is not a
-            // silent turn. Each other request keeps the silence warning: the
-            // driver answers none, and the user must see the wait.
+            // M3: a permission request goes to the supervisor
+            // (`docs/design-m3.md`, section 5.2). PRD 8.6: a permission
+            // request that waits is not a silent turn.
+            Parsed::Request(request) if request.subtype == PERMISSION_REQUEST => {
+                on_permission_request(state, *request);
+            }
+            // Each other request keeps the silence warning: the driver
+            // answers none, and the user must see the wait.
             Parsed::Request(request) => {
                 tracing::warn!(
                     subtype = %request.subtype,
@@ -1154,9 +1300,31 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                 );
                 if state.parser.running_turn().is_some() {
                     state.line_dropped = false;
-                    if request.subtype == PERMISSION_REQUEST {
-                        state.cli_request_open = true;
-                    }
+                }
+            }
+            // C4 of #271: at an interrupt, the CLI ends a waiting request
+            // with no answer.
+            Parsed::CancelRequest(id) => {
+                if state.parser.running_turn().is_some() {
+                    state.line_dropped = false;
+                }
+                if state.close_request(&id) && state.requests.is_empty() {
+                    state.last_event = Some(Instant::now());
+                    state.silence_warned = false;
+                }
+            }
+            // #263, decision 7: deny a request that is too large to read,
+            // by its `request_id`, and warn.
+            Parsed::OversizeRequest(id) => {
+                tracing::warn!("claude: a permission request is too large to read; it is denied");
+                if state.parser.running_turn().is_some() {
+                    state.line_dropped = false;
+                }
+                state.deny_by_driver(&id, TOO_LARGE_MESSAGE, true);
+            }
+            Parsed::CommandDone { compacted } => {
+                if let Some(waiter) = state.compact.take() {
+                    let _ = waiter.send(compacted);
                 }
             }
             Parsed::Invalid(error) => {
@@ -1179,6 +1347,72 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
             }
             Parsed::Ignore => {}
         }
+    }
+}
+
+/// A `can_use_tool` request of the CLI (M3; `docs/design-m3.md`, section
+/// 5.2). The driver gives the supervisor at most one event for each
+/// `request_id`. It denies by itself a request that it cannot give: no
+/// running turn, an input that the parse cut, or no readable tool name or
+/// input (#263). No log line holds the input.
+fn on_permission_request(state: &mut State, request: ControlRequest) {
+    if state.parser.running_turn().is_some() {
+        state.line_dropped = false;
+    }
+    if state
+        .requests
+        .iter()
+        .any(|open| open.id == request.request_id)
+    {
+        tracing::debug!("claude: a permission request came two times; the first one waits");
+        return;
+    }
+    if !state.ready || state.parser.running_turn().is_none() {
+        tracing::warn!("claude: a permission request with no running turn is denied");
+        state.deny_by_driver(&request.request_id, NO_TURN_MESSAGE, false);
+        return;
+    }
+    if request.input_cut {
+        tracing::warn!("claude: a permission request is too large to read; it is denied");
+        state.deny_by_driver(&request.request_id, TOO_LARGE_MESSAGE, true);
+        return;
+    }
+    let (Some(tool), Some(input)) = (request.tool_name, request.input) else {
+        tracing::warn!("claude: a permission request cannot be read; it is denied");
+        state.deny_by_driver(&request.request_id, UNREADABLE_MESSAGE, true);
+        return;
+    };
+    let key = match_key(&tool, &input);
+    tracing::debug!(tool = %plain_name(&tool), "claude: a permission request waits");
+    state.requests.push(OpenRequest {
+        id: request.request_id.clone(),
+        input: input.clone(),
+        tool_use_id: request.tool_use_id,
+    });
+    state.push(DriverEvent::PermissionRequest(Box::new(
+        PermissionRequest {
+            id: PermissionId::from(request.request_id),
+            tool,
+            input,
+            key,
+            note: None,
+        },
+    )));
+}
+
+/// The reply of `get_context_usage`: the window is `maxTokens` (C6 of
+/// #271). The reply holds the setup lists of the session: the parse keeps
+/// none of them, and no log line holds the payload.
+fn on_context_usage(state: &mut State, outcome: Result<Value, ControlFailure>) {
+    match outcome {
+        Ok(payload) => match payload.get("maxTokens").and_then(Value::as_u64) {
+            Some(max) if max > 0 => state.window = Some(max),
+            _ => tracing::debug!("claude: the get_context_usage reply has no window"),
+        },
+        Err(failure) => tracing::debug!(
+            code = failure.code.as_deref().unwrap_or("none"),
+            "claude: the get_context_usage request failed"
+        ),
     }
 }
 
@@ -1325,6 +1559,8 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
     state.exited = Some(code);
     // Each call that waits for a control reply gets the exit.
     state.pending.clear();
+    state.compact = None;
+    state.writer = None;
     state.stop = None;
     if state.closed || !state.ready {
         return;
@@ -1343,6 +1579,8 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
                 recoverable: false,
             });
         }
+        // The requests of the turn end with the process (5.1).
+        state.close_requests();
         let inputs = state.running_inputs();
         state.push(DriverEvent::TurnCompleted {
             turn_id,
@@ -1357,6 +1595,7 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
             recoverable: false,
         });
     }
+    state.close_requests();
     let exited = state.parser.on_exit(code);
     state.push(exited);
 }
@@ -1482,6 +1721,12 @@ pub struct ClaudeDriver {
     in_call: bool,
     /// The future of a call was dropped. Only `shutdown` is valid now.
     abandoned: bool,
+    /// M3: the permission preset of the process (`set_permission_preset`).
+    preset: PermissionPreset,
+    /// M3: the model and the effort of the process (`set_model`). `None`:
+    /// the default of the CLI.
+    model: Option<String>,
+    effort: Option<Effort>,
 }
 
 impl std::fmt::Debug for ClaudeDriver {
@@ -1512,6 +1757,9 @@ impl ClaudeDriver {
             closed: false,
             in_call: false,
             abandoned: false,
+            preset: PermissionPreset::FullAuto,
+            model: None,
+            effort: None,
         }
     }
 
@@ -1574,6 +1822,9 @@ impl ClaudeDriver {
         }
         self.check_alive()?;
         self.opened = true;
+        self.preset = cfg.permission_preset;
+        self.model = cfg.model.clone();
+        self.effort = cfg.effort;
         let deadline = Instant::now() + self.limits.open;
         let result = self.open_checked(cfg, session, deadline).await;
         if let Err(error) = &result {
@@ -1713,6 +1964,307 @@ impl ClaudeDriver {
         result
     }
 
+    /// The session of a call of M3 that needs an idle process: no turn runs,
+    /// and no prompt waits for its turn (`docs/design-m3.md`, section 5.1:
+    /// `set_model` and `set_permission_preset` are called only while no turn
+    /// runs).
+    fn idle_session(&mut self) -> DriverResult<&mut Session> {
+        self.check_alive()?;
+        let Some(session) = self.session.as_mut() else {
+            return Err(DriverError::NoSession);
+        };
+        {
+            let state = session.shared.lock();
+            if !state.ready || state.closed {
+                return Err(DriverError::NoSession);
+            }
+            if state.stop_requested {
+                return Err(DriverError::Exited { code: None });
+            }
+            if state.parser.running_turn().is_some() || state.parser.written_prompt().is_some() {
+                return Err(DriverError::TurnRunning);
+            }
+        }
+        Ok(session)
+    }
+
+    /// The scan of the transcript files (`sessions.rs`) on a blocking thread.
+    /// It needs no process.
+    async fn scan<T: Send + 'static>(
+        &mut self,
+        scan: impl FnOnce(&Path) -> DriverResult<T> + Send + 'static,
+    ) -> DriverResult<T> {
+        if self.closed {
+            return Err(DriverError::NoSession);
+        }
+        let Some(projects) = sessions::projects_dir(&self.env) else {
+            return Err(DriverError::Protocol(
+                "the agent environment has no HOME and no CLAUDE_CONFIG_DIR".to_owned(),
+            ));
+        };
+        tokio::task::spawn_blocking(move || scan(&projects))
+            .await
+            .map_err(|error| DriverError::Protocol(format!("the session scan failed: {error}")))?
+    }
+
+    /// `interrupt`: the control request with `cancel_queued: true` (#5). It
+    /// returns after the write, and does not wait for the reply: the
+    /// `TurnCompleted { Interrupted }` of the turn is the result (5.1). With
+    /// no running turn it sends nothing.
+    async fn interrupt_checked(&mut self) -> DriverResult<()> {
+        self.check_alive()?;
+        let limits = self.limits.clone();
+        let Some(session) = self.session.as_mut() else {
+            return Err(DriverError::NoSession);
+        };
+        {
+            let state = session.shared.lock();
+            if !state.ready || state.closed {
+                return Err(DriverError::NoSession);
+            }
+            if state.parser.running_turn().is_none() {
+                tracing::debug!(member = %self.member, "claude: an interrupt with no running turn sends nothing");
+                return Ok(());
+            }
+        }
+        session.next_request += 1;
+        let request_id = format!("interrupt-{}", session.next_request);
+        let line = control_request(
+            &request_id,
+            ControlBody::Interrupt {
+                cancel_queued: true,
+            },
+        );
+        session.write_line(line, limits.write).await?;
+        tracing::debug!(member = %self.member, "claude: the interrupt is written");
+        Ok(())
+    }
+
+    /// `answer_permission`: one answer line for an open request. An `id`
+    /// that is not open (closed, or answered) writes nothing (5.1).
+    async fn answer_checked(&mut self, id: &PermissionId, decision: &Decision) -> DriverResult<()> {
+        self.check_alive()?;
+        let limits = self.limits.clone();
+        let Some(session) = self.session.as_ref() else {
+            return Err(DriverError::NoSession);
+        };
+        let line = {
+            let mut state = session.shared.lock();
+            if state.closed {
+                return Err(DriverError::NoSession);
+            }
+            let Some(position) = state
+                .requests
+                .iter()
+                .position(|open| open.id == id.as_str())
+            else {
+                tracing::debug!(member = %self.member, "claude: an answer to a request that is not open writes nothing");
+                return Ok(());
+            };
+            // Out of the list before the write: a repeat after a time limit
+            // writes nothing (5.1).
+            let open = state.requests.remove(position);
+            if state.requests.is_empty() {
+                // The wait for the human does not count as silence.
+                state.last_event = Some(Instant::now());
+                state.silence_warned = false;
+            }
+            control_success(&open.id, &answer_payload(decision, &open.input))
+        };
+        session.write_line(line, limits.write).await?;
+        tracing::debug!(member = %self.member, ?decision, "claude: the answer is written");
+        Ok(())
+    }
+
+    /// `compact`: the user message `/compact <keep>` while the process is
+    /// idle (#6). Success only with `compact_result: "success"` or
+    /// `system/compact_boundary` before the `result` of the step. The
+    /// `Compacted { Requested }` event goes out before the return.
+    async fn compact_checked(&mut self, keep: Option<String>) -> DriverResult<()> {
+        let limits = self.limits.clone();
+        // The keep text is one line: a line break in a slash command is not
+        // tested.
+        let keep = keep
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty());
+        let text = match keep {
+            Some(keep) => format!("/compact {keep}"),
+            None => "/compact".to_owned(),
+        };
+        let wire = InputId::from(new_v4()?);
+        let line = user_message(&wire, &text);
+        let member = self.member.clone();
+        let session = self.idle_session()?;
+        let (done, outcome) = oneshot::channel();
+        {
+            let mut state = session.shared.lock();
+            state.parser.on_command();
+            state.compact = Some(done);
+        }
+        if let Err(error) = session.write_line(line, limits.write).await {
+            session.shared.lock().compact = None;
+            return Err(match error {
+                DriverError::Process(_) | DriverError::Exited { .. } => {
+                    session.exit_of_broken_stdin(&limits).await
+                }
+                other => other,
+            });
+        }
+        tracing::debug!(member = %member, "claude: the compact command is written");
+        let result = match tokio::time::timeout(limits.compact, outcome).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(DriverError::Protocol(
+                "the CLI did not compact the session".to_owned(),
+            )),
+            Ok(Err(_)) => {
+                if session.shared.lock().closed {
+                    Err(DriverError::NoSession)
+                } else {
+                    Err(session.exit_error(None))
+                }
+            }
+            Err(_) => {
+                let mut state = session.shared.lock();
+                state.compact = None;
+                state.parser.end_compaction();
+                tracing::warn!(
+                    limit = %show(limits.compact),
+                    "claude: the compaction did not end in time"
+                );
+                Err(DriverError::Timeout(limits.compact))
+            }
+        };
+        // The `Compacted` event of the step goes out before the return.
+        session.shared.flush().await;
+        result
+    }
+
+    /// `set_model` (#5): `set_model` and `apply_flag_settings`, then
+    /// `get_settings` confirms the effort. `None` is the default of the CLI:
+    /// only a new process with no flag has it (`RestartNeeded`).
+    async fn set_model_checked(
+        &mut self,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> DriverResult<()> {
+        let limits = self.limits.clone();
+        if (model.is_none() && self.model.is_some()) || (effort.is_none() && self.effort.is_some())
+        {
+            self.idle_session()?;
+            return Err(DriverError::RestartNeeded(
+                "the default model or effort of the CLI needs a new process",
+            ));
+        }
+        let models = self
+            .models
+            .clone()
+            .unwrap_or_else(|| Err("no model list".to_owned()));
+        check_model_values(&models, model, effort)?;
+        let model_changed = model.is_some() && model != self.model.as_deref();
+        let effort_changed = effort.is_some() && (effort != self.effort || model_changed);
+        let session = self.idle_session()?;
+        if let Some(model) = model.filter(|_| model_changed) {
+            let reply = session
+                .control(
+                    ControlBody::SetModel {
+                        model: model.to_owned(),
+                    },
+                    "set_model",
+                    &limits,
+                    None,
+                    None,
+                )
+                .await?;
+            if reply.get("model").and_then(Value::as_str).is_none() {
+                return Err(DriverError::Protocol(
+                    "the set_model reply has no model".to_owned(),
+                ));
+            }
+        }
+        if let Some(effort) = effort.filter(|_| effort_changed) {
+            session
+                .control(
+                    ControlBody::SetEffort { effort },
+                    "apply_flag_settings",
+                    &limits,
+                    None,
+                    None,
+                )
+                .await?;
+            // `apply_flag_settings` answers `success` also for a value that
+            // it does not apply (#5). The reply of `get_settings` holds the
+            // settings files of the user: the parse keeps only `applied`.
+            let settings = session
+                .control(
+                    ControlBody::GetSettings,
+                    "get_settings",
+                    &limits,
+                    None,
+                    None,
+                )
+                .await?;
+            let applied = settings
+                .get("applied")
+                .and_then(|applied| applied.get("effort"))
+                .and_then(Value::as_str);
+            if applied != Some(effort.as_str()) {
+                return Err(DriverError::Protocol(
+                    "the CLI did not apply the effort".to_owned(),
+                ));
+            }
+        }
+        if model_changed || effort_changed {
+            let mut state = session.shared.lock();
+            // The window of the new model comes after its first turn.
+            state.window = None;
+            state.window_due = true;
+            state.turn_since_due = false;
+        }
+        if model_changed {
+            self.model = model.map(str::to_owned);
+        }
+        if effort_changed {
+            self.effort = effort;
+        }
+        tracing::info!(member = %self.member, model_changed, effort_changed, "claude: the model settings are changed");
+        Ok(())
+    }
+
+    /// `set_permission_preset` (#7): `set_permission_mode` between Ask and
+    /// Edit in worktree. A change to or from Full auto needs a launch flag
+    /// (`RestartNeeded`).
+    async fn set_preset_checked(&mut self, preset: PermissionPreset) -> DriverResult<()> {
+        let limits = self.limits.clone();
+        let current = self.preset;
+        let session = self.idle_session()?;
+        if preset == current {
+            return Ok(());
+        }
+        if preset == PermissionPreset::FullAuto || current == PermissionPreset::FullAuto {
+            return Err(DriverError::RestartNeeded(
+                "a change to or from Full auto needs a new process",
+            ));
+        }
+        let mode = permission_mode(preset);
+        let reply = session
+            .control(
+                ControlBody::SetPermissionMode { mode },
+                "set_permission_mode",
+                &limits,
+                None,
+                None,
+            )
+            .await?;
+        if reply.get("mode").and_then(Value::as_str) != Some(mode) {
+            return Err(DriverError::Protocol(
+                "the CLI did not apply the permission mode".to_owned(),
+            ));
+        }
+        self.preset = preset;
+        tracing::info!(member = %self.member, preset = preset.as_str(), "claude: the permission preset is changed");
+        Ok(())
+    }
+
     async fn prompt_checked(&mut self, input: TurnInput) -> DriverResult<TurnId> {
         self.check_alive()?;
         let Some(session) = self.session.as_ref() else {
@@ -1729,6 +2281,8 @@ impl ClaudeDriver {
         // The `uuid` of the message is a UUIDv4, as in each spike.
         let wire = InputId::from(new_v4()?);
         let line = user_message(&wire, &input.text);
+        let window_id = format!("get_context_usage-{}", new_v4()?);
+        let mut window_line = None;
         let started = {
             let mut state = session.shared.lock();
             if !state.ready || state.closed {
@@ -1760,6 +2314,17 @@ impl ClaudeDriver {
             match state.parser.on_prompt(&wire) {
                 Ok(turn_id) => {
                     state.note_prompt(input.id.clone(), wire);
+                    // M3: the window, at most one time after a turn (C6 of
+                    // #271): after the first turn of the process, and after
+                    // the first turn after `set_model`. The reply comes
+                    // while this turn runs, and the `Usage` of a later
+                    // turn has the window.
+                    if state.window_due && state.turn_since_due && state.window_request.is_none() {
+                        state.window_due = false;
+                        state.window_request = Some(window_id.clone());
+                        window_line =
+                            Some(control_request(&window_id, ControlBody::GetContextUsage));
+                    }
                     Ok(turn_id)
                 }
                 Err(error) => Err(error),
@@ -1778,7 +2343,14 @@ impl ClaudeDriver {
         };
         // The reader arms the silence timer of the written prompt.
         session.shared.turn_started.notify_one();
-        if let Err(error) = session.write_line(line, self.limits.write).await {
+        let mut written = Ok(());
+        if let Some(window_line) = window_line {
+            written = session.write_line(window_line, self.limits.write).await;
+        }
+        if written.is_ok() {
+            written = session.write_line(line, self.limits.write).await;
+        }
+        if let Err(error) = written {
             return Err(match error {
                 // The stdin pipe broke: the process is dying, or it closed
                 // its stdin and the driver asked it to stop. The CLI did not
@@ -1811,14 +2383,24 @@ fn check_route(reply: &Value) -> DriverResult<Route> {
 /// (PRD 6.3, design 2.2). With no model, the effort must be a level of the
 /// default row.
 fn check_model(models: &Result<Vec<ModelInfo>, String>, cfg: &LaunchConfig) -> DriverResult<()> {
-    if cfg.model.is_none() && cfg.effort.is_none() {
+    check_model_values(models, cfg.model.as_deref(), cfg.effort)
+}
+
+/// [`check_model`] for a model and an effort: the rule of the launch, also
+/// for `set_model` (M3).
+fn check_model_values(
+    models: &Result<Vec<ModelInfo>, String>,
+    model: Option<&str>,
+    effort: Option<Effort>,
+) -> DriverResult<()> {
+    if model.is_none() && effort.is_none() {
         return Ok(());
     }
     let models = models.as_ref().map_err(|error| {
         DriverError::Protocol(format!("the model list of the CLI cannot be read: {error}"))
     })?;
-    let row = match &cfg.model {
-        Some(model) => models.iter().find(|row| row.id == *model).ok_or_else(|| {
+    let row = match model {
+        Some(model) => models.iter().find(|row| row.id == model).ok_or_else(|| {
             DriverError::InvalidConfig(format!(
                 "the model {} is not in the model list of the CLI",
                 plain_name(model)
@@ -1829,7 +2411,7 @@ fn check_model(models: &Result<Vec<ModelInfo>, String>, cfg: &LaunchConfig) -> D
             None => return Ok(()),
         },
     };
-    if let Some(effort) = cfg.effort
+    if let Some(effort) = effort
         && !row.effort_levels.contains(&effort)
     {
         return Err(DriverError::InvalidConfig(format!(
@@ -1914,15 +2496,21 @@ async fn check_bus(
     }
 }
 
-/// What this code does in M1 and M2 (design 2.2): resume, context usage,
-/// and the four effort levels. Issue #274 sets the tested values of PRD 6.1
-/// (`docs/design-m3.md`, section 5.1). The factory gives the same value.
+/// The tested values of PRD 6.1 (`docs/drivers.md`, "Capabilities";
+/// `docs/design-m3.md`, section 5.1), with `steer: false` (decision 1) and
+/// `interrupt: true`. The factory gives the same value.
 pub(crate) fn claude_capabilities() -> Capabilities {
     Capabilities {
         resume: true,
-        reports_context_usage: true,
+        list_sessions: true,
+        steer: false,
+        compact: true,
+        compact_keep: true,
+        set_model_live: true,
         effort_levels: Effort::ALL.to_vec(),
-        ..Capabilities::default()
+        reports_context_usage: true,
+        permission_requests: true,
+        interrupt: true,
     }
 }
 
@@ -1972,8 +2560,14 @@ impl AgentDriver for ClaudeDriver {
         result
     }
 
-    async fn list_sessions(&mut self, _cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
-        self.unsupported("list_sessions (M2)")
+    async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+        self.enter()?;
+        let cwd = cwd.to_path_buf();
+        let result = self
+            .scan(move |projects| sessions::list_sessions(projects, &cwd))
+            .await;
+        self.leave();
+        result
     }
 
     async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
@@ -1988,31 +2582,48 @@ impl AgentDriver for ClaudeDriver {
     }
 
     async fn interrupt(&mut self) -> DriverResult<()> {
-        self.unsupported("interrupt (M3)")
+        self.enter()?;
+        let result = self.interrupt_checked().await;
+        self.leave();
+        result
     }
 
-    async fn compact(&mut self, _keep: Option<String>) -> DriverResult<()> {
-        self.unsupported("compact (M3)")
+    async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
+        self.enter()?;
+        let result = self.compact_checked(keep).await;
+        self.leave();
+        result
     }
 
-    async fn answer_permission(&mut self, _id: PermissionId, _d: Decision) -> DriverResult<()> {
-        self.unsupported("answer_permission (M3)")
+    async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
+        self.enter()?;
+        let result = self.answer_checked(&id, &d).await;
+        self.leave();
+        result
     }
 
-    async fn set_model(
-        &mut self,
-        _model: Option<&str>,
-        _effort: Option<Effort>,
-    ) -> DriverResult<()> {
-        self.unsupported("set_model (M3)")
+    async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()> {
+        self.enter()?;
+        let result = self.set_model_checked(model, effort).await;
+        self.leave();
+        result
     }
 
-    async fn describe_session(&mut self, _id: &SessionId) -> DriverResult<SessionSummary> {
-        self.unsupported("describe_session (M3)")
+    async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary> {
+        self.enter()?;
+        let id = id.clone();
+        let result = self
+            .scan(move |projects| sessions::describe_session(projects, &id))
+            .await;
+        self.leave();
+        result
     }
 
-    async fn set_permission_preset(&mut self, _preset: PermissionPreset) -> DriverResult<()> {
-        self.unsupported("set_permission_preset (M3)")
+    async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
+        self.enter()?;
+        let result = self.set_preset_checked(preset).await;
+        self.leave();
+        result
     }
 
     /// Stops the process with its limit, ends each task and removes the
@@ -2480,7 +3091,7 @@ mod tests {
             on_stdout_line(
                 &shared,
                 &format!(
-                    r#"{{"type":"control_request","request_id":"r1","request":{{"subtype":"{subtype}"}}}}"#
+                    r#"{{"type":"control_request","request_id":"r1","request":{{"subtype":"{subtype}","tool_name":"Bash","input":{{"command":"ls"}}}}}}"#
                 ),
             );
             assert!(!shared.lock().line_dropped, "{subtype}");
@@ -3455,6 +4066,701 @@ mod tests {
         assert!(
             late_rounds.is_empty(),
             "events after close in rounds {late_rounds:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // M3 (#274): permission requests, interrupt, compact, the window
+    // -----------------------------------------------------------------
+
+    /// A driver with a ready session and no process, a running turn of the
+    /// prompt `wire-1` with its `system/init`, the stdin requests, and the
+    /// shared state. The reader writes its answers through `state.writer`.
+    struct M3Rig {
+        driver: ClaudeDriver,
+        events: mpsc::Receiver<DriverEvent>,
+        stdin: mpsc::Receiver<WriteRequest>,
+        shared: Arc<Shared>,
+        _exit: watch::Sender<Option<ExitInfo>>,
+    }
+
+    fn m3_rig(turn: bool) -> M3Rig {
+        let (events, receiver) = mpsc::channel(64);
+        let mut driver = ClaudeDriver::new(
+            DriverContext {
+                member: MemberId::from("m"),
+                executable: PathBuf::from("/nonexistent/claude"),
+                env: Arc::new(AgentEnv::default()),
+                spawner: Arc::new(NoSpawner),
+                scratch_dir: PathBuf::from("/nonexistent/scratch"),
+                events: events.clone(),
+            },
+            Limits::default(),
+        );
+        let (writer, stdin) = mpsc::channel(16);
+        let shared = Arc::new(Shared::new(
+            events,
+            State {
+                ready: true,
+                session_id: Some(SessionId::from(SID)),
+                writer: Some(writer.clone()),
+                window_due: true,
+                ..State::default()
+            },
+        ));
+        if turn {
+            start_prompted_turn(&mut shared.lock(), "input-1", "wire-1");
+            on_stdout_line(&shared, &init_line());
+        }
+        let (exit_tx, exit) = watch::channel(None);
+        driver.opened = true;
+        driver.preset = PermissionPreset::Ask;
+        driver.session = Some(Session {
+            shared: Arc::clone(&shared),
+            writer,
+            exit,
+            tasks: Vec::new(),
+            _launch_dir: None,
+            next_request: 0,
+        });
+        M3Rig {
+            driver,
+            events: receiver,
+            stdin,
+            shared,
+            _exit: exit_tx,
+        }
+    }
+
+    impl M3Rig {
+        /// The events in the outbox, in order.
+        fn drain(&mut self) -> Vec<DriverEvent> {
+            let mut state = self.shared.lock();
+            let out: Vec<DriverEvent> = state.outbox.drain(..).map(|(_, event)| event).collect();
+            state.flushed = state.pushed;
+            drop(state);
+            while self.events.try_recv().is_ok() {}
+            out
+        }
+
+        fn line(&self, line: &str) {
+            on_stdout_line(&self.shared, line);
+        }
+
+        /// The stdin lines that wait, each answered as written.
+        fn written(&mut self) -> Vec<String> {
+            let mut lines = Vec::new();
+            while let Ok(request) = self.stdin.try_recv() {
+                let _ = request.done.send(Ok(()));
+                lines.push(request.line);
+            }
+            lines
+        }
+    }
+
+    /// Runs a driver call that writes one line, and answers the write.
+    async fn with_write<T>(
+        stdin: &mut mpsc::Receiver<WriteRequest>,
+        call: impl std::future::Future<Output = T>,
+    ) -> (T, Vec<String>) {
+        let mut lines = Vec::new();
+        let mut call = std::pin::pin!(call);
+        loop {
+            tokio::select! {
+                result = &mut call => {
+                    while let Ok(request) = stdin.try_recv() {
+                        let _ = request.done.send(Ok(()));
+                        lines.push(request.line);
+                    }
+                    return (result, lines);
+                }
+                Some(request) = stdin.recv() => {
+                    let _ = request.done.send(Ok(()));
+                    lines.push(request.line);
+                }
+            }
+        }
+    }
+
+    fn can_use_tool(id: &str, tool: &str, input: &Value, tool_use: &str) -> String {
+        serde_json::json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool,
+                "input": input, "description": "d", "tool_use_id": tool_use,
+                "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+                    "destination": "localSettings"}]}})
+        .to_string()
+    }
+
+    fn payload_of(line: &str) -> (String, Value) {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["type"], "control_response", "{line}");
+        assert_eq!(value["response"]["subtype"], "success", "{line}");
+        (
+            value["response"]["request_id"].as_str().unwrap().to_owned(),
+            value["response"]["response"].clone(),
+        )
+    }
+
+    fn interrupted_result() -> String {
+        format!(
+            r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","num_turns":2,"session_id":"{SID}","permission_denials":[{{"tool_name":"Bash"}}]}}"#
+        )
+    }
+
+    /// A request, its `PermissionRequest` with the key, Allow with the exact
+    /// input, and a repeat that writes nothing. No answer holds
+    /// `updatedPermissions`.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_goes_out_with_its_key_and_allow_sends_the_exact_input() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        let input = serde_json::json!({"command": "git commit -m x", "description": "Commit",
+            "timeout": 9});
+        rig.line(&can_use_tool("req-1", "Bash", &input, "toolu_1"));
+        // The same request two times gives one event.
+        rig.line(&can_use_tool("req-1", "Bash", &input, "toolu_1"));
+        let events = rig.drain();
+        let [DriverEvent::PermissionRequest(request)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(request.id, PermissionId::from("req-1"));
+        assert_eq!(request.tool, "Bash");
+        assert_eq!(request.input, input);
+        assert_eq!(
+            request.key,
+            r#"{"input":{"command":"git commit -m x"},"tool":"Bash"}"#
+        );
+        assert_eq!(request.note, None);
+        assert!(
+            rig.written().is_empty(),
+            "the driver answers nothing by itself"
+        );
+
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver
+                .answer_permission(PermissionId::from("req-1"), Decision::Allow),
+        )
+        .await;
+        result.unwrap();
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        let (id, payload) = payload_of(line);
+        assert_eq!(id, "req-1");
+        assert_eq!(
+            payload,
+            serde_json::json!({"behavior": "allow", "updatedInput": input})
+        );
+        assert!(!line.contains("updatedPermissions") && !line.contains("interrupt"));
+        // A repeat, and an unknown ID: `Ok`, nothing written.
+        for id in ["req-1", "req-unknown"] {
+            let (result, lines) = with_write(
+                &mut rig.stdin,
+                rig.driver
+                    .answer_permission(PermissionId::from(id), Decision::Allow),
+            )
+            .await;
+            result.unwrap();
+            assert!(lines.is_empty(), "{id}: {lines:?}");
+        }
+        // The answered request does not close at the end of the turn.
+        rig.line(&result_line());
+        let events = rig.drain();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::PermissionClosed { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// Two open requests (C4). Deny with a reason has no `interrupt`
+    /// member; the other request closes at the `result` of the turn, before
+    /// `TurnCompleted`.
+    #[tokio::test(start_paused = true)]
+    async fn two_open_requests_a_deny_and_a_close_at_the_result() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        let a = serde_json::json!({"file_path": "/outside/a.txt"});
+        let b = serde_json::json!({"file_path": "/outside/b.txt"});
+        rig.line(&can_use_tool("req-a", "Read", &a, "toolu_a"));
+        rig.line(&can_use_tool("req-b", "Read", &b, "toolu_b"));
+        assert_eq!(rig.drain().len(), 2);
+        assert_eq!(rig.shared.lock().requests.len(), 2);
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver.answer_permission(
+                PermissionId::from("req-a"),
+                Decision::Deny {
+                    reason: Some("not that file".into()),
+                },
+            ),
+        )
+        .await;
+        result.unwrap();
+        let (_, payload) = payload_of(&lines[0]);
+        assert_eq!(
+            payload,
+            serde_json::json!({"behavior": "deny", "message": "not that file"})
+        );
+        rig.line(&result_line());
+        let events = rig.drain();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    DriverEvent::PermissionClosed { id },
+                    DriverEvent::TurnCompleted { .. }
+                ] if id.as_str() == "req-b"
+            ),
+            "{events:?}"
+        );
+        assert!(rig.shared.lock().requests.is_empty());
+    }
+
+    /// Stop turn (design-m3 10.2): `DenyAndStop` sends `interrupt: true`,
+    /// the `aborted_streaming` result is `Interrupted`, and the interrupt
+    /// after it sends nothing (no turn runs).
+    #[tokio::test(start_paused = true)]
+    async fn deny_and_stop_ends_the_turn_interrupted_and_a_late_interrupt_sends_nothing() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        let input = serde_json::json!({"command": "touch c4-d.txt"});
+        rig.line(&can_use_tool("req-s", "Bash", &input, "toolu_s"));
+        rig.drain();
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver
+                .answer_permission(PermissionId::from("req-s"), Decision::DenyAndStop),
+        )
+        .await;
+        result.unwrap();
+        let (_, payload) = payload_of(&lines[0]);
+        assert_eq!(
+            payload,
+            serde_json::json!({"behavior": "deny", "message": "The human stopped this turn.",
+                "interrupt": true})
+        );
+        rig.line(&interrupted_result());
+        let events = rig.drain();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [DriverEvent::TurnCompleted {
+                    stop: StopReason::Interrupted,
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// C4: an interrupt while a request waits. The interrupt is one control
+    /// request with `cancel_queued: true`; `control_cancel_request` closes
+    /// the request with no answer; the turn ends `Interrupted`.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_while_a_request_waits_closes_it_at_the_cancel() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        let input = serde_json::json!({"command": "touch c4-c.txt"});
+        rig.line(&can_use_tool("req-c", "Bash", &input, "toolu_c"));
+        rig.drain();
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["type"], "control_request");
+        assert_eq!(
+            value["request"],
+            serde_json::json!({"subtype": "interrupt", "cancel_queued": true})
+        );
+        rig.line(r#"{"type":"control_cancel_request","request_id":"req-c"}"#);
+        rig.line(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{},"response":{{"still_queued":[],"cancelled":[]}}}}}}"#,
+            value["request_id"]
+        ));
+        rig.line(&interrupted_result());
+        let events = rig.drain();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    DriverEvent::PermissionClosed { id },
+                    DriverEvent::TurnCompleted {
+                        stop: StopReason::Interrupted,
+                        ..
+                    }
+                ] if id.as_str() == "req-c"
+            ),
+            "{events:?}"
+        );
+        // The answer after the close writes nothing.
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver
+                .answer_permission(PermissionId::from("req-c"), Decision::Allow),
+        )
+        .await;
+        result.unwrap();
+        assert!(lines.is_empty());
+    }
+
+    /// The exit of the process closes each open request before the failed
+    /// end of the turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_exit_closes_each_open_request() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        rig.line(&can_use_tool(
+            "req-x",
+            "Write",
+            &serde_json::json!({"file_path": "/a", "content": "c"}),
+            "toolu_x",
+        ));
+        rig.drain();
+        on_exit(&rig.shared, Some(1));
+        let events = rig.drain();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| match event {
+                DriverEvent::Error { .. } => "error",
+                DriverEvent::PermissionClosed { .. } => "closed",
+                DriverEvent::TurnCompleted { .. } => "end",
+                DriverEvent::Exited { .. } => "exited",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["error", "closed", "end", "exited"], "{events:?}");
+    }
+
+    /// The tool result of the call of a request closes the request.
+    #[tokio::test(start_paused = true)]
+    async fn the_tool_result_of_a_request_closes_it() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        rig.line(&can_use_tool(
+            "req-t",
+            "Bash",
+            &serde_json::json!({"command": "ls"}),
+            "toolu_t",
+        ));
+        rig.drain();
+        rig.line(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_t","is_error":true,"content":"x"}}]}},"parent_tool_use_id":null,"session_id":"{SID}"}}"#
+        ));
+        let events = rig.drain();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [DriverEvent::PermissionClosed { id }, DriverEvent::ToolResult { .. }]
+                    if id.as_str() == "req-t"
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// #263, decision 7: a request that is too large (a cut line with a
+    /// readable `request_id`, or an input over the budget) is denied by its
+    /// ID with the text of design-m3 5.2, and a recoverable `Error`
+    /// follows. A request with no turn is denied with no `Error`. No answer
+    /// of the driver holds `interrupt` or `updatedPermissions`.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_the_driver_cannot_give_is_denied_by_its_id() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        let head = br#"{"type":"control_request","request_id":"req-big","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"content":"aaaa"#;
+        on_line_bytes(
+            &rig.shared,
+            &Line {
+                bytes: head.to_vec(),
+                cut: true,
+                total: MAX_LINE_BYTES + 1,
+            },
+        );
+        let big = "y".repeat(crate::drivers::claude::protocol::MAX_KEPT_VALUE_BYTES + 10);
+        rig.line(&can_use_tool(
+            "req-cut",
+            "Write",
+            &serde_json::json!({"file_path": "/a", "content": big}),
+            "toolu_cut",
+        ));
+        rig.line(r#"{"type":"control_request","request_id":"req-bad","request":{"subtype":"can_use_tool","input":{"a":1}}}"#);
+        let events = rig.drain();
+        assert_eq!(events.len(), 3, "{events:?}");
+        for (event, text) in events.iter().zip([
+            super::super::permissions::TOO_LARGE_MESSAGE,
+            super::super::permissions::TOO_LARGE_MESSAGE,
+            super::super::permissions::UNREADABLE_MESSAGE,
+        ]) {
+            assert_eq!(
+                event,
+                &DriverEvent::Error {
+                    message: text.to_owned(),
+                    kind: ErrorKind::Other,
+                    recoverable: true,
+                }
+            );
+        }
+        let lines = rig.written();
+        let answers: Vec<(String, Value)> = lines.iter().map(|line| payload_of(line)).collect();
+        assert_eq!(
+            answers,
+            [
+                (
+                    "req-big".to_owned(),
+                    serde_json::json!({"behavior": "deny", "message": super::super::permissions::TOO_LARGE_MESSAGE})
+                ),
+                (
+                    "req-cut".to_owned(),
+                    serde_json::json!({"behavior": "deny", "message": super::super::permissions::TOO_LARGE_MESSAGE})
+                ),
+                (
+                    "req-bad".to_owned(),
+                    serde_json::json!({"behavior": "deny", "message": super::super::permissions::UNREADABLE_MESSAGE})
+                ),
+            ]
+        );
+        assert!(rig.shared.lock().requests.is_empty());
+        // No turn runs: a deny, and no event.
+        rig.line(&result_line());
+        rig.drain();
+        rig.line(&can_use_tool(
+            "req-idle",
+            "Bash",
+            &serde_json::json!({"command": "ls"}),
+            "toolu_i",
+        ));
+        assert!(rig.drain().is_empty());
+        let lines = rig.written();
+        assert_eq!(payload_of(&lines[0]).0, "req-idle");
+    }
+
+    /// PRD 8.6 (5.1): no silence warning while a request waits; after the
+    /// answer, the silence counts again from the answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_silence_counts_again_after_the_answer() {
+        let limits = short_limits();
+        let mut rig = m3_rig(true);
+        rig.line(&can_use_tool(
+            "req-w",
+            "Bash",
+            &serde_json::json!({"command": "ls"}),
+            "toolu_w",
+        ));
+        assert_eq!(timer_kind(&rig.shared, &limits), None);
+        tokio::time::advance(limits.silence_warning * 2).await;
+        assert_eq!(timer_kind(&rig.shared, &limits), None);
+        let (result, _) = with_write(
+            &mut rig.stdin,
+            rig.driver
+                .answer_permission(PermissionId::from("req-w"), Decision::Allow),
+        )
+        .await;
+        result.unwrap();
+        let next = next_timer(&rig.shared.lock(), &limits).unwrap();
+        assert_eq!(next.1, Timer::Silence);
+        assert!(next.0 >= Instant::now() + limits.silence_warning - Duration::from_secs(1));
+    }
+
+    /// C6: `get_context_usage` goes out at most one time: with the prompt
+    /// after the first turn of the process. The `Usage` of a later turn has
+    /// `maxTokens`; the first turn has no window.
+    #[tokio::test(start_paused = true)]
+    async fn the_window_is_asked_one_time_and_fills_later_usage() {
+        let mut rig = m3_rig(false);
+        let usage_turn = |rig: &mut M3Rig| {
+            rig.line(&init_line());
+            rig.line(&format!(
+                r#"{{"type":"assistant","message":{{"id":"m1","model":"x","content":[],"usage":{{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":1}}}},"parent_tool_use_id":null,"session_id":"{SID}"}}"#
+            ));
+            rig.line(&format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"session_id":"{SID}","usage":{{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}}}}"#
+            ));
+            rig.drain()
+                .into_iter()
+                .find_map(|event| match event {
+                    DriverEvent::Usage { context_window, .. } => Some(context_window),
+                    _ => None,
+                })
+                .expect("a Usage")
+        };
+        let mut requests = Vec::new();
+        let mut windows = Vec::new();
+        for turn in 0..3 {
+            let (result, lines) = with_write(
+                &mut rig.stdin,
+                rig.driver.prompt(TurnInput {
+                    id: InputId::from(format!("in-{turn}")),
+                    text: "hello".to_owned(),
+                }),
+            )
+            .await;
+            result.unwrap();
+            let user: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+            assert_eq!(user["type"], "user");
+            for line in &lines[..lines.len() - 1] {
+                let value: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(value["request"]["subtype"], "get_context_usage");
+                requests.push(value["request_id"].as_str().unwrap().to_owned());
+            }
+            let wire = user["uuid"].as_str().unwrap().to_owned();
+            rig.line(&lifecycle_line(&wire, "started"));
+            if turn == 1 {
+                // The reply comes while the second turn runs. It holds only
+                // the counts after the parse.
+                rig.line(&format!(
+                    r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{}","response":{{"maxTokens":400000,"totalTokens":60,"memoryFiles":[{{"path":"/HOME/SECRET"}}]}}}}}}"#,
+                    requests[0]
+                ));
+            }
+            windows.push(usage_turn(&mut rig));
+        }
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(windows, [None, Some(400_000), Some(400_000)]);
+    }
+
+    /// `/compact` (#6): success only with a boundary or `compact_result`
+    /// before the `result`; the `Compacted { Requested }` event goes out
+    /// before the return. A `/compact` that does nothing is an error.
+    #[tokio::test(start_paused = true)]
+    async fn compact_waits_for_its_result_and_needs_a_compaction() {
+        for compacts in [true, false] {
+            let mut rig = m3_rig(false);
+            let shared = Arc::clone(&rig.shared);
+            let feeder = async {
+                // Wait for the write of the command.
+                let request = rig.stdin.recv().await.unwrap();
+                let _ = request.done.send(Ok(()));
+                let value: Value = serde_json::from_str(&request.line).unwrap();
+                assert_eq!(value["message"]["content"], "/compact Keep the port.");
+                if compacts {
+                    on_stdout_line(
+                        &shared,
+                        &format!(
+                            r#"{{"type":"system","subtype":"status","status":"compacting","session_id":"{SID}"}}"#
+                        ),
+                    );
+                    on_stdout_line(
+                        &shared,
+                        &format!(
+                            r#"{{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"{SID}"}}"#
+                        ),
+                    );
+                }
+                on_stdout_line(&shared, &init_line());
+                if compacts {
+                    on_stdout_line(
+                        &shared,
+                        &format!(
+                            r#"{{"type":"system","subtype":"compact_boundary","session_id":"{SID}","compact_metadata":{{"trigger":"manual","pre_tokens":11049}}}}"#
+                        ),
+                    );
+                    on_stdout_line(
+                        &shared,
+                        &format!(
+                            r#"{{"type":"user","message":{{"role":"user","content":"SUMMARY-TEXT"}},"parent_tool_use_id":null,"isSynthetic":true,"session_id":"{SID}"}}"#
+                        ),
+                    );
+                }
+                on_stdout_line(
+                    &shared,
+                    &format!(
+                        r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"compact","session_id":"{SID}"}}"#
+                    ),
+                );
+            };
+            let (result, ()) = tokio::join!(
+                rig.driver.compact(Some("Keep\nthe port.".to_owned())),
+                feeder
+            );
+            let events: Vec<DriverEvent> =
+                std::iter::from_fn(|| rig.events.try_recv().ok()).collect();
+            if compacts {
+                result.unwrap();
+                assert_eq!(
+                    events,
+                    [DriverEvent::Compacted {
+                        cause: crate::drivers::CompactionCause::Requested,
+                        before_tokens: Some(11049)
+                    }]
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(DriverError::Protocol(_))),
+                    "{result:?}"
+                );
+                assert!(events.is_empty(), "{events:?}");
+            }
+            assert!(rig.shared.lock().parser.running_turn().is_none());
+        }
+    }
+
+    /// `set_model` and `set_permission_preset` need no turn; the default of
+    /// the CLI and a change to or from Full auto need a new process.
+    #[tokio::test(start_paused = true)]
+    async fn restart_needed_for_the_cli_default_and_for_full_auto() {
+        let mut rig = m3_rig(false);
+        rig.driver.model = Some("haiku".to_owned());
+        assert!(matches!(
+            rig.driver.set_model(None, None).await,
+            Err(DriverError::RestartNeeded(_))
+        ));
+        rig.driver.effort = Some(Effort::Low);
+        assert!(matches!(
+            rig.driver.set_model(Some("haiku"), None).await,
+            Err(DriverError::RestartNeeded(_))
+        ));
+        assert!(matches!(
+            rig.driver
+                .set_permission_preset(PermissionPreset::FullAuto)
+                .await,
+            Err(DriverError::RestartNeeded(_))
+        ));
+        rig.driver.preset = PermissionPreset::FullAuto;
+        assert!(matches!(
+            rig.driver
+                .set_permission_preset(PermissionPreset::Ask)
+                .await,
+            Err(DriverError::RestartNeeded(_))
+        ));
+        // The same preset is no change.
+        rig.driver
+            .set_permission_preset(PermissionPreset::FullAuto)
+            .await
+            .unwrap();
+        assert!(rig.written().is_empty());
+        // A running turn refuses each of them.
+        start_prompted_turn(&mut rig.shared.lock(), "input-9", "wire-9");
+        assert!(matches!(
+            rig.driver
+                .set_permission_preset(PermissionPreset::EditWorktree)
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(matches!(
+            rig.driver.compact(None).await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert_eq!(
+            rig.driver.capabilities(),
+            Capabilities {
+                resume: true,
+                list_sessions: true,
+                steer: false,
+                compact: true,
+                compact_keep: true,
+                set_model_live: true,
+                effort_levels: Effort::ALL.to_vec(),
+                reports_context_usage: true,
+                permission_requests: true,
+                interrupt: true,
+            }
         );
     }
 }
