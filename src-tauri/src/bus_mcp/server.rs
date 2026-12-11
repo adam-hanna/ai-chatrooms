@@ -2791,6 +2791,27 @@ mod tests {
             let open = timed_call(&moderator, "close_room", json!({"summary": "again"})).await;
             assert_eq!(text(&open), HubError::CloseProposalOpen(seq).to_string());
 
+            // `request_compact` (`docs/design-m3.md`, section 11.3): the
+            // action of the policy of the agent, also for the moderator
+            // itself. Another agent gets `NotModerator`.
+            let compact =
+                timed_call(&moderator, "request_compact", json!({"member": "impl"})).await;
+            assert_eq!(compact.is_error, Some(false), "{}", text(&compact));
+            assert_eq!(
+                compact.structured_content,
+                Some(json!({"member": "impl", "action": "compact"}))
+            );
+            let own = timed_call(&moderator, "request_compact", json!({"member": "lead"})).await;
+            assert_eq!(own.is_error, Some(false), "{}", text(&own));
+            let action = own.structured_content.unwrap()["action"].clone();
+            assert!(action == "compact" || action == "restart", "{action}");
+            let unknown =
+                timed_call(&moderator, "request_compact", json!({"member": "nobody"})).await;
+            assert_eq!(unknown.is_error, Some(true));
+            assert!(text(&unknown).starts_with("unknown member \"nobody\""));
+            let refused = timed_call(&agent, "request_compact", json!({"member": "impl"})).await;
+            assert_eq!(text(&refused), HubError::NotModerator.to_string());
+
             // The unknown-tool text names the tools of the member.
             // M3: `request_compact` is a moderator tool now.
             let unknown = timed_call(&agent, "compact", json!({})).await;

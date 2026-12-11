@@ -3,9 +3,11 @@
 //! 7.1).
 //!
 //! The batch carries each change of the roster and the brief since the last
-//! turn of the agent (#210): the protocol card of a live session does not
-//! change, so the turn input brings the change. The hub keeps the revisions
-//! that each input carries (`input_revs`). When the agent got the input
+//! turn of the agent (#210), and each change of the role or the prompt of
+//! the agent itself (the `[you]` block, `docs/design-m3.md`, section 11.4):
+//! the protocol card of a live session does not change, so the turn input
+//! brings the change. The hub keeps the revisions of the parts that each
+//! input carries (`input_revs`, section 8.5). When the agent got the input
 //! (`Done` or a counted `Retry`), [`Hub::finish_revs`] writes them to
 //! `members.seen`. A retry with no attempt, a crash and a restart keep the
 //! old `seen`, so the change comes again: a repeat, never a loss. At startup
@@ -13,7 +15,7 @@
 //! now as its `seen` ([`Hub::seen_at_start`]).
 
 use super::actor::Hub;
-use super::{ItemRouting, PartialRevs, RosterEntry, TurnBatch, TurnItem};
+use super::{ItemRouting, PartialRevs, RosterEntry, SelfUpdate, TurnBatch, TurnItem};
 use crate::model::{
     ContextRevs, Delivery, InputId, Member, MemberId, MemberKind, Message, Room, RoomState,
 };
@@ -67,19 +69,22 @@ impl Hub {
             .filter(|item| matches!(item.routing, ItemRouting::NeedsRouting { .. }))
             .count();
 
-        // The context of the room now, and what the agent has
-        // (`docs/design-m2.md`, section 7.1).
+        // The context of the room and of the agent now, and what the agent
+        // has (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`,
+        // section 11.4).
         let roster_changed = room.roster_rev > member.seen.roster;
         let brief_changed = room.brief_rev > member.seen.brief;
-        if roster_changed || brief_changed {
-            // M2 behaviour: the revisions of the room for both parts. Issue
-            // #276 keeps only the parts that the batch carried
-            // (`docs/design-m3.md`, section 8.5) and adds the prompt.
-            let revs = PartialRevs {
-                roster: Some(room.roster_rev),
-                brief: Some(room.brief_rev),
-                prompt: None,
-            };
+        let you_changed = member.prompt_rev > member.seen.prompt;
+        // Only the parts that the batch carries (`docs/design-m3.md`,
+        // section 8.5): a compaction inside the turn can reset `seen` of a
+        // part that the turn did not carry, and the finish must not raise
+        // it again.
+        let revs = PartialRevs {
+            roster: roster_changed.then_some(room.roster_rev),
+            brief: brief_changed.then_some(room.brief_rev),
+            prompt: you_changed.then_some(member.prompt_rev),
+        };
+        if revs != PartialRevs::default() {
             self.input_revs.insert(input.clone(), revs);
         }
 
@@ -90,8 +95,10 @@ impl Hub {
             roster: roster_changed.then(|| roster_entries(roster)),
             brief: brief_changed.then(|| room.brief.clone()),
             needs_routing: u32::try_from(needs_routing).unwrap_or(u32::MAX),
-            // Issue #276 builds the `[you]` block (section 11.4).
-            you: None,
+            you: you_changed.then(|| SelfUpdate {
+                role: member.role.clone(),
+                prompt: member.prompt.clone(),
+            }),
         }
     }
 
@@ -167,11 +174,12 @@ impl Hub {
     /// move back, so `seen` is never ahead of the card. A failure is logged:
     /// the update then comes one more time, which is no loss.
     pub(super) async fn seen_at_start(&mut self, room: &Room, members: &[Member]) {
-        // The prompt part stays as it is until issue #276 (section 11.4).
+        // The card of a new session also holds the role and the prompt of
+        // now (`docs/design-m3.md`, section 11.4).
         let now = |member: &Member| ContextRevs {
             roster: room.roster_rev,
             brief: room.brief_rev,
-            prompt: member.seen.prompt,
+            prompt: member.prompt_rev,
         };
         let sessions = self.store.supervisor();
         for member in members.iter().filter(|member| {

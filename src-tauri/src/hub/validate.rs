@@ -13,9 +13,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::model::{
-    ALL_MEMBERS, CatchUpKind, HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_CATCH_UP_COUNT, MAX_NAME_LEN,
-    Member, MemberId, MemberKind, MessageDraft, MessageKind, NewMember, NewRoom, Room, RoomId,
-    RoomSettings, RoomState, SETTINGS_LIMITS, Seq,
+    ALL_MEMBERS, AdoptSession, AgentSettings, COMPACT_THRESHOLD_RANGE, CatchUpKind,
+    HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_CATCH_UP_COUNT, MAX_NAME_LEN, Member, MemberId,
+    MemberKind, MessageDraft, MessageKind, NewMember, NewRoom, Room, RoomId, RoomSettings,
+    RoomState, SETTINGS_LIMITS, Seq,
 };
 
 use super::HubError;
@@ -253,6 +254,12 @@ pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
 /// - The room has fewer than [`MAX_AGENTS`] active agents.
 /// - The agent is the moderator only when the room has no active moderator
 ///   (decision 5: a change of the moderator is M3).
+/// - An adopted session (`docs/design-m3.md`, section 9.2) has a session
+///   ID and an absolute working directory, the user confirmed that it is
+///   closed in the terminal (`terminalClosed`), and the agent has no
+///   worktree. That no member uses the session is a check of the hub
+///   (`Store::session_owner`, [`HubError::SessionInUse`]), and that the
+///   directory is the one of the CLI is a check of the command.
 /// - The agent has a worktree only when the room has a repository path.
 ///   That the path is the top-level folder of a git repository is a check
 ///   of the command `add_member` (`inspect`, before the hub) and of the
@@ -317,6 +324,9 @@ pub fn validate_new_member(
             moderator.name
         )));
     }
+    if let Some(adopt) = &member.adopt {
+        check_adoption(adopt, agent.worktree)?;
+    }
     if agent.worktree && room.repo_path.as_deref().is_none_or(str::is_empty) {
         return Err(invalid_room(
             "the room has no repository; turn off the worktree of the agent",
@@ -342,6 +352,83 @@ pub fn validate_new_member(
         }
     }
     Ok(())
+}
+
+/// The checks of an adopted session that need no read (`docs/design-m3.md`,
+/// section 9.2).
+fn check_adoption(adopt: &AdoptSession, worktree: bool) -> Result<(), HubError> {
+    if adopt.session_id.as_str().trim().is_empty() {
+        return Err(invalid_room(
+            "the session ID is empty; paste the ID of a session",
+        ));
+    }
+    if adopt.cwd.is_empty() || !Path::new(&adopt.cwd).is_absolute() {
+        return Err(invalid_room(
+            "the folder of the session is not an absolute path; select the session again",
+        ));
+    }
+    if !adopt.terminal_closed {
+        return Err(invalid_room(
+            "confirm that the session is closed in the terminal",
+        ));
+    }
+    if worktree {
+        return Err(invalid_room(
+            "an adopted session works in its own folder; turn off the worktree of the agent",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the settings of an Edit (`docs/design-m3.md`, section 10.1): the
+/// rules of the agent form. The threshold is in
+/// [`COMPACT_THRESHOLD_RANGE`], and a model is `None` (the default of the
+/// CLI) or a name with a visible character. The role and the prompt have
+/// no rule, as in the agent form of a new agent.
+///
+/// # Errors
+///
+/// [`HubError::InvalidSettings`] with a text that names the field.
+pub fn validate_agent_settings(settings: &AgentSettings) -> Result<(), HubError> {
+    let threshold = settings.compact_threshold;
+    if !COMPACT_THRESHOLD_RANGE.contains(&threshold) {
+        return Err(HubError::InvalidSettings(format!(
+            "compactThreshold must be {} to {}; it is {threshold}",
+            COMPACT_THRESHOLD_RANGE.start(),
+            COMPACT_THRESHOLD_RANGE.end()
+        )));
+    }
+    if settings
+        .model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(HubError::InvalidSettings(
+            "model is empty; select a model or the default of the CLI".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The agent that `request_compact` names (`docs/design-m3.md`, section
+/// 11.3): an active agent of `roster` with the name `target`. The name loses
+/// one leading `@`, as a name of `send`. The caller can name itself.
+///
+/// # Errors
+///
+/// [`HubError::UnknownMember`] with the names of the active agents.
+pub fn compact_target<'a>(target: &str, roster: &'a [Member]) -> Result<&'a Member, HubError> {
+    let name = target.strip_prefix('@').unwrap_or(target);
+    let agents = roster
+        .iter()
+        .filter(|member| member.kind == MemberKind::Agent && member.removed_at.is_none());
+    agents
+        .clone()
+        .find(|member| member.name == name)
+        .ok_or_else(|| HubError::UnknownMember {
+            name: echo(name),
+            members: agents.map(|member| member.name.clone()).collect(),
+        })
 }
 
 /// Checks a draft from `sender` against its room and the roster of the room
@@ -3147,5 +3234,171 @@ mod m2_tests {
             member_err(&joiner("docs", summary), &room(0), &roster),
             text
         );
+    }
+}
+
+#[cfg(test)]
+mod m3_tests {
+    //! The M3 checks: an adopted session, the settings of an Edit, and the
+    //! target of `request_compact` (`docs/design-m3.md`, sections 9.2, 10.1
+    //! and 11.3).
+
+    use super::fixtures::*;
+    use super::*;
+    use crate::model::{CatchUp, ContextPolicy, NewAgent, PermissionPreset, ProviderId, SessionId};
+
+    fn adopted(adopt: AdoptSession) -> NewMember {
+        NewMember {
+            agent: NewAgent {
+                name: "old".into(),
+                role: "implementer".into(),
+                provider: ProviderId::from("test-provider"),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                is_moderator: false,
+                worktree: false,
+                permission_preset: PermissionPreset::Ask,
+                context_policy: None,
+                compact_threshold: None,
+            },
+            catch_up: CatchUp::default(),
+            adopt: Some(adopt),
+        }
+    }
+
+    fn adopt() -> AdoptSession {
+        AdoptSession {
+            session_id: SessionId::from("vendor-1"),
+            cwd: "/repo".into(),
+            terminal_closed: true,
+        }
+    }
+
+    fn settings() -> AgentSettings {
+        AgentSettings {
+            role: "reviewer".into(),
+            prompt: "check the tests".into(),
+            model: None,
+            effort: None,
+            permission_preset: PermissionPreset::EditWorktree,
+            context_policy: ContextPolicy::Compact,
+            compact_threshold: 75,
+        }
+    }
+
+    fn room_err(member: &NewMember) -> String {
+        let error = validate_new_member(member, &room(0), &roster()).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        error.to_string()
+    }
+
+    #[test]
+    fn an_adopted_session_passes_with_each_confirmation() {
+        validate_new_member(&adopted(adopt()), &room(0), &roster()).unwrap();
+    }
+
+    #[test]
+    fn an_adopted_session_needs_the_confirmation_of_the_terminal() {
+        let member = adopted(AdoptSession {
+            terminal_closed: false,
+            ..adopt()
+        });
+        assert_eq!(
+            room_err(&member),
+            "confirm that the session is closed in the terminal"
+        );
+    }
+
+    #[test]
+    fn an_adopted_session_has_no_worktree() {
+        let mut member = adopted(adopt());
+        member.agent.worktree = true;
+        assert_eq!(
+            room_err(&member),
+            "an adopted session works in its own folder; turn off the worktree of the agent"
+        );
+    }
+
+    #[test]
+    fn an_adopted_session_has_an_id_and_an_absolute_folder() {
+        for id in ["", "  "] {
+            let member = adopted(AdoptSession {
+                session_id: SessionId::from(id),
+                ..adopt()
+            });
+            assert_eq!(
+                room_err(&member),
+                "the session ID is empty; paste the ID of a session"
+            );
+        }
+        for cwd in ["", "repo", "./repo"] {
+            let member = adopted(AdoptSession {
+                cwd: cwd.into(),
+                ..adopt()
+            });
+            assert_eq!(
+                room_err(&member),
+                "the folder of the session is not an absolute path; select the session again"
+            );
+        }
+    }
+
+    #[test]
+    fn the_threshold_of_an_edit_is_50_to_95() {
+        for good in [50, 75, 95] {
+            validate_agent_settings(&AgentSettings {
+                compact_threshold: good,
+                ..settings()
+            })
+            .unwrap();
+        }
+        for bad in [0, 49, 96, 255] {
+            let error = validate_agent_settings(&AgentSettings {
+                compact_threshold: bad,
+                ..settings()
+            })
+            .unwrap_err();
+            assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("compactThreshold must be 50 to 95; it is {bad}")
+            );
+        }
+    }
+
+    #[test]
+    fn the_model_of_an_edit_is_the_default_or_a_name() {
+        validate_agent_settings(&AgentSettings {
+            model: Some("a-model".into()),
+            ..settings()
+        })
+        .unwrap();
+        for empty in ["", " "] {
+            let error = validate_agent_settings(&AgentSettings {
+                model: Some(empty.into()),
+                ..settings()
+            })
+            .unwrap_err();
+            assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn the_target_of_request_compact_is_an_active_agent() {
+        let mut roster = roster();
+        assert_eq!(compact_target("impl", &roster).unwrap().name, "impl");
+        assert_eq!(compact_target("@impl", &roster).unwrap().name, "impl");
+        roster[1].removed_at = Some(1);
+        for name in ["human", "reviewer", "nobody", "Impl"] {
+            let error = compact_target(name, &roster).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unknown member \"{name}\"; members are: impl, tester")
+            );
+        }
+        let long = "x".repeat(200);
+        let text = compact_target(&long, &roster).unwrap_err().to_string();
+        assert!(text.len() < 120, "{text}");
     }
 }

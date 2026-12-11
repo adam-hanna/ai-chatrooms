@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use super::HubError;
 use super::actor::{After, Hub};
-use super::members::{adoption_of, agent_fields};
+use super::members::agent_fields;
 use super::validate::{validate_new_member, validate_settings};
 use crate::events::UiEvent;
 use crate::model::{
@@ -30,7 +30,7 @@ use crate::model::{
     MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, RoomAction,
     RoomEventKind, RoomId, RoomPatch, RoomState, RoomSummary, RoutingState, Seq,
 };
-use crate::store::NewMessage;
+use crate::store::{NewMessage, StoreError};
 use crate::worktree::plan;
 
 /// The body of the `system` message to the moderator for the catch-up
@@ -292,7 +292,7 @@ impl Hub {
         };
 
         // `docs/design-m3.md`, sections 3.3, 7.1 and 9.2 (`members.rs`).
-        let adoption = adoption_of(&member)?;
+        let adoption = self.adoption_of(&member).await?;
         let fields = agent_fields(&member.agent);
         let NewMember {
             agent, catch_up, ..
@@ -353,7 +353,16 @@ impl Hub {
             adopt_session: adoption.as_ref().map(|(session, _)| session.clone()),
         };
 
-        let updated = self.writer.add_member(&joiner).await?;
+        let updated = match self.writer.add_member(&joiner).await {
+            Ok(updated) => updated,
+            // The checks above ran in this task, so for an adopted session
+            // only `one_adopter` can refuse the row: the last guard of the
+            // adopt check (`docs/design-m3.md`, section 9.2).
+            Err(StoreError::Conflict(_)) if adoption.is_some() => {
+                return Err(HubError::SessionInUse);
+            }
+            Err(error) => return Err(error.into()),
+        };
         joiner.joined_seq = updated.next_seq;
         joiner.seen = ContextRevs {
             roster: updated.roster_rev,

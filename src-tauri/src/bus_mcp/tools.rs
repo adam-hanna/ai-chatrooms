@@ -450,8 +450,9 @@ struct RequestCompactArgs {
 }
 
 /// `request_compact` (`docs/design-m3.md`, section 11.3). The hub makes the
-/// checks after the moderator check and gives the action of the policy.
-/// Wave 0 (#270) gives the call; issue #276 writes the hub side.
+/// checks after the moderator check and gives the action of the policy. The
+/// hub matches the name with one leading `@` removed and with no other
+/// change, so the `member` of the result is the name of the member row.
 async fn request_compact(
     hub: &HubHandle,
     store: &Store,
@@ -463,7 +464,9 @@ async fn request_compact(
     let target = optional_string("member", Some(args.member))?.unwrap_or_default();
     let answer = hub.request_compact(member.member.clone(), target.clone());
     let action = moderator_answer(answer, member, REQUEST_COMPACT).await?;
-    Ok(json!({ "member": target, "action": action.as_str() }))
+    // The same rule as `hub::validate::compact_target`.
+    let name = target.strip_prefix('@').unwrap_or(&target);
+    Ok(json!({ "member": name, "action": action.as_str() }))
 }
 
 /// Checks that the caller is an active member of the room of its token and
@@ -1787,9 +1790,23 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, json!({"member": "impl", "action": "restart"}));
+        // A leading `@` is not in the result: the name of the member row.
+        let result = call(
+            &hub,
+            &fixture.store,
+            &moderator,
+            REQUEST_COMPACT,
+            json!({"member": "@impl"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"member": "impl", "action": "restart"}));
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![(lead.id.clone(), "impl".to_owned())]
+            vec![
+                (lead.id.clone(), "impl".to_owned()),
+                (lead.id.clone(), "@impl".to_owned())
+            ]
         );
     }
 
