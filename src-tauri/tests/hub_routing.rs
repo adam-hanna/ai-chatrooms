@@ -28,12 +28,6 @@ use ai_chatrooms::model::{
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewMessage, Store};
 use tokio::task::JoinHandle;
 
-/// The margin of the timeout tests for a restart, in milliseconds. After a
-/// restart the hub reads the deadline from `created_at`, which the store
-/// takes from the system time. The manual clock starts at the system time,
-/// and a test runs in much less than this margin.
-const RESTART_MARGIN: i64 = 60_000;
-
 /// A call of the hub to the supervisor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Signal {
@@ -78,6 +72,13 @@ impl SupervisorLink for Link {
     }
 }
 
+/// Opens the store at `path` with the clock of the hub.
+async fn open_store(path: &Path, clock: &Arc<ManualClock>) -> Store {
+    Store::open_with_clock(path, Arc::clone(clock) as Arc<dyn WallClock>)
+        .await
+        .unwrap()
+}
+
 /// The real hub on a temporary database.
 struct Harness {
     dir: tempfile::TempDir,
@@ -92,11 +93,14 @@ struct Harness {
 impl Harness {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        // The hub and the store use the same manual clock. After a restart
+        // the hub reads each deadline from a row, so the tests of a deadline
+        // are exact to the millisecond.
+        let clock = Arc::new(ManualClock::new(SystemClock.now()));
+        let store = open_store(&dir.path().join(DATABASE_FILE), &clock).await;
         let writer = store.take_hub_writer().unwrap();
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
-        let clock = Arc::new(ManualClock::new(SystemClock.now()));
         let (hub, task) = start(writer, &store, &link, &sink, &clock);
         Self {
             dir,
@@ -121,7 +125,7 @@ impl Harness {
     {
         self.hub.shutdown().await;
         self.task.take().unwrap().await.unwrap();
-        let store = Store::open(&self.db()).await.unwrap();
+        let store = open_store(&self.db(), &self.clock).await;
         let mut writer = store.take_hub_writer().unwrap();
         write(&mut writer).await;
         let (hub, task) = start(writer, &store, &self.link, &self.sink, &self.clock);
@@ -997,7 +1001,10 @@ async fn a_deadline_from_before_a_restart_fires_after_it() {
     h.restart().await;
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
-    h.clock.advance(timeout() / 2 + RESTART_MARGIN);
+    h.clock.advance(timeout() / 2 - 1);
+    h.settle(&room).await;
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    h.clock.advance(1);
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
 }
@@ -1303,10 +1310,10 @@ async fn a_close_stops_the_escalation_and_a_reopen_arms_it_again() {
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
     h.restart().await;
-    h.clock.advance(timeout() - RESTART_MARGIN);
+    h.clock.advance(timeout() - 1);
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
-    h.clock.advance(RESTART_MARGIN * 2);
+    h.clock.advance(1);
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
     assert!(
@@ -1364,7 +1371,7 @@ async fn a_new_timeout_applies_to_the_messages_that_wait() {
         .update_room(room.clone(), with_timeout(higher))
         .await
         .unwrap();
-    h.clock.advance(timeout() + RESTART_MARGIN);
+    h.clock.advance(timeout() * 2 - 1);
     h.settle(&room).await;
     assert_eq!(h.state(&room, first.seq).await, RoutingState::NeedsRouting);
     // Lower than the time that passed: each message goes to the human now.

@@ -436,8 +436,10 @@ const FAULT_TRIGGERS: [&str; 3] = [
 
 /// The M2 test: triggers that make the second write of a command with two
 /// writes fail while a flag of `test_split` is set (issue #262). The test then
-/// crashes the hub: the database holds what a crash between the two commits
-/// leaves. `close_decided` fails the close of the rows of a decided message
+/// crashes the hub. The database then holds the first write without the
+/// second, as a crash between the two commits does. It is not an exact copy:
+/// the hub can make its best-effort writes after the failed write (for
+/// example a room event), which a real crash can lose. `close_decided` fails the close of the rows of a decided message
 /// after a decision or a reply (`docs/design-m2.md`, section 5.4).
 /// `escalate` fails the escalation after the remove of the moderator (section
 /// 5.4). `close_proposal` fails the proposal after its message (section 5.8).
@@ -642,6 +644,13 @@ impl Harness {
     /// The hub crashes while it waits for a command: the task is aborted.
     /// Then the store is dropped and opened again (`Self::restart`).
     async fn crash(&mut self, room_state: Option<(RoomId, RoomState)>) -> RecoveryReport {
+        self.abort().await;
+        self.restart(room_state).await
+    }
+
+    /// The first half of a crash: the hub task is aborted. The store stays
+    /// open until `Self::restart`.
+    async fn abort(&mut self) {
         let task = self.task.take().unwrap();
         task.abort();
         let joined = task.await;
@@ -649,7 +658,6 @@ impl Harness {
             joined.as_ref().is_err_and(|error| error.is_cancelled()),
             "the abort stopped the hub: {joined:?}"
         );
-        self.restart(room_state).await
     }
 
     /// The hub task is gone. Drop the store, open the same file again, run
@@ -3210,8 +3218,8 @@ enum Op2 {
     Settings(SettingsPick),
     Advance(u8),
     Crash,
-    /// The second write of a command fails, then the hub crashes: the state
-    /// of a crash between the two commits (issue #262).
+    /// The second write of a command fails, then the hub crashes: about the
+    /// state of a crash between the two commits (issue #262).
     Split(Split),
 }
 
@@ -4542,10 +4550,14 @@ impl Runner2 {
 
     /// `Op2::Split`: the flag of the command makes its second write fail,
     /// the command runs with that failure in the model, then the hub
-    /// crashes. The database then holds what a crash between the two
-    /// commits leaves (issue #262). The hub logs a failed `close_decided`
-    /// and a failed escalation, and keeps the committed first write; the
-    /// close proposal answers the store error after its message.
+    /// crashes. The database then holds the first write without the second,
+    /// as a crash between the two commits does (issue #262). It is not an
+    /// exact copy: the best-effort writes of the hub after the failed write
+    /// stay. The hub logs a failed `close_decided` and a failed escalation,
+    /// and keeps the committed first write; the close proposal answers the
+    /// store error after its message. The flag stays set until the hub task
+    /// stops, so that no retry of the hub makes the second write before the
+    /// crash.
     async fn split(&mut self, split: &Split) {
         self.set_split_flag(Some(split.flag())).await;
         self.split = true;
@@ -4570,10 +4582,12 @@ impl Runner2 {
             Split::RemoveModerator => self.remove(moderator).await,
             Split::ProposeClose => self.propose_close(moderator).await,
         }
-        self.set_split_flag(None).await;
         self.split = false;
         self.step.push_str(": the crash");
-        self.crash().await;
+        self.h.abort().await;
+        self.set_split_flag(None).await;
+        let report = self.h.restart(None).await;
+        self.recovered(report).await;
     }
 
     /// Sets the one flag of `SPLIT_TRIGGERS`, or clears it.
@@ -5562,8 +5576,11 @@ impl Runner2 {
         model.timer[agent] = None;
         // A removed moderator: each `needs_routing` message goes to the
         // human at once (`docs/design-m2.md`, section 5.4). In `Op2::Split`
-        // each escalation fails: the hub keeps a deadline that the manual
-        // clock does not reach before the crash.
+        // each escalation fails, and the hub gives the message a deadline
+        // that is due now. The timer thus tries again at once. The retry
+        // fails too, because the flag stays set until the crash, and the next
+        // deadline is `ESCALATION_RETRY_MILLIS` later, which the manual clock
+        // does not reach. The restart then escalates at once.
         if model.moderator == Some(agent) {
             model.deadlines.clear();
             if model.state != RoomState::Closed && !split {
@@ -5606,6 +5623,11 @@ impl Runner2 {
     /// runs (`docs/design-m2.md`, sections 4.2 and 5.10).
     async fn crash(&mut self) {
         let report = self.h.crash(None).await;
+        self.recovered(report).await;
+    }
+
+    /// The model of `recover` and of the start of a new hub, after a crash.
+    async fn recovered(&mut self, report: RecoveryReport) {
         let model = &mut self.model;
         let mut expected = RecoveryReport::default();
         // A `pending` `needs_routing` row of a decided message: a crash
