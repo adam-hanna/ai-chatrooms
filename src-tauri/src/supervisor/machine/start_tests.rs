@@ -608,12 +608,10 @@ fn a_permission_request_gives_its_transcript_rows() {
             _ => None,
         })
         .collect();
+    // Issue #278: the request opens a tray row; its answer comes later.
     assert_eq!(
         rows,
-        vec![
-            (TurnId::from("t2"), ApprovalState::Open, PermissionBy::App),
-            (TurnId::from("t2"), ApprovalState::Denied, PermissionBy::App),
-        ]
+        vec![(TurnId::from("t2"), ApprovalState::Open, PermissionBy::App)]
     );
 }
 

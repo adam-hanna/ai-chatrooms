@@ -1187,9 +1187,14 @@ impl fmt::Debug for Effect {
                 .finish(),
             Effect::StopDriver => f.write_str("StopDriver"),
             Effect::MarkReady => f.write_str("MarkReady"),
-            Effect::OpenApproval(approval) => {
-                f.debug_tuple("OpenApproval").field(approval).finish()
-            }
+            // The permission ID comes from the driver: only a safe ID shows
+            // (issue #278). The input, the key and the note never show.
+            Effect::OpenApproval(approval) => f
+                .debug_struct("OpenApproval")
+                .field("permission_id", &SafeId(approval.permission_id.as_str()))
+                .field("tool", &SafeId(&approval.tool))
+                .field("input_bytes", &approval.input_json.len())
+                .finish_non_exhaustive(),
             Effect::AnswerPermission {
                 id,
                 decision,
@@ -2572,8 +2577,13 @@ impl Machine {
                 count_attempt: false,
             },
         });
-        if self.cli_turn.is_none() && self.state == MemberState::Running {
-            self.become_idle(out);
+        if self.cli_turn.is_none() {
+            // Issue #278 (review round 1, P1-1): no turn runs now, so its
+            // requests and its stop end, before the state check.
+            self.close_approvals(out);
+            if self.state == MemberState::Running {
+                self.become_idle(out);
+            }
         }
     }
 
@@ -2600,6 +2610,12 @@ impl Machine {
         turn.cli_ended = true;
         // A rate limit of that turn is not a rate limit of the input.
         turn.rate_limited = None;
+        // Issue #278 (review round 1, P1-1): the turn ended, so its requests
+        // and its stop end first. The input waits for its own turn, so no
+        // other step sends the status.
+        if self.close_approvals(out) {
+            self.set_status(out);
+        }
         out.push(Effect::MarkCliTurn(turn_id.clone()));
         out.push(Effect::EndTurn {
             turn: turn_id.clone(),
@@ -2623,7 +2639,8 @@ impl Machine {
         out: &mut Vec<Effect>,
     ) {
         self.cli_turn = None;
-        self.close_approvals(out);
+        let stopped = self.stop_asked();
+        let changed = self.close_approvals(out);
         out.push(Effect::EndTurn {
             turn: turn_id.clone(),
             stop,
@@ -2641,7 +2658,8 @@ impl Machine {
                     SafeId(turn.input.as_str())
                 ),
             );
-            self.finish_turn_inputs(turn, turn_id, stop, out);
+            let finish = Self::stopped_finish(stopped, stop);
+            self.finish_turn_inputs(turn, turn_id, finish, out);
         } else if !inputs.is_empty() {
             Self::log(
                 out,
@@ -2653,6 +2671,9 @@ impl Machine {
         }
         if self.state == MemberState::Running && self.turn.is_none() {
             self.after_turn(out);
+        } else if changed {
+            // An input waits for its turn: the member stays `running`.
+            self.set_status(out);
         }
     }
 
@@ -2700,6 +2721,18 @@ impl Machine {
             turn: Some(turn_id),
             outcome,
         });
+    }
+
+    /// `docs/design-m3.md`, section 10.2: after Stop turn the human ended
+    /// the work on purpose, so a turn that ends `Failed` finishes its inputs
+    /// as `Interrupted` (`done`, no attempt). The `EndTurn` keeps the stop
+    /// reason of the CLI.
+    fn stopped_finish(stopped: bool, stop: StopReason) -> StopReason {
+        if stopped && stop == StopReason::Failed {
+            StopReason::Interrupted
+        } else {
+            stop
+        }
     }
 
     fn on_turn_completed(
@@ -2752,8 +2785,10 @@ impl Machine {
             return;
         };
         // `docs/design-m3.md`, section 7.3: the requests of the turn end
-        // first.
-        self.close_approvals(out);
+        // first. Section 10.2: a turn after Stop turn finishes its inputs as
+        // `Interrupted`.
+        let stopped = self.stop_asked();
+        let changed = self.close_approvals(out);
         if turn.begun {
             out.push(Effect::EndTurn {
                 turn: turn_id.clone(),
@@ -2791,7 +2826,8 @@ impl Machine {
                 self.resume_kind = None;
                 out.push(Effect::MarkReady);
             }
-            if stop == StopReason::Failed {
+            // Section 10.2: a stopped first turn sets no hold.
+            if Self::stopped_finish(stopped, stop) == StopReason::Failed {
                 Self::log(out, "the first turn failed");
                 // `docs/design-m2.md`, section 6.2: a rate-limited first turn
                 // makes the member `held`, not `idle`.
@@ -2803,9 +2839,10 @@ impl Machine {
         } else if inputs.contains(&turn.input) {
             // Progress: a turn with deliveries that the session handled. Only
             // such a turn gives the automatic restarts back.
-            self.finish_turn_inputs(turn, turn_id, stop, out);
+            let finish = Self::stopped_finish(stopped, stop);
+            self.finish_turn_inputs(turn, turn_id, finish, out);
             // M3 (section 8.2): the threshold and the keep text.
-            self.on_input_turn_end(stop, out);
+            self.on_input_turn_end(finish, out);
         } else {
             // Issue #201: only a `TurnCompleted` that lists the input finishes
             // it as done. Both drivers list the input of each turn of a
@@ -2831,10 +2868,16 @@ impl Machine {
         }
         if self.cli_turn.is_none() {
             self.after_turn(out);
-        } else if self.rate_hold_due.take().is_some() {
-            // A turn of the CLI still runs: the member is busy until its
-            // end, and the claim after it asks again.
-            Self::log(out, "a rate limit while a turn of the CLI runs");
+        } else {
+            if changed {
+                // A turn of the CLI still runs: the member stays `running`.
+                self.set_status(out);
+            }
+            if self.rate_hold_due.take().is_some() {
+                // A turn of the CLI still runs: the member is busy until its
+                // end, and the claim after it asks again.
+                Self::log(out, "a rate limit while a turn of the CLI runs");
+            }
         }
     }
 
@@ -8388,7 +8431,7 @@ mod tests {
         use super::*;
 
         /// The count of actions of [`World::act`].
-        const ACTIONS: u8 = 21;
+        const ACTIONS: u8 = 23;
 
         /// A driver call that the actor runs.
         #[derive(Debug, Clone, PartialEq)]
@@ -8480,6 +8523,17 @@ mod tests {
             first_prompt: bool,
             /// The inputs of the `TurnCompleted` of this step.
             completed_inputs: Vec<InputId>,
+            /// Issue #278: the `OpenApproval` effects whose result the
+            /// world did not give yet.
+            opened: Vec<PermissionId>,
+            /// The rows of `ApprovalOpened(Ok)`, for an answer of the human.
+            approvals: Vec<ApprovalId>,
+            /// The last request of the CLI, for a `PermissionClosed`.
+            last_request: Option<PermissionId>,
+            /// The open rows of the tray, with the request of each.
+            rows: HashMap<ApprovalId, PermissionId>,
+            /// Stop turn was asked before the input of this step.
+            stop_was_asked: bool,
         }
 
         /// An M3 input for the termination property (section 6.4): each one
@@ -8508,8 +8562,11 @@ mod tests {
         impl World {
             fn new(with_session: bool) -> Self {
                 let store_session = with_session.then(|| session("s0"));
+                let mut m = Machine::new(store_session.clone(), counter());
+                // Issue #278: Stop turn sends `Interrupt`.
+                m.capabilities.interrupt = true;
                 Self {
-                    m: Machine::new(store_session.clone(), counter()),
+                    m,
                     store_row: store_session.clone(),
                     session_fail: false,
                     must_fail: Vec::new(),
@@ -8540,6 +8597,87 @@ mod tests {
                     own_turns: HashSet::new(),
                     first_prompt: false,
                     completed_inputs: Vec::new(),
+                    opened: Vec::new(),
+                    approvals: Vec::new(),
+                    last_request: None,
+                    rows: HashMap::new(),
+                    stop_was_asked: false,
+                }
+            }
+
+            /// Issue #278: the CLI ends the turn that runs as `Interrupted`
+            /// (an `Interrupt`, or a `DenyAndStop` answer).
+            fn interrupt_turn(&mut self) {
+                if let Some((id, turn_id)) = self.cli_turn.take() {
+                    self.queue.push_back(DriverEvent::TurnCompleted {
+                        turn_id,
+                        stop: StopReason::Interrupted,
+                        inputs: vec![id],
+                    });
+                } else if let Some(turn_id) = self.own_turn.take() {
+                    self.queue.push_back(DriverEvent::TurnCompleted {
+                        turn_id,
+                        stop: StopReason::Interrupted,
+                        inputs: Vec::new(),
+                    });
+                }
+            }
+
+            /// Issue #278: the CLI of a running turn asks for a permission,
+            /// or closes its last request.
+            fn permission_event(&mut self, choice: u8) {
+                if !self.driver_live || (self.cli_turn.is_none() && self.own_turn.is_none()) {
+                    return;
+                }
+                if choice % 4 == 3
+                    && let Some(id) = self.last_request.take()
+                {
+                    self.queue.push_back(DriverEvent::PermissionClosed { id });
+                    return;
+                }
+                let id = PermissionId::from(self.next("p").as_str());
+                self.last_request = Some(id.clone());
+                self.queue
+                    .push_back(DriverEvent::PermissionRequest(Box::new(
+                        crate::drivers::PermissionRequest {
+                            id,
+                            tool: "Bash".to_owned(),
+                            input: serde_json::json!({}),
+                            key: format!("k{}", choice % 3),
+                            note: None,
+                        },
+                    )));
+            }
+
+            /// Issue #278: the store result of a request, an answer of the
+            /// human, or Stop turn.
+            fn human_or_store(&mut self, choice: u8) {
+                let pick = usize::from(choice / 4);
+                match choice % 4 {
+                    0 | 1 if !self.opened.is_empty() => {
+                        let id = self.opened.remove(pick % self.opened.len());
+                        let result = if choice.is_multiple_of(4) {
+                            let approval = ApprovalId::from(self.next("ap").as_str());
+                            self.approvals.push(approval.clone());
+                            if !self.stopped {
+                                self.rows.insert(approval.clone(), id.clone());
+                            }
+                            Ok(approval)
+                        } else {
+                            Err(StoreError::Conflict("x".to_owned()))
+                        };
+                        self.give(Input::ApprovalOpened(id, result));
+                    }
+                    2 if !self.approvals.is_empty() => {
+                        let approval = self.approvals[pick % self.approvals.len()].clone();
+                        let answer = match choice / 4 % 3 {
+                            0 => ApprovalAnswer::AllowOnce,
+                            1 => ApprovalAnswer::AlwaysAllow,
+                            _ => ApprovalAnswer::Deny { reason: None },
+                        };
+                        self.give(Input::Answer { approval, answer });
+                    }
+                    _ => self.give(Input::StopTurn),
                 }
             }
 
@@ -8646,6 +8784,7 @@ mod tests {
                     }
                 }
                 let was_stopped = self.stopped;
+                self.stop_was_asked = self.m.stop_asked();
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -8672,13 +8811,47 @@ mod tests {
                 }
                 let status = self.m.status();
                 assert_eq!(status.error.is_some(), status.state == MemberState::Error);
+                // Issue #278: requests make the member `needs_approval`.
                 assert!(!matches!(
                     status.state,
-                    MemberState::NeedsApproval | MemberState::Compacting | MemberState::Held
+                    MemberState::Compacting | MemberState::Held
                 ));
                 if cause == Cause::Shutdown {
                     assert_eq!(self.m.state(), MemberState::Stopped);
                     assert_eq!(effects.last(), Some(&Effect::ShutdownDriver));
+                }
+                self.check_approvals();
+            }
+
+            /// Issue #278 (review round 1 of PR #297, P1-1): with no turn,
+            /// no stop is asked, the member is not `needs_approval`, and no
+            /// request is known. Each open row of the tray has a live
+            /// request.
+            fn check_approvals(&self) {
+                if self.m.state() == MemberState::Stopped {
+                    return;
+                }
+                if self.m.turn.is_none() && self.m.cli_turn.is_none() {
+                    assert!(!self.m.stop_asked(), "a stop with no turn: {:?}", self.m);
+                    assert_ne!(
+                        self.m.state(),
+                        MemberState::NeedsApproval,
+                        "needs_approval with no turn: {:?}",
+                        self.m
+                    );
+                    assert!(
+                        self.m.approval.is_empty(),
+                        "requests with no turn: {:?}",
+                        self.m
+                    );
+                }
+                let open = self.m.approval.open_ids();
+                for (row, request) in &self.rows {
+                    assert!(
+                        open.contains(request),
+                        "the open row {row} has no live request: {:?}",
+                        self.m
+                    );
                 }
             }
 
@@ -8793,12 +8966,17 @@ mod tests {
                             match outcome {
                                 InputOutcome::Done => {
                                     assert!(self.prompted.contains(id));
-                                    assert!(matches!(
-                                        cause,
-                                        Cause::Completed(
-                                            StopReason::Completed | StopReason::Interrupted
-                                        )
-                                    ));
+                                    // Issue #278: after Stop turn, also a
+                                    // failed turn is done (section 10.2).
+                                    assert!(
+                                        matches!(
+                                            cause,
+                                            Cause::Completed(
+                                                StopReason::Completed | StopReason::Interrupted
+                                            )
+                                        ) || (cause == Cause::Completed(StopReason::Failed)
+                                            && self.stop_was_asked)
+                                    );
                                     // Issues #195, #201: only a turn that
                                     // lists the input finishes it. A turn of
                                     // the CLI lists it only when the CLI took
@@ -8926,18 +9104,31 @@ mod tests {
                     // M3: the commands of this test get the reply of a stub
                     // (`docs/design-m3.md`, section 6.3).
                     Effect::Reply(_) => {}
+                    // Issue #278: requests, answers and Stop turn.
+                    Effect::OpenApproval(new) => self.opened.push(new.permission_id.clone()),
+                    Effect::AnswerPermission {
+                        decision, record, ..
+                    } => {
+                        if let Some((row, ..)) = record {
+                            self.rows.remove(row);
+                        }
+                        if *decision == Decision::DenyAndStop {
+                            self.interrupt_turn();
+                        }
+                    }
+                    Effect::Interrupt => self.interrupt_turn(),
+                    Effect::CloseApprovals(Some(id)) => {
+                        self.rows.retain(|_, request| request != id);
+                    }
+                    Effect::CloseApprovals(None) => self.rows.clear(),
+                    Effect::PermissionLog { .. } => {}
                     Effect::MarkReady
-                    | Effect::OpenApproval(_)
-                    | Effect::AnswerPermission { .. }
-                    | Effect::CloseApprovals(_)
-                    | Effect::Interrupt
                     | Effect::Compact(_)
                     | Effect::RoomEvent(_)
                     | Effect::MeasureCompaction(_)
                     | Effect::ResetSeen
                     | Effect::PromptHandoff(_)
                     | Effect::EndSessionWithNote { .. }
-                    | Effect::PermissionLog { .. }
                     | Effect::Apply { .. } => {
                         panic!("{effect:?}: no input of this test gives this effect here");
                     }
@@ -9018,6 +9209,13 @@ mod tests {
                     }
                     if let Some(event) = self.queue.pop_front() {
                         self.give(Input::Driver(event));
+                        continue;
+                    }
+                    // Issue #278: the store writes each request row.
+                    if let Some(id) = self.opened.pop() {
+                        let approval = ApprovalId::from(self.next("ap").as_str());
+                        self.rows.insert(approval.clone(), id.clone());
+                        self.give(Input::ApprovalOpened(id, Ok(approval)));
                         continue;
                     }
                     if let Some((id, turn_id)) = self.cli_turn.take() {
@@ -9183,6 +9381,8 @@ mod tests {
                     20 => {
                         self.start_waiting_turn();
                     }
+                    21 => self.permission_event(choice),
+                    22 => self.human_or_store(choice),
                     14 => {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {

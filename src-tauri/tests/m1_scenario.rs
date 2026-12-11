@@ -1173,11 +1173,7 @@ const STUBS_273: &[&str] = &[];
 const STUBS_276: &[&str] = &[];
 
 /// Issue #278: approvals and Stop turn.
-const STUBS_278: &[&str] = &[
-    "supervisor/actor/approval.rs",
-    "supervisor/machine/approval.rs",
-    "supervisor/machine/control.rs",
-];
+const STUBS_278: &[&str] = &[];
 
 /// Issue #279: the context.
 const STUBS_279: &[&str] = &["supervisor/machine/context.rs"];
