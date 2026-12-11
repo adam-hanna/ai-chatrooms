@@ -1170,7 +1170,7 @@ const M3_STUB_FILES: &[&[&str]] = &[STUBS_273, STUBS_276, STUBS_278, STUBS_279, 
 const STUBS_273: &[&str] = &[];
 
 /// Issue #276: the hub and the bus.
-const STUBS_276: &[&str] = &["hub/members.rs"];
+const STUBS_276: &[&str] = &[];
 
 /// Issue #278: approvals and Stop turn.
 const STUBS_278: &[&str] = &[
