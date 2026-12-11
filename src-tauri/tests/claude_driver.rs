@@ -2345,6 +2345,17 @@ async fn an_effort_that_the_cli_does_not_apply_fails() {
         driver.set_model(Some(&model.id), Some(Effort::Max)).await,
         Err(DriverError::Protocol(_))
     ));
+    // Review round 1 of PR #291, P2-2: the CLI can have the new model now.
+    // The process started with no `--model`, but the default of the CLI needs
+    // a new process, and so does each later change.
+    assert!(matches!(
+        driver.set_model(None, None).await,
+        Err(DriverError::RestartNeeded(_))
+    ));
+    assert!(matches!(
+        driver.set_model(Some(&model.id), Some(Effort::Max)).await,
+        Err(DriverError::RestartNeeded(_))
+    ));
     driver.shutdown().await.unwrap();
 }
 

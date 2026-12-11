@@ -534,6 +534,9 @@ pub struct StreamParser {
     /// The slash command of the driver compacted the session: a
     /// `compact_result: "success"` or a `system/compact_boundary` came.
     command_compacted: bool,
+    /// The slash command of the driver gave a `system/compact_boundary`
+    /// (and thus its `Compacted` event).
+    command_boundary: bool,
     /// The prompt that the driver wrote and whose turn did not start
     /// ([`StreamParser::written_prompt`]).
     written: Option<WrittenPrompt>,
@@ -656,6 +659,7 @@ impl StreamParser {
     pub fn on_command(&mut self) {
         self.command_pending = true;
         self.command_compacted = false;
+        self.command_boundary = false;
     }
 
     /// The driver wrote a slash command, and its `result` did not come yet.
@@ -921,6 +925,7 @@ impl StreamParser {
                 self.compacting = false;
                 if self.command_pending {
                     self.command_compacted = true;
+                    self.command_boundary = true;
                 }
                 // A compaction that the driver did not request is `Provider`.
                 // M1 requests none, so an unknown trigger is `Provider`.
@@ -1299,9 +1304,17 @@ impl StreamParser {
     fn end_command(&mut self, out: &mut Vec<Parsed>) {
         if self.turn.is_none() && self.command_pending {
             self.command_pending = false;
-            out.push(Parsed::CommandDone {
-                compacted: std::mem::take(&mut self.command_compacted),
-            });
+            let compacted = std::mem::take(&mut self.command_compacted);
+            // `compact_result: "success"` with no boundary (no recording
+            // shows it): the step still gives its `Compacted` event, so that
+            // it goes out before `compact` returns (design-m3 5.1).
+            if compacted && !std::mem::take(&mut self.command_boundary) {
+                out.push(Parsed::Event(DriverEvent::Compacted {
+                    cause: CompactionCause::Requested,
+                    before_tokens: None,
+                }));
+            }
+            out.push(Parsed::CommandDone { compacted });
         }
     }
 

@@ -106,7 +106,10 @@ pub fn list_sessions(projects: &Path, cwd: &Path) -> DriverResult<Vec<SessionSum
 pub fn describe_session(projects: &Path, id: &SessionId) -> DriverResult<SessionSummary> {
     let unknown = || DriverError::UnknownSession(id.as_str().to_owned());
     if !is_uuid(id.as_str()) {
-        return Err(unknown());
+        // A pasted text: keep only a short plain name in the error.
+        return Err(DriverError::UnknownSession(
+            crate::drivers::claude::protocol::plain_name(id.as_str()),
+        ));
     }
     let entries = match std::fs::read_dir(projects) {
         Ok(entries) => entries,

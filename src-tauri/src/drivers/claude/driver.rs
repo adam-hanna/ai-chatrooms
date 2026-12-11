@@ -277,6 +277,11 @@ struct State {
     turn_since_due: bool,
     /// `compact` waits for the `result` of its `/compact` step.
     compact: Option<oneshot::Sender<bool>>,
+    /// `interrupt` came after the write of a prompt and before the start of
+    /// its turn (#201): the reader sends the interrupt at the start.
+    stop_pending: bool,
+    /// The number of the last control request that the reader wrote.
+    reader_requests: u64,
     /// The running turn had a `system/init` that passed its checks.
     init_seen: bool,
     /// A check before `SessionReady` failed: the reason for `start`.
@@ -353,6 +358,7 @@ impl State {
     /// `command_lifecycle` `started` line (issue #201). The silence of PRD
     /// 8.6 counts from the write.
     fn note_prompt(&mut self, input: InputId, wire: InputId) {
+        self.stop_pending = false;
         self.wire_inputs.clear();
         self.wire_inputs.insert(wire, input);
         self.last_event = Some(Instant::now());
@@ -705,6 +711,54 @@ impl Session {
                 tracing::debug!(%error, "claude: a stdin write failed");
                 Err(self.write_error(error))
             }
+            Err(_) => {
+                tracing::warn!(
+                    limit = %show(limit),
+                    "claude: the CLI did not read its stdin in time"
+                );
+                self.shared.lock().request_stop();
+                Err(DriverError::Timeout(limit))
+            }
+        }
+    }
+
+    /// Puts one line in the write queue with no await (a side call,
+    /// design-m3 5.1). Once it returns `Ok`, the line goes to stdin also when
+    /// the caller drops its future: a full queue hands the line to a task.
+    /// `Err(())`: the write task is gone.
+    fn queue_line(&self, line: String) -> Result<oneshot::Receiver<io::Result<()>>, ()> {
+        let (done, result) = oneshot::channel();
+        match self.writer.try_send(WriteRequest { line, done }) {
+            Ok(()) => Ok(result),
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                let writer = self.writer.clone();
+                tokio::spawn(async move {
+                    let _ = writer.send(request).await;
+                });
+                Ok(result)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
+
+    /// Waits for the write of a line of [`queue_line`](Self::queue_line),
+    /// with the limit `limit`: the errors of [`write_line`](Self::write_line).
+    async fn wait_written(
+        &self,
+        written: Result<oneshot::Receiver<io::Result<()>>, ()>,
+        limit: Duration,
+    ) -> DriverResult<()> {
+        let broken = || io::Error::from(io::ErrorKind::BrokenPipe);
+        let Ok(written) = written else {
+            return Err(self.write_error(broken()));
+        };
+        match tokio::time::timeout(limit, written).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => {
+                tracing::debug!(%error, "claude: a stdin write failed");
+                Err(self.write_error(error))
+            }
+            Ok(Err(_)) => Err(self.write_error(broken())),
             Err(_) => {
                 tracing::warn!(
                     limit = %show(limit),
@@ -1231,6 +1285,19 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
             Parsed::Event(DriverEvent::TurnStarted { turn_id }) => {
                 state.begin_turn();
                 state.push(DriverEvent::TurnStarted { turn_id });
+                // Stop turn came before the turn started (design-m3 10.2):
+                // the stop goes out now.
+                if std::mem::take(&mut state.stop_pending) {
+                    state.reader_requests += 1;
+                    let request_id = format!("interrupt-at-start-{}", state.reader_requests);
+                    tracing::debug!("claude: the interrupt that waited for the start is written");
+                    state.send_line(control_request(
+                        &request_id,
+                        ControlBody::Interrupt {
+                            cancel_queued: true,
+                        },
+                    ));
+                }
             }
             // M3: the meter of the turn gets the window of the CLI, when the
             // driver has it (`docs/design-m3.md`, section 5.2, "Context").
@@ -1561,6 +1628,7 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
     state.pending.clear();
     state.compact = None;
     state.writer = None;
+    state.stop_pending = false;
     state.stop = None;
     if state.closed || !state.ready {
         return;
@@ -1727,6 +1795,10 @@ pub struct ClaudeDriver {
     /// the default of the CLI.
     model: Option<String>,
     effort: Option<Effort>,
+    /// A `set_model` failed after it sent a request: `model` and `effort`
+    /// can differ from the process. Each later `set_model` then gives
+    /// `RestartNeeded`.
+    settings_unsure: bool,
 }
 
 impl std::fmt::Debug for ClaudeDriver {
@@ -1760,6 +1832,7 @@ impl ClaudeDriver {
             preset: PermissionPreset::FullAuto,
             model: None,
             effort: None,
+            settings_unsure: false,
         }
     }
 
@@ -1780,6 +1853,24 @@ impl ClaudeDriver {
 
     fn leave(&mut self) {
         self.in_call = false;
+    }
+
+    /// The start of a side call: `interrupt` and `answer_permission`
+    /// (design-m3 5.1). The actor gives them a short limit
+    /// (`SIDE_CALL_LIMIT`) and can drop their future at it. They put their
+    /// line in the write queue with no await, so a drop loses no line, and
+    /// they do not mark a running call: a dropped side call does not make
+    /// the driver refuse later calls. A dropped main call still does.
+    fn enter_side(&mut self) -> DriverResult<()> {
+        if self.in_call {
+            self.abandoned = true;
+        }
+        if self.abandoned {
+            return Err(DriverError::Protocol(
+                "an earlier call was dropped; only shutdown is valid".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// `NoSession` after `shutdown` or a failed start, `Exited` after the
@@ -2017,25 +2108,33 @@ impl ClaudeDriver {
         let Some(session) = self.session.as_mut() else {
             return Err(DriverError::NoSession);
         };
-        {
-            let state = session.shared.lock();
+        session.next_request += 1;
+        let request_id = format!("interrupt-{}", session.next_request);
+        let session = &*session;
+        let written = {
+            let mut state = session.shared.lock();
             if !state.ready || state.closed {
                 return Err(DriverError::NoSession);
             }
             if state.parser.running_turn().is_none() {
-                tracing::debug!(member = %self.member, "claude: an interrupt with no running turn sends nothing");
+                if state.parser.written_prompt().is_some() {
+                    // The prompt is written and its turn did not start
+                    // (#201): the reader sends the stop at the start.
+                    state.stop_pending = true;
+                    tracing::debug!(member = %self.member, "claude: the interrupt waits for the start of the turn");
+                } else {
+                    tracing::debug!(member = %self.member, "claude: an interrupt with no running turn sends nothing");
+                }
                 return Ok(());
             }
-        }
-        session.next_request += 1;
-        let request_id = format!("interrupt-{}", session.next_request);
-        let line = control_request(
-            &request_id,
-            ControlBody::Interrupt {
-                cancel_queued: true,
-            },
-        );
-        session.write_line(line, limits.write).await?;
+            session.queue_line(control_request(
+                &request_id,
+                ControlBody::Interrupt {
+                    cancel_queued: true,
+                },
+            ))
+        };
+        session.wait_written(written, limits.write).await?;
         tracing::debug!(member = %self.member, "claude: the interrupt is written");
         Ok(())
     }
@@ -2062,16 +2161,22 @@ impl ClaudeDriver {
                 return Ok(());
             };
             // Out of the list before the write: a repeat after a time limit
-            // writes nothing (5.1).
+            // writes nothing (5.1). A failed write asks the process to stop,
+            // and the exit ends the turn.
             let open = state.requests.remove(position);
             if state.requests.is_empty() {
                 // The wait for the human does not count as silence.
                 state.last_event = Some(Instant::now());
                 state.silence_warned = false;
             }
-            control_success(&open.id, &answer_payload(decision, &open.input))
+            // The request leaves the list in the same step that queues its
+            // answer: a drop of this call can lose neither (5.1).
+            session.queue_line(control_success(
+                &open.id,
+                &answer_payload(decision, &open.input),
+            ))
         };
-        session.write_line(line, limits.write).await?;
+        session.wait_written(line, limits.write).await?;
         tracing::debug!(member = %self.member, ?decision, "claude: the answer is written");
         Ok(())
     }
@@ -2148,6 +2253,15 @@ impl ClaudeDriver {
         effort: Option<Effort>,
     ) -> DriverResult<()> {
         let limits = self.limits.clone();
+        // An earlier change failed after the driver sent a request: the
+        // driver does not know the model and the effort of the process any
+        // more. A new process gets the full launch settings.
+        if self.settings_unsure {
+            self.idle_session()?;
+            return Err(DriverError::RestartNeeded(
+                "an earlier change of the model failed; the settings of the process are not known",
+            ));
+        }
         if (model.is_none() && self.model.is_some()) || (effort.is_none() && self.effort.is_some())
         {
             self.idle_session()?;
@@ -2162,6 +2276,10 @@ impl ClaudeDriver {
         check_model_values(&models, model, effort)?;
         let model_changed = model.is_some() && model != self.model.as_deref();
         let effort_changed = effort.is_some() && (effort != self.effort || model_changed);
+        self.idle_session()?;
+        // Cleared only when each step succeeds (review round 1 of PR #291,
+        // P2-2): the CLI can have the new model and the old effort.
+        self.settings_unsure = model_changed || effort_changed;
         let session = self.idle_session()?;
         if let Some(model) = model.filter(|_| model_changed) {
             let reply = session
@@ -2215,11 +2333,12 @@ impl ClaudeDriver {
         }
         if model_changed || effort_changed {
             let mut state = session.shared.lock();
-            // The window of the new model comes after its first turn.
-            state.window = None;
+            // The window of the new model comes after its first turn. The
+            // meter keeps the old value until then (5.2).
             state.window_due = true;
             state.turn_since_due = false;
         }
+        self.settings_unsure = false;
         if model_changed {
             self.model = model.map(str::to_owned);
         }
@@ -2582,10 +2701,8 @@ impl AgentDriver for ClaudeDriver {
     }
 
     async fn interrupt(&mut self) -> DriverResult<()> {
-        self.enter()?;
-        let result = self.interrupt_checked().await;
-        self.leave();
-        result
+        self.enter_side()?;
+        self.interrupt_checked().await
     }
 
     async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
@@ -2596,10 +2713,8 @@ impl AgentDriver for ClaudeDriver {
     }
 
     async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
-        self.enter()?;
-        let result = self.answer_checked(&id, &d).await;
-        self.leave();
-        result
+        self.enter_side()?;
+        self.answer_checked(&id, &d).await
     }
 
     async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()> {
@@ -4630,7 +4745,9 @@ mod tests {
     /// before the return. A `/compact` that does nothing is an error.
     #[tokio::test(start_paused = true)]
     async fn compact_waits_for_its_result_and_needs_a_compaction() {
-        for compacts in [true, false] {
+        // (compact_result, boundary): with no boundary, the driver gives the
+        // `Compacted` event itself (review round 1 of PR #291, P3-2).
+        for (compacts, boundary) in [(true, true), (true, false), (false, false)] {
             let mut rig = m3_rig(false);
             let shared = Arc::clone(&rig.shared);
             let feeder = async {
@@ -4654,7 +4771,7 @@ mod tests {
                     );
                 }
                 on_stdout_line(&shared, &init_line());
-                if compacts {
+                if boundary {
                     on_stdout_line(
                         &shared,
                         &format!(
@@ -4687,7 +4804,7 @@ mod tests {
                     events,
                     [DriverEvent::Compacted {
                         cause: crate::drivers::CompactionCause::Requested,
-                        before_tokens: Some(11049)
+                        before_tokens: boundary.then_some(11049)
                     }]
                 );
             } else {
@@ -4761,6 +4878,172 @@ mod tests {
                 permission_requests: true,
                 interrupt: true,
             }
+        );
+    }
+
+    /// Review round 1 of PR #291, P1-1 (design-m3 5.1): the actor drops a
+    /// side call at `SIDE_CALL_LIMIT`. The line is in the write queue, the
+    /// driver refuses no later call, a repeat returns `Ok`, and the next
+    /// prompt works.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_side_call_loses_no_line_and_blocks_no_later_call() {
+        let side_limit = Duration::from_secs(2);
+        let mut rig = m3_rig(true);
+        rig.drain();
+        rig.line(&can_use_tool(
+            "req-d",
+            "Bash",
+            &serde_json::json!({"command": "ls"}),
+            "toolu_d",
+        ));
+        rig.drain();
+        // The CLI does not read stdin: the actor drops each call.
+        let dropped = tokio::time::timeout(
+            side_limit,
+            rig.driver
+                .answer_permission(PermissionId::from("req-d"), Decision::DenyAndStop),
+        )
+        .await;
+        assert!(dropped.is_err(), "{dropped:?}");
+        assert!(rig.shared.lock().requests.is_empty());
+        let dropped = tokio::time::timeout(side_limit, rig.driver.interrupt()).await;
+        assert!(dropped.is_err(), "{dropped:?}");
+        // Both lines are in the queue, in order.
+        let queued = rig.written();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        assert!(queued[0].contains(r#""interrupt":true"#), "{}", queued[0]);
+        assert!(
+            queued[1].contains(r#""subtype":"interrupt""#),
+            "{}",
+            queued[1]
+        );
+        // A repeat of each returns `Ok`; the answer writes nothing.
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver
+                .answer_permission(PermissionId::from("req-d"), Decision::DenyAndStop),
+        )
+        .await;
+        result.unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+        let (result, _) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        // The turn ends; the next prompt works.
+        rig.line(&interrupted_result());
+        rig.drain();
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver.prompt(TurnInput {
+                id: InputId::from("in-2"),
+                text: "next".to_owned(),
+            }),
+        )
+        .await;
+        result.unwrap();
+        assert!(lines.iter().any(|line| line.contains(r#""type":"user""#)));
+    }
+
+    /// P2-1: Stop turn between the write of a prompt and the `started` line
+    /// of its turn (#201). The stop waits, and goes out at the start.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_before_the_start_of_the_turn_goes_out_at_the_start() {
+        let mut rig = m3_rig(false);
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver.prompt(TurnInput {
+                id: InputId::from("in-1"),
+                text: "hello".to_owned(),
+            }),
+        )
+        .await;
+        result.unwrap();
+        let user: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        let wire = user["uuid"].as_str().unwrap().to_owned();
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(rig.shared.lock().stop_pending);
+        rig.line(&lifecycle_line(&wire, "started"));
+        let lines = rig.written();
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            value["request"],
+            serde_json::json!({"subtype": "interrupt", "cancel_queued": true})
+        );
+        assert!(!rig.shared.lock().stop_pending);
+        rig.line(&init_line());
+        rig.line(&interrupted_result());
+        let events = rig.drain();
+        assert!(
+            matches!(
+                events.last(),
+                Some(DriverEvent::TurnCompleted {
+                    stop: StopReason::Interrupted,
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
+        // A stop with no prompt and no turn sends nothing and waits for
+        // nothing.
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        assert!(lines.is_empty() && !rig.shared.lock().stop_pending);
+    }
+
+    /// P2-3: a failed write of an answer. The request leaves the list, no
+    /// `PermissionClosed` goes out, and the driver asks the process to stop:
+    /// the exit then ends the turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_answer_write_asks_for_a_stop() {
+        let mut rig = m3_rig(true);
+        let (stop, mut stops) = mpsc::channel(1);
+        rig.shared.lock().stop = Some(stop);
+        rig.drain();
+        rig.line(&can_use_tool(
+            "req-f",
+            "Bash",
+            &serde_json::json!({"command": "ls"}),
+            "toolu_f",
+        ));
+        rig.drain();
+        let stdin = &mut rig.stdin;
+        let fail = async {
+            let request = stdin.recv().await.unwrap();
+            let _ = request
+                .done
+                .send(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        };
+        let (result, ()) = tokio::join!(
+            rig.driver
+                .answer_permission(PermissionId::from("req-f"), Decision::Allow),
+            fail
+        );
+        assert!(matches!(result, Err(DriverError::Process(_))), "{result:?}");
+        assert!(rig.shared.lock().requests.is_empty());
+        assert!(rig.shared.lock().stop_requested);
+        assert!(stops.try_recv().is_ok(), "no stop request");
+        assert!(rig.drain().is_empty());
+        on_exit(&rig.shared, None);
+        let events = rig.drain();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::PermissionClosed { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::TurnCompleted {
+                    stop: StopReason::Failed,
+                    ..
+                }
+            )),
+            "{events:?}"
         );
     }
 }
