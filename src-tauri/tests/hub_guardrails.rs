@@ -2,7 +2,7 @@
 //! section 5.5; issue #220).
 //!
 //! Each test runs the real hub task on a temporary database, with a manual
-//! wall clock, a recording `SupervisorLink` and a recording event sink. The
+//! wall clock that the hub and the store share, a recording `SupervisorLink` and a recording event sink. The
 //! test plays the supervisor: it claims, writes turn rows and finishes
 //! inputs through the public API, as the member actor does with a
 //! `FakeDriver`. No test needs a CLI, and no test waits for real time: the
@@ -12,6 +12,7 @@
 //! `src/hub/guardrails.rs`.
 //!
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -126,6 +127,16 @@ fn spawn(
     )
 }
 
+/// Opens the store in `dir` with the clock of the hub.
+async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
+    Store::open_with_clock(
+        &dir.join(DATABASE_FILE),
+        Arc::clone(clock) as Arc<dyn WallClock>,
+    )
+    .await
+    .unwrap()
+}
+
 impl Harness {
     /// A running room with these agents and settings. Each agent is `idle`.
     async fn new(agents: &[&str], settings: RoomSettings) -> Self {
@@ -138,11 +149,11 @@ impl Harness {
         settings: RoomSettings,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
-        let writer = store.take_hub_writer().unwrap();
-        // The store writes `created_at` and `started_at` with the system
-        // time, so the manual clock starts at the system time.
+        // The hub and the store use the same manual clock: one time source
+        // for the guardrails and for `created_at` and `started_at`.
         let clock = ManualClock::new(SystemClock.now());
+        let store = open_store(dir.path(), &clock).await;
+        let writer = store.take_hub_writer().unwrap();
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
         let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
@@ -192,9 +203,7 @@ impl Harness {
         self.hub.shutdown().await;
         (&mut self.task).await.unwrap();
         self.store.close().await;
-        self.store = Store::open(&self.dir.path().join(DATABASE_FILE))
-            .await
-            .unwrap();
+        self.store = open_store(self.dir.path(), &self.clock).await;
         let mut writer = self.store.take_hub_writer().unwrap();
         let report = writer.recover().await.unwrap();
         let (hub, task) = spawn(&self.store, &self.clock, &self.link, &self.sink, writer);
@@ -788,12 +797,16 @@ async fn the_same_body_to_the_same_members_in_60_s_is_refused() {
     let first = h.agent_post("a", &["b", "c"], "done").await.unwrap();
     let before = h.room_row().await.next_seq;
     h.clock.advance(12_000);
-    // The store writes `created_at` with the system time, and the manual
-    // clock started before the set-up: the age comes from the row.
-    let age = (h.clock.now() - h.message(first).await.created_at) / 1000;
+    // The store stamps `created_at` with the clock of the hub, so the age is
+    // exactly the time that the test moved.
+    assert_eq!(
+        h.message(first).await.created_at,
+        h.clock.now() - 12_000,
+        "created_at comes from the clock of the hub"
+    );
     assert!(matches!(
         h.agent_post("a", &["c", "b"], "done").await,
-        Err(HubError::DuplicateSend { seconds }) if i64::try_from(seconds).unwrap() == age
+        Err(HubError::DuplicateSend { seconds: 12 })
     ));
     assert_eq!(h.room_row().await.next_seq, before, "nothing is stored");
     // Another recipient set, another body, another sender: each passes.

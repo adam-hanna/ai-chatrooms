@@ -1184,7 +1184,7 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus, a
 - `route` takes the moderator and no settings. `route_again`, `moderator_of` and `cap_applies` are new pure functions of `routing.rs` (section 5.3).
 - The depth cap applies only after rules 3 and 4, and not at `Decide` (section 5.5).
 - `after_finish` gets the `in_turn` deliveries that the finish read and returns the count of re-flagged deliveries, so that `FinishInputs` emits one `MemberChanged` with the right count and wakes the moderator.
-- The deadline of a post uses the hub clock, because the store takes `created_at` from the system time. `ManualClock` is in `clock.rs`. Since #262 the store takes its clock at `Store::open_with_clock` (`Store::open`: the system time), so a test gives the hub and the store one manual clock.
+- The deadline of a post uses the hub clock. The store stamps `created_at` with its own clock: `Store::open` gives the system time, and `Store::open_with_clock` (since #262) gives another clock. A test gives the hub and the store one `ManualClock` (`clock.rs`), so the hub and the rows have one time source.
 - At startup and at a reopen, a room with no active moderator escalates its undecided messages at once (review of PR #234).
 - The loop is `biased` with the timer first (section 5.2).
 - The claim of a moderator runs `close_decided` after the claim gate and before the claim. When it closes deliveries and the claim gets nothing, the claim emits `MemberChanged` with the new count.
