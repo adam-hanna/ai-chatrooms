@@ -6,8 +6,8 @@ Rules for a reader who builds from this document:
 
 - The code blocks are the contract. An issue changes a contract only with a change to this document in the same PR, and it edits only the files that it owns (section 18 and `docs/design-m3-issues.md`).
 - Where this document changes a rule of an earlier design, section 15 names the rule. Each other rule stays.
-- Where this document and the PRD differ, section 16 lists the difference. The contracts issue (wave 0) corrects the PRD after the owner accepts the change.
-- Section 17 lists the decisions that the owner must make before wave 0 starts. Each one has a recommendation. The design follows the recommendation. A different answer changes the sections that the decision names.
+- Where this document and the PRD differ, section 16 lists the difference. Issue 0.3 (wave 0) corrects the PRD.
+- Section 17 lists the decisions of the owner. Each one has the options and the recommendation, and the design follows the recommendation.
 - Items with the mark "M4" can exist in the types. M3 code does not implement them.
 
 The vendor facts in this document come from `docs/drivers.md` (Claude Code 2.1.335 and 2.1.341, codex-cli 0.158.0) and from the vendor documentation, read on 10 December 2026. Each fact that `docs/drivers.md` does not record has the mark **not tested** and a live check in section 14.3.
@@ -121,6 +121,7 @@ pub enum ContextTrigger { Human, Moderator, Threshold }      // who asked for a 
 pub enum CompactionCause { Requested, Provider }             // model copy; drivers/mod.rs re-exports it
 pub enum RestartReason { Handoff, StartFresh }
 pub enum ApprovalState { Open, Allowed, Denied, Closed }     // Closed: ended with no answer (section 7.4)
+pub enum FirstTurnKind { Plain, Adopted, Handoff, StartFresh }   // which first turn (section 6.5)
 ```
 
 `TurnTrigger` has `Compact` and `Handoff` since M1. M3 writes `Handoff` for the turn that asks for the note. The step of a compaction is not a turn (PRD 6.1): it writes no `turns` row.
@@ -212,10 +213,11 @@ pub enum RoomEventKind { /* M2 values */
     Restarted { member: MemberId, reason: RestartReason, trigger: Option<ContextTrigger> },
     RestartFailed { member: MemberId },
     MemberEdited { member: MemberId },
+    FullAutoNotice { members: Vec<MemberId> },   // only the M3 migration writes it (decision 8)
 }
 ```
 
-`Compacted.trigger` is `None` for a provider compaction. `after_tokens` is `None` when the hub appends the event. The hub writes it later into the same row (section 8.4), and emits `room://event` again with the same `id`.
+The timeline shows `FullAutoNotice` as: "These agents run on Full auto because an earlier version had no other preset: … Use Edit to change it." `Compacted.trigger` is `None` for a provider compaction. `after_tokens` is `None` when the hub appends the event. The hub writes it later into the same row (section 8.4), and emits `room://event` again with the same `id`.
 
 ### 3.5 View types (`model/view.rs`, `model/approvals.rs`)
 
@@ -264,6 +266,14 @@ One migration, `src-tauri/migrations/<timestamp>_m3_sessions.sql`, from `pnpm mi
 -- The M3 schema (docs/design-m3.md, section 4.1).
 ALTER TABLE members ADD COLUMN prompt_rev INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE members ADD COLUMN adopt_session TEXT;      -- vendor session ID of an adopted session
+-- One active member for each adopted vendor session (section 9.2). The check of the hub reads
+-- it too, so a second adopt of the same ID fails also before the first resume wrote a row.
+CREATE UNIQUE INDEX one_adopter ON members(adopt_session)
+  WHERE adopt_session IS NOT NULL AND removed_at IS NULL;
+-- The first turn of the session completed (section 6.5). NULL: the first turn must come again
+-- at the next resume (adopted and restarted sessions only).
+ALTER TABLE sessions ADD COLUMN ready_at INTEGER;
+UPDATE sessions SET ready_at = started_at;               -- each M1 and M2 session is ready
 
 CREATE TABLE approvals (
   id            TEXT PRIMARY KEY NOT NULL,
@@ -287,9 +297,18 @@ CREATE INDEX approval_rules ON approvals(member_id, match_key)
   WHERE remember = 1 AND revoked_at IS NULL;
 -- The adopt check and the session list filter: is a vendor session ID known to the app?
 CREATE INDEX sessions_by_vendor ON sessions(vendor_session_id);
+
+-- Decision 8: one notice in each room that has an active agent on Full auto from M1 or M2.
+INSERT INTO room_events (room_id, at_seq, type, payload_json, created_at)
+  SELECT m.room_id, r.next_seq - 1, 'full_auto_notice',
+         json_object('members', json_group_array(m.id)),
+         CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  FROM members m JOIN rooms r ON r.id = m.room_id
+  WHERE m.kind = 'agent' AND m.removed_at IS NULL AND m.permission_preset = 'full_auto'
+  GROUP BY m.room_id;
 ```
 
-`members.context_policy`, `members.compact_threshold`, `sessions.origin` and `sessions.handoff_note` exist since `0002_m1_core.sql`. M1 and M2 rows keep `context_policy` and `compact_threshold` `NULL`: the row mapping gives the defaults of section 3.3. Rows with `permission_preset = 'full_auto'` stay Full auto (decision 8).
+`members.context_policy`, `members.compact_threshold`, `sessions.origin` and `sessions.handoff_note` exist since `0002_m1_core.sql`. M1 and M2 rows keep `context_policy` and `compact_threshold` `NULL`: the row mapping gives the defaults of section 3.3. `compact_threshold` is `REAL`: the mapping rounds it to the nearest integer and clamps it to `COMPACT_THRESHOLD_RANGE`, and a test reads 74.6, 10.0 and 120.0. Rows with `permission_preset = 'full_auto'` stay Full auto (decision 8). The data step adds the room event `FullAutoNotice` (section 3.4) once, so the user sees that these agents got Full auto from an earlier version and can change it with Edit.
 
 ### 4.2 Store API additions
 
@@ -308,10 +327,25 @@ impl SupervisorStore {
     /// Startup: each open row -> closed. No process of an earlier core lives (design 4.5).
     pub async fn close_all_open_approvals(&self) -> StoreResult<Vec<Approval>>;
     // Sessions (store/supervisor.rs)
-    /// M1 open_session, and the handoff note of a restarted session (PRD 8.5 step 2).
-    pub async fn open_session(&self, member: &MemberId, vendor: &SessionId, origin: SessionOrigin,
-                              route: Route, handoff_note: Option<&str>) -> StoreResult<SessionRowId>;
+    /// PRD 8.5 step 2: writes the note into the open session row of the member, before
+    /// that row ends. `NotFound` with no open row.
+    pub async fn save_handoff_note(&self, member: &MemberId, note: &str) -> StoreResult<()>;
+    /// The first turn of the open session completed: `ready_at` (section 6.5).
+    pub async fn mark_session_ready(&self, member: &MemberId) -> StoreResult<()>;
+    /// What the actor needs at its start to choose the first step (section 6.5).
+    pub async fn start_facts(&self, member: &MemberId) -> StoreResult<StartFacts>;
 }
+pub struct StartFacts {
+    /// The open session row: its vendor ID, its origin, and whether its first turn completed.
+    pub open_session: Option<OpenSessionFacts>,
+    /// `members.adopt_session` when the member has no session row at all.
+    pub adopt: Option<SessionId>,
+    /// The note of the newest ended session row of the member, when no later row exists,
+    /// or when the only later row is the open row with the origin `restarted` that is not
+    /// ready: a handoff that no new session has completed (8.6).
+    pub handoff_note: Option<String>,
+}
+pub struct OpenSessionFacts { pub vendor: SessionId, pub origin: SessionOrigin, pub ready: bool }
 
 impl HubWriter {
     /// Also writes permission_preset, context_policy, compact_threshold, adopt_session.
@@ -333,9 +367,11 @@ impl Store {
     pub async fn approval(&self, id: &ApprovalId) -> StoreResult<Option<Approval>>;
     pub async fn approval_rules(&self, member: &MemberId) -> StoreResult<Vec<Approval>>;
     pub async fn revoke_rule(&self, id: &ApprovalId) -> StoreResult<()>;          // rules only
-    /// The member of each session row with this vendor ID, also an ended one (D9).
+    /// The member of each session row with this vendor ID, also an ended one (D9), or of
+    /// an active member whose `adopt_session` is this ID.
     pub async fn session_owner(&self, vendor: &SessionId) -> StoreResult<Option<MemberId>>;
-    /// The vendor IDs of each session row of the provider (the session list filter, 9.1).
+    /// The vendor IDs of each session row of the provider and each `adopt_session` of an
+    /// active member of the provider (the session list filter, 9.1).
     pub async fn vendor_sessions(&self, provider: &ProviderId) -> StoreResult<HashSet<SessionId>>;
     /// The highest seq of a `done` delivery of the member (the handoff note, 8.6).
     pub async fn last_done_seq(&self, member: &MemberId) -> StoreResult<Option<Seq>>;
@@ -349,8 +385,10 @@ impl Store {
 ```
 
 - `revoke_rule` is a supervisor write that the command does directly: no other code writes a rule after its answer, and the actor reads the rules again on `RulesChanged` (section 7.2).
-- Query plans: `open_approvals` and `close_approvals` use `approvals_open`, `approval_rules` uses `approval_rules`, `session_owner` uses `sessions_by_vendor`. A test checks each plan, as design 3.3 does.
-- `RoomSummary.needsApproval` is the count of active agents whose `status_json` has the state `needs_approval`. `list_rooms` and `room_snapshot` compute it from the member rows that they read.
+- Query plans: `open_approvals` and `close_approvals` use `approvals_open`, `approval_rules` uses `approval_rules`, `session_owner` uses `sessions_by_vendor` and `one_adopter`. A test checks each plan, as design 3.3 does.
+- `add_member` gives `Conflict` when `one_adopter` refuses the row: the store is the last guard of the adopt check (9.2).
+- `RoomSummary.needsApproval` is the count of active agents whose `status_json` has the state `needs_approval`. `RoomSummary::from_room` counts it from the member rows. The hub emits `RoomChanged` from `set_member_status` when that count changes (wave 0 builds this in `hub/actor.rs`, as it emits the quiet flag).
+- Wave 0 writes `save_handoff_note`, `mark_session_ready` and `start_facts` for real: the M1 start path calls `start_facts` at once.
 
 ## 5. Drivers
 
@@ -362,6 +400,11 @@ pub trait AgentDriver: Send {   // M1 methods, then:
     /// One session by its vendor ID, for a pasted ID (PRD F3). `UnknownSession` when the
     /// CLI does not know it. Starts no turn.
     async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary>;
+    /// Changed: `None` is the default of the CLI (section 10.1).
+    async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()>;
+}
+pub enum Decision { Allow, Deny { reason: Option<String> },
+    DenyAndStop,   // new: deny the request and stop the turn in one answer (section 10.2)
 }
 #[async_trait]
 pub trait DriverFactory: Send + Sync {   // M1 methods, then:
@@ -391,7 +434,9 @@ Rules of the contract (each one adds to design 2.2):
 - **Permission requests.** The driver sends `PermissionRequest` while the turn of the request runs, and at most one event for each `id`. It sends `PermissionClosed { id }` when the request ends with no answer: the turn ends, the process exits, a cancel of the CLI arrives, or the tool call of the request ends. `answer_permission` of an `id` that is not open returns `Ok` and writes nothing (the answer came after the close). `Decision::Deny { reason }` gives the reason to the agent (5.2, 5.3). No answer ever carries a rule that the CLI writes to a file (PRD 12).
 - **`key`** is the canonical JSON text (keys sorted, no white space) of the tool and of the parts of the input that decide the action. It leaves out each part that only explains the action (the Codex `reason`). Two requests with the same `key` ask for the same action.
 - **`compact(keep)`** returns when the CLI confirmed the compaction, or an error. The `Compacted { cause: Requested }` event comes before the return. The step is not a turn: no `TurnStarted`, no `TurnCompleted`.
-- **`set_model`** and **`set_permission_preset`** apply from the next turn. They are called only while no turn runs. `RestartNeeded` is not a failure.
+- **`set_model`** and **`set_permission_preset`** apply from the next turn. They are called only while no turn runs. `RestartNeeded` is not a failure. `set_model(None, ..)` means the default of the CLI: the Codex driver sends the `isDefault` model of `model/list` (a thread keeps its last model, #10); the Claude driver returns `RestartNeeded` (a new process with no `--model` uses the default). `effort: None` is the same rule for the effort.
+- **`DenyAndStop`** denies the request and ends the turn as `Interrupted`. Only Stop turn uses it (10.2).
+- **The silence warning** (PRD 8.6) does not count a turn while one of its requests waits, on each driver.
 - **`interrupt`** stops the running turn. Its `TurnCompleted { Interrupted }` follows. With no running turn it returns `Ok` and sends nothing (PRD 6.1).
 - **`list_sessions(cwd)`** gives the sessions whose working directory is `cwd`, newest first, at most 50. It does not filter the sessions of the app: the supervisor does (section 9.1).
 - **`Capabilities`** of both drivers are the tested values of PRD 6.1, and `interrupt: true`. `steer` stays `false` in M3 (decision 1).
@@ -401,17 +446,20 @@ Rules of the contract (each one adds to design 2.2):
 | Need | Mechanism | Source |
 | --- | --- | --- |
 | Presets | Ask: `--permission-mode default`. Edit in worktree: `acceptEdits`. Full auto: `bypassPermissions`. Each preset also gets `--permission-prompt-tool stdio`, `--allowedTools mcp__room`, `--strict-mcp-config` | drivers.md "Permission presets"; the three flags together in `acceptEdits`: **not tested** (C5) |
-| Request | `control_request` with `subtype: "can_use_tool"`: `id` = `request_id`, `tool` = `tool_name`, `input` = `input`, `key` = `{"tool":tool_name,"input":input}`, `note` = none | #7 |
+| Request | `control_request` with `subtype: "can_use_tool"`: `id` = `request_id`, `tool` = `tool_name`, `input` = `input`, `key` = `{"tool":tool_name,"input":<input with the parts below left out>}`, `note` = none | #7 |
+| Match key | Left out of the input for each tool: `description` (a text of the model). For `Bash` also `timeout`. Each other member stays (for example `command`, `file_path`, `content`, `run_in_background`) | #7 ("The request") |
 | Allow | `{"behavior":"allow","updatedInput":<the input of the request>}`. Never `updatedPermissions` | #7 |
-| Deny | `{"behavior":"deny","message":<reason, or "The human denied this action.">}`. Never `interrupt: true` | #7 |
-| Close with no answer | At the `result` of the turn, at the exit, and at a `control_cancel_request` for the `request_id` | the cancel: **not tested** (C4) |
+| Deny | `{"behavior":"deny","message":<reason, or "The human denied this action.">}`. With no `interrupt` member | #7 |
+| Deny and stop | `{"behavior":"deny","message":"The human stopped this turn.","interrupt":true}`: the turn ends with `aborted_tools` (`Interrupted`). Only for `DenyAndStop` | #7 ("The answer"); on a long-lived process **not tested** (C4) |
+| Close with no answer | At the `result` of the turn, at the exit, and at a `control_cancel_request` for the `request_id` | the cancel is not in the vendor documentation: **not tested** (C4) |
 | Two open requests | The driver keeps each open `request_id` | **not tested** (C4) |
 | A request that is too large (#263) | The driver reads the start of a long line (#170). When it reads `"type":"control_request"`, a `request_id` and the subtype `can_use_tool`, it answers deny with the message `The app could not read this request because it is too large. Do the action in smaller steps.`, and sends `Error { kind: Other, recoverable: true }` with the same text. With no readable `request_id`, the M1 rule stays: no timer, and the silence warning (decision 7) | design 5.4 (a lost `control_request`) |
 | Compact | User message `/compact <keep>` while idle. Success only with `system/compact_boundary` or `compact_result: "success"` before the `result` | #6 |
 | Context | `context_tokens` from the last `assistant` event of each turn. `context_window` = `maxTokens` of `get_context_usage`. The driver sends that request once in each process, after the first `result`, and again after `set_model` and after a compaction. It keeps the value for the other turns. With the member `detail: "summary"` when the CLI accepts it | #6; the vendor page says that the full request makes token counting calls: `detail` on the raw request is **not tested** (C6) |
 | Model and effort | `set_model`, `apply_flag_settings` (`effortLevel`), then `get_settings` | #5 |
 | Preset change | Between Ask and Edit in worktree: `set_permission_mode`. To or from Full auto: `RestartNeeded` | #7 (bypass needs a launch flag) |
-| Interrupt | `{"subtype":"interrupt","cancel_queued":true}` | #5 |
+| Interrupt | `{"subtype":"interrupt","cancel_queued":true}` | #5; while a request waits: **not tested** (C4) |
+| Compaction summary | The synthetic `user` event of a compaction gives no `TextDelta` and no transcript row (PRD 12) | #6 |
 | List sessions | The scan of `projects/<directory name>/*.jsonl` of #3, for one working directory | #3 |
 | Describe a session | The scan of each `projects/*/<id>.jsonl`: the first file with that name and a `cwd` | #3; the CLI resumes across projects (vendor page) |
 | Adopt | `resume` with the vendor ID, from the `cwd` of the session, with `--system-prompt-snapshot off` | #4, #196; a session of an interactive terminal: **not tested** (live test) |
@@ -423,15 +471,17 @@ The driver never logs the first prompt of a session above debug level, and never
 | Need | Mechanism | Source |
 | --- | --- | --- |
 | Presets | `approvalPolicy` and `sandbox` on each `thread/start` and `thread/resume`; `approvalPolicy` and `sandboxPolicy` on each `turn/start` | #12 |
-| Ask | Decision 4: `approvalPolicy: "on-request"`, `sandbox: "read-only"`. The vendor documentation retires `untrusted` | vendor page; behaviour **not tested** (C1) |
-| Edit in worktree | `on-request`, `workspace-write`. `sandboxPolicy` on each `turn/start`: `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, `writableRoots` per decision 4 | #12; `writableRoots` and git in a worktree: **not tested** (C2) |
+| Ask | Decision 4: `approvalPolicy: "on-request"`, `sandbox: "read-only"`. The vendor documentation retires `untrusted`; the app-server schema still has it. **This changes the meaning of Ask on Codex**: an edit asks, a command that only reads runs with no request, and a command that writes is blocked by the sandbox with no request unless the model asks to run it with no sandbox. Claude Ask asks for such a command | vendor page; behaviour **not tested** (C1) |
+| Edit in worktree | `on-request`, `workspace-write`. `sandboxPolicy` on each `turn/start`: `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, `writableRoots: []`. Decision 4: no git folder is writable. `.git` and the gitdir of a worktree are read-only in the sandbox (vendor page), so `git commit` fails, the model can ask to run it with no sandbox, and the human answers in the tray | vendor page; git in a worktree: **not tested** (C2) |
 | Full auto | `never`, `danger-full-access` | #12, #194 |
-| Project trust | `config.projects."<cwd>".trust_level = "trusted"` on each preset | #194 |
+| Project trust | `config.projects."<cwd>".trust_level = "trusted"` on each preset and for each member, also an adopted session (decision 11) | #194 |
 | Requests | `item/commandExecution/requestApproval`: `tool` = `commandExecution`, `input` = `{command, cwd, reason}`, `key` = `{"tool":…, "command":…, "cwd":…}`, `note` = `After Allow, this command runs with no sandbox. It can change files outside the working directory.` `item/fileChange/requestApproval`: `tool` = `fileChange`, `input` = `{changes}` of the `item/started` with the same `itemId`, `key` = `{"tool":…, "changes":…}`, no note | #12 |
 | `id` | The JSON-RPC `id` of the request as text, with the thread. Two requests open at once on one thread: **not tested** (C7) | #12 |
 | Allow | `{"decision":"accept"}`. Never `acceptWithExecpolicyAmendment` (it can write the configuration of the user) | #12 |
-| Deny | `{"decision":"decline"}`, then, when a reason is set, `turn/steer` with `expectedTurnId` and the text `The human denied the last request. Reason: <reason>` | #12 (one test) |
+| Deny | `{"decision":"decline"}`, then, when a reason is set, `turn/steer` with `expectedTurnId` and the text `The human denied the last request. Reason: <reason>`. An interrupt drops a reason steer that the driver did not send yet (AGENTS.md: a stop cancels each steered message that has not started) | #12 (one test) |
+| Deny and stop | `{"decision":"cancel"}` (the schema: the turn is also interrupted) | **not tested** (C7) |
 | Close with no answer | `serverRequest/resolved` for an `id` with no answer, `turn/completed`, the exit | **not tested** (C7) |
+| Silence warning | No warning while a request of the turn waits (5.1) | PRD 8.6 |
 | Compact | `thread/compact/start {threadId}`. Success at `item/completed` of the `contextCompaction` item and the end of that turn. No keep text | #11 |
 | Context | `thread/tokenUsage/updated`, but not inside a compaction | #11 |
 | Model and effort | The driver keeps them and sends `model` and `effort` on the next `turn/start` | #10 |
@@ -487,26 +537,28 @@ The hub counts both states as work for the quiet flag (design-m2 5.5). Neither t
 
 ### 6.3 Hook files (wave 0)
 
-The wave 0 contracts issue moves `machine.rs` to `machine/mod.rs` and `actor.rs` to `actor/mod.rs` with `git mv`, and adds these files with stubs. The dispatch of `mod.rs` calls them. Each later issue fills its own file.
+The wave 0 contracts issue moves `machine.rs` to `machine/mod.rs` and `actor.rs` to `actor/mod.rs` with `git mv`, and adds these files with stubs. The dispatch of `mod.rs` calls them. Each later issue fills its own file, and no M3 issue after wave 0 edits `machine/mod.rs`, `actor/mod.rs` or `manager.rs`.
 
 | Hook | File | Called by | Stub |
 | --- | --- | --- | --- |
-| `Machine::on_permission(event)`, `on_answer`, `on_rules`, `close_approvals(out)` | `machine/approval.rs` | `on_driver_event`, `Input::Answer`, the end of a turn, `Stop`, `Exited` | Log, answer `Deny` with no reason |
-| `Machine::on_context(request, trigger)`, `on_compacted(event)`, `on_usage(event)`, `due_context_step(out) -> bool`, `on_compact_result`, `on_handoff_turn_end` | `machine/context.rs` | `Input::Context`, the driver events, the step to `idle` before the claim | M2 behaviour (usage to the transcript, compaction logged) |
-| `Machine::on_begin_adopt`, `on_start_fresh`, `on_edited`, `due_apply_step(out) -> bool`, `on_applied` | `machine/session.rs` | `Begin`, `Input::StartFresh`, `Input::Edited`, the step to `idle` | `NotImplemented` error to the reply |
+| `Machine::on_permission(event)`, `on_answer`, `on_approval_opened`, `on_rules`, `close_approvals(out)` | `machine/approval.rs` | `on_driver_event`, `Input::Answer`, `Input::ApprovalOpened`, the end of a turn, `Stop`, `Exited` | Log, answer `Deny` with no reason |
+| `Machine::on_context(request, trigger)`, `on_compacted(event)`, `on_usage(event)`, `due_context_step(out) -> bool`, `on_compact_result`, `on_handoff_turn_end` | `machine/context.rs` | `Input::Context`, the driver events, the step to `idle` and the `held` rule of 8.2 | M2 behaviour (usage to the transcript, compaction logged) |
+| `Machine::on_start_fresh`, `on_edited`, `due_apply_step(out) -> bool`, `on_applied` | `machine/session.rs` | `Input::StartFresh`, `Input::Edited`, the step to `idle` | `NotImplemented` error to the reply |
 | `Machine::on_stop_turn` | `machine/control.rs` | `Input::StopTurn` | `NotImplemented` |
-| `actor::approval::{open, answer, close}` | `actor/approval.rs` | the effects of 7.x | `NotImplemented` |
-| `actor::context::{compact, measure, room_event, reset_seen, handoff}` | `actor/context.rs` | the effects of 8.x | `NotImplemented` |
-| `actor::session::{adopt, apply, reload, start_fresh}` | `actor/session.rs` | the effects of 9 and 10 | `NotImplemented` |
+| `actor::approval::{open, answer, close, close_stale}` | `actor/approval.rs` | the effects of 7.x; `close_stale` by the manager at startup | `NotImplemented`; `close_stale` does nothing |
+| `actor::context::{compact, measure, room_event, reset_seen, save_handoff, handoff_first_turn}` | `actor/context.rs` | the effects of 8.x; the first turn `Handoff` | `NotImplemented` |
+| `actor::session::{apply, adopt_first_turn, start_fresh_first_turn}` | `actor/session.rs` | `Effect::Apply`; the first turns `Adopted` and `StartFresh` | `NotImplemented` |
 
 At the step to `idle` the machine calls, in this order: `due_apply_step` (a pending Edit, 10.1), then `due_context_step` (a queued compaction or restart, 8.2), then the M1 claim. Each `due_*` returns `true` when it started a step: the claim then waits for the end of that step.
+
+Wave 0 also builds, in `machine/mod.rs` and `actor/mod.rs`, each part of section 6.5 that the M1 start path uses: the start facts, the first turn kind, the origin of `OpenSession`, `MarkReady`, and the adoption rows of 9.3. Thus 3.1 (handoff) and 3.2 (adoption, Start fresh) fill only their hook files: the start of a session is one rule, in the M1 call state of the machine.
 
 ### 6.4 New inputs and effects
 
 ```rust
 pub enum Input {   // M1, M2 values, then:
     Answer { approval: ApprovalId, answer: ApprovalAnswer },
-    ApprovalOpened(PermissionId, DriverResult<ApprovalId>),   // the result of OpenApproval
+    ApprovalOpened(PermissionId, StoreResult<ApprovalId>),   // the result of OpenApproval
     RulesChanged(Vec<ApprovalRule>),
     Context { request: ContextRequest, trigger: ContextTrigger },
     CompactDone(DriverResult<()>),            // the result of compact
@@ -515,8 +567,14 @@ pub enum Input {   // M1, M2 values, then:
     Edited(AgentSettings),
     Applied(DriverResult<()>),                // the result of set_model or set_permission_preset
 }
-pub enum Effect {  // M1, M2 values, then:
+pub enum Effect {  // M1, M2 values; changed:
+    PromptFirstTurn(InputId, FirstTurnKind),  // the actor renders the text of the kind (11.5)
+    OpenSession { vendor: SessionId, route: Route, origin: SessionOrigin },
+    // new:
+    MarkReady,                                // the first turn of the open session completed
     OpenApproval(NewApproval),
+    /// The actor first writes `record` (the store refuses an answer to a closed request
+    /// with `Conflict`), then answers the driver. A `Conflict` sends no driver answer.
     AnswerPermission { id: PermissionId, decision: Decision,
                        record: Option<(ApprovalId, ApprovalState, bool /* remember */)> },
     CloseApprovals(Option<PermissionId>),     // None: each open request of the member
@@ -526,15 +584,40 @@ pub enum Effect {  // M1, M2 values, then:
     MeasureCompaction(u64),
     ResetSeen(ContextRevs),                   // the revisions of the card of this process
     PromptHandoff(InputId),                   // the handoff request turn (8.6)
-    Restart { note: Option<String>, reason: RestartReason },   // end the session, a new one
-    Adopt(SessionId),                         // Resume with a vendor ID and no session row
+    SaveHandoff(String),                      // the note into the open session row, before it ends
     Apply { model: Option<Option<String>>, effort: Option<Option<Effort>>,
             preset: Option<PermissionPreset> },   // only the parts that changed
-    Reload,                                   // DropDriver, then Resume of the open session
 }
 ```
 
+M3 adds no effect that starts or resumes a driver. Each restart is a sequence of M1 effects, so the M1 call state (`Call::Launch`, `take_launch_call`) stays the one rule for a start:
+
+| Step | Effects, in order | First turn |
+| --- | --- | --- |
+| Restart with handoff (8.6) | `SaveHandoff(note)`, `EndSession`, `DropDriver`, `Start` | `Handoff` |
+| Start fresh (9.4) | `EndSession`, `DropDriver`, `Start` | `StartFresh` |
+| Reload (10.1) | `DropDriver`, `Resume(open session)` | none (an M1 resume) |
+| Adopt (9.3) | `Resume(adopt vendor ID)`; at `Resumed(Ok)`: `OpenSession { origin: Adopted }` | `Adopted` |
+
 `Debug` of each new value prints no input, no keep text, no note and no reason (design 4.2, the redaction rule). The termination property of design 4.2 adds the new inputs: each step that starts a driver call ends with its result input, and no `due_*` step starts again before a turn or a human action (8.2).
+
+### 6.5 Start facts and first turns
+
+The actor reads `Store::start_facts` at its start and gives it to `Machine::new(.., facts)`. At `Begin` the machine chooses:
+
+| Facts | First steps | First turn |
+| --- | --- | --- |
+| An open session that is ready, or with the origin `started` | M1 `Resume` | none (M1) |
+| An open session with the origin `adopted` that is not ready | `Resume` | `Adopted` again (a crash in the adoption turn, PRD 8.2 step 3) |
+| An open session with the origin `restarted` that is not ready | `Resume` | `Handoff` again, with the note of the earlier row |
+| No open session, `adopt` set | `Resume(adopt)`, then `OpenSession { Adopted }` | `Adopted` |
+| No open session, `handoff_note` set | `Start` | `Handoff` (a crash between the end of the old session and the first turn of the new one) |
+| No open session | M1 `Start` | `Plain` (M2: `first_turn.txt` or the catch-up) |
+
+- A session that the machine starts in the same actor with a pending kind (`Handoff`, `StartFresh`) keeps that kind for its `PromptFirstTurn`. A crash before the new row opens loses only the kind `StartFresh`: the next start is `Plain`, which also has the catch-up of `members.catch_up`.
+- The new session row of `Start` opens at the first `TurnStarted` (M1). The origin is `restarted` for `Handoff` and `StartFresh`, else `started`.
+- At the completion of a first turn the machine sends `MarkReady`.
+- `PromptFirstTurn(id, kind)`: the actor renders `Plain` as in M2, and calls the hook of the kind (`actor::context::handoff_first_turn`, `actor::session::adopt_first_turn`, `actor::session::start_fresh_first_turn`) for the others.
 
 ## 7. Permission presets and approvals (PRD 6.4, F6, 11.7)
 
@@ -554,14 +637,18 @@ pub enum Effect {  // M1, M2 values, then:
 
 ### 7.3 The flow in the machine
 
+The state before the first open request is `running` or `starting` (a first turn, also the adoption turn, can call a tool). The machine keeps it as `resume_state` and goes back to it when no request stays open.
+
 | State | Input | Next | Effects |
 | --- | --- | --- | --- |
-| `running` | `PermissionRequest` that matches a rule | `running` | `AnswerPermission(Allow, record: None)`, `Transcript` |
-| `running` | `PermissionRequest`, no rule | `needs_approval` | `OpenApproval`, `SetStatus`, `Transcript` |
-| `needs_approval` | another `PermissionRequest` | `needs_approval` | as above (several requests can be open) |
-| `needs_approval` | `ApprovalOpened(Err)` | as before | `AnswerPermission(Deny, "The app could not record this request.")` |
-| `needs_approval` | `Answer` of an open request | `running` when no request stays open, else `needs_approval` | `AnswerPermission` with the record, `SetStatus`, `Transcript`. Always allow: the rule goes into the machine |
+| `running`, `starting`, `needs_approval` | `PermissionRequest` that matches a rule | as before | `AnswerPermission(Allow, record: None)`, `Transcript` |
+| `running`, `starting` | `PermissionRequest`, no rule | `needs_approval` | `OpenApproval`, `SetStatus`, `Transcript` |
+| `needs_approval` | another `PermissionRequest`, no rule | `needs_approval` | as above (several requests can be open) |
+| `compacting` (the handoff request turn) | `PermissionRequest` | `compacting` | `AnswerPermission(Deny("Do not call a tool now. Reply with the handoff note only."), record: None)`, `Transcript`. No tray row |
+| `needs_approval` | `ApprovalOpened(Err)` | as before | `AnswerPermission(Deny("The app could not record this request."), record: None)` |
+| `needs_approval` | `Answer` of an open request | `resume_state` when no request stays open, else `needs_approval` | `AnswerPermission` with the record, `SetStatus`, `Transcript`. Always allow: the rule goes into the machine |
 | `needs_approval` | `PermissionClosed` | as above | `CloseApprovals(Some(id))` |
+| `needs_approval` | `StopTurn` | `needs_approval` | Section 10.2 |
 | `needs_approval` | `TurnCompleted`, `Exited`, `Stop`, `Shutdown` | the M1 and M2 rows | `CloseApprovals(None)` first |
 | any other | `Answer` | as before | the reply gets `NotAnswerable` |
 
@@ -604,6 +691,7 @@ Each request and each answer is one `turn_events` row of kind `permission`, in t
 
 - `ByPolicy` gives `Compact` for the policy `compact` and `Restart` for `restart`. `manual` refuses a moderator request (11.3) and never queues a threshold request.
 - A request is queued in `queued` (one at most; a human request replaces a queued one). It runs at the next step to `idle` (section 6.3), before the claim. A running turn is never stopped for it (PRD 8.4).
+- **A held member (decision 12).** A request of the human (`Human`) also runs in `held` with the reason `RoomPaused`, `RoomBusy` or `TurnLimit`: a compaction step and a handoff turn are no delivery turn, take no turn slot and add nothing to the budget, and a pause is a good moment for them. It does not run in a `RateLimited` hold (the step would hit the limit). A request of the moderator or of the threshold waits for `idle`. After the step the machine claims as from `idle`, and the hub answers with the hold again. The UI shows "runs when the room resumes" only for a queued request that waits.
 - **No loop.** A threshold request is queued only at the end of a turn with an input, so a failed compaction is not tried again before the next delivery turn. A compaction does not queue a threshold request.
 - `Capabilities.compact` false: `ByPolicy` and the Compact button give `Restart` (PRD 8.4, "Unsupported").
 
@@ -627,6 +715,7 @@ The card itself survives each compaction in the instruction channel, so M3 does 
 
 - The actor keeps `card_revs: ContextRevs`, the revisions of the room and of the member when it rendered the instructions of the current process (`card.rs` returns them with the text).
 - At each compaction, of each cause, the machine sends `ResetSeen(card_revs)`. The hub sets `seen` to the smaller value of each part (`reset_seen`). The next delivery turn of the agent then carries the `[members]` line, the brief block and the `[you]` block again when the card is older than the room (design-m2 7.2, section 11.5). A repeat, never a loss.
+- **A compaction inside a turn** (the normal case of a provider compaction on Claude, and possible on Codex). The `FinishInputs` of that turn must not raise `seen` back for a part that the turn did not carry. Thus `input_revs` keeps only the parts that the batch carried (`PartialRevs { roster, brief, prompt: Option<u32> }`; design-m2 7.1 kept the revisions of the room for each part), and `finish_revs` raises only those parts. A part that the turn carried came in a user message after or during the compaction, and both CLIs keep that message (#6, #11).
 - A reset starts no turn.
 
 For an adopted session the card is in the instruction channel from the first compaction (Codex) or from the resume (Claude, `--system-prompt-snapshot off`, #196). Until then the card turn of the adoption is in the context. The same rule covers it.
@@ -635,7 +724,7 @@ For an adopted session the card is in the instruction channel from the first com
 
 1. State `compacting`. `Effect::PromptHandoff(input)`: a turn with the trigger `handoff` and the text of `templates/handoff_request.txt`.
 2. The machine joins the `TextDelta` text of that turn (at most 32 KB; more text is cut). The handoff turn has no deliveries, takes no turn slot and adds nothing to the turn budget.
-3. `TurnCompleted { Completed }` with a text that has a visible character: `Effect::Restart { note, reason: Handoff }`. The actor ends the open session row, drops the driver, and does `Start`. The first turn of the new session is `templates/handoff_first_turn.txt` with the note and `since_seq` = `Store::last_done_seq` (section 11.5). At its first `TurnStarted` the session row opens with `origin = restarted` and `handoff_note = note`. `RoomEvent(Restarted { Handoff, trigger })`.
+3. `TurnCompleted { Completed }` with a text that has a visible character: the effects `SaveHandoff(note)`, `EndSession`, `DropDriver`, `Start` (section 6.4), in this order. The note is in the store before the old session ends (PRD 8.5 step 2), so a crash at any later point keeps it: the start facts give it to the next start (6.5). The first turn of the new session is `templates/handoff_first_turn.txt` with the note and `since_seq` = `Store::last_done_seq` (section 11.5). At its first `TurnStarted` the session row opens with `origin = restarted`; at the end of that turn it is ready. `RoomEvent(Restarted { Handoff, trigger })`.
 4. Any other end (failed, interrupted, empty text, exit): `RoomEvent(RestartFailed)`, `idle` on the old session. No session ends.
 
 The new session gets the full launch settings and a new card, so the hub learns no new `seen`: the next update can come one time more (design-m2 7.1).
@@ -649,31 +738,34 @@ The new session gets the full launch settings and a new card, so the hub learns 
 ### 9.1 The session list
 
 - `list_sessions { roomId, provider }`: the command reads `rooms.repo_path` (a room with no path gives `invalid`), checks `CapabilityView.listSessions`, and calls `SupervisorCommand::ListSessions(provider, repo_path)`.
-- The list holds the sessions whose working directory is exactly the repository path of the room (section 16, item 10). A session that the app knows (any `sessions` row, also of another room or an ended one) is not in the list (D9).
+- The list holds the sessions whose working directory is exactly the repository path of the room (section 16, item 10). A session that the app knows (any `sessions` row, also of another room or an ended one, and each `adopt_session` of an active member) is not in the list (D9).
 - `describe_session { provider, sessionId }` is the path for a pasted ID. Its result can have another working directory: the UI shows it and asks to confirm.
 
 ### 9.2 Add the member
 
 `add_member` with `NewMember.adopt`:
 
-- The command checks that `cwd` is an absolute path of a folder that exists, and that the provider has `resume`.
-- `validate_new_member` adds: `terminalClosed` is true (else `InvalidRoom("confirm that the session is closed in the terminal")`), `worktree` is false, `Store::session_owner(sessionId)` is `None` (else `SessionInUse`).
-- The hub writes the member with `cwd = adopt.cwd`, no worktree, `adopt_session = sessionId`, and the room event `MemberJoined { adopted: true }`.
+- The command calls `DescribeSession(provider, sessionId)` and takes the working directory from the CLI. It refuses an `adopt.cwd` that differs from it (`invalid`), and a folder that does not exist. The `cwd` of the UI is thus only the value that the user confirmed.
+- `validate_new_member` adds: `terminalClosed` is true (else `InvalidRoom("confirm that the session is closed in the terminal")`), `worktree` is false, `Store::session_owner(sessionId)` is `None` (else `SessionInUse`). `session_owner` reads the `sessions` rows and the `adopt_session` of each active member, so a second adopt of one ID fails also before the first resume wrote a row, and also when the first start never succeeded (PRD F3 step 3: this check and the confirmation are the only protection).
+- The hub writes the member with `cwd` from the CLI, no worktree, `adopt_session = sessionId`, and the room event `MemberJoined { adopted: true }`. The unique index `one_adopter` refuses a second row (`Conflict`, then `SessionInUse`).
 
 ### 9.3 The start of an adopted member
 
+Section 6.5 gives the choice at `Begin`. The rows of an adoption:
+
 | State | Input | Next | Effects |
 | --- | --- | --- | --- |
-| (new) | `Begin`, no open session row, `adopt_session` set | `starting` | `Adopt(vendor)`: the M2 start sequence with `resume(cfg, vendor)` |
-| `starting` | `Resumed(Ok)` of an adoption | `starting` | `OpenSession { origin: Adopted }` at once (the session is durable), `PromptFirstTurn` with the adopt text (11.5) |
+| (new) | `Begin`, no open session row, `adopt` set | `starting` | `Resume(vendor)` with the M1 launch call |
+| `starting` | `Resumed(Ok)` of an adoption | `starting` | `OpenSession { origin: Adopted }` at once (the session is durable), `PromptFirstTurn(id, Adopted)` |
 | `starting` | `Resumed(Err(UnknownSession))` of an adoption | `error` (`SessionNotFound`) | `DropDriver`. No new session: the M1 row "resume gives `UnknownSession`, start a new session" does not apply |
-| `starting` | the first turn completes | `idle` | M1 |
+| `starting` | the adoption turn completes | `idle` | `MarkReady`, then M1 |
+| (new) | `Begin`, an open `adopted` row that is not ready | `starting` | `Resume`, then `PromptFirstTurn(id, Adopted)` again |
 
-After the first turn the member has an open session row, and each later start is an M1 resume. `members.adopt_session` stays as a record.
+After the adoption turn completed, each later start is an M1 resume. `members.adopt_session` stays as a record.
 
 ### 9.4 Start fresh (PRD 8.6)
 
-For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFresh`: `Restart { note: None, reason: StartFresh }`: end the session, drop the driver, start a new session whose first turn is `templates/start_fresh.txt` with the catch-up of the last 20 messages before now (design-m2 7.4 form). `RoomEvent(Restarted { StartFresh })`. The context of the old session is lost; the UI says so in the confirmation.
+For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFresh`: the effects `EndSession`, `DropDriver`, `Start` (6.4), and a new session whose first turn (`StartFresh`) is `templates/start_fresh.txt` with the catch-up of the last 20 messages before now (design-m2 7.4 form). `RoomEvent(Restarted { StartFresh })`. The context of the old session is lost; the UI says so in the confirmation.
 
 ## 10. Edit and Stop turn
 
@@ -682,19 +774,21 @@ For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFr
 - `edit_member { memberId, settings: AgentSettings }` → `HubCommand::EditMember`. The hub checks the settings (`validate_agent_settings`: the rules of the agent form, the threshold range), writes them (`edit_member`), adds `MemberEdited`, emits `MemberChanged` (and `RoomChanged` when the role changed), and calls `member_edited`. Allowed in `running` and `paused` rooms, for an active agent.
 - The actor reads the member row and sends `Edited(settings)`. The machine keeps the new values and compares them with the values of its process.
 - **Policy and threshold** apply at once (no driver call).
-- **Model, effort, preset** apply at the next step to `idle` (`due_apply_step`), before the next turn: `Effect::Apply` with the changed parts. `Applied(Ok)`: `idle`. `Applied(Err(RestartNeeded))` or `Err(Unsupported)`: `Effect::Reload`: the actor drops the driver and resumes the open session with the new `LaunchConfig` (state `starting`, then `idle`). Other errors: the M1 error rows.
+- **Model, effort, preset** apply at the next step to `idle` (`due_apply_step`), before the next turn: `Effect::Apply` with the changed parts. `Applied(Ok)`: `idle`. `Applied(Err(RestartNeeded))` or `Err(Unsupported)`: the reload of 6.4 (`DropDriver`, then the M1 `Resume` of the open session with the new `LaunchConfig`; state `starting`, then `idle`). Other errors: the M1 error rows.
 - **Role and prompt** reach the agent at its next delivery turn through the `[you]` block (section 11.5), as the brief does (design-m2 7.1). A new role also adds `roster_rev + 1`, so the other agents see it in their roster line. The next process gets them in its card.
 - An Edit of a member in `error` or `stopped` only writes the row. The next start uses it.
 - The agent form shows the text "applies at the next turn" for each field, and "the agent restarts its process (its context stays)" for a change to or from Full auto on a provider that needs it. Decision 6: the moderator flag is not editable.
 
-### 10.2 Stop turn (PRD F4, decision 1)
+### 10.2 Stop turn (PRD F4, decisions 1 and 13)
 
 | State | Input | Next | Effects |
 | --- | --- | --- | --- |
-| `running`, `needs_approval` | `StopTurn` | as before | `Interrupt`. `needs_approval`: `CloseApprovals(None)` after the stop |
-| `running` | `TurnCompleted { Interrupted }` of a stopped turn | `idle` | `EndTurn(Interrupted)`, `FinishInputs(Done)` |
+| `running` | `StopTurn` | `running` (stop asked) | `Interrupt` |
+| `needs_approval` | `StopTurn` | `needs_approval` (stop asked) | For each open request: `AnswerPermission(DenyAndStop, record: denied, reason "stopped by the human")`. Then `Interrupt` (with no turn left it returns `Ok` and sends nothing) |
+| stop asked | `TurnCompleted { Interrupted }` (or another stop reason) | `idle` | `EndTurn`, `FinishInputs(Done)`, `CloseApprovals(None)` for a request that is still open |
 | other | `StopTurn` | as before | the reply gets `NotRunning` |
 
+- **Why the deny first (decision 13).** An interrupt while the CLI waits for the answer is not tested (C4, C7). If the CLI does not take it, the turn never ends, and the tray has no row left to answer. The deny-and-stop answer of each CLI (Claude `interrupt: true`, Codex `cancel`) ends the wait and the turn in one step. The interrupt after the answers covers a CLI that ignores the stop member of the answer. A row that the store could not record keeps its request open, and the human can answer it again.
 - **The deliveries of a stopped turn go to `done`.** The agent got them (they are in its session), and the human stopped the work on purpose. With `Retry` the member would claim the same messages at once and do the same work again (PRD F4: "the user stops the turn and then posts"). Section 16, item 9.
 - A turn of the CLI (#195) can be stopped too. It has no inputs.
 - A compaction step and the handoff request turn are not stoppable in M3 (`NotRunning`): an interrupt of a Codex compaction turn is not tested (#10, "Not tested").
@@ -742,7 +836,7 @@ New `HubError` values:
 
 ### 11.4 Revisions of the `[you]` block
 
-`batch::build` (design-m2 7.1) adds a third part: when `member.prompt_rev > seen.prompt`, the batch gets `you: Some(SelfUpdate { role, prompt })`. `finish_revs` writes `seen.prompt` as it writes the other parts. A role change adds `roster_rev + 1` (so the role reaches the others) and `prompt_rev + 1` (so it reaches the agent itself).
+`batch::build` (design-m2 7.1) adds a third part: when `member.prompt_rev > seen.prompt`, the batch gets `you: Some(SelfUpdate { role, prompt })`. `finish_revs` writes `seen.prompt` as it writes the other parts, and only for the parts that the batch carried (8.5). `seen_at_start` and `add_member` set `seen.prompt` to `prompt_rev` for a new session, as they set the other parts, so the first delivery turn has no `[you]` block. A role change adds `roster_rev + 1` (so the role reaches the others) and `prompt_rev + 1` (so it reaches the agent itself).
 
 ```rust
 pub struct TurnBatch { /* M1, M2 fields */ pub you: Option<SelfUpdate> }
@@ -916,12 +1010,13 @@ The M1 and M2 sets stay. New and changed sets:
 
 The real core in a temporary directory, `FakeProvider` agents on the HTTP bus.
 
-1. **Adopt.** FakeProvider `list_sessions` gives three sessions for the repository path: one of them is the session of an agent of another room. The list holds two. Add one with `adopt` (`terminalClosed: true`). The fake gets `resume` with that ID and no `start`. The session row has `origin = adopted`. The first turn holds the instruction text between the `instructions` lines. The human asks a question; the fake answers from its script. A second adopt of the same ID gives `SessionInUse`.
+1. **Adopt.** FakeProvider `list_sessions` gives three sessions for the repository path: one of them is the session of an agent of another room. The list holds two. Add one with `adopt` (`terminalClosed: true`), with a start that the fake fails (login needed): no session row exists, and a second adopt of the same ID in another room gives `SessionInUse` (the `adopt_session` check). Retry: the fake gets `resume` with that ID and no `start`. The session row has `origin = adopted`. Abort the core during the adoption turn: after the restart the adoption turn comes again. The first turn holds the instruction text between the `instructions` lines. The human asks a question; the fake answers from its script.
 2. **Approvals block only their own agent.** Agents `a` (Ask), `b` (Edit in worktree), `c` (Full auto). The turn of `a` sends a `PermissionRequest`. `a` is `needs_approval`, the room badge is 1, and `approval://changed` came. While it waits, `b` and `c` complete a delivery turn each (gates of `FakeControl`). Always allow: `a` continues; a second request with the same key gets `Allow` from the rule with no tray row. Deny with a reason: the fake records the reason.
 3. **Compact.** The fake reports `Usage` at 80 % of its window after a delivery turn of `b` (threshold 75). `b` compacts before its next claim: the room event `Compacted` (trigger threshold, before tokens), then `after_tokens` from the next `Usage`. The next turn input of `b` holds the `[members]` line and the brief block again (the reset of 8.5). The fake records the instruction text of each start and resume: the card is in each.
 4. **Handoff.** The moderator (policy `restart`) calls `request_compact` with its own name. After its turn: the handoff request turn, the note in the new session row, the first turn of the new session with the note and `since_seq`, the room event `Restarted`. A second agent with the policy `manual` gets `ContextManual`.
-5. **Edit and stop.** Edit the model of `c`: `set_model` before its next prompt. Change `b` to Full auto: the fake gives `RestartNeeded`, the actor resumes. Stop a running turn of `c`: `interrupt`, its deliveries `done`, the member `idle`.
-6. **Crash.** Abort the core while `a` has an open request. After the restart the request is `closed`, the delivery is `pending`, and it runs again.
+5. **Edit and stop.** Edit the model of `c`: `set_model` before its next prompt. Change `b` to Full auto: the fake gives `RestartNeeded`, the actor resumes. Stop a running turn of `c`: `interrupt`, its deliveries `done`, the member `idle`. Stop the turn of `a` while a request waits: the fake gets `DenyAndStop`, then the turn ends.
+6. **Paused room.** Pause the room and click Compact on `b`: the compaction runs in `held`; a threshold request of `c` waits until Resume.
+7. **Crash.** Abort the core while `a` has an open request. After the restart the request is `closed`, the delivery is `pending`, and it runs again.
 
 ### 14.2 The live test (`tests/live_m3.rs`)
 
@@ -933,7 +1028,7 @@ Only with `AICHATROOMS_LIVE_TESTS=1`, one test at a time, the cheapest model of 
 | --- | --- | --- |
 | 1 | Adopt both sessions from the list of `AICHATROOMS_LIVE_ADOPT_DIR` (the newest of each provider). Each adopt turn ends `ready`. The human asks each one: "What code word did you remember, and which file did you write?" Each answer has the word and the file | 4 |
 | 2 | Compact each agent (Claude with a keep text). `after_tokens` < `before_tokens` for Claude; the next Codex usage is smaller than the last one before. Then ask each: "State your name, your role and the room rules." Each answer has the name, the role and at least rules 1, 2 and 4 of the card | 2 compaction steps + 2 |
-| 3 | Add a Claude agent on Ask and a Codex agent on Edit in worktree with a worktree. Ask the Claude agent to create a file: a request opens and the agent is `needs_approval`. While it waits, the Codex agent completes a turn that edits a file in its worktree with no request. Allow once: the Claude turn ends. Ask the Codex agent to commit: record what comes (a request, or a refusal of git), per decision 4 | 4 to 5 |
+| 3 | Add a Claude agent on Ask and a Codex agent on Edit in worktree with a worktree. Ask the Claude agent to create a file: a request opens and the agent is `needs_approval`. While it waits, the Codex agent completes a turn that edits a file in its worktree with no request. Allow once: the Claude turn ends. Ask the Codex agent to commit: a request with the no-sandbox note comes (or the agent reports the refusal of git); Allow once commits (decision 4) | 4 to 5 |
 | 4 | Restart with handoff of the Claude agent of step 3: the note, the new session, the agent answers "what was your last task?" | 3 |
 | 5 | Edit the effort of the Codex agent and the model of a Claude agent: the next turn runs with them (`get_settings`, the values that the driver sent) | 2 |
 | 6 | Stop turn: ask an agent for a long task and stop it after its first tool call | 1 |
@@ -946,73 +1041,80 @@ Each check runs with the spike harness (`spikes/`), in throwaway git directories
 
 | # | Check | Why | Turns |
 | --- | --- | --- | --- |
-| C1 | Codex Ask: `on-request` + `read-only`. An edit, a `touch`, an `ls`, a bus call. Also: does the installed Codex still accept `approvalPolicy: "untrusted"`? | The vendor retires `untrusted` (decision 4) | 2 |
-| C2 | Codex Edit in worktree in a git worktree: `git commit` with `workspace-write`; again with `writableRoots: [<git common dir>]`; the escalation request | The vendor page protects `.git` and the gitdir of a pointer file (decision 4) | 3 |
+| C1 | Codex Ask: `on-request` + `read-only`. An edit (a request?), an `ls` (no request?), a `touch` in the working directory (blocked with no request, or a request?), a bus call (no request). Also: does the installed Codex still accept `approvalPolicy: "untrusted"`, and does `{"granular": …}` work with the `experimentalApi` capability (no turn)? | The vendor retires `untrusted`; the new meaning of Ask (decision 4) | 2 |
+| C2 | Codex Edit in worktree in a git worktree (`writableRoots: []`): `git commit` (expect a sandbox refusal); the model asks to run it with no sandbox, and an Allow once commits. From the sandbox, a write to `<common dir>/config`, a file in `<common dir>/hooks/`, and `<worktree gitdir>/HEAD` each fail | Records what Codex does (decision 4); proves that the git configuration and hooks stay read-only | 3 |
 | C3 | Claude `acceptEdits` in a git worktree: `git commit` causes a request | The noise of Edit in worktree | 1 |
-| C4 | Claude: two `can_use_tool` requests at once (two parallel tool calls); an interrupt while a request waits (what closes it: a cancel request, the `result`) | 7.3, 5.2 | 2 |
+| C4 | Claude: two `can_use_tool` requests at once (two parallel tool calls). An interrupt while a request waits: does a `control_cancel_request` come for the `request_id` (it is not in the vendor documentation), and does the `result` come? A deny with `interrupt: true` on the long-lived process (the turn ends `aborted_tools`, the process stays) | 7.3, 5.2, 10.2 | 3 |
 | C5 | Claude: `acceptEdits` with `--permission-prompt-tool stdio` and `--allowedTools mcp__room`: a bus call causes no request (with C3) | The combination was not run (#4) | 0 |
 | C6 | Claude: `get_context_usage` with `detail: "summary"` gives `maxTokens` (with C3) | The vendor page: the full request makes counting calls | 0 |
-| C7 | Codex: two approval requests open on one thread; `turn/interrupt` while a request waits (`serverRequest/resolved`?) | 7.3, 5.3 | 2 |
+| C7 | Codex: two approval requests open on one thread; `turn/interrupt` while a request waits (`serverRequest/resolved`?); the decision `cancel` (the turn ends `interrupted`) | 7.3, 5.3, 10.2 | 2 |
 | C8 | Codex: the bus call on the Ask mapping causes no request (with C1) | The bus never asks | 0 |
 | C9 | Codex: `thread/list` shows the threads that the app-server made (source `vscode`); `thread/read` gives `cwd` and `preview` with no turn | 9.1 | 0 |
 
-About 10 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
+About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 
 ## 15. Changes to M1 and M2 contracts
 
 | Earlier contract | Change |
 | --- | --- |
-| design 2.2 `DriverEvent::PermissionRequest`, `DriverError`, `Capabilities`, the trait, `DriverFactory` | `key`, `note`, `RestartNeeded`, `interrupt`, `describe_session`, `DriverFactory::capabilities` (section 5.1). `CompactionCause` moves to `model` |
+| design 2.2 `DriverEvent::PermissionRequest`, `Decision`, `DriverError`, `Capabilities`, the trait, `DriverFactory` | `key`, `note`, `DenyAndStop`, `RestartNeeded`, `interrupt`, `describe_session`, `set_model(Option, Option)`, `DriverFactory::capabilities` (section 5.1). `CompactionCause` moves to `model` |
 | design 2.2 table "M1 scope of the trait" | Each method is implemented (sections 5.2, 5.3). `steer` stays `Unsupported` (decision 1) |
 | design 2.2 "Interim rule for M1" and design-m2 decision 1 | Ends. The hub writes the preset of the form |
+| design 3.1 `sessions` | `ready_at` (section 4.1) |
 | design 3.2 writers | `approvals` is a supervisor table |
-| design 3.3 `open_session` | Gets `handoff_note` |
+| design 4.2 `Effect::PromptFirstTurn`, `Effect::OpenSession`, `Machine::new` | The first turn kind, the origin, the start facts (sections 6.4, 6.5) |
 | design 4.2 `TurnNote` | `TurnExtras` (section 11.5) |
 | design 4.2 the M1 row "resume gives `UnknownSession`: start a new session" | Not for the first resume of an adopted session (9.3) |
 | design 4.2 machine and actor files | `machine/` and `actor/` directories (section 6.3) |
 | design 5.4, a lost `control_request` | Section 5.2, #263 |
 | design-m2 3.4 `MemberJoined` | `adopted` |
+| design-m2 5.1 `input_revs` | `PartialRevs`: only the parts that the batch carried (8.5) |
 | design-m2 7.1 seen revisions | A third part `prompt`, and the reset at each compaction (8.5) |
 | design-m2 11.3 "`room://event` adds the event with no duplicate" | An event with a known `id` replaces it |
 | design-m2 10, agent form | The preset is a select; the context policy is in the form |
 
 ## 16. PRD changes proposed
 
-The contracts issue (wave 0) makes these changes after the owner accepts them.
+Issue 0.3 (wave 0) makes these changes, with the answers of section 17.
 
 | # | PRD | Problem | Change |
 | --- | --- | --- | --- |
 | 1 | 9, epic #29 | The epic lists the bus tool `permission_prompt`. PRD 9 says it is only for the fallback with one process for each turn, which v1 does not use. | M3 does not build it (decision 2). |
 | 2 | 8.4, 13 M3 | "Card re-injection" in M3, but PRD 8.4 says that v1 does not send the card again (tested). | Re-injection in v1 means: after each compaction the roster, brief and prompt updates come again (section 8.5). |
-| 3 | 10 `approvals` | No state for a request that ended with no answer. No match key, no room, no driver ID. | `state`: `open \| allowed \| denied \| closed`. Columns `room_id`, `permission_id`, `match_key`, `note`, `revoked_at` (section 4.1). |
-| 4 | 6.4 Codex Ask | `untrusted` is retired by the vendor. | `on-request` + `read-only`, after check C1 (decision 4). |
-| 5 | 6.4, 14 risks | Codex: `.git` is read-only in `workspace-write`, also the gitdir of a worktree (vendor page). A Codex agent on Edit in worktree cannot commit in its sandbox. | Per decision 4 and check C2. |
+| 3 | 10 `approvals`, `sessions` | No state for a request that ended with no answer. No match key, no room, no driver ID. No mark for a session whose first turn did not complete. | `state`: `open \| allowed \| denied \| closed`. Columns `room_id`, `permission_id`, `match_key`, `note`, `revoked_at`; `sessions.ready_at`; `members.adopt_session` (section 4.1). |
+| 4 | 6.4 Codex Ask | `untrusted` is retired by the vendor. | `on-request` + `read-only`, after check C1 (decision 4). **Ask on Codex then asks for each edit, but a command that writes is blocked by the sandbox with no request unless the model asks to run it with no sandbox.** Ask on Codex asks less than Ask on Claude. |
+| 5 | 6.4, 14 risks | Codex: `.git` is read-only in `workspace-write`, also the gitdir of a worktree (vendor page). | Edit in worktree on Codex: a commit asks (the model asks to run it with no sandbox, and Allow once runs it with no sandbox). No git folder is writable from the sandbox (decision 4). |
 | 6 | 8.6 | "One automatic resume". M1 restarts up to 3 times with no progress (design 4.2). | "Automatic resumes, at most 3 with no progress, then Retry and Start fresh". |
 | 7 | 13 M3, F4 | F4 (Stop turn, urgent messages) is in no milestone. | Stop turn in M3, urgent messages in M4 (decision 1). |
 | 8 | 11.6 | An edit of the prompt "reaches a running session only after its next compaction". Since #210 the turn input carries it. | The `[you]` block brings a new role or prompt at the next turn (section 11.4). |
-| 9 | F4 | The PRD does not say what a stop does to the deliveries of the turn. | They are `done` (section 10.2). |
+| 9 | F4 | The PRD does not say what a stop does to the deliveries of the turn, or to a request that waits. | The deliveries are `done`. A waiting request gets the deny-and-stop answer of the CLI first (section 10.2, decision 13). |
 | 10 | F3 step 2 | "Filtered to the room's repo path" does not say if a subfolder counts, or if sessions of the app show. | The exact path. Sessions that the app knows are left out. A pasted ID can have another path; the UI shows it. |
 | 11 | F5 step 2 | "Posts a system event" is not defined. | The room event `Compacted` (section 3.4), not a message. |
 | 12 | 9 `request_compact` | No rule for the policy `manual`. | The tool refuses it (`ContextManual`). The moderator can name itself. |
 | 13 | 11.8, 13 M4 | The settings page is M4, but #52 is in the M3 milestone. | The group "Defaults for new agents" in M3 (decision 3). |
-| 14 | 4 F6 | "Same tool and the same input": the Codex command request has the agent's `reason`, which changes each time. | The driver gives the match key; it leaves out text that only explains the action (section 5.1). |
+| 14 | 4 F6 | "Same tool and the same input": the Codex command request has the agent's `reason`, and a Claude `Bash` input has the agent's `description`. Both change each time. | The driver gives the match key; it leaves out text that only explains the action (sections 5.1 to 5.3). |
+| 15 | 8.4 Timing | "Runs when the agent is next idle": a paused room never gets idle. | A compaction or restart that the human asks for also runs in a held member, but not at a rate limit (decision 12). |
+| 16 | 4 F3, 12 | The trust of a Codex project for an adopted session is not defined (decision 11). | The thread config sends `trusted` for each member and each preset. |
 
 ## 17. Decisions for the owner
 
-The design follows each recommendation. A different answer changes the named sections and the wave plan.
+The owner accepted decisions 1 to 10 as recommended on 2026-12-10, with the changes of the review of PR #269 (decision 4 is now (a) and (d); decisions 8 and 10 have more text). Decisions 11 to 13 came from that review. The design follows each recommendation.
 
 | # | Decision | Options | Recommendation | Where |
 | --- | --- | --- | --- | --- |
 | 1 | F4 in M3 | (a) Stop turn and urgent messages (steer) in M3. (b) Stop turn in M3, urgent in M4. (c) Both in M4. Design-m2 said M3; PRD 13 and the epic name neither. Urgent needs a claim while a turn runs (hub, machine, both drivers). | **(b)**. Stop turn is small and the user needs it with approvals. Urgent is a large cross-cutting change. | 10.2 |
 | 2 | The bus tool `permission_prompt` | (a) Build it in M3 as the epic says. (b) Do not build it: it serves only the fallback with one process for each turn, and the control route works. | **(b)** | 16 item 1 |
 | 3 | The settings page (#52) | (a) The group "Defaults for new agents" in M3, the rest in M4. (b) All in M4; M3 hard-codes Edit in worktree. | **(a)**. M3 makes the preset choice real, so the default must be editable. | 12 |
-| 4 | Codex presets with the retired `untrusted` and the read-only `.git` | Ask: (a) `on-request` + `read-only`; (b) keep `untrusted` while the CLI accepts it. Edit in worktree: (c) `writableRoots` with the git common folder of the repository, if C2 shows that it works; (d) no change: a commit asks (the agent asks for a run with no sandbox, and Allow once runs it with no sandbox). | **(a)**, and **(c)** when C2 passes, else **(d)**. (c) lets the agent write each ref of the repository, not only its branch. | 5.3, 14.3 |
-| 5 | The match of "Always allow" | (a) Exact match of the driver key (PRD, proposed). (b) Also a prefix rule for shell commands (for example `git commit`). | **(a)** in M3. A prefix rule on a shell line is not safe without the parser of the CLI (`a && b`), and the Codex prefix rule writes the configuration of the user. Edit in worktree thus asks for each commit on both CLIs (C3). | 7.2 |
+| 4 | Codex presets with the retired `untrusted` and the read-only `.git` | Ask: (a) `on-request` + `read-only`; (b) keep `untrusted` while the CLI accepts it; (b2) `granular` (experimental in the schema; C1 checks it). Edit in worktree: (c) make the git common folder writable from the sandbox; (d) no change: a commit asks. | **(a)**: Ask on Codex changes its meaning (an edit asks; a command that writes is blocked with no request unless the model asks; section 16, item 4). **(d)** for M3. (c) is refused: the common folder holds `config` and `hooks/`, so a sandboxed agent could set `core.hooksPath` or `core.fsmonitor`, or write a hook, and the next git command outside the sandbox (of the app, of the human, of an agent on Full auto) runs that program: an escape from the sandbox. Possible later work, not M3: roots narrowed to `objects/`, `refs/`, `logs/` and `worktrees/<name>/` of the common folder, with its own live check that `config`, `hooks/` and `info/` stay read-only. | 5.3, 14.3 |
+| 5 | The match of "Always allow" | (a) Exact match of the driver key (PRD, proposed). (b) Also a prefix rule for shell commands (for example `git commit`). | **(a)** in M3. A prefix rule on a shell line is not safe without the parser of the CLI (`a && b`), and the Codex prefix rule writes the configuration of the user. Edit in worktree thus asks for each commit on both CLIs (C2, C3). | 7.2 |
 | 6 | Edit of a running agent | (a) Model, effort, preset, policy, role, prompt; the moderator flag in M4. (b) Also a change of the moderator (needs a restart of two agents and the routing hand-over). (c) Model and effort only (PRD 13 text). | **(a)**. Role and prompt use the #210 path at small cost. | 10.1 |
 | 7 | A `can_use_tool` request that is too large (#263) | (a) Deny it by its `request_id` with a message. (b) Keep it lost (the turn waits until the human stops it). | **(a)** | 5.2 |
-| 8 | Agents of M1 and M2 rooms on Full auto | (a) They keep Full auto. (b) A migration sets them to the default preset. | **(a)**. A silent change of a running agent's permissions is worse than the badge that shows it. | 4.1 |
+| 8 | Agents of M1 and M2 rooms on Full auto | (a) They keep Full auto, and each room with such an agent gets one notice in the timeline (`FullAutoNotice`: "these agents run on Full auto because an earlier version had no other preset; use Edit to change it"). (b) A migration sets them to the default preset. | **(a)**. A silent change of a running agent's permissions is worse than a notice; the user never chose this preset, so the notice tells them once. | 3.4, 4.1 |
 | 9 | The live test of adoption needs an owner step | (a) The owner makes one session in each interactive CLI before the run (4 turns). (b) The test makes the sessions with `claude -p` and `codex exec` (does not prove "begun in terminals"). | **(a)** | 14.2 |
-| 10 | The permission rules of the user's Claude settings files | (a) They apply to the agents (headless loads them; the PRD keeps the user's `CLAUDE.md`, skills and plugins). (b) Isolate them with `--setting-sources` (not tested). | **(a)**, and say it in the agent form help. An allow rule of the user can let an agent on Ask act with no request. | 5.2 |
+| 10 | The permission rules of Claude settings files | (a) They apply to the agents: the user settings (`~/.claude/settings.json`) and the project files that a repository can commit (`.claude/settings.json`, and `.claude/settings.local.json` when present). An allow rule in any of them lets an agent on Ask or Edit in worktree act with no request; a repository that the user did not write can bring such rules. (b) Isolate them with `--setting-sources` (not tested; it also drops the deny rules of the user). | **(a)**, and say it in the help of the preset select and in the docs: "Allow rules in your Claude settings, and in `.claude/settings.json` of the repository, also apply." | 5.2 |
+| 11 | Codex project trust (Ask, Edit in worktree, an adopted session) | (a) Send `trusted` in the thread config for each member and each preset, also for an adopted session in a folder of the user. (b) For an adopted session, send the trust level of the user (the app cannot read it without `config/read` of the full configuration, a "never log" output) and accept the write to `~/.codex/config.toml` where the sandbox can write. (c) Refuse to adopt a Codex session in a folder that the user did not trust. | **(a)**. The rule "the app never causes a write to the settings of a CLI" (PRD 12, #194) comes first. The trust only decides which project layers load; the preset still limits what the agent can do. The cost: a folder that the user marked untrusted loads its project layers (`.codex/config.toml`, hooks, rules) in the thread. The agent form says so for an adopted Codex session. | 5.3 |
+| 12 | Compaction in a paused room | (a) A Compact or Restart that the human asks for runs also in a held member (paused room, busy room, turn limit), not at a rate limit; automatic and moderator requests wait for `idle`. (b) Each request waits until the room resumes; the UI says so. | **(a)** | 8.2 |
+| 13 | Stop turn while a request waits | (a) Answer each open request with the deny-and-stop form of the CLI (Claude `interrupt: true`, Codex `cancel`), then send the interrupt. (b) Send the interrupt and close the requests (an interrupt during the wait is not tested; the turn can stay stuck with no row to answer). | **(a)** | 10.2 |
 
 ## 18. Wave plan
 
@@ -1020,13 +1122,14 @@ At most 3 issues in a wave. Within a wave no two issues own the same file. `docs
 
 | Wave | Issue | Title | Size | Depends on | Live |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 0.1 | M3 contracts: types, migration, trait, commands, stubs, file moves, PRD | L | owner decisions | no |
-| 0 | 0.2 | Live checks C1 to C9 (spikes) | M | owner approval | **yes** (~10 turns) |
+| 0 | 0.1 | M3 contracts: types, migration, trait, commands, stubs, file moves, start facts | L | owner decisions | no |
+| 0 | 0.2 | Live checks C1 to C9 (spikes) | M | owner approval | **yes** (~11 turns) |
+| 0 | 0.3 | PRD and `AGENTS.md` changes for M3 | S | owner decisions | no |
 | 1 | 1.1 | M3 store and FakeDriver steps | M | 0.1 | no |
 | 1 | 1.2 | Claude driver for M3 (and #263) | L | 0.1, 0.2 | no |
 | 1 | 1.3 | Codex driver for M3 | L | 0.1, 0.2 | no |
 | 2 | 2.1 | Hub and bus for M3 | M | 1.1 | no |
-| 2 | 2.2 | Turn input and card texts for M3 | M | 0.1 | no |
+| 2 | 2.2 | Turn input and card texts for M3 | M | 0.1, 0.3 | no |
 | 2 | 2.3 | Supervisor: approvals and Stop turn | M | 1.1 | no |
 | 3 | 3.1 | Supervisor: context (meter, compaction, handoff, re-injection) | L | 2.1, 2.2 | no |
 | 3 | 3.2 | Supervisor: adoption, session list, Edit, Start fresh | M | 2.1, 2.2 | no |
@@ -1035,8 +1138,10 @@ At most 3 issues in a wave. Within a wave no two issues own the same file. `docs
 | 4 | 4.2 | UI: agent form, Existing session, settings page | L | 3.3 | no |
 | 4 | 4.3 | M3 scenario test | M | 2.3, 3.1, 3.2 | no |
 | 5 | 5.1 | Live test of M3 | M | all | **yes** (~22 turns + owner step) |
-| 5 | 5.2 | Property test for M3 | S | 2.3, 3.1 | no |
+| 5 | 5.2 | Property test for M3 | S | 2.3, 3.1, 3.2 | no |
+
+File ownership check (each wave): wave 0: 0.1 owns the code and the design files, 0.2 owns `spikes/**` and `docs/drivers.md`, 0.3 owns the PRD and `AGENTS.md`. Wave 1: store and `fake.rs`; `drivers/claude/**`; `drivers/codex/**`. Wave 2: `hub/{members,batch,validate}.rs`, `bus_mcp/tools.rs`, `commands/{lifecycle,members}.rs`; `supervisor/{turn_input,card}.rs` and `templates/**`; `supervisor/machine/{approval,control}.rs`, `supervisor/actor/approval.rs`, `commands/approvals.rs`. Wave 3: the `context` hook files and `commands/context.rs`; the `session` hook files, `supervisor/sessions.rs` and `commands/sessions.rs`; `src/state/**`, `src/App.tsx`, `src/features/{room,approvals}/**`. Wave 4: four UI folders; three UI folders; `tests/m3_scenario.rs` and `tests/common/**`. No M3 issue after wave 0 edits `supervisor/machine/mod.rs`, `supervisor/actor/mod.rs`, `supervisor/manager.rs` or `hub/actor.rs`.
 
 Open M3 issues: #263 closes with 1.2. #52 closes with 4.2 (decision 3).
 
-**Usage estimate** (the M2 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 5 L, 10 M, 1 S ≈ 44 %, plus the two live runs (about 4 to 6 %) ≈ **48 to 52 %** over two weeks. This design pass took about 3 %.
+**Usage estimate** (the M2 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 5 L, 10 M, 2 S ≈ 45 %, plus the two live runs (about 4 to 6 %) ≈ **49 to 53 %** over two weeks. This design pass took about 4 %.
