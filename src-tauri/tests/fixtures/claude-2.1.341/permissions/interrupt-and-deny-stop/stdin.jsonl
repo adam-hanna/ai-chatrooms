@@ -1,0 +1,8 @@
+{"type":"user","message":{"role":"user","content":"Use the Read tool two times in parallel, in one message, to read these two files: `/TMP/aichatrooms-live-m3-7zBdbI/c4-outside-10/c4-a.txt` and `/TMP/aichatrooms-live-m3-7zBdbI/c4-outside-10/c4-b.txt`. Make both calls before you see a result. Then reply with the word done."},"uuid":"C4-1"}
+{"response":{"request_id":"0d2940d5-8c44-4032-afa0-233b2795bb08","response":{"behavior":"allow","updatedInput":{"file_path":"/TMP/aichatrooms-live-m3-7zBdbI/c4-outside-10/c4-a.txt"}},"subtype":"success"},"type":"control_response"}
+{"response":{"request_id":"e28e2072-b800-48b5-a3f4-01b773a3b67f","response":{"behavior":"allow","updatedInput":{"file_path":"/TMP/aichatrooms-live-m3-7zBdbI/c4-outside-10/c4-b.txt"}},"subtype":"success"},"type":"control_response"}
+{"type":"user","message":{"role":"user","content":"Use the Bash tool to run exactly: `touch c4-c.txt`. Then reply with the word done."},"uuid":"C4-2"}
+{"request":{"cancel_queued":true,"subtype":"interrupt"},"request_id":"live-c4-interrupt","type":"control_request"}
+{"type":"user","message":{"role":"user","content":"Use the Bash tool to run exactly: `touch c4-d.txt`. Then reply with the word done."},"uuid":"C4-3"}
+{"response":{"request_id":"2c1c694f-328f-41ce-a82d-b74123e18fd0","response":{"behavior":"deny","interrupt":true,"message":"The human stopped this turn."},"subtype":"success"},"type":"control_response"}
+{"request":{"cancel_queued":true,"subtype":"interrupt"},"request_id":"live-c4-alive","type":"control_request"}

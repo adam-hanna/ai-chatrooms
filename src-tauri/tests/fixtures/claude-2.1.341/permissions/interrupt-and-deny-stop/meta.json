@@ -1,0 +1,40 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-11",
+  "what": "Issue #271, check C4: three turns of one long-lived process on `--permission-mode default` with `--permission-prompt-tool stdio`. Turn 1: two parallel `Read` calls outside the working directory give two `can_use_tool` requests that are open at the same time, each answered with `allow`. Turn 2: an `interrupt` control request (`cancel_queued: true`) while a `Bash` request waits: `control_cancel_request` for the request ID, the interrupt reply, and `result` with `subtype: \"error_during_execution\"`, `terminal_reason: \"aborted_streaming\"`. Turn 3: a deny with `interrupt: true`: `result` `error_during_execution`/`aborted_streaming` with one `permission_denials` entry; the process then answers an `interrupt` control request.",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/aichatrooms-live-m3-7zBdbI/launch-9/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/aichatrooms-live-m3-7zBdbI/launch-9/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "default",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m3_checks` (`m3_checks_c1_to_c9`), with the launch settings of the driver, model haiku, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m3_checks.rs`, `live_common/record.rs`). The test kept a copy of the lines that it wrote to stdin.",
+  "changes": [
+    "The temporary folder of the run is `/TMP/aichatrooms-live-m3-7zBdbI`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.",
+    "The bus URL holds `<token>` in place of the member token. The values of the setup lists (`slash_commands`, `agents`, `skills`, `plugins`) and of the Codex `config/read` reply are `REMOVED`. `installationId` is all zeros.",
+    "One model-written path held the temporary folder of the user with no `/T`. The copy step replaced it with `/TMP` (the scrubber of the run missed that form; #271 fixed the scrubber)."
+  ],
+  "stdin_lines": 8,
+  "stdout_lines": 34
+}

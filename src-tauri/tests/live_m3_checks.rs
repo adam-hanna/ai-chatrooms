@@ -3854,6 +3854,28 @@ fn m3_checks_0_the_helpers_with_no_process() {
     let line = codex_proto::request(1, "thread/start", params);
     assert!(line.contains(&token));
     assert!(!scrubber.scrub(&line).contains(&token));
+    // The temporary folder of the user, with and without `/T`, and in a
+    // project slug: the run of #271 showed the two forms that the old rule
+    // missed.
+    for (raw, clean) in [
+        (
+            "/private/var/folders/ab/x_1y/T/live-1/c1-0/a.txt",
+            "/TMP/live-1/c1-0/a.txt",
+        ),
+        (
+            "\"path\":\"/private/var/folders/ab/x_1y/c1-0/a.txt\"",
+            "\"path\":\"/TMP/c1-0/a.txt\"",
+        ),
+        ("/var/folders/ab/x_1y/T", "/TMP"),
+        (
+            "/HOME/.claude/projects/-private-var-folders-ab-x-1y-T-live-1/memory/",
+            "/HOME/.claude/projects/-TMP-live-1/memory/",
+        ),
+    ] {
+        assert!(!scrubber.leaks(raw).is_empty(), "{raw}");
+        assert_eq!(scrubber.scrub(raw), clean);
+        assert!(scrubber.leaks(clean).is_empty(), "{clean}");
+    }
 
     // The output filter (P2-1): the stdin copy of `thread/start` loses the
     // names of the MCP servers of the user, and the leak check flags them.

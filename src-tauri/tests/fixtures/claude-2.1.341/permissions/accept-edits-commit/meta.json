@@ -1,0 +1,40 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-11",
+  "what": "Issue #271, checks C3, C5 and C6: one turn on `--permission-mode acceptEdits` with `--permission-prompt-tool stdio`, in a git worktree. The bus call `mcp__room__members` and a `Write` in the worktree caused no request. `git add note.txt && git commit` caused a `control_request` with `subtype: \"can_use_tool\"`, answered with `allow`. After the commit, the CLI sent `system/vcs_state_changed` (`kind: \"commit\"`). After the turn, a `get_context_usage` control request with `detail: \"summary\"`: the reply is the full form (the copy keeps only its key names and the token counts).",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/aichatrooms-live-m3-7zBdbI/launch-7/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/aichatrooms-live-m3-7zBdbI/launch-7/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "acceptEdits",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m3_checks` (`m3_checks_c1_to_c9`), with the launch settings of the driver, model haiku, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m3_checks.rs`, `live_common/record.rs`). The test kept a copy of the lines that it wrote to stdin.",
+  "changes": [
+    "The temporary folder of the run is `/TMP/aichatrooms-live-m3-7zBdbI`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.",
+    "The bus URL holds `<token>` in place of the member token. The values of the setup lists (`slash_commands`, `agents`, `skills`, `plugins`) and of the Codex `config/read` reply are `REMOVED`. `installationId` is all zeros.",
+    "One model-written path held the temporary folder of the user with no `/T`. The copy step replaced it with `/TMP` (the scrubber of the run missed that form; #271 fixed the scrubber)."
+  ],
+  "stdin_lines": 3,
+  "stdout_lines": 16
+}

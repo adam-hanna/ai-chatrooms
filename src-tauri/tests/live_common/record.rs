@@ -322,7 +322,12 @@ pub struct Scrubber {
     users: Option<Regex>,
     url_token: Regex,
     hex_token: Regex,
+    /// The temporary folder of the user (`/var/folders/<a>/<b>`, with or
+    /// without `/T`). The two parts are an ID of the user.
     tmp: Regex,
+    /// The same folder in a project slug of Claude Code
+    /// (`-private-var-folders-<a>-<b>-T-`).
+    tmp_dash: Regex,
     email: Regex,
     plan: Regex,
     ids: Regex,
@@ -398,7 +403,8 @@ impl Scrubber {
             // A token is 64 hex characters. A longer run is also removed,
             // so that two tokens next to each other go too.
             hex_token: Regex::new(r"[0-9a-fA-F]{64,}").unwrap(),
-            tmp: Regex::new(r"(/private)?/var/folders/[^/]+/[^/]+/T").unwrap(),
+            tmp: Regex::new(r#"(/private)?/var/folders/[^/\s"]+/[^/\s"]+(/T\b)?"#).unwrap(),
+            tmp_dash: Regex::new(r"(-private)?-var-folders-[A-Za-z0-9_-]*?-T-").unwrap(),
             email: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
                 .unwrap(),
             plan: Regex::new(
@@ -441,6 +447,7 @@ impl Scrubber {
             out = out.replace(dash.as_str(), "-HOME");
         }
         out = self.tmp.replace_all(&out, "/TMP").into_owned();
+        out = self.tmp_dash.replace_all(&out, "-TMP-").into_owned();
         out = self.email.replace_all(&out, "EMAIL").into_owned();
         out = self
             .plan
@@ -525,6 +532,9 @@ impl Scrubber {
                 .any(|dash| text.contains(dash.as_str()))
         {
             found.push("the home directory");
+        }
+        if text.contains("/var/folders/") || text.contains("-var-folders-") {
+            found.push("the temporary folder of the user");
         }
         if self.host.iter().any(|host| text.contains(host.as_str())) {
             found.push("the host name");
