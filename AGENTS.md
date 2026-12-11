@@ -66,17 +66,24 @@ Run `check` before each push, then commit each changed file, also in `src/bindin
 
 ### Live tests
 
-The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs` and `live_room.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
+The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs` and `live_m2.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
   pnpm --dir <worktree> test:rust --test live_claude -- --nocapture --test-threads=1
 ```
 
-Use `--test live_codex` and `--test live_room` for the other two files, or add a test name to run one test. The conditions:
+Use `--test live_codex` and `--test live_room` for two of the other files, or add a test name to run one test. The M2 live test (`live_m2`, issue #230) needs both model variables, and fails before it starts a process when one is missing:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_m2 -- --nocapture --test-threads=1
+```
+
+It stops at 40 real turns (a run on 10 December 2026 took 24). It writes scrubbed results to `src-tauri/target/tmp/live/live_m2-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md`, `records/` and `core-<test>.log`. The conditions:
 
 - Each CLI is installed and logged in with the subscription (`claude auth login`, `codex login` with ChatGPT). A test fails with a clear text when a CLI is missing, lacks a flag, or is not on the subscription login.
-- Each turn is real and counts against the subscription. A full run of the three files is about 35 turns: `live_claude` 9, `live_codex` 7, `live_room` 12 to 20. Each test prints its count of turns.
+- Each turn is real and counts against the subscription. A full run of the three M1 files is about 35 turns: `live_claude` 9, `live_codex` 7, `live_room` 12 to 20. `live_m2` is about 25 turns. Each test prints its count of turns.
 - `AICHATROOMS_LIVE_MODEL_<PROVIDER ID>` selects the model by an ID of `list_models` (each test prints the IDs). With no variable, the CLI uses its default model. The tests use the effort `low` when the model has it. Use the cheapest model.
 - Each test checks at the end that no process that it started is left, and that `~/.codex/config.toml` and the Claude Code settings files have the same size and modification time.
 

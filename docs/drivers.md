@@ -307,7 +307,7 @@ The `result` event marks the end of a turn in both process models. For a good tu
 
 The example above shows the fields in a readable order. The CLI writes them in another order (PR #180, review round 1). In each `result` line of the 2.1.335 recordings except the sorted `stdout.jsonl` of #3 (16 lines with a `result` text), the order starts `duration_api_ms`, `stop_reason`, `session_id`, `total_cost_usd`, `usage`, `modelUsage`, `permission_denials`, `terminal_reason`, `fast_mode_state`, `fast_mode_disabled_reason`, `subagent_stats`, `safety_stops`, `is_error`, `num_turns`, `subtype`, `api_error_status`, `result`, and `type` comes after `result`. A `result` with no `result` text (an interrupt) has `type` at a position from 16 to 17. A slash command reply starts with `is_error` and has no `terminal_reason`. Only a `result` line has a top-level `terminal_reason` (each line of each recording). In each other line type, `type` is the first key in nearly all lines.
 
-What this means for the driver (#170): a `result` with a long text has `terminal_reason` and `is_error` before the text, and `type` after it. The driver reads only the start of a line that is too long, so it takes a start with a top-level `terminal_reason` and no `type` as a `result`. Not tested: whether the order is the same on other CLI versions; whether a long `permission_denials` or `modelUsage` can move `terminal_reason` past the start (8 KiB).
+What this means for the driver (#170): a `result` with a long text has `terminal_reason` and `is_error` before the text, and `type` after it. The driver reads only the start of a line that is too long, so it takes a start with a top-level `terminal_reason` and no `type` as a `result`. The order was the same on 2.1.341 (the M2 live test, #230). Not tested: whether a long `permission_denials` or `modelUsage` can move `terminal_reason` past the start (8 KiB).
 
 Results that are not a good turn:
 
@@ -3962,7 +3962,7 @@ The agent started `sleep 20` with the Bash tool and `run_in_background: true`, a
 
 After the `result`, the CLI printed nothing while the task ran. When the task ended (about 20 s later), the CLI printed `system/task_updated`, `system/task_notification`, `system/background_tasks_changed`, and then **started a new turn by itself**: `system/init`, `system/status`, stream events, `assistant`, `result/success`. No user message started it, and no `command_lifecycle` line came before its `system/init`.
 
-The driver gave **no event** for that turn: no `TurnStarted`, no text, no `TurnCompleted`. The supervisor thus does not know that the agent runs a turn, the text and the tool calls of that turn are not shown, and its usage is not counted. A bus call in that turn would post a message with no turn of the member. A prompt that the supervisor sends while that turn runs goes to a CLI that is busy. This was a product problem: issue #195 (PR #199) fixed it. The driver now reports such a turn with `TurnStarted`, its events and `TurnCompleted` with no input. `claude_6_recordings` asserts this, but it did not run again after the fix.
+The driver gave **no event** for that turn: no `TurnStarted`, no text, no `TurnCompleted`. The supervisor thus does not know that the agent runs a turn, the text and the tool calls of that turn are not shown, and its usage is not counted. A bus call in that turn would post a message with no turn of the member. A prompt that the supervisor sends while that turn runs goes to a CLI that is busy. This was a product problem: issue #195 (PR #199) fixed it. The driver now reports such a turn with `TurnStarted`, its events and `TurnCompleted` with no input. `claude_6_recordings` asserts this, but it did not run again after the fix. The M2 live test confirmed the fix on 2.1.341 (#230).
 
 ### Codex 0.158.0
 
@@ -4026,3 +4026,35 @@ The scenario test (`live_room.rs`) needs one Claude agent and one Codex agent.
 ### Items that are still open
 
 The orchestrator reduced the scope of #76 to save usage. These items of the issue comments are still open: Claude items 3 (UUIDv7), 5, 6, 8 to 13, 15 to 18; Codex items 1, 3 to 11, 13, 14, and the item of issue #154 (requests while a `turn/start` waits). Codex items 2 and 12 are answered above.
+
+## The M2 live test (#230)
+
+`src-tauri/tests/live_m2.rs` ran one time on 10 December 2026, with the approval of the owner, on the head `e1185ea` of PR #266. CLI versions: Claude Code **2.1.341**, Codex **0.158.0**. Models: `haiku` and `gpt-5.6-luna`, effort `low`. All 4 tests passed. 24 real turns: 20 in the M2 scenario, 4 in the Claude test. No process was left, and the settings files of the CLIs had the same size and modification time. `~/.claude.json` changed: the CLI writes its own state there at each start. The scrub check of the output folder found no personal data and no token. No line of the core log held a bus token. Each Claude process had `--strict-mcp-config` and no `--bare`. No argument of a process held a bus token.
+
+### The M2 scenario (design-m2 12.1, steps 1 to 4)
+
+- **Step 1.** Room A had a Claude moderator, one more Claude agent and three Codex agents, with worktrees on. Room B had one Claude agent and two Codex agents, with no worktrees. Each agent did its first turn and became idle, and each worktree of room A existed on its branch. 12 pairs of a room A turn and a room B turn overlapped in time.
+- **Step 2.** The moderator (`lead`) routed the unaddressed message #1 to `w1`, with a note. The decision was in `read_messages`. `w1` got #1 with the header `routed to you by "lead"`, and answered.
+- **Step 3.** In room B, `ping` and `pong` replied to each other. The depth cap of 3 stopped the loop: #5 had depth 4 and was `capped`, with no delivery and the room event `DepthCapped`. Continue delivered #5 at depth 0, and the cap stopped the loop again at #9.
+- **Step 4.** `late` joined room A with the catch-up "last 5". Its first turn held the 2 messages of the room, and the room event `MemberJoined` was in the log. When the human addressed it, it answered.
+- **Turns.** 20 turns: 9 first turns and 11 delivery turns, all `completed`. Room A used 3 delivery turns and room B used 8, of a budget of 25 each.
+
+### #204 P3-2: `--resume` and an input that is queued and not started
+
+The test killed the Claude process (`SIGKILL` of the process group) while an input was `queued` and not `started`. The `command_lifecycle` states of that input were only `queued`. The test then resumed the session in a new process. In 20 s with no prompt, the CLI started no turn, and its stdout had only the two control replies of the start. The agent did not know the text of the input.
+
+**Answer: no.** `--resume` does not replay an input that was queued and not started when the process exited. The input is lost with the process. The retry of the delivery by the supervisor is needed, and it gives no duplicate.
+
+### #182 item 4: the output after a `result`, and a long `result` line
+
+- **While a background task runs.** After the `result` of the turn that started the task, the CLI printed only `command_lifecycle completed`. When the task ended, it printed `system/task_updated`, `system/task_notification` and `system/background_tasks_changed`, then started a turn by itself. This is the same as on 2.1.335 (see "A background task after a `result`" above).
+- **#195 confirmed.** The driver reported the turn that the CLI started by itself (`TurnStarted`, then the events of the turn).
+- **The key order of a long `result` line (3790 bytes).** `terminal_reason` (byte 1178) and `is_error` (byte 1590) come before the `result` text (byte 1665). `type` comes after it (byte 2789). The full key order is the same as on 2.1.335 ("A `result` line with a long text" above). The lost-line rules of #170 need no change.
+
+### #206: rate limits
+
+The run hit no rate limit. No Codex turn failed, and no turn error text was recorded. #206 needs a relaunch of the core, which this run did not do, so it stays open.
+
+### New CLI output
+
+The run had two output kinds that no committed fixture had: the Codex `item/started` and `item/completed` of a `reasoning` item (`summary` and `content` empty). The fixture `codex-0.158.0/app-server-reasoning/` holds one turn with these items, and the Codex parser tests replay it. Claude Code 2.1.341 gave no new output kind. Its version is not in the `TESTED_VERSIONS` of the Claude parser, so the tests do not replay a fixture of it.
