@@ -961,6 +961,19 @@ async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreE
     }))
 }
 
+/// Writes `member` into a room event of the supervisor (section 11.2). The
+/// hub accepts only an event about the member itself.
+fn own_event(kind: &mut crate::model::RoomEventKind, member: &MemberId) {
+    use crate::model::RoomEventKind;
+    match kind {
+        RoomEventKind::Compacted { member: about, .. }
+        | RoomEventKind::CompactionFailed { member: about, .. }
+        | RoomEventKind::Restarted { member: about, .. }
+        | RoomEventKind::RestartFailed { member: about } => *about = member.clone(),
+        _ => {}
+    }
+}
+
 impl Actor {
     fn id(&self) -> &MemberId {
         &self.member.id
@@ -1499,7 +1512,10 @@ impl Actor {
 
     /// `Effect::RoomEvent` (section 11.2): the room event of the member
     /// through the hub. The hub writes the row and emits it.
-    async fn room_event(&mut self, kind: crate::model::RoomEventKind) {
+    async fn room_event(&mut self, mut kind: crate::model::RoomEventKind) {
+        // The machine does not know the ID of its member (as for
+        // `OpenApproval`): the actor writes it into the event.
+        own_event(&mut kind, self.id());
         let result = self
             .ctx
             .hub

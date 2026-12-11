@@ -1179,7 +1179,7 @@ const STUBS_278: &[&str] = &[];
 const STUBS_279: &[&str] = &["supervisor/machine/context.rs"];
 
 /// Issue #280: adoption, the session list, Edit and Start fresh.
-const STUBS_280: &[&str] = &["supervisor/machine/session.rs", "supervisor/sessions.rs"];
+const STUBS_280: &[&str] = &[];
 
 /// The rule of the source check itself: a pattern passes, and an arm that
 /// returns the variant does not (review of PR #160, P2-3).
