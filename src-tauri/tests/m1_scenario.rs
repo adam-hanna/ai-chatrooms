@@ -1176,7 +1176,7 @@ const STUBS_276: &[&str] = &[];
 const STUBS_278: &[&str] = &[];
 
 /// Issue #279: the context.
-const STUBS_279: &[&str] = &["supervisor/machine/context.rs"];
+const STUBS_279: &[&str] = &[];
 
 /// Issue #280: adoption, the session list, Edit and Start fresh.
 const STUBS_280: &[&str] = &["supervisor/machine/session.rs", "supervisor/sessions.rs"];

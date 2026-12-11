@@ -1500,6 +1500,8 @@ impl Actor {
     /// `Effect::RoomEvent` (section 11.2): the room event of the member
     /// through the hub. The hub writes the row and emits it.
     async fn room_event(&mut self, kind: crate::model::RoomEventKind) {
+        // The machine does not know the ID of its member (#279).
+        let kind = context::own_event(kind, self.id());
         let result = self
             .ctx
             .hub
