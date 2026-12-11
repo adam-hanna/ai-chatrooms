@@ -5,13 +5,16 @@
 //! that takes the [`Core`]. Each body makes one call to the hub, which
 //! decides each rule.
 
+use std::path::Path;
+
 use tauri::State;
 
-use super::support::{hub_error, ready, store_error};
+use super::support::{hub_error, ready, store_error, supervisor_error};
 use super::worktrees::check_worktree_repo;
-use crate::error::CommandError;
+use crate::error::{CommandError, ErrorKind};
 use crate::model::{
-    MemberId, MemberView, NewMember, RoomAction, RoomId, RoomPatch, RoomSummary, Seq,
+    AdoptSession, MemberId, MemberView, NewMember, ProviderId, RoomAction, RoomId, RoomPatch,
+    RoomSummary, Seq,
 };
 use crate::state::{Core, CoreState};
 
@@ -105,8 +108,10 @@ pub async fn add_member(
 
 /// The body of [`add_member`]. For an agent with a worktree, the command
 /// first checks that the repository path of the room is the top-level
-/// folder of a git repository (`docs/design-m2.md`, section 10). A refused
-/// agent thus does not take its name: a name stays taken after a remove.
+/// folder of a git repository (`docs/design-m2.md`, section 10). For an
+/// adopted session, it first checks the folder of the session with the CLI
+/// (`docs/design-m3.md`, section 9.2). A refused agent thus does not take
+/// its name: a name stays taken after a remove.
 ///
 /// # Errors
 ///
@@ -118,6 +123,9 @@ pub async fn add_member_with(
 ) -> Result<MemberView, CommandError> {
     const COMMAND: &str = "add_member";
     tracing::debug!(command = COMMAND, room = %room_id, name = %member.agent.name, "command");
+    if let Some(adopt) = &member.adopt {
+        check_adopted_folder(core, COMMAND, &member.agent.provider, adopt).await?;
+    }
     if member.agent.worktree {
         // An unknown room, or a room with no repository path: the hub
         // gives the error.
@@ -134,6 +142,46 @@ pub async fn add_member_with(
         .add_member(room_id, member)
         .await
         .map_err(|error| hub_error(COMMAND, error))
+}
+
+/// The checks of an adopted session before the hub (`docs/design-m3.md`,
+/// section 9.2): the supervisor describes the session with its CLI, and the
+/// working directory that the user confirmed must be the one of the CLI and
+/// must be a folder that exists. The hub then writes `adopt.cwd`, so the
+/// member runs in the folder of the CLI. The hub makes the other checks
+/// (`terminalClosed`, no worktree, no other owner of the session).
+///
+/// # Errors
+///
+/// `invalid` for another folder or a folder that does not exist. The errors
+/// of the supervisor (for example an unknown session) keep their kind.
+async fn check_adopted_folder(
+    core: &Core,
+    command: &'static str,
+    provider: &ProviderId,
+    adopt: &AdoptSession,
+) -> Result<(), CommandError> {
+    let session = core
+        .supervisors()
+        .describe_session(provider.clone(), adopt.session_id.clone())
+        .await
+        .map_err(|error| supervisor_error(command, error))?;
+    if session.cwd != adopt.cwd {
+        // No path in the log: it can hold the name of the user.
+        tracing::debug!(command, "the folder of an adopted session differs from the CLI");
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "the session works in another folder now; select the session again",
+        ));
+    }
+    if !Path::new(&session.cwd).is_dir() {
+        tracing::debug!(command, "the folder of an adopted session does not exist");
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "the folder of the session does not exist; select another session",
+        ));
+    }
+    Ok(())
 }
 
 /// Removes an agent from its room. Its messages and its worktree stay.
