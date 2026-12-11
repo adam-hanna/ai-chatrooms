@@ -1,0 +1,20 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "recorded": "2026-12-10",
+  "what": "Issue #230: one delivery turn of a Codex agent (`pong`, model gpt-5.6-luna, effort low) in the M2 live test. The turn has two `reasoning` items (`item/started` and `item/completed`, with empty `summary` and `content`), an `mcpToolCall` of the bus tool `send`, and an empty `agentMessage`.",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "launch": "The Codex driver through the core of the live test `live_m2` (`m2_1_two_rooms_with_real_agents`). A wrapper copied the stdout of `codex app-server` to a file; the test scrubbed the copy (`live_common/record.rs`).",
+  "changes": [
+    "stdout.jsonl holds the lines of one thread only: the `thread/start` reply, its two `mcpServer/startupStatus/updated` lines, and the lines of its second turn, from the `turn/start` reply to `turn/completed`. The lines of the other threads of the same process are removed.",
+    "The temporary working directory is `/TMP/aichatrooms-live-VubzVg`, the home directory is `/HOME`, and `planType` is `PLAN`.",
+    "stdin.txt is not a recording: it holds only the ID and the method of the two requests whose replies are in stdout.jsonl. The real requests held the bus URL with the member token and the turn input."
+  ],
+  "stdin_lines": 2,
+  "stdout_lines": 24
+}
