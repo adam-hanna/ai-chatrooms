@@ -168,7 +168,10 @@ async fn check_adopted_folder(
         .map_err(|error| supervisor_error(command, error))?;
     if session.cwd != adopt.cwd {
         // No path in the log: it can hold the name of the user.
-        tracing::debug!(command, "the folder of an adopted session differs from the CLI");
+        tracing::debug!(
+            command,
+            "the folder of an adopted session differs from the CLI"
+        );
         return Err(CommandError::new(
             ErrorKind::Invalid,
             "the session works in another folder now; select the session again",

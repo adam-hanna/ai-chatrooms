@@ -342,7 +342,11 @@ async fn an_edit_writes_each_field_with_its_revisions_its_events_and_the_link_ca
         let before_room = h.room_row(&room.id).await;
         let mut settings = settings_of(&before);
         change(&mut settings);
-        let view = h.hub.edit_member(id.clone(), settings.clone()).await.unwrap();
+        let view = h
+            .hub
+            .edit_member(id.clone(), settings.clone())
+            .await
+            .unwrap();
 
         let after = h.member(&room, "impl").await;
         assert_eq!(settings_of(&after), settings, "{field}");
@@ -355,7 +359,10 @@ async fn an_edit_writes_each_field_with_its_revisions_its_events_and_the_link_ca
             "{field}"
         );
         assert_eq!(view.context_policy, settings.context_policy, "{field}");
-        assert_eq!(view.compact_threshold, settings.compact_threshold, "{field}");
+        assert_eq!(
+            view.compact_threshold, settings.compact_threshold,
+            "{field}"
+        );
         assert_eq!(
             after.prompt_rev,
             before.prompt_rev + u32::from(prompt_up),
@@ -431,11 +438,7 @@ async fn an_edit_is_refused_for_a_removed_member_a_human_a_closed_room_and_bad_s
 
     let mut bad = settings_of(&review);
     bad.compact_threshold = 96;
-    let error = h
-        .hub
-        .edit_member(review.id.clone(), bad)
-        .await
-        .unwrap_err();
+    let error = h.hub.edit_member(review.id.clone(), bad).await.unwrap_err();
     assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
 
     // A paused room permits an edit.
@@ -599,7 +602,10 @@ async fn a_compaction_inside_a_turn_keeps_the_reset_of_a_part_that_the_turn_did_
 
     let room_now = h.room_row(&room.id).await;
     let seen = h.member(&room, "impl").await.seen;
-    assert_eq!(seen.roster, room_now.roster_rev, "the turn carried the roster");
+    assert_eq!(
+        seen.roster, room_now.roster_rev,
+        "the turn carried the roster"
+    );
     assert_eq!(seen.brief, card.brief, "the reset of the brief stays");
     let next = h.turn(&room, "impl", "i2").await;
     assert_eq!(next.brief.as_deref(), Some("the second brief"));
@@ -727,7 +733,10 @@ async fn request_compact_gives_each_error_in_order() {
     for name in ["nobody", "human", "review"] {
         let error = h.compact(&lead, name).await.unwrap_err();
         match error {
-            HubError::UnknownMember { name: echoed, members } => {
+            HubError::UnknownMember {
+                name: echoed,
+                members,
+            } => {
                 assert_eq!(echoed, name);
                 assert_eq!(members, ["impl", "lead"]);
             }
@@ -1001,22 +1010,14 @@ async fn an_adopted_session_needs_the_confirmation_and_no_worktree() {
     let cwd = h.repo();
     let mut open = adopting("old", "vendor-1", &cwd);
     open.adopt.as_mut().unwrap().terminal_closed = false;
-    let error = h
-        .hub
-        .add_member(room.id.clone(), open)
-        .await
-        .unwrap_err();
+    let error = h.hub.add_member(room.id.clone(), open).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "confirm that the session is closed in the terminal"
     );
     let mut tree = adopting("old", "vendor-1", &cwd);
     tree.agent.worktree = true;
-    let error = h
-        .hub
-        .add_member(room.id.clone(), tree)
-        .await
-        .unwrap_err();
+    let error = h.hub.add_member(room.id.clone(), tree).await.unwrap_err();
     assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
     assert!(h.link.take().is_empty());
 }
@@ -1047,10 +1048,8 @@ async fn core_with_sessions(h: &Harness, cwd: String) -> Core {
     let events: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
     let (factory, _control) = FakeProvider::new("test-provider");
     let factories: Vec<Arc<dyn DriverFactory>> = vec![factory];
-    let options = ProviderOptions::for_fake_providers(
-        BTreeMap::new(),
-        &[ProviderId::from("test-provider")],
-    );
+    let options =
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from("test-provider")]);
     let providers = ProviderService::start_with(
         factories,
         h.store.clone(),

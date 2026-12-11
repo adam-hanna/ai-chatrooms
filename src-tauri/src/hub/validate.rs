@@ -358,7 +358,9 @@ pub fn validate_new_member(
 /// section 9.2).
 fn check_adoption(adopt: &AdoptSession, worktree: bool) -> Result<(), HubError> {
     if adopt.session_id.as_str().trim().is_empty() {
-        return Err(invalid_room("the session ID is empty; paste the ID of a session"));
+        return Err(invalid_room(
+            "the session ID is empty; paste the ID of a session",
+        ));
     }
     if adopt.cwd.is_empty() || !Path::new(&adopt.cwd).is_absolute() {
         return Err(invalid_room(
@@ -3243,9 +3245,7 @@ mod m3_tests {
 
     use super::fixtures::*;
     use super::*;
-    use crate::model::{
-        CatchUp, ContextPolicy, NewAgent, PermissionPreset, ProviderId, SessionId,
-    };
+    use crate::model::{CatchUp, ContextPolicy, NewAgent, PermissionPreset, ProviderId, SessionId};
 
     fn adopted(adopt: AdoptSession) -> NewMember {
         NewMember {
