@@ -591,6 +591,13 @@ async fn a_rule_answers_with_no_row_until_a_revoke() {
             .unwrap()
             .is_empty()
     );
+    // The revoke reaches the actor as `RulesChanged` with no reply. A wake
+    // of a new message does not wait for it, so a request of the next turn
+    // can come first (the CI runs of 3a2d325). Stop turn goes through the
+    // same inbox after it and has a reply: its `NotRunning` tells that the
+    // machine has the new rules.
+    let barrier = stop_turn_with(&core, a.clone()).await.unwrap_err();
+    assert_eq!(barrier.kind, ErrorKind::Invalid);
     let third = post(&core, &room, "a", "Run the tests a third time.").await;
     let open = wait_open(&h.sink, &core, 1).await;
     wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
@@ -664,10 +671,11 @@ async fn a_stop_of_the_member_closes_its_request() {
         .await
         .unwrap();
     wait_open(&h.sink, &core, 0).await;
-    assert_eq!(
-        changes(&h.sink, &row),
-        vec![ApprovalState::Open, ApprovalState::Closed]
-    );
+    // The actor emits the closed row after the store write: wait for it.
+    eventually(&h.sink, "the closed row is emitted", async || {
+        changes(&h.sink, &row) == vec![ApprovalState::Open, ApprovalState::Closed]
+    })
+    .await;
     assert!(answers(&h.fake, a).is_empty());
     h.shut_down(&core).await;
 }
