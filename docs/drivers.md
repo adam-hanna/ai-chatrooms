@@ -132,6 +132,9 @@ A driver does not write these outputs to a log above debug level, does not show 
 | Claude Code: the synthetic `user` event of a compaction (`isSynthetic: true`) | The summary, with the path of the transcript file and the home directory. Never post it to a room. | #6 |
 | Claude Code: the transcript lines `session-owner` and `attachment` of type `session_context` | Account IDs and the e-mail address | #3 |
 | Claude Code: the MCP configuration file | The bus URL with the member token. Mode 0600. Delete it after the process exits. | #4 |
+| Claude Code: the `get_context_usage` control reply | The setup lists of the user (MCP servers, agents, skills, memory files, with paths). The parse keeps only `maxTokens` and `totalTokens` (#274). | #271 |
+| Claude Code: the session files that the session scan reads (`<config dir>/projects/<folder>/<id>.jsonl`) | The full transcript: prompts, replies, tool inputs and outputs, paths. The scan keeps only the ID, the `cwd`, the times and the first prompt, cut (#274). | #271 |
+| Claude Code: the `input` of a `can_use_tool` permission request | The tool input of the agent, for example a shell command or the text of a file. Only the approvals tray shows it to the user. The `Debug` form of a request holds no input (#274). | #271 |
 | Codex: the `config/read` result | The full configuration of the user. Read only the keys of `config.mcp_servers`. | #9 |
 | Codex: each error message about the bus server, for example from `thread/start` with `"required": true` | The bus URL with the member token | #9 |
 | Codex: the `account/read` result and `account/updated` | The e-mail address and the plan | #8, #32 |

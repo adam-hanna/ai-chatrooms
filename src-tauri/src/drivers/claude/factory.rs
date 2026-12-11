@@ -47,8 +47,8 @@ const MAX_AUTH_OUTPUT: u64 = 64 * 1024;
 /// - `--append-system-prompt-file`: tested by spike #4. The help text names
 ///   it only in the text of `--bare`, and the exact form of that text is not
 ///   recorded. The check thus does not depend on it.
-/// - `--permission-prompt-tool`: tested by spike #7, not in the help text.
-///   M1 does not pass it (M3), but the list keeps the known exception.
+/// - `--permission-prompt-tool`: tested by spike #7 and by the live checks of
+///   #271, not in the help text. M3 passes it on each preset.
 pub const UNDECLARED_FLAGS: &[&str] = &["--append-system-prompt-file", "--permission-prompt-tool"];
 
 /// The route variables of Claude Code: each row for Claude Code of

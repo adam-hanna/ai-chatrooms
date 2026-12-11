@@ -45,7 +45,7 @@ use std::fmt;
 use serde::de;
 use serde_json::{Map, Value};
 
-use crate::model::InputId;
+use crate::model::{Effort, InputId};
 
 /// The longest stdout line that [`parse_line`] reads. A longer line is
 /// [`ProtocolError::TooLong`]. The reader of the process must also stop
@@ -147,6 +147,12 @@ pub enum Inbound {
     /// `rate_limit_event`: the state of the rate limit of the account (#217).
     RateLimitEvent(RateLimitInfo),
     CommandLifecycle(CommandLifecycle),
+    /// `control_cancel_request`: the CLI ends a control request of its own
+    /// with no answer, for example a `can_use_tool` request at an interrupt
+    /// (`docs/drivers.md`, "M3 live checks (#271)", C4).
+    ControlCancelRequest {
+        request_id: String,
+    },
     /// A JSON object with a `type` that the parser does not know, or with no
     /// `type`. `kind` is the type name when it is a short plain name.
     Unknown {
@@ -438,11 +444,37 @@ pub struct ControlFailure {
 }
 
 /// A control request from the CLI, for example `can_use_tool` (M3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` does not print the tool input: it can hold a file content or a
+/// command line (`docs/drivers.md`, "Never log").
+#[derive(Clone, PartialEq)]
 pub struct ControlRequest {
     pub request_id: String,
     /// A short plain name, or `<other>`.
     pub subtype: String,
+    /// `request.tool_name` of `can_use_tool`. `None`: absent or unreadable.
+    pub tool_name: Option<String>,
+    /// `request.input` of `can_use_tool`: the exact input of the tool call.
+    /// `None`: absent or not an object.
+    pub input: Option<Value>,
+    /// `request.tool_use_id`: the `id` of the `tool_use` block of the call.
+    pub tool_use_id: Option<String>,
+    /// The parse cut the input at the budget of the line
+    /// ([`MAX_KEPT_VALUE_BYTES`]): `input` is not the exact input.
+    pub input_cut: bool,
+}
+
+impl fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlRequest")
+            .field("request_id", &self.request_id)
+            .field("subtype", &self.subtype)
+            .field("tool_name", &self.tool_name)
+            .field("input", &self.input.as_ref().map(|_| "<input>"))
+            .field("tool_use_id", &self.tool_use_id)
+            .field("input_cut", &self.input_cut)
+            .finish()
+    }
 }
 
 /// A `command_lifecycle` line: the state of a user message that has a `uuid`
@@ -464,7 +496,7 @@ pub enum LifecycleState {
 }
 
 /// The control requests that the driver sends on stdin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlBody {
     /// The reply has `account` and `models`.
     Initialize,
@@ -473,6 +505,21 @@ pub enum ControlBody {
     /// Stops the running turn. `cancel_queued` also cancels each user message
     /// that waits (PRD 6.1).
     Interrupt { cancel_queued: bool },
+    /// M3: `set_model`. The reply has `model` (`docs/drivers.md`, "Model and
+    /// effort on a live session").
+    SetModel { model: String },
+    /// M3: `apply_flag_settings` with `effortLevel`. The reply has no
+    /// payload; `get_settings` confirms the value.
+    SetEffort { effort: Effort },
+    /// M3: `get_settings`. The reply holds the settings files of the user:
+    /// the parse keeps only `applied.model` and `applied.effort` ("Never
+    /// log").
+    GetSettings,
+    /// M3: `set_permission_mode`. The reply has `mode` (#7).
+    SetPermissionMode { mode: &'static str },
+    /// M3: `get_context_usage`. The parse keeps only `totalTokens` and
+    /// `maxTokens` of the reply: the setup lists stay out of memory (C6).
+    GetContextUsage,
 }
 
 /// One user message line for stdin, with no line end. The input ID is the
@@ -490,19 +537,64 @@ pub fn user_message(input_id: &InputId, text: &str) -> String {
 /// "Control requests on stdin").
 pub fn control_request(request_id: &str, body: ControlBody) -> String {
     let request = match body {
-        ControlBody::Initialize => r#"{"subtype":"initialize"}"#,
-        ControlBody::McpStatus => r#"{"subtype":"mcp_status"}"#,
+        ControlBody::Initialize => r#"{"subtype":"initialize"}"#.to_owned(),
+        ControlBody::McpStatus => r#"{"subtype":"mcp_status"}"#.to_owned(),
         ControlBody::Interrupt {
             cancel_queued: true,
-        } => r#"{"subtype":"interrupt","cancel_queued":true}"#,
+        } => r#"{"subtype":"interrupt","cancel_queued":true}"#.to_owned(),
         ControlBody::Interrupt {
             cancel_queued: false,
-        } => r#"{"subtype":"interrupt"}"#,
+        } => r#"{"subtype":"interrupt"}"#.to_owned(),
+        ControlBody::SetModel { model } => format!(
+            r#"{{"subtype":"set_model","model":{}}}"#,
+            json_string(&model)
+        ),
+        ControlBody::SetEffort { effort } => format!(
+            r#"{{"subtype":"apply_flag_settings","settings":{{"effortLevel":{}}}}}"#,
+            json_string(effort.as_str())
+        ),
+        ControlBody::GetSettings => r#"{"subtype":"get_settings"}"#.to_owned(),
+        ControlBody::SetPermissionMode { mode } => format!(
+            r#"{{"subtype":"set_permission_mode","mode":{}}}"#,
+            json_string(mode)
+        ),
+        ControlBody::GetContextUsage => r#"{"subtype":"get_context_usage"}"#.to_owned(),
     };
     format!(
         r#"{{"type":"control_request","request_id":{},"request":{request}}}"#,
         json_string(request_id),
     )
+}
+
+/// The answer of the driver to a control request of the CLI, with no line
+/// end: `{"type":"control_response","response":{"subtype":"success",
+/// "request_id":<id>,"response":<payload>}}` (`docs/drivers.md`, "The
+/// answer"; the stdin lines of the M3 live checks, #271).
+pub fn control_success(request_id: &str, payload: &Value) -> String {
+    format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{},"response":{}}}}}"#,
+        json_string(request_id),
+        json_text(payload),
+    )
+}
+
+/// The JSON text of a value, with the same escapes as [`json_string`]: a
+/// control character or a line separator can only be in a string of the
+/// text, so a `\uXXXX` escape there gives the same value.
+pub fn json_text(value: &Value) -> String {
+    let text = value.to_string();
+    if !text.chars().any(needs_escape) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if needs_escape(c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A JSON string literal that holds no control character and no character
@@ -756,7 +848,15 @@ const LINE: Keep = Keep::Object(&[
         ]),
     ),
     ("request_id", S),
-    ("request", Keep::Object(&[("subtype", S)])),
+    (
+        "request",
+        Keep::Object(&[
+            ("subtype", S),
+            ("tool_name", S),
+            ("input", Keep::Bounded),
+            ("tool_use_id", S),
+        ]),
+    ),
     ("command_uuid", S),
     ("state", S),
 ]);
@@ -1164,7 +1264,13 @@ fn read_inbound(line: &str, problems: &mut Problems) -> Result<Inbound, Protocol
             limit: MAX_KEPT_VALUE_BYTES,
         });
     }
-    read_map(map, problems)
+    let mut inbound = read_map(map, problems)?;
+    // A cut input is not the exact input: the driver must not answer it
+    // with `allow` (#263).
+    if cut && let Inbound::ControlRequest(request) = &mut inbound {
+        request.input_cut = true;
+    }
+    Ok(inbound)
 }
 
 /// Reads the object of one line. The tests also give it a full parse, to
@@ -1183,7 +1289,13 @@ fn read_map(
         "user" => parse_user(&mut map, problems).map(Inbound::User),
         "result" => parse_result(&map, problems).map(Inbound::Result),
         "control_response" => parse_control_response(map, problems).map(Inbound::ControlResponse),
-        "control_request" => parse_control_request(&map).map(Inbound::ControlRequest),
+        "control_request" => parse_control_request(&map, problems).map(Inbound::ControlRequest),
+        "control_cancel_request" => {
+            let line = Fields::new(&map, CONTROL_CANCEL_REQUEST);
+            Ok(Inbound::ControlCancelRequest {
+                request_id: non_empty(&line, "request_id")?.to_owned(),
+            })
+        }
         "rate_limit_event" => Ok(Inbound::RateLimitEvent(parse_rate_limit_event(
             &map, problems,
         ))),
@@ -1337,6 +1449,7 @@ const ASSISTANT: &str = "an `assistant` line";
 const USER: &str = "a `user` line";
 const CONTROL_RESPONSE: &str = "a `control_response` line";
 const CONTROL_REQUEST: &str = "a `control_request` line";
+const CONTROL_CANCEL_REQUEST: &str = "a `control_cancel_request` line";
 const COMMAND_LIFECYCLE: &str = "a `command_lifecycle` line";
 
 /// The fields that a reader read as absent because they had a wrong type: the
@@ -1854,11 +1967,33 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
     cut
 }
 
-fn parse_control_request(map: &Map<String, Value>) -> Result<ControlRequest, ProtocolError> {
+/// `request_id` and `request.subtype` are strict. The fields of
+/// `can_use_tool` degrade alone: the driver denies a request that it cannot
+/// read whole (#263), so the CLI does not wait for an answer that never
+/// comes.
+fn parse_control_request(
+    map: &Map<String, Value>,
+    problems: &mut Problems,
+) -> Result<ControlRequest, ProtocolError> {
     let line = Fields::new(map, CONTROL_REQUEST);
+    let request = line.obj("request")?;
+    let input = match request.get("input") {
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        Some(_) => {
+            problems.push(request.error("request.input"));
+            None
+        }
+        None => None,
+    };
     Ok(ControlRequest {
-        request_id: line.str("request_id")?.to_owned(),
-        subtype: plain_name(line.obj("request")?.str("subtype")?),
+        request_id: non_empty(&line, "request_id")?.to_owned(),
+        subtype: plain_name(request.str("subtype")?),
+        tool_name: soft(request.opt_str("tool_name"), problems)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        input,
+        tool_use_id: soft(request.opt_str("tool_use_id"), problems).map(str::to_owned),
+        input_cut: false,
     })
 }
 
