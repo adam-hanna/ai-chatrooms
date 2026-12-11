@@ -880,6 +880,8 @@ mod tests {
             &["--print", "--absent-flag", "--mod"],
             &[],
         ));
+        // The status shows the capabilities of the factory (issue #273).
+        let installed_capabilities = installed.capabilities().view();
         let missing_path = fixture.path("nowhere/aichatrooms-fake-cli-c");
         let options = ProviderOptions {
             probe: Probe::Given(fixture.env(&["empty", "bin"], &[])),
@@ -905,7 +907,7 @@ mod tests {
             login_command: "fake-cli login".into(),
             probe_failed: false,
             usable: true,
-            capabilities: crate::model::CapabilityView::default(),
+            capabilities: installed_capabilities,
         };
         assert_eq!(status_of(&statuses, "installed"), &installed_status);
 
