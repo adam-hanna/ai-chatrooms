@@ -8,6 +8,8 @@ The M1 issues are #56 to #76. Issue #27 has the wave plan with the files that ea
 
 M2 adds to this contract in `docs/design-m2.md`. That document lists each M2 change to a contract of this document in its section 13. Each other rule here stays valid for M2.
 
+M3 adds to this contract in `docs/design-m3.md`. Its section 15 lists each M3 change to a contract of this document or of `docs/design-m2.md`.
+
 Rules for a reader who builds from this document:
 
 - Where this document and the PRD differ, section 10 lists the difference, and the PRD is corrected in the same PR.
