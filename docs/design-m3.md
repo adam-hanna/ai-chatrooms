@@ -904,7 +904,8 @@ First turns (the first input of a session):
 // supervisor/turn_input.rs
 pub fn render_turn_input_with(batch: &TurnBatch, marker: &TurnMarker, extras: &TurnExtras) -> String;
 pub enum FirstTurn { Plain(CatchUpInput), Adopted { instructions: String, catch_up: CatchUpInput },
-                     Handoff { note: String, since_seq: Option<Seq> }, StartFresh(CatchUpInput) }
+                     Handoff { room_name: String, note: String, since_seq: Option<Seq> },
+                     StartFresh(CatchUpInput) }   // room_name: for the first line (#277)
 pub fn render_first_turn(first: &FirstTurn, marker: &TurnMarker) -> String;
 pub fn handoff_request_text() -> &'static str;
 // supervisor/card.rs
