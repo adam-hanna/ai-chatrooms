@@ -479,7 +479,11 @@ async fn each_call_on_a_dead_driver_gives_exited() {
     let exited =
         |result: DriverResult<()>| matches!(result, Err(DriverError::Exited { code: Some(4) }));
     assert!(exited(h.driver.compact(None).await));
-    assert!(exited(h.driver.set_model(FAKE_MODEL, Effort::Low).await));
+    assert!(exited(
+        h.driver
+            .set_model(Some(FAKE_MODEL), Some(Effort::Low))
+            .await
+    ));
     assert!(exited(
         h.driver
             .set_permission_preset(PermissionPreset::FullAuto)

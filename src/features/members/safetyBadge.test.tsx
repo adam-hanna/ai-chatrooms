@@ -55,6 +55,9 @@ const NEW_AGENT: NewAgent = {
   prompt: "",
   isModerator: false,
   worktree: false,
+  permissionPreset: "full_auto",
+  contextPolicy: null,
+  compactThreshold: null,
 };
 
 const NAMES = { full_auto: FULL_AUTO_NAME, unknown: UNKNOWN_PRESET_NAME } as const;

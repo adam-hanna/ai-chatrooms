@@ -30,6 +30,32 @@
 //!   started. `FakeDriver` records any other call as a violation.
 //! - A driver logs CLI output only at debug level. `AgentEnv` and [`BusUrl`]
 //!   print no value in `Debug`.
+//!
+//! M3 (`docs/design-m3.md`, section 5.1) adds `describe_session`,
+//! `set_model(Option, Option)`, [`Decision::DenyAndStop`], the `key` and the
+//! `note` of a permission request, [`DriverError::RestartNeeded`],
+//! [`Capabilities::interrupt`] and [`DriverFactory::capabilities`]. The rules
+//! of the contract:
+//!
+//! - **Permission requests.** The driver sends `PermissionRequest` while the
+//!   turn of the request runs, and at most one event for each `id`. It sends
+//!   `PermissionClosed { id }` when the request ends with no answer.
+//!   `answer_permission` of an `id` that is not open returns `Ok` and writes
+//!   nothing. No answer ever carries a rule that the CLI writes to a file
+//!   (PRD 12).
+//! - **`key`** is the canonical JSON text (keys sorted, no white space) of
+//!   the tool and of the parts of the input that decide the action.
+//! - **`compact(keep)`** returns when the CLI confirmed the compaction. The
+//!   `Compacted { cause: Requested }` event comes before the return. The step
+//!   is not a turn.
+//! - **`set_model`** and **`set_permission_preset`** apply from the next
+//!   turn, and are called only while no turn runs. `RestartNeeded` is not a
+//!   failure. `None` is the default of the CLI.
+//! - **`DenyAndStop`** denies the request and ends the turn as
+//!   `Interrupted`. Only Stop turn uses it.
+//! - **`interrupt`** with no running turn returns `Ok` and sends nothing.
+//! - **`list_sessions(cwd)`** gives at most 50 sessions, newest first. The
+//!   supervisor filters the sessions of the app.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -40,11 +66,11 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::cli_env::AgentEnv;
-pub use crate::model::{CredentialState, StopReason};
 use crate::model::{
-    Effort, InputId, LaunchEnv, MemberId, PermissionId, PermissionPreset, ProviderId, Route,
-    SessionId, TurnId, UnixMillis,
+    CapabilityView, Effort, InputId, LaunchEnv, MemberId, PermissionId, PermissionPreset,
+    ProviderId, Route, SessionId, TurnId, UnixMillis,
 };
+pub use crate::model::{CompactionCause, CredentialState, StopReason};
 use crate::process::{ProcessError, ProcessSpawner};
 
 pub mod claude;
@@ -70,9 +96,14 @@ pub trait AgentDriver: Send {
     async fn interrupt(&mut self) -> DriverResult<()>;
     async fn compact(&mut self, keep: Option<String>) -> DriverResult<()>;
     async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()>;
-    async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()>;
+    /// M3: `None` is the default of the CLI (`docs/design-m3.md`, section
+    /// 10.1).
+    async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()>;
     async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()>;
     async fn shutdown(&mut self) -> DriverResult<()>;
+    /// M3: one session by its vendor ID, for a pasted ID (PRD F3).
+    /// `UnknownSession` when the CLI does not know it. Starts no turn.
+    async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary>;
 }
 
 /// One for each provider. Lives as long as the core.
@@ -83,6 +114,9 @@ pub trait DriverFactory: Send + Sync {
     async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState;
     /// Makes the driver of one member. It starts no session.
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>>;
+    /// M3: the capabilities of each driver of this factory, with no process
+    /// (for the UI and the supervisor).
+    fn capabilities(&self) -> Capabilities;
 }
 
 /// The static facts about one provider. `cli_env` reads them: it knows no
@@ -169,6 +203,23 @@ pub struct Capabilities {
     pub effort_levels: Vec<Effort>,
     pub reports_context_usage: bool,
     pub permission_requests: bool,
+    /// M3: `interrupt` stops a running turn.
+    pub interrupt: bool,
+}
+
+impl Capabilities {
+    /// The view of the UI (`ProviderStatus.capabilities`).
+    pub fn view(&self) -> CapabilityView {
+        CapabilityView {
+            compact: self.compact,
+            compact_keep: self.compact_keep,
+            set_model_live: self.set_model_live,
+            context_usage: self.reports_context_usage,
+            permission_requests: self.permission_requests,
+            list_sessions: self.list_sessions,
+            interrupt: self.interrupt,
+        }
+    }
 }
 
 /// One model of `list_models`.
@@ -192,19 +243,30 @@ pub struct SessionSummary {
 }
 
 /// The answer to a permission request (M3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
-    Deny { reason: Option<String> },
+    /// `reason` goes to the agent.
+    Deny {
+        reason: Option<String>,
+    },
+    /// Deny the request and stop the turn in one answer
+    /// (`docs/design-m3.md`, section 10.2). Only Stop turn uses it.
+    DenyAndStop,
 }
 
-/// Why a compaction occurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactionCause {
-    /// The driver requested it.
-    Requested,
-    /// The CLI started it.
-    Provider,
+impl fmt::Debug for Decision {
+    /// No reason: it is text of the human.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allow => f.write_str("Allow"),
+            Self::Deny { reason } => f
+                .debug_struct("Deny")
+                .field("reason", &reason.as_ref().map(|text| text.len()))
+                .finish(),
+            Self::DenyAndStop => f.write_str("DenyAndStop"),
+        }
+    }
 }
 
 /// The kind of a [`DriverEvent::Error`].
@@ -228,6 +290,19 @@ pub enum ErrorKind {
 }
 
 /// An event of a driver, in the order in which the CLI produced it.
+/// A permission request of the CLI (`docs/design-m3.md`, section 5.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermissionRequest {
+    pub id: PermissionId,
+    pub tool: String,
+    /// The exact input, for the tray.
+    pub input: serde_json::Value,
+    /// The match key of an "Always allow" rule (section 7.2).
+    pub key: String,
+    /// A warning for the tray, in the words of the driver.
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriverEvent {
     SessionReady {
@@ -250,12 +325,10 @@ pub enum DriverEvent {
         ok: bool,
         summary: String,
     },
-    /// M3.
-    PermissionRequest {
-        id: PermissionId,
-        tool: String,
-        input: serde_json::Value,
-    },
+    /// M3 (`docs/design-m3.md`, section 5.1). The request is in a box, so
+    /// that its fields do not make each event larger (the memory bounds of
+    /// the queue and of one line).
+    PermissionRequest(Box<PermissionRequest>),
     /// M3.
     PermissionClosed {
         id: PermissionId,
@@ -310,6 +383,11 @@ pub enum DriverError {
     Exited { code: Option<i32> },
     #[error("process error: {0}")]
     Process(#[from] ProcessError),
+    /// M3: the change is valid, but this process cannot apply it. The
+    /// supervisor resumes the session in a new process with the new
+    /// `LaunchConfig` (`docs/design-m3.md`, section 10.1).
+    #[error("the change needs a restart of the process: {0}")]
+    RestartNeeded(&'static str),
 }
 
 /// The checks that `start` and `resume` do before `SessionReady` (PRD 6.1).

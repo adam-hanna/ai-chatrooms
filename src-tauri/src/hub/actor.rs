@@ -50,19 +50,21 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::guardrails::{self, ClaimFacts, ClaimGate};
+use super::members::agent_fields;
 use super::routing::{cap_applies, depth, moderator_of, route};
 use super::validate::{validate_draft, validate_new_room};
 use super::{
-    Claim, HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, Reply, SupervisorLink,
+    Claim, HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PartialRevs, PostOrigin, Reply,
+    SupervisorLink,
 };
 use crate::clock::{SystemClock, WallClock};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
-    CatchUp, ContextRevs, DecisionAction, DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason,
-    InputId, LaunchEnv, Member, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
-    Message, MessageDraft, MessageView, NewRoom, PauseReason, PermissionPreset, PostReceipt, Room,
-    RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState, RoomSummary, RoutingDecision,
-    RoutingState, Seq, TurnId, UnixMillis,
+    CatchUp, ContextPolicy, ContextRevs, DEFAULT_COMPACT_THRESHOLD, DecisionAction, DeliveryState,
+    HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, LaunchEnv, Member, MemberId, MemberKind,
+    MemberState, MemberStatus, MemberView, Message, MessageDraft, MessageView, NewRoom,
+    PauseReason, PostReceipt, Room, RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState,
+    RoomSummary, RoutingDecision, RoutingState, Seq, TurnId, UnixMillis,
 };
 use crate::store::{HubWriter, InputOutcome, Store, StoreError};
 use crate::worktree::plan;
@@ -145,9 +147,9 @@ pub(super) struct Hub {
     /// The escalation timer of PRD 7.3: the deadline of each message that
     /// the moderator has not decided, in time order.
     pub(super) deadlines: BTreeSet<(UnixMillis, RoomId, Seq)>,
-    /// The context revisions that each claimed input carries
-    /// (`docs/design-m2.md`, section 7.1).
-    pub(super) input_revs: HashMap<InputId, ContextRevs>,
+    /// The parts of the context that each claimed input carries
+    /// (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`, section 8.5).
+    pub(super) input_revs: HashMap<InputId, PartialRevs>,
 }
 
 impl Hub {
@@ -320,6 +322,47 @@ impl Hub {
             HubCommand::MarkRead { room, seq, reply } => {
                 let result = self.mark_read(&room, seq).await;
                 self.answer("mark_read", reply, result);
+            }
+            // M3 (`docs/design-m3.md`, section 11.1): `members.rs`.
+            HubCommand::EditMember {
+                member,
+                settings,
+                reply,
+            } => {
+                let result = self.edit_member(&member, &settings).await;
+                self.answer("edit_member", reply, result);
+            }
+            HubCommand::RequestCompact {
+                caller,
+                target,
+                reply,
+            } => {
+                let result = self.request_compact(&caller, &target).await;
+                self.answer("request_compact", reply, result);
+            }
+            HubCommand::ResetSeen {
+                member,
+                card,
+                reply,
+            } => {
+                let result = self.reset_seen(&member, &card).await;
+                self.answer("reset_seen", reply, result);
+            }
+            HubCommand::MemberEvent {
+                member,
+                kind,
+                reply,
+            } => {
+                let result = self.member_event(&member, kind).await;
+                self.answer("member_event", reply, result);
+            }
+            HubCommand::MeasureCompaction {
+                member,
+                after,
+                reply,
+            } => {
+                let result = self.measure_compaction(&member, after).await;
+                self.answer("measure_compaction", reply, result);
             }
         }
         None
@@ -536,6 +579,7 @@ impl Hub {
         let seen = ContextRevs {
             roster: room.roster_rev,
             brief: room.brief_rev,
+            prompt: 0,
         };
         // The agents first, in the order of the spec, then the human. `all`
         // expands in this order.
@@ -557,6 +601,8 @@ impl Hub {
                 let worktree_path = worktree
                     .as_ref()
                     .map(|plan| plan.path.to_string_lossy().into_owned());
+                // `docs/design-m3.md`, sections 3.3 and 7.1.
+                let fields = agent_fields(&agent);
                 Member {
                     id: MemberId::new_v7(),
                     room_id: room.id.clone(),
@@ -568,9 +614,7 @@ impl Hub {
                     model: agent.model,
                     effort: agent.effort,
                     prompt: agent.prompt,
-                    // M2 has no approvals tray: each agent runs on Full auto
-                    // (PRD 13; `docs/design-m2.md`, section 15, decision 1).
-                    permission_preset: Some(PermissionPreset::FullAuto),
+                    permission_preset: Some(fields.permission_preset),
                     launch_env: LaunchEnv::Native,
                     cwd: Some(
                         worktree_path
@@ -584,6 +628,10 @@ impl Hub {
                     branch: worktree.map(|plan| plan.branch),
                     catch_up: CatchUp::default(),
                     seen,
+                    context_policy: fields.context_policy,
+                    compact_threshold: fields.compact_threshold,
+                    prompt_rev: 0,
+                    adopt_session: None,
                 }
             })
             .collect();
@@ -608,6 +656,10 @@ impl Hub {
             branch: None,
             catch_up: CatchUp::default(),
             seen,
+            context_policy: ContextPolicy::default(),
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         });
 
         self.writer.create_room(&room, &members).await?;
@@ -1266,7 +1318,10 @@ impl Hub {
         }
     }
 
-    /// `SetMemberStatus`: write the status, then show it.
+    /// `SetMemberStatus`: write the status, then show it. A change into or
+    /// out of `needs_approval` changes the count of the room, so the room
+    /// gets `RoomChanged` (`docs/design-m3.md`, section 4.2), as it does for
+    /// the quiet flag.
     async fn set_member_status(
         &mut self,
         member: &MemberId,
@@ -1274,6 +1329,8 @@ impl Hub {
     ) -> Result<((), After), HubError> {
         let mut row = self.member_row(member).await?;
         let pending = self.pending_of(&row).await?;
+        let approval_changed = (row.status.state == MemberState::NeedsApproval)
+            != (status.state == MemberState::NeedsApproval);
         self.writer
             .set_member_status(member, &status)
             .await
@@ -1289,7 +1346,29 @@ impl Hub {
             ..After::default()
         };
         self.refresh_quiet(&row.room_id, &mut after).await;
+        let room_changed = after
+            .events
+            .iter()
+            .any(|event| matches!(event, UiEvent::RoomChanged(_)));
+        if approval_changed && !room_changed {
+            // A failure is logged: the count is a view, and the next change
+            // sends it again.
+            match self.room_summary_now(&row.room_id).await {
+                Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
+                Err(error) => {
+                    tracing::warn!(room = %row.room_id, %error, "cannot read the room for its approval count");
+                }
+            }
+        }
         Ok(((), after))
+    }
+
+    /// The summary of a room as the store has it now.
+    async fn room_summary_now(&self, room: &RoomId) -> Result<RoomSummary, HubError> {
+        let row = self.room_row(room).await?;
+        let roster = self.store.members(room).await?;
+        let needs_human = self.store.needs_human_count(room).await?;
+        Ok(RoomSummary::from_room(&row, &roster, needs_human))
     }
 }
 
@@ -1464,6 +1543,9 @@ mod tests {
                         prompt: format!("the prompt of {agent}"),
                         is_moderator: false,
                         worktree: false,
+                        permission_preset: crate::model::PermissionPreset::FullAuto,
+                        context_policy: None,
+                        compact_threshold: None,
                     })
                     .collect(),
                 base_branch: None,
@@ -1638,7 +1720,10 @@ mod tests {
             assert_eq!(agent.kind, MemberKind::Agent);
             assert_eq!(agent.room_id, room.id);
             assert_eq!(agent.provider, Some(ProviderId::from("test-provider")));
-            assert_eq!(agent.permission_preset, Some(PermissionPreset::FullAuto));
+            assert_eq!(
+                agent.permission_preset,
+                Some(crate::model::PermissionPreset::FullAuto)
+            );
             assert_eq!(agent.launch_env, LaunchEnv::Native);
             assert_eq!(agent.cwd, Some(h.repo()));
             assert_eq!(agent.status, MemberStatus::new(MemberState::Starting));
@@ -2286,6 +2371,7 @@ mod tests {
                 roster: None,
                 brief: None,
                 needs_routing: 0,
+                you: None,
             }
         );
         // Nothing more is pending.
@@ -2529,6 +2615,8 @@ mod tests {
             }),
             route: None,
             hold: None,
+            context: None,
+            queued: None,
         };
         h.hub
             .set_member_status(impl_id.clone(), status.clone())
@@ -2548,6 +2636,49 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, HubError::MemberNotFound(_)), "{error:?}");
         assert!(h.sink.take().is_empty());
+    }
+
+    /// `docs/design-m3.md`, section 13.2 (review of PR #289, P2-5): a
+    /// change into or out of `needs_approval` also emits the room with its
+    /// new count. Another change emits only the member.
+    #[tokio::test]
+    async fn a_needs_approval_change_emits_the_room_with_its_count() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+        h.sink.take();
+        let room_counts = |events: &[UiEvent]| -> Vec<u32> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    UiEvent::RoomChanged(summary) => Some(summary.needs_approval),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                MemberStatus::new(MemberState::NeedsApproval),
+            )
+            .await
+            .unwrap();
+        assert_eq!(room_counts(&h.sink.take()), [1]);
+        // A second status in `needs_approval` changes no count.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                MemberStatus::new(MemberState::NeedsApproval),
+            )
+            .await
+            .unwrap();
+        assert_eq!(room_counts(&h.sink.take()), Vec::<u32>::new());
+        h.hub
+            .set_member_status(impl_id.clone(), MemberStatus::new(MemberState::Running))
+            .await
+            .unwrap();
+        assert_eq!(room_counts(&h.sink.take()), [0]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

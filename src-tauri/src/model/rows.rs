@@ -1,13 +1,15 @@
 //! The rows of the hub tables (`docs/design.md`, section 2.1;
-//! `docs/design-m2.md`, section 3.3). The store maps each SQL row to one of
-//! these types.
+//! `docs/design-m2.md`, section 3.3; `docs/design-m3.md`, section 3.3). The
+//! store maps each SQL row to one of these types.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CatchUpKind, DecisionAction, DeliveryState, Effort, Hold, InputId, LaunchEnv, MemberErrorKind,
-    MemberId, MemberKind, MemberState, MessageKind, PauseReason, PermissionPreset, ProviderId,
-    RoomEventKind, RoomId, RoomSettings, RoomState, Route, RoutingState, Seq, TurnId, UnixMillis,
+    AgentSettings, ApprovalId, ApprovalState, CatchUpKind, ContextPolicy, ContextReport,
+    DecisionAction, DeliveryState, Effort, Hold, InputId, LaunchEnv, MemberErrorKind, MemberId,
+    MemberKind, MemberState, MessageKind, PauseReason, PermissionId, PermissionPreset, ProviderId,
+    QueuedContext, RoomEventKind, RoomId, RoomSettings, RoomState, Route, RoutingState, Seq,
+    SessionId, TurnId, UnixMillis,
 };
 
 /// A room.
@@ -77,9 +79,21 @@ pub struct Member {
     pub branch: Option<String>,
     /// What the first turn of a late joiner holds.
     pub catch_up: CatchUp,
-    /// The revisions of the roster and the brief that the agent has
-    /// (`docs/design-m2.md`, section 7.1).
+    /// The revisions of the roster, the brief and the prompt that the agent
+    /// has (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`, section
+    /// 11.4).
     pub seen: ContextRevs,
+    // M3 (`docs/design-m3.md`, section 3.3).
+    /// `NULL` in an M1 or M2 row: `Restart` for the moderator, else
+    /// `Compact` ([`ContextPolicy::default_for`]).
+    pub context_policy: ContextPolicy,
+    /// Percent. `NULL` in an M1 or M2 row: 75.
+    pub compact_threshold: u8,
+    /// Raised at each change of the prompt or the role (section 11.4).
+    pub prompt_rev: u32,
+    /// The vendor ID of an adopted session (section 9). It stays as a
+    /// record after the adoption.
+    pub adopt_session: Option<SessionId>,
 }
 
 /// What the first turn of a late joiner holds (PRD F2): `members.catch_up_json`.
@@ -93,12 +107,16 @@ pub struct CatchUp {
     pub count: u32,
 }
 
-/// The revisions of the roster and the brief: `members.seen_json`.
+/// The revisions of the roster, the brief and the prompt:
+/// `members.seen_json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextRevs {
     pub roster: u32,
     pub brief: u32,
+    /// M3 (`docs/design-m3.md`, section 11.4). An M2 row has none.
+    #[serde(default)]
+    pub prompt: u32,
 }
 
 /// The state of a member with the facts that the UI shows beside it. The store
@@ -115,6 +133,29 @@ pub struct MemberStatus {
     /// Set only when `state` is `Held`. An M1 `status_json` has none.
     #[serde(default)]
     pub hold: Option<Hold>,
+    /// M3: the last context report, kept in every state
+    /// (`docs/design-m3.md`, section 8.1).
+    #[serde(default)]
+    pub context: Option<ContextReport>,
+    /// M3: a compaction or a restart waits for idle (section 8.2).
+    #[serde(default)]
+    pub queued: Option<QueuedContext>,
+}
+
+impl Member {
+    /// The settings of an agent (`docs/design-m3.md`, section 3.2). A row
+    /// with no preset (the human) gives Full auto, as the launch does.
+    pub fn agent_settings(&self) -> AgentSettings {
+        AgentSettings {
+            role: self.role.clone(),
+            prompt: self.prompt.clone(),
+            model: self.model.clone(),
+            effort: self.effort,
+            permission_preset: self.permission_preset.unwrap_or(PermissionPreset::FullAuto),
+            context_policy: self.context_policy,
+            compact_threshold: self.compact_threshold,
+        }
+    }
 }
 
 impl MemberStatus {
@@ -125,6 +166,8 @@ impl MemberStatus {
             error: None,
             route: None,
             hold: None,
+            context: None,
+            queued: None,
         }
     }
 }
@@ -205,4 +248,42 @@ pub struct RoomEvent {
     pub at_seq: Seq,
     pub kind: RoomEventKind,
     pub created_at: UnixMillis,
+}
+
+/// A row of `approvals` (`docs/design-m3.md`, sections 3.3 and 4.1). A
+/// supervisor table. `Debug` prints no input, no note and no reason.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub id: ApprovalId,
+    pub member_id: MemberId,
+    pub room_id: RoomId,
+    pub turn_id: Option<TurnId>,
+    /// The ID of the driver.
+    pub permission_id: PermissionId,
+    pub tool: String,
+    pub input_json: String,
+    pub match_key: String,
+    pub note: Option<String>,
+    pub state: ApprovalState,
+    /// An "Always allow" rule (with `state` `Allowed`).
+    pub remember: bool,
+    /// The deny reason.
+    pub reason: Option<String>,
+    pub created_at: UnixMillis,
+    pub answered_at: Option<UnixMillis>,
+    /// The user removed the rule.
+    pub revoked_at: Option<UnixMillis>,
+}
+
+impl std::fmt::Debug for Approval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Approval")
+            .field("id", &self.id)
+            .field("member_id", &self.member_id)
+            .field("permission_id", &self.permission_id)
+            .field("state", &self.state)
+            .field("remember", &self.remember)
+            .field("revoked_at", &self.revoked_at)
+            .finish_non_exhaustive()
+    }
 }

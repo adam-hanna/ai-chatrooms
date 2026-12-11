@@ -63,6 +63,9 @@ const TEMPLATE_SPEC: NewRoom = {
       prompt: "Lead the room.",
       isModerator: true,
       worktree: false,
+      permissionPreset: "full_auto",
+      contextPolicy: null,
+      compactThreshold: null,
     },
     {
       name: "impl",
@@ -73,6 +76,9 @@ const TEMPLATE_SPEC: NewRoom = {
       prompt: "Write code.",
       isModerator: false,
       worktree: true,
+      permissionPreset: "full_auto",
+      contextPolicy: null,
+      compactThreshold: null,
     },
   ],
 };
@@ -218,6 +224,9 @@ describe("a new room from scratch", () => {
           prompt: "",
           isModerator: false,
           worktree: true,
+          permissionPreset: "full_auto",
+          contextPolicy: null,
+          compactThreshold: null,
         },
         {
           name: "reviewer",
@@ -228,6 +237,9 @@ describe("a new room from scratch", () => {
           prompt: "",
           isModerator: false,
           worktree: false,
+          permissionPreset: "full_auto",
+          contextPolicy: null,
+          compactThreshold: null,
         },
       ],
     });

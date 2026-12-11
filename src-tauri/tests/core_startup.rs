@@ -185,6 +185,9 @@ async fn room(
                 prompt: prompt_of(name),
                 is_moderator: false,
                 worktree: false,
+                permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+                context_policy: None,
+                compact_threshold: None,
             })
             .collect(),
         base_branch: None,
@@ -854,6 +857,10 @@ impl DriverFactory for SlowShutdownFactory {
             inner: self.inner.create(ctx).await?,
         }))
     }
+
+    fn capabilities(&self) -> ai_chatrooms::drivers::Capabilities {
+        ai_chatrooms::drivers::Capabilities::default()
+    }
 }
 
 struct SlowShutdownDriver {
@@ -900,7 +907,11 @@ mod slow_driver {
         async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
             self.inner.answer_permission(id, d).await
         }
-        async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()> {
+        async fn set_model(
+            &mut self,
+            model: Option<&str>,
+            effort: Option<Effort>,
+        ) -> DriverResult<()> {
             self.inner.set_model(model, effort).await
         }
         async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
@@ -909,6 +920,15 @@ mod slow_driver {
         async fn shutdown(&mut self) -> DriverResult<()> {
             std::future::pending::<()>().await;
             Ok(())
+        }
+
+        async fn describe_session(
+            &mut self,
+            _id: &ai_chatrooms::model::SessionId,
+        ) -> ai_chatrooms::drivers::DriverResult<ai_chatrooms::drivers::SessionSummary> {
+            Err(ai_chatrooms::drivers::DriverError::Unsupported(
+                "describe_session",
+            ))
         }
     }
 }

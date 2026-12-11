@@ -46,7 +46,7 @@ use std::fmt::Write as _;
 
 use super::card::{fill, first_turn_text};
 use crate::hub::{ItemRouting, RosterEntry, TurnBatch, TurnItem};
-use crate::model::{CatchUpKind, MAX_TURN_INPUT_BYTES, MemberKind, MessageKind};
+use crate::model::{CatchUpKind, MAX_TURN_INPUT_BYTES, MemberKind, MessageKind, Seq};
 
 /// The number of random bytes in a marker. 128 bits: a guess has no practical
 /// chance.
@@ -106,19 +106,31 @@ pub const OUTPUT_LOST_NOTE: &str = "[note] The app could not read the output of 
      so it sends its messages again. Your work of that turn is in your session. Continue it, \
      and do not start again. Do not send again a message that you already sent.";
 
-/// What the turn input adds to the messages of its batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TurnNote {
-    /// The messages only.
-    Plain,
+/// What the turn input adds to the messages of its batch
+/// (`docs/design-m3.md`, section 11.5). It replaces the `TurnNote` of M2.
+/// `Debug` prints no keep text.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TurnExtras {
     /// [`OUTPUT_LOST_NOTE`]: the batch has a message of a turn whose output
     /// the driver lost (`ErrorKind::OutputLost`).
-    OutputLost,
+    pub output_lost: bool,
+    /// The `[keep]` block: the keep text of the human after a compaction
+    /// with no keep instruction of the driver. Issue #277 renders it.
+    pub keep: Option<String>,
+}
+
+impl fmt::Debug for TurnExtras {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnExtras")
+            .field("output_lost", &self.output_lost)
+            .field("keep", &self.keep.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 /// The text of the turn input of one batch.
 pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
-    render_turn_input_with(batch, marker, TurnNote::Plain)
+    render_turn_input_with(batch, marker, &TurnExtras::default())
 }
 
 /// The text of the turn input of one batch, with the note.
@@ -127,7 +139,11 @@ pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
 /// count of messages that need routing when it is not 0), the roster line,
 /// the note of a lost output, the brief line, then the brief block, each
 /// message and the footer.
-pub fn render_turn_input_with(batch: &TurnBatch, marker: &TurnMarker, note: TurnNote) -> String {
+pub fn render_turn_input_with(
+    batch: &TurnBatch,
+    marker: &TurnMarker,
+    extras: &TurnExtras,
+) -> String {
     let marker = unique_marker(batch, marker);
     let mut text = String::new();
     let count = batch.items.len();
@@ -151,7 +167,7 @@ pub fn render_turn_input_with(batch: &TurnBatch, marker: &TurnMarker, note: Turn
         text.push('\n');
         text.push_str(&roster_line(roster));
     }
-    if note == TurnNote::OutputLost {
+    if extras.output_lost {
         text.push('\n');
         text.push_str(OUTPUT_LOST_NOTE);
     }
@@ -216,7 +232,7 @@ pub const SUMMARY_NOTE: &str =
 ///
 /// The marker of the catch-up follows the rules of the turn input: it
 /// becomes longer until no text of the catch-up holds it.
-pub fn render_first_turn(catch_up: &CatchUpInput, marker: &TurnMarker) -> String {
+pub fn render_first_turn_plain(catch_up: &CatchUpInput, marker: &TurnMarker) -> String {
     match catch_up.kind {
         CatchUpKind::None => first_turn_text().to_owned(),
         CatchUpKind::ModeratorSummary => format!("{}\n{SUMMARY_NOTE}", first_turn_text()),
@@ -228,6 +244,61 @@ pub fn render_first_turn(catch_up: &CatchUpInput, marker: &TurnMarker) -> String
             render_catch_up(catch_up, items, marker)
         }
     }
+}
+
+/// The first turn of a session (`docs/design-m3.md`, sections 6.5 and
+/// 11.5). `Debug` prints no text.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FirstTurn {
+    /// The first turn of M1 and M2: `first_turn.txt` or the catch-up.
+    Plain(CatchUpInput),
+    /// An adopted session (PRD 8.2 step 3): the instructions and the
+    /// catch-up.
+    Adopted {
+        instructions: String,
+        catch_up: CatchUpInput,
+    },
+    /// After a restart with handoff (PRD 8.5).
+    Handoff {
+        note: String,
+        since_seq: Option<Seq>,
+    },
+    /// After Start fresh (PRD 8.6): the last messages.
+    StartFresh(CatchUpInput),
+}
+
+impl fmt::Debug for FirstTurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Plain(_) => "Plain(..)",
+            Self::Adopted { .. } => "Adopted { .. }",
+            Self::Handoff { .. } => "Handoff { .. }",
+            Self::StartFresh(_) => "StartFresh(..)",
+        })
+    }
+}
+
+/// The text of the first turn of a session.
+///
+/// `Plain` is the text of M2 ([`render_first_turn_plain`]). Wave 0 (#270)
+/// renders the other kinds as `Plain` with their catch-up (`Handoff`: the
+/// text of `first_turn.txt`). Issue #277 writes their templates (section
+/// 11.5).
+pub fn render_first_turn(first: &FirstTurn, marker: &TurnMarker) -> String {
+    match first {
+        FirstTurn::Plain(catch_up)
+        | FirstTurn::Adopted { catch_up, .. }
+        | FirstTurn::StartFresh(catch_up) => render_first_turn_plain(catch_up, marker),
+        FirstTurn::Handoff { .. } => first_turn_text().to_owned(),
+    }
+}
+
+/// The text of the handoff request turn (section 8.6). Issue #277 moves it
+/// to `templates/handoff_request.txt`.
+pub fn handoff_request_text() -> &'static str {
+    "Write a handoff note for your next session: the current task, the state of the work, \
+     the decisions, the open items, the relevant files and commits. Reply with the note only. \
+     Do not call a tool."
 }
 
 /// The last items whose bodies hold at most `MAX_TURN_INPUT_BYTES`, and
@@ -564,6 +635,7 @@ mod tests {
             roster: None,
             brief: None,
             needs_routing: 0,
+            you: None,
         }
     }
 
@@ -1071,7 +1143,14 @@ mod tests {
         ] {
             batch.roster = roster;
             let plain = render_turn_input(&batch, &marker());
-            let noted = render_turn_input_with(&batch, &marker(), TurnNote::OutputLost);
+            let noted = render_turn_input_with(
+                &batch,
+                &marker(),
+                &TurnExtras {
+                    output_lost: true,
+                    keep: None,
+                },
+            );
             let head_end = plain.find("\n\n").unwrap();
             let expected = format!(
                 "{}\n{OUTPUT_LOST_NOTE}{}",
@@ -1080,7 +1159,7 @@ mod tests {
             );
             assert_eq!(noted, expected);
             assert_eq!(
-                render_turn_input_with(&batch, &marker(), TurnNote::Plain),
+                render_turn_input_with(&batch, &marker(), &TurnExtras::default()),
                 plain
             );
             let parsed = parse(&noted).unwrap_or_else(|e| panic!("{e}\n{noted:?}"));
@@ -1163,6 +1242,7 @@ mod tests {
             roster: Some(moderated_roster()),
             brief: Some("<brief text>".to_owned()),
             needs_routing: 2,
+            you: None,
         }
     }
 
@@ -1205,7 +1285,14 @@ mod tests {
         };
         b.brief = Some("Ship it.\nThen stop.".to_owned());
         assert_eq!(
-            render_turn_input_with(&b, &m, TurnNote::OutputLost),
+            render_turn_input_with(
+                &b,
+                &m,
+                &TurnExtras {
+                    output_lost: true,
+                    keep: None
+                }
+            ),
             format!(
                 "[marker {h}] [room \"billing-refactor\"] 1 new message for you (\"reviewer\").\n\
                  {OUTPUT_LOST_NOTE}\n\
@@ -1222,7 +1309,15 @@ mod tests {
                  {FOOTER}"
             )
         );
-        let parsed = parse(&render_turn_input_with(&b, &m, TurnNote::OutputLost)).unwrap();
+        let parsed = parse(&render_turn_input_with(
+            &b,
+            &m,
+            &TurnExtras {
+                output_lost: true,
+                keep: None,
+            },
+        ))
+        .unwrap();
         assert!(parsed.note);
         assert_eq!(parsed.brief, b.brief);
         // An empty brief is an empty line between the two lines.
@@ -1360,7 +1455,7 @@ mod tests {
             vec![item(12, "impl", MessageKind::Task, None, "<body>"), human],
         );
         assert_eq!(
-            render_first_turn(&input, &m),
+            render_first_turn_plain(&input, &m),
             format!(
                 "[marker {h}] [room \"billing\"] You joined the room. The last 2 messages before you joined follow. They are for context only: do not reply to them.\n\
                  [members] \"lead\" (\"lead\") (the moderator), \"impl\" (\"implementer\"), \"human\" (the human).\n\
@@ -1381,7 +1476,7 @@ mod tests {
             CatchUpKind::LastMessages,
             vec![item(12, "impl", MessageKind::Message, None, "x")],
         );
-        let text = render_first_turn(&one, &m);
+        let text = render_first_turn_plain(&one, &m);
         assert!(
             text.contains(
                 "You joined the room. The last message before you joined follows. They are"
@@ -1401,7 +1496,7 @@ mod tests {
         let items = (1..=20)
             .map(|seq| item(seq, "impl", MessageKind::Task, None, "<body>"))
             .collect();
-        let text = render_first_turn(&catch_up(CatchUpKind::LastMessages, items), &marker())
+        let text = render_first_turn_plain(&catch_up(CatchUpKind::LastMessages, items), &marker())
             .replace(marker().as_str(), "M");
         assert_eq!(text.lines().next(), block.lines().next());
         assert_eq!(text.lines().last(), block.lines().last());
@@ -1419,11 +1514,11 @@ mod tests {
         let m = marker();
         let items = vec![item(1, "impl", MessageKind::Message, None, "x")];
         assert_eq!(
-            render_first_turn(&catch_up(CatchUpKind::None, items.clone()), &m),
+            render_first_turn_plain(&catch_up(CatchUpKind::None, items.clone()), &m),
             first_turn_text()
         );
         assert_eq!(
-            render_first_turn(&catch_up(CatchUpKind::ModeratorSummary, items), &m),
+            render_first_turn_plain(&catch_up(CatchUpKind::ModeratorSummary, items), &m),
             format!(
                 "{}\nThe moderator sends you a summary of the room as your next message.",
                 first_turn_text()
@@ -1431,7 +1526,7 @@ mod tests {
         );
         // No message before the join.
         assert_eq!(
-            render_first_turn(&catch_up(CatchUpKind::LastMessages, Vec::new()), &m),
+            render_first_turn_plain(&catch_up(CatchUpKind::LastMessages, Vec::new()), &m),
             first_turn_text()
         );
     }
@@ -1442,7 +1537,7 @@ mod tests {
         let items: Vec<TurnItem> = (1..=4)
             .map(|seq| item(seq, "impl", MessageKind::Message, None, &big))
             .collect();
-        let text = render_first_turn(
+        let text = render_first_turn_plain(
             &catch_up(CatchUpKind::LastMessages, items.clone()),
             &marker(),
         );
@@ -1453,7 +1548,7 @@ mod tests {
         // One more byte in #3: only the newest message.
         let mut items = items;
         items[2].body.push('y');
-        let text = render_first_turn(
+        let text = render_first_turn_plain(
             &catch_up(CatchUpKind::LastMessages, items.clone()),
             &marker(),
         );
@@ -1466,7 +1561,7 @@ mod tests {
             None,
             &"z".repeat(MAX_TURN_INPUT_BYTES + 1),
         )];
-        let text = render_first_turn(
+        let text = render_first_turn_plain(
             &catch_up(CatchUpKind::LastMessages, huge.clone()),
             &marker(),
         );
@@ -1978,6 +2073,7 @@ mod tests {
                     items,
                     roster,
                     brief,
+                    you: None,
                 },
             )
     }
@@ -2061,7 +2157,7 @@ mod tests {
                 items: b.items.clone(),
                 kind: CatchUpKind::LastMessages,
             };
-            let text = render_first_turn(&input, &marker);
+            let text = render_first_turn_plain(&input, &marker);
             let parsed = parse_catch_up(&text).unwrap_or_else(|e| panic!("{e}\n{text:?}"));
             prop_assert_eq!(&parsed.room, &input.room_name);
             prop_assert_eq!(&parsed.items, &input.items);

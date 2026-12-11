@@ -396,13 +396,16 @@ describe("Needs routing (PRD 11.2, design-m2 5.4)", () => {
 
 describe("room events (PRD 11.2, design-m2 3.4)", () => {
   const CASES: [RoomEventKind, string][] = [
-    [{ type: "member_joined", member: REVIEWER.id, catchUp: "none" }, "reviewer joined the room."],
     [
-      { type: "member_joined", member: REVIEWER.id, catchUp: "last_messages" },
+      { type: "member_joined", member: REVIEWER.id, catchUp: "none", adopted: false },
+      "reviewer joined the room.",
+    ],
+    [
+      { type: "member_joined", member: REVIEWER.id, catchUp: "last_messages", adopted: false },
       "reviewer joined the room. It gets the last messages of the room with its first turn.",
     ],
     [
-      { type: "member_joined", member: REVIEWER.id, catchUp: "moderator_summary" },
+      { type: "member_joined", member: REVIEWER.id, catchUp: "moderator_summary", adopted: false },
       "reviewer joined the room. The moderator writes a summary for it.",
     ],
     [{ type: "member_left", member: GONE.id }, "gone left the room."],
@@ -662,7 +665,12 @@ describe("filters (PRD 11.2)", () => {
     }),
   ];
   const events = [
-    roomEvent(1, 1, { type: "member_joined", member: REVIEWER.id, catchUp: "none" }),
+    roomEvent(1, 1, {
+      type: "member_joined",
+      member: REVIEWER.id,
+      catchUp: "none",
+      adopted: false,
+    }),
     roomEvent(2, 2, { type: "settings_changed" }),
   ];
 

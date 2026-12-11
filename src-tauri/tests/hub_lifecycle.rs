@@ -243,6 +243,9 @@ fn agent(name: &str) -> NewAgent {
         prompt: String::new(),
         is_moderator: false,
         worktree: false,
+        permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        context_policy: None,
+        compact_threshold: None,
     }
 }
 
@@ -250,6 +253,7 @@ fn joiner(name: &str, kind: CatchUpKind, count: u32) -> NewMember {
     NewMember {
         agent: agent(name),
         catch_up: CatchUp { kind, count },
+        adopt: None,
     }
 }
 
@@ -581,7 +585,8 @@ async fn add_writes_the_member_its_join_and_its_revisions() {
         docs.seen,
         ContextRevs {
             roster: after.roster_rev,
-            brief: after.brief_rev
+            brief: after.brief_rev,
+            prompt: 0,
         }
     );
     assert_eq!(
@@ -600,7 +605,8 @@ async fn add_writes_the_member_its_join_and_its_revisions() {
         room_events_of(&events),
         vec![RoomEventKind::MemberJoined {
             member: docs.id.clone(),
-            catch_up: CatchUpKind::LastMessages
+            catch_up: CatchUpKind::LastMessages,
+            adopted: false,
         }]
     );
     assert!(member_changes(&events).contains(&view));

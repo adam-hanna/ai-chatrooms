@@ -33,7 +33,7 @@ use super::{
     ProviderOptions, ReadyProvider, build_agent_env, discover, missing_flags,
     probe_login_shell_with,
 };
-use crate::drivers::DriverFactory;
+use crate::drivers::{Capabilities, DriverFactory};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus};
 use crate::process::launcher::PIPE_GRACE;
@@ -178,6 +178,15 @@ impl ProviderService {
         Arc::clone(&self.env)
     }
 
+    /// The capabilities of the drivers of a provider, with no process
+    /// (`docs/design-m3.md`, section 5.1). `None` for an unknown provider.
+    pub fn capabilities(&self, provider: &ProviderId) -> Option<Capabilities> {
+        self.factories
+            .iter()
+            .find(|factory| &factory.descriptor().id == provider)
+            .map(|factory| factory.capabilities())
+    }
+
     /// Fails unless the provider is installed, has each flag, and is on the
     /// subscription login. It runs the credential check of the factory again
     /// at each call, so that a Retry after a login works with no refresh.
@@ -284,6 +293,9 @@ impl ProviderService {
             login_command: descriptor.login_command.to_owned(),
             probe_failed: self.probe_failed,
             usable: false,
+            // `docs/design-m3.md`, section 3.5: the UI hides each control
+            // that the driver does not support.
+            capabilities: factory.capabilities().view(),
         };
         let location = match located {
             Err(DiscoverError::NotFound) => Location::NotFound,
@@ -893,6 +905,7 @@ mod tests {
             login_command: "fake-cli login".into(),
             probe_failed: false,
             usable: true,
+            capabilities: crate::model::CapabilityView::default(),
         };
         assert_eq!(status_of(&statuses, "installed"), &installed_status);
 
@@ -1192,6 +1205,10 @@ mod tests {
 
         async fn create(&self, _ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
             Err(DriverError::Unsupported("create"))
+        }
+
+        fn capabilities(&self) -> crate::drivers::Capabilities {
+            crate::drivers::Capabilities::default()
         }
     }
 

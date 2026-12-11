@@ -69,6 +69,7 @@ pub struct SessionRowId(pub String);
 
 /// The ID of a session of a CLI, as the vendor reports it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct SessionId(pub String);
 
 /// The ID of a turn. Unique in the database.
@@ -96,7 +97,14 @@ pub struct ProviderId(pub String);
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct TemplateId(pub String);
 
+/// The ID of a row of `approvals` (M3, `docs/design-m3.md`, section 3.3).
+/// The core makes it as UUID v7 text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct ApprovalId(pub String);
+
 id_impls!(
+    ApprovalId,
     TemplateId,
     RoomId,
     MemberId,

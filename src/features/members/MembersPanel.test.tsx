@@ -98,6 +98,8 @@ const ERROR_KINDS = {
   worktree_failed:
     "The app could not make the git worktree of the agent. Correct the repository, then click Retry.",
   rate_limited: "Wait until the limit of the provider resets, then click Retry.",
+  session_not_found:
+    "The CLI did not find the session. Remove the agent, or click Retry to try again.",
   other: "Click Retry to try again.",
 } satisfies Record<MemberErrorKind, string>;
 

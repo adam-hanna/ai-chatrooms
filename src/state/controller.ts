@@ -233,6 +233,8 @@ function domainOf(event: CoreEvent): Domain | null {
   switch (event.name) {
     case "core://ready":
     case "core://resync":
+    // M3: issue #281 adds the approvals to the state.
+    case "approval://changed":
       return null;
     case "providers://changed":
       return "providers";

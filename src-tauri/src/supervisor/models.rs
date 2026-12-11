@@ -416,6 +416,10 @@ mod tests {
                 shutdown_called: Arc::clone(&self.shutdown_called),
             }))
         }
+
+        fn capabilities(&self) -> crate::drivers::Capabilities {
+            crate::drivers::Capabilities::default()
+        }
     }
 
     struct StandInDriver {
@@ -464,7 +468,11 @@ mod tests {
         async fn answer_permission(&mut self, _id: PermissionId, _d: Decision) -> DriverResult<()> {
             Err(not_used())
         }
-        async fn set_model(&mut self, _model: &str, _effort: Effort) -> DriverResult<()> {
+        async fn set_model(
+            &mut self,
+            _model: Option<&str>,
+            _effort: Option<Effort>,
+        ) -> DriverResult<()> {
             Err(not_used())
         }
         async fn set_permission_preset(&mut self, _preset: PermissionPreset) -> DriverResult<()> {
@@ -474,6 +482,13 @@ mod tests {
         async fn shutdown(&mut self) -> DriverResult<()> {
             self.shutdown_called.notify_one();
             std::future::pending().await
+        }
+
+        async fn describe_session(
+            &mut self,
+            _id: &crate::model::SessionId,
+        ) -> crate::drivers::DriverResult<crate::drivers::SessionSummary> {
+            Err(crate::drivers::DriverError::Unsupported("describe_session"))
         }
     }
 

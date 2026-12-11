@@ -97,7 +97,11 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
     }
     setBusy(true);
     try {
-      await props.onAddAgent({ agent: trimmed(agent), catchUp: catchUpOf(catchUp) });
+      await props.onAddAgent({
+        agent: trimmed(agent),
+        catchUp: catchUpOf(catchUp),
+        adopt: null,
+      });
       props.onClose();
     } catch (reason: unknown) {
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));

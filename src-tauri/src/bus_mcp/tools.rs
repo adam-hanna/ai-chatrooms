@@ -10,8 +10,8 @@
 //! the token.
 //!
 //! The tools of a member depend on its row: [`tool_specs_of`] reads it at
-//! each `tools/list`. The moderator gets six tools, each other agent the
-//! first three. A call of a moderator tool reads the row again, so a member
+//! each `tools/list`. The moderator gets seven tools (M3 adds
+//! `request_compact`), each other agent the first three. A call of a moderator tool reads the row again, so a member
 //! that is not the moderator gets `NotModerator` also when it knows the name.
 //!
 //! Each tool answers at once (PRD 9). A hub or a store that does not answer in
@@ -47,13 +47,24 @@ pub const ROUTE: &str = "route";
 pub const DISMISS: &str = "dismiss";
 /// The name of the moderator tool that proposes to close the room.
 pub const CLOSE_ROOM: &str = "close_room";
+/// The name of the moderator tool that asks for a compaction or a restart of
+/// an agent (`docs/design-m3.md`, section 11.3).
+pub const REQUEST_COMPACT: &str = "request_compact";
 
 /// The names of the tools of each agent, in the order of `tools/list`.
 pub const TOOL_NAMES: [&str; 3] = [SEND, MEMBERS, READ_LOG];
 /// The names of the tools of the moderator, in the order of `tools/list`:
 /// the tools of each agent, then the moderator tools (`docs/design-m2.md`,
-/// section 8).
-pub const MODERATOR_TOOL_NAMES: [&str; 6] = [SEND, MEMBERS, READ_LOG, ROUTE, DISMISS, CLOSE_ROOM];
+/// section 8; `docs/design-m3.md`, section 11.3).
+pub const MODERATOR_TOOL_NAMES: [&str; 7] = [
+    SEND,
+    MEMBERS,
+    READ_LOG,
+    ROUTE,
+    DISMISS,
+    CLOSE_ROOM,
+    REQUEST_COMPACT,
+];
 
 /// The `limit` of `read_log` when the agent gives none.
 pub const DEFAULT_LOG_LIMIT: u32 = 20;
@@ -188,6 +199,19 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 }
             }),
         },
+        ToolSpec {
+            name: REQUEST_COMPACT,
+            description: "Moderator only. Ask the app to reduce the context of an agent. The \
+                context policy of the agent decides the action: compact or restart with a \
+                handoff note. It runs when the agent is next idle. The result gives the action.",
+            input_schema: json!({
+                "type": "object", "required": ["member"], "additionalProperties": false,
+                "properties": {
+                    "member": { "type": "string",
+                                "description": "The name of an agent of this room. You can name yourself." }
+                }
+            }),
+        },
     ]
 }
 
@@ -248,6 +272,7 @@ pub async fn call(
         ROUTE => route(hub, store, member, args).await,
         DISMISS => dismiss(hub, store, member, args).await,
         CLOSE_ROOM => close_room(hub, store, member, args).await,
+        REQUEST_COMPACT => request_compact(hub, store, member, args).await,
         _ => Err(ToolError::new(format!(
             "unknown tool \"{}\"; the tools are: {}",
             echo(tool),
@@ -417,6 +442,30 @@ async fn close_room(
     Ok(json!({ "seq": receipt.seq }))
 }
 
+/// The arguments of `request_compact`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestCompactArgs {
+    member: Value,
+}
+
+/// `request_compact` (`docs/design-m3.md`, section 11.3). The hub makes the
+/// checks after the moderator check and gives the action of the policy.
+/// Wave 0 (#270) gives the call; issue #276 writes the hub side.
+async fn request_compact(
+    hub: &HubHandle,
+    store: &Store,
+    member: &MemberRef,
+    args: Value,
+) -> ToolOutcome {
+    check_moderator(store, member).await?;
+    let args: RequestCompactArgs = parse_args(args)?;
+    let target = optional_string("member", Some(args.member))?.unwrap_or_default();
+    let answer = hub.request_compact(member.member.clone(), target.clone());
+    let action = moderator_answer(answer, member, REQUEST_COMPACT).await?;
+    Ok(json!({ "member": target, "action": action.as_str() }))
+}
+
 /// Checks that the caller is an active member of the room of its token and
 /// is its moderator. It reads the member row at each call
 /// (`docs/design-m2.md`, section 8). The hub checks it again.
@@ -456,11 +505,11 @@ async fn decide(
 
 /// Waits for the answer of the hub to a moderator tool for at most
 /// [`ANSWER_LIMIT`].
-async fn moderator_answer(
-    answer: impl Future<Output = Result<PostReceipt, HubError>>,
+async fn moderator_answer<T>(
+    answer: impl Future<Output = Result<T, HubError>>,
     member: &MemberRef,
     tool: &'static str,
-) -> Result<PostReceipt, ToolError> {
+) -> Result<T, ToolError> {
     match tokio::time::timeout(ANSWER_LIMIT, answer).await {
         Ok(Ok(receipt)) => Ok(receipt),
         Ok(Err(error)) => {
@@ -868,6 +917,10 @@ pub(super) mod testing {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         }
     }
 
@@ -1603,7 +1656,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.message,
-            "unknown tool \"compact\"; the tools are: send, members, read_log, route, dismiss, close_room"
+            "unknown tool \"compact\"; the tools are: send, members, read_log, route, dismiss, close_room, request_compact"
         );
     }
 
@@ -1678,6 +1731,65 @@ mod tests {
         assert!(
             text.contains("cannot read the member row for the tool list"),
             "{text}"
+        );
+    }
+
+    /// `request_compact` (`docs/design-m3.md`, section 11.3): the moderator
+    /// check, then one hub command with the caller of the token and the
+    /// name. The result gives the action of the hub.
+    #[tokio::test]
+    async fn request_compact_asks_the_hub_as_the_member_of_the_token() {
+        let fixture = Fixture::with_moderator().await;
+        let lead = fixture.moderator.clone().unwrap();
+        let (hub, mut rx) = hub();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                match command {
+                    crate::hub::HubCommand::RequestCompact {
+                        caller,
+                        target,
+                        reply,
+                    } => {
+                        record.lock().unwrap().push((caller, target));
+                        let _ = reply.send(Ok(crate::hub::ContextAction::Restart));
+                    }
+                    other => panic!("unexpected command {other:?}"),
+                }
+            }
+        });
+
+        let agent = fixture.member_ref(&fixture.implementer);
+        let error = call(
+            &hub,
+            &fixture.store,
+            &agent,
+            REQUEST_COMPACT,
+            json!({"member": "impl"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, HubError::NotModerator.to_string());
+
+        let moderator = fixture.member_ref(&lead);
+        let error = call(&hub, &fixture.store, &moderator, REQUEST_COMPACT, json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("member"), "{}", error.message);
+        let result = call(
+            &hub,
+            &fixture.store,
+            &moderator,
+            REQUEST_COMPACT,
+            json!({"member": "impl"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"member": "impl", "action": "restart"}));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(lead.id.clone(), "impl".to_owned())]
         );
     }
 

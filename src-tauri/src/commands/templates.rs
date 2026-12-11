@@ -10,7 +10,9 @@ use tauri::State;
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
 use crate::hub::validate::validate_new_room;
-use crate::model::{NewAgent, NewRoom, RoomId, RoomTemplate, TemplateId, TemplateSummary};
+use crate::model::{
+    NewAgent, NewRoom, PermissionPreset, RoomId, RoomTemplate, TemplateId, TemplateSummary,
+};
 use crate::state::{Core, CoreState};
 use crate::store::StoreError;
 
@@ -204,6 +206,11 @@ pub async fn room_template_with(core: &Core, room_id: RoomId) -> Result<NewRoom,
                 prompt: member.prompt.clone(),
                 is_moderator: member.is_moderator,
                 worktree: member.worktree_path.is_some(),
+                permission_preset: member
+                    .permission_preset
+                    .unwrap_or(PermissionPreset::EditWorktree),
+                context_policy: Some(member.context_policy),
+                compact_threshold: Some(member.compact_threshold),
             })
         })
         .collect();

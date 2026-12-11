@@ -58,6 +58,9 @@ function agent(change: Partial<NewAgent> = {}): NewAgent {
     prompt: "",
     isModerator: false,
     worktree: false,
+    permissionPreset: "full_auto",
+    contextPolicy: null,
+    compactThreshold: null,
     ...change,
   };
 }

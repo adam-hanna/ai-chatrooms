@@ -2,12 +2,15 @@
 // docs/design-m2.md, sections 10 and 11.5).
 
 import { type JSX, useEffect, useId, useRef, useState } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { Effort } from "../../bindings/Effort";
 import type { ModelOption } from "../../bindings/ModelOption";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { SessionOption } from "../../bindings/SessionOption";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
@@ -21,6 +24,21 @@ export const CATCH_UP_MIN = 1;
 export const CATCH_UP_MAX = 50;
 /** The count that the form proposes for Last N messages. */
 export const CATCH_UP_DEFAULT = 20;
+
+/**
+ * The session list of Add agent, "Existing session" (docs/design-m3.md,
+ * section 13.5). Each call rejects with a `CoreError`.
+ */
+export type SessionsApi = {
+  listSessions: (roomId: string, provider: string) => Promise<SessionOption[]>;
+  describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
+};
+
+/** The "Always allow" rules of the Edit dialog (section 13.5). */
+export type RulesApi = {
+  listRules: (memberId: string) => Promise<ApprovalRuleView[]>;
+  revokeRule: (ruleId: string) => Promise<void>;
+};
 
 export type AgentFormProps = {
   value: NewAgent;
@@ -41,6 +59,16 @@ export type AgentFormProps = {
   takenNames?: readonly string[] | undefined;
   /** Shows each error, also of a field that the user did not leave yet (after a submit). */
   showErrors?: boolean | undefined;
+  // M3 (docs/design-m3.md, section 13.5). Wave 0 (#270) adds the props with
+  // no behaviour. Issue #283 uses them.
+  /** The form of the wizard, of Add agent or of the Edit dialog. */
+  mode?: "new" | "add" | "edit" | undefined;
+  /** The defaults of the settings page (PRD 11.8). */
+  defaults?: AgentDefaults | undefined;
+  /** Add agent only: the existing sessions. */
+  sessions?: SessionsApi | undefined;
+  /** Edit only: the "Always allow" rules of the member. */
+  rules?: RulesApi | undefined;
 };
 
 /** The state of the model list of the provider of the form. */

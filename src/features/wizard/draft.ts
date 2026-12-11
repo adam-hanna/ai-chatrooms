@@ -102,6 +102,11 @@ export function emptyAgent(provider = ""): NewAgent {
     prompt: "",
     isModerator: false,
     worktree: false,
+    // M3: the interim rule of M1 and M2 stays until the approvals tray
+    // (docs/design-m3.md, section 7.1). Issue #283 sets the defaults.
+    permissionPreset: "full_auto",
+    contextPolicy: null,
+    compactThreshold: null,
   };
 }
 
@@ -160,6 +165,9 @@ function agentOf(agent: NewAgent): NewAgent {
     prompt: agent.prompt.trim(),
     isModerator: agent.isModerator,
     worktree: agent.worktree,
+    permissionPreset: agent.permissionPreset,
+    contextPolicy: agent.contextPolicy,
+    compactThreshold: agent.compactThreshold,
   };
 }
 

@@ -255,6 +255,8 @@ pub enum FakeCall {
     SetModel(String),
     SetPermissionPreset(PermissionPreset),
     Shutdown,
+    /// M3 (`docs/design-m3.md`, section 5.1).
+    DescribeSession(SessionId),
 }
 
 /// The factory of fake drivers, for one fake provider.
@@ -507,6 +509,10 @@ async fn cli_turn_task(
 impl DriverFactory for FakeProvider {
     fn descriptor(&self) -> &ProviderDescriptor {
         &self.descriptor
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        fake_capabilities()
     }
 
     async fn credential_state(&self, _executable: &Path, _env: &AgentEnv) -> CredentialState {
@@ -1288,15 +1294,20 @@ impl FakeDriver {
     }
 }
 
+/// The capabilities of each fake driver. Issue #273 adds the M3 steps.
+fn fake_capabilities() -> Capabilities {
+    Capabilities {
+        resume: true,
+        steer: true,
+        effort_levels: Effort::ALL.to_vec(),
+        ..Capabilities::default()
+    }
+}
+
 #[async_trait]
 impl AgentDriver for FakeDriver {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            resume: true,
-            steer: true,
-            effort_levels: Effort::ALL.to_vec(),
-            ..Capabilities::default()
-        }
+        fake_capabilities()
     }
 
     async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
@@ -1380,8 +1391,13 @@ impl AgentDriver for FakeDriver {
         result
     }
 
-    async fn set_model(&mut self, model: &str, _effort: Effort) -> DriverResult<()> {
-        self.enter(FakeCall::SetModel(model.to_owned()));
+    async fn set_model(
+        &mut self,
+        model: Option<&str>,
+        _effort: Option<Effort>,
+    ) -> DriverResult<()> {
+        // Issue #273 records the effort and `None` (the default of the CLI).
+        self.enter(FakeCall::SetModel(model.unwrap_or_default().to_owned()));
         let result = self.unsupported("set_model");
         self.leave();
         result
@@ -1390,6 +1406,13 @@ impl AgentDriver for FakeDriver {
     async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
         self.enter(FakeCall::SetPermissionPreset(preset));
         let result = self.unsupported("set_permission_preset");
+        self.leave();
+        result
+    }
+
+    async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary> {
+        self.enter(FakeCall::DescribeSession(id.clone()));
+        let result = self.unsupported("describe_session");
         self.leave();
         result
     }

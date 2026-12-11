@@ -442,8 +442,12 @@ describe("Add agent", () => {
           prompt: "",
           isModerator: false,
           worktree: false,
+          permissionPreset: "full_auto",
+          contextPolicy: null,
+          compactThreshold: null,
         },
         catchUp: { kind: "last_messages", count: 7 },
+        adopt: null,
       },
     ]);
     // The form closes after the add.

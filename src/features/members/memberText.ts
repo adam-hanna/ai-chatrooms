@@ -236,6 +236,9 @@ export function errorHint(kind: MemberErrorKind): string {
       // rate limit and that the messages wait (review of PR #256). The hint
       // adds only what to do.
       return "Wait until the limit of the provider resets, then click Retry.";
+    case "session_not_found":
+      // M3 (docs/design-m3.md, section 9.3): the session to adopt is gone.
+      return "The CLI did not find the session. Remove the agent, or click Retry to try again.";
     case "other":
       return "Click Retry to try again.";
     default:

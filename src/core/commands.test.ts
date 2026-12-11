@@ -1,5 +1,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, expect, test } from "vitest";
+import type { AgentDefaults } from "../bindings/AgentDefaults";
+import type { AgentSettings } from "../bindings/AgentSettings";
 import type { AppInfo } from "../bindings/AppInfo";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { NewAgent } from "../bindings/NewAgent";
@@ -8,30 +10,44 @@ import type { NewRoom } from "../bindings/NewRoom";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import {
   addMember,
+  answerApproval,
   answerClose,
   appInfo,
   COMMANDS,
+  compactMember,
   continueMessage,
   createRoom,
   decideMessage,
   deleteTemplate,
   deleteWorktree,
+  describeSession,
+  editMember,
+  getAgentDefaults,
   getRoom,
   getTemplate,
   inspectRepo,
+  listApprovalRules,
+  listApprovals,
   listModels,
   listProviders,
   listRooms,
+  listSessions,
   listTemplates,
   markRoomRead,
   postMessage,
   readMessages,
   readRoomEvents,
+  readTranscript,
   removeMember,
+  restartMember,
   retryMember,
+  revokeApprovalRule,
   roomTemplate,
   saveTemplate,
+  setAgentDefaults,
   setRoomState,
+  startFresh,
+  stopTurn,
   updateRoom,
   worktreeStatus,
 } from "./commands";
@@ -72,6 +88,9 @@ const AGENT: NewAgent = {
   prompt: "",
   isModerator: false,
   worktree: false,
+  permissionPreset: "full_auto",
+  contextPolicy: null,
+  compactThreshold: null,
 };
 
 const SPEC: NewRoom = {
@@ -88,6 +107,9 @@ const SPEC: NewRoom = {
       prompt: "",
       isModerator: false,
       worktree: false,
+      permissionPreset: "full_auto",
+      contextPolicy: null,
+      compactThreshold: null,
     },
   ],
   baseBranch: null,
@@ -114,6 +136,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   const member: NewMember = {
     agent: { ...AGENT },
     catchUp: { kind: "none", count: 0 },
+    adopt: null,
   };
   const decision = { action: "dismiss", reason: "done" } as const;
   await updateRoom("r1", patch);
@@ -134,6 +157,38 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await worktreeStatus("m1");
   await deleteWorktree("m1", true);
   await listModels("p", false);
+  // M3 (docs/design-m3.md, section 13.1).
+  const answer = { kind: "deny", reason: "no" } as const;
+  const settings: AgentSettings = {
+    role: "r",
+    prompt: "",
+    model: null,
+    effort: null,
+    permissionPreset: "ask",
+    contextPolicy: "manual",
+    compactThreshold: 80,
+  };
+  const defaults: AgentDefaults = {
+    permissionPreset: "edit_worktree",
+    workerPolicy: "compact",
+    moderatorPolicy: "restart",
+    compactThreshold: 75,
+    worktree: true,
+  };
+  await listApprovals();
+  await answerApproval("a1", answer);
+  await listApprovalRules("m1");
+  await revokeApprovalRule("a2");
+  await compactMember("m1", "keep");
+  await restartMember("m1");
+  await stopTurn("m1");
+  await startFresh("m1");
+  await editMember("m1", settings);
+  await listSessions("r1", "p");
+  await describeSession("p", "s1");
+  await readTranscript("m1", "t1", 20);
+  await getAgentDefaults();
+  await setAgentDefaults(defaults);
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -161,6 +216,20 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "worktree_status", args: { memberId: "m1" } },
     { cmd: "delete_worktree", args: { memberId: "m1", force: true } },
     { cmd: "list_models", args: { provider: "p", refresh: false } },
+    { cmd: "list_approvals", args: {} },
+    { cmd: "answer_approval", args: { approvalId: "a1", answer } },
+    { cmd: "list_approval_rules", args: { memberId: "m1" } },
+    { cmd: "revoke_approval_rule", args: { ruleId: "a2" } },
+    { cmd: "compact_member", args: { memberId: "m1", keep: "keep" } },
+    { cmd: "restart_member", args: { memberId: "m1" } },
+    { cmd: "stop_turn", args: { memberId: "m1" } },
+    { cmd: "start_fresh", args: { memberId: "m1" } },
+    { cmd: "edit_member", args: { memberId: "m1", settings } },
+    { cmd: "list_sessions", args: { roomId: "r1", provider: "p" } },
+    { cmd: "describe_session", args: { provider: "p", sessionId: "s1" } },
+    { cmd: "read_transcript", args: { memberId: "m1", beforeTurnId: "t1", limit: 20 } },
+    { cmd: "get_agent_defaults", args: {} },
+    { cmd: "set_agent_defaults", args: { defaults } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

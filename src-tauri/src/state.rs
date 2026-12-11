@@ -124,6 +124,13 @@ pub struct CoreToken {
 }
 
 impl CoreToken {
+    /// A token of no core, for the unit tests of code that holds one.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (alive, _liveness) = mpsc::channel(1);
+        Self { alive }
+    }
+
     /// A weak form that does not keep the core alive. Code that starts tasks
     /// later (for example a driver factory of a test) keeps the weak form and
     /// gives each new task an upgraded token.

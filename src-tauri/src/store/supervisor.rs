@@ -1,8 +1,12 @@
 //! `SupervisorStore`: the writes to `sessions`, `turns` and `turn_events`
-//! (`docs/design.md`, section 3.3).
+//! (`docs/design.md`, section 3.3), and the start facts of M3
+//! (`docs/design-m3.md`, sections 4.2 and 6.5). `approvals.rs` holds the
+//! writes to `approvals`.
 //!
 //! Each write is one transaction on the write pool. Each read is one read on
 //! the read pool.
+
+use std::fmt;
 
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteRow;
@@ -17,10 +21,48 @@ use crate::model::{
 /// The writer of the supervisor tables. Clones share the pools.
 #[derive(Debug, Clone)]
 pub struct SupervisorStore {
-    writer: SqlitePool,
-    reader: SqlitePool,
+    pub(super) writer: SqlitePool,
+    pub(super) reader: SqlitePool,
     /// Stamps `started_at` and `ended_at`.
-    clock: StoreClock,
+    pub(super) clock: StoreClock,
+}
+
+/// What the member actor needs at its start to choose the first step
+/// (`docs/design-m3.md`, sections 4.2 and 6.5). `Debug` prints no note.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StartFacts {
+    /// The open session row: its vendor ID, its origin, and whether its
+    /// first turn completed.
+    pub open_session: Option<OpenSessionFacts>,
+    /// `members.adopt_session` when the member has no session row at all.
+    pub adopt: Option<SessionId>,
+    /// The note of the newest ended session row of the member, when no later
+    /// row exists, or when the only later row is the open row with the
+    /// origin `restarted` that is not ready: a handoff that no new session
+    /// has completed (section 8.6).
+    pub handoff_note: Option<String>,
+}
+
+impl fmt::Debug for StartFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartFacts")
+            .field("open_session", &self.open_session)
+            .field("adopt", &self.adopt.is_some())
+            .field(
+                "handoff_note",
+                &self.handoff_note.as_ref().map(|note| note.len()),
+            )
+            .finish()
+    }
+}
+
+/// The open session row of [`StartFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSessionFacts {
+    pub vendor: SessionId,
+    pub origin: SessionOrigin,
+    /// `ready_at` is set: the first turn of the session completed.
+    pub ready: bool,
 }
 
 /// A row of `sessions`.
@@ -209,6 +251,124 @@ impl SupervisorStore {
             return Err(StoreError::NotFound(format!("session {}", id.as_str())));
         }
         Ok(())
+    }
+
+    /// PRD 8.5 step 2 (`docs/design-m3.md`, section 8.6): writes the handoff
+    /// note into the session row `id` and ends that row, in one statement.
+    /// The note is thus in the store exactly when the old session has
+    /// ended. A row that ended with a note keeps its first `ended_at`; the
+    /// note is written again, so a repeat is harmless. A row that ended with
+    /// no note gets none: a note is only in a row that ended in a handoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the row does not exist, or when
+    /// it ended with no note.
+    pub async fn end_session_with_note(&self, id: &SessionRowId, note: &str) -> StoreResult<()> {
+        let result = sqlx::query(
+            "UPDATE sessions SET handoff_note = ?, ended_at = COALESCE(ended_at, ?) \
+             WHERE id = ? AND (ended_at IS NULL OR handoff_note IS NOT NULL)",
+        )
+        .bind(note)
+        .bind(self.clock.now())
+        .bind(id.as_str())
+        .execute(&self.writer)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("session {}", id.as_str())));
+        }
+        Ok(())
+    }
+
+    /// The first turn of the open session of the member completed: writes
+    /// `ready_at` (section 6.5). A row that is ready keeps its first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the member has no open row.
+    pub async fn mark_session_ready(&self, member: &MemberId) -> StoreResult<()> {
+        let result = sqlx::query(
+            "UPDATE sessions SET ready_at = COALESCE(ready_at, ?) \
+             WHERE member_id = ? AND ended_at IS NULL",
+        )
+        .bind(self.clock.now())
+        .bind(member.as_str())
+        .execute(&self.writer)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "member {member} has no open session"
+            )));
+        }
+        Ok(())
+    }
+
+    /// What the actor needs at its start to choose the first step (section
+    /// 6.5). One read transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the member does not exist.
+    pub async fn start_facts(&self, member: &MemberId) -> StoreResult<StartFacts> {
+        let mut tx = self.reader.begin().await?;
+        let adopt: Option<Option<String>> =
+            sqlx::query_scalar("SELECT adopt_session FROM members WHERE id = ?")
+                .bind(member.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(adopt) = adopt else {
+            return Err(StoreError::NotFound(format!("member {member}")));
+        };
+        let open = sqlx::query(
+            "SELECT vendor_session_id, origin, ready_at FROM sessions \
+             WHERE member_id = ? AND ended_at IS NULL",
+        )
+        .bind(member.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let open_session = open
+            .as_ref()
+            .map(|row| -> StoreResult<OpenSessionFacts> {
+                Ok(OpenSessionFacts {
+                    vendor: SessionId(rows::get_text(row, "vendor_session_id")?),
+                    origin: rows::get_enum(row, "origin")?,
+                    ready: rows::get_opt_i64(row, "ready_at")?.is_some(),
+                })
+            })
+            .transpose()?;
+        // The newest ended row. Only the open row can be later than it. Only
+        // `end_session_with_note` writes a note, and only into a row as it
+        // ends, so an open row never has a note.
+        let last_ended: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT handoff_note FROM sessions \
+             WHERE member_id = ? AND ended_at IS NOT NULL \
+             ORDER BY ended_at DESC, started_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(member.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let has_ended_row = last_ended.is_some();
+        let handoff_pending = match &open_session {
+            None => true,
+            Some(open) => open.origin == SessionOrigin::Restarted && !open.ready,
+        };
+        let handoff_note = if handoff_pending {
+            last_ended.flatten()
+        } else {
+            None
+        };
+        // `adopt` counts only for a member with no session row at all.
+        let adopt = if open_session.is_none() && !has_ended_row {
+            adopt.map(SessionId)
+        } else {
+            None
+        };
+        Ok(StartFacts {
+            open_session,
+            adopt,
+            handoff_note,
+        })
     }
 
     /// Writes a turn in the state `running`.
@@ -479,6 +639,176 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    /// `docs/design-m3.md`, section 6.5: the facts of each start.
+    #[tokio::test]
+    async fn start_facts_give_the_open_row_the_adopt_id_and_the_handoff_note() {
+        let (_dir, store, mut writer) = open().await;
+        let room = room("alpha");
+        let a = agent(&room, "impl");
+        // A member to adopt a session.
+        let b = Member {
+            adopt_session: Some(SessionId::from("v-adopt")),
+            ..agent(&room, "review")
+        };
+        writer
+            .create_room(&room, &[human(&room), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        // A new member: no facts.
+        assert_eq!(
+            format!("{:?}", supervisor.start_facts(&a.id).await.unwrap()),
+            format!("{:?}", StartFacts::default())
+        );
+        let error = supervisor
+            .start_facts(&MemberId::from("nobody"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+
+        // The member to adopt a session, with no row: `adopt`.
+        let facts = supervisor.start_facts(&b.id).await.unwrap();
+        assert_eq!(facts.adopt, Some(SessionId::from("v-adopt")));
+        assert!(facts.open_session.is_none());
+        // Its open `adopted` row: no `adopt` and not ready, then ready.
+        supervisor
+            .open_session(
+                &b.id,
+                &SessionId::from("v-adopt"),
+                SessionOrigin::Adopted,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let facts = supervisor.start_facts(&b.id).await.unwrap();
+        assert_eq!(facts.adopt, None);
+        let open = facts.open_session.unwrap();
+        assert_eq!(
+            (open.vendor, open.origin, open.ready),
+            (SessionId::from("v-adopt"), SessionOrigin::Adopted, false)
+        );
+        supervisor.mark_session_ready(&b.id).await.unwrap();
+        supervisor.mark_session_ready(&b.id).await.unwrap();
+        assert!(
+            supervisor
+                .start_facts(&b.id)
+                .await
+                .unwrap()
+                .open_session
+                .unwrap()
+                .ready
+        );
+
+        // A restart with handoff: one write puts the note into the row and
+        // ends it, and the next start gets the note.
+        let error = supervisor
+            .end_session_with_note(&SessionRowId::from("none"), "the note")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+        let error = supervisor.mark_session_ready(&a.id).await.unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+        let first = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v1"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        supervisor
+            .end_session_with_note(&first, "the note")
+            .await
+            .unwrap();
+        let ended = session_ended_at(&supervisor, &first).await;
+        assert!(ended.is_some());
+        // A repeat is harmless: the row keeps its first end.
+        supervisor
+            .end_session_with_note(&first, "the note")
+            .await
+            .unwrap();
+        assert_eq!(session_ended_at(&supervisor, &first).await, ended);
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+        // The new `restarted` row that is not ready keeps the note.
+        supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v2"),
+                SessionOrigin::Restarted,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+        // A ready row needs no note.
+        supervisor.mark_session_ready(&a.id).await.unwrap();
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert_eq!(facts.handoff_note, None);
+        // The debug text holds no note.
+        assert!(!format!("{facts:?}").contains("the note"));
+        // A later Start fresh ends that row with no note. A crash before the
+        // next row opens gets no old note (review of PR #289, P1-1).
+        let second = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        supervisor.end_session(&second.id).await.unwrap();
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note, None);
+    }
+
+    /// Review of PR #289, P1-1: the note goes only into the row of its ID,
+    /// never into a newer row of the member.
+    #[tokio::test]
+    async fn the_note_goes_only_into_the_row_of_its_id() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let old = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v1"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        supervisor
+            .end_session_with_note(&old, "note")
+            .await
+            .unwrap();
+        let new = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v2"),
+                SessionOrigin::Restarted,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        // A late repeat of the write for the old row.
+        supervisor
+            .end_session_with_note(&old, "note")
+            .await
+            .unwrap();
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!(open.id, new);
+        // A row that ended with no note gets none (round 2, P3-A).
+        supervisor.end_session(&new).await.unwrap();
+        let error = supervisor
+            .end_session_with_note(&new, "late note")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+        let note: Option<String> =
+            sqlx::query_scalar("SELECT handoff_note FROM sessions WHERE id = ?")
+                .bind(new.as_str())
+                .fetch_one(&supervisor.reader)
+                .await
+                .unwrap();
+        assert_eq!(note, None);
     }
 
     #[tokio::test]

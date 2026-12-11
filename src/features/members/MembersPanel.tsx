@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOption } from "../../bindings/ModelOption";
@@ -69,6 +70,14 @@ export function MembersPanel(props: {
   onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
   onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
   templateNames: readonly string[];
+  // M3 (docs/design-m3.md, section 13.5). Wave 0 (#270) adds the props with
+  // no behaviour. Issue #282 uses them. Each one rejects with a `CoreError`.
+  onCompact?: ((memberId: string, keep: string | null) => Promise<void>) | undefined;
+  onRestart?: ((memberId: string) => Promise<void>) | undefined;
+  onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
+  onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
+  onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
+  onOpenTranscript?: ((memberId: string) => void) | undefined;
 }): JSX.Element {
   const { members, providers, activity, onRetry, room } = props;
   const headingId = useId();

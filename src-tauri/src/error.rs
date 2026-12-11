@@ -166,7 +166,9 @@ impl From<HubError> for CommandError {
             | HubError::CloseProposalOpen(_)
             | HubError::InvalidRoomState { .. }
             | HubError::TurnBudgetReached { .. }
-            | HubError::InvalidSettings(_) => Self::new(ErrorKind::Invalid, message),
+            | HubError::InvalidSettings(_)
+            | HubError::ContextManual(_)
+            | HubError::SessionInUse => Self::new(ErrorKind::Invalid, message),
             HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
         }
     }
@@ -178,6 +180,10 @@ impl From<SupervisorError> for CommandError {
             SupervisorError::Stopped | SupervisorError::Provider(_) => ErrorKind::Unavailable,
             SupervisorError::UnknownMember(_) => ErrorKind::NotFound,
             SupervisorError::NotImplemented => ErrorKind::Internal,
+            // `docs/design-m3.md`, section 6.1.
+            SupervisorError::NotRunning
+            | SupervisorError::NotAnswerable
+            | SupervisorError::Unsupported(_) => ErrorKind::Invalid,
         };
         Self::new(kind, error.to_string())
     }

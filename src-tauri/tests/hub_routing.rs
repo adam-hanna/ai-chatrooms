@@ -158,6 +158,9 @@ impl Harness {
                     prompt: String::new(),
                     is_moderator: *agent == "lead",
                     worktree: false,
+                    permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+                    context_policy: None,
+                    compact_threshold: None,
                 })
                 .collect(),
         };

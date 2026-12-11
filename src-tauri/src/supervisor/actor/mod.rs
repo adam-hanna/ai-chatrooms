@@ -55,6 +55,26 @@
 //! - **The catch-up.** The first turn of a late joiner is the text of
 //!   `render_first_turn` with the messages before its join.
 //!
+//! # M3 (`docs/design-m3.md`, section 6)
+//!
+//! - **Hook files.** `approval.rs`, `context.rs` and `session.rs` run the M3
+//!   effects (section 6.3). This file calls them. No M3 issue after wave 0
+//!   edits this file.
+//! - **The start.** The actor reads the start facts, the settings of the
+//!   member, the capabilities of its provider and its rules, and gives them
+//!   to `Machine::with_setup` (section 6.5). `PromptFirstTurn` renders the
+//!   kind `Plain` here, and calls the hook of each other kind.
+//! - **Replies.** The actor keeps the reply of each command with a reply
+//!   (`Answer`, `Context`, `StopTurn`, `StartFresh`) in a queue, in the
+//!   order of their inputs. After the step of such an input it sends the
+//!   `Effect::Reply` of the step, or `Ok(())` when the step gave none.
+//! - **Side calls.** `Interrupt` and an answer to a permission request run
+//!   next to the pending call ([`Actor::side_call`]): a turn runs, and the
+//!   prompt call of the turn has returned. A pending call that holds the
+//!   driver makes the side call fail at once with `TurnRunning`.
+//! - **The card revisions.** The launch keeps the revisions of the card of
+//!   the process (`card_revs`, section 8.5) for `ResetSeen`.
+//!
 //! # The transcript and the UI (design 4.3)
 //!
 //! The actor joins text deltas into one `text` row of `turn_events`, and
@@ -91,30 +111,39 @@ use serde_json::json;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::MemberCommand;
 use super::card::{first_turn_text, render_instructions};
-use super::machine::{Effect, Input, Machine, SafeId, TranscriptItem, driver_error_name, step};
-use super::turn_input::{
-    CatchUpInput, TurnMarker, redact_marker_with, render_first_turn, render_turn_input_with,
+use super::machine::{
+    Effect, Input, Machine, MachineSetup, SafeId, TranscriptItem, driver_error_name, step,
 };
+use super::turn_input::{
+    CatchUpInput, FirstTurn, TurnMarker, handoff_request_text, redact_marker_with,
+    render_first_turn, render_turn_input_with,
+};
+use super::{MemberCommand, Reply, SupervisorError};
 use crate::bus_mcp::{BusEndpoints, MemberRef};
 use crate::cli_env::{ProviderError, ProviderService};
 use crate::clock::WallClock;
 use crate::drivers::{
-    AgentDriver, BusUrl, DriverContext, DriverError, DriverEvent, EVENT_CHANNEL_CAPACITY,
-    ErrorKind, LaunchConfig, TurnInput,
+    AgentDriver, BusUrl, DriverContext, DriverError, DriverEvent, DriverResult,
+    EVENT_CHANNEL_CAPACITY, ErrorKind, LaunchConfig, TurnInput,
 };
 use crate::events::{EventSink, UiEvent};
 use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
-    ActivityEvent, ActivityKind, CatchUpKind, HoldReason, InputId, Member, MemberError,
-    MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, PermissionPreset, ProviderId,
-    Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId,
-    TurnTrigger, UnixMillis,
+    ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
+    Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
+    PermissionPreset, ProviderId, Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason,
+    TurnEventKind, TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
-use crate::store::{NewTurn, SessionRow, Store, StoreError, SupervisorStore, TurnUsage};
+use crate::store::{
+    NewTurn, SessionRow, StartFacts, Store, StoreError, SupervisorStore, TurnUsage,
+};
+
+pub mod approval;
+pub mod context;
+pub mod session;
 use crate::worktree::{Git, WorktreeError, WorktreePlan};
 
 /// The time limit of `start` and `resume`, with the readiness check and the
@@ -132,6 +161,10 @@ pub const SHUTDOWN_LIMIT: Duration = Duration::from_millis(4500);
 pub const FINISH_FLUSH_LIMIT: Duration = Duration::from_millis(500);
 /// The first backoff delay of a failed hub or store effect.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+
+/// The time limit of a side call (`interrupt`, `answer_permission`): both
+/// return after the write to the CLI (`docs/design-m3.md`, section 5.1).
+pub const SIDE_CALL_LIMIT: Duration = Duration::from_secs(2);
 /// The longest backoff delay.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The longest time that `UiEvent::Activity` joins text deltas.
@@ -512,6 +545,20 @@ impl MemberLink {
         }
     }
 
+    /// Sends an M3 command (`docs/design-m3.md`, section 6.1). Never waits:
+    /// a full or closed inbox gives the command back.
+    pub(crate) fn try_send(
+        &self,
+        command: MemberCommand,
+    ) -> Result<(), TrySendError<MemberCommand>> {
+        self.inbox.try_send(command)
+    }
+
+    /// The inbox, for a task that waits for room in it.
+    pub(crate) fn inbox(&self) -> mpsc::Sender<MemberCommand> {
+        self.inbox.clone()
+    }
+
     /// Sends `Shutdown`. Waits for room in the inbox. The receiver gives the
     /// answer of the actor; it is dropped when the actor stopped.
     pub(crate) async fn shutdown(&self) -> oneshot::Receiver<()> {
@@ -567,6 +614,9 @@ type DriverSlot = Arc<tokio::sync::Mutex<Box<dyn AgentDriver>>>;
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// The future of a side call: an `async_trait` method of the driver.
+type DriverFuture<'a> = Pin<Box<dyn Future<Output = DriverResult<()>> + Send + 'a>>;
+
 /// The driver call that is pending.
 enum Pending {
     /// The worktree step before `start` or `resume` (`docs/design-m2.md`,
@@ -610,13 +660,17 @@ struct Prepared {
     driver: Box<dyn AgentDriver>,
     events: mpsc::Receiver<DriverEvent>,
     cfg: LaunchConfig,
+    /// The revisions of the card of `cfg` (`docs/design-m3.md`, section
+    /// 8.5).
+    card_revs: ContextRevs,
     call: LaunchCall,
     deadline: Duration,
 }
 
 enum LaunchStep {
     Ready(Box<Prepared>),
-    Failed(Input),
+    /// In a box: an `Input` is large (M3).
+    Failed(Box<Input>),
 }
 
 /// The end of a driver call.
@@ -674,6 +728,8 @@ struct Loaded {
     room: Room,
     roster: Vec<Member>,
     session: Option<SessionRow>,
+    /// M3 (`docs/design-m3.md`, section 6.5).
+    facts: StartFacts,
 }
 
 struct Actor {
@@ -721,6 +777,21 @@ struct Actor {
     /// `StopDriver` ran: the actor ends when each finish, status and
     /// session end of the stop succeeded.
     stopping: bool,
+    // M3 (`docs/design-m3.md`, section 6).
+    /// The replies of the commands with a reply, in the order of their
+    /// inputs in `ready`.
+    command_replies: VecDeque<Reply<()>>,
+    /// The revisions of the card of the current process (section 8.5).
+    card_revs: ContextRevs,
+    /// `MarkReady` found no open row: the `OpenSession` of the session
+    /// failed and waits for its retry. The actor marks the row ready when
+    /// that `OpenSession` succeeds (review of PR #289, P2-6).
+    ready_owed: bool,
+    /// The state of each hook file of the actor (section 6.3). The issue of
+    /// a hook file adds its fields to its own struct.
+    approval_hooks: approval::ApprovalHooks,
+    context_hooks: context::ContextHooks,
+    session_hooks: session::SessionHooks,
 }
 
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
@@ -749,8 +820,7 @@ pub(crate) async fn run_actor(
                         kind: MemberErrorKind::Other,
                         message: "the database cannot be read now; click Retry".to_owned(),
                     }),
-                    route: None,
-                    hold: None,
+                    ..MemberStatus::new(MemberState::Error)
                 };
                 if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
                     tracing::warn!(member = %member, %error, "cannot set the member status");
@@ -762,6 +832,16 @@ pub(crate) async fn run_actor(
                             let _ = reply.send(());
                             return ActorExit::Stopped;
                         }
+                        // M3: no machine runs yet.
+                        Some(
+                            MemberCommand::Answer { reply, .. }
+                            | MemberCommand::Context { reply, .. }
+                            | MemberCommand::StopTurn { reply }
+                            | MemberCommand::StartFresh { reply },
+                        ) => {
+                            let _ = reply.send(Err(SupervisorError::NotRunning));
+                        }
+                        Some(MemberCommand::RulesChanged | MemberCommand::Edited) => {}
                         Some(
                             MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
                         ) => {
@@ -804,10 +884,20 @@ pub(crate) async fn run_actor(
         .session
         .as_ref()
         .map(|row| (row.id.clone(), row.vendor.clone()));
-    let machine = Machine::new(
-        loaded.session.map(|row| row.vendor),
-        Box::new(InputId::new_v7),
-    );
+    // `docs/design-m3.md`, section 6.5.
+    let capabilities = loaded
+        .member
+        .provider
+        .as_ref()
+        .and_then(|provider| ctx.providers.capabilities(provider))
+        .unwrap_or_default();
+    let setup = MachineSetup {
+        facts: loaded.facts,
+        settings: loaded.member.agent_settings(),
+        capabilities,
+        rules: approval::rules(&ctx.store, &member).await,
+    };
+    let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
     let actor = Actor {
         supervisor_store: ctx.store.supervisor(),
         ctx,
@@ -836,6 +926,12 @@ pub(crate) async fn run_actor(
         stopped: false,
         wake: None,
         stopping: false,
+        command_replies: VecDeque::new(),
+        card_revs: ContextRevs::default(),
+        ready_owed: false,
+        approval_hooks: approval::ApprovalHooks::default(),
+        context_hooks: context::ContextHooks::default(),
+        session_hooks: session::SessionHooks::default(),
     };
     actor.run().await
 }
@@ -853,12 +949,15 @@ async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreE
         return Ok(None);
     };
     let roster = store.members(&room.id).await?;
-    let session = store.supervisor().open_session_of(member).await?;
+    let supervisor = store.supervisor();
+    let session = supervisor.open_session_of(member).await?;
+    let facts = supervisor.start_facts(member).await?;
     Ok(Some(Loaded {
         member: row,
         room,
         roster,
         session,
+        facts,
     }))
 }
 
@@ -905,6 +1004,7 @@ impl Actor {
                 )) => {
                     self.ready.extend(self.signals.take());
                 }
+                Next::Command(Some(command)) => self.on_m3_command(command).await,
                 Next::Event(Some(event)) => self.ready.push_back(Input::Driver(event)),
                 Next::Workspace(result, call) => {
                     self.pending = None;
@@ -1033,10 +1133,77 @@ impl Actor {
         }
     }
 
+    /// The M3 commands of the inbox (`docs/design-m3.md`, section 6.1).
+    async fn on_m3_command(&mut self, command: MemberCommand) {
+        match command {
+            MemberCommand::Answer {
+                approval,
+                answer,
+                reply,
+            } => {
+                self.command_replies.push_back(reply);
+                self.ready.push_back(Input::Answer { approval, answer });
+            }
+            MemberCommand::Context {
+                request,
+                trigger,
+                reply,
+            } => {
+                self.command_replies.push_back(reply);
+                self.ready.push_back(Input::Context { request, trigger });
+            }
+            MemberCommand::StopTurn { reply } => {
+                self.command_replies.push_back(reply);
+                self.ready.push_back(Input::StopTurn);
+            }
+            MemberCommand::StartFresh { reply } => {
+                self.command_replies.push_back(reply);
+                self.ready.push_back(Input::StartFresh);
+            }
+            MemberCommand::RulesChanged => {
+                let rules = approval::rules(&self.ctx.store, &self.member.id).await;
+                self.ready.push_back(Input::RulesChanged(rules));
+            }
+            MemberCommand::Edited => match self.ctx.store.member(&self.member.id).await {
+                // The next launch uses the new row (section 10.1).
+                Ok(Some(row)) => {
+                    let settings = row.agent_settings();
+                    self.member = row;
+                    self.ready.push_back(Input::Edited(settings));
+                }
+                Ok(None) => {
+                    tracing::debug!(member = %self.id(), "an edit of a member that is gone")
+                }
+                Err(error) => {
+                    tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
+                }
+            },
+            MemberCommand::Wake
+            | MemberCommand::Retry
+            | MemberCommand::Stop { .. }
+            | MemberCommand::Shutdown { .. } => {
+                tracing::error!(member = %self.id(), "an M1 command in the M3 branch is ignored");
+            }
+        }
+    }
+
     async fn step(&mut self, input: Input) {
+        let reply = matches!(
+            input,
+            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn | Input::StartFresh
+        )
+        .then(|| self.command_replies.pop_front())
+        .flatten();
         let effects = step(&mut self.machine, input);
+        let mut answer = Ok(());
         for effect in effects {
-            self.perform(effect).await;
+            match effect {
+                Effect::Reply(result) => answer = result,
+                other => self.perform(other).await,
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(answer);
         }
     }
 
@@ -1044,20 +1211,29 @@ impl Actor {
         match effect {
             Effect::Start => self.begin_launch(LaunchCall::Start),
             Effect::Resume(session) => self.begin_launch(LaunchCall::Resume(session)),
-            Effect::PromptFirstTurn(input) => match self.first_turn_input().await {
-                Ok((text, stored)) => {
-                    self.last_prompt = Some(LastPrompt {
-                        input: input.clone(),
-                        trigger: TurnTrigger::Start,
-                        stored,
-                    });
-                    self.begin_prompt(input, text).await;
+            Effect::PromptFirstTurn(input, kind) => {
+                // `docs/design-m3.md`, section 6.5: the hook of the kind.
+                let text = match kind {
+                    FirstTurnKind::Plain => self.first_turn_input().await,
+                    FirstTurnKind::Handoff => context::handoff_first_turn(self).await,
+                    FirstTurnKind::Adopted => session::adopt_first_turn(self).await,
+                    FirstTurnKind::StartFresh => session::start_fresh_first_turn(self).await,
+                };
+                match text {
+                    Ok((text, stored)) => {
+                        self.last_prompt = Some(LastPrompt {
+                            input: input.clone(),
+                            trigger: TurnTrigger::Start,
+                            stored,
+                        });
+                        self.begin_prompt(input, text).await;
+                    }
+                    Err(error) => self.ready.push_back(Input::Prompted(input, Err(error))),
                 }
-                Err(error) => self.ready.push_back(Input::Prompted(input, Err(error))),
-            },
-            Effect::Prompt(input, batch, note) => match TurnMarker::random() {
+            }
+            Effect::Prompt(input, batch, extras) => match TurnMarker::random() {
                 Ok(marker) => {
-                    let text = render_turn_input_with(&batch, &marker, note);
+                    let text = render_turn_input_with(&batch, &marker, &extras);
                     self.last_prompt = Some(LastPrompt {
                         input: input.clone(),
                         trigger: TurnTrigger::Delivery,
@@ -1150,20 +1326,38 @@ impl Actor {
                     Err(error) => self.effect_failed(Effect::SetStatus(status), &error),
                 }
             }
-            Effect::OpenSession { vendor, route } => {
-                match self.open_session(&vendor, route).await {
-                    Ok(row) => {
-                        tracing::info!(member = %self.id(), "the session is durable");
-                        self.session_row = Some((row, vendor));
-                        self.effect_ok("OpenSession");
+            Effect::OpenSession {
+                vendor,
+                route,
+                origin,
+            } => match self.open_session(&vendor, route, origin).await {
+                Ok(row) => {
+                    tracing::info!(member = %self.id(), origin = origin.as_str(), "the session is durable");
+                    self.session_row = Some((row, vendor));
+                    self.effect_ok("OpenSession");
+                    if std::mem::take(&mut self.ready_owed) {
+                        self.mark_ready().await;
                     }
-                    Err(error) => self.effect_failed(Effect::OpenSession { vendor, route }, &error),
+                }
+                Err(error) => {
+                    let effect = Effect::OpenSession {
+                        vendor,
+                        route,
+                        origin,
+                    };
+                    self.effect_failed(effect, &error);
+                }
+            },
+            Effect::EndSession => {
+                // The owed mark belongs to the row that ends here, also when
+                // the end fails and waits for its retry (review of PR #289,
+                // round 2, P3-B).
+                self.ready_owed = false;
+                match self.end_session().await {
+                    Ok(()) => self.effect_ok("EndSession"),
+                    Err(error) => self.effect_failed(Effect::EndSession, &error),
                 }
             }
-            Effect::EndSession => match self.end_session().await {
-                Ok(()) => self.effect_ok("EndSession"),
-                Err(error) => self.effect_failed(Effect::EndSession, &error),
-            },
             Effect::BeginTurn { turn, input } => self.begin_turn(turn, input).await,
             Effect::EndTurn { turn, stop } => self.end_turn(turn, stop).await,
             Effect::MarkCliTurn(turn) => match self.supervisor_store.mark_cli_turn(&turn).await {
@@ -1208,6 +1402,141 @@ impl Actor {
                 self.flush_activity();
                 self.stopping = true;
             }
+            // M3 (`docs/design-m3.md`, section 6.4).
+            Effect::MarkReady => self.mark_ready().await,
+            Effect::OpenApproval(new) => approval::open(self, new).await,
+            Effect::AnswerPermission {
+                id,
+                decision,
+                record,
+            } => approval::answer(self, id, decision, record).await,
+            Effect::CloseApprovals(id) => approval::close(self, id).await,
+            Effect::Interrupt => {
+                if let Err(error) = self.side_call(|driver| driver.interrupt()).await {
+                    tracing::warn!(
+                        member = %self.id(),
+                        error = driver_error_name(&error),
+                        "the interrupt of the turn failed"
+                    );
+                    // `docs/design-m3.md`, section 10.2: the hook of
+                    // `control.rs` decides. No backoff: a `Timeout` does not
+                    // mean that the CLI did not get the interrupt.
+                    self.ready.push_back(Input::EffectFailed(Effect::Interrupt));
+                }
+            }
+            Effect::PermissionLog { turn, log } => approval::transcript(self, turn, log).await,
+            Effect::Compact(keep) => context::compact(self, keep).await,
+            Effect::RoomEvent(kind) => self.room_event(kind).await,
+            Effect::MeasureCompaction(after) => context::measure(self, after).await,
+            Effect::ResetSeen => context::reset_seen(self).await,
+            Effect::EndSessionWithNote { vendor, note } => {
+                self.ready_owed = false;
+                let result = self.end_session_with_note(&vendor, &note).await;
+                self.ready.push_back(Input::HandoffEnded(result));
+            }
+            Effect::PromptHandoff(input) => {
+                // Section 8.6: a turn with the trigger `handoff`.
+                let text = handoff_request_text().to_owned();
+                self.last_prompt = Some(LastPrompt {
+                    input: input.clone(),
+                    trigger: TurnTrigger::Handoff,
+                    stored: text.clone(),
+                });
+                self.begin_prompt(input, text).await;
+            }
+            Effect::Apply {
+                model,
+                effort,
+                preset,
+            } => session::apply(self, model, effort, preset).await,
+            // `step` takes each reply first.
+            Effect::Reply(_) => {
+                tracing::error!(member = %self.id(), "a reply with no command is dropped");
+            }
+        }
+    }
+
+    /// `MarkReady`: `ready_at` of the open row. With no open row the
+    /// `OpenSession` of the session waits for its retry: the actor marks the
+    /// row at its success (`ready_owed`).
+    async fn mark_ready(&mut self) {
+        match self.supervisor_store.mark_session_ready(self.id()).await {
+            Ok(()) => self.effect_ok("MarkReady"),
+            Err(StoreError::NotFound(_)) => {
+                tracing::debug!(member = %self.id(), "MarkReady waits for the open session row");
+                self.ready_owed = true;
+            }
+            Err(error) => self.effect_failed(Effect::MarkReady, &error),
+        }
+    }
+
+    /// `EndSessionWithNote` (`docs/design-m3.md`, section 8.6): the note and
+    /// the end of the row of `vendor`, in one store write. The open row must
+    /// be the row of `vendor`; else the result is `NotFound` and nothing is
+    /// written.
+    async fn end_session_with_note(
+        &mut self,
+        vendor: &SessionId,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        let open = self
+            .supervisor_store
+            .open_session_of(&self.member.id)
+            .await?;
+        match open {
+            Some(row) if row.vendor == *vendor => {
+                self.supervisor_store
+                    .end_session_with_note(&row.id, note)
+                    .await?;
+                self.session_row = None;
+                Ok(())
+            }
+            _ => Err(StoreError::NotFound(
+                "the session to hand off has no open row".to_owned(),
+            )),
+        }
+    }
+
+    /// `Effect::RoomEvent` (section 11.2): the room event of the member
+    /// through the hub. The hub writes the row and emits it.
+    async fn room_event(&mut self, kind: crate::model::RoomEventKind) {
+        let result = self
+            .ctx
+            .hub
+            .member_event(self.id().clone(), kind.clone())
+            .await;
+        match result {
+            Ok(_) => self.effect_ok("RoomEvent"),
+            Err(error) => self.effect_failed(Effect::RoomEvent(kind), &error),
+        }
+    }
+
+    /// A driver call next to the pending call: `Interrupt`, or an answer to
+    /// a permission request (`docs/design-m3.md`, sections 5.1 and 10.2). A
+    /// turn runs and its prompt call returned, so the driver is free. A
+    /// pending call that holds the driver gives `TurnRunning` at once: the
+    /// actor never waits for it. Both methods return after the write to the
+    /// CLI and never wait for an answer of the CLI (design 5.1), so the call
+    /// has the short limit [`SIDE_CALL_LIMIT`]: the actor reads no driver
+    /// event during it.
+    async fn side_call<F>(&mut self, call: F) -> DriverResult<()>
+    where
+        F: for<'a> FnOnce(&'a mut Box<dyn AgentDriver>) -> DriverFuture<'a>,
+    {
+        let Some(slot) = self.driver.clone() else {
+            return Err(DriverError::NoSession);
+        };
+        if self.poisoned {
+            return Err(DriverError::Exited { code: None });
+        }
+        let Ok(mut driver) = slot.try_lock() else {
+            return Err(DriverError::TurnRunning);
+        };
+        let limit = SIDE_CALL_LIMIT;
+        let sleep = self.ctx.clock.sleep_until(self.ctx.clock.now() + limit);
+        tokio::select! {
+            result = call(&mut driver) => result,
+            () = sleep => Err(DriverError::Timeout(limit)),
         }
     }
 
@@ -1301,7 +1630,7 @@ impl Actor {
             items,
             kind: catch_up.kind,
         };
-        let text = render_first_turn(&input, &marker);
+        let text = render_first_turn(&FirstTurn::Plain(input), &marker);
         let stored = redact_marker_with(&text, &marker);
         tracing::debug!(member = %self.id(), text = %stored, "the first turn of a late joiner");
         Ok((text, stored))
@@ -1411,7 +1740,10 @@ impl Actor {
         self.pending = Some(Pending::Launch(Box::pin(async move {
             tokio::select! {
                 step = job.prepare() => step,
-                () = sleep => LaunchStep::Failed(launch_failed(resume, DriverError::Timeout(limit))),
+                () = sleep => LaunchStep::Failed(Box::new(launch_failed(
+                    resume,
+                    DriverError::Timeout(limit),
+                ))),
             }
         })));
     }
@@ -1419,7 +1751,7 @@ impl Actor {
     async fn on_launch(&mut self, launch: LaunchStep) {
         let prepared = match launch {
             LaunchStep::Failed(input) => {
-                self.ready.push_back(input);
+                self.ready.push_back(*input);
                 return;
             }
             LaunchStep::Ready(prepared) => *prepared,
@@ -1428,9 +1760,11 @@ impl Actor {
             driver,
             events,
             cfg,
+            card_revs,
             call,
             deadline,
         } = prepared;
+        self.card_revs = card_revs;
         let slot: DriverSlot = Arc::new(tokio::sync::Mutex::new(driver));
         self.driver = Some(Arc::clone(&slot));
         self.poisoned = false;
@@ -1641,10 +1975,11 @@ impl Actor {
         &mut self,
         vendor: &SessionId,
         route: Route,
+        origin: SessionOrigin,
     ) -> Result<SessionRowId, StoreError> {
         let result = self
             .supervisor_store
-            .open_session(&self.member.id, vendor, SessionOrigin::Started, route)
+            .open_session(&self.member.id, vendor, origin, route)
             .await;
         match result {
             Err(StoreError::Conflict(text)) => {
@@ -1938,7 +2273,7 @@ impl Actor {
             }
             DriverEvent::SessionReady { .. }
             | DriverEvent::TurnStarted { .. }
-            | DriverEvent::PermissionRequest { .. }
+            | DriverEvent::PermissionRequest(_)
             | DriverEvent::PermissionClosed { .. }
             | DriverEvent::TurnCompleted { .. }
             | DriverEvent::Compacted { .. }
@@ -2046,14 +2381,14 @@ impl LaunchJob {
     /// channel and `create` (issue #72, "Contract").
     async fn prepare(self) -> LaunchStep {
         let resume = matches!(self.call, LaunchCall::Resume(_));
-        let fail = |error| LaunchStep::Failed(launch_failed(resume, error));
+        let fail = |error| LaunchStep::Failed(Box::new(launch_failed(resume, error)));
         let Some(provider) = self.member.provider.clone() else {
             let error = ProviderError::UnknownProvider(ProviderId::from(""));
-            return LaunchStep::Failed(Input::ProviderFailed(error));
+            return LaunchStep::Failed(Box::new(Input::ProviderFailed(error)));
         };
         let ready = match self.ctx.providers.ready(&provider).await {
             Ok(ready) => ready,
-            Err(error) => return LaunchStep::Failed(Input::ProviderFailed(error)),
+            Err(error) => return LaunchStep::Failed(Box::new(Input::ProviderFailed(error))),
         };
         let Some(cwd) = self
             .member
@@ -2077,12 +2412,13 @@ impl LaunchJob {
         if let Err(error) = tokio::fs::create_dir_all(&scratch_dir).await {
             return fail(DriverError::Process(ProcessError::Io(error)));
         }
+        let (instructions, card_revs) = render_instructions(&self.room, &self.member, &self.roster);
         let cfg = LaunchConfig {
             launch_env: self.member.launch_env,
             cwd: PathBuf::from(cwd),
             model: self.member.model.clone(),
             effort: self.member.effort,
-            instructions: render_instructions(&self.room, &self.member, &self.roster),
+            instructions,
             bus_url,
             // M1 runs each agent on Full auto (design 2.2, interim rule).
             permission_preset: self
@@ -2104,6 +2440,7 @@ impl LaunchJob {
                 driver,
                 events,
                 cfg,
+                card_revs,
                 call: self.call,
                 deadline: self.deadline,
             })),
@@ -2186,7 +2523,7 @@ fn effect_kind(effect: &Effect) -> &'static str {
     match effect {
         Effect::Start => "Start",
         Effect::Resume(_) => "Resume",
-        Effect::PromptFirstTurn(_) => "PromptFirstTurn",
+        Effect::PromptFirstTurn(..) => "PromptFirstTurn",
         Effect::Claim(_) => "Claim",
         Effect::Prompt(..) => "Prompt",
         Effect::FinishInputs { .. } => "FinishInputs",
@@ -2203,6 +2540,20 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::Log(_) => "Log",
         Effect::WakeAt { .. } => "WakeAt",
         Effect::StopDriver => "StopDriver",
+        Effect::MarkReady => "MarkReady",
+        Effect::OpenApproval(_) => "OpenApproval",
+        Effect::AnswerPermission { .. } => "AnswerPermission",
+        Effect::CloseApprovals(_) => "CloseApprovals",
+        Effect::Interrupt => "Interrupt",
+        Effect::Compact(_) => "Compact",
+        Effect::RoomEvent(_) => "RoomEvent",
+        Effect::MeasureCompaction(_) => "MeasureCompaction",
+        Effect::ResetSeen => "ResetSeen",
+        Effect::PromptHandoff(_) => "PromptHandoff",
+        Effect::EndSessionWithNote { .. } => "EndSessionWithNote",
+        Effect::PermissionLog { .. } => "PermissionLog",
+        Effect::Apply { .. } => "Apply",
+        Effect::Reply(_) => "Reply",
     }
 }
 
@@ -2216,7 +2567,7 @@ pub fn backoff_delay(failures: u32) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A bus with no server, for the actor of a unit test.
@@ -2231,14 +2582,17 @@ mod tests {
 
     /// An actor with a fake driver and no task, for the tests of one
     /// method. Keep the directory and the hub receiver alive.
-    async fn test_actor() -> (
-        tempfile::TempDir,
+    /// The context of an actor with a fake provider and no bus, for the
+    /// tests of `actor` and of the manager. Keep the directory and the hub
+    /// receiver alive.
+    pub(crate) async fn test_context(
+        dir: &tempfile::TempDir,
+    ) -> (
+        ActorContext,
         mpsc::Receiver<crate::hub::HubCommand>,
-        Actor,
+        Arc<crate::drivers::fake::FakeProvider>,
         crate::drivers::fake::FakeControl,
     ) {
-        use crate::drivers::DriverFactory;
-        let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("db")).await.unwrap();
         let (hub, hub_rx) = HubHandle::channel(8);
         let (provider, fake) = crate::drivers::fake::FakeProvider::new("fake");
@@ -2273,6 +2627,21 @@ mod tests {
             )),
             workspace_locks: WorkspaceLocks::default(),
         };
+        (ctx, hub_rx, provider, fake)
+    }
+
+    async fn test_actor() -> (
+        tempfile::TempDir,
+        mpsc::Receiver<crate::hub::HubCommand>,
+        Actor,
+        crate::drivers::fake::FakeControl,
+    ) {
+        use crate::drivers::DriverFactory;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, hub_rx, provider, fake) = test_context(&dir).await;
+        let store = ctx.store.clone();
+        let providers = Arc::clone(&ctx.providers);
+        let spawner = Arc::clone(&ctx.spawner);
         let room = Room {
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
@@ -2312,6 +2681,10 @@ mod tests {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         };
         let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let driver = provider
@@ -2354,6 +2727,12 @@ mod tests {
             stopped: false,
             wake: None,
             stopping: false,
+            command_replies: VecDeque::new(),
+            card_revs: ContextRevs::default(),
+            ready_owed: false,
+            approval_hooks: approval::ApprovalHooks::default(),
+            context_hooks: context::ContextHooks::default(),
+            session_hooks: session::SessionHooks::default(),
         };
         (dir, hub_rx, actor, fake)
     }
@@ -2362,6 +2741,96 @@ mod tests {
     /// the machine gets the refusal as an exit (design 2.2, "A dropped
     /// call"). No sequence of the machine reaches it today (review round 3
     /// of PR #132), so this test calls the method itself.
+    /// Review of PR #289, P2-6: a `MarkReady` that finds no open row (the
+    /// `OpenSession` failed and waits for its retry) marks the row when the
+    /// `OpenSession` succeeds.
+    #[tokio::test]
+    async fn mark_ready_with_no_open_row_marks_the_row_when_it_opens() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        actor.perform(Effect::MarkReady).await;
+        assert!(actor.ready_owed);
+        assert!(actor.ready.is_empty(), "no EffectFailed");
+        actor
+            .perform(Effect::OpenSession {
+                vendor: SessionId::from("v1"),
+                route: Route::Subscription,
+                origin: SessionOrigin::Adopted,
+            })
+            .await;
+        assert!(!actor.ready_owed);
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.unwrap().ready);
+    }
+
+    /// Review of PR #289, round 2, P2-C: `EndSessionWithNote` writes only
+    /// into the open row of its vendor ID.
+    #[tokio::test]
+    async fn end_session_with_note_writes_only_into_the_row_of_its_session() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        actor
+            .perform(Effect::OpenSession {
+                vendor: SessionId::from("v1"),
+                route: Route::Subscription,
+                origin: SessionOrigin::Started,
+            })
+            .await;
+        let end = |vendor: &str| Effect::EndSessionWithNote {
+            vendor: SessionId::from(vendor),
+            note: "the note".to_owned(),
+        };
+
+        // Another vendor ID: `NotFound`, and nothing is written.
+        actor.perform(end("v2")).await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
+        ));
+        let open = actor
+            .supervisor_store
+            .open_session_of(&actor.member.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.vendor, SessionId::from("v1"));
+        assert!(actor.session_row.is_some());
+
+        // The right vendor ID: the row ends with the note.
+        actor.perform(end("v1")).await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Ok(())))
+        ));
+        assert!(actor.session_row.is_none());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+
+        // No open row: `NotFound`.
+        actor.perform(end("v1")).await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
+        ));
+    }
+
     #[tokio::test]
     async fn a_poisoned_driver_gets_no_prompt() {
         let (_dir, _hub, mut actor, fake) = test_actor().await;
@@ -2437,6 +2906,7 @@ mod tests {
             roster: None,
             brief: None,
             needs_routing: 0,
+            you: None,
         };
         let text = super::super::turn_input::render_turn_input(&batch, &marker);
         assert!(text.contains(marker.as_str()));

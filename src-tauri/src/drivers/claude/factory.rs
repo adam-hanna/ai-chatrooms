@@ -15,7 +15,8 @@ use super::driver::{ClaudeDriver, Limits};
 use super::launch::FLAGS;
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
-    AgentDriver, CredentialState, DriverContext, DriverFactory, DriverResult, ProviderDescriptor,
+    AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
+    ProviderDescriptor,
 };
 use crate::model::ProviderId;
 use crate::process::{Graceful, IdentityCheck, StopTarget, platform, stop};
@@ -121,6 +122,10 @@ struct ClaudeFactory {
 impl DriverFactory for ClaudeFactory {
     fn descriptor(&self) -> &ProviderDescriptor {
         &self.descriptor
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        super::driver::claude_capabilities()
     }
 
     async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {

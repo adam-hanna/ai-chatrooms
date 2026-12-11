@@ -347,6 +347,10 @@ impl DriverFactory for TestFactory {
             exited: false,
         }))
     }
+
+    fn capabilities(&self) -> ai_chatrooms::drivers::Capabilities {
+        ai_chatrooms::drivers::Capabilities::default()
+    }
 }
 
 /// A driver over a fake driver (see `TestFactory`).
@@ -518,7 +522,7 @@ impl AgentDriver for TestDriver {
         self.check("answer_permission");
         self.inner.answer_permission(id, d).await
     }
-    async fn set_model(&mut self, model: &str, effort: Effort) -> DriverResult<()> {
+    async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()> {
         self.check("set_model");
         self.inner.set_model(model, effort).await
     }
@@ -546,6 +550,15 @@ impl AgentDriver for TestDriver {
             )));
         }
         result
+    }
+
+    async fn describe_session(
+        &mut self,
+        _id: &ai_chatrooms::model::SessionId,
+    ) -> ai_chatrooms::drivers::DriverResult<ai_chatrooms::drivers::SessionSummary> {
+        Err(ai_chatrooms::drivers::DriverError::Unsupported(
+            "describe_session",
+        ))
     }
 }
 
@@ -943,6 +956,9 @@ impl Harness {
                         prompt: prompt_of(name),
                         is_moderator: false,
                         worktree: false,
+                        permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+                        context_policy: None,
+                        compact_threshold: None,
                     };
                     edit(&mut agent);
                     agent
@@ -1307,7 +1323,7 @@ async fn the_launch_config_holds_the_instructions_the_cwd_full_auto_and_the_issu
     let roster = h.store.members(&room.id).await.unwrap();
     assert_eq!(
         launch.instructions,
-        render_instructions(&room, &member, &roster)
+        render_instructions(&room, &member, &roster).0
     );
     assert!(launch.instructions.contains(&prompt_of("a")));
     assert_eq!(launch.cwd, h.repo);
@@ -1345,6 +1361,7 @@ async fn a_human_message_for_an_idle_member_gives_one_prompt_with_the_exact_text
         roster: None,
         brief: None,
         needs_routing: 0,
+        you: None,
     };
     assert_eq!(*text, render_turn_input(&batch, &marker_of(text)));
     h.fake.release("t1");
@@ -4507,11 +4524,15 @@ async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
                     prompt: prompt_of("late"),
                     is_moderator: false,
                     worktree: false,
+                    permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+                    context_policy: None,
+                    compact_threshold: None,
                 },
                 catch_up: CatchUp {
                     kind: CatchUpKind::LastMessages,
                     count: 2,
                 },
+                adopt: None,
             },
         )
         .await
@@ -4562,7 +4583,7 @@ async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
     };
     assert_eq!(
         prompts[0],
-        ai_chatrooms::supervisor::turn_input::render_first_turn(&input, &marker)
+        ai_chatrooms::supervisor::turn_input::render_first_turn_plain(&input, &marker)
     );
     let turns = h.store.supervisor().turns_of(&late).await.unwrap();
     assert_eq!(turns[0].trigger, TurnTrigger::Start);

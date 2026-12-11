@@ -1,10 +1,13 @@
 //! Shared types: IDs, enums, rows and the payload types of the UI boundary
-//! (`docs/design.md`, sections 2.1 and 8.1; `docs/design-m2.md`, section 3).
+//! (`docs/design.md`, sections 2.1 and 8.1; `docs/design-m2.md`, section 3;
+//! `docs/design-m3.md`, section 3).
 //!
 //! This module holds data and no logic. It imports nothing from the crate, so
 //! that each other module can import it. It knows nothing about SQL, Tauri or a
 //! provider.
 
+mod approvals;
+mod context;
 mod enums;
 mod events;
 mod ids;
@@ -13,6 +16,8 @@ mod settings;
 mod view;
 mod worktree;
 
+pub use approvals::*;
+pub use context::*;
 pub use enums::*;
 pub use events::*;
 pub use ids::*;

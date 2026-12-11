@@ -258,6 +258,9 @@ async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, Membe
         prompt: prompt_of(name),
         is_moderator: false,
         worktree: false,
+        permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        context_policy: None,
+        compact_threshold: None,
     };
     let spec = NewRoom {
         name: ROOM.to_owned(),
@@ -1089,6 +1092,9 @@ fn names_it_in_a_pattern(line: &str) -> bool {
 /// makes its own list empty (`&[]`) when it builds the code. It does not
 /// delete its `const` or edit [`M2_STUB_FILES`], so that two issues of one
 /// wave do not edit the same lines.
+///
+/// M3 (issue #270) adds the stubs of wave 0 in the files of
+/// [`M3_STUB_FILES`], with the same rule.
 #[test]
 fn no_code_outside_tests_makes_a_not_implemented_value() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1107,6 +1113,7 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
         if relative.is_ok_and(|file| {
             M2_STUB_FILES
                 .iter()
+                .chain(M3_STUB_FILES)
                 .flat_map(|files| files.iter())
                 .any(|stub| file == Path::new(stub))
         }) {
@@ -1153,6 +1160,35 @@ const STUBS_219: &[&str] = &[];
 
 /// Issue #223: the model list.
 const STUBS_223: &[&str] = &[];
+
+/// The files with the stubs of M3 wave 0 (issue #270), one list for each
+/// issue that builds them (`docs/design-m3-issues.md`). An issue makes only
+/// its own list empty.
+const M3_STUB_FILES: &[&[&str]] = &[STUBS_273, STUBS_276, STUBS_278, STUBS_279, STUBS_280];
+
+/// Issue #273: the store.
+const STUBS_273: &[&str] = &[
+    "store/approvals.rs",
+    "store/hub.rs",
+    "store/read.rs",
+    "store/settings.rs",
+];
+
+/// Issue #276: the hub and the bus.
+const STUBS_276: &[&str] = &["hub/members.rs"];
+
+/// Issue #278: approvals and Stop turn.
+const STUBS_278: &[&str] = &[
+    "supervisor/actor/approval.rs",
+    "supervisor/machine/approval.rs",
+    "supervisor/machine/control.rs",
+];
+
+/// Issue #279: the context.
+const STUBS_279: &[&str] = &["supervisor/machine/context.rs"];
+
+/// Issue #280: adoption, the session list, Edit and Start fresh.
+const STUBS_280: &[&str] = &["supervisor/machine/session.rs", "supervisor/sessions.rs"];
 
 /// The rule of the source check itself: a pattern passes, and an arm that
 /// returns the variant does not (review of PR #160, P2-3).

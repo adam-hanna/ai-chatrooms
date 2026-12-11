@@ -1,5 +1,5 @@
 //! The payload types of the UI boundary (`docs/design.md`, section 8.1;
-//! `docs/design-m2.md`, section 3.5).
+//! `docs/design-m2.md`, section 3.5; `docs/design-m3.md`, section 3.5).
 //!
 //! `ts-rs` generates a TypeScript type from each type here into
 //! `src/bindings/`. Each struct has camelCase fields. An enum value is
@@ -12,11 +12,23 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CatchUp, CredentialState, DecisionAction, Effort, Hold, Member, MemberError, MemberId,
-    MemberKind, MemberState, Message, MessageKind, PauseReason, PermissionPreset, ProviderId, Room,
-    RoomId, RoomSettings, RoomState, Route, RoutingDecision, RoutingState, Seq, StopReason,
-    TemplateId, TurnId, UnixMillis,
+    CatchUp, ContextPolicy, ContextReport, CredentialState, DEFAULT_COMPACT_THRESHOLD,
+    DecisionAction, Effort, Hold, Member, MemberError, MemberId, MemberKind, MemberState, Message,
+    MessageKind, PauseReason, PermissionPreset, ProviderId, QueuedContext, Room, RoomId,
+    RoomSettings, RoomState, Route, RoutingDecision, RoutingState, Seq, SessionId, StopReason,
+    TemplateId, TurnEventKind, TurnId, TurnState, TurnTrigger, UnixMillis,
 };
+
+/// The serde default of a threshold with no value.
+fn default_compact_threshold() -> u8 {
+    DEFAULT_COMPACT_THRESHOLD
+}
+
+/// The serde default of `NewAgent.permission_preset` (PRD 6.4): a template
+/// of M2 with no such field reads as Edit in worktree.
+fn default_preset() -> PermissionPreset {
+    PermissionPreset::EditWorktree
+}
 
 /// A room as the UI shows it in a list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +64,9 @@ pub struct RoomSummary {
     /// The room has an active moderator.
     #[serde(default)]
     pub has_moderator: bool,
+    /// M3: the count of active agents in `needs_approval`.
+    #[serde(default)]
+    pub needs_approval: u32,
 }
 
 impl RoomSummary {
@@ -77,8 +92,23 @@ impl RoomSummary {
             has_moderator: members
                 .iter()
                 .any(|member| member.is_moderator && member.removed_at.is_none()),
+            needs_approval: needs_approval_count(members),
         }
     }
+}
+
+/// The count of active agents in `needs_approval` (`docs/design-m3.md`,
+/// section 4.2). The hub emits `RoomChanged` when it changes.
+pub fn needs_approval_count(members: &[Member]) -> u32 {
+    let count = members
+        .iter()
+        .filter(|member| {
+            member.kind == MemberKind::Agent
+                && member.removed_at.is_none()
+                && member.status.state == MemberState::NeedsApproval
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// A member as the UI shows it. `member://changed` carries the full value.
@@ -119,6 +149,19 @@ pub struct MemberView {
     /// The last `seq` of the room when the member joined.
     #[serde(default)]
     pub joined_seq: Seq,
+    // M3 (`docs/design-m3.md`, section 3.5).
+    #[serde(default)]
+    pub context_policy: ContextPolicy,
+    #[serde(default = "default_compact_threshold")]
+    pub compact_threshold: u8,
+    /// The last context report (the meter). `None`: not reported.
+    #[serde(default)]
+    pub context: Option<ContextReport>,
+    #[serde(default)]
+    pub queued: Option<QueuedContext>,
+    /// `adopt_session` is set: the worktree is locked.
+    #[serde(default)]
+    pub adopted: bool,
 }
 
 impl MemberView {
@@ -145,6 +188,11 @@ impl MemberView {
             worktree_path: member.worktree_path.clone(),
             branch: member.branch.clone(),
             joined_seq: member.joined_seq,
+            context_policy: member.context_policy,
+            compact_threshold: member.compact_threshold,
+            context: member.status.context,
+            queued: member.status.queued,
+            adopted: member.adopt_session.is_some(),
         }
     }
 }
@@ -277,6 +325,16 @@ pub struct NewAgent {
     /// The agent works in its own git worktree (PRD 8.7).
     #[serde(default)]
     pub worktree: bool,
+    // M3 (`docs/design-m3.md`, section 3.5).
+    /// The wizard fills it from `AgentDefaults` (section 12).
+    #[serde(default = "default_preset")]
+    pub permission_preset: PermissionPreset,
+    /// `None`: the default of the role ([`ContextPolicy::default_for`]).
+    #[serde(default)]
+    pub context_policy: Option<ContextPolicy>,
+    /// `None`: 75.
+    #[serde(default)]
+    pub compact_threshold: Option<u8>,
 }
 
 /// The input of `add_member` (PRD F2).
@@ -286,6 +344,64 @@ pub struct NewAgent {
 pub struct NewMember {
     pub agent: NewAgent,
     pub catch_up: CatchUp,
+    /// M3: adopt an existing session (PRD F3; `docs/design-m3.md`, section
+    /// 9.2).
+    #[serde(default)]
+    pub adopt: Option<AdoptSession>,
+}
+
+/// An existing session that a new member adopts (PRD F3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptSession {
+    pub session_id: SessionId,
+    /// The working directory that the user confirmed. The command checks it
+    /// against the one of the CLI.
+    pub cwd: String,
+    /// The user confirmed that the session is closed in the terminal.
+    pub terminal_closed: bool,
+}
+
+/// One session of the session list (`list_sessions`, `describe_session`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionOption {
+    pub id: SessionId,
+    /// At most 200 characters.
+    pub first_prompt: String,
+    pub cwd: String,
+    pub last_active: UnixMillis,
+}
+
+/// One turn of the transcript drawer (PRD 11.5), with its rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptTurn {
+    pub id: TurnId,
+    pub trigger: TurnTrigger,
+    pub state: TurnState,
+    /// The turn input, with no marker.
+    pub input: String,
+    pub context_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub started_at: UnixMillis,
+    pub ended_at: Option<UnixMillis>,
+    pub events: Vec<TranscriptEvent>,
+}
+
+/// One row of a [`TranscriptTurn`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptEvent {
+    pub idx: u32,
+    pub kind: TurnEventKind,
+    /// The payload as JSON text.
+    pub payload: String,
 }
 
 /// The input of `update_room`. `None`: no change of that part.
@@ -454,6 +570,26 @@ pub struct ProviderStatus {
     pub probe_failed: bool,
     /// Installed, no missing flag, and on the subscription login (M1).
     pub usable: bool,
+    /// M3: what the driver of the provider can do. The UI hides each
+    /// control that it does not support (`docs/design-m3.md`, section 3.5).
+    #[serde(default)]
+    pub capabilities: CapabilityView,
+}
+
+/// The capabilities of a driver for the UI (PRD 6.1). `drivers` makes it
+/// from `Capabilities`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityView {
+    pub compact: bool,
+    /// `false`: compact accepts no keep text.
+    pub compact_keep: bool,
+    pub set_model_live: bool,
+    pub context_usage: bool,
+    pub permission_requests: bool,
+    pub list_sessions: bool,
+    pub interrupt: bool,
 }
 
 #[cfg(test)]
@@ -486,6 +622,8 @@ mod tests {
                 }),
                 route: Some(Route::Subscription),
                 hold: None,
+                context: None,
+                queued: None,
             },
             joined_seq: 0,
             removed_at: None,
@@ -493,6 +631,10 @@ mod tests {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: ContextPolicy::Compact,
+            compact_threshold: 75,
+            prompt_rev: 0,
+            adopt_session: None,
         }
     }
 
@@ -508,7 +650,9 @@ mod tests {
                 "error": { "kind": "login_needed", "message": "log in" },
                 "route": "subscription", "pendingDeliveries": 2, "removed": false,
                 "isModerator": false, "hold": null, "cwd": "/repo",
-                "worktreePath": null, "branch": null, "joinedSeq": 0
+                "worktreePath": null, "branch": null, "joinedSeq": 0,
+                "contextPolicy": "compact", "compactThreshold": 75, "context": null,
+                "queued": null, "adopted": false
             })
         );
     }
@@ -549,8 +693,55 @@ mod tests {
                     "baseBranch": null,
                     "settings": serde_json::to_value(RoomSettings::default()).unwrap(),
                     "pauseReason": null, "quiet": false, "needsRouting": 3,
-                    "readSeq": 0, "closeProposal": null, "hasModerator": false })
+                    "readSeq": 0, "closeProposal": null, "hasModerator": false,
+                    "needsApproval": 0 })
         );
+    }
+
+    #[test]
+    fn room_summary_counts_the_active_agents_that_need_an_approval() {
+        let room = Room {
+            id: RoomId::from("r1"),
+            name: "n".into(),
+            brief: String::new(),
+            repo_path: None,
+            state: RoomState::Running,
+            next_seq: 1,
+            created_at: 5,
+            base_branch: None,
+            settings: RoomSettings::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
+        };
+        let mut waiting = member();
+        waiting.status = MemberStatus::new(MemberState::NeedsApproval);
+        let mut removed = waiting.clone();
+        removed.removed_at = Some(3);
+        let summary = RoomSummary::from_room(&room, &[member(), waiting, removed], 0);
+        assert_eq!(summary.needs_approval, 1);
+    }
+
+    #[test]
+    fn an_m2_new_agent_reads_as_edit_in_worktree() {
+        let agent: NewAgent = serde_json::from_value(json!({
+            "name": "a", "role": "r", "provider": "p", "model": null, "effort": null,
+            "prompt": ""
+        }))
+        .unwrap();
+        assert_eq!(agent.permission_preset, PermissionPreset::EditWorktree);
+        assert_eq!(agent.context_policy, None);
+        assert_eq!(agent.compact_threshold, None);
+        let member: NewMember = serde_json::from_value(json!({
+            "agent": serde_json::to_value(&agent).unwrap(),
+            "catchUp": { "kind": "none", "count": 0 }
+        }))
+        .unwrap();
+        assert_eq!(member.adopt, None);
     }
 
     #[test]

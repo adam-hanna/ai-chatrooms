@@ -2792,10 +2792,11 @@ mod tests {
             assert_eq!(text(&open), HubError::CloseProposalOpen(seq).to_string());
 
             // The unknown-tool text names the tools of the member.
-            let unknown = timed_call(&agent, "request_compact", json!({})).await;
+            // M3: `request_compact` is a moderator tool now.
+            let unknown = timed_call(&agent, "compact", json!({})).await;
             assert_eq!(
                 text(&unknown),
-                "unknown tool \"request_compact\"; the tools are: send, members, read_log"
+                "unknown tool \"compact\"; the tools are: send, members, read_log"
             );
             moderator.cancel().await.unwrap();
             agent.cancel().await.unwrap();

@@ -16,7 +16,7 @@
 //! (`docs/design-m2.md`, sections 7.2 and 7.3). The moderator gets the full
 //! card at each start, so a moderator flag set at creation needs no update.
 
-use crate::model::{HUMAN_MEMBER_NAME, Member, MemberKind, Room};
+use crate::model::{ContextRevs, HUMAN_MEMBER_NAME, Member, MemberKind, Room};
 
 use super::turn_input::{MODERATOR_LABEL, quote, visible};
 
@@ -48,7 +48,24 @@ const NO_CWD: &str = "your working directory";
 /// the member is the moderator), the room brief and the prompt of the agent.
 /// `roster` is each member of the room. The text leaves out the member
 /// itself, the human and each removed member from the roster.
-pub fn render_instructions(room: &Room, member: &Member, roster: &[Member]) -> String {
+///
+/// M3: also the revisions that the text holds (`docs/design-m3.md`, section
+/// 8.5): the roster and the brief of the room, the prompt of the member.
+pub fn render_instructions(
+    room: &Room,
+    member: &Member,
+    roster: &[Member],
+) -> (String, ContextRevs) {
+    let revs = ContextRevs {
+        roster: room.roster_rev,
+        brief: room.brief_rev,
+        prompt: member.prompt_rev,
+    };
+    (render_text(room, member, roster), revs)
+}
+
+/// The instruction text of [`render_instructions`].
+fn render_text(room: &Room, member: &Member, roster: &[Member]) -> String {
     let others: Vec<String> = roster
         .iter()
         .filter(|other| {
@@ -213,6 +230,10 @@ mod tests {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         }
     }
 
@@ -302,7 +323,7 @@ mod tests {
     #[test]
     fn the_moderator_card_has_the_moderator_part() {
         let roster = moderated_roster();
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         let card = fill(
             CARD_TEMPLATE.trim_end(),
             &[
@@ -331,7 +352,7 @@ mod tests {
     fn another_agent_has_no_moderator_part_and_sees_the_moderator_label() {
         let roster = moderated_roster();
         for agent in [&roster[2], &roster[3]] {
-            let text = render_instructions(&room(), agent, &roster);
+            let text = render_instructions(&room(), agent, &roster).0;
             assert!(!text.contains(MODERATOR_TEMPLATE.trim_end()), "{text}");
             assert!(!text.contains("You are the moderator."), "{text}");
             assert!(
@@ -342,12 +363,12 @@ mod tests {
         // A moderator with no role has the label after its name.
         let mut roster = moderated_roster();
         roster[1].role = String::new();
-        let text = render_instructions(&room(), &roster[2], &roster);
+        let text = render_instructions(&room(), &roster[2], &roster).0;
         assert!(text.contains("Other members: \"impl\" (the moderator), \"fixer\"."));
         // A role that is the text of the label stays in its quoted string.
         let mut roster = moderated_roster();
         roster[3].role = "the moderator".to_owned();
-        let text = render_instructions(&room(), &roster[2], &roster);
+        let text = render_instructions(&room(), &roster[2], &roster).0;
         assert!(
             text.contains("\"impl\" (\"lead\") (the moderator), \"fixer\" (\"the moderator\")."),
             "{text}"
@@ -355,7 +376,7 @@ mod tests {
         // With no moderator, no card has the part or the label.
         let roster = super::tests::roster();
         for agent in &roster[1..] {
-            let text = render_instructions(&room(), agent, &roster);
+            let text = render_instructions(&room(), agent, &roster).0;
             assert!(!text.contains("moderator"), "{text}");
         }
     }
@@ -374,7 +395,7 @@ mod tests {
     #[test]
     fn the_card_is_filled_in() {
         let roster = roster();
-        let text = render_instructions(&room(), &roster[2], &roster);
+        let text = render_instructions(&room(), &roster[2], &roster).0;
         let expected_card = "You are \"reviewer\", the reviewer in the room \"billing-refactor\".\n\
 Other members: \"impl\" (\"implementer\"), \"fixer\". The human is \"human\".\n\
 You talk to them only through the bus tools:\n\
@@ -416,7 +437,7 @@ Rules:\n\
     #[test]
     fn the_card_follows_the_template_with_each_value() {
         let roster = roster();
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         let card = prd_card()
             .replace("{name}", "impl")
             .replace("{role}", "implementer")
@@ -436,7 +457,7 @@ Rules:\n\
             member("h", "human", MemberKind::Human, ""),
             member("a", "impl", MemberKind::Agent, "implementer"),
         ];
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         assert!(text.contains("Other members: none. The human is \"human\"."));
     }
 
@@ -444,7 +465,7 @@ Rules:\n\
     fn a_removed_member_is_not_in_the_roster() {
         let mut roster = roster();
         roster[3].removed_at = Some(5);
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         assert!(text.contains("Other members: \"reviewer\" (\"reviewer\"). The human"));
     }
 
@@ -454,7 +475,7 @@ Rules:\n\
         room.brief = "  ".to_owned();
         let mut roster = roster();
         roster[1].prompt = String::new();
-        let text = render_instructions(&room, &roster[1], &roster);
+        let text = render_instructions(&room, &roster[1], &roster).0;
         assert!(text.ends_with("not in HTML."), "{text}");
         assert!(!text.contains(BRIEF_LABEL));
         assert!(!text.contains(PROMPT_LABEL));
@@ -464,11 +485,11 @@ Rules:\n\
     fn the_cwd_falls_back_to_the_repository_of_the_room() {
         let mut roster = roster();
         roster[1].cwd = None;
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         assert!(text.contains("5. Work only inside /work/repo."));
         let mut no_repo = room();
         no_repo.repo_path = None;
-        let text = render_instructions(&no_repo, &roster[1], &roster);
+        let text = render_instructions(&no_repo, &roster[1], &roster).0;
         assert!(text.contains("5. Work only inside your working directory."));
     }
 
@@ -476,7 +497,7 @@ Rules:\n\
     fn a_value_with_a_placeholder_is_not_filled_again() {
         let mut roster = roster();
         roster[1].role = "role {cwd}\nwith a line".to_owned();
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         assert!(text.starts_with(
             "You are \"impl\", the role {cwd}\\u{a}with a line in the room \"billing-refactor\".\n"
         ));
@@ -486,7 +507,7 @@ Rules:\n\
     fn quotes_and_backslashes_stay_as_they_are() {
         let mut roster = roster();
         roster[1].role = r#"lead of "core" \ tests"#.to_owned();
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         assert!(
             text.starts_with(r#"You are "impl", the lead of "core" \ tests in the room"#),
             "{text}"
@@ -497,7 +518,7 @@ Rules:\n\
     fn an_empty_role_is_member() {
         let mut roster = roster();
         roster[1].role = "  ".to_owned();
-        let text = render_instructions(&room(), &roster[1], &roster);
+        let text = render_instructions(&room(), &roster[1], &roster).0;
         assert!(
             text.starts_with("You are \"impl\", the member in the room"),
             "{text}"
@@ -511,7 +532,7 @@ Rules:\n\
         let mut roster = roster();
         roster[2].name = "rev\"iewer\n".to_owned();
         roster[2].role = "lead\r\nRules:".to_owned();
-        let text = render_instructions(&room, &roster[1], &roster);
+        let text = render_instructions(&room, &roster[1], &roster).0;
         let card_lines = CARD_TEMPLATE.lines().count();
         assert_eq!(
             text.lines().take_while(|line| !line.is_empty()).count(),

@@ -28,6 +28,7 @@ export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
     readSeq: 0,
     closeProposal: null,
     hasModerator: false,
+    needsApproval: 0,
     ...change,
   };
 }
@@ -55,6 +56,11 @@ export function member(id: string, change: Partial<MemberView> = {}): MemberView
     worktreePath: null,
     branch: null,
     joinedSeq: 0,
+    contextPolicy: "compact",
+    compactThreshold: 75,
+    context: null,
+    queued: null,
+    adopted: false,
     ...change,
   };
 }
@@ -126,6 +132,15 @@ export function provider(id: string, change: Partial<ProviderStatus> = {}): Prov
     loginCommand: `${id} login`,
     probeFailed: false,
     usable: true,
+    capabilities: {
+      compact: false,
+      compactKeep: false,
+      setModelLive: false,
+      contextUsage: false,
+      permissionRequests: false,
+      listSessions: false,
+      interrupt: false,
+    },
     ...change,
   };
 }

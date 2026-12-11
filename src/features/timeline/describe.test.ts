@@ -139,7 +139,7 @@ describe("messageMatches and eventMatches", () => {
       id: 1,
       roomId: "room-1",
       atSeq: 0,
-      kind: { type: "member_joined", member: A.id, catchUp: "none" },
+      kind: { type: "member_joined", member: A.id, catchUp: "none", adopted: false },
       createdAt: 1,
     };
     expect(eventMatches(joined, { member: null, kind: "events" })).toBe(true);

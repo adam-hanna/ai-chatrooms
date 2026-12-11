@@ -327,9 +327,11 @@ impl SupervisorStore {
     /// Startup: each open row -> closed. No process of an earlier core lives (design 4.5).
     pub async fn close_all_open_approvals(&self) -> StoreResult<Vec<Approval>>;
     // Sessions (store/supervisor.rs)
-    /// PRD 8.5 step 2: writes the note into the open session row of the member, before
-    /// that row ends. `NotFound` with no open row.
-    pub async fn save_handoff_note(&self, member: &MemberId, note: &str) -> StoreResult<()>;
+    /// PRD 8.5 step 2 (section 8.6): writes the note into the session row `id` and ends
+    /// that row, in one statement. A row that ended with a note keeps its first `ended_at`
+    /// (a repeat is harmless). `NotFound` with no such row, or for a row that ended with no
+    /// note. No other method writes a note: an open row never has one.
+    pub async fn end_session_with_note(&self, id: &SessionRowId, note: &str) -> StoreResult<()>;
     /// The first turn of the open session completed: `ready_at` (section 6.5).
     pub async fn mark_session_ready(&self, member: &MemberId) -> StoreResult<()>;
     /// What the actor needs at its start to choose the first step (section 6.5).
@@ -388,7 +390,7 @@ impl Store {
 - Query plans: `open_approvals` and `close_approvals` use `approvals_open`, `approval_rules` uses `approval_rules`, `session_owner` uses `sessions_by_vendor` and `one_adopter`. A test checks each plan, as design 3.3 does.
 - `add_member` gives `Conflict` when `one_adopter` refuses the row: the store is the last guard of the adopt check (9.2).
 - `RoomSummary.needsApproval` is the count of active agents whose `status_json` has the state `needs_approval`. `RoomSummary::from_room` counts it from the member rows. The hub emits `RoomChanged` from `set_member_status` when that count changes (wave 0 builds this in `hub/actor.rs`, as it emits the quiet flag).
-- Wave 0 writes `save_handoff_note`, `mark_session_ready` and `start_facts` for real: the M1 start path calls `start_facts` at once.
+- Wave 0 writes `end_session_with_note`, `mark_session_ready` and `start_facts` for real: the M1 start path calls `start_facts` at once.
 
 ## 5. Drivers
 
@@ -412,13 +414,14 @@ pub trait DriverFactory: Send + Sync {   // M1 methods, then:
     fn capabilities(&self) -> Capabilities;
 }
 pub enum DriverEvent { /* M1 values; changed: */
-    PermissionRequest {
-        id: PermissionId,
-        tool: String,
-        input: serde_json::Value,   // the exact input, for the tray
-        key: String,                // the match key of an "Always allow" rule (section 7.2)
-        note: Option<String>,       // a warning for the tray, in the words of the driver
-    },
+    PermissionRequest(Box<PermissionRequest>),   // in a box: see "Adjustments of the contracts issue (#270)"
+}
+pub struct PermissionRequest {
+    pub id: PermissionId,
+    pub tool: String,
+    pub input: serde_json::Value,   // the exact input, for the tray
+    pub key: String,                // the match key of an "Always allow" rule (section 7.2)
+    pub note: Option<String>,       // a warning for the tray, in the words of the driver
 }
 pub enum DriverError { /* M1 values */
     /// The change is valid, but this process cannot apply it. The supervisor resumes the
@@ -438,6 +441,8 @@ Rules of the contract (each one adds to design 2.2):
 - **`DenyAndStop`** denies the request and ends the turn as `Interrupted`. Only Stop turn uses it (10.2).
 - **The silence warning** (PRD 8.6) does not count a turn while one of its requests waits, on each driver.
 - **`interrupt`** stops the running turn. Its `TurnCompleted { Interrupted }` follows. With no running turn it returns `Ok` and sends nothing (PRD 6.1).
+- **`interrupt` and `answer_permission` return after the write to the CLI.** They never wait for an answer of the CLI: the result of the interrupt is the `TurnCompleted` event, and the result of an answer is the next events of the turn. The actor calls them next to a running turn and reads no driver event during the call, so it gives each call a short time limit (`SIDE_CALL_LIMIT`, 2 s); a later result is `Timeout`.
+- **`Timeout` does not mean "not sent".** The writer of a driver can still write the line after the actor dropped the call. So a repeat must be harmless: a second `interrupt` with no running turn returns `Ok` and sends nothing, and a second answer to an `id` that is closed or answered returns `Ok` and writes nothing. A failed `Interrupt` goes to `Machine::on_interrupt_failed` (10.2).
 - **`list_sessions(cwd)`** gives the sessions whose working directory is `cwd`, newest first, at most 50. It does not filter the sessions of the app: the supervisor does (section 9.1).
 - **`Capabilities`** of both drivers are the tested values of PRD 6.1, and `interrupt: true`. `steer` stays `false` in M3 (decision 1).
 
@@ -445,20 +450,23 @@ Rules of the contract (each one adds to design 2.2):
 
 | Need | Mechanism | Source |
 | --- | --- | --- |
-| Presets | Ask: `--permission-mode default`. Edit in worktree: `acceptEdits`. Full auto: `bypassPermissions`. Each preset also gets `--permission-prompt-tool stdio`, `--allowedTools mcp__room`, `--strict-mcp-config` | drivers.md "Permission presets"; the three flags together in `acceptEdits`: **not tested** (C5) |
+| Presets | Ask: `--permission-mode default`. Edit in worktree: `acceptEdits`. Full auto: `bypassPermissions`. Each preset also gets `--permission-prompt-tool stdio`, `--allowedTools mcp__room`, `--strict-mcp-config` | drivers.md "Permission presets"; C5 (#271): on `acceptEdits` with the three flags, the bus call and a `Write` in the worktree cause no request |
+| Edit in worktree and git | `git commit` in the worktree sends a `can_use_tool` request (`Bash`); after `allow` the commit exists. Each commit thus asks (decision 4 stands) | C3 (#271) |
 | Request | `control_request` with `subtype: "can_use_tool"`: `id` = `request_id`, `tool` = `tool_name`, `input` = `input`, `key` = `{"tool":tool_name,"input":<input with the parts below left out>}`, `note` = none | #7 |
 | Match key | Left out of the input for each tool: `description` (a text of the model). For `Bash` also `timeout`. Each other member stays (for example `command`, `file_path`, `content`, `run_in_background`) | #7 ("The request") |
 | Allow | `{"behavior":"allow","updatedInput":<the input of the request>}`. Never `updatedPermissions` | #7 |
 | Deny | `{"behavior":"deny","message":<reason, or "The human denied this action.">}`. With no `interrupt` member | #7 |
-| Deny and stop | `{"behavior":"deny","message":"The human stopped this turn.","interrupt":true}`: the turn ends with `aborted_tools` (`Interrupted`). Only for `DenyAndStop` | #7 ("The answer"); on a long-lived process **not tested** (C4) |
-| Close with no answer | At the `result` of the turn, at the exit, and at a `control_cancel_request` for the `request_id` | the cancel is not in the vendor documentation: **not tested** (C4) |
-| Two open requests | The driver keeps each open `request_id` | **not tested** (C4) |
+| Deny and stop | `{"behavior":"deny","message":"The human stopped this turn.","interrupt":true}`: the turn ends with a `result` with `subtype: "error_during_execution"`, `terminal_reason: "aborted_streaming"`, `is_error: true` and one `permission_denials` entry. The `terminal_reason` gives `Interrupted` (stopped, not failed). The long-lived process stays alive. Only for `DenyAndStop` | #7; C4 (#271) |
+| Close with no answer | At the `result` of the turn, at the exit, and at a `control_cancel_request` for the `request_id` | C4 (#271): an interrupt while a request waits gives at once a `control_cancel_request` with its `request_id` |
+| Two open requests | The driver keeps each open `request_id`; the tray holds several requests of one member. Two parallel tool calls gave two requests open at the same time, and both `allow` answers worked | C4 (#271) |
 | A request that is too large (#263) | The driver reads the start of a long line (#170). When it reads `"type":"control_request"`, a `request_id` and the subtype `can_use_tool`, it answers deny with the message `The app could not read this request because it is too large. Do the action in smaller steps.`, and sends `Error { kind: Other, recoverable: true }` with the same text. With no readable `request_id`, the M1 rule stays: no timer, and the silence warning (decision 7) | design 5.4 (a lost `control_request`) |
 | Compact | User message `/compact <keep>` while idle. Success only with `system/compact_boundary` or `compact_result: "success"` before the `result` | #6 |
-| Context | `context_tokens` from the last `assistant` event of each turn. `context_window` = `maxTokens` of `get_context_usage`. The driver sends that request once in each process, after the first `result`, and again after `set_model` and after a compaction. It keeps the value for the other turns. With the member `detail: "summary"` when the CLI accepts it | #6; the vendor page says that the full request makes token counting calls: `detail` on the raw request is **not tested** (C6) |
+| Context | The meter comes from the stream where it can: `context_tokens` = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of the last `assistant` event of each turn, with the `Usage` of the turn `result`. `context_window` = `maxTokens` of `get_context_usage`: the window that the CLI fills before it compacts (400000 for `haiku` with no setting), not `modelUsage.contextWindow` (the model window, 1000000), because the threshold of 8.2 must come before the compaction of the CLI. The request is costly: claude 2.1.341 ignores `detail: "summary"` and makes the counting calls of the full form. So the driver sends it at most one time after a turn, never in a loop: after the first `result` of each process, and after the first `result` after a `set_model`. It keeps the value for the other turns and after a compaction. Before the first value the window is `None` (the UI shows tokens with no percent). The setup lists of the reply (`memoryFiles`, `mcpTools`, `skills`, `slashCommands`, `agents`, `categories`, `messageBreakdown`, `gridRows`) are never logged; #274 adds them to "Never log" in `docs/drivers.md` | #6 (`maxTokens` 400000 after the first reply, 1000000 before it); C6 (#271). **Not tested:** `maxTokens` after a compaction and after `set_model` |
 | Model and effort | `set_model`, `apply_flag_settings` (`effortLevel`), then `get_settings` | #5 |
 | Preset change | Between Ask and Edit in worktree: `set_permission_mode`. To or from Full auto: `RestartNeeded` | #7 (bypass needs a launch flag) |
-| Interrupt | `{"subtype":"interrupt","cancel_queued":true}` | #5; while a request waits: **not tested** (C4) |
+| Interrupt | `{"subtype":"interrupt","cancel_queued":true}`. While a request waits: a `control_cancel_request` for that request, the reply `{"cancelled": [], "still_queued": []}`, and a `result` with `error_during_execution` / `aborted_streaming` (`Interrupted`), within 1 ms; the command does not run | #5; C4 (#271) |
+| Stream facts of M3 | Each turn of a long-lived process starts with a new `system/init` line: it is not a new session. The line `{"type":"system","subtype":"vcs_state_changed",…}` (after a commit) is ignored. An exit code 1 after a stop that the app asked (stdin closed) is not a crash | C3, C4 (#271) |
+| Tested version | 2.1.341 (the M2 live test and #271) joins 2.1.335 in `TESTED_VERSIONS`, with the fixtures of `tests/fixtures/claude-2.1.341/` | #271 |
 | Compaction summary | The synthetic `user` event of a compaction gives no `TextDelta` and no transcript row (PRD 12) | #6 |
 | List sessions | The scan of `projects/<directory name>/*.jsonl` of #3, for one working directory | #3 |
 | Describe a session | The scan of each `projects/*/<id>.jsonl`: the first file with that name and a `cwd` | #3; the CLI resumes across projects (vendor page) |
@@ -471,24 +479,27 @@ The driver never logs the first prompt of a session above debug level, and never
 | Need | Mechanism | Source |
 | --- | --- | --- |
 | Presets | `approvalPolicy` and `sandbox` on each `thread/start` and `thread/resume`; `approvalPolicy` and `sandboxPolicy` on each `turn/start` | #12 |
-| Ask | Decision 4: `approvalPolicy: "on-request"`, `sandbox: "read-only"`. The vendor documentation retires `untrusted`; the app-server schema still has it. **This changes the meaning of Ask on Codex**: an edit asks, a command that only reads runs with no request, and a command that writes is blocked by the sandbox with no request unless the model asks to run it with no sandbox. Claude Ask asks for such a command | vendor page; behaviour **not tested** (C1) |
-| Edit in worktree | `on-request`, `workspace-write`. `sandboxPolicy` on each `turn/start`: `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, `writableRoots: []`. Decision 4: no git folder is writable. `.git` and the gitdir of a worktree are read-only in the sandbox (vendor page), so `git commit` fails, the model can ask to run it with no sandbox, and the human answers in the tray | vendor page; git in a worktree: **not tested** (C2) |
+| Ask | Decision 4: `approvalPolicy: "on-request"`, `sandbox: "read-only"`. **This changes the meaning of Ask on Codex**: an edit asks, a command that only reads runs with no request, and a command that writes is blocked by the sandbox with no request unless the model asks to run it with no sandbox. Claude Ask asks for such a command. `untrusted` is still accepted by 0.158.0, and `granular` works only with snake-case members (`sandbox_approval`, `rules`, `mcp_elicitations`) and the `experimentalApi` capability; the design keeps `on-request` + `read-only` | vendor page; C1 (#271): each case as above (the "no request" cases with a model that obeyed a prompt with no escalation) |
+| Edit in worktree | `on-request`, `workspace-write`. `sandboxPolicy` on each `turn/start`: `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, `writableRoots: []`. Decision 4 stands: no git folder is writable, and each commit asks. In the sandbox `git commit` fails with no request (`index.lock`: operation not permitted, exit 128); with `sandbox_permissions: "require_escalated"` a request comes with a `reason`, and after Allow once the commit exists. A write from the sandbox to `<common dir>/config`, `<common dir>/hooks/`, `<common dir>/info/` and `<worktree gitdir>/HEAD` fails. A narrowed `writableRoots` option stays later work. The app does not use `command/exec`: with `writableRoots: []` it cannot write even in its `cwd` | C2 (#271). **Not tested:** whether a model asks for the escalation by itself after a failed commit |
 | Full auto | `never`, `danger-full-access` | #12, #194 |
 | Project trust | `config.projects."<cwd>".trust_level = "trusted"` on each preset and for each member, also an adopted session (decision 11) | #194 |
 | Requests | `item/commandExecution/requestApproval`: `tool` = `commandExecution`, `input` = `{command, cwd, reason}`, `key` = `{"tool":…, "command":…, "cwd":…}`, `note` = `After Allow, this command runs with no sandbox. It can change files outside the working directory.` `item/fileChange/requestApproval`: `tool` = `fileChange`, `input` = `{changes}` of the `item/started` with the same `itemId`, `key` = `{"tool":…, "changes":…}`, no note | #12 |
-| `id` | The JSON-RPC `id` of the request as text, with the thread. Two requests open at once on one thread: **not tested** (C7) | #12 |
-| Allow | `{"decision":"accept"}`. Never `acceptWithExecpolicyAmendment` (it can write the configuration of the user) | #12 |
+| `id` | The JSON-RPC `id` of the request as text, with the thread. The driver keeps each open request. Two requests open at once on one thread: **not tested** (C7 did not answer it: HTTP 429; #275 runs the group `c7` again) | #12 |
+| Decisions | A request lists `availableDecisions`: `accept`, `acceptWithExecpolicyAmendment`, `cancel` for a command. `decline` is not in that list and still works. The driver does not filter its answer by the list. The app never sends and never offers `acceptWithExecpolicyAmendment` | C1 (#271) |
+| Allow | `{"decision":"accept"}`. Never `acceptWithExecpolicyAmendment` (it can write the configuration of the user) | #12; C1, C2 (#271) |
 | Deny | `{"decision":"decline"}`, then, when a reason is set, `turn/steer` with `expectedTurnId` and the text `The human denied the last request. Reason: <reason>`. An interrupt drops a reason steer that the driver did not send yet (AGENTS.md: a stop cancels each steered message that has not started) | #12 (one test) |
-| Deny and stop | `{"decision":"cancel"}` (the schema: the turn is also interrupted) | **not tested** (C7) |
-| Close with no answer | `serverRequest/resolved` for an `id` with no answer, `turn/completed`, the exit | **not tested** (C7) |
+| Deny and stop | `{"decision":"cancel"}`: `serverRequest/resolved` comes, the item completes with `status: "declined"`, and the turn ends with `status: "interrupted"` (`Interrupted`). The command does not run | C7 (#271), turn 2 |
+| Close with no answer | `serverRequest/resolved` for an `id` with no answer, `turn/completed`, the exit | `turn/completed` and the exit: #12. `serverRequest/resolved` with no answer (after `turn/interrupt`): **not tested** (C7) |
 | Silence warning | No warning while a request of the turn waits (5.1) | PRD 8.6 |
 | Compact | `thread/compact/start {threadId}`. Success at `item/completed` of the `contextCompaction` item and the end of that turn. No keep text | #11 |
 | Context | `thread/tokenUsage/updated`, but not inside a compaction | #11 |
 | Model and effort | The driver keeps them and sends `model` and `effort` on the next `turn/start` | #10 |
 | Preset change | The driver keeps it and sends it on the next `turn/start` | #12 |
-| Interrupt | `turn/interrupt {threadId, turnId}` after `turn/started` | #10 |
-| List sessions | `thread/list {cwd, sourceKinds: ["cli","vscode","exec","appServer"], sortKey: "updated_at", limit: 50}` | #8 |
-| Describe a session | `thread/read {threadId}`: `cwd`, `preview`, `updatedAt` | vendor page; **not tested** (C9) |
+| Interrupt | `turn/interrupt {threadId, turnId}` after `turn/started`. While a request waits, the effect is **not tested** (C7). Fallback: when an open request of the turn gets no `serverRequest/resolved` within 5 s after `turn/interrupt`, the driver answers each open request with `cancel` (the deny and stop of Codex, which ends the turn `interrupted`). A repeat is harmless (5.1) | #10; C7 |
+| Errors | `error` with `codexErrorInfo.responseTooManyFailedAttempts.httpStatusCode: 429` and `willRetry: false`, then `turn/completed` `failed`, came with the rate limits of the account at 0 % used. The M2 rule stays the one rule: HTTP 429 in `codexErrorInfo` gives `ErrorKind::RateLimited` (`drivers/codex/parser.rs`, `error_kind`; design-m2 6.5), so the member waits in a `RateLimited` hold. The texts say that the provider reported a rate limit; no text says that the subscription limit is reached | C7 (#271), turn 1 |
+| Stream facts of M3 | Codex writes one `ERROR` line to stderr for each declined or cancelled action (`patch rejected by user`, `TurnAborted`). These are not failures | #271 |
+| List sessions | `thread/list {cwd, sourceKinds: ["cli","vscode","exec","appServer"], sortKey: "updated_at", limit: 50}`. The threads of the app-server have `source: "vscode"`, so the list holds the threads of the app too; the filter of 9.1 removes them by ID | #8; C9 (#271) |
+| Describe a session | `thread/read {threadId, includeTurns: false}`: `cwd`, `preview`, `updatedAt`, `status`. It starts no turn | C9 (#271) |
 | Adopt | `thread/resume` with the full thread `config` (design 2.2, #205) | a thread of the TUI: **not tested** (live test) |
 
 ## 6. Supervisor
@@ -541,13 +552,15 @@ The wave 0 contracts issue moves `machine.rs` to `machine/mod.rs` and `actor.rs`
 
 | Hook | File | Called by | Stub |
 | --- | --- | --- | --- |
-| `Machine::on_permission(event)`, `on_answer`, `on_approval_opened`, `on_rules`, `close_approvals(out)` | `machine/approval.rs` | `on_driver_event`, `Input::Answer`, `Input::ApprovalOpened`, the end of a turn, `Stop`, `Exited` | Log, answer `Deny` with no reason |
-| `Machine::on_context(request, trigger)`, `on_compacted(event)`, `on_usage(event)`, `due_context_step(out) -> bool`, `on_compact_result`, `on_handoff_turn_end` | `machine/context.rs` | `Input::Context`, the driver events, the step to `idle` and the `held` rule of 8.2 | M2 behaviour (usage to the transcript, compaction logged) |
-| `Machine::on_start_fresh`, `on_edited`, `due_apply_step(out) -> bool`, `on_applied` | `machine/session.rs` | `Input::StartFresh`, `Input::Edited`, the step to `idle` | `NotImplemented` error to the reply |
-| `Machine::on_stop_turn` | `machine/control.rs` | `Input::StopTurn` | `NotImplemented` |
-| `actor::approval::{open, answer, close, close_stale}` | `actor/approval.rs` | the effects of 7.x; `close_stale` by the manager at startup | `NotImplemented`; `close_stale` does nothing |
-| `actor::context::{compact, measure, room_event, reset_seen, save_handoff, handoff_first_turn}` | `actor/context.rs` | the effects of 8.x; the first turn `Handoff` | `NotImplemented` |
+| `Machine::on_permission(event)`, `on_answer`, `on_approval_opened`, `on_rules`, `close_approvals(out)`, `on_approval_effect_failed`; `permission_turn()` | `machine/approval.rs` | `on_driver_event`, `Input::Answer`, `Input::ApprovalOpened`, the end of a turn, `Stop`, `Exited`, a failed approval effect or `PermissionLog` | Log, the two `PermissionLog` rows (`by: app`), answer `Deny` with no reason |
+| `Machine::on_context(request, trigger)`, `on_compacted(event)`, `on_usage(event)`, `due_context_step(out) -> bool`, `on_compact_result`, `on_compact_result_in_error`, `on_handoff_turn_end`, `on_handoff_turn_aborted`, `on_handoff_done`, `on_handoff_end_failed`, `on_input_turn_end`, `keep_text`, `on_context_effect_failed` | `machine/context.rs` | `Input::Context`, the driver events, the step to `idle` and the `held` rule of 8.2, `CompactDone` (also in `error`), the end or the abort of the handoff turn, the success (before the new session starts) or the failure of `EndSessionWithNote` | M2 behaviour (usage to the transcript, compaction logged) |
+| `Machine::on_start_fresh`, `on_edited`, `due_apply_step(out) -> bool`, `on_applied`, `on_applied_in_error` | `machine/session.rs` | `Input::StartFresh`, `Input::Edited`, the step to `idle`, `Applied` (also in `error`) | `NotImplemented` error to the reply |
+| `Machine::on_stop_turn`, `on_interrupt_failed` | `machine/control.rs` | `Input::StopTurn`; a failed `Interrupt` (`TurnRunning`, `Timeout`, `NoSession`, `Exited`), with no backoff | `NotImplemented`; a log |
+| `actor::approval::{open, answer, close, close_stale, transcript}` | `actor/approval.rs` | the effects of 7.x, `PermissionLog`; `close_stale` by the manager at startup | `NotImplemented`; `close_stale` and `transcript` do nothing |
+| `actor::context::{compact, measure, reset_seen, handoff_first_turn}` | `actor/context.rs` | the effects of 8.x; the first turn `Handoff` | `NotImplemented` |
 | `actor::session::{apply, adopt_first_turn, start_fresh_first_turn}` | `actor/session.rs` | `Effect::Apply`; the first turns `Adopted` and `StartFresh` | `NotImplemented` |
+
+Each hook file keeps its state in its own struct: `ApprovalPart`, `ContextPart`, `SessionPart` and `ControlPart` in `Machine`, and `ApprovalHooks`, `ContextHooks` and `SessionHooks` in `Actor`. Wave 0 builds `Effect::RoomEvent` (the hub call `MemberEvent`) and `Effect::EndSessionWithNote` in `actor/mod.rs`, so that #279 and #280 both use them with no edit of a file of the other. A failed `RoomEvent` is logged and not sent again: no state depends on it, and the hub can refuse it for good.
 
 At the step to `idle` the machine calls, in this order: `due_apply_step` (a pending Edit, 10.1), then `due_context_step` (a queued compaction or restart, 8.2), then the M1 claim. Each `due_*` returns `true` when it started a step: the claim then waits for the end of that step.
 
@@ -566,6 +579,7 @@ pub enum Input {   // M1, M2 values, then:
     StartFresh,
     Edited(AgentSettings),
     Applied(DriverResult<()>),                // the result of set_model or set_permission_preset
+    HandoffEnded(StoreResult<()>),            // the result of EndSessionWithNote (8.6)
 }
 pub enum Effect {  // M1, M2 values; changed:
     PromptFirstTurn(InputId, FirstTurnKind),  // the actor renders the text of the kind (11.5)
@@ -582,11 +596,14 @@ pub enum Effect {  // M1, M2 values; changed:
     Compact(Option<String>),                  // the keep text for the driver
     RoomEvent(RoomEventKind),                 // through the hub (11.2)
     MeasureCompaction(u64),
-    ResetSeen(ContextRevs),                   // the revisions of the card of this process
+    ResetSeen,                                // the actor sends the revisions of the card of this process
     PromptHandoff(InputId),                   // the handoff request turn (8.6)
-    SaveHandoff(String),                      // the note into the open session row, before it ends
+    EndSessionWithNote { vendor: SessionId, note: String },  // one store write: the note and the end of the
+                                              // row of `vendor`; the result is `HandoffEnded` (8.6)
+    PermissionLog { turn: TurnId, log: PermissionLog },  // one `permission` row of the transcript (7.5)
     Apply { model: Option<Option<String>>, effort: Option<Option<Effort>>,
             preset: Option<PermissionPreset> },   // only the parts that changed
+    Reply(Result<(), SupervisorError>),       // the answer to the command of this step (#270)
 }
 ```
 
@@ -594,7 +611,7 @@ M3 adds no effect that starts or resumes a driver. Each restart is a sequence of
 
 | Step | Effects, in order | First turn |
 | --- | --- | --- |
-| Restart with handoff (8.6) | `SaveHandoff(note)`, `EndSession`, `DropDriver`, `Start` | `Handoff` |
+| Restart with handoff (8.6) | `EndSessionWithNote { vendor, note }` alone; at `HandoffEnded(Ok)`: `DropDriver`, `Start`. At `HandoffEnded(Err)` nothing ends and nothing starts | `Handoff` |
 | Start fresh (9.4) | `EndSession`, `DropDriver`, `Start` | `StartFresh` |
 | Reload (10.1) | `DropDriver`, `Resume(open session)` | none (an M1 resume) |
 | Adopt (9.3) | `Resume(adopt vendor ID)`; at `Resumed(Ok)`: `OpenSession { origin: Adopted }` | `Adopted` |
@@ -603,7 +620,7 @@ M3 adds no effect that starts or resumes a driver. Each restart is a sequence of
 
 ### 6.5 Start facts and first turns
 
-The actor reads `Store::start_facts` at its start and gives it to `Machine::new(.., facts)`. At `Begin` the machine chooses:
+The actor reads `Store::start_facts` at its start and gives it to `Machine::with_setup(MachineSetup { facts, settings, capabilities, rules }, ids)`. `Machine::new(open_session, ids)` stays for the M1 and M2 tests. At `Begin` the machine chooses:
 
 | Facts | First steps | First turn |
 | --- | --- | --- |
@@ -616,7 +633,7 @@ The actor reads `Store::start_facts` at its start and gives it to `Machine::new(
 
 - A session that the machine starts in the same actor with a pending kind (`Handoff`, `StartFresh`) keeps that kind for its `PromptFirstTurn`. A crash before the new row opens loses only the kind `StartFresh`: the next start is `Plain`, which also has the catch-up of `members.catch_up`.
 - The new session row of `Start` opens at the first `TurnStarted` (M1). The origin is `restarted` for `Handoff` and `StartFresh`, else `started`.
-- At the completion of a first turn the machine sends `MarkReady`.
+- At the completion of a first turn of the kind `Adopted`, `Handoff` or `StartFresh` with the stop reason `Completed` the machine sends `MarkReady`. A failed or interrupted first turn sends none: the agent possibly did not read the first turn, so the next start runs it again. A `MarkReady` that finds no open row (its `OpenSession` failed and waits for the retry) marks the row when that `OpenSession` succeeds. A `Plain` first turn sends none, because a row with the origin `started` needs no ready mark. Thus the M1 and M2 effect sequences do not change.
 - `PromptFirstTurn(id, kind)`: the actor renders `Plain` as in M2, and calls the hook of the kind (`actor::context::handoff_first_turn`, `actor::session::adopt_first_turn`, `actor::session::start_fresh_first_turn`) for the others.
 
 ## 7. Permission presets and approvals (PRD 6.4, F6, 11.7)
@@ -672,6 +689,8 @@ PRD 10 has no `closed`: section 16, item 3.
 
 Each request and each answer is one `turn_events` row of kind `permission`, in the turn of the request: `{"approval": id | null, "tool": …, "decision": "allowed" | "denied" | "closed" | "open", "by": "human" | "rule" | "app"}`. The input stays in the `approvals` row. The drawer joins them.
 
+The machine gives each row as `Effect::PermissionLog { turn, log: PermissionLog }` (`model::PermissionLog { approval, tool, decision: ApprovalState, by: PermissionBy }`), also for an answer by a rule or by the app, which has no `approvals` row. `machine::approval::permission_turn()` gives the turn of a request. The actor writes the row in `actor::approval::transcript`; a failure goes to `on_approval_effect_failed`.
+
 ## 8. Context (PRD F5, 8.4, 8.5, 11.4)
 
 ### 8.1 The meter
@@ -714,7 +733,7 @@ A `Compacted { cause: Provider }` can come in each state (#6, #11). The machine 
 The card itself survives each compaction in the instruction channel, so M3 does not send it again (PRD 8.4, tested on both CLIs). But the card of a process holds the roster, the brief and the prompt of the moment of its start (design-m2 7.1). After a compaction the summary can lose the update blocks that came later in turn inputs. Thus:
 
 - The actor keeps `card_revs: ContextRevs`, the revisions of the room and of the member when it rendered the instructions of the current process (`card.rs` returns them with the text).
-- At each compaction, of each cause, the machine sends `ResetSeen(card_revs)`. The hub sets `seen` to the smaller value of each part (`reset_seen`). The next delivery turn of the agent then carries the `[members]` line, the brief block and the `[you]` block again when the card is older than the room (design-m2 7.2, section 11.5). A repeat, never a loss.
+- At each compaction, of each cause, the machine sends `ResetSeen`, and the actor gives the hub the revisions of the card of its process (`card_revs`). The hub sets `seen` to the smaller value of each part (`reset_seen`). The next delivery turn of the agent then carries the `[members]` line, the brief block and the `[you]` block again when the card is older than the room (design-m2 7.2, section 11.5). A repeat, never a loss.
 - **A compaction inside a turn** (the normal case of a provider compaction on Claude, and possible on Codex). The `FinishInputs` of that turn must not raise `seen` back for a part that the turn did not carry. Thus `input_revs` keeps only the parts that the batch carried (`PartialRevs { roster, brief, prompt: Option<u32> }`; design-m2 7.1 kept the revisions of the room for each part), and `finish_revs` raises only those parts. A part that the turn carried came in a user message after or during the compaction, and both CLIs keep that message (#6, #11).
 - A reset starts no turn.
 
@@ -724,8 +743,8 @@ For an adopted session the card is in the instruction channel from the first com
 
 1. State `compacting`. `Effect::PromptHandoff(input)`: a turn with the trigger `handoff` and the text of `templates/handoff_request.txt`.
 2. The machine joins the `TextDelta` text of that turn (at most 32 KB; more text is cut). The handoff turn has no deliveries, takes no turn slot and adds nothing to the turn budget.
-3. `TurnCompleted { Completed }` with a text that has a visible character: the effects `SaveHandoff(note)`, `EndSession`, `DropDriver`, `Start` (section 6.4), in this order. The note is in the store before the old session ends (PRD 8.5 step 2), so a crash at any later point keeps it: the start facts give it to the next start (6.5). The first turn of the new session is `templates/handoff_first_turn.txt` with the note and `since_seq` = `Store::last_done_seq` (section 11.5). At its first `TurnStarted` the session row opens with `origin = restarted`; at the end of that turn it is ready. `RoomEvent(Restarted { Handoff, trigger })`.
-4. Any other end (failed, interrupted, empty text, exit): `RoomEvent(RestartFailed)`, `idle` on the old session. No session ends.
+3. `TurnCompleted { Completed }` with a text that has a visible character: the effect `EndSessionWithNote { vendor, note }` (section 6.4), alone. The actor writes the note into the row of the old session and ends that row in one store statement (`end_session_with_note`), and gives `HandoffEnded(result)`. At `Ok` the machine calls the hook `on_handoff_done` of `context.rs` (it sends `RoomEvent(Restarted { Handoff, trigger })` and clears its step), then sends `DropDriver`, `Start` (in `error`: it keeps the kind `Handoff` for `Retry`). At `Err` the old session stays open with no note, no new session starts, and step 4 applies. The crash points: before the write, the old session resumes at the next start (M1); after the write, the start facts give the note to the next start (6.5, no open row and a note); after the new row opened, the row is `restarted` and not ready, and its first turn runs again with the note. The note is only in a row that ended in a handoff, so a later Start fresh or a later end of a row never finds an old note. The first turn of the new session is `templates/handoff_first_turn.txt` with the note and `since_seq` = `Store::last_done_seq` (section 11.5). At its first `TurnStarted` the session row opens with `origin = restarted`; at the end of that turn it is ready.
+4. Any other end (failed, interrupted, empty text, exit, or a failed `EndSessionWithNote`): `RoomEvent(RestartFailed)`, `idle` on the old session. No session ends. `mod.rs` calls `on_handoff_turn_aborted` when an exit, a stop or a shutdown ends the handoff turn, and `on_handoff_end_failed` when the write failed.
 
 The new session gets the full launch settings and a new card, so the hub learns no new `seen`: the next update can come one time more (design-m2 7.1).
 
@@ -786,6 +805,8 @@ For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFr
 | `running` | `StopTurn` | `running` (stop asked) | `Interrupt` |
 | `needs_approval` | `StopTurn` | `needs_approval` (stop asked) | For each open request: `AnswerPermission(DenyAndStop, record: denied, reason "stopped by the human")`. Then `Interrupt` (with no turn left it returns `Ok` and sends nothing) |
 | stop asked | `TurnCompleted { Interrupted }` (or another stop reason) | `idle` | `EndTurn`, `FinishInputs(Done)`, `CloseApprovals(None)` for a request that is still open |
+| stop asked | `StopTurn` again | stop asked | `Interrupt` again (a repeat is harmless, 5.1) |
+| stop asked | `EffectFailed(Interrupt)` (`on_interrupt_failed`) | stop asked | None. The reply of the `StopTurn` was already `Ok`; the human can click Stop turn again. `TurnRunning` means that the `prompt` call still holds the driver: the turn did not start yet |
 | other | `StopTurn` | as before | the reply gets `NotRunning` |
 
 - **Why the deny first (decision 13).** An interrupt while the CLI waits for the answer is not tested (C4, C7). If the CLI does not take it, the turn never ends, and the tray has no row left to answer. The deny-and-stop answer of each CLI (Claude `interrupt: true`, Codex `cancel`) ends the wait and the turn in one step. The interrupt after the answers covers a CLI that ignores the stop member of the answer. A row that the store could not record keeps its request open, and the human can answer it again.
@@ -1037,6 +1058,8 @@ About 18 to 22 real turns and 2 compaction steps in the app, plus the 4 turns of
 
 ### 14.3 Live checks (wave 0, issue 0.2)
 
+The results are in `docs/drivers.md`, section "M3 live checks (#271)", and sections 5.2 and 5.3 use them. Two parts of C7 are open (the turn got HTTP 429): two requests at once on one thread, and `turn/interrupt` while a request waits. #275 adds a group filter to `live_m3_checks` and the orchestrator runs the group `c7` again (2 real turns).
+
 Each check runs with the spike harness (`spikes/`), in throwaway git directories, on the subscription login, only when the owner approves. Each result goes into `docs/drivers.md`.
 
 | # | Check | Why | Turns |
@@ -1072,6 +1095,43 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 | design-m2 7.1 seen revisions | A third part `prompt`, and the reset at each compaction (8.5) |
 | design-m2 11.3 "`room://event` adds the event with no duplicate" | An event with a known `id` replaces it |
 | design-m2 10, agent form | The preset is a select; the context policy is in the form |
+
+**Adjustments of the contracts issue (#270).** The wave 0 issue found these gaps and closed them in the code and in this document:
+
+- **State of the hooks.** Each hook file of `machine/` keeps its state in a part struct (`ApprovalPart`, `ContextPart`, `SessionPart`, `ControlPart`), with `new(&MachineSetup)`. The parts are fields of `Machine`. The issue of a hook file adds its fields to its part only, and edits no line of `machine/mod.rs`.
+- **The constructor.** `Machine::with_setup(MachineSetup, ids)` takes the start facts, the agent settings, the capabilities and the rules. `Machine::new(open_session, ids)` stays and calls it, so the M1 and M2 tests do not change.
+- **Replies.** A command with a reply gets `Effect::Reply(Result<(), SupervisorError>)` from its step. The actor keeps the replies of the commands in a queue and sends each one at the end of its step; a step with no `Reply` answers `Ok(())`. A stopped member, or a command before `Begin`, answers `NotRunning`. New `SupervisorError` values: `NotRunning`, `NotAnswerable`, `Unsupported(&'static str)` (kind `invalid`).
+- **More hooks.** `on_input_turn_end` (the end of a delivery turn, for 8.3), `keep_text` (the `[keep]` text of the next turn, 11.5), `on_handoff_turn_end(turn, stop, text)`, `on_approval_effect_failed` and `on_context_effect_failed`. The calls `Call::Compact`, `Call::Apply` and `Call::EndHandoff` keep the one-call rule of the M1 call state.
+- **The handoff text.** The machine joins the `TextDelta` of the handoff request turn, at most `MAX_HANDOFF_NOTE_BYTES` (32 KB), cut at a char boundary. The input of this turn never gets `FinishInputs`.
+- **`ResetSeen`** has no payload: the actor keeps the revisions of its card (`card_revs`, from `render_instructions`, which now returns them with the text).
+- **Interrupt and the answer to a request** go to the driver while a turn runs. The actor calls them with `side_call`: it takes the driver with `try_lock`, else the result is `TurnRunning`.
+- **Start facts.** An open row with the origin `restarted` that is not ready and has no note gives `StartFresh` again. A failed resume with `UnknownSession` (not of an adoption) starts a new session with the first turn kind of the old row. An open row never has a note: only `end_session_with_note` writes one, into a row as it ends.
+- **The manager.** A full inbox of a member gives a forward task, so that the manager never waits. `AnswerApproval` reads the approval row in a task to find the member, then sends `Answer` to its actor. `close_stale` runs before the scan of the rooms.
+- **`DriverEvent::PermissionRequest`** has its fields in a box (`PermissionRequest(Box<PermissionRequest>)`). The two new fields made each `DriverEvent` 48 bytes larger, and the memory bound of one Claude line (`tests/claude_line_memory.rs`, "minimal tool results") failed. With the box the size of `DriverEvent` does not change. The Codex queue counts the box in the memory of the event.
+- **`request_compact`** is in the tool list of the moderator and calls the hub (`HubHandle::request_compact`); the result is `{"member", "action"}`. Until #276 the hub answers `NotImplemented`. The bus tests that list the moderator tools have the seventh tool.
+- **New API.** `ProviderService::capabilities(&ProviderId)`, `Member::agent_settings()`, `impl Default for AgentSettings` (Edit in worktree, Compact, 75), `render_first_turn_plain` (the M2 first turn), `hub::members::{agent_fields, adoption_of}`.
+- **Provisional values.** `agent_fields` keeps Full auto until #276 (section 7.1); the UI sends `full_auto` until #283. An add with `adopt` returns `NotImplemented` until #276. The texts of the first turns `Adopted`, `Handoff` and `StartFresh` are placeholders until #277.
+- **Source check.** `tests/m1_scenario.rs` has one list of M3 stub files for each issue (`STUBS_273`, `STUBS_276`, `STUBS_278`, `STUBS_279`, `STUBS_280`). An issue makes only its own list empty.
+- **Tests.** The migration test that writes M2 rows is in `store/hub.rs`, because only that file writes the hub tables (`tests/architecture.rs`). The machine tests of 6.4, 6.5 and 9.3 are in `machine/start_tests.rs`.
+- **Review round 1 of PR #289:**
+  - P1-1: `SaveHandoff` + `EndSession` were two writes. A failed note did not stop the end, a retry could write the note into the new row, and a crash between them lost the restart. Now one effect `EndSessionWithNote { vendor, note }` and one store statement `end_session_with_note(row id, note)`; the result input `HandoffEnded` starts the new session only at `Ok` (sections 4.2, 6.4, 8.6).
+  - P1-2: the `permission` rows of 7.5 have a path: `Effect::PermissionLog { turn, log }`, `model::{PermissionLog, PermissionBy}`, `Machine::permission_turn`, `actor::approval::transcript`.
+  - P2-2: `RoomEvent` is built in `actor/mod.rs` (the hub call `MemberEvent`), so #280 does not need a file of #279. A failed room event is logged and not sent again.
+  - P2-3: the actor hook files have state structs (`ApprovalHooks`, `ContextHooks`, `SessionHooks`). New hooks: `on_handoff_turn_aborted` (an exit, a stop or a shutdown ends the handoff turn), `on_handoff_end_failed`, `on_compact_result_in_error`, `on_applied_in_error`.
+  - P2-4: `interrupt` and `answer_permission` return after the write (5.1). `side_call` has the limit `SIDE_CALL_LIMIT` (2 s), not the limit of `prompt`.
+  - P2-6: a `MarkReady` with no open row sets `ready_owed`; the next successful `OpenSession` marks the row.
+  - P3-1: `MarkReady` only after a first turn that ended `Completed` (6.5).
+  - P3-4: the manager keeps the order of the commands to one member: while a forward task runs, a later command waits in `forwarding`.
+- **Review round 2 of PR #289:**
+  - P2-A: the success of `EndSessionWithNote` calls the hook `on_handoff_done` of `context.rs` before the new session starts, also in `error` (sections 6.3, 8.6 step 3). #279 sends `RoomEvent(Restarted { Handoff, trigger })` there, not before the write.
+  - P2-B: a failed `Interrupt` gives `EffectFailed(Interrupt)` to `on_interrupt_failed` of `control.rs`, with no backoff (sections 5.1, 6.3, 10.2). A `Timeout` does not mean "not sent"; a repeat is harmless; a `StopTurn` in "stop asked" sends `Interrupt` again.
+  - P2-C: an actor test of `EndSessionWithNote` (another vendor ID, the right one, no open row).
+  - P3-A: `end_session_with_note` refuses a row that ended with no note (`NotFound`), so the store keeps the rule "a note only in a row that ended in a handoff" by itself.
+  - P3-B: the actor clears `ready_owed` when it starts `EndSession` or `EndSessionWithNote`, not at its success.
+  - P3-C: a manager test of the order of `forwarding`.
+  - P3-D: the doc comment of `restart_with_handoff` says that it can call `on_handoff_end_failed` in the same call stack.
+- **The live checks of #271** (`docs/drivers.md`, "M3 live checks (#271)") replace the "not tested" marks of 5.2 and 5.3 for C1 to C6, C8, C9 and turn 2 of C7. Changes from them: the Claude meter (5.2, "Context": the `maxTokens` window, the request at most one time after a turn, its reply lists never logged), the Codex `availableDecisions` and the error with HTTP 429 (5.3), the stream facts of both CLIs, and the C7 fallback after `turn/interrupt` (5.3). Two parts of C7 stay open (14.3).
+- **The UI.** The exhaustive switches of `memberText.ts` (`session_not_found`), `timeline/describe.ts` (the M3 room events, a placeholder text until #282) and `state/controller.ts` (`approval://changed`) have the new values. The wizard draft and Add agent send the new fields of `NewAgent` and `NewMember`.
 
 ## 16. PRD changes proposed
 

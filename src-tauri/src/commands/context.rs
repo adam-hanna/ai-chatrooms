@@ -1,0 +1,76 @@
+//! Commands about the context of an agent (`docs/design-m3.md`, sections 8
+//! and 13.1; PRD F5, 8.4, 8.5).
+//!
+//! Each command answers when the request is queued, not when it ran.
+//! `Unsupported` and `NotRunning` give `invalid`. No log line holds the keep
+//! text.
+
+use tauri::State;
+
+use super::support::{ready, supervisor_error};
+use crate::error::CommandError;
+use crate::model::{ContextRequest, ContextTrigger, MemberId};
+use crate::state::{Core, CoreState};
+
+/// Compact the context of an agent, with the "what to keep" text.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn compact_member(
+    core: State<'_, CoreState>,
+    member_id: MemberId,
+    keep: Option<String>,
+) -> Result<(), CommandError> {
+    compact_member_with(&*ready(&core, "compact_member").await?, member_id, keep).await
+}
+
+/// The body of [`compact_member`].
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn compact_member_with(
+    core: &Core,
+    member_id: MemberId,
+    keep: Option<String>,
+) -> Result<(), CommandError> {
+    const COMMAND: &str = "compact_member";
+    tracing::debug!(command = COMMAND, member = %member_id, "command");
+    core.supervisors()
+        .context(
+            member_id,
+            ContextRequest::Compact { keep },
+            ContextTrigger::Human,
+        )
+        .await
+        .map_err(|error| supervisor_error(COMMAND, error))
+}
+
+/// Restart an agent with a handoff note.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn restart_member(
+    core: State<'_, CoreState>,
+    member_id: MemberId,
+) -> Result<(), CommandError> {
+    restart_member_with(&*ready(&core, "restart_member").await?, member_id).await
+}
+
+/// The body of [`restart_member`].
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn restart_member_with(core: &Core, member_id: MemberId) -> Result<(), CommandError> {
+    const COMMAND: &str = "restart_member";
+    tracing::debug!(command = COMMAND, member = %member_id, "command");
+    core.supervisors()
+        .context(member_id, ContextRequest::Restart, ContextTrigger::Human)
+        .await
+        .map_err(|error| supervisor_error(COMMAND, error))
+}

@@ -163,6 +163,9 @@ fn agent(name: &str, provider: &str, prompt: &str, moderator: bool, worktree: bo
         prompt: prompt.to_owned(),
         is_moderator: moderator,
         worktree,
+        permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        context_policy: None,
+        compact_threshold: None,
     }
 }
 
@@ -1375,6 +1378,7 @@ async fn m2_1_two_rooms_with_real_agents() {
                 kind: CatchUpKind::LastMessages,
                 count: CATCH_UP_COUNT,
             },
+            adopt: None,
         },
     )
     .await
@@ -1408,6 +1412,7 @@ async fn m2_1_two_rooms_with_real_agents() {
             .contains(&RoomEventKind::MemberJoined {
                 member: late.clone(),
                 catch_up: CatchUpKind::LastMessages,
+                adopted: false,
             })
     );
     let task = post(&core, &room_a, &[LATE], LATE_TASK).await;

@@ -9,10 +9,13 @@ use super::rows::{
     self, decision_columns, delivery_columns, delivery_message_columns, member_columns,
     message_columns, room_columns, room_event_columns,
 };
-use super::{Store, StoreResult};
+use std::collections::HashSet;
+
+use super::supervisor::{TurnEventRow, TurnRow};
+use super::{Store, StoreError, StoreResult};
 use crate::model::{
-    Delivery, DeliveryState, Member, MemberId, Message, Room, RoomEvent, RoomId, RoutingDecision,
-    Seq, UnixMillis,
+    Delivery, DeliveryState, Member, MemberId, Message, ProviderId, Room, RoomEvent, RoomId,
+    RoutingDecision, Seq, SessionId, TurnId, UnixMillis,
 };
 
 /// A room with its members and the pending count of each member, as one
@@ -583,6 +586,60 @@ fn pending_count_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<(MemberI
     ))
 }
 
+/// The M3 reads of wave 0 (`docs/design-m3.md`, section 4.2). Each one
+/// returns [`StoreError::NotImplemented`] until issue #273 writes it.
+impl Store {
+    /// The member of each session row with this vendor ID, also an ended one
+    /// (D9), or of an active member whose `adopt_session` is this ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn session_owner(&self, vendor: &SessionId) -> StoreResult<Option<MemberId>> {
+        let _ = vendor;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The vendor IDs of each session row of the provider and each
+    /// `adopt_session` of an active member of the provider (the session list
+    /// filter, section 9.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn vendor_sessions(&self, provider: &ProviderId) -> StoreResult<HashSet<SessionId>> {
+        let _ = provider;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The highest `seq` of a `done` delivery of the member (the handoff
+    /// note, section 8.6).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn last_done_seq(&self, member: &MemberId) -> StoreResult<Option<Seq>> {
+        let _ = member;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The transcript drawer: the last `limit` turns before `before`, newest
+    /// last, each with its rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn transcript(
+        &self,
+        member: &MemberId,
+        before: Option<&TurnId>,
+        limit: u32,
+    ) -> StoreResult<Vec<(TurnRow, Vec<TurnEventRow>)>> {
+        let _ = (member, before, limit);
+        Err(StoreError::NotImplemented)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::hub::testing::{agent, draft, human, open, room, send};
@@ -811,6 +868,8 @@ mod tests {
             error: None,
             route: Some(Route::Subscription),
             hold: None,
+            context: None,
+            queued: None,
         };
         writer.set_member_status(&a.id, &status).await.unwrap();
         let supervisor = store.supervisor();
@@ -1539,6 +1598,7 @@ mod tests {
             RoomEventKind::MemberJoined {
                 member: member.clone(),
                 catch_up: CatchUpKind::LastMessages,
+                adopted: false,
             },
             RoomEventKind::MemberLeft {
                 member: member.clone(),

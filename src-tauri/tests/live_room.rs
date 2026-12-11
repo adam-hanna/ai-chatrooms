@@ -86,6 +86,9 @@ fn agent(name: &str, provider: &str, prompt: &str) -> NewAgent {
         prompt: prompt.to_owned(),
         is_moderator: false,
         worktree: false,
+        permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        context_policy: None,
+        compact_threshold: None,
     }
 }
 

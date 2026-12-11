@@ -22,6 +22,7 @@ const ROOM: RoomSummary = {
   readSeq: 0,
   closeProposal: null,
   hasModerator: false,
+  needsApproval: 0,
 };
 
 const MEMBER: MemberView = {
@@ -45,6 +46,11 @@ const MEMBER: MemberView = {
   worktreePath: null,
   branch: null,
   joinedSeq: 0,
+  contextPolicy: "compact",
+  compactThreshold: 75,
+  context: null,
+  queued: null,
+  adopted: false,
 };
 
 beforeEach(() => {
@@ -70,7 +76,7 @@ test("a wrapper gets the payload of its event only", async () => {
   stopMembers();
 });
 
-test("onCoreEvent gets each of the six events with its name, until unlisten", async () => {
+test("onCoreEvent gets each event with its name, until unlisten", async () => {
   const seen: CoreEvent[] = [];
   const unlisten = await onCoreEvent((event) => seen.push(event));
 
@@ -78,7 +84,7 @@ test("onCoreEvent gets each of the six events with its name, until unlisten", as
     await emit(name, { from: name });
   }
   expect(seen.map((event) => event.name)).toEqual(Object.values(EVENTS));
-  expect(seen[0]?.payload).toEqual({ from: EVENTS.coreReady });
+  expect(seen[0]?.payload).toEqual({ from: Object.values(EVENTS)[0] });
 
   unlisten();
   await emit(EVENTS.roomChanged, ROOM);
