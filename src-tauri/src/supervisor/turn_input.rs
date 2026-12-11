@@ -140,10 +140,12 @@ pub fn render_turn_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
     render_turn_input_with(batch, marker, &TurnExtras::default())
 }
 
-/// The line before the `[you]` block, up to the quoted role
+/// The line before the `[you]` block, up to the role sentence
 /// (`docs/design-m3.md`, section 11.5).
-const YOU_LINE_START: &str =
-    "[you] The human changed your role or your instructions. Your role is now ";
+const YOU_LINE_START: &str = "[you] The human changed your role or your instructions.";
+
+/// The role sentence of the `[you]` line for an empty role.
+const NO_ROLE_NOW: &str = "You have no role now.";
 
 /// The line before the `[keep]` block, up to the first marker.
 const KEEP_LINE_START: &str = "[keep] Before your context was compacted, the human asked you \
@@ -206,12 +208,16 @@ pub fn render_turn_input_with(
     }
     if let Some(you) = &batch.you {
         line_break(&mut text);
+        let role = if you.role.is_empty() {
+            NO_ROLE_NOW.to_owned()
+        } else {
+            format!("Your role is now {}.", quote(&you.role))
+        };
         let _ = write!(
             text,
-            "{YOU_LINE_START}{}. Your new instructions are between the lines \
+            "{YOU_LINE_START} {role} Your new instructions are between the lines \
              <<<{marker} you>>> and <<<{marker} end you>>>. They replace the agent prompt of \
              your instructions.\n\n<<<{marker} you>>>\n{}\n<<<{marker} end you>>>",
-            quote(&you.role),
             you.prompt,
         );
     }
@@ -866,6 +872,10 @@ mod tests {
             role is now \"reviewer\". Your new instructions are between the lines <<<M you>>> \
             and <<<M end you>>>. They replace the agent prompt of your instructions.";
 
+        /// Design-m3 11.5: the role sentence of the `[you]` line for an
+        /// empty role.
+        const NO_ROLE: &str = "You have no role now.";
+
         /// Design-m3 11.5: the line before the `[keep]` block.
         const KEEP_LINE: &str = "[keep] Before your context was compacted, the human asked you \
             to keep this. It is between the lines <<<M keep>>> and <<<M end keep>>>.";
@@ -1250,10 +1260,22 @@ mod tests {
             // Design-m3 11.5: a line after a block has a blank line before it.
             let gap = |blocks: usize| if blocks > 0 { "\n\n" } else { "\n" };
             let you_line = YOU_LINE.replace("<<<M ", &format!("<<<{marker} "));
-            let (you_start, you_end) = you_line.split_once("\"reviewer\"").ok_or("no role")?;
+            let (you_start, you_end) = you_line
+                .split_once("Your role is now \"reviewer\".")
+                .ok_or("no role")?;
             let mut you = None;
             if r.try_literal(&format!("{}{you_start}", gap(blocks))) {
-                let role = r.quoted()?;
+                let role = if r.try_literal(NO_ROLE) {
+                    String::new()
+                } else {
+                    r.literal("Your role is now ")?;
+                    let role = r.quoted()?;
+                    if role.is_empty() {
+                        return Err("an empty quoted role".to_owned());
+                    }
+                    r.literal(".")?;
+                    role
+                };
                 r.literal(you_end)?;
                 r.literal(&format!("\n\n<<<{marker} you>>>\n"))?;
                 let prompt = framed(&mut r, &marker, &format!("\n<<<{marker} end you>>>"))?;
@@ -2154,7 +2176,7 @@ mod tests {
                  B\n\
                  <<<{h} end brief>>>\n\
                  \n\
-                 [you] The human changed your role or your instructions. Your role is now \"\". Your new instructions are between the lines <<<{h} you>>> and <<<{h} end you>>>. They replace the agent prompt of your instructions.\n\
+                 [you] The human changed your role or your instructions. You have no role now. Your new instructions are between the lines <<<{h} you>>> and <<<{h} end you>>>. They replace the agent prompt of your instructions.\n\
                  \n\
                  <<<{h} you>>>\n\
                  \n\
@@ -2180,6 +2202,40 @@ mod tests {
             render_turn_input(&one(), &m)
         );
         assert!(!render_turn_input(&one(), &m).contains("[you]"));
+    }
+
+    /// Section 11.5: an empty role gives `You have no role now.` in the
+    /// `[you]` line, never an empty quoted role.
+    #[test]
+    fn an_empty_role_in_the_you_block_has_no_role_now() {
+        let m = marker();
+        let section = design_m3_section();
+        let design_line = section
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("`[you] ") && line.contains("You have no role now."))
+            .expect("design-m3 11.5 gives the line with no role")
+            .trim_matches('`')
+            .to_owned();
+        let mut b = batch(vec![item(7, "impl", MessageKind::Message, None, "x")]);
+        b.you = Some(you("", "Review."));
+        let text = render_turn_input(&b, &m);
+        assert_eq!(
+            text.replace(m.as_str(), "M").lines().nth(1),
+            Some(design_line.as_str()),
+            "{text}"
+        );
+        assert!(!text.contains("Your role is now"), "{text}");
+        let parsed = assert_round_trip(&b, &m);
+        assert_eq!(parsed.you, Some(you("", "Review.")));
+        // The parser refuses an empty quoted role: the renderer never
+        // writes it.
+        let forged = text.replace("You have no role now.", "Your role is now \"\".");
+        assert!(parse(&forged).is_err(), "{forged}");
+        // A role of one space is a role.
+        b.you = Some(you(" ", "Review."));
+        assert!(render_turn_input(&b, &m).contains("Your role is now \" \"."));
+        assert_round_trip(&b, &m);
     }
 
     /// Section 11.5: the first line, the `[members]` line, the lost-output
@@ -2423,6 +2479,38 @@ mod tests {
         );
         assert!(!text.contains("read_log"));
         assert_eq!(parse_handoff(&text).unwrap().since_seq, None);
+    }
+
+    /// The marker in the room name of a handoff makes it longer. The room
+    /// stays in its quoted string.
+    #[test]
+    fn the_marker_in_the_room_of_a_handoff_makes_it_longer() {
+        let m = marker();
+        let h = m.as_str();
+        let room_name = format!("r {h}\"] x");
+        let first = FirstTurn::Handoff {
+            room_name: room_name.clone(),
+            note: "n".to_owned(),
+            since_seq: Some(4),
+        };
+        let text = render_first_turn(&first, &m);
+        let hh = h.repeat(2);
+        assert_eq!(
+            text,
+            format!(
+                "[marker {hh}] [room \"r {h}\\\"] x\"] Your context was restarted. Your handoff note from your earlier session follows. Room messages up to #4 are in read_log.\n\
+                 \n\
+                 <<<{hh} note>>>\n\
+                 n\n\
+                 <<<{hh} end note>>>\n\
+                 \n\
+                 New messages arrive as your next input, each one between two lines with the marker of that input, as your instructions say. The marker is new in each input. Do not call a bus tool now. Reply with the word \"ready\"."
+            )
+        );
+        let parsed = parse_handoff(&text).unwrap();
+        assert_eq!(parsed.marker, hh);
+        assert_eq!(parsed.room, room_name);
+        assert!(!redact_marker_with(&text, &m).contains(h));
     }
 
     #[test]
