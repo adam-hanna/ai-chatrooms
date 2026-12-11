@@ -256,15 +256,18 @@ impl SupervisorStore {
     /// PRD 8.5 step 2 (`docs/design-m3.md`, section 8.6): writes the handoff
     /// note into the session row `id` and ends that row, in one statement.
     /// The note is thus in the store exactly when the old session has
-    /// ended. A row that ended keeps its first `ended_at`; the note is
-    /// written again, so a repeat is harmless.
+    /// ended. A row that ended with a note keeps its first `ended_at`; the
+    /// note is written again, so a repeat is harmless. A row that ended with
+    /// no note gets none: a note is only in a row that ended in a handoff.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] when the row does not exist.
+    /// Returns [`StoreError::NotFound`] when the row does not exist, or when
+    /// it ended with no note.
     pub async fn end_session_with_note(&self, id: &SessionRowId, note: &str) -> StoreResult<()> {
         let result = sqlx::query(
-            "UPDATE sessions SET handoff_note = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?",
+            "UPDATE sessions SET handoff_note = ?, ended_at = COALESCE(ended_at, ?) \
+             WHERE id = ? AND (ended_at IS NULL OR handoff_note IS NOT NULL)",
         )
         .bind(note)
         .bind(self.clock.now())
@@ -792,6 +795,13 @@ mod tests {
             .unwrap();
         let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
         assert_eq!(open.id, new);
+        // A row that ended with no note gets none (round 2, P3-A).
+        supervisor.end_session(&new).await.unwrap();
+        let error = supervisor
+            .end_session_with_note(&new, "late note")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
         let note: Option<String> =
             sqlx::query_scalar("SELECT handoff_note FROM sessions WHERE id = ?")
                 .bind(new.as_str())

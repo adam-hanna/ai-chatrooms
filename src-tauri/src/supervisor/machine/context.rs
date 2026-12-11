@@ -15,9 +15,10 @@
 //! - [`Machine::on_handoff_turn_end`] at the end of the handoff request turn,
 //!   with its joined text, and [`Machine::on_handoff_turn_aborted`] when an
 //!   exit, a stop or a shutdown ends that turn.
-//! - [`Machine::on_handoff_end_failed`] when `EndSessionWithNote` failed (the
-//!   old session stays open). At its success `mod.rs` starts the new
-//!   session.
+//! - [`Machine::on_handoff_done`] when `EndSessionWithNote` succeeded,
+//!   before `mod.rs` starts the new session (the room event `Restarted`),
+//!   and [`Machine::on_handoff_end_failed`] when it failed (the old session
+//!   stays open).
 //! - [`Machine::on_input_turn_end`] after the inputs of a delivery turn are
 //!   finished (the threshold, the keep text), and [`Machine::keep_text`] for
 //!   the `TurnExtras` of each `Prompt`.
@@ -128,6 +129,13 @@ impl Machine {
     pub(super) fn on_handoff_turn_aborted(&mut self, stop: StopReason, out: &mut Vec<Effect>) {
         let _ = stop;
         Self::log(out, "the handoff turn was aborted");
+    }
+
+    /// `EndSessionWithNote` succeeded (section 8.6, step 3): the old row
+    /// ended with the note. `mod.rs` starts the new session after this hook
+    /// (or, in `error`, keeps the kind `Handoff` for `Retry`).
+    pub(super) fn on_handoff_done(&mut self, out: &mut Vec<Effect>) {
+        Self::log(out, "the handoff note is written; the new session starts");
     }
 
     /// `EndSessionWithNote` failed: the old session row stays open with no

@@ -801,3 +801,43 @@ fn debug_of_the_new_values_holds_no_text() {
         assert!(!text.contains("secret"), "{text}");
     }
 }
+
+/// Review of PR #289, round 2, P2-A: the success of the handoff write
+/// reaches the hook of `context.rs` before the new session starts, also in
+/// `error`.
+#[test]
+fn the_success_of_the_handoff_write_reaches_its_hook_first() {
+    let done = Effect::Log("the handoff note is written; the new session starts".to_owned());
+    let mut m = idle_member();
+    m.restart_with_handoff("note".to_owned(), &mut Vec::new());
+    let effects = step(&mut m, Input::HandoffEnded(Ok(())));
+    let hook = effects.iter().position(|effect| *effect == done);
+    let start = effects.iter().position(|effect| *effect == Effect::Start);
+    assert!(hook.is_some() && hook < start, "{effects:?}");
+
+    let mut m = idle_member();
+    m.restart_with_handoff("note".to_owned(), &mut Vec::new());
+    step(
+        &mut m,
+        Input::Driver(DriverEvent::Error {
+            message: "log in".to_owned(),
+            kind: ErrorKind::LoginNeeded,
+            recoverable: false,
+        }),
+    );
+    let effects = step(&mut m, Input::HandoffEnded(Ok(())));
+    assert!(effects.contains(&done), "{effects:?}");
+    assert_eq!(m.start_kind(), FirstTurnKind::Handoff);
+}
+
+/// Review of PR #289, round 2, P2-B: a failed `Interrupt` reaches the hook
+/// of `control.rs`.
+#[test]
+fn a_failed_interrupt_reaches_its_hook() {
+    let mut m = idle_member();
+    let effects = step(&mut m, Input::EffectFailed(Effect::Interrupt));
+    assert!(
+        effects.contains(&Effect::Log("the interrupt failed".to_owned())),
+        "{effects:?}"
+    );
+}

@@ -1348,13 +1348,16 @@ impl Actor {
                     self.effect_failed(effect, &error);
                 }
             },
-            Effect::EndSession => match self.end_session().await {
-                Ok(()) => {
-                    self.ready_owed = false;
-                    self.effect_ok("EndSession");
+            Effect::EndSession => {
+                // The owed mark belongs to the row that ends here, also when
+                // the end fails and waits for its retry (review of PR #289,
+                // round 2, P3-B).
+                self.ready_owed = false;
+                match self.end_session().await {
+                    Ok(()) => self.effect_ok("EndSession"),
+                    Err(error) => self.effect_failed(Effect::EndSession, &error),
                 }
-                Err(error) => self.effect_failed(Effect::EndSession, &error),
-            },
+            }
             Effect::BeginTurn { turn, input } => self.begin_turn(turn, input).await,
             Effect::EndTurn { turn, stop } => self.end_turn(turn, stop).await,
             Effect::MarkCliTurn(turn) => match self.supervisor_store.mark_cli_turn(&turn).await {
@@ -1415,6 +1418,10 @@ impl Actor {
                         error = driver_error_name(&error),
                         "the interrupt of the turn failed"
                     );
+                    // `docs/design-m3.md`, section 10.2: the hook of
+                    // `control.rs` decides. No backoff: a `Timeout` does not
+                    // mean that the CLI did not get the interrupt.
+                    self.ready.push_back(Input::EffectFailed(Effect::Interrupt));
                 }
             }
             Effect::PermissionLog { turn, log } => approval::transcript(self, turn, log).await,
@@ -1423,10 +1430,8 @@ impl Actor {
             Effect::MeasureCompaction(after) => context::measure(self, after).await,
             Effect::ResetSeen => context::reset_seen(self).await,
             Effect::EndSessionWithNote { vendor, note } => {
+                self.ready_owed = false;
                 let result = self.end_session_with_note(&vendor, &note).await;
-                if result.is_ok() {
-                    self.ready_owed = false;
-                }
                 self.ready.push_back(Input::HandoffEnded(result));
             }
             Effect::PromptHandoff(input) => {
@@ -2562,7 +2567,7 @@ pub fn backoff_delay(failures: u32) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A bus with no server, for the actor of a unit test.
@@ -2577,14 +2582,17 @@ mod tests {
 
     /// An actor with a fake driver and no task, for the tests of one
     /// method. Keep the directory and the hub receiver alive.
-    async fn test_actor() -> (
-        tempfile::TempDir,
+    /// The context of an actor with a fake provider and no bus, for the
+    /// tests of `actor` and of the manager. Keep the directory and the hub
+    /// receiver alive.
+    pub(crate) async fn test_context(
+        dir: &tempfile::TempDir,
+    ) -> (
+        ActorContext,
         mpsc::Receiver<crate::hub::HubCommand>,
-        Actor,
+        Arc<crate::drivers::fake::FakeProvider>,
         crate::drivers::fake::FakeControl,
     ) {
-        use crate::drivers::DriverFactory;
-        let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("db")).await.unwrap();
         let (hub, hub_rx) = HubHandle::channel(8);
         let (provider, fake) = crate::drivers::fake::FakeProvider::new("fake");
@@ -2619,6 +2627,21 @@ mod tests {
             )),
             workspace_locks: WorkspaceLocks::default(),
         };
+        (ctx, hub_rx, provider, fake)
+    }
+
+    async fn test_actor() -> (
+        tempfile::TempDir,
+        mpsc::Receiver<crate::hub::HubCommand>,
+        Actor,
+        crate::drivers::fake::FakeControl,
+    ) {
+        use crate::drivers::DriverFactory;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, hub_rx, provider, fake) = test_context(&dir).await;
+        let store = ctx.store.clone();
+        let providers = Arc::clone(&ctx.providers);
+        let spawner = Arc::clone(&ctx.spawner);
         let room = Room {
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
@@ -2746,6 +2769,66 @@ mod tests {
             .await
             .unwrap();
         assert!(facts.open_session.unwrap().ready);
+    }
+
+    /// Review of PR #289, round 2, P2-C: `EndSessionWithNote` writes only
+    /// into the open row of its vendor ID.
+    #[tokio::test]
+    async fn end_session_with_note_writes_only_into_the_row_of_its_session() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        actor
+            .perform(Effect::OpenSession {
+                vendor: SessionId::from("v1"),
+                route: Route::Subscription,
+                origin: SessionOrigin::Started,
+            })
+            .await;
+        let end = |vendor: &str| Effect::EndSessionWithNote {
+            vendor: SessionId::from(vendor),
+            note: "the note".to_owned(),
+        };
+
+        // Another vendor ID: `NotFound`, and nothing is written.
+        actor.perform(end("v2")).await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
+        ));
+        let open = actor
+            .supervisor_store
+            .open_session_of(&actor.member.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.vendor, SessionId::from("v1"));
+        assert!(actor.session_row.is_some());
+
+        // The right vendor ID: the row ends with the note.
+        actor.perform(end("v1")).await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Ok(())))
+        ));
+        assert!(actor.session_row.is_none());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+
+        // No open row: `NotFound`.
+        actor.perform(end("v1")).await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
+        ));
     }
 
     #[tokio::test]

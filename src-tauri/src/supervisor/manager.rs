@@ -981,3 +981,75 @@ async fn cleanup_once(ctx: &ActorContext, member: &MemberId) -> Result<(), Strin
         .await
         .map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::actor::tests::test_context;
+
+    fn name(command: &MemberCommand) -> &'static str {
+        match command {
+            MemberCommand::Edited => "Edited",
+            MemberCommand::RulesChanged => "RulesChanged",
+            MemberCommand::StopTurn { .. } => "StopTurn",
+            MemberCommand::StartFresh { .. } => "StartFresh",
+            _ => "other",
+        }
+    }
+
+    /// Review of PR #289, round 2, P3-C: when the inbox of an actor is full,
+    /// the commands to that member reach it in their order.
+    #[tokio::test]
+    async fn the_commands_to_one_member_keep_their_order_when_the_inbox_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _hub_rx, _provider, _fake) = test_context(&dir).await;
+        let mut manager = Manager {
+            ctx,
+            token: CoreToken::detached(),
+            actors: HashMap::new(),
+            tasks: JoinSet::new(),
+            owners: HashMap::new(),
+            crashed: HashMap::new(),
+            stopping: HashMap::new(),
+            pending_starts: HashSet::new(),
+            early_retries: HashSet::new(),
+            cleanups: Vec::new(),
+            forwarding: HashMap::new(),
+            scan_due: None,
+            scan_failures: 0,
+            models: ModelLists::default(),
+        };
+        let member = MemberId::from("member");
+        // An actor that does not read: an inbox of capacity 1 and no task.
+        let (link, mut inbox, _signals) = MemberLink::new(1);
+        let actor = tokio::spawn(std::future::pending::<()>());
+        manager.actors.insert(member.clone(), (link, actor.id()));
+        let (stop_reply, _stop) = oneshot::channel();
+        let (fresh_reply, _fresh) = oneshot::channel();
+        manager.send_to_actor(member.clone(), MemberCommand::Edited);
+        manager.send_to_actor(member.clone(), MemberCommand::RulesChanged);
+        manager.send_to_actor(
+            member.clone(),
+            MemberCommand::StopTurn { reply: stop_reply },
+        );
+        manager.send_to_actor(
+            member.clone(),
+            MemberCommand::StartFresh { reply: fresh_reply },
+        );
+        // The inbox holds the first; a forward task holds the second; the
+        // last two wait in their order.
+        assert_eq!(manager.forwarding[&member].len(), 2);
+
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(name(&inbox.recv().await.unwrap()));
+            if let Some(joined) = manager.tasks.join_next_with_id().await {
+                manager.on_task_end(joined);
+            }
+        }
+        assert_eq!(got, ["Edited", "RulesChanged", "StopTurn", "StartFresh"]);
+        assert!(manager.forwarding.is_empty());
+        assert!(manager.tasks.is_empty());
+        actor.abort();
+    }
+}

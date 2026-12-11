@@ -1843,7 +1843,9 @@ impl Machine {
     /// session and ends that row. The new session starts only at the
     /// success ([`Machine::on_handoff_ended`]). The state stays (the
     /// handoff step is `compacting`), and no claim occurs while the write is
-    /// pending. The caller checks that no call is pending.
+    /// pending. The caller checks that no call is pending. With no open
+    /// session it calls `on_handoff_end_failed` at once, in the same call
+    /// stack: the caller must not change its state after this call.
     #[allow(dead_code, reason = "machine/context.rs calls it (#279)")]
     fn restart_with_handoff(&mut self, note: String, out: &mut Vec<Effect>) {
         let Some(vendor) = self.open_session.clone() else {
@@ -1874,6 +1876,7 @@ impl Machine {
                 // The exit of the old driver does not matter now: the
                 // driver is dropped for the new session.
                 self.exit_seen = None;
+                self.on_handoff_done(out);
                 if self.state == MemberState::Error {
                     // A `Retry` starts the new session with its kind.
                     self.clear_session(FirstTurnKind::Handoff);
@@ -2906,6 +2909,8 @@ impl Machine {
             Effect::MeasureCompaction(_) | Effect::ResetSeen => {
                 self.on_context_effect_failed(effect, out);
             }
+            // Section 10.2: the actor could not interrupt the turn.
+            Effect::Interrupt => self.on_interrupt_failed(out),
             // A room event is a record for the human. No member state
             // depends on it, and the hub can refuse it for good (a closed
             // room): it is not sent again.
@@ -2928,7 +2933,6 @@ impl Machine {
             | Effect::Log(_)
             | Effect::WakeAt { .. }
             | Effect::StopDriver
-            | Effect::Interrupt
             | Effect::Compact(_)
             | Effect::PromptHandoff(_)
             | Effect::Apply { .. }
