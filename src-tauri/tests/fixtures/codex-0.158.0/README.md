@@ -24,5 +24,7 @@ The spikes scrubbed the files. The copy step scrubbed them again: `planType` is 
 | `app-server-resume/` | `thread/resume`, and the usage notification directly after it. |
 | `app-server-steer/` | `turn/steer`, and a second `turn/start` that steers the active turn. |
 | `app-server-reasoning/` | `reasoning` items (`item/started`, `item/completed`) and a bus `send` in a delivery turn. Recorded by the M2 live test (#230) on 10 December 2026; `meta.json` tells what changed. |
+| `app-server-m3-ask/` | The Ask preset (`on-request` + `read-only`): `item/fileChange/requestApproval` with the `item/started` and `item/completed` of its `fileChange`, `item/commandExecution/requestApproval` with a `reason`, `thread/list`, `thread/read`, and two `thread/start` probes with no turn. Recorded by the M3 live checks (#271) on 11 December 2026. |
+| `app-server-m3-cancel/` | A turn that fails with HTTP 429 (`error` with `responseTooManyFailedAttempts`, `willRetry: false`), then the decision `cancel` on `item/commandExecution/requestApproval` (#271). |
 
 A person records fixtures. CI never does. To test a new CLI version, record its runs, scrub them, put them in `codex-<version>/`, and add the version to `TESTED_VERSIONS` in `src/drivers/codex/parser.rs`.
