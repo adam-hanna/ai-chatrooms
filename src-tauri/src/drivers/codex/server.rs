@@ -1040,6 +1040,10 @@ struct Member {
     /// The `turn/interrupt` goes out at its start (#10: Codex refuses it
     /// before).
     interrupt_at_start: bool,
+    /// The Codex turn that got `turn/interrupt` from `interrupt`. A request
+    /// of that turn that comes later gets `cancel` at once and is not shown:
+    /// the human already asked for the stop (C7 of #271).
+    interrupted_turn: Option<String>,
     /// The waiter of `AppServer::compact` (M3).
     compaction_done: Option<oneshot::Sender<CompactionEnd>>,
 }
@@ -1090,6 +1094,7 @@ impl Member {
             approvals: Vec::new(),
             steers: Vec::new(),
             interrupt_at_start: false,
+            interrupted_turn: None,
             compaction_done: None,
         }
     }
@@ -1110,6 +1115,7 @@ impl Member {
         self.approvals.clear();
         self.steers.clear();
         self.interrupt_at_start = false;
+        self.interrupted_turn = None;
         self.compaction_done = None;
     }
 
@@ -1164,10 +1170,12 @@ impl Member {
                 self.close_approvals(Some(&turn));
                 self.steers.clear();
                 self.interrupt_at_start = false;
+                self.interrupted_turn = None;
             }
             DriverEvent::Exited { .. } => {
                 self.close_approvals(None);
                 self.steers.clear();
+                self.interrupted_turn = None;
             }
             _ => {}
         }
@@ -2111,6 +2119,11 @@ impl State {
                 }
             },
         };
+        // An `interrupt` that waited for the start of this turn: no turn
+        // starts (M3).
+        if answer.is_err() {
+            member.interrupt_at_start = false;
+        }
         if let Some(vendor) = steered {
             self.interrupts.push((thread.clone(), vendor));
         }
@@ -2407,6 +2420,7 @@ impl State {
                 (member.parser.active_vendor_turn(), member.thread.as_ref())
         {
             interrupts.push((thread.clone(), vendor.to_owned()));
+            member.interrupted_turn = Some(vendor.to_owned());
             member.interrupt_at_start = false;
         }
         // The end of the compaction of the driver (M3).
@@ -2454,6 +2468,10 @@ impl State {
                 return Some(ApprovalDecision::Decline);
             }
         };
+        if member.interrupted_turn.as_deref() == Some(request.turn.as_str()) {
+            tracing::debug!("an approval request of an interrupted turn gets cancel");
+            return Some(ApprovalDecision::Cancel);
+        }
         let (Some(turn), Some(vendor)) = (
             member.parser.active_turn().cloned(),
             member.parser.active_vendor_turn(),
@@ -2480,7 +2498,9 @@ impl State {
         let Some(input) =
             protocol::approval_input(&request, member.parser.file_changes(&request.item))
         else {
-            tracing::debug!("a file change request with no known changes gets decline");
+            tracing::debug!(
+                "an approval request with no known changes or with a cut value gets decline"
+            );
             return Some(ApprovalDecision::Decline);
         };
         if value_memory(&input.input) > MAX_TOOL_INPUT_BYTES {
@@ -2745,12 +2765,28 @@ impl Shared {
             }
             Err(error) => {
                 tracing::debug!(%error, "Codex sent a line that is not a message; it is skipped");
+                self.decline_unread_request(line.as_bytes());
             }
         }
         self.send_interrupts();
         self.send_unsubscribes();
         self.send_steers();
         self.send_cancels();
+    }
+
+    /// An approval request that the driver cannot parse (a line over a limit)
+    /// gets `decline` when its head has the recorded shape, so that its turn
+    /// does not wait for an answer that never comes. Else it gets no answer
+    /// (a deny by default).
+    fn decline_unread_request(&self, head: &[u8]) {
+        let Some(id) = protocol::approval_request_id_of_head(head) else {
+            return;
+        };
+        if self.backlog.load(Ordering::SeqCst) > MAX_WRITER_BACKLOG {
+            return;
+        }
+        tracing::debug!("an approval request that the driver cannot parse gets decline");
+        self.write(protocol::approval_answer(&id, ApprovalDecision::Decline));
     }
 
     /// Sends each `turn/steer` (the reason of a deny) that the state
@@ -3599,6 +3635,7 @@ impl AppServer {
                         .filter(|approval| approval.vendor_turn == vendor)
                         .map(|approval| approval.permission.clone())
                         .collect();
+                    member.interrupted_turn = Some(vendor.clone());
                     state.interrupts.push((thread, vendor));
                     open
                 }
@@ -3915,6 +3952,7 @@ async fn read_stdout(stdout: ChildStdout, shared: Arc<Shared>) {
             },
             Ok(Line::TooLong) => {
                 tracing::debug!(limit, "Codex sent a line over the limit; it is skipped");
+                shared.decline_unread_request(&buffer);
             }
             Ok(Line::End) => return,
             Err(error) => {
@@ -3971,15 +4009,21 @@ async fn drain_stderr(stderr: ChildStderr) {
 enum Line {
     /// `buffer` holds one line, with no line end.
     Complete,
-    /// The line had more than the limit. It is skipped.
+    /// The line had more than the limit. It is skipped. `buffer` holds at
+    /// most [`LONG_LINE_HEAD`] bytes of its start.
     TooLong,
     /// End of file.
     End,
 }
 
+/// The bytes of the start of a line over the limit that [`read_line`] keeps:
+/// enough for the method and the `id` of a request.
+const LONG_LINE_HEAD: usize = 256;
+
 /// Reads one line into `buffer`, and keeps at most `limit` bytes. A longer
 /// line is read to its end and skipped, so the buffer never holds more than
-/// `limit` bytes.
+/// `limit` bytes. Of a longer line, the buffer keeps its first
+/// [`LONG_LINE_HEAD`] bytes (at most `limit`).
 async fn read_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
@@ -4006,7 +4050,10 @@ async fn read_line<R: AsyncBufRead + Unpin>(
             let content = &available[..if found { used - 1 } else { used }];
             if buffer.len() + content.len() > limit {
                 too_long = true;
-                buffer.clear();
+                let head = LONG_LINE_HEAD.min(limit);
+                buffer.truncate(head);
+                let room = head - buffer.len();
+                buffer.extend_from_slice(&content[..room.min(content.len())]);
             } else {
                 buffer.extend_from_slice(content);
             }
@@ -4056,7 +4103,7 @@ mod tests {
             out,
             vec![
                 (Line::Complete, b"short".to_vec()),
-                (Line::TooLong, Vec::new()),
+                (Line::TooLong, b"this lin".to_vec()),
                 (Line::Complete, Vec::new()),
                 (Line::Complete, b"end".to_vec()),
             ]
@@ -4067,7 +4114,7 @@ mod tests {
         assert_eq!(out[1].0, Line::TooLong);
         // A long last line with no line end.
         let out = lines(b"0123456789", 4).await;
-        assert_eq!(out, vec![(Line::TooLong, Vec::new())]);
+        assert_eq!(out, vec![(Line::TooLong, b"0123".to_vec())]);
     }
 
     #[test]
@@ -7103,5 +7150,123 @@ mod tests {
                 .await,
             Err(DriverError::TurnRunning)
         ));
+    }
+
+    /// Review of PR #292, P2-2: a request of a turn that got `interrupt`,
+    /// that comes after the interrupt, gets `cancel` at once and no event.
+    /// The next turn shows its requests again.
+    #[test]
+    fn a_request_of_an_interrupted_turn_gets_cancel_at_once() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue, _turn) = running_turn(&shared);
+        server.interrupt(key).unwrap();
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        command_request(&shared, json!(7), "v1", "i7");
+        assert!(requests_of(&take(&queue)).is_empty());
+        assert_eq!(
+            decisions(&written(&mut lines)),
+            [(json!(7), "cancel".to_owned())]
+        );
+        turn_completed(&shared, "v1", "interrupted");
+        take(&queue);
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        turn_result(&shared, id, "v2");
+        turn_started(&shared, "v2");
+        command_request(&shared, json!(8), "v2", "i8");
+        assert_eq!(requests_of(&take(&queue)).len(), 1);
+        assert!(decisions(&written(&mut lines)).is_empty());
+    }
+
+    /// The same for an interrupt that waited for `turn/started`.
+    #[test]
+    fn a_request_after_a_deferred_interrupt_gets_cancel_at_once() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        server.interrupt(key).unwrap();
+        turn_result(&shared, id, "v1");
+        turn_started(&shared, "v1");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        command_request(&shared, json!(3), "v1", "i3");
+        assert!(requests_of(&take(&queue)).is_empty());
+        assert_eq!(
+            decisions(&written(&mut lines)),
+            [(json!(3), "cancel".to_owned())]
+        );
+    }
+
+    /// Review of PR #292, P3: an interrupt that waits for the start of a
+    /// turn whose `turn/start` failed does not stop the next turn.
+    #[test]
+    fn a_failed_turn_start_drops_an_interrupt_that_waited_for_it() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, _queue) = member_on_t(&shared);
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        server.interrupt(key).unwrap();
+        line(
+            &shared,
+            &json!({ "id": id, "error": { "code": -32600, "message": "no" } }),
+        );
+        assert!(!shared.lock().members[&key].interrupt_at_start);
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        turn_result(&shared, id, "v2");
+        turn_started(&shared, "v2");
+        assert!(interrupted(&mut lines).is_empty());
+    }
+
+    /// Review of PR #292, P3: a request line that the driver cannot parse
+    /// gets `decline` when its head has the recorded shape; another line
+    /// gets nothing.
+    #[test]
+    fn a_request_line_that_the_driver_cannot_parse_gets_decline() {
+        let (shared, mut lines) = shared();
+        let (_key, queue, _turn) = running_turn(&shared);
+        written(&mut lines);
+        shared.handle_line(&format!(
+            "{{\"method\":\"{}\",\"id\":4,\"params\":{{\"threadId\":\"t\"",
+            protocol::COMMAND_APPROVAL
+        ));
+        shared.handle_line("{\"method\":\"item/tool/requestUserInput\",\"id\":5,\"params\":");
+        assert_eq!(
+            decisions(&written(&mut lines)),
+            [(json!(4), "decline".to_owned())]
+        );
+        assert!(take(&queue).is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_line_keeps_the_head_of_a_line_over_the_limit() {
+        let long = format!("{}{}\nend", "a".repeat(300), "b".repeat(LONG_LINE_HEAD * 4));
+        let out = lines(long.as_bytes(), LONG_LINE_HEAD * 2).await;
+        assert_eq!(out[0], (Line::TooLong, b"a".repeat(LONG_LINE_HEAD)));
+        assert_eq!(out[1], (Line::Complete, b"end".to_vec()));
+    }
+
+    /// Review of PR #292, P2-3: a file change whose kept `changes` the parse
+    /// cut gets `decline` and no event.
+    #[test]
+    fn a_request_with_cut_changes_gets_decline() {
+        let (shared, mut lines) = shared();
+        let (_key, queue, _turn) = running_turn(&shared);
+        note(
+            &shared,
+            "item/started",
+            &json!({ "threadId": "t", "turnId": "v1", "item": { "type": "fileChange",
+                "id": "f1", "changes": [{ "path": "/w/a" }, CUT_MARK] } }),
+        );
+        written(&mut lines);
+        line(
+            &shared,
+            &json!({ "id": 0, "method": protocol::FILE_CHANGE_APPROVAL, "params": {
+                "threadId": "t", "turnId": "v1", "itemId": "f1" } }),
+        );
+        assert!(requests_of(&take(&queue)).is_empty());
+        assert_eq!(
+            decisions(&written(&mut lines)),
+            [(json!(0), "decline".to_owned())]
+        );
     }
 }

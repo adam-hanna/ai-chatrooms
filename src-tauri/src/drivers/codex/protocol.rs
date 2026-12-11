@@ -1776,8 +1776,10 @@ pub struct ApprovalInput {
 /// The input, the match key and the note of a request. A command: the input
 /// is `{command, cwd, reason}`, and the key leaves out `reason`. A file
 /// change: the input is `{changes}`, from the `item/started` of the same
-/// item. With no known `changes`, the result is `None`: the request shows no
-/// action, so the driver declines it.
+/// item. With no known `changes`, or with a value that the parse cut (it
+/// holds [`CUT_MARK`]), the result is `None`: the request does not show the
+/// full action, and a cut value must never become an "Always allow" key, so
+/// the driver declines it.
 pub fn approval_input(request: &ApprovalRequest, changes: Option<&Value>) -> Option<ApprovalInput> {
     let tool = request.kind.tool();
     let mut input = Map::new();
@@ -1807,12 +1809,48 @@ pub fn approval_input(request: &ApprovalRequest, changes: Option<&Value>) -> Opt
         input.insert(name.clone(), value.clone());
         key.insert(name.clone(), value.clone());
     }
+    if key.values().any(holds_cut_mark) {
+        return None;
+    }
     Some(ApprovalInput {
         tool,
         input: Value::Object(input),
         key: canonical_json(&Value::Object(key)),
         note,
     })
+}
+
+/// True when `value` holds the cut mark of the parse: a text that holds it,
+/// a list item, or an object key (`cut_value`). A real text with the same
+/// words also counts: the driver then declines on the safe side.
+pub fn holds_cut_mark(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(CUT_MARK),
+        Value::Array(items) => items.iter().any(holds_cut_mark),
+        Value::Object(members) => members
+            .iter()
+            .any(|(name, value)| name == CUT_MARK || holds_cut_mark(value)),
+        _ => false,
+    }
+}
+
+/// The `id` of an approval request from the head of a line that the driver
+/// cannot parse. Only the recorded shape counts:
+/// `{"method":"<approval method>","id":<number>,` (C1 of #271).
+pub fn approval_request_id_of_head(head: &[u8]) -> Option<Value> {
+    for method in [COMMAND_APPROVAL, FILE_CHANGE_APPROVAL] {
+        let prefix = format!("{{\"method\":\"{method}\",\"id\":");
+        let Some(rest) = head.strip_prefix(prefix.as_bytes()) else {
+            continue;
+        };
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 || rest.get(digits) != Some(&b',') {
+            return None;
+        }
+        let id: u64 = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+        return Some(Value::from(id));
+    }
+    None
 }
 
 /// The decision of an answer to an approval request (C1, C2, C7 of #271).
@@ -3244,6 +3282,64 @@ mod tests {
             approval_answer(&json!("srv-1"), ApprovalDecision::Accept),
             "{\"id\":\"srv-1\",\"result\":{\"decision\":\"accept\"}}\n"
         );
+    }
+
+    /// Review of PR #292, P2-3: a value that the parse cut never becomes a
+    /// key: `changes`, an extra member, or the command.
+    #[test]
+    fn a_request_with_a_cut_value_has_no_input() {
+        let (_, params) = server_request("app-server-m3-ask", COMMAND_APPROVAL);
+        let request = approval_request(ApprovalKind::Command, &params).unwrap();
+        assert!(approval_input(&request, None).is_some());
+        let mut cut = request.clone();
+        cut.extra.insert(
+            "additionalPermissions".into(),
+            json!({ "a": 1, CUT_MARK: true }),
+        );
+        assert_eq!(approval_input(&cut, None), None);
+        let mut cut = request.clone();
+        cut.extra
+            .insert("networkApprovalContext".into(), json!(["x", CUT_MARK]));
+        assert_eq!(approval_input(&cut, None), None);
+        let mut cut = request.clone();
+        cut.command = Some(format!("touch a{CUT_MARK}"));
+        assert_eq!(approval_input(&cut, None), None);
+        let (_, params) = server_request("app-server-m3-ask", FILE_CHANGE_APPROVAL);
+        let request = approval_request(ApprovalKind::FileChange, &params).unwrap();
+        let changes = started_changes("app-server-m3-ask");
+        assert!(approval_input(&request, Some(&changes)).is_some());
+        assert_eq!(approval_input(&request, Some(&json!([CUT_MARK]))), None);
+        assert_eq!(
+            approval_input(
+                &request,
+                Some(&json!([{ "path": "a", "diff": format!("x{CUT_MARK}") }]))
+            ),
+            None
+        );
+        assert!(!holds_cut_mark(&json!({ "a": ["b", { "c": 1 }] })));
+    }
+
+    #[test]
+    fn the_id_of_an_unread_request_comes_only_from_the_recorded_shape() {
+        let head = |method: &str, rest: &str| format!("{{\"method\":\"{method}\",\"id\":{rest}");
+        assert_eq!(
+            approval_request_id_of_head(head(COMMAND_APPROVAL, "12,\"params\"").as_bytes()),
+            Some(json!(12))
+        );
+        assert_eq!(
+            approval_request_id_of_head(head(FILE_CHANGE_APPROVAL, "0,").as_bytes()),
+            Some(json!(0))
+        );
+        for bad in [
+            head(COMMAND_APPROVAL, "\"s\","),
+            head(COMMAND_APPROVAL, "12"),
+            head(COMMAND_APPROVAL, ","),
+            head(COMMAND_APPROVAL, "99999999999999999999999,"),
+            head("item/tool/requestUserInput", "1,"),
+            format!("{{\"id\":1,\"method\":\"{COMMAND_APPROVAL}\","),
+        ] {
+            assert_eq!(approval_request_id_of_head(bad.as_bytes()), None, "{bad}");
+        }
     }
 
     #[test]
