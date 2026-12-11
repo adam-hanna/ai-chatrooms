@@ -684,8 +684,8 @@ struct Config {
     /// Start no manager: the test only makes rooms.
     no_supervisor: bool,
     credential: Option<CredentialState>,
-    /// The wall clock of the hub and of the wake timers of the supervisor.
-    /// `None`: the system time.
+    /// The wall clock of the hub, of the store and of the wake timers of the
+    /// supervisor. `None`: the system time.
     wall: Option<Arc<WallManual>>,
     /// The worktree step of the start. `None`: git.
     workspace: Option<Arc<dyn Workspace>>,
@@ -725,7 +725,15 @@ impl Harness {
         let dir = config.dir.unwrap_or_else(|| tempfile::tempdir().unwrap());
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        // The store stamps its rows with the wall clock of the hub: one time
+        // source for the hub and the rows.
+        let path = dir.path().join(DATABASE_FILE);
+        let store = match &config.wall {
+            Some(wall) => Store::open_with_clock(&path, Arc::clone(wall) as Arc<dyn WallClock>)
+                .await
+                .unwrap(),
+            None => Store::open(&path).await.unwrap(),
+        };
         let mut writer = store.take_hub_writer().unwrap();
         // Startup step 3 (design 4.4).
         writer.recover().await.unwrap();
