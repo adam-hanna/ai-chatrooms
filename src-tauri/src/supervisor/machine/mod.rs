@@ -94,20 +94,56 @@
 //!   removed member). Unlike `Shutdown`, the machine keeps sending each
 //!   failed finish, status and session end, so the actor ends only when
 //!   they succeeded.
+//!
+//! M3 (`docs/design-m3.md`, section 6):
+//!
+//! - **Hook files.** `approval.rs`, `context.rs`, `session.rs` and
+//!   `control.rs` hold the M3 rows (section 6.3). This file calls them, and
+//!   each one keeps its own state in its part of the machine
+//!   ([`approval::ApprovalPart`] and the others). No M3 issue after wave 0
+//!   edits this file.
+//! - **The start of a session** is one rule here (section 6.5): the start
+//!   facts choose `Start` or `Resume` and the kind of the first turn. A
+//!   session of the kind `Adopted`, `Handoff` or `StartFresh` is ready only
+//!   when its first turn completed (`MarkReady`); until then each resume
+//!   runs that first turn again.
+//! - **Replies.** A command with a reply (`Answer`, `Context`, `StopTurn`,
+//!   `StartFresh`) gives at most one [`Effect::Reply`]. The actor answers
+//!   `Ok(())` when the step gave none.
+//! - **New driver calls.** `Compact` and `Apply` are pending calls, as
+//!   `Prompt`: their results are `CompactDone` and `Applied`. `Interrupt` is
+//!   not a pending call: the actor sends it next to the pending call
+//!   (section 10.2).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-pub use super::turn_input::TurnNote;
+use super::SupervisorError;
+pub use super::turn_input::TurnExtras;
 use crate::cli_env::ProviderError;
-use crate::drivers::{DriverError, DriverEvent, DriverResult, ErrorKind, StopReason};
+use crate::drivers::{
+    Capabilities, Decision, DriverError, DriverEvent, DriverResult, ErrorKind, StopReason,
+};
 use crate::hub::TurnBatch;
 use crate::model::{
-    Hold, HoldReason, InputId, MemberError, MemberErrorKind, MemberState, MemberStatus, Route, Seq,
-    SessionId, TurnId, UnixMillis,
+    AgentSettings, ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, ContextRequest,
+    ContextTrigger, Effort, FirstTurnKind, Hold, HoldReason, InputId, MemberError, MemberErrorKind,
+    MemberState, MemberStatus, NewApproval, PermissionId, PermissionPreset, RoomEventKind, Route,
+    Seq, SessionId, SessionOrigin, TurnId, UnixMillis,
 };
-use crate::store::InputOutcome;
+use crate::store::{InputOutcome, StartFacts, StoreError};
+
+pub mod approval;
+pub mod context;
+pub mod control;
+pub mod session;
+#[cfg(test)]
+mod start_tests;
+
+/// The most text that the machine joins for a handoff note
+/// (`docs/design-m3.md`, section 8.6). More text is cut.
+pub const MAX_HANDOFF_NOTE_BYTES: usize = 32 * 1024;
 
 /// The source of each new `InputId`.
 pub type InputIdSource = Box<dyn FnMut() -> InputId + Send>;
@@ -156,8 +192,13 @@ enum Call {
     /// `start` (`resume: false`) or `resume`. The actor calls
     /// `ProviderService::ready` and makes the driver first.
     Launch { resume: bool },
-    /// `prompt` with this input (the first turn or a batch).
+    /// `prompt` with this input (the first turn, a batch or the handoff
+    /// request).
     Prompt(InputId),
+    /// M3: `compact` (`docs/design-m3.md`, section 8.3).
+    Compact,
+    /// M3: `set_model` or `set_permission_preset` (section 10.1).
+    Apply,
 }
 
 /// The progress of a `start` or a `resume`.
@@ -204,6 +245,14 @@ struct Turn {
     /// reset time of the CLI, when it gave one (`docs/design-m2.md`, section
     /// 6.2).
     rate_limited: Option<Option<UnixMillis>>,
+    /// M3: the kind of a first turn (`Plain` for each other turn).
+    kind: FirstTurnKind,
+    /// M3: the handoff request turn (`docs/design-m3.md`, section 8.6). Its
+    /// input carries no delivery.
+    handoff: bool,
+    /// M3: the joined `TextDelta` text of a handoff request turn, at most
+    /// [`MAX_HANDOFF_NOTE_BYTES`].
+    text: String,
 }
 
 impl Turn {
@@ -219,6 +268,57 @@ impl Turn {
             output_lost: false,
             cli_ended: false,
             rate_limited: None,
+            kind: FirstTurnKind::Plain,
+            handoff: false,
+            text: String::new(),
+        }
+    }
+
+    /// Joins the text of a handoff request turn.
+    fn join_text(&mut self, text: &str) {
+        let room = MAX_HANDOFF_NOTE_BYTES.saturating_sub(self.text.len());
+        if room == 0 {
+            return;
+        }
+        let mut end = text.len().min(room);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&text[..end]);
+    }
+}
+
+/// What the actor reads at its start for a new machine
+/// (`docs/design-m3.md`, section 6.5). No `Debug`: the settings hold the
+/// prompt.
+#[derive(Clone, Default)]
+pub struct MachineSetup {
+    /// `SupervisorStore::start_facts`.
+    pub facts: StartFacts,
+    /// The settings of the member row.
+    pub settings: AgentSettings,
+    /// The capabilities of the driver of the provider
+    /// (`ProviderService::capabilities`).
+    pub capabilities: Capabilities,
+    /// The "Always allow" rules of the member (section 7.2).
+    pub rules: Vec<ApprovalRule>,
+}
+
+impl MachineSetup {
+    /// The setup of an M1 or M2 member: an open session that is ready, or
+    /// none. Tests use it.
+    pub fn with_session(open_session: Option<SessionId>) -> Self {
+        Self {
+            facts: StartFacts {
+                open_session: open_session.map(|vendor| crate::store::OpenSessionFacts {
+                    vendor,
+                    origin: SessionOrigin::Started,
+                    ready: true,
+                }),
+                adopt: None,
+                handoff_note: None,
+            },
+            ..Self::default()
         }
     }
 }
@@ -271,7 +371,7 @@ pub struct Machine {
     tools: HashMap<String, TurnId>,
     /// The messages of the last turn whose output the driver lost
     /// (`ErrorKind::OutputLost`, issue #170). A batch with one of them gets
-    /// [`TurnNote::OutputLost`]. A turn that ends `Completed` or
+    /// `TurnExtras::output_lost`. A turn that ends `Completed` or
     /// `Interrupted` removes its messages. A `Start` (a new session) clears
     /// the list: the note is true only in the same session. The list holds
     /// the messages of one batch at most, and lives only in memory: after a
@@ -296,6 +396,31 @@ pub struct Machine {
     stopped_by_stop: bool,
     /// The `Stop` ended the session row (`EndSession` was given).
     session_ended: bool,
+    // M3 (`docs/design-m3.md`, sections 6.3 and 6.5).
+    /// The settings of the member: the last `Edited`, else the row at the
+    /// start.
+    settings: AgentSettings,
+    capabilities: Capabilities,
+    /// The origin of the open session row, for an `OpenSession` that is
+    /// sent again.
+    open_origin: SessionOrigin,
+    /// The kind of the first turn of the next `Start`. `Plain` unless a
+    /// restart with handoff or Start fresh set it. It goes to the new session
+    /// when its row opens.
+    start_kind: FirstTurnKind,
+    /// The open session is not ready: each resume runs this first turn
+    /// again, until `MarkReady`.
+    resume_kind: Option<FirstTurnKind>,
+    /// The vendor session to adopt: the target of the next resume while no
+    /// session row is open (section 9.3).
+    adopt: Option<SessionId>,
+    /// The `Resume` in flight adopts [`Self::adopt`].
+    adopting: bool,
+    /// The parts of the hook files.
+    approval: approval::ApprovalPart,
+    context: context::ContextPart,
+    session: session::SessionPart,
+    control: control::ControlPart,
 }
 
 impl fmt::Debug for Machine {
@@ -313,6 +438,8 @@ impl fmt::Debug for Machine {
         let call = self.call.as_ref().map(|call| match call {
             Call::Launch { resume } => format!("Launch {{ resume: {resume} }}"),
             Call::Prompt(input) => format!("Prompt({})", SafeId(input.as_str())),
+            Call::Compact => "Compact".to_owned(),
+            Call::Apply => "Apply".to_owned(),
         });
         f.debug_struct("Machine")
             .field("state", &self.state)
@@ -338,16 +465,71 @@ impl fmt::Debug for Machine {
             .field("rate_limits", &self.rate_limits)
             .field("kept_rate_hold", &self.kept_rate_hold)
             .field("stopped_by_stop", &self.stopped_by_stop)
+            .field("open_origin", &self.open_origin)
+            .field("start_kind", &self.start_kind)
+            .field("resume_kind", &self.resume_kind)
+            .field("adopt", &self.adopt.is_some())
+            .field("context_policy", &self.settings.context_policy)
+            .field("capabilities", &self.capabilities)
+            .field("approval", &self.approval)
+            .field("context", &self.context)
+            .field("session", &self.session)
+            .field("control", &self.control)
             .finish_non_exhaustive()
     }
 }
 
 impl Machine {
     /// A machine for a member whose actor starts. `open_session` is the vendor
-    /// session of its open session row. `next_input_id` gives each new
-    /// `InputId`. The first `step` with [`Input::Begin`] gives `Start` (no
-    /// session) or `Resume`.
+    /// session of its open session row, a session that is ready (M1 and M2).
+    /// `next_input_id` gives each new `InputId`. The first `step` with
+    /// [`Input::Begin`] gives `Start` (no session) or `Resume`.
     pub fn new(open_session: Option<SessionId>, next_input_id: InputIdSource) -> Self {
+        Self::with_setup(MachineSetup::with_session(open_session), next_input_id)
+    }
+
+    /// A machine for a member whose actor starts, from the facts of the store
+    /// (`docs/design-m3.md`, section 6.5).
+    pub fn with_setup(setup: MachineSetup, next_input_id: InputIdSource) -> Self {
+        let approval = approval::ApprovalPart::new(&setup);
+        let context = context::ContextPart::new(&setup);
+        let session = session::SessionPart::new(&setup);
+        let control = control::ControlPart::new(&setup);
+        let MachineSetup {
+            facts,
+            settings,
+            capabilities,
+            ..
+        } = setup;
+        let StartFacts {
+            open_session,
+            adopt,
+            handoff_note,
+        } = facts;
+        let (open_session, open_origin, resume_kind) = match open_session {
+            None => (None, SessionOrigin::Started, None),
+            Some(open) => {
+                // Section 6.5: a session that is not ready runs its first
+                // turn again. A started session needs none (M1).
+                let kind = match (open.origin, open.ready) {
+                    (_, true) | (SessionOrigin::Started, false) => None,
+                    (SessionOrigin::Adopted, false) => Some(FirstTurnKind::Adopted),
+                    (SessionOrigin::Restarted, false) if handoff_note.is_some() => {
+                        Some(FirstTurnKind::Handoff)
+                    }
+                    // A restarted row with no note is a Start fresh.
+                    (SessionOrigin::Restarted, false) => Some(FirstTurnKind::StartFresh),
+                };
+                (Some(open.vendor), open.origin, kind)
+            }
+        };
+        let adopt = adopt.filter(|_| open_session.is_none());
+        let start_kind = if open_session.is_none() && adopt.is_none() && handoff_note.is_some() {
+            FirstTurnKind::Handoff
+        } else {
+            FirstTurnKind::Plain
+        };
+        let resume_kind = resume_kind.or(adopt.as_ref().map(|_| FirstTurnKind::Adopted));
         Self {
             state: MemberState::Starting,
             open_session,
@@ -377,6 +559,17 @@ impl Machine {
             kept_rate_hold: None,
             stopped_by_stop: false,
             session_ended: false,
+            settings,
+            capabilities,
+            open_origin,
+            start_kind,
+            resume_kind,
+            adopt,
+            adopting: false,
+            approval,
+            context,
+            session,
+            control,
         }
     }
 
@@ -399,7 +592,15 @@ impl Machine {
             error: self.error.clone(),
             route: self.route,
             hold: self.hold.filter(|_| self.state == MemberState::Held),
+            // M3: the meter and the queued request of `context.rs`.
+            context: self.context.report(),
+            queued: self.context.queued(),
         }
+    }
+
+    /// The kind of the first turn of the next `Start` (section 6.5).
+    pub fn start_kind(&self) -> FirstTurnKind {
+        self.start_kind
     }
 }
 
@@ -445,6 +646,31 @@ pub enum Input {
     /// for the user. The actor made no driver. `Debug` shows only its
     /// length: the text can hold a path or a git message.
     WorkspaceFailed(String),
+    // M3 (`docs/design-m3.md`, section 6.4).
+    /// `MemberCommand::Answer`. The actor keeps the reply.
+    Answer {
+        approval: ApprovalId,
+        answer: ApprovalAnswer,
+    },
+    /// The result of `OpenApproval`.
+    ApprovalOpened(PermissionId, Result<ApprovalId, StoreError>),
+    /// The rules of the member, read again after a revoke.
+    RulesChanged(Vec<ApprovalRule>),
+    /// `MemberCommand::Context`. The actor keeps the reply.
+    Context {
+        request: ContextRequest,
+        trigger: ContextTrigger,
+    },
+    /// The result of `compact`.
+    CompactDone(DriverResult<()>),
+    /// `MemberCommand::StopTurn`. The actor keeps the reply.
+    StopTurn,
+    /// `MemberCommand::StartFresh`. The actor keeps the reply.
+    StartFresh,
+    /// `MemberCommand::Edited`, with the settings of the row.
+    Edited(AgentSettings),
+    /// The result of `set_model` or `set_permission_preset`.
+    Applied(DriverResult<()>),
 }
 
 /// One row of the transcript of a turn: a driver event and the turn that it
@@ -466,15 +692,16 @@ pub enum Effect {
     /// As `Start`, then `resume` with this session. The result is
     /// [`Input::Resumed`] or [`Input::ProviderFailed`].
     Resume(SessionId),
-    /// `prompt` with the first turn text. The result is [`Input::Prompted`].
-    PromptFirstTurn(InputId),
+    /// `prompt` with the first turn text of the kind (section 6.5). The
+    /// result is [`Input::Prompted`].
+    PromptFirstTurn(InputId, FirstTurnKind),
     /// `HubHandle::claim_deliveries` with this input. The answer is
     /// [`Input::Claimed`], a failure is [`Input::EffectFailed`].
     Claim(InputId),
     /// `prompt` with the turn input of the batch (`render_turn_input_with`
-    /// with a new `TurnMarker` and the note). The result is
+    /// with a new `TurnMarker` and the extras). The result is
     /// [`Input::Prompted`].
-    Prompt(InputId, TurnBatch, TurnNote),
+    Prompt(InputId, TurnBatch, TurnExtras),
     FinishInputs {
         inputs: Vec<InputId>,
         turn: Option<TurnId>,
@@ -484,6 +711,8 @@ pub enum Effect {
     OpenSession {
         vendor: SessionId,
         route: Route,
+        /// M3: `adopted` and `restarted` rows wait for `MarkReady`.
+        origin: SessionOrigin,
     },
     /// Write the `turns` row. `input` is the input of `Prompt` or
     /// `PromptFirstTurn`, or `None` for a turn that the CLI started by itself
@@ -531,6 +760,49 @@ pub enum Effect {
     /// pending call. The actor ends when each `FinishInputs`, `SetStatus`
     /// and `EndSession` of the stop succeeded.
     StopDriver,
+    // M3 (`docs/design-m3.md`, section 6.4).
+    /// The first turn of the open session completed: `ready_at`.
+    MarkReady,
+    /// Write a new request. The result is [`Input::ApprovalOpened`].
+    OpenApproval(NewApproval),
+    /// The actor first writes `record` (the store refuses an answer to a
+    /// closed request with `Conflict`), then answers the driver. A
+    /// `Conflict` sends no driver answer.
+    AnswerPermission {
+        id: PermissionId,
+        decision: Decision,
+        /// The row, its new state and `remember`.
+        record: Option<(ApprovalId, ApprovalState, bool)>,
+    },
+    /// `open` -> `closed`: one request, or each open request of the member.
+    CloseApprovals(Option<PermissionId>),
+    /// `interrupt` of the driver, next to a pending call (section 10.2).
+    Interrupt,
+    /// `compact` with the keep text for the driver. The result is
+    /// [`Input::CompactDone`].
+    Compact(Option<String>),
+    /// A room event of the member, through the hub (section 11.2).
+    RoomEvent(RoomEventKind),
+    /// `after_tokens` of the last compaction.
+    MeasureCompaction(u64),
+    /// `ResetSeen` with the revisions of the card of this process (section
+    /// 8.5). The actor keeps them.
+    ResetSeen,
+    /// `prompt` with the handoff request text (section 8.6). The result is
+    /// [`Input::Prompted`].
+    PromptHandoff(InputId),
+    /// Write the handoff note into the open session row, before it ends.
+    SaveHandoff(String),
+    /// `set_model` and `set_permission_preset` with the parts that changed.
+    /// The result is [`Input::Applied`].
+    Apply {
+        model: Option<Option<String>>,
+        effort: Option<Option<Effort>>,
+        preset: Option<PermissionPreset>,
+    },
+    /// The answer to the command of this step (`Answer`, `Context`,
+    /// `StopTurn`, `StartFresh`).
+    Reply(Result<(), SupervisorError>),
 }
 
 /// An ID or a name from a driver or the hub, for `Debug` and `Log` texts. It
@@ -623,6 +895,7 @@ pub fn driver_error_name(error: &DriverError) -> &'static str {
         DriverError::Timeout(_) => "Timeout",
         DriverError::Exited { .. } => "Exited",
         DriverError::Process(_) => "Process",
+        DriverError::RestartNeeded(_) => "RestartNeeded",
     }
 }
 
@@ -648,7 +921,8 @@ impl fmt::Debug for RedactedDriverError<'_> {
             | DriverError::InvalidConfig(_)
             | DriverError::UnknownSession(_)
             | DriverError::Protocol(_)
-            | DriverError::Process(_) => write!(f, "{name}(..)"),
+            | DriverError::Process(_)
+            | DriverError::RestartNeeded(_) => write!(f, "{name}(..)"),
         }
     }
 }
@@ -730,10 +1004,10 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .field("id", &SafeId(id))
                 .field("ok", ok)
                 .finish_non_exhaustive(),
-            DriverEvent::PermissionRequest { id, tool, .. } => f
+            DriverEvent::PermissionRequest(request) => f
                 .debug_struct("PermissionRequest")
-                .field("id", &SafeId(id.as_str()))
-                .field("tool", &SafeId(tool))
+                .field("id", &SafeId(request.id.as_str()))
+                .field("tool", &SafeId(&request.tool))
                 .finish_non_exhaustive(),
             DriverEvent::PermissionClosed { id } => f
                 .debug_struct("PermissionClosed")
@@ -827,9 +1101,10 @@ impl fmt::Debug for Effect {
                 .debug_tuple("Resume")
                 .field(&SafeId(session.as_str()))
                 .finish(),
-            Effect::PromptFirstTurn(input) => f
+            Effect::PromptFirstTurn(input, kind) => f
                 .debug_tuple("PromptFirstTurn")
                 .field(&SafeId(input.as_str()))
+                .field(kind)
                 .finish(),
             Effect::Claim(input) => f
                 .debug_tuple("Claim")
@@ -855,10 +1130,15 @@ impl fmt::Debug for Effect {
                 .debug_tuple("SetStatus")
                 .field(&RedactedStatus(status))
                 .finish(),
-            Effect::OpenSession { vendor, route } => f
+            Effect::OpenSession {
+                vendor,
+                route,
+                origin,
+            } => f
                 .debug_struct("OpenSession")
                 .field("vendor", &SafeId(vendor.as_str()))
                 .field("route", route)
+                .field("origin", origin)
                 .finish(),
             Effect::BeginTurn { turn, input } => f
                 .debug_struct("BeginTurn")
@@ -888,6 +1168,59 @@ impl fmt::Debug for Effect {
                 .field("after", after)
                 .finish(),
             Effect::StopDriver => f.write_str("StopDriver"),
+            Effect::MarkReady => f.write_str("MarkReady"),
+            Effect::OpenApproval(approval) => {
+                f.debug_tuple("OpenApproval").field(approval).finish()
+            }
+            Effect::AnswerPermission {
+                id,
+                decision,
+                record,
+            } => f
+                .debug_struct("AnswerPermission")
+                .field("id", &SafeId(id.as_str()))
+                .field("decision", decision)
+                .field(
+                    "record",
+                    &record
+                        .as_ref()
+                        .map(|(approval, state, remember)| (approval, state, remember)),
+                )
+                .finish(),
+            Effect::CloseApprovals(id) => f
+                .debug_tuple("CloseApprovals")
+                .field(&id.as_ref().map(|id| SafeId(id.as_str())))
+                .finish(),
+            Effect::Interrupt => f.write_str("Interrupt"),
+            Effect::Compact(keep) => f
+                .debug_struct("Compact")
+                .field("keep", &keep.as_ref().map(String::len))
+                .finish(),
+            // A room event of the supervisor holds no text of the agent.
+            Effect::RoomEvent(kind) => f.debug_tuple("RoomEvent").field(&kind.type_str()).finish(),
+            Effect::MeasureCompaction(after) => {
+                f.debug_tuple("MeasureCompaction").field(after).finish()
+            }
+            Effect::ResetSeen => f.write_str("ResetSeen"),
+            Effect::PromptHandoff(input) => f
+                .debug_tuple("PromptHandoff")
+                .field(&SafeId(input.as_str()))
+                .finish(),
+            Effect::SaveHandoff(note) => write!(f, "SaveHandoff(<{} bytes>)", note.len()),
+            Effect::Apply {
+                model,
+                effort,
+                preset,
+            } => f
+                .debug_struct("Apply")
+                .field("model", &model.as_ref().map(|model| model.is_some()))
+                .field("effort", effort)
+                .field("preset", preset)
+                .finish(),
+            Effect::Reply(result) => f
+                .debug_tuple("Reply")
+                .field(&result.as_ref().err())
+                .finish(),
         }
     }
 }
@@ -941,6 +1274,33 @@ impl fmt::Debug for Input {
                 .finish(),
             Input::Timer => f.write_str("Timer"),
             Input::WorkspaceFailed(text) => write!(f, "WorkspaceFailed(<{} bytes>)", text.len()),
+            Input::Answer { approval, answer } => f
+                .debug_struct("Answer")
+                .field("approval", approval)
+                .field("answer", answer)
+                .finish(),
+            Input::ApprovalOpened(id, result) => f
+                .debug_tuple("ApprovalOpened")
+                .field(&SafeId(id.as_str()))
+                .field(&result.as_ref().map_err(|_| "store error"))
+                .finish(),
+            Input::RulesChanged(rules) => f.debug_tuple("RulesChanged").field(rules).finish(),
+            Input::Context { request, trigger } => f
+                .debug_struct("Context")
+                .field("request", request)
+                .field("trigger", trigger)
+                .finish(),
+            Input::CompactDone(result) => f
+                .debug_tuple("CompactDone")
+                .field(&RedactedResult(result.as_ref().map(|()| None)))
+                .finish(),
+            Input::StopTurn => f.write_str("StopTurn"),
+            Input::StartFresh => f.write_str("StartFresh"),
+            Input::Edited(_) => f.write_str("Edited(..)"),
+            Input::Applied(result) => f
+                .debug_tuple("Applied")
+                .field(&RedactedResult(result.as_ref().map(|()| None)))
+                .finish(),
         }
     }
 }
@@ -970,7 +1330,8 @@ fn definite_launch_error(error: &DriverError) -> Option<MemberErrorKind> {
         | DriverError::Protocol(_)
         | DriverError::Timeout(_)
         | DriverError::Exited { .. }
-        | DriverError::Process(_) => None,
+        | DriverError::Process(_)
+        | DriverError::RestartNeeded(_) => None,
     }
 }
 
@@ -982,7 +1343,7 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::TextDelta { .. } => "TextDelta",
         DriverEvent::ToolCall { .. } => "ToolCall",
         DriverEvent::ToolResult { .. } => "ToolResult",
-        DriverEvent::PermissionRequest { .. } => "PermissionRequest",
+        DriverEvent::PermissionRequest(_) => "PermissionRequest",
         DriverEvent::PermissionClosed { .. } => "PermissionClosed",
         DriverEvent::Usage { .. } => "Usage",
         DriverEvent::TurnCompleted { .. } => "TurnCompleted",
@@ -997,7 +1358,7 @@ fn effect_name(effect: &Effect) -> &'static str {
     match effect {
         Effect::Start => "Start",
         Effect::Resume(_) => "Resume",
-        Effect::PromptFirstTurn(_) => "PromptFirstTurn",
+        Effect::PromptFirstTurn(..) => "PromptFirstTurn",
         Effect::Claim(_) => "Claim",
         Effect::Prompt(..) => "Prompt",
         Effect::FinishInputs { .. } => "FinishInputs",
@@ -1014,6 +1375,19 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::Log(_) => "Log",
         Effect::WakeAt { .. } => "WakeAt",
         Effect::StopDriver => "StopDriver",
+        Effect::MarkReady => "MarkReady",
+        Effect::OpenApproval(_) => "OpenApproval",
+        Effect::AnswerPermission { .. } => "AnswerPermission",
+        Effect::CloseApprovals(_) => "CloseApprovals",
+        Effect::Interrupt => "Interrupt",
+        Effect::Compact(_) => "Compact",
+        Effect::RoomEvent(_) => "RoomEvent",
+        Effect::MeasureCompaction(_) => "MeasureCompaction",
+        Effect::ResetSeen => "ResetSeen",
+        Effect::PromptHandoff(_) => "PromptHandoff",
+        Effect::SaveHandoff(_) => "SaveHandoff",
+        Effect::Apply { .. } => "Apply",
+        Effect::Reply(_) => "Reply",
     }
 }
 
@@ -1067,12 +1441,16 @@ impl Machine {
                     out.push(Effect::EndSession);
                 }
                 // The next startup recovers what a stopped actor left.
-                _ => Self::log(out, "the member is stopped; the input is ignored"),
+                other => {
+                    Self::log(out, "the member is stopped; the input is ignored");
+                    Self::refuse(&other, out);
+                }
             }
             return;
         }
         if !self.begun && !matches!(input, Input::Begin | Input::Shutdown | Input::Stop { .. }) {
             Self::log(out, "an input before Begin is ignored");
+            Self::refuse(&input, out);
             return;
         }
         match input {
@@ -1091,7 +1469,59 @@ impl Machine {
             Input::Stop { end_session } => self.on_stop(end_session, out),
             Input::Timer => self.on_timer(out),
             Input::WorkspaceFailed(text) => self.on_workspace_failed(text, out),
+            // M3: the hook files (`docs/design-m3.md`, section 6.3).
+            Input::Answer { approval, answer } => self.on_answer(approval, answer, out),
+            Input::ApprovalOpened(id, result) => self.on_approval_opened(id, result, out),
+            Input::RulesChanged(rules) => self.on_rules(rules, out),
+            Input::Context { request, trigger } => self.on_context(request, trigger, out),
+            Input::CompactDone(result) => {
+                if self.take_call(&Call::Compact, "CompactDone", out) {
+                    let exit = self.exit_seen.take();
+                    self.on_compact_result(result, out);
+                    if let Some(code) = exit {
+                        self.on_exit(code, out);
+                    }
+                }
+            }
+            Input::StopTurn => self.on_stop_turn(out),
+            Input::StartFresh => self.on_start_fresh(out),
+            Input::Edited(settings) => self.on_edited(settings, out),
+            Input::Applied(result) => {
+                if self.take_call(&Call::Apply, "Applied", out) {
+                    let exit = self.exit_seen.take();
+                    self.on_applied(result, out);
+                    if let Some(code) = exit {
+                        self.on_exit(code, out);
+                    }
+                }
+            }
         }
+    }
+
+    /// The reply to a command that the machine ignores: `NotRunning`. An
+    /// input with no reply gives nothing.
+    fn refuse(input: &Input, out: &mut Vec<Effect>) {
+        if matches!(
+            input,
+            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn | Input::StartFresh
+        ) {
+            out.push(Effect::Reply(Err(SupervisorError::NotRunning)));
+        }
+    }
+
+    /// Takes the pending call when it is `call` (`Compact` or `Apply`). A
+    /// result in `error` only ends the call.
+    fn take_call(&mut self, call: &Call, name: &str, out: &mut Vec<Effect>) -> bool {
+        if self.call.as_ref() != Some(call) {
+            Self::log(out, format!("{name} with no such pending call is ignored"));
+            return false;
+        }
+        self.call = None;
+        if self.state == MemberState::Error {
+            Self::log(out, format!("{name} after the member error is ignored"));
+            return false;
+        }
+        true
     }
 
     /// The work that is due after each input: a claim in `idle` or `held`,
@@ -1100,7 +1530,8 @@ impl Machine {
         if self.state == MemberState::Stopped || self.call.is_some() {
             return;
         }
-        match self.state {
+        let state = self.state;
+        match state {
             MemberState::Error => {
                 self.drop_driver(out);
                 if self.retry_pending {
@@ -1108,6 +1539,12 @@ impl Machine {
                     self.retry(out);
                 }
             }
+            // `docs/design-m3.md`, section 6.3: a pending Edit, then a queued
+            // compaction or restart, then the claim. A step that started
+            // waits for its end.
+            MemberState::Idle | MemberState::Held
+                if self.claim.is_none()
+                    && (self.due_apply_step(out) || self.due_context_step(out)) => {}
             MemberState::Idle | MemberState::Held if self.want_claim && self.claim.is_none() => {
                 let input = (self.next_input_id)();
                 self.claim = Some(input.clone());
@@ -1139,12 +1576,15 @@ impl Machine {
     }
 
     /// `Start` with no open session, else `Resume`. Drops the old driver first.
+    /// M3: with no open session and a session to adopt, `Resume` of that
+    /// session (`docs/design-m3.md`, section 9.3).
     fn launch(&mut self, restarting: bool, out: &mut Vec<Effect>) {
         self.drop_driver(out);
         self.restarting = restarting;
         self.exit_seen = None;
         self.new_session = None;
-        let resume = self.open_session.is_some();
+        self.adopting = self.open_session.is_none() && self.adopt.is_some();
+        let resume = self.open_session.is_some() || self.adopting;
         self.launch = Some(Launch {
             resume,
             ready: None,
@@ -1157,7 +1597,7 @@ impl Machine {
             // session has none of it, so its turns get no note (#170).
             self.lost_output.clear();
         }
-        out.push(match &self.open_session {
+        out.push(match self.open_session.as_ref().or(self.adopt.as_ref()) {
             Some(session) => Effect::Resume(session.clone()),
             None => Effect::Start,
         });
@@ -1292,7 +1732,7 @@ impl Machine {
         };
         launch.ready = Some(route);
         self.route = Some(route);
-        if launch.resume && self.open_session.as_ref() != Some(session) {
+        if launch.resume && self.open_session.as_ref().or(self.adopt.as_ref()) != Some(session) {
             Self::log(
                 out,
                 format!(
@@ -1317,24 +1757,141 @@ impl Machine {
         match result {
             // A resumed session needs no first turn (design 10, item 9). Its
             // row is open; keep its route for a reopen after a late
-            // `EndSession`.
+            // `EndSession`. M3 (`docs/design-m3.md`, sections 6.5 and 9.3): a
+            // session that is not ready runs its first turn again, and an
+            // adopted session opens its row at once (it is durable).
             None => {
                 self.open_route = Some(route);
-                self.become_idle(out);
+                if std::mem::take(&mut self.adopting)
+                    && let Some(vendor) = self.adopt.take()
+                {
+                    self.open_session = Some(vendor.clone());
+                    self.open_origin = SessionOrigin::Adopted;
+                    out.push(Effect::OpenSession {
+                        vendor,
+                        route,
+                        origin: SessionOrigin::Adopted,
+                    });
+                }
+                match self.resume_kind {
+                    Some(kind) => self.prompt_first_turn(kind, out),
+                    None => self.become_idle(out),
+                }
             }
             Some(session) => {
                 self.new_session = Some((session, route));
-                let input = (self.next_input_id)();
-                self.turn = Some(Turn::new(input.clone(), true, Vec::new()));
-                self.call = Some(Call::Prompt(input.clone()));
-                out.push(Effect::PromptFirstTurn(input));
+                let kind = self.start_kind;
+                self.prompt_first_turn(kind, out);
             }
         }
+    }
+
+    /// The first turn of the session, of this kind.
+    fn prompt_first_turn(&mut self, kind: FirstTurnKind, out: &mut Vec<Effect>) {
+        let input = (self.next_input_id)();
+        let mut turn = Turn::new(input.clone(), true, Vec::new());
+        turn.kind = kind;
+        self.turn = Some(turn);
+        self.call = Some(Call::Prompt(input.clone()));
+        out.push(Effect::PromptFirstTurn(input, kind));
+    }
+
+    // ---- the M3 sequences of `docs/design-m3.md`, section 6.4 ----
+
+    /// Restart with handoff (section 8.6): the note goes into the open row
+    /// before it ends, then a new session whose first turn is `Handoff`.
+    /// The caller checks that no call is pending.
+    #[allow(dead_code, reason = "machine/context.rs calls it (#279)")]
+    fn restart_with_handoff(&mut self, note: String, out: &mut Vec<Effect>) {
+        out.push(Effect::SaveHandoff(note));
+        self.end_session_for_restart(FirstTurnKind::Handoff, out);
+    }
+
+    /// Start fresh (section 9.4): the open row ends, then a new session whose
+    /// first turn is `StartFresh`. The caller checks that no call is pending.
+    #[allow(dead_code, reason = "machine/session.rs calls it (#280)")]
+    fn start_fresh_session(&mut self, out: &mut Vec<Effect>) {
+        self.adopt = None;
+        self.restarts = 0;
+        self.end_session_for_restart(FirstTurnKind::StartFresh, out);
+    }
+
+    /// `EndSession`, `SetStatus(starting)`, `DropDriver`, `Start` with the
+    /// first turn `kind`.
+    fn end_session_for_restart(&mut self, kind: FirstTurnKind, out: &mut Vec<Effect>) {
+        out.push(Effect::EndSession);
+        self.open_session = None;
+        self.open_route = None;
+        self.resume_kind = None;
+        self.start_kind = kind;
+        self.state = MemberState::Starting;
+        self.error = None;
+        self.hold = None;
+        self.set_status(out);
+        self.launch(false, out);
+    }
+
+    /// Reload (section 10.1): a new process on the open session, with the
+    /// new launch settings. The caller checks that no call is pending.
+    #[allow(dead_code, reason = "machine/session.rs calls it (#280)")]
+    fn reload(&mut self, out: &mut Vec<Effect>) {
+        self.state = MemberState::Starting;
+        self.hold = None;
+        self.set_status(out);
+        self.launch(false, out);
+    }
+
+    /// The handoff request turn (section 8.6): state `compacting`, then
+    /// `PromptHandoff`. The caller checks that no call is pending.
+    #[allow(dead_code, reason = "machine/context.rs calls it (#279)")]
+    fn prompt_handoff(&mut self, out: &mut Vec<Effect>) {
+        let input = (self.next_input_id)();
+        let mut turn = Turn::new(input.clone(), false, Vec::new());
+        turn.handoff = true;
+        self.turn = Some(turn);
+        self.call = Some(Call::Prompt(input.clone()));
+        self.state = MemberState::Compacting;
+        self.hold = None;
+        self.want_claim = false;
+        self.set_status(out);
+        out.push(Effect::PromptHandoff(input));
+    }
+
+    /// The compaction step (section 8.3): state `compacting`, then
+    /// `Compact`. The result is `CompactDone`. The caller checks that no
+    /// call is pending.
+    #[allow(dead_code, reason = "machine/context.rs calls it (#279)")]
+    fn issue_compact(&mut self, keep: Option<String>, out: &mut Vec<Effect>) {
+        self.call = Some(Call::Compact);
+        self.state = MemberState::Compacting;
+        self.hold = None;
+        self.want_claim = false;
+        self.set_status(out);
+        out.push(Effect::Compact(keep));
+    }
+
+    /// The apply step of an Edit (section 10.1). The state stays; no claim
+    /// occurs while the call is pending. The result is `Applied`.
+    #[allow(dead_code, reason = "machine/session.rs calls it (#280)")]
+    fn issue_apply(
+        &mut self,
+        model: Option<Option<String>>,
+        effort: Option<Option<Effort>>,
+        preset: Option<PermissionPreset>,
+        out: &mut Vec<Effect>,
+    ) {
+        self.call = Some(Call::Apply);
+        out.push(Effect::Apply {
+            model,
+            effort,
+            preset,
+        });
     }
 
     fn launch_failed(&mut self, error: DriverError, out: &mut Vec<Effect>) {
         let resume = self.launch.as_ref().is_some_and(|launch| launch.resume);
         self.launch = None;
+        let adopting = std::mem::take(&mut self.adopting);
         let exit = self.exit_seen.take();
         // A definite error wins over a seen exit: the driver can stop its
         // process after a failed check.
@@ -1343,12 +1900,29 @@ impl Machine {
             return;
         }
         match error {
+            // `docs/design-m3.md`, section 9.3: the CLI does not know the
+            // session to adopt. No new session: the user chose that one.
+            DriverError::UnknownSession(_) if resume && adopting => {
+                self.enter_error(
+                    MemberErrorKind::SessionNotFound,
+                    "the CLI does not know the session to adopt".to_owned(),
+                    false,
+                    out,
+                );
+            }
             DriverError::UnknownSession(_) if resume => {
                 // Design 7: end the session row and start a new session. An
                 // automatic restart stays automatic.
                 out.push(Effect::EndSession);
                 self.open_session = None;
                 self.open_route = None;
+                // A handoff or a Start fresh that was not ready runs in the
+                // new session (`docs/design-m3.md`, section 6.5).
+                if let Some(kind) = self.resume_kind.take()
+                    && kind != FirstTurnKind::Adopted
+                {
+                    self.start_kind = kind;
+                }
                 let restarting = self.restarting;
                 self.launch(restarting, out);
             }
@@ -1429,6 +2003,9 @@ impl Machine {
                 }),
             ) => Self::log(out, "a Wake in a rate-limited hold waits for the timer"),
             (MemberState::Held, _) => self.want_claim = true,
+            // `docs/design-m3.md`, section 6.2: the claim waits for the end
+            // of the turn or of the step.
+            (MemberState::NeedsApproval | MemberState::Compacting, _) => self.want_claim = true,
             _ => {}
         }
     }
@@ -1563,15 +2140,14 @@ impl Machine {
             self.hold = None;
             self.want_claim = false;
             let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
-            let note = if seqs.iter().any(|seq| self.lost_output.contains(seq)) {
-                TurnNote::OutputLost
-            } else {
-                TurnNote::Plain
+            let extras = TurnExtras {
+                output_lost: seqs.iter().any(|seq| self.lost_output.contains(seq)),
+                keep: self.keep_text(),
             };
             self.turn = Some(Turn::new(input.clone(), false, seqs));
             self.call = Some(Call::Prompt(input.clone()));
             self.set_status(out);
-            out.push(Effect::Prompt(input, batch, note));
+            out.push(Effect::Prompt(input, batch, extras));
         } else {
             // The member left `idle` while the claim was open. The deliveries
             // did not reach a turn, so no attempt is counted.
@@ -1719,11 +2295,28 @@ impl Machine {
 
     /// Opens the new session at the first sign that its first turn ran
     /// (PRD 6.1).
+    ///
+    /// M3 (`docs/design-m3.md`, section 6.5): the origin is `restarted` for
+    /// the first turn `Handoff` and `StartFresh`. Such a row is not ready
+    /// until its first turn completed, so the kind goes to `resume_kind`.
     fn open_new_session(&mut self, out: &mut Vec<Effect>) {
         if let Some((vendor, route)) = self.new_session.take() {
+            let kind = std::mem::replace(&mut self.start_kind, FirstTurnKind::Plain);
+            let origin = match kind {
+                FirstTurnKind::Handoff | FirstTurnKind::StartFresh => SessionOrigin::Restarted,
+                FirstTurnKind::Plain | FirstTurnKind::Adopted => SessionOrigin::Started,
+            };
+            if kind != FirstTurnKind::Plain {
+                self.resume_kind = Some(kind);
+            }
             self.open_session = Some(vendor.clone());
             self.open_route = Some(route);
-            out.push(Effect::OpenSession { vendor, route });
+            self.open_origin = origin;
+            out.push(Effect::OpenSession {
+                vendor,
+                route,
+                origin,
+            });
         }
     }
 
@@ -1937,6 +2530,7 @@ impl Machine {
         out: &mut Vec<Effect>,
     ) {
         self.cli_turn = None;
+        self.close_approvals(out);
         out.push(Effect::EndTurn {
             turn: turn_id.clone(),
             stop,
@@ -2064,6 +2658,9 @@ impl Machine {
             );
             return;
         };
+        // `docs/design-m3.md`, section 7.3: the requests of the turn end
+        // first.
+        self.close_approvals(out);
         if turn.begun {
             out.push(Effect::EndTurn {
                 turn: turn_id.clone(),
@@ -2083,11 +2680,22 @@ impl Machine {
             }
         }
         self.last_turn = Some(turn_id.clone());
+        if turn.handoff {
+            // Section 8.6: the hook of `context.rs` decides the next step.
+            // The turn has no delivery and is no progress.
+            self.on_handoff_turn_end(turn_id, stop, turn.text, out);
+            return;
+        }
         if turn.first {
             // A failed first turn still made the session durable: the member
             // is `idle` (design 4.2). A first turn is not progress: a loop of
             // first turns and exits must end (design 4.2).
             self.keep_lost_output(&turn, stop);
+            // M3 (section 6.5): the session is ready.
+            if stop != StopReason::Failed && turn.kind != FirstTurnKind::Plain {
+                self.resume_kind = None;
+                out.push(Effect::MarkReady);
+            }
             if stop == StopReason::Failed {
                 Self::log(out, "the first turn failed");
                 // `docs/design-m2.md`, section 6.2: a rate-limited first turn
@@ -2101,6 +2709,8 @@ impl Machine {
             // Progress: a turn with deliveries that the session handled. Only
             // such a turn gives the automatic restarts back.
             self.finish_turn_inputs(turn, turn_id, stop, out);
+            // M3 (section 8.2): the threshold and the keep text.
+            self.on_input_turn_end(stop, out);
         } else {
             // Issue #201: only a `TurnCompleted` that lists the input finishes
             // it as done. Both drivers list the input of each turn of a
@@ -2186,9 +2796,24 @@ impl Machine {
                     out.push(Effect::OpenSession {
                         vendor: vendor.clone(),
                         route,
+                        origin: self.open_origin,
                     });
                 }
             }
+            // M3: `ready_at` is written at most one time; send it again.
+            Effect::MarkReady => {
+                Self::log(out, "MarkReady failed; send it again");
+                out.push(effect);
+            }
+            Effect::OpenApproval(_)
+            | Effect::AnswerPermission { .. }
+            | Effect::CloseApprovals(_) => {
+                self.on_approval_effect_failed(effect, out);
+            }
+            Effect::RoomEvent(_)
+            | Effect::MeasureCompaction(_)
+            | Effect::ResetSeen
+            | Effect::SaveHandoff(_) => self.on_context_effect_failed(effect, out),
             Effect::BeginTurn { .. }
             | Effect::EndTurn { .. }
             | Effect::MarkCliTurn(_)
@@ -2200,13 +2825,18 @@ impl Machine {
             }
             Effect::Start
             | Effect::Resume(_)
-            | Effect::PromptFirstTurn(_)
+            | Effect::PromptFirstTurn(..)
             | Effect::Prompt(..)
             | Effect::DropDriver
             | Effect::ShutdownDriver
             | Effect::Log(_)
             | Effect::WakeAt { .. }
-            | Effect::StopDriver => {
+            | Effect::StopDriver
+            | Effect::Interrupt
+            | Effect::Compact(_)
+            | Effect::PromptHandoff(_)
+            | Effect::Apply { .. }
+            | Effect::Reply(_) => {
                 Self::log(
                     out,
                     format!("EffectFailed is not the result of {name}; it is ignored"),
@@ -2282,16 +2912,23 @@ impl Machine {
                 }
                 self.transcript(event, out);
             }
-            DriverEvent::Error { .. }
-            | DriverEvent::TextDelta { .. }
-            | DriverEvent::ToolCall { .. }
-            | DriverEvent::ToolResult { .. }
-            | DriverEvent::Usage { .. } => self.transcript(event, out),
-            DriverEvent::PermissionRequest { .. }
-            | DriverEvent::PermissionClosed { .. }
-            | DriverEvent::Compacted { .. } => {
-                Self::log(out, format!("{} is not handled in M1", event_name(&event)));
+            DriverEvent::TextDelta { ref text } => {
+                // Section 8.6: the text of the handoff request turn is the
+                // note.
+                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.handoff) {
+                    turn.join_text(text);
+                }
+                self.transcript(event, out);
             }
+            DriverEvent::Error { .. }
+            | DriverEvent::ToolCall { .. }
+            | DriverEvent::ToolResult { .. } => self.transcript(event, out),
+            // M3: the hook files (`docs/design-m3.md`, section 6.3).
+            DriverEvent::Usage { .. } => self.on_usage(event, out),
+            DriverEvent::PermissionRequest(_) | DriverEvent::PermissionClosed { .. } => {
+                self.on_permission(event, out);
+            }
+            DriverEvent::Compacted { .. } => self.on_compacted(event, out),
         }
     }
 
@@ -2365,6 +3002,7 @@ impl Machine {
     /// A turn that the CLI started by itself gets only its `EndTurn`: it has
     /// no input (issue #195).
     fn abort_turn(&mut self, stop: StopReason, count_attempt: bool, out: &mut Vec<Effect>) {
+        self.close_approvals(out);
         if let Some(id) = self.cli_turn.take() {
             out.push(Effect::EndTurn {
                 turn: id.clone(),
@@ -2385,7 +3023,8 @@ impl Machine {
             });
             self.last_turn = Some(id.clone());
         }
-        if !turn.first {
+        // The handoff request turn carries no delivery.
+        if !turn.first && !turn.handoff {
             out.push(Effect::FinishInputs {
                 inputs: vec![turn.input],
                 turn: turn.id,
@@ -2580,12 +3219,14 @@ impl Machine {
         self.retry_pending = false;
         self.want_claim = false;
         self.driver = false;
+        self.adopting = false;
         self.tools.clear();
     }
 
     /// Ends the open turn and the turn of the CLI (`Interrupted`), and
     /// returns the open input and the open claim with no attempt counted.
     fn end_open_work(&mut self, out: &mut Vec<Effect>) {
+        self.close_approvals(out);
         let mut inputs = Vec::new();
         let mut turn_id = None;
         if let Some(id) = self.cli_turn.take() {
@@ -2603,7 +3244,7 @@ impl Machine {
                     stop: StopReason::Interrupted,
                 });
             }
-            if !turn.first {
+            if !turn.first && !turn.handoff {
                 inputs.push(turn.input);
             }
             turn_id = turn.id;
@@ -2671,6 +3312,7 @@ mod tests {
             roster: None,
             brief: None,
             needs_routing: 0,
+            you: None,
         }
     }
 
@@ -2680,6 +3322,8 @@ mod tests {
             error: None,
             route: Some(ROUTE),
             hold: None,
+            context: None,
+            queued: None,
         }
     }
 
@@ -2746,7 +3390,7 @@ mod tests {
         assert_eq!(run(&mut m, Input::Started(Ok(session("s1")))), vec![]);
         assert_eq!(
             run(&mut m, ready("s1")),
-            vec![Effect::PromptFirstTurn(input(1))]
+            vec![Effect::PromptFirstTurn(input(1), FirstTurnKind::Plain)]
         );
         m
     }
@@ -2792,7 +3436,7 @@ mod tests {
             run(m, Input::Claimed(claim.clone(), Some(batch()))),
             vec![
                 Effect::SetStatus(status(MemberState::Running)),
-                Effect::Prompt(claim.clone(), batch(), TurnNote::Plain)
+                Effect::Prompt(claim.clone(), batch(), TurnExtras::default())
             ]
         );
         assert_eq!(run(m, Input::Prompted(claim.clone(), Ok(turn(id)))), vec![]);
@@ -2813,9 +3457,9 @@ mod tests {
     }
 
     /// The note of the `Prompt` effect in `effects`.
-    fn prompt_note(effects: &[Effect]) -> Option<TurnNote> {
+    fn prompt_note(effects: &[Effect]) -> Option<TurnExtras> {
         effects.iter().find_map(|effect| match effect {
-            Effect::Prompt(_, _, note) => Some(*note),
+            Effect::Prompt(_, _, extras) => Some(extras.clone()),
             _ => None,
         })
     }
@@ -2851,7 +3495,13 @@ mod tests {
         // The hub answers the claim before the `Exited` of the driver: the
         // prompt goes to the dying driver, with the note, and is refused.
         let effects = run(&mut m, Input::Claimed(input(2), Some(batch())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::OutputLost));
+        assert_eq!(
+            prompt_note(&effects),
+            Some(TurnExtras {
+                output_lost: true,
+                keep: None
+            })
+        );
         let effects = run(
             &mut m,
             Input::Prompted(input(2), Err(DriverError::Exited { code: None })),
@@ -2867,7 +3517,13 @@ mod tests {
         let effects = run(&mut m, ready("s0"));
         assert_eq!(effects.last(), Some(&Effect::Claim(input(3))));
         let effects = run(&mut m, Input::Claimed(input(3), Some(batch())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::OutputLost));
+        assert_eq!(
+            prompt_note(&effects),
+            Some(TurnExtras {
+                output_lost: true,
+                keep: None
+            })
+        );
         run(&mut m, Input::Prompted(input(3), Ok(turn("t2"))));
         run(&mut m, started("t2"));
         let effects = run(
@@ -2877,13 +3533,13 @@ mod tests {
         assert_eq!(effects.last(), Some(&Effect::Claim(input(4))));
         // The completed turn handled the messages: no note again.
         let effects = run(&mut m, Input::Claimed(input(4), Some(batch())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        assert_eq!(prompt_note(&effects), Some(TurnExtras::default()));
         run(&mut m, Input::Prompted(input(4), Ok(turn("t3"))));
         run(&mut m, started("t3"));
         // A turn that fails with no lost output gives no note.
         run(&mut m, completed("t3", StopReason::Failed, vec![input(4)]));
         let effects = run(&mut m, Input::Claimed(input(5), Some(batch())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        assert_eq!(prompt_note(&effects), Some(TurnExtras::default()));
     }
 
     /// Review round 1 of PR #180, P2-2: the note is true only in the same
@@ -2904,7 +3560,7 @@ mod tests {
         assert_eq!(effects.last(), Some(&Effect::Start));
         run(&mut m, Input::Started(Ok(session("s1"))));
         let effects = run(&mut m, ready("s1"));
-        let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+        let Some(Effect::PromptFirstTurn(first, _)) = effects.last().cloned() else {
             panic!("{effects:?}");
         };
         run(&mut m, Input::Prompted(first.clone(), Ok(turn("t2"))));
@@ -2913,7 +3569,7 @@ mod tests {
         assert_eq!(m.state(), MemberState::Idle);
         // The claim `in-2` of the failed turn stayed open over the restart.
         let effects = run(&mut m, Input::Claimed(input(2), Some(batch())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        assert_eq!(prompt_note(&effects), Some(TurnExtras::default()));
     }
 
     /// Issue #170: the note goes only to a batch with a message of the lost
@@ -2935,7 +3591,7 @@ mod tests {
         let mut other = batch();
         other.items[0].seq = 7;
         let effects = run(&mut m, Input::Claimed(input(2), Some(other.clone())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        assert_eq!(prompt_note(&effects), Some(TurnExtras::default()));
         run(&mut m, Input::Prompted(input(2), Ok(turn("t2"))));
         run(&mut m, started("t2"));
         run(
@@ -2945,7 +3601,13 @@ mod tests {
         let mut both = batch();
         both.items.extend(other.items);
         let effects = run(&mut m, Input::Claimed(input(3), Some(both)));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::OutputLost));
+        assert_eq!(
+            prompt_note(&effects),
+            Some(TurnExtras {
+                output_lost: true,
+                keep: None
+            })
+        );
         // A lost output in a first turn gives no note: it has no message.
         let mut m = prompting_first_turn();
         run(&mut m, Input::Prompted(input(1), Ok(turn("t1"))));
@@ -2953,7 +3615,7 @@ mod tests {
         run(&mut m, output_lost());
         run(&mut m, completed("t1", StopReason::Failed, vec![input(1)]));
         let effects = run(&mut m, Input::Claimed(input(2), Some(batch())));
-        assert_eq!(prompt_note(&effects), Some(TurnNote::Plain));
+        assert_eq!(prompt_note(&effects), Some(TurnExtras::default()));
     }
 
     /// Each input after a shutdown gives only `Log`, and `Shutdown` gives
@@ -3015,7 +3677,7 @@ mod tests {
         assert_eq!(run(&mut m, ready("s1")), vec![]);
         assert_eq!(
             run(&mut m, Input::Started(Ok(session("s1")))),
-            vec![Effect::PromptFirstTurn(input(1))]
+            vec![Effect::PromptFirstTurn(input(1), FirstTurnKind::Plain)]
         );
         // A second `SessionReady` does nothing.
         assert_eq!(run(&mut m, ready("s1")), vec![]);
@@ -3033,7 +3695,8 @@ mod tests {
             vec![
                 Effect::OpenSession {
                     vendor: session("s1"),
-                    route: ROUTE
+                    route: ROUTE,
+                    origin: crate::model::SessionOrigin::Started,
                 },
                 Effect::BeginTurn {
                     turn: turn("t1"),
@@ -3187,7 +3850,7 @@ mod tests {
             run(&mut m, Input::Claimed(input(2), Some(batch()))),
             vec![
                 Effect::SetStatus(status(MemberState::Running)),
-                Effect::Prompt(input(2), batch(), TurnNote::Plain)
+                Effect::Prompt(input(2), batch(), TurnExtras::default())
             ]
         );
         assert_eq!(m.status().hold, None);
@@ -4098,6 +4761,8 @@ mod tests {
                     }),
                     route: Some(ROUTE),
                     hold: None,
+                    context: None,
+                    queued: None,
                 }),
                 Effect::DropDriver
             ]
@@ -4371,7 +5036,7 @@ mod tests {
         run(&mut m, Input::Started(Ok(session("s1"))));
         assert_eq!(
             run(&mut m, ready("s1")),
-            vec![Effect::PromptFirstTurn(input(1))]
+            vec![Effect::PromptFirstTurn(input(1), FirstTurnKind::Plain)]
         );
     }
 
@@ -4479,7 +5144,8 @@ mod tests {
             vec![
                 Effect::OpenSession {
                     vendor: session("s1"),
-                    route: ROUTE
+                    route: ROUTE,
+                    origin: crate::model::SessionOrigin::Started,
                 },
                 Effect::SetStatus(status(MemberState::Idle)),
                 Effect::Claim(input(2))
@@ -4617,7 +5283,7 @@ mod tests {
                 let session_id = format!("s{round}");
                 run(&mut m, Input::Started(Ok(session(&session_id))));
                 let effects = run(&mut m, ready(&session_id));
-                let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+                let Some(Effect::PromptFirstTurn(first, _)) = effects.last().cloned() else {
                     panic!("no first turn: {effects:?}");
                 };
                 let turn_id = format!("t{round}");
@@ -4717,21 +5383,27 @@ mod tests {
                 kind: ErrorKind::Other,
                 recoverable: true,
             },
-            DriverEvent::PermissionRequest {
+            DriverEvent::PermissionRequest(Box::new(crate::drivers::PermissionRequest {
                 id: crate::model::PermissionId::from("p"),
                 tool: "Bash".to_owned(),
                 input: serde_json::json!({ "command": secret }),
-            },
+                key: String::new(),
+                note: None,
+            })),
         ];
         let mut texts = vec![
             format!(
                 "{:?}",
-                Effect::Prompt(input(1), hostile.clone(), TurnNote::Plain)
+                Effect::Prompt(input(1), hostile.clone(), TurnExtras::default())
             ),
             format!("{:?}", Input::Claimed(input(1), Some(hostile.clone()))),
             format!(
                 "{:?}",
-                Input::EffectFailed(Effect::Prompt(input(1), hostile.clone(), TurnNote::Plain))
+                Input::EffectFailed(Effect::Prompt(
+                    input(1),
+                    hostile.clone(),
+                    TurnExtras::default()
+                ))
             ),
         ];
         for event in events {
@@ -4781,7 +5453,8 @@ mod tests {
             effects[0],
             Effect::OpenSession {
                 vendor: session("s1"),
-                route: ROUTE
+                route: ROUTE,
+                origin: crate::model::SessionOrigin::Started,
             }
         );
         assert_eq!(
@@ -4790,7 +5463,8 @@ mod tests {
                 Effect::EndSession,
                 Effect::OpenSession {
                     vendor: session("s1"),
-                    route: ROUTE
+                    route: ROUTE,
+                    origin: crate::model::SessionOrigin::Started,
                 }
             ]
         );
@@ -4942,11 +5616,13 @@ mod tests {
                     ok: false,
                     summary: token.to_owned(),
                 },
-                DriverEvent::PermissionRequest {
+                DriverEvent::PermissionRequest(Box::new(crate::drivers::PermissionRequest {
                     id: PermissionId::from(token),
                     tool: token.to_owned(),
                     input: json,
-                },
+                    key: String::new(),
+                    note: None,
+                })),
                 DriverEvent::PermissionClosed {
                     id: PermissionId::from(token),
                 },
@@ -4989,6 +5665,7 @@ mod tests {
                 }]),
                 brief: None,
                 needs_routing: 0,
+                you: None,
             }
         }
 
@@ -4997,9 +5674,9 @@ mod tests {
             let turn_id = TurnId::from(token);
             let mut list = vec![
                 Effect::Resume(SessionId::from(token)),
-                Effect::PromptFirstTurn(id.clone()),
+                Effect::PromptFirstTurn(id.clone(), FirstTurnKind::Plain),
                 Effect::Claim(id.clone()),
-                Effect::Prompt(id.clone(), secret_batch(token), TurnNote::Plain),
+                Effect::Prompt(id.clone(), secret_batch(token), TurnExtras::default()),
                 Effect::FinishInputs {
                     inputs: vec![id.clone()],
                     turn: Some(turn_id.clone()),
@@ -5013,10 +5690,13 @@ mod tests {
                     }),
                     route: Some(Route::Subscription),
                     hold: None,
+                    context: None,
+                    queued: None,
                 }),
                 Effect::OpenSession {
                     vendor: SessionId::from(token),
                     route: Route::Subscription,
+                    origin: crate::model::SessionOrigin::Started,
                 },
                 Effect::BeginTurn {
                     turn: turn_id.clone(),
@@ -5409,11 +6089,13 @@ mod tests {
         let open = Effect::OpenSession {
             vendor: session("s1"),
             route: ROUTE,
+            origin: crate::model::SessionOrigin::Started,
         };
         assert_eq!(run(&mut m, Input::EffectFailed(open.clone())), vec![open]);
         let old = Effect::OpenSession {
             vendor: session("s0"),
             route: ROUTE,
+            origin: crate::model::SessionOrigin::Started,
         };
         assert_eq!(run(&mut m, Input::EffectFailed(old)), vec![]);
         // The machine opened `s1`: after the late `EndSession` it opens the
@@ -5424,7 +6106,8 @@ mod tests {
                 Effect::EndSession,
                 Effect::OpenSession {
                     vendor: session("s1"),
-                    route: ROUTE
+                    route: ROUTE,
+                    origin: crate::model::SessionOrigin::Started,
                 }
             ]
         );
@@ -5437,7 +6120,8 @@ mod tests {
                 Effect::EndSession,
                 Effect::OpenSession {
                     vendor: session("s0"),
-                    route: ROUTE
+                    route: ROUTE,
+                    origin: crate::model::SessionOrigin::Started,
                 }
             ]
         );
@@ -5471,8 +6155,8 @@ mod tests {
             }),
             Effect::Start,
             Effect::Resume(session("s0")),
-            Effect::Prompt(input(1), batch(), TurnNote::Plain),
-            Effect::PromptFirstTurn(input(1)),
+            Effect::Prompt(input(1), batch(), TurnExtras::default()),
+            Effect::PromptFirstTurn(input(1), FirstTurnKind::Plain),
             Effect::DropDriver,
             Effect::ShutdownDriver,
             Effect::Log("x".to_owned()),
@@ -5968,7 +6652,7 @@ mod tests {
         assert_eq!(run(&mut m, Input::Begin), vec![Effect::Start]);
         run(&mut m, ready("s1"));
         let effects = run(&mut m, Input::Started(Ok(session("s1"))));
-        let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+        let Some(Effect::PromptFirstTurn(first, _)) = effects.last().cloned() else {
             panic!("no first turn: {effects:?}");
         };
         // No `FinishInputs`: a first turn has no deliveries. The state is
@@ -5985,7 +6669,7 @@ mod tests {
         // it gives `error`.
         run(&mut m, ready("s2"));
         let effects = run(&mut m, Input::Started(Ok(session("s2"))));
-        let Some(Effect::PromptFirstTurn(first)) = effects.last().cloned() else {
+        let Some(Effect::PromptFirstTurn(first, _)) = effects.last().cloned() else {
             panic!("no first turn: {effects:?}");
         };
         let effects = run(
@@ -6997,10 +7681,10 @@ mod tests {
                             inputs.push_back(ready("s1"));
                             inputs.push_back(Input::Started(Ok(session("s1"))));
                         }
-                        Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) if turns > 10 => {
+                        Effect::PromptFirstTurn(id, _) | Effect::Prompt(id, ..) if turns > 10 => {
                             panic!("too many turns at {id}");
                         }
-                        Effect::PromptFirstTurn(id) => {
+                        Effect::PromptFirstTurn(id, _) => {
                             turns += 1;
                             let t = format!("t{turns}");
                             inputs.push_back(Input::Prompted(id.clone(), Ok(turn(&t))));
@@ -7072,6 +7756,9 @@ mod tests {
                         prompt: "the prompt".to_owned(),
                         is_moderator: false,
                         worktree: false,
+                        permission_preset: crate::model::PermissionPreset::FullAuto,
+                        context_policy: None,
+                        compact_threshold: None,
                     }],
                     base_branch: None,
                     settings: Default::default(),
@@ -7280,7 +7967,7 @@ mod tests {
                                 });
                                 cli_turn = None;
                             }
-                            Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) => {
+                            Effect::PromptFirstTurn(id, _) | Effect::Prompt(id, ..) => {
                                 outcome.launches += 1;
                                 call = Some(Call::Prompt(id));
                             }
@@ -7689,6 +8376,28 @@ mod tests {
             completed_inputs: Vec<InputId>,
         }
 
+        /// An M3 input for the termination property (section 6.4): each one
+        /// reaches a stub of wave 0, or a result with no pending call.
+        fn m3_input(choice: u8) -> Input {
+            match choice % 9 {
+                0 => Input::StopTurn,
+                1 => Input::StartFresh,
+                2 => Input::Context {
+                    request: ContextRequest::ByPolicy,
+                    trigger: ContextTrigger::Human,
+                },
+                3 => Input::Answer {
+                    approval: ApprovalId::from("ap-1"),
+                    answer: ApprovalAnswer::AllowOnce,
+                },
+                4 => Input::Edited(AgentSettings::default()),
+                5 => Input::RulesChanged(Vec::new()),
+                6 => Input::CompactDone(Ok(())),
+                7 => Input::Applied(Ok(())),
+                _ => Input::ApprovalOpened(PermissionId::from("p-1"), Ok(ApprovalId::from("ap-1"))),
+            }
+        }
+
         impl World {
             fn new(with_session: bool) -> Self {
                 let store_session = with_session.then(|| session("s0"));
@@ -7834,7 +8543,8 @@ mod tests {
                 if was_stopped {
                     for effect in &effects {
                         assert!(
-                            matches!(effect, Effect::Log(_))
+                            // M3: a command after the shutdown gets its reply.
+                            matches!(effect, Effect::Log(_) | Effect::Reply(_))
                                 || (cause == Cause::Shutdown && *effect == Effect::ShutdownDriver),
                             "an effect after the shutdown: {effect:?}"
                         );
@@ -7870,7 +8580,7 @@ mod tests {
                     effect,
                     Effect::Start
                         | Effect::Resume(_)
-                        | Effect::PromptFirstTurn(_)
+                        | Effect::PromptFirstTurn(..)
                         | Effect::Prompt(..)
                         | Effect::DropDriver
                 );
@@ -7881,7 +8591,7 @@ mod tests {
                         self.pending
                     );
                 }
-                if matches!(effect, Effect::PromptFirstTurn(_) | Effect::Prompt(..)) {
+                if matches!(effect, Effect::PromptFirstTurn(..) | Effect::Prompt(..)) {
                     assert!(
                         !self.driver_exited,
                         "{effect:?} on a driver that exited (design 2.2)"
@@ -7905,7 +8615,7 @@ mod tests {
                         self.own_turn = None;
                         self.queue.clear();
                     }
-                    Effect::PromptFirstTurn(id) | Effect::Prompt(id, ..) => {
+                    Effect::PromptFirstTurn(id, _) | Effect::Prompt(id, ..) => {
                         assert!(self.driver_live && self.driver_ready, "{effect:?}");
                         // One turn at a time.
                         assert!(
@@ -7919,7 +8629,7 @@ mod tests {
                             assert!(self.prompted.insert(id.clone()));
                         }
                         self.pending = Some(Pending::Prompt(id.clone()));
-                        self.first_prompt = matches!(effect, Effect::PromptFirstTurn(_));
+                        self.first_prompt = matches!(effect, Effect::PromptFirstTurn(..));
                         self.exit_in_prompt = false;
                     }
                     Effect::Claim(id) => {
@@ -8105,6 +8815,23 @@ mod tests {
                     // and no stop: the machine gives no such effect.
                     Effect::WakeAt { .. } | Effect::StopDriver => {
                         panic!("{effect:?}: no M2 input gives this effect here");
+                    }
+                    // M3: the commands of this test get the reply of a stub
+                    // (`docs/design-m3.md`, section 6.3).
+                    Effect::Reply(_) => {}
+                    Effect::MarkReady
+                    | Effect::OpenApproval(_)
+                    | Effect::AnswerPermission { .. }
+                    | Effect::CloseApprovals(_)
+                    | Effect::Interrupt
+                    | Effect::Compact(_)
+                    | Effect::RoomEvent(_)
+                    | Effect::MeasureCompaction(_)
+                    | Effect::ResetSeen
+                    | Effect::PromptHandoff(_)
+                    | Effect::SaveHandoff(_)
+                    | Effect::Apply { .. } => {
+                        panic!("{effect:?}: no input of this test gives this effect here");
                     }
                 }
                 if matches!(
@@ -8352,6 +9079,10 @@ mod tests {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {
                             self.give(Input::Shutdown);
+                        } else if choice % 8 == 1 {
+                            // M3 (`docs/design-m3.md`, section 6.4): a command
+                            // of the human, or a result with no call.
+                            self.give(m3_input(choice / 8));
                         }
                     }
                     _ => {

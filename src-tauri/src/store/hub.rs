@@ -18,10 +18,10 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use super::rows::{self, delivery_message_columns, message_columns, room_columns};
 use super::{StoreClock, StoreError, StoreResult};
 use crate::model::{
-    ContextRevs, DecisionAction, Delivery, DeliveryState, InputId, MAX_DELIVERY_ATTEMPTS,
-    MAX_TURN_INPUT_BYTES, Member, MemberId, MemberKind, MemberState, MemberStatus, Message,
-    MessageKind, PauseReason, Room, RoomEvent, RoomEventKind, RoomId, RoomSettings, RoomState,
-    RoutingDecision, RoutingState, Seq, TurnId, UnixMillis,
+    AgentSettings, ContextRevs, DecisionAction, Delivery, DeliveryState, InputId,
+    MAX_DELIVERY_ATTEMPTS, MAX_TURN_INPUT_BYTES, Member, MemberId, MemberKind, MemberState,
+    MemberStatus, Message, MessageKind, PauseReason, Room, RoomEvent, RoomEventKind, RoomId,
+    RoomSettings, RoomState, RoutingDecision, RoutingState, Seq, TurnId, UnixMillis,
 };
 
 /// The writer of the hub tables. [`super::Store::take_hub_writer`] gives it
@@ -735,6 +735,7 @@ impl HubWriter {
         joiner.seen = ContextRevs {
             roster: updated.roster_rev,
             brief: updated.brief_rev,
+            prompt: member.prompt_rev,
         };
         insert_member(&mut tx, &joiner).await?;
         tx.commit().await?;
@@ -1066,6 +1067,52 @@ impl HubWriter {
     }
 }
 
+/// The M3 writes of wave 0 (`docs/design-m3.md`, section 4.2). Each one
+/// returns [`StoreError::NotImplemented`] until issue #273 writes it.
+impl HubWriter {
+    /// Replaces the [`AgentSettings`] of an active agent. A new role adds
+    /// `roster_rev + 1`; a new role or prompt adds `prompt_rev + 1`. Returns
+    /// the row after the change and the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn edit_member(
+        &mut self,
+        member: &MemberId,
+        settings: &AgentSettings,
+    ) -> StoreResult<(Member, Room)> {
+        let _ = (member, settings);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// `seen` := the smaller value of `seen` and `card`, for each part
+    /// (section 8.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn reset_seen(&mut self, member: &MemberId, card: &ContextRevs) -> StoreResult<()> {
+        let _ = (member, card);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Writes `after_tokens` into the last `Compacted` event of the member
+    /// that has none. `None` when there is no such event.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn measure_compaction(
+        &mut self,
+        member: &MemberId,
+        after: u64,
+    ) -> StoreResult<Option<RoomEvent>> {
+        let _ = (member, after);
+        Err(StoreError::NotImplemented)
+    }
+}
+
 /// Inserts one member row with each field of `member`.
 async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -> StoreResult<()> {
     let room = &member.room_id;
@@ -1073,8 +1120,8 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
         "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, \
            model, effort, prompt, permission_preset, launch_env, cwd, state, \
            status_json, joined_seq, removed_at, worktree_path, branch, catch_up_json, \
-           seen_json) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           seen_json, context_policy, compact_threshold, prompt_rev, adopt_session) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(member.id.as_str())
     .bind(room.as_str())
@@ -1097,6 +1144,10 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
     .bind(member.branch.as_deref())
     .bind(rows::to_json(&member.catch_up, "catch_up_json")?)
     .bind(rows::to_json(&member.seen, "seen_json")?)
+    .bind(member.context_policy.as_str())
+    .bind(f64::from(member.compact_threshold))
+    .bind(member.prompt_rev)
+    .bind(member.adopt_session.as_ref().map(|session| session.as_str()))
     .execute(&mut **tx)
     .await
     .map_err(|error| {
@@ -1468,6 +1519,10 @@ pub(super) mod testing {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         }
     }
 
@@ -1493,6 +1548,10 @@ pub(super) mod testing {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         }
     }
 
@@ -1623,6 +1682,8 @@ mod tests {
             }),
             route: Some(Route::ApiKey),
             hold: None,
+            context: None,
+            queued: None,
         };
         let members = vec![human(&room), agent(&room, "impl"), moderator];
         writer.create_room(&room, &members).await.unwrap();
@@ -2233,6 +2294,8 @@ mod tests {
             }),
             route: Some(Route::Subscription),
             hold: None,
+            context: None,
+            queued: None,
         };
         for member in [
             &h, &fresh, &tired, &finished, &waiting, &removed, &closed_h, &sleeper, &gone,
@@ -2322,12 +2385,16 @@ mod tests {
                 }),
                 route: Some(Route::Subscription),
                 hold: None,
+                context: None,
+                queued: None,
             },
             MemberStatus {
                 state: MemberState::Idle,
                 error: None,
                 route: Some(Route::ApiKey),
                 hold: None,
+                context: None,
+                queued: None,
             },
             MemberStatus::new(MemberState::Running),
         ];
@@ -2895,6 +2962,145 @@ mod tests {
             .find(|migration| migration.description == "m2 rooms")
             .map(|migration| migration.version)
             .unwrap()
+    }
+
+    /// The version of the M3 migration.
+    fn m3_version() -> i64 {
+        crate::store::MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "m3 sessions")
+            .map(|migration| migration.version)
+            .unwrap()
+    }
+
+    /// The M3 migration on an M2 database (`docs/design-m3.md`, section
+    /// 4.1). The test is here because it writes the hub tables. The old
+    /// rows read with the defaults, each old session is ready, a room with
+    /// an agent on Full auto gets one `FullAutoNotice`, and a second active
+    /// member with the same `adopt_session` is refused.
+    #[tokio::test]
+    async fn the_m3_migration_keeps_the_rows_of_an_m2_database() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        use crate::model::{
+            ContextPolicy, DEFAULT_COMPACT_THRESHOLD, MemberId, RoomEventKind, SessionId,
+            SessionOrigin,
+        };
+        use crate::store::MIGRATOR;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::store::DATABASE_FILE);
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let m2 = sqlx::migrate::Migrator::with_migrations(
+                MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < m3_version())
+                    .cloned()
+                    .collect(),
+            );
+            m2.run(&pool).await.unwrap();
+            for statement in [
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('r', 'room', 'running', '{}', 5, 1)",
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('q', 'quiet room', 'running', '{}', 1, 1)",
+                "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+                 VALUES ('h', 'r', 'human', 'human', '', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq) VALUES ('a', 'r', 'impl', 'agent', 'r', 'p', \
+                 'full_auto', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, \
+                 permission_preset, state, status_json, joined_seq) VALUES ('m', 'r', 'lead', \
+                 'agent', 'lead', 1, 'p', 'full_auto', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq, removed_at) VALUES ('x', 'r', 'old', 'agent', \
+                 'r', 'p', 'full_auto', 'idle', '{}', 0, 9)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq) VALUES ('e', 'q', 'edit', 'agent', 'r', 'p', \
+                 'edit_worktree', 'idle', '{}', 0)",
+                "INSERT INTO sessions (id, member_id, vendor_session_id, origin, started_at) \
+                 VALUES ('s1', 'a', 'v1', 'started', 7)",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+
+        let store = Store::open(&path).await.unwrap();
+        let agent = store.member(&MemberId::from("a")).await.unwrap().unwrap();
+        assert_eq!(agent.context_policy, ContextPolicy::Compact);
+        assert_eq!(agent.compact_threshold, DEFAULT_COMPACT_THRESHOLD);
+        assert_eq!(agent.prompt_rev, 0);
+        assert_eq!(agent.adopt_session, None);
+        assert_eq!(agent.seen.prompt, 0);
+        assert_eq!(agent.status.context, None);
+        assert_eq!(agent.status.queued, None);
+        let lead = store.member(&MemberId::from("m")).await.unwrap().unwrap();
+        assert_eq!(lead.context_policy, ContextPolicy::Restart);
+
+        // Each old session is ready.
+        let facts = store
+            .supervisor()
+            .start_facts(&MemberId::from("a"))
+            .await
+            .unwrap();
+        let open = facts.open_session.unwrap();
+        assert_eq!(open.vendor, SessionId::from("v1"));
+        assert_eq!(open.origin, SessionOrigin::Started);
+        assert!(open.ready);
+        assert_eq!((facts.adopt, facts.handoff_note), (None, None));
+
+        // One notice in the room with agents on Full auto, with the active
+        // ones; none in the other room.
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT room_id, at_seq, type, payload_json FROM room_events ORDER BY id",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (room, at_seq, kind, payload) = &rows[0];
+        assert_eq!(
+            (room.as_str(), *at_seq, kind.as_str()),
+            ("r", 4, "full_auto_notice")
+        );
+        let kind: RoomEventKind = serde_json::from_str(&format!(
+            "{{\"type\":\"full_auto_notice\",{}",
+            &payload[1..]
+        ))
+        .unwrap();
+        let RoomEventKind::FullAutoNotice { mut members } = kind else {
+            panic!("{kind:?}");
+        };
+        members.sort();
+        assert_eq!(members, [MemberId::from("a"), MemberId::from("m")]);
+
+        // `one_adopter`: one active member for each adopted session.
+        let adopt = "UPDATE members SET adopt_session = 'v9' WHERE id = ?";
+        sqlx::query(adopt)
+            .bind("a")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        let second = sqlx::query(adopt).bind("m").execute(&store.writer).await;
+        assert!(second.is_err(), "{second:?}");
+        // A removed member does not count.
+        sqlx::query(adopt)
+            .bind("x")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        store.close().await;
     }
 
     /// The M2 migration on an M1 database (`docs/design-m2.md`, section
@@ -4210,6 +4416,7 @@ mod tests {
         let seen = ContextRevs {
             roster: 3,
             brief: 2,
+            prompt: 0,
         };
         r.writer.set_seen(&r.a.id, &seen).await.unwrap();
         assert_eq!(r.store.member(&r.a.id).await.unwrap().unwrap().seen, seen);
@@ -4242,7 +4449,8 @@ mod tests {
             stored.seen,
             ContextRevs {
                 roster: 1,
-                brief: 1
+                brief: 1,
+                prompt: 0,
             }
         );
         assert_eq!(stored.catch_up, late.catch_up);

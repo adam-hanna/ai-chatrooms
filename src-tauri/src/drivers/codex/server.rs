@@ -395,7 +395,7 @@ impl EventQueue {
         match event {
             DriverEvent::SessionReady { .. }
             | DriverEvent::Exited { .. }
-            | DriverEvent::PermissionRequest { .. }
+            | DriverEvent::PermissionRequest(_)
             | DriverEvent::PermissionClosed { .. } => Class::Keep,
             DriverEvent::TurnStarted { turn_id } => {
                 if queue.prompted.contains(turn_id) {
@@ -815,8 +815,13 @@ pub fn event_memory(event: &DriverEvent) -> usize {
                 id.capacity() + name.capacity() + value_memory(input)
             }
             DriverEvent::ToolResult { id, summary, .. } => id.capacity() + summary.capacity(),
-            DriverEvent::PermissionRequest { id, tool, input } => {
-                id.as_str().len() + tool.capacity() + value_memory(input)
+            DriverEvent::PermissionRequest(request) => {
+                std::mem::size_of::<crate::drivers::PermissionRequest>()
+                    + request.id.as_str().len()
+                    + request.tool.capacity()
+                    + value_memory(&request.input)
+                    + request.key.capacity()
+                    + request.note.as_ref().map_or(0, String::capacity)
             }
             DriverEvent::PermissionClosed { id } => id.as_str().len(),
             DriverEvent::TurnCompleted {

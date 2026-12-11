@@ -7,6 +7,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ActivityEvent } from "../bindings/ActivityEvent";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { ApprovalView } from "../bindings/ApprovalView";
 import type { CoreResync } from "../bindings/CoreResync";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
@@ -16,6 +17,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 
 /** Keep one entry on each line, in alphabetical order. */
 export const EVENTS = {
+  approvalChanged: "approval://changed",
   coreReady: "core://ready",
   coreResync: "core://resync",
   memberActivity: "member://activity",
@@ -28,6 +30,8 @@ export const EVENTS = {
 
 /** The payload of each event, by its name. */
 export type EventPayloads = {
+  /** A permission request opens, is answered or closes (docs/design-m3.md, section 13.2). */
+  [EVENTS.approvalChanged]: ApprovalView;
   [EVENTS.coreReady]: AppInfo;
   /** State events were lost. Read each snapshot again (design 8.2). */
   [EVENTS.coreResync]: CoreResync;
@@ -79,6 +83,11 @@ export function onMessageAppended(handler: (message: MessageView) => void): Prom
 /** Calls `handler` when the core writes a room event. */
 export function onRoomEvent(handler: (event: RoomEventView) => void): Promise<UnlistenFn> {
   return on(EVENTS.roomEvent, handler);
+}
+
+/** Calls `handler` when a permission request opens, is answered or closes. */
+export function onApprovalChanged(handler: (approval: ApprovalView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.approvalChanged, handler);
 }
 
 /** Calls `handler` for each driver event of a turn. */

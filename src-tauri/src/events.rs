@@ -26,11 +26,15 @@ use tauri::{AppHandle, Emitter, Runtime};
 use crate::commands::AppInfo;
 use crate::error::Result;
 use crate::model::{
-    ActivityEvent, MemberView, MessageView, ProviderStatus, RoomEventView, RoomSummary,
+    ActivityEvent, ApprovalView, MemberView, MessageView, ProviderStatus, RoomEventView,
+    RoomSummary,
 };
 
 // The event names. One on each line, in alphabetical order of the name.
-
+/// M3: a permission request opens, is answered or closes
+/// (`docs/design-m3.md`, section 13.2). The payload is [`ApprovalView`]. The
+/// command `list_approvals` returns the same state.
+pub const APPROVAL_CHANGED: &str = "approval://changed";
 /// Sent once, when the startup of the core is complete. The payload is [`AppInfo`].
 pub const CORE_READY: &str = "core://ready";
 /// The core lost one or more state events: the UI did not take them fast
@@ -89,6 +93,8 @@ pub enum UiEvent {
     Activity(ActivityEvent),
     ProvidersChanged(Vec<ProviderStatus>),
     RoomEvent(RoomEventView),
+    /// M3 (`docs/design-m3.md`, section 13.2).
+    ApprovalChanged(ApprovalView),
 }
 
 impl UiEvent {
@@ -101,6 +107,7 @@ impl UiEvent {
             Self::Activity(_) => MEMBER_ACTIVITY,
             Self::ProvidersChanged(_) => PROVIDERS_CHANGED,
             Self::RoomEvent(_) => ROOM_EVENT,
+            Self::ApprovalChanged(_) => APPROVAL_CHANGED,
         }
     }
 
@@ -198,6 +205,7 @@ fn send_to_webview<R: Runtime>(app: &AppHandle<R>, outgoing: &Outgoing) -> tauri
         Outgoing::Event(UiEvent::Activity(activity)) => app.emit(name, activity),
         Outgoing::Event(UiEvent::ProvidersChanged(providers)) => app.emit(name, providers),
         Outgoing::Event(UiEvent::RoomEvent(event)) => app.emit(name, event),
+        Outgoing::Event(UiEvent::ApprovalChanged(approval)) => app.emit(name, approval),
         Outgoing::Resync(resync) => app.emit(name, resync),
     }
 }
@@ -621,6 +629,7 @@ mod tests {
             read_seq: 0,
             close_proposal: None,
             has_moderator: false,
+            needs_approval: 0,
         }
     }
 
@@ -638,6 +647,7 @@ mod tests {
             login_command: String::new(),
             probe_failed: false,
             usable: false,
+            capabilities: crate::model::CapabilityView::default(),
         }]));
         let names: Vec<&str> = sink.events().iter().map(UiEvent::name).collect();
         assert_eq!(names, [ROOM_CHANGED, PROVIDERS_CHANGED]);

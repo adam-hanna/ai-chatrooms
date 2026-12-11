@@ -34,6 +34,10 @@ use tauri::{Runtime, ipc::Invoke};
 // The areas. Two lines for each area, in alphabetical order.
 mod app;
 pub use app::*;
+mod approvals;
+pub use approvals::*;
+mod context;
+pub use context::*;
 mod lifecycle;
 pub use lifecycle::*;
 mod members;
@@ -44,8 +48,14 @@ mod providers;
 pub use providers::*;
 mod rooms;
 pub use rooms::*;
+mod sessions;
+pub use sessions::*;
+mod settings;
+pub use settings::*;
 mod templates;
 pub use templates::*;
+mod transcript;
+pub use transcript::*;
 mod worktrees;
 pub use worktrees::*;
 

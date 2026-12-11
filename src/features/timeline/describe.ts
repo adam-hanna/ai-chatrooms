@@ -276,6 +276,14 @@ export function eventParts(
       return ["The room settings changed."];
     case "brief_changed":
       return ["The brief changed. Agents get the new brief with their next turn."];
+    // M3 (docs/design-m3.md, section 3.4): issue #282 writes the texts.
+    case "compacted":
+    case "compaction_failed":
+    case "restarted":
+    case "restart_failed":
+    case "member_edited":
+    case "full_auto_notice":
+      return ["Room event."];
     default:
       return unknownValue(kind, ["Room event."]);
   }

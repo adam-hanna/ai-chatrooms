@@ -21,10 +21,14 @@
 //!   and `turn_events`.
 //! - `process.rs`: [`ProcessLog`], the writes to `child_processes` and the
 //!   heartbeat.
+//! - `approvals.rs`: the reads and writes of `approvals`, a supervisor table
+//!   (`docs/design-m3.md`, section 4.2).
+//! - `settings.rs`: the defaults for new agents in `app_meta` (section 12).
 //!
 //! No M1 method returns [`StoreError::NotImplemented`], and a test in
 //! `read.rs` proves it. The M2 methods of wave 0 (#213) that are stubs return
-//! it until issue #215 writes them.
+//! it until issue #215 writes them. The M3 methods of wave 0 (#270) that are
+//! stubs return it until issue #273 writes them.
 //!
 //! # Writes and reads
 //!
@@ -82,17 +86,22 @@ use crate::clock::{SystemClock, WallClock};
 use crate::error::Result;
 use crate::model::UnixMillis;
 
+mod approvals;
 pub mod hub;
 pub mod process;
 mod read;
 mod rows;
+mod settings;
 pub mod supervisor;
 mod templates;
 
 pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
 pub use process::{ChildRow, ProcessLog};
 pub use read::RoomRows;
-pub use supervisor::{NewTurn, SessionRow, SupervisorStore, TurnEventRow, TurnRow, TurnUsage};
+pub use supervisor::{
+    NewTurn, OpenSessionFacts, SessionRow, StartFacts, SupervisorStore, TurnEventRow, TurnRow,
+    TurnUsage,
+};
 
 /// The result of a store method.
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
@@ -654,11 +663,6 @@ mod tests {
                 "the columns of {table}"
             );
         }
-        // The table of M3 waits.
-        assert!(
-            !table_exists(&store, "approvals").await,
-            "table approvals waits"
-        );
         store.close().await;
     }
 
@@ -744,8 +748,10 @@ mod tests {
                 .map(|(_, columns)| *columns)
                 .unwrap();
             let expected: Vec<&str> = m1.iter().chain(added.iter()).copied().collect();
+            // A later migration adds columns at the end only (M3).
+            let columns = columns(&store, table).await;
             assert_eq!(
-                columns(&store, table).await,
+                &columns[..expected.len().min(columns.len())],
                 expected,
                 "the columns of {table}"
             );
@@ -774,6 +780,62 @@ mod tests {
                 "messages_undecided",
                 "room_events_by_room",
                 "turns_by_member"
+            ]
+        );
+        store.close().await;
+    }
+
+    /// The M3 columns (`docs/design-m3.md`, section 4.1).
+    const M3_COLUMNS: &[(&str, &[&str])] = &[
+        ("members", &["prompt_rev", "adopt_session"]),
+        ("sessions", &["ready_at"]),
+    ];
+
+    /// The M3 table of `docs/design-m3.md`, section 4.1.
+    const M3_APPROVALS: &[&str] = &[
+        "id",
+        "member_id",
+        "room_id",
+        "turn_id",
+        "permission_id",
+        "tool",
+        "input_json",
+        "match_key",
+        "note",
+        "state",
+        "remember",
+        "reason",
+        "created_at",
+        "answered_at",
+        "revoked_at",
+    ];
+
+    #[tokio::test]
+    async fn the_m3_migration_creates_each_table_column_and_index_of_the_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        for (table, added) in M3_COLUMNS {
+            let columns = columns(&store, table).await;
+            let tail = &columns[columns.len() - added.len()..];
+            assert_eq!(tail, *added, "the M3 columns of {table}");
+        }
+        assert!(table_exists(&store, "approvals").await);
+        assert_eq!(columns(&store, "approvals").await, M3_APPROVALS);
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN \
+             ('one_adopter', 'approvals_open', 'approval_rules', 'sessions_by_vendor') \
+             ORDER BY name",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                "approval_rules",
+                "approvals_open",
+                "one_adopter",
+                "sessions_by_vendor"
             ]
         );
         store.close().await;

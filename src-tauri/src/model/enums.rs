@@ -56,6 +56,8 @@ macro_rules! text_enum {
     };
 }
 
+pub(super) use text_enum;
+
 /// The state of a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
@@ -256,6 +258,9 @@ pub enum MemberErrorKind {
     /// (`docs/design-m2.md`, section 6.2). The messages wait; Retry tries
     /// again.
     RateLimited,
+    /// M3: the resume of an adopted session found no such session
+    /// (`docs/design-m3.md`, section 9.3).
+    SessionNotFound,
 }
 text_enum!(MemberErrorKind {
     LoginNeeded => "login_needed",
@@ -265,6 +270,7 @@ text_enum!(MemberErrorKind {
     Other => "other",
     WorktreeFailed => "worktree_failed",
     RateLimited => "rate_limited",
+    SessionNotFound => "session_not_found",
 });
 
 /// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and
@@ -304,8 +310,10 @@ text_enum!(CredentialState {
 });
 
 /// What started a turn: the column `turns.trigger` (PRD 10). M1 writes
-/// `Start`, `Delivery` and `Cli`.
+/// `Start`, `Delivery` and `Cli`. M3 writes `Handoff` for the turn that asks
+/// for the handoff note (`docs/design-m3.md`, section 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum TurnTrigger {
     Start,
@@ -328,6 +336,7 @@ text_enum!(TurnTrigger {
 
 /// The state of a turn: the column `turns.state` (PRD 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum TurnState {
     Running,
@@ -354,18 +363,23 @@ impl From<StopReason> for TurnState {
 
 /// The type of a transcript row: the column `turn_events.type` (PRD 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum TurnEventKind {
     Text,
     ToolCall,
     ToolResult,
     Error,
+    /// M3: a permission request and its answer (`docs/design-m3.md`,
+    /// section 7.5).
+    Permission,
 }
 text_enum!(TurnEventKind {
     Text => "text",
     ToolCall => "tool_call",
     ToolResult => "tool_result",
     Error => "error",
+    Permission => "permission",
 });
 
 /// Why a child process row ended: the column `child_processes.end_reason`
@@ -513,6 +527,13 @@ mod tests {
         check(DecisionAction::ALL);
         check(RoomAction::ALL);
         check(CatchUpKind::ALL);
+        check(super::super::ContextPolicy::ALL);
+        check(super::super::ContextTrigger::ALL);
+        check(super::super::CompactionCause::ALL);
+        check(super::super::RestartReason::ALL);
+        check(super::super::ApprovalState::ALL);
+        check(super::super::FirstTurnKind::ALL);
+        check(super::super::QueuedContext::ALL);
     }
 
     #[test]

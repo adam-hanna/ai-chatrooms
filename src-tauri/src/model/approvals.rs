@@ -1,0 +1,249 @@
+//! Permission requests and "Always allow" rules (`docs/design-m3.md`,
+//! sections 3.3, 3.5 and 7; PRD 4 F6, 10, 11.7).
+//!
+//! A request of a CLI is one row of `approvals`. A rule is a row with
+//! `remember = 1`, `state = allowed` and no `revoked_at`. The `Debug` of each
+//! type here prints no tool input, no note and no reason: they can hold text
+//! of the agent or of the human.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use super::enums::{ParseEnumError, text_enum};
+use super::{Approval, ApprovalId, MemberId, PermissionId, RoomId, TurnId, UnixMillis};
+
+/// The state of a request (section 7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    /// The request waits in the tray.
+    Open,
+    /// Allow once, or Always allow (`remember`).
+    Allowed,
+    /// Deny, with or without a reason.
+    Denied,
+    /// The request ended with no answer.
+    Closed,
+}
+text_enum!(ApprovalState {
+    Open => "open",
+    Allowed => "allowed",
+    Denied => "denied",
+    Closed => "closed",
+});
+
+/// The answer of the human to a request (PRD 11.7).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalAnswer {
+    AllowOnce,
+    /// Allow, and keep a rule for this member (decision 5: an exact match of
+    /// the key).
+    AlwaysAllow,
+    Deny {
+        reason: Option<String>,
+    },
+}
+
+impl fmt::Debug for ApprovalAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllowOnce => f.write_str("AllowOnce"),
+            Self::AlwaysAllow => f.write_str("AlwaysAllow"),
+            Self::Deny { reason } => f
+                .debug_struct("Deny")
+                .field("reason", &reason.as_ref().map(|text| text.len()))
+                .finish(),
+        }
+    }
+}
+
+/// What the supervisor writes for a new request (`open_approval`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewApproval {
+    pub member_id: MemberId,
+    pub room_id: RoomId,
+    pub turn_id: Option<TurnId>,
+    /// The ID of the driver.
+    pub permission_id: PermissionId,
+    pub tool: String,
+    /// The exact input, as JSON text.
+    pub input_json: String,
+    /// The key of the driver (`docs/design-m3.md`, section 5.1).
+    pub match_key: String,
+    /// A warning of the driver for the tray.
+    pub note: Option<String>,
+}
+
+impl fmt::Debug for NewApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewApproval")
+            .field("member_id", &self.member_id)
+            .field("permission_id", &self.permission_id)
+            .field("input_bytes", &self.input_json.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An "Always allow" rule in the machine of a member (section 7.2): a request
+/// with the same key gets `Allow` with no row in the tray.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovalRule {
+    pub id: ApprovalId,
+    pub tool: String,
+    pub match_key: String,
+}
+
+impl fmt::Debug for ApprovalRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRule")
+            .field("id", &self.id)
+            .field("key_bytes", &self.match_key.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApprovalRule {
+    /// The rule of a row with `remember = 1`.
+    pub fn from_approval(approval: &Approval) -> Self {
+        Self {
+            id: approval.id.clone(),
+            tool: approval.tool.clone(),
+            match_key: approval.match_key.clone(),
+        }
+    }
+}
+
+/// A request as the tray shows it (`approval://changed`, `list_approvals`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalView {
+    pub id: ApprovalId,
+    pub room_id: RoomId,
+    pub member_id: MemberId,
+    pub tool: String,
+    /// The exact input, as JSON text.
+    pub input: String,
+    /// The working directory of the member.
+    pub cwd: Option<String>,
+    pub note: Option<String>,
+    pub state: ApprovalState,
+    pub reason: Option<String>,
+    pub remember: bool,
+    pub created_at: UnixMillis,
+    pub answered_at: Option<UnixMillis>,
+}
+
+impl fmt::Debug for ApprovalView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalView")
+            .field("id", &self.id)
+            .field("member_id", &self.member_id)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApprovalView {
+    /// The view of a row, with the working directory of its member.
+    pub fn from_approval(approval: &Approval, cwd: Option<String>) -> Self {
+        Self {
+            id: approval.id.clone(),
+            room_id: approval.room_id.clone(),
+            member_id: approval.member_id.clone(),
+            tool: approval.tool.clone(),
+            input: approval.input_json.clone(),
+            cwd,
+            note: approval.note.clone(),
+            state: approval.state,
+            reason: approval.reason.clone(),
+            remember: approval.remember,
+            created_at: approval.created_at,
+            answered_at: approval.answered_at,
+        }
+    }
+}
+
+/// An "Always allow" rule in the Edit dialog (section 13.5).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRuleView {
+    pub id: ApprovalId,
+    pub member_id: MemberId,
+    pub tool: String,
+    /// The exact input of the request of the rule, as JSON text.
+    pub input: String,
+    pub created_at: UnixMillis,
+}
+
+impl fmt::Debug for ApprovalRuleView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRuleView")
+            .field("id", &self.id)
+            .field("member_id", &self.member_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApprovalRuleView {
+    /// The view of a rule row.
+    pub fn from_approval(approval: &Approval) -> Self {
+        Self {
+            id: approval.id.clone(),
+            member_id: approval.member_id.clone(),
+            tool: approval.tool.clone(),
+            input: approval.input_json.clone(),
+            created_at: approval.created_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_answer_is_tagged_by_kind() {
+        assert_eq!(
+            serde_json::to_value(ApprovalAnswer::AllowOnce).unwrap(),
+            json!({ "kind": "allow_once" })
+        );
+        assert_eq!(
+            serde_json::to_value(ApprovalAnswer::Deny {
+                reason: Some("no".into())
+            })
+            .unwrap(),
+            json!({ "kind": "deny", "reason": "no" })
+        );
+        let back: ApprovalAnswer =
+            serde_json::from_value(json!({ "kind": "always_allow" })).unwrap();
+        assert_eq!(back, ApprovalAnswer::AlwaysAllow);
+    }
+
+    #[test]
+    fn debug_holds_no_input_and_no_reason() {
+        let answer = ApprovalAnswer::Deny {
+            reason: Some("my secret reason".into()),
+        };
+        assert!(!format!("{answer:?}").contains("secret"));
+        let new = NewApproval {
+            member_id: MemberId::from("m"),
+            room_id: RoomId::from("r"),
+            turn_id: None,
+            permission_id: PermissionId::from("p"),
+            tool: "Bash".into(),
+            input_json: r#"{"command":"cat secret"}"#.into(),
+            match_key: r#"{"tool":"Bash","input":{"command":"cat secret"}}"#.into(),
+            note: Some("secret note".into()),
+        };
+        assert!(!format!("{new:?}").contains("secret"));
+    }
+}

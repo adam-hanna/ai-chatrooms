@@ -52,8 +52,12 @@ const NEW_MEMBER: NewMember = {
     prompt: "",
     isModerator: false,
     worktree: false,
+    permissionPreset: "full_auto",
+    contextPolicy: null,
+    compactThreshold: null,
   },
   catchUp: { kind: "none", count: 0 },
+  adopt: null,
 };
 
 function roomEvent(id: number, roomId = ROOM_ID): RoomEventView {

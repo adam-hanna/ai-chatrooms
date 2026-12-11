@@ -21,7 +21,8 @@
     "needsRouting": 0,
     "readSeq": 0,
     "closeProposal": null,
-    "hasModerator": false
+    "hasModerator": false,
+    "needsApproval": 0
   },
   {
     "id": "room-2",
@@ -45,6 +46,7 @@
     "needsRouting": 0,
     "readSeq": 0,
     "closeProposal": null,
-    "hasModerator": false
+    "hasModerator": false,
+    "needsApproval": 0
   }
 ]

@@ -491,6 +491,9 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       return state;
     case "room://event":
       return reduceRoomEvent(state, event.payload);
+    case "approval://changed":
+      // M3 (docs/design-m3.md, section 13.3): issue #281 keeps the tray.
+      return state;
   }
 }
 

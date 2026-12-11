@@ -5,7 +5,13 @@
 // argument `room_id` is `roomId` here.
 
 import { type InvokeArgs, invoke } from "@tauri-apps/api/core";
+import type { AgentDefaults } from "../bindings/AgentDefaults";
+import type { AgentSettings } from "../bindings/AgentSettings";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
+import type { ApprovalId } from "../bindings/ApprovalId";
+import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
+import type { ApprovalView } from "../bindings/ApprovalView";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { MemberId } from "../bindings/MemberId";
 import type { MemberView } from "../bindings/MemberView";
@@ -25,8 +31,12 @@ import type { RoomPatch } from "../bindings/RoomPatch";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
+import type { SessionId } from "../bindings/SessionId";
+import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateId } from "../bindings/TemplateId";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { TranscriptTurn } from "../bindings/TranscriptTurn";
+import type { TurnId } from "../bindings/TurnId";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { toCoreError } from "./errors";
 
@@ -36,29 +46,43 @@ import { toCoreError } from "./errors";
  */
 export const COMMANDS = {
   addMember: "add_member",
+  answerApproval: "answer_approval",
   answerClose: "answer_close",
   appInfo: "app_info",
+  compactMember: "compact_member",
   continueMessage: "continue_message",
   createRoom: "create_room",
   decideMessage: "decide_message",
   deleteTemplate: "delete_template",
   deleteWorktree: "delete_worktree",
+  describeSession: "describe_session",
+  editMember: "edit_member",
+  getAgentDefaults: "get_agent_defaults",
   getRoom: "get_room",
   getTemplate: "get_template",
   inspectRepo: "inspect_repo",
+  listApprovalRules: "list_approval_rules",
+  listApprovals: "list_approvals",
   listModels: "list_models",
   listProviders: "list_providers",
   listRooms: "list_rooms",
+  listSessions: "list_sessions",
   listTemplates: "list_templates",
   markRoomRead: "mark_room_read",
   postMessage: "post_message",
   readMessages: "read_messages",
   readRoomEvents: "read_room_events",
+  readTranscript: "read_transcript",
   removeMember: "remove_member",
+  restartMember: "restart_member",
   retryMember: "retry_member",
+  revokeApprovalRule: "revoke_approval_rule",
   roomTemplate: "room_template",
   saveTemplate: "save_template",
+  setAgentDefaults: "set_agent_defaults",
   setRoomState: "set_room_state",
+  startFresh: "start_fresh",
+  stopTurn: "stop_turn",
   updateRoom: "update_room",
   worktreeStatus: "worktree_status",
 } as const;
@@ -240,4 +264,86 @@ export async function deleteWorktree(memberId: MemberId, force: boolean): Promis
 /** Returns the models of a provider. With `refresh: true` the core reads them again. */
 export function listModels(provider: ProviderId, refresh: boolean): Promise<ModelOption[]> {
   return call<ModelOption[]>(COMMANDS.listModels, { provider, refresh });
+}
+
+// M3 (docs/design-m3.md, section 13.1).
+
+/** Returns the open permission requests of all rooms, oldest first. */
+export function listApprovals(): Promise<ApprovalView[]> {
+  return call<ApprovalView[]>(COMMANDS.listApprovals);
+}
+
+/** Answers a permission request. A request that ended rejects with `invalid`. */
+export async function answerApproval(
+  approvalId: ApprovalId,
+  answer: ApprovalAnswer,
+): Promise<void> {
+  await call<null>(COMMANDS.answerApproval, { approvalId, answer });
+}
+
+/** Returns the "Always allow" rules of a member. */
+export function listApprovalRules(memberId: MemberId): Promise<ApprovalRuleView[]> {
+  return call<ApprovalRuleView[]>(COMMANDS.listApprovalRules, { memberId });
+}
+
+/** Removes an "Always allow" rule. */
+export async function revokeApprovalRule(ruleId: ApprovalId): Promise<void> {
+  await call<null>(COMMANDS.revokeApprovalRule, { ruleId });
+}
+
+/** Queues a compaction of an agent, with the "what to keep" text. */
+export async function compactMember(memberId: MemberId, keep: string | null): Promise<void> {
+  await call<null>(COMMANDS.compactMember, { memberId, keep });
+}
+
+/** Queues a restart with handoff of an agent. */
+export async function restartMember(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.restartMember, { memberId });
+}
+
+/** Stops the running turn of an agent. */
+export async function stopTurn(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.stopTurn, { memberId });
+}
+
+/** Starts a new session for an agent in `error`. */
+export async function startFresh(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.startFresh, { memberId });
+}
+
+/** Replaces the settings of an agent. */
+export function editMember(memberId: MemberId, settings: AgentSettings): Promise<MemberView> {
+  return call<MemberView>(COMMANDS.editMember, { memberId, settings });
+}
+
+/** Returns the sessions of a provider in the repository folder of a room. */
+export function listSessions(roomId: RoomId, provider: ProviderId): Promise<SessionOption[]> {
+  return call<SessionOption[]>(COMMANDS.listSessions, { roomId, provider });
+}
+
+/** Returns one session of a provider by its ID. */
+export function describeSession(
+  provider: ProviderId,
+  sessionId: SessionId,
+): Promise<SessionOption> {
+  return call<SessionOption>(COMMANDS.describeSession, { provider, sessionId });
+}
+
+/** Returns the last turns of a member before `beforeTurnId`, newest last. */
+export function readTranscript(
+  memberId: MemberId,
+  beforeTurnId: TurnId | null,
+  limit: number | null,
+): Promise<TranscriptTurn[]> {
+  return call<TranscriptTurn[]>(COMMANDS.readTranscript, { memberId, beforeTurnId, limit });
+}
+
+/** Returns the defaults for new agents. */
+export function getAgentDefaults(): Promise<AgentDefaults> {
+  return call<AgentDefaults>(COMMANDS.getAgentDefaults);
+}
+
+/** Writes the defaults for new agents. */
+export function setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults> {
+  return call<AgentDefaults>(COMMANDS.setAgentDefaults, { defaults });
 }

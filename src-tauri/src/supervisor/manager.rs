@@ -20,6 +20,14 @@
 //!   row of a removed member.
 //! - `ListModels` goes to `models.rs` (`ModelLists`). A model task that it
 //!   returns runs in the `JoinSet`, and its end goes back to `models.rs`.
+//! - M3 (`docs/design-m3.md`, section 6.1): `Context`, `StopTurn`,
+//!   `StartFresh`, `RulesChanged` and `MemberEdited` go to the inbox of the
+//!   actor with `try_send`. A full inbox gives a task in the `JoinSet` that
+//!   waits for room, so the manager never waits. With no actor, a command
+//!   with a reply gets `UnknownMember`. `AnswerApproval` first reads the
+//!   row in a task, to find the member. `ListSessions` and
+//!   `DescribeSession` run a task of `sessions.rs`. At its start, before
+//!   the first actor, the manager calls `actor::approval::close_stale`.
 //! - `Wake` and `Retry` set the signal of the actor and put the command in its
 //!   inbox with `try_send`: they never wait (`actor.rs`, "Signals").
 //! - `Shutdown` sends `Shutdown` to each actor at the same time, waits for the
@@ -46,19 +54,47 @@ use futures::stream::FuturesUnordered;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
+use tokio::sync::mpsc::error::TrySendError;
+
 use super::actor::{
     ActorContext, ActorExit, Clock, Limits, MemberLink, TokioClock, Workspace, WorkspaceLocks,
     backoff_delay, run_actor,
 };
 use super::models::{ModelLists, ModelsDone};
-use super::{MEMBER_INBOX_CAPACITY, SupervisorCommand, SupervisorDeps, SupervisorError};
+use super::sessions::{self, SessionTask};
+use super::{
+    MEMBER_INBOX_CAPACITY, MemberCommand, Reply, SupervisorCommand, SupervisorDeps, SupervisorError,
+};
 use crate::clock::{SystemClock, WallClock};
 use crate::model::{
-    InputId, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    ProviderId, RoomState,
+    ApprovalAnswer, ApprovalId, InputId, MemberError, MemberErrorKind, MemberId, MemberKind,
+    MemberState, MemberStatus, ProviderId, RoomState,
 };
 use crate::state::CoreToken;
 use crate::store::{InputOutcome, StoreError};
+
+/// Answers a command that reaches no actor. A command with no reply is
+/// dropped.
+fn refuse(command: MemberCommand, error: SupervisorError) {
+    match command {
+        MemberCommand::Answer { reply, .. }
+        | MemberCommand::Context { reply, .. }
+        | MemberCommand::StopTurn { reply }
+        | MemberCommand::StartFresh { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        MemberCommand::Shutdown { reply } => {
+            let _ = reply.send(());
+        }
+        MemberCommand::Wake
+        | MemberCommand::Retry
+        | MemberCommand::Stop { .. }
+        | MemberCommand::RulesChanged
+        | MemberCommand::Edited => {
+            tracing::debug!("a command for a member with no actor is dropped");
+        }
+    }
+}
 
 /// The text of the member error after its actor stopped by a panic.
 pub const ACTOR_FAILED_TEXT: &str =
@@ -175,6 +211,17 @@ enum TaskEnd {
     Models(ModelsDone),
     /// The session row of a removed member with no actor ended.
     SessionEnded(MemberId),
+    /// M3: a command waited for room in the inbox of an actor.
+    Forwarded,
+    /// M3: a task of `sessions.rs` sent its reply.
+    Sessions,
+    /// M3: the member of a request (`AnswerApproval`).
+    ApprovalFound {
+        member: MemberId,
+        approval: ApprovalId,
+        answer: ApprovalAnswer,
+        reply: Reply<()>,
+    },
 }
 
 /// The owner of a task of the `JoinSet`.
@@ -183,6 +230,10 @@ enum Owner {
     Cleanup(MemberId),
     Models(ProviderId),
     EndSession(MemberId),
+    /// M3: the tasks of section 6.1.
+    Forward(MemberId),
+    Sessions(ProviderId),
+    Approval(ApprovalId),
 }
 
 /// A member whose actor stopped by a panic.
@@ -222,6 +273,9 @@ struct Manager {
 impl Manager {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<SupervisorCommand>) {
         tracing::info!("the supervisor starts");
+        // `docs/design-m3.md`, section 7.3: no process of an earlier core
+        // lives, so no request of it is open.
+        super::actor::approval::close_stale(&self.ctx.store, &*self.ctx.events).await;
         self.scan().await;
         loop {
             let scan = match self.scan_due {
@@ -250,6 +304,7 @@ impl Manager {
                     Some(SupervisorCommand::ListModels { provider, refresh, reply }) => {
                         self.list_models(provider, refresh, reply);
                     }
+                    Some(command) => self.on_m3_command(command),
                 },
                 Some(joined) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
                     self.on_task_end(joined);
@@ -428,6 +483,144 @@ impl Manager {
         self.cleanups.push(handle);
     }
 
+    /// The M3 commands (`docs/design-m3.md`, section 6.1).
+    fn on_m3_command(&mut self, command: SupervisorCommand) {
+        match command {
+            SupervisorCommand::AnswerApproval {
+                approval,
+                answer,
+                reply,
+            } => self.find_approval(approval, answer, reply),
+            SupervisorCommand::RulesChanged(member) => {
+                self.send_to_actor(member, MemberCommand::RulesChanged);
+            }
+            SupervisorCommand::MemberEdited(member) => {
+                self.send_to_actor(member, MemberCommand::Edited);
+            }
+            SupervisorCommand::Context {
+                member,
+                request,
+                trigger,
+                reply,
+            } => self.send_to_actor(
+                member,
+                MemberCommand::Context {
+                    request,
+                    trigger,
+                    reply,
+                },
+            ),
+            SupervisorCommand::StopTurn { member, reply } => {
+                self.send_to_actor(member, MemberCommand::StopTurn { reply });
+            }
+            SupervisorCommand::StartFresh { member, reply } => {
+                self.send_to_actor(member, MemberCommand::StartFresh { reply });
+            }
+            SupervisorCommand::ListSessions {
+                provider,
+                cwd,
+                reply,
+            } => {
+                let task = sessions::list(&self.ctx, provider.clone(), cwd, reply);
+                self.run_sessions_task(provider, task);
+            }
+            SupervisorCommand::DescribeSession {
+                provider,
+                id,
+                reply,
+            } => {
+                let task = sessions::describe(&self.ctx, provider.clone(), id, reply);
+                self.run_sessions_task(provider, task);
+            }
+            SupervisorCommand::MemberAdded(_)
+            | SupervisorCommand::Wake(_)
+            | SupervisorCommand::Retry { .. }
+            | SupervisorCommand::Shutdown { .. }
+            | SupervisorCommand::StopMember { .. }
+            | SupervisorCommand::ListModels { .. } => {
+                tracing::error!("an M1 or M2 command in the M3 branch is ignored");
+            }
+        }
+    }
+
+    /// Puts an M3 command in the inbox of the actor of `member`. Never
+    /// waits: a full inbox gives a task that waits for room. With no actor,
+    /// a command with a reply gets `UnknownMember`.
+    fn send_to_actor(&mut self, member: MemberId, command: MemberCommand) {
+        let Some((link, _)) = self.actors.get(&member) else {
+            refuse(command, SupervisorError::UnknownMember(member));
+            return;
+        };
+        match link.try_send(command) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(command)) => {
+                refuse(command, SupervisorError::UnknownMember(member));
+            }
+            Err(TrySendError::Full(command)) => {
+                let inbox = link.inbox();
+                let token = self.token.clone();
+                let handle = self.tasks.spawn(async move {
+                    let _token = token;
+                    // A closed inbox drops the command: its reply gives
+                    // `Stopped` to the caller.
+                    let _ = inbox.send(command).await;
+                    TaskEnd::Forwarded
+                });
+                self.owners.insert(handle.id(), Owner::Forward(member));
+                self.cleanups.retain(|cleanup| !cleanup.is_finished());
+                self.cleanups.push(handle);
+            }
+        }
+    }
+
+    /// `AnswerApproval`: a task reads the row to find the member. Its end
+    /// sends `Answer` to the actor.
+    fn find_approval(&mut self, approval: ApprovalId, answer: ApprovalAnswer, reply: Reply<()>) {
+        let store = self.ctx.store.clone();
+        let token = self.token.clone();
+        let id = approval.clone();
+        let handle = self.tasks.spawn(async move {
+            let _token = token;
+            match store.approval(&id).await {
+                Ok(Some(row)) => TaskEnd::ApprovalFound {
+                    member: row.member_id,
+                    approval: id,
+                    answer,
+                    reply,
+                },
+                Ok(None) | Err(StoreError::NotFound(_)) => {
+                    let _ = reply.send(Err(SupervisorError::NotAnswerable));
+                    TaskEnd::Forwarded
+                }
+                Err(error) => {
+                    let error = match error {
+                        StoreError::NotImplemented => SupervisorError::NotImplemented,
+                        other => SupervisorError::Provider(other.to_string()),
+                    };
+                    let _ = reply.send(Err(error));
+                    TaskEnd::Forwarded
+                }
+            }
+        });
+        self.owners.insert(handle.id(), Owner::Approval(approval));
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        self.cleanups.push(handle);
+    }
+
+    /// Runs a task of `sessions.rs` in the `JoinSet`, with a core token. The
+    /// shutdown aborts it at once, as a model task.
+    fn run_sessions_task(&mut self, provider: ProviderId, task: SessionTask) {
+        let token = self.token.clone();
+        let handle = self.tasks.spawn(async move {
+            let _token = token;
+            task.await;
+            TaskEnd::Sessions
+        });
+        self.owners.insert(handle.id(), Owner::Sessions(provider));
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        self.cleanups.push(handle);
+    }
+
     fn retry(&mut self, member: MemberId) -> Result<(), SupervisorError> {
         if let Some((link, _)) = self.actors.get(&member) {
             if !link.retry() {
@@ -479,6 +672,32 @@ impl Manager {
             (_, Ok(TaskEnd::Models(done))) => self.models.on_task_end(done),
             (_, Ok(TaskEnd::SessionEnded(member))) => {
                 tracing::debug!(member = %member, "the session row of a stopped member ended");
+            }
+            (_, Ok(TaskEnd::Forwarded | TaskEnd::Sessions)) => {}
+            (
+                _,
+                Ok(TaskEnd::ApprovalFound {
+                    member,
+                    approval,
+                    answer,
+                    reply,
+                }),
+            ) => self.send_to_actor(
+                member,
+                MemberCommand::Answer {
+                    approval,
+                    answer,
+                    reply,
+                },
+            ),
+            (Some(Owner::Forward(member)), Err(error)) => {
+                tracing::warn!(member = %member, panic = error.is_panic(), "a command to an actor was dropped");
+            }
+            (Some(Owner::Sessions(provider)), Err(error)) => {
+                tracing::warn!(provider = %provider, panic = error.is_panic(), "a session task stopped with no result");
+            }
+            (Some(Owner::Approval(approval)), Err(error)) => {
+                tracing::warn!(approval = %approval, panic = error.is_panic(), "the read of a request stopped");
             }
             (Some(Owner::EndSession(member)), Err(error)) => {
                 tracing::error!(
@@ -713,8 +932,7 @@ async fn cleanup_once(ctx: &ActorContext, member: &MemberId) -> Result<(), Strin
             kind: MemberErrorKind::Other,
             message: ACTOR_FAILED_TEXT.to_owned(),
         }),
-        route: None,
-        hold: None,
+        ..MemberStatus::new(MemberState::Error)
     };
     ctx.hub
         .set_member_status(member.clone(), status)

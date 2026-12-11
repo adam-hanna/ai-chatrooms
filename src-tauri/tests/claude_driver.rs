@@ -2069,7 +2069,7 @@ async fn the_m3_calls_are_unsupported_and_a_second_start_is_refused() {
         Err(DriverError::Unsupported(_))
     ));
     assert!(matches!(
-        driver.set_model("m", Effort::Low).await,
+        driver.set_model(Some("m"), Some(Effort::Low)).await,
         Err(DriverError::Unsupported(_))
     ));
     assert!(matches!(

@@ -441,6 +441,9 @@ fn agent(room: &str, name: &str, is_moderator: bool, worktree: bool) -> NewAgent
         prompt: prompt_of(room, name),
         is_moderator,
         worktree,
+        permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        context_policy: None,
+        compact_threshold: None,
     }
 }
 
@@ -969,6 +972,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
                 kind: CatchUpKind::LastMessages,
                 count: CATCH_UP_COUNT,
             },
+            adopt: None,
         },
     )
     .await
@@ -982,6 +986,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
             .contains(&RoomEventKind::MemberJoined {
                 member: late.clone(),
                 catch_up: CatchUpKind::LastMessages,
+                adopted: false,
             })
     );
     let snapshot = get_room_with(&core, room_a.clone()).await.unwrap();

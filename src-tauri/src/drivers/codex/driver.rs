@@ -212,17 +212,22 @@ impl CodexDriver {
     }
 }
 
+/// What this code does in M1 and M2 (design 2.2). Issue #275 sets the
+/// tested values of PRD 6.1 (`docs/design-m3.md`, section 5.1). The factory
+/// gives the same value.
+pub(crate) fn codex_capabilities() -> Capabilities {
+    Capabilities {
+        resume: true,
+        reports_context_usage: true,
+        effort_levels: Effort::ALL.to_vec(),
+        ..Capabilities::default()
+    }
+}
+
 #[async_trait]
 impl AgentDriver for CodexDriver {
     fn capabilities(&self) -> Capabilities {
-        // What this code does in M1 (design 2.2). M3 sets the tested values
-        // of PRD 6.1.
-        Capabilities {
-            resume: true,
-            reports_context_usage: true,
-            effort_levels: Effort::ALL.to_vec(),
-            ..Capabilities::default()
-        }
+        codex_capabilities()
     }
 
     async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
@@ -273,8 +278,16 @@ impl AgentDriver for CodexDriver {
         Err(DriverError::Unsupported("answer_permission (M3)"))
     }
 
-    async fn set_model(&mut self, _model: &str, _effort: Effort) -> DriverResult<()> {
+    async fn set_model(
+        &mut self,
+        _model: Option<&str>,
+        _effort: Option<Effort>,
+    ) -> DriverResult<()> {
         Err(DriverError::Unsupported("set_model (M3)"))
+    }
+
+    async fn describe_session(&mut self, _id: &SessionId) -> DriverResult<SessionSummary> {
+        Err(DriverError::Unsupported("describe_session (M3)"))
     }
 
     async fn set_permission_preset(&mut self, _preset: PermissionPreset) -> DriverResult<()> {

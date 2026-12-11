@@ -20,7 +20,8 @@ pub use super::server::CodexOptions;
 use super::server::{AppServer, TaskCounter};
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
-    AgentDriver, CredentialState, DriverContext, DriverFactory, DriverResult, ProviderDescriptor,
+    AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
+    ProviderDescriptor,
 };
 use crate::model::ProviderId;
 use crate::process::{ChildSpec, GracefulSignal};
@@ -140,6 +141,10 @@ impl CodexFactory {
 impl DriverFactory for CodexFactory {
     fn descriptor(&self) -> &ProviderDescriptor {
         &self.descriptor
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        super::driver::codex_capabilities()
     }
 
     /// `codex login status`, with a limit (`docs/drivers.md`, "Codex: login

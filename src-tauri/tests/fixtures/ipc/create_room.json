@@ -21,7 +21,8 @@
     "needsRouting": 0,
     "readSeq": 0,
     "closeProposal": null,
-    "hasModerator": false
+    "hasModerator": false,
+    "needsApproval": 0
   },
   "members": [
     {
@@ -44,7 +45,12 @@
       "cwd": null,
       "worktreePath": null,
       "branch": null,
-      "joinedSeq": 0
+      "joinedSeq": 0,
+      "context": null,
+      "queued": null,
+      "contextPolicy": "compact",
+      "compactThreshold": 75,
+      "adopted": false
     },
     {
       "id": "m-new-impl",
@@ -66,7 +72,12 @@
       "cwd": null,
       "worktreePath": null,
       "branch": null,
-      "joinedSeq": 0
+      "joinedSeq": 0,
+      "context": null,
+      "queued": null,
+      "contextPolicy": "compact",
+      "compactThreshold": 75,
+      "adopted": false
     }
   ]
 }

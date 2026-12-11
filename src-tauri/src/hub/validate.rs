@@ -1150,6 +1150,10 @@ pub(super) mod fixtures {
             branch: None,
             catch_up: Default::default(),
             seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
         }
     }
 
@@ -1807,6 +1811,9 @@ mod tests {
             prompt: String::new(),
             is_moderator: false,
             worktree: false,
+            permission_preset: crate::model::PermissionPreset::FullAuto,
+            context_policy: None,
+            compact_threshold: None,
         }
     }
 
@@ -2882,6 +2889,9 @@ mod m2_tests {
             prompt: String::new(),
             is_moderator: false,
             worktree: false,
+            permission_preset: crate::model::PermissionPreset::FullAuto,
+            context_policy: None,
+            compact_threshold: None,
         }
     }
 
@@ -2900,6 +2910,7 @@ mod m2_tests {
         NewMember {
             agent: new_agent(name),
             catch_up,
+            adopt: None,
         }
     }
 

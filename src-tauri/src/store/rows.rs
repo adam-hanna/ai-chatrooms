@@ -19,9 +19,11 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use super::StoreError;
 use super::StoreResult;
 use crate::model::{
-    CatchUp, ContextRevs, Delivery, Hold, InputId, Member, MemberError, MemberId, MemberStatus,
-    Message, ProviderId, Room, RoomEvent, RoomEventKind, RoomId, RoomSettings, Route,
-    RoutingDecision, Seq, TurnId, UnixMillis,
+    Approval, ApprovalId, CatchUp, ContextPolicy, ContextReport, ContextRevs,
+    DEFAULT_COMPACT_THRESHOLD, Delivery, Hold, InputId, Member, MemberError, MemberId,
+    MemberStatus, Message, PermissionId, ProviderId, QueuedContext, Room, RoomEvent, RoomEventKind,
+    RoomId, RoomSettings, Route, RoutingDecision, Seq, SessionId, TurnId, UnixMillis,
+    clamp_compact_threshold,
 };
 
 /// The columns of `rooms` that [`room_from_row`] reads.
@@ -37,7 +39,21 @@ macro_rules! member_columns {
     () => {
         "id, room_id, name, kind, role, is_moderator, provider, model, effort, prompt, \
          permission_preset, launch_env, cwd, state, status_json, joined_seq, removed_at, \
-         worktree_path, branch, catch_up_json, seen_json"
+         worktree_path, branch, catch_up_json, seen_json, context_policy, compact_threshold, \
+         prompt_rev, adopt_session"
+    };
+}
+
+/// The columns of `approvals` that [`approval_from_row`] reads
+/// (`docs/design-m3.md`, section 4.1).
+#[allow(
+    unused_macros,
+    reason = "issue #273 reads approvals in store/approvals.rs"
+)]
+macro_rules! approval_columns {
+    () => {
+        "id, member_id, room_id, turn_id, permission_id, tool, input_json, match_key, note, \
+         state, remember, reason, created_at, answered_at, revoked_at"
     };
 }
 
@@ -86,6 +102,11 @@ macro_rules! delivery_message_columns {
     };
 }
 
+#[allow(
+    unused_imports,
+    reason = "issue #273 uses approval_columns in store/approvals.rs"
+)]
+pub(super) use approval_columns;
 pub(super) use {
     decision_columns, delivery_columns, delivery_message_columns, member_columns, message_columns,
     room_columns, room_event_columns,
@@ -104,6 +125,12 @@ struct StatusJson {
     /// M2. An M1 row has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     hold: Option<Hold>,
+    /// M3. An M1 or M2 row has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<ContextReport>,
+    /// M3. An M1 or M2 row has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queued: Option<QueuedContext>,
 }
 
 /// The time now, in milliseconds since the Unix epoch. A clock before the
@@ -257,6 +284,8 @@ pub(super) fn status_json(status: &MemberStatus) -> StoreResult<String> {
             error: status.error.clone(),
             route: status.route,
             hold: status.hold,
+            context: status.context,
+            queued: status.queued,
         },
         "status_json",
     )
@@ -292,13 +321,20 @@ pub(super) fn room_from_row(row: &SqliteRow) -> StoreResult<Room> {
 /// A row of `members` ([`member_columns`]).
 pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
     let status: StatusJson = parse_json(&get_text(row, "status_json")?, "status_json")?;
+    let is_moderator = get::<bool>(row, "is_moderator")?;
+    // `docs/design-m3.md`, section 4.1: an M1 or M2 row has `NULL` in both
+    // columns. The threshold is `REAL`: round it and clamp it to the range.
+    let context_policy = get_opt_enum::<ContextPolicy>(row, "context_policy")?
+        .unwrap_or_else(|| ContextPolicy::default_for(is_moderator));
+    let compact_threshold = get::<Option<f64>>(row, "compact_threshold")?
+        .map_or(DEFAULT_COMPACT_THRESHOLD, clamp_compact_threshold);
     Ok(Member {
         id: MemberId(get_text(row, "id")?),
         room_id: RoomId(get_text(row, "room_id")?),
         name: get_text(row, "name")?,
         kind: get_enum(row, "kind")?,
         role: get_text(row, "role")?,
-        is_moderator: get::<bool>(row, "is_moderator")?,
+        is_moderator,
         provider: get_opt_text(row, "provider")?.map(ProviderId),
         model: get_opt_text(row, "model")?,
         effort: get_opt_enum(row, "effort")?,
@@ -311,6 +347,8 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
             error: status.error,
             route: status.route,
             hold: status.hold,
+            context: status.context,
+            queued: status.queued,
         },
         joined_seq: get_i64(row, "joined_seq")?,
         removed_at: get_opt_i64(row, "removed_at")?,
@@ -318,6 +356,32 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
         branch: get_opt_text(row, "branch")?,
         catch_up: parse_json::<CatchUp>(&get_text(row, "catch_up_json")?, "catch_up_json")?,
         seen: parse_json::<ContextRevs>(&get_text(row, "seen_json")?, "seen_json")?,
+        context_policy,
+        compact_threshold,
+        prompt_rev: get_u32(row, "prompt_rev")?,
+        adopt_session: get_opt_text(row, "adopt_session")?.map(SessionId),
+    })
+}
+
+/// A row of `approvals` ([`approval_columns`]).
+#[allow(dead_code, reason = "issue #273 reads approvals in store/approvals.rs")]
+pub(super) fn approval_from_row(row: &SqliteRow) -> StoreResult<Approval> {
+    Ok(Approval {
+        id: ApprovalId(get_text(row, "id")?),
+        member_id: MemberId(get_text(row, "member_id")?),
+        room_id: RoomId(get_text(row, "room_id")?),
+        turn_id: get_opt_text(row, "turn_id")?.map(TurnId),
+        permission_id: PermissionId(get_text(row, "permission_id")?),
+        tool: get_text(row, "tool")?,
+        input_json: get_text(row, "input_json")?,
+        match_key: get_text(row, "match_key")?,
+        note: get_opt_text(row, "note")?,
+        state: get_enum(row, "state")?,
+        remember: get::<bool>(row, "remember")?,
+        reason: get_opt_text(row, "reason")?,
+        created_at: get_i64(row, "created_at")?,
+        answered_at: get_opt_i64(row, "answered_at")?,
+        revoked_at: get_opt_i64(row, "revoked_at")?,
     })
 }
 
@@ -449,6 +513,8 @@ mod tests {
             }),
             route: Some(Route::Subscription),
             hold: None,
+            context: None,
+            queued: None,
         };
         let json = status_json(&status).unwrap();
         let back: StatusJson = parse_json(&json, "status_json").unwrap();

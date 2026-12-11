@@ -10,15 +10,17 @@
 //! `docs/design-m2.md`, section 5). `actor.rs` holds the loop, the dispatch
 //! and the post and claim flows. The M2 parts each have one file:
 //! `lifecycle.rs`, `moderation.rs`, `guardrails.rs` and `batch.rs`, with the
-//! hooks of `docs/design-m2.md`, section 5.2. Provider names stay out of this
-//! module.
+//! hooks of `docs/design-m2.md`, section 5.2. `members.rs` holds the M3
+//! commands (`docs/design-m3.md`, section 11). Provider names stay out of
+//! this module.
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    DecisionDraft, Hold, InputId, MemberId, MemberKind, MemberStatus, MemberView, MessageDraft,
-    MessageKind, NewMember, NewRoom, PostReceipt, RoomAction, RoomId, RoomPatch, RoomSnapshot,
-    RoomState, RoomSummary, RoutingState, Seq, TurnId,
+    AgentSettings, ContextRequest, ContextRevs, ContextTrigger, DecisionDraft, Hold, InputId,
+    MemberId, MemberKind, MemberStatus, MemberView, MessageDraft, MessageKind, NewMember, NewRoom,
+    PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId, RoomPatch, RoomSnapshot, RoomState,
+    RoomSummary, RoutingState, Seq, TurnId,
 };
 use crate::store::{InputOutcome, StoreError};
 
@@ -26,6 +28,7 @@ pub mod actor;
 pub mod batch;
 pub mod guardrails;
 pub mod lifecycle;
+pub mod members;
 pub mod moderation;
 pub mod routing;
 pub mod validate;
@@ -121,6 +124,65 @@ pub enum HubCommand {
         seq: Seq,
         reply: Reply<()>,
     },
+    // M3 (`docs/design-m3.md`, section 11.1).
+    /// Edit of a running agent (section 10.1).
+    EditMember {
+        member: MemberId,
+        settings: AgentSettings,
+        reply: Reply<MemberView>,
+    },
+    /// The bus tool `request_compact` of the moderator (section 11.3).
+    RequestCompact {
+        caller: MemberId,
+        target: String,
+        reply: Reply<ContextAction>,
+    },
+    /// `seen` := the smaller value of `seen` and `card` (section 8.5).
+    ResetSeen {
+        member: MemberId,
+        card: ContextRevs,
+        reply: Reply<()>,
+    },
+    /// A room event of the supervisor for the member itself (section 11.2).
+    MemberEvent {
+        member: MemberId,
+        kind: RoomEventKind,
+        reply: Reply<RoomEvent>,
+    },
+    /// Writes `after_tokens` of the last compaction of the member.
+    MeasureCompaction {
+        member: MemberId,
+        after: u64,
+        reply: Reply<()>,
+    },
+}
+
+/// What `request_compact` asks for: the action of the context policy of the
+/// agent (`docs/design-m3.md`, section 11.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextAction {
+    Compact,
+    Restart,
+}
+
+impl ContextAction {
+    /// The text of the tool result (`"compact"` or `"restart"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+/// The parts of the context that one claimed input carried
+/// (`docs/design-m3.md`, section 8.5). `finish_revs` raises `seen` only for
+/// the parts that are `Some`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PartialRevs {
+    pub roster: Option<u32>,
+    pub brief: Option<u32>,
+    pub prompt: Option<u32>,
 }
 
 /// The answer to a claim (`docs/design-m2.md`, section 5.2).
@@ -173,6 +235,18 @@ pub struct TurnBatch {
     pub brief: Option<String>,
     /// The count of items that need routing, for the first line.
     pub needs_routing: u32,
+    /// M3: `Some` only when the role or the prompt of the recipient changed
+    /// since its last turn (`prompt_rev > seen.prompt`, `docs/design-m3.md`,
+    /// section 11.4).
+    pub you: Option<SelfUpdate>,
+}
+
+/// The `[you]` block of a turn input: the new role and prompt of the
+/// recipient (`docs/design-m3.md`, section 11.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdate {
+    pub role: String,
+    pub prompt: String,
 }
 
 /// One message of a [`TurnBatch`].
@@ -220,6 +294,17 @@ pub trait SupervisorLink: Send + Sync {
     /// so its session row ends. A closed room keeps its session rows for the
     /// reopen.
     fn stop_member(&self, member: MemberId, end_session: bool);
+    /// M3: the settings of an agent changed (`docs/design-m3.md`, section
+    /// 10.1). The default does nothing: a test link that does not need it
+    /// leaves it out.
+    fn member_edited(&self, member: MemberId) {
+        let _ = member;
+    }
+    /// M3: a compaction or a restart for an agent (section 11.3). The
+    /// default does nothing, as [`Self::member_edited`].
+    fn context_request(&self, member: MemberId, request: ContextRequest, trigger: ContextTrigger) {
+        let _ = (member, request, trigger);
+    }
 }
 
 /// An error of a hub command. The `Display` text is the text that an agent
@@ -300,10 +385,18 @@ pub enum HubError {
     /// range.
     #[error("{0}")]
     InvalidSettings(String),
-    /// The step is not written yet: the stubs of the M2 contracts (#213).
-    /// The variant is permanent, as `StoreError::NotImplemented`.
+    /// The step is not written yet: the stubs of the M2 contracts (#213)
+    /// and of the M3 contracts (#270). The variant is permanent, as
+    /// `StoreError::NotImplemented`.
     #[error("the hub step {0} is not implemented")]
     NotImplemented(&'static str),
+    // M3 (`docs/design-m3.md`, section 11.3).
+    /// `request_compact` for an agent with the context policy `manual`.
+    #[error("\"{0}\" has the context policy manual; ask the human to compact it")]
+    ContextManual(String),
+    /// A second adopt of one vendor session (section 9.2).
+    #[error("the app already uses this session; choose another session")]
+    SessionInUse,
 }
 
 /// The handle of the hub task. Clones send to the same task.
@@ -557,6 +650,90 @@ impl HubHandle {
             .await
     }
 
+    /// Replaces the settings of an active agent (`docs/design-m3.md`,
+    /// section 10.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn edit_member(
+        &self,
+        member: MemberId,
+        settings: AgentSettings,
+    ) -> Result<MemberView, HubError> {
+        self.request(|reply| HubCommand::EditMember {
+            member,
+            settings,
+            reply,
+        })
+        .await
+    }
+
+    /// The bus tool `request_compact` (section 11.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn request_compact(
+        &self,
+        caller: MemberId,
+        target: String,
+    ) -> Result<ContextAction, HubError> {
+        self.request(|reply| HubCommand::RequestCompact {
+            caller,
+            target,
+            reply,
+        })
+        .await
+    }
+
+    /// Resets `seen` of a member to the revisions of its card (section 8.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn reset_seen(&self, member: MemberId, card: ContextRevs) -> Result<(), HubError> {
+        self.request(|reply| HubCommand::ResetSeen {
+            member,
+            card,
+            reply,
+        })
+        .await
+    }
+
+    /// Appends a room event of the supervisor (section 11.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn member_event(
+        &self,
+        member: MemberId,
+        kind: RoomEventKind,
+    ) -> Result<RoomEvent, HubError> {
+        self.request(|reply| HubCommand::MemberEvent {
+            member,
+            kind,
+            reply,
+        })
+        .await
+    }
+
+    /// Writes `after_tokens` of the last compaction of a member (section
+    /// 11.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn measure_compaction(&self, member: MemberId, after: u64) -> Result<(), HubError> {
+        self.request(|reply| HubCommand::MeasureCompaction {
+            member,
+            after,
+            reply,
+        })
+        .await
+    }
+
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or
     /// at once when it already stopped.
     pub async fn shutdown(&self) {
@@ -680,6 +857,7 @@ mod tests {
                 read_seq: 0,
                 close_proposal: None,
                 has_moderator: false,
+                needs_approval: 0,
             },
             members: Vec::new(),
         };
@@ -936,8 +1114,12 @@ mod tests {
                 prompt: String::new(),
                 is_moderator: false,
                 worktree: false,
+                permission_preset: crate::model::PermissionPreset::FullAuto,
+                context_policy: None,
+                compact_threshold: None,
             },
             catch_up: CatchUp::default(),
+            adopt: None,
         };
         assert!(hub.add_member(room.clone(), member).await.is_err());
         hub.remove_member(MemberId::from("m")).await.unwrap();

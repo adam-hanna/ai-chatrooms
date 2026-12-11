@@ -31,8 +31,8 @@ use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
 use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{
-    CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED, MESSAGE_APPENDED,
-    PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_EVENT, TauriSink, UiEvent,
+    APPROVAL_CHANGED, CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED,
+    MESSAGE_APPENDED, PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_EVENT, TauriSink, UiEvent,
 };
 use ai_chatrooms::hub::{
     HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, SupervisorLink, spawn_hub,
@@ -566,6 +566,10 @@ fn human_row(id: &str, room: &str) -> Member {
         branch: None,
         catch_up: Default::default(),
         seen: Default::default(),
+        context_policy: ai_chatrooms::model::ContextPolicy::Compact,
+        compact_threshold: ai_chatrooms::model::DEFAULT_COMPACT_THRESHOLD,
+        prompt_rev: 0,
+        adopt_session: None,
     }
 }
 
@@ -591,6 +595,10 @@ fn agent_row(id: &str, name: &str, role: &str, status: MemberStatus) -> Member {
         branch: None,
         catch_up: Default::default(),
         seen: Default::default(),
+        context_policy: ai_chatrooms::model::ContextPolicy::Compact,
+        compact_threshold: ai_chatrooms::model::DEFAULT_COMPACT_THRESHOLD,
+        prompt_rev: 0,
+        adopt_session: None,
     }
 }
 
@@ -650,6 +658,8 @@ async fn seed(writer: &mut HubWriter) {
         }),
         route: None,
         hold: None,
+        context: None,
+        queued: None,
     };
     let impl_status = MemberStatus {
         route: Some(Route::Subscription),
@@ -925,6 +935,23 @@ fn valid_args(command: &str) -> Value {
         "save_template" => json!({ "name": "t", "spec": new_room_spec(), "replace": false }),
         "set_room_state" => json!({ "roomId": ROOM, "action": "pause" }),
         "update_room" => json!({ "roomId": ROOM, "patch": { "brief": "b", "settings": null } }),
+        // M3 (`docs/design-m3.md`, section 13.1).
+        "answer_approval" => json!({ "approvalId": "a1", "answer": { "kind": "allow_once" } }),
+        "compact_member" => json!({ "memberId": REVIEWER, "keep": null }),
+        "describe_session" => json!({ "provider": FAKE, "sessionId": "s1" }),
+        "edit_member" => json!({ "memberId": REVIEWER, "settings": {
+            "role": "r", "prompt": "", "model": null, "effort": null,
+            "permissionPreset": "full_auto", "contextPolicy": "compact", "compactThreshold": 75 } }),
+        "get_agent_defaults" | "list_approvals" => json!({}),
+        "list_approval_rules" | "restart_member" | "start_fresh" | "stop_turn" => {
+            json!({ "memberId": REVIEWER })
+        }
+        "list_sessions" => json!({ "roomId": ROOM, "provider": FAKE }),
+        "read_transcript" => json!({ "memberId": REVIEWER, "beforeTurnId": null, "limit": null }),
+        "revoke_approval_rule" => json!({ "ruleId": "a1" }),
+        "set_agent_defaults" => json!({ "defaults": {
+            "permissionPreset": "edit_worktree", "workerPolicy": "compact",
+            "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": false } }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -1224,6 +1251,7 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
                 ..spec.agents[0].clone()
             },
             catch_up: CatchUp::default(),
+            adopt: None,
         };
         let error = commands::add_member_with(core, room(), taken)
             .await
@@ -1235,6 +1263,7 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
                 ..spec.agents[0].clone()
             },
             catch_up: CatchUp::default(),
+            adopt: None,
         };
         let docs = commands::add_member_with(core, room(), member)
             .await
@@ -1309,7 +1338,8 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
                 RoomEventKind::Resumed,
                 RoomEventKind::MemberJoined {
                     member: docs_id.clone(),
-                    catch_up: CatchUpKind::None
+                    catch_up: CatchUpKind::None,
+                    adopted: false,
                 },
                 RoomEventKind::MemberLeft { member: docs_id },
             ]
@@ -1422,6 +1452,7 @@ fn a_worktree_needs_a_git_repository_before_the_hub_gets_the_agent() {
                 ..spec.agents[0].clone()
             },
             catch_up: CatchUp::default(),
+            adopt: None,
         };
         let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
             .await
@@ -2053,6 +2084,20 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
             kind: RoomEventKind::BriefChanged,
             created_at: 7,
         }),
+        UiEvent::ApprovalChanged(ai_chatrooms::model::ApprovalView {
+            id: ai_chatrooms::model::ApprovalId::from("approval-1"),
+            room_id: RoomId::from(ROOM),
+            member_id: MemberId::from(REVIEWER),
+            tool: "Bash".to_owned(),
+            input: "{}".to_owned(),
+            cwd: None,
+            note: None,
+            state: ai_chatrooms::model::ApprovalState::Open,
+            reason: None,
+            remember: false,
+            created_at: 8,
+            answered_at: None,
+        }),
     ]
 }
 
@@ -2065,6 +2110,7 @@ fn payload_json(event: &UiEvent) -> Value {
         UiEvent::Activity(activity) => serde_json::to_value(activity),
         UiEvent::ProvidersChanged(providers) => serde_json::to_value(providers),
         UiEvent::RoomEvent(event) => serde_json::to_value(event),
+        UiEvent::ApprovalChanged(approval) => serde_json::to_value(approval),
     }
     .unwrap()
 }
@@ -2078,6 +2124,7 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
         MEMBER_ACTIVITY,
         PROVIDERS_CHANGED,
         ROOM_EVENT,
+        APPROVAL_CHANGED,
     ];
     let (harness, mut listeners) = Harness::listening(HubMode::Stopped, None, |app| {
         kinds
@@ -2108,7 +2155,8 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
             MESSAGE_APPENDED,
             MEMBER_ACTIVITY,
             PROVIDERS_CHANGED,
-            ROOM_EVENT
+            ROOM_EVENT,
+            APPROVAL_CHANGED
         ])
     );
 
@@ -2530,6 +2578,7 @@ impl Gate {
             read_seq: 0,
             close_proposal: None,
             has_moderator: false,
+            needs_approval: 0,
         };
         sink.emit(UiEvent::RoomChanged(room));
         self.inside.recv_timeout(LIMIT).unwrap();

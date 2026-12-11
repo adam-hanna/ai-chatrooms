@@ -1,9 +1,13 @@
 //! The guardrail limits of a room and the hold of a member
-//! (`docs/design-m2.md`, section 3.2; PRD 7.5, PRD 8.1).
+//! (`docs/design-m2.md`, section 3.2; PRD 7.5, PRD 8.1), and the settings of
+//! an agent and the defaults for new agents (`docs/design-m3.md`, section
+//! 3.2; PRD 11.6, 11.8).
+
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
-use super::{HoldReason, UnixMillis};
+use super::{ContextPolicy, Effort, HoldReason, PermissionPreset, UnixMillis};
 
 /// The guardrail limits of one room (PRD 7.5): the column
 /// `rooms.settings_json`. Each field has a default, so an M1 row `{}` reads
@@ -100,6 +104,93 @@ pub struct Hold {
     pub until: Option<UnixMillis>,
 }
 
+/// The range of the compaction threshold, in percent of the context window
+/// (`docs/design-m3.md`, section 3.2).
+pub const COMPACT_THRESHOLD_RANGE: RangeInclusive<u8> = 50..=95;
+
+/// The default compaction threshold, in percent (section 8.7). An M1 or M2
+/// member row with `compact_threshold` `NULL` reads as this value.
+pub const DEFAULT_COMPACT_THRESHOLD: u8 = 75;
+
+/// Rounds a stored threshold to the nearest integer and clamps it to
+/// [`COMPACT_THRESHOLD_RANGE`] (`members.compact_threshold` is `REAL`,
+/// section 4.1). A value that is not a number gives the default.
+pub fn clamp_compact_threshold(value: f64) -> u8 {
+    if value.is_nan() {
+        return DEFAULT_COMPACT_THRESHOLD;
+    }
+    let low = f64::from(*COMPACT_THRESHOLD_RANGE.start());
+    let high = f64::from(*COMPACT_THRESHOLD_RANGE.end());
+    // The value is a whole number in 50..=95, so the cast is exact.
+    value.round().clamp(low, high) as u8
+}
+
+/// The editable settings of a running agent (PRD 11.6). `edit_member`
+/// replaces all of them (`docs/design-m3.md`, section 10.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSettings {
+    pub role: String,
+    pub prompt: String,
+    /// `None`: the default of the CLI.
+    pub model: Option<String>,
+    /// `None`: the default of the CLI.
+    pub effort: Option<Effort>,
+    pub permission_preset: PermissionPreset,
+    pub context_policy: ContextPolicy,
+    /// Percent, in [`COMPACT_THRESHOLD_RANGE`].
+    pub compact_threshold: u8,
+}
+
+impl Default for AgentSettings {
+    /// No role, no prompt, the defaults of the CLI, and the defaults of a new
+    /// agent ([`AgentDefaults`]).
+    fn default() -> Self {
+        Self {
+            role: String::new(),
+            prompt: String::new(),
+            model: None,
+            effort: None,
+            permission_preset: PermissionPreset::EditWorktree,
+            context_policy: ContextPolicy::Compact,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        }
+    }
+}
+
+/// The settings page, group "Defaults for new agents" (PRD 11.8, #52). The
+/// `app_meta` key [`AGENT_DEFAULTS_KEY`], as JSON. A missing key or field
+/// gives the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentDefaults {
+    pub permission_preset: PermissionPreset,
+    pub worker_policy: ContextPolicy,
+    pub moderator_policy: ContextPolicy,
+    pub compact_threshold: u8,
+    /// The worktree toggle of a new agent (D10). Only when the room has a
+    /// git repository.
+    pub worktree: bool,
+}
+
+impl Default for AgentDefaults {
+    /// The defaults of `docs/design-m3.md`, section 3.2 (PRD 6.4, 8.5).
+    fn default() -> Self {
+        Self {
+            permission_preset: PermissionPreset::EditWorktree,
+            worker_policy: ContextPolicy::Compact,
+            moderator_policy: ContextPolicy::Restart,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            worktree: true,
+        }
+    }
+}
+
+/// The `app_meta` key of [`AgentDefaults`].
+pub const AGENT_DEFAULTS_KEY: &str = "settings.agent_defaults";
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -133,6 +224,29 @@ mod tests {
         assert!(l.duplicate_window_secs.contains(d.duplicate_window_secs));
         assert!(l.routing_timeout_secs.contains(d.routing_timeout_secs));
         assert_eq!(d.turn_budget, None);
+    }
+
+    #[test]
+    fn the_threshold_is_rounded_and_clamped() {
+        assert_eq!(clamp_compact_threshold(74.6), 75);
+        assert_eq!(clamp_compact_threshold(74.4), 74);
+        assert_eq!(clamp_compact_threshold(10.0), 50);
+        assert_eq!(clamp_compact_threshold(120.0), 95);
+        assert_eq!(clamp_compact_threshold(f64::NAN), DEFAULT_COMPACT_THRESHOLD);
+        assert!(COMPACT_THRESHOLD_RANGE.contains(&DEFAULT_COMPACT_THRESHOLD));
+    }
+
+    #[test]
+    fn missing_agent_defaults_read_as_the_default() {
+        let defaults: AgentDefaults = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults, AgentDefaults::default());
+        assert_eq!(
+            serde_json::to_value(AgentDefaults::default()).unwrap(),
+            json!({
+                "permissionPreset": "edit_worktree", "workerPolicy": "compact",
+                "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": true
+            })
+        );
     }
 
     #[test]

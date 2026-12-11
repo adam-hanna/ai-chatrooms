@@ -31,4 +31,8 @@ closeProposal: number | null,
 /**
  * The room has an active moderator.
  */
-hasModerator: boolean, };
+hasModerator: boolean, 
+/**
+ * M3: the count of active agents in `needs_approval`.
+ */
+needsApproval: number, };

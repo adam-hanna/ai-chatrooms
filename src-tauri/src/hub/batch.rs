@@ -13,7 +13,7 @@
 //! now as its `seen` ([`Hub::seen_at_start`]).
 
 use super::actor::Hub;
-use super::{ItemRouting, RosterEntry, TurnBatch, TurnItem};
+use super::{ItemRouting, PartialRevs, RosterEntry, TurnBatch, TurnItem};
 use crate::model::{
     ContextRevs, Delivery, InputId, Member, MemberId, MemberKind, Message, Room, RoomState,
 };
@@ -69,13 +69,17 @@ impl Hub {
 
         // The context of the room now, and what the agent has
         // (`docs/design-m2.md`, section 7.1).
-        let revs = ContextRevs {
-            roster: room.roster_rev,
-            brief: room.brief_rev,
-        };
-        let roster_changed = revs.roster > member.seen.roster;
-        let brief_changed = revs.brief > member.seen.brief;
+        let roster_changed = room.roster_rev > member.seen.roster;
+        let brief_changed = room.brief_rev > member.seen.brief;
         if roster_changed || brief_changed {
+            // M2 behaviour: the revisions of the room for both parts. Issue
+            // #276 keeps only the parts that the batch carried
+            // (`docs/design-m3.md`, section 8.5) and adds the prompt.
+            let revs = PartialRevs {
+                roster: Some(room.roster_rev),
+                brief: Some(room.brief_rev),
+                prompt: None,
+            };
             self.input_revs.insert(input.clone(), revs);
         }
 
@@ -86,6 +90,8 @@ impl Hub {
             roster: roster_changed.then(|| roster_entries(roster)),
             brief: brief_changed.then(|| room.brief.clone()),
             needs_routing: u32::try_from(needs_routing).unwrap_or(u32::MAX),
+            // Issue #276 builds the `[you]` block (section 11.4).
+            you: None,
         }
     }
 
@@ -103,7 +109,7 @@ impl Hub {
         let carried = inputs
             .iter()
             .filter_map(|input| self.input_revs.remove(input))
-            .reduce(max_revs);
+            .reduce(max_partial);
         let got = match outcome {
             InputOutcome::Done => true,
             InputOutcome::Retry { count_attempt } => count_attempt,
@@ -121,7 +127,7 @@ impl Hub {
                 return;
             }
         };
-        let next = max_revs(seen, carried);
+        let next = raise(seen, carried);
         if next == seen {
             return;
         }
@@ -161,18 +167,22 @@ impl Hub {
     /// move back, so `seen` is never ahead of the card. A failure is logged:
     /// the update then comes one more time, which is no loss.
     pub(super) async fn seen_at_start(&mut self, room: &Room, members: &[Member]) {
-        let now = ContextRevs {
+        // The prompt part stays as it is until issue #276 (section 11.4).
+        let now = |member: &Member| ContextRevs {
             roster: room.roster_rev,
             brief: room.brief_rev,
+            prompt: member.seen.prompt,
         };
         let sessions = self.store.supervisor();
         for member in members.iter().filter(|member| {
-            member.kind == MemberKind::Agent && member.removed_at.is_none() && member.seen != now
+            member.kind == MemberKind::Agent
+                && member.removed_at.is_none()
+                && member.seen != now(member)
         }) {
             match sessions.open_session_of(&member.id).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    let next = max_revs(member.seen, now);
+                    let next = max_revs(member.seen, now(member));
                     if let Err(error) = self.writer.set_seen(&member.id, &next).await {
                         tracing::warn!(member = %member.id, %error, "cannot write the context revisions of a new session; the update comes again");
                     }
@@ -190,6 +200,30 @@ fn max_revs(a: ContextRevs, b: ContextRevs) -> ContextRevs {
     ContextRevs {
         roster: a.roster.max(b.roster),
         brief: a.brief.max(b.brief),
+        prompt: a.prompt.max(b.prompt),
+    }
+}
+
+/// The higher revision of each part that one of the two inputs carried.
+fn max_partial(a: PartialRevs, b: PartialRevs) -> PartialRevs {
+    let max = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    PartialRevs {
+        roster: max(a.roster, b.roster),
+        brief: max(a.brief, b.brief),
+        prompt: max(a.prompt, b.prompt),
+    }
+}
+
+/// `seen` with each part that the inputs carried raised to its revision.
+/// `seen` never moves back.
+fn raise(seen: ContextRevs, carried: PartialRevs) -> ContextRevs {
+    ContextRevs {
+        roster: seen.roster.max(carried.roster.unwrap_or(0)),
+        brief: seen.brief.max(carried.brief.unwrap_or(0)),
+        prompt: seen.prompt.max(carried.prompt.unwrap_or(0)),
     }
 }
 
@@ -292,6 +326,9 @@ mod tests {
             prompt: String::new(),
             is_moderator,
             worktree: false,
+            permission_preset: crate::model::PermissionPreset::FullAuto,
+            context_policy: None,
+            compact_threshold: None,
         }
     }
 
@@ -457,6 +494,7 @@ mod tests {
                     kind: CatchUpKind::None,
                     count: 0,
                 },
+                adopt: None,
             };
             self.hub
                 .add_member(self.room.clone(), member)
@@ -532,6 +570,7 @@ mod tests {
         let revs = ContextRevs {
             roster: room.roster_rev,
             brief: room.brief_rev,
+            prompt: 0,
         };
         assert_eq!(h.seen("impl").await, revs);
         let batch = h.claim("impl", "c").await;
@@ -556,6 +595,7 @@ mod tests {
         let now = ContextRevs {
             roster: room.roster_rev,
             brief: room.brief_rev,
+            prompt: 0,
         };
         assert_eq!(h.seen("impl").await, now);
         assert_eq!(h.seen("reviewer").await, resumed);
@@ -621,6 +661,7 @@ mod tests {
         let latest = ContextRevs {
             roster: room.roster_rev,
             brief: room.brief_rev,
+            prompt: 0,
         };
         h.finish("impl", "b", DONE).await;
         assert_eq!(h.seen("impl").await, latest);

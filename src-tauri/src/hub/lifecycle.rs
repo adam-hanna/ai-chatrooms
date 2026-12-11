@@ -22,12 +22,13 @@ use std::collections::HashMap;
 
 use super::HubError;
 use super::actor::{After, Hub};
+use super::members::{adoption_of, agent_fields};
 use super::validate::{validate_new_member, validate_settings};
 use crate::events::UiEvent;
 use crate::model::{
     CatchUp, CatchUpKind, ContextRevs, LaunchEnv, Member, MemberId, MemberKind, MemberState,
-    MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, PermissionPreset,
-    RoomAction, RoomEventKind, RoomId, RoomPatch, RoomState, RoomSummary, RoutingState, Seq,
+    MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, RoomAction,
+    RoomEventKind, RoomId, RoomPatch, RoomState, RoomSummary, RoutingState, Seq,
 };
 use crate::store::NewMessage;
 use crate::worktree::plan;
@@ -290,7 +291,12 @@ impl Hub {
             CatchUpKind::None | CatchUpKind::LastMessages => None,
         };
 
-        let NewMember { agent, catch_up } = member;
+        // `docs/design-m3.md`, sections 3.3, 7.1 and 9.2 (`members.rs`).
+        let adoption = adoption_of(&member)?;
+        let fields = agent_fields(&member.agent);
+        let NewMember {
+            agent, catch_up, ..
+        } = member;
         // Only `LastMessages` has a count.
         let catch_up = match catch_up.kind {
             CatchUpKind::LastMessages => catch_up,
@@ -325,11 +331,14 @@ impl Hub {
             model: agent.model,
             effort: agent.effort,
             prompt: agent.prompt,
-            // M2 has no approvals tray: each agent runs on Full auto (PRD 13;
-            // `docs/design-m2.md`, section 15, decision 1).
-            permission_preset: Some(PermissionPreset::FullAuto),
+            permission_preset: Some(fields.permission_preset),
             launch_env: LaunchEnv::Native,
-            cwd: worktree_path.clone().or_else(|| row.repo_path.clone()),
+            // An adopted session runs in the folder of the CLI, with no
+            // worktree (section 9.2).
+            cwd: match &adoption {
+                Some((_, cwd)) => Some(cwd.clone()),
+                None => worktree_path.clone().or_else(|| row.repo_path.clone()),
+            },
             status: MemberStatus::new(MemberState::Starting),
             // The store sets `joined_seq` and `seen`.
             joined_seq: 0,
@@ -338,6 +347,10 @@ impl Hub {
             branch: worktree.map(|plan| plan.branch),
             catch_up,
             seen: ContextRevs::default(),
+            context_policy: fields.context_policy,
+            compact_threshold: fields.compact_threshold,
+            prompt_rev: 0,
+            adopt_session: adoption.as_ref().map(|(session, _)| session.clone()),
         };
 
         let updated = self.writer.add_member(&joiner).await?;
@@ -345,6 +358,7 @@ impl Hub {
         joiner.seen = ContextRevs {
             roster: updated.roster_rev,
             brief: updated.brief_rev,
+            prompt: joiner.prompt_rev,
         };
         tracing::info!(room = %room, member = %joiner.id, catch_up = %catch_up.kind, "the hub added an agent");
 
@@ -364,6 +378,7 @@ impl Hub {
         let kind = RoomEventKind::MemberJoined {
             member: joiner.id.clone(),
             catch_up: catch_up.kind,
+            adopted: joiner.adopt_session.is_some(),
         };
         self.logged_room_event(room, kind, &mut after).await;
         after.added.push(joiner.id.clone());

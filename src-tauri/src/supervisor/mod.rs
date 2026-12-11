@@ -7,10 +7,12 @@
 //! member runs one turn at a time. The supervisor is Rust code, not an LLM.
 //!
 //! This file is the contract (`docs/design.md`, section 4.2;
-//! `docs/design-m2.md`, section 6). `machine.rs` holds the state machine,
-//! `actor.rs` and `manager.rs` the tasks, `turn_input.rs` and `card.rs` the
-//! texts, and `models.rs` the model list. Provider names stay out of this
-//! module.
+//! `docs/design-m2.md`, section 6; `docs/design-m3.md`, section 6).
+//! `machine/` holds the state machine, `actor/` and `manager.rs` the tasks,
+//! `turn_input.rs` and `card.rs` the texts, `models.rs` the model list and
+//! `sessions.rs` the session list. The M3 hook files of `machine/` and
+//! `actor/` hold the M3 rows (`docs/design-m3.md`, section 6.3). Provider
+//! names stay out of this module.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -23,7 +25,10 @@ use crate::cli_env::ProviderService;
 use crate::drivers::ModelInfo;
 use crate::events::EventSink;
 use crate::hub::{HubHandle, SupervisorLink};
-use crate::model::{MemberId, ProviderId};
+use crate::model::{
+    ApprovalAnswer, ApprovalId, ContextRequest, ContextTrigger, MemberId, ProviderId, SessionId,
+    SessionOption,
+};
 use crate::process::ProcessSpawner;
 use crate::state::CoreToken;
 use crate::store::Store;
@@ -34,12 +39,16 @@ pub mod card;
 pub mod machine;
 pub mod manager;
 pub mod models;
+pub mod sessions;
 pub mod turn_input;
 
 pub use manager::spawn_supervisor;
 
 /// The capacity of the inbox of one member actor.
 pub const MEMBER_INBOX_CAPACITY: usize = 32;
+
+/// The reply channel of a command.
+pub type Reply<T> = oneshot::Sender<Result<T, SupervisorError>>;
 
 /// A command to the supervisor manager.
 #[derive(Debug)]
@@ -66,6 +75,47 @@ pub enum SupervisorCommand {
         refresh: bool,
         reply: oneshot::Sender<Result<Vec<ModelInfo>, SupervisorError>>,
     },
+    // M3 (`docs/design-m3.md`, section 6.1).
+    /// The answer of the human to a request. The manager finds the member
+    /// from the store row.
+    AnswerApproval {
+        approval: ApprovalId,
+        answer: ApprovalAnswer,
+        reply: Reply<()>,
+    },
+    /// A rule of the member was revoked: the actor reads the rules again.
+    RulesChanged(MemberId),
+    /// A compaction or a restart (section 8.2).
+    Context {
+        member: MemberId,
+        request: ContextRequest,
+        trigger: ContextTrigger,
+        reply: Reply<()>,
+    },
+    /// Stop turn (section 10.2).
+    StopTurn {
+        member: MemberId,
+        reply: Reply<()>,
+    },
+    /// Start fresh (section 9.4).
+    StartFresh {
+        member: MemberId,
+        reply: Reply<()>,
+    },
+    /// The settings of the member changed (section 10.1).
+    MemberEdited(MemberId),
+    /// The sessions of a provider in a folder (section 9.1).
+    ListSessions {
+        provider: ProviderId,
+        cwd: PathBuf,
+        reply: Reply<Vec<SessionOption>>,
+    },
+    /// One session by its vendor ID (section 9.2).
+    DescribeSession {
+        provider: ProviderId,
+        id: SessionId,
+        reply: Reply<SessionOption>,
+    },
 }
 
 /// The inbox of one member actor.
@@ -81,6 +131,26 @@ pub enum MemberCommand {
     Stop {
         end_session: bool,
     },
+    // M3 (`docs/design-m3.md`, section 6.1).
+    Answer {
+        approval: ApprovalId,
+        answer: ApprovalAnswer,
+        reply: Reply<()>,
+    },
+    RulesChanged,
+    Context {
+        request: ContextRequest,
+        trigger: ContextTrigger,
+        reply: Reply<()>,
+    },
+    StopTurn {
+        reply: Reply<()>,
+    },
+    StartFresh {
+        reply: Reply<()>,
+    },
+    /// The actor reads the member row and gives `Input::Edited`.
+    Edited,
 }
 
 /// An error of the supervisor.
@@ -99,6 +169,16 @@ pub enum SupervisorError {
     /// The model list of a provider failed. The text is for the user.
     #[error("{0}")]
     Provider(String),
+    // M3 (`docs/design-m3.md`, section 6.1).
+    /// Stop turn with no turn that runs.
+    #[error("the agent runs no turn that can be stopped")]
+    NotRunning,
+    /// An answer to a request that is not open.
+    #[error("this request ended before the answer")]
+    NotAnswerable,
+    /// The driver of the member does not have the capability.
+    #[error("the agent does not support {0}")]
+    Unsupported(&'static str),
 }
 
 /// The handle of the supervisor manager. Clones send to the same manager.
@@ -139,6 +219,33 @@ impl SupervisorLink for SupervisorHandle {
             tracing::debug!("the supervisor stopped; stop_member is dropped");
         }
     }
+
+    fn member_edited(&self, member: MemberId) {
+        if self
+            .tx
+            .send(SupervisorCommand::MemberEdited(member))
+            .is_err()
+        {
+            tracing::debug!("the supervisor stopped; member_edited is dropped");
+        }
+    }
+
+    /// The hub does not wait: the reply of the actor is dropped.
+    fn context_request(&self, member: MemberId, request: ContextRequest, trigger: ContextTrigger) {
+        let (reply, _answer) = oneshot::channel();
+        if self
+            .tx
+            .send(SupervisorCommand::Context {
+                member,
+                request,
+                trigger,
+                reply,
+            })
+            .is_err()
+        {
+            tracing::debug!("the supervisor stopped; context_request is dropped");
+        }
+    }
 }
 
 impl SupervisorHandle {
@@ -174,6 +281,124 @@ impl SupervisorHandle {
             })
             .map_err(|_| SupervisorError::Stopped)?;
         answer.await.map_err(|_| SupervisorError::Stopped)?
+    }
+
+    /// Sends one command with a reply and waits for the answer.
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> SupervisorCommand,
+    ) -> Result<T, SupervisorError> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(command(reply))
+            .map_err(|_| SupervisorError::Stopped)?;
+        answer.await.map_err(|_| SupervisorError::Stopped)?
+    }
+
+    /// The answer of the human to a request (`docs/design-m3.md`, section
+    /// 7.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`].
+    pub async fn answer_approval(
+        &self,
+        approval: ApprovalId,
+        answer: ApprovalAnswer,
+    ) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::AnswerApproval {
+            approval,
+            answer,
+            reply,
+        })
+        .await
+    }
+
+    /// A rule of the member was revoked (section 7.2). Returns at once.
+    pub fn rules_changed(&self, member: MemberId) {
+        if self
+            .tx
+            .send(SupervisorCommand::RulesChanged(member))
+            .is_err()
+        {
+            tracing::debug!("the supervisor stopped; rules_changed is dropped");
+        }
+    }
+
+    /// A compaction or a restart of the human (section 8.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`].
+    pub async fn context(
+        &self,
+        member: MemberId,
+        request: ContextRequest,
+        trigger: ContextTrigger,
+    ) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::Context {
+            member,
+            request,
+            trigger,
+            reply,
+        })
+        .await
+    }
+
+    /// Stop turn (section 10.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`].
+    pub async fn stop_turn(&self, member: MemberId) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::StopTurn { member, reply })
+            .await
+    }
+
+    /// Start fresh (section 9.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`].
+    pub async fn start_fresh(&self, member: MemberId) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::StartFresh { member, reply })
+            .await
+    }
+
+    /// The sessions of a provider in a folder (section 9.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`].
+    pub async fn list_sessions(
+        &self,
+        provider: ProviderId,
+        cwd: PathBuf,
+    ) -> Result<Vec<SessionOption>, SupervisorError> {
+        self.request(|reply| SupervisorCommand::ListSessions {
+            provider,
+            cwd,
+            reply,
+        })
+        .await
+    }
+
+    /// One session by its vendor ID (section 9.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`].
+    pub async fn describe_session(
+        &self,
+        provider: ProviderId,
+        id: SessionId,
+    ) -> Result<SessionOption, SupervisorError> {
+        self.request(|reply| SupervisorCommand::DescribeSession {
+            provider,
+            id,
+            reply,
+        })
+        .await
     }
 
     /// Stops each member actor and the manager. Returns when they stopped, or

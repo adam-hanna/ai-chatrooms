@@ -1,4 +1,5 @@
-//! Room events (`docs/design-m2.md`, section 3.4; PRD 11.2).
+//! Room events (`docs/design-m2.md`, section 3.4; `docs/design-m3.md`,
+//! section 3.4; PRD 11.2).
 //!
 //! A room event is a line of the timeline that is not a message. It has no
 //! `seq`, gets no delivery and is not in `read_log`. `at_seq` is the last
@@ -7,11 +8,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{CatchUpKind, MemberId, PauseReason, RoomEvent, RoomId, Seq, UnixMillis};
+use super::{
+    CatchUpKind, CompactionCause, ContextTrigger, MemberId, PauseReason, RestartReason, RoomEvent,
+    RoomId, Seq, UnixMillis,
+};
 
 /// The kind of a room event and its facts. The store writes the tag to
 /// `room_events.type` and the other fields to `room_events.payload_json`.
-/// Compactions and restarts (PRD 11.2) are M3 values of this enum.
+/// M3 adds the compactions, the restarts, the edits and the Full auto
+/// notice (`docs/design-m3.md`, section 3.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(
@@ -23,6 +28,10 @@ pub enum RoomEventKind {
     MemberJoined {
         member: MemberId,
         catch_up: CatchUpKind,
+        /// M3: the member adopted an existing session (section 9.2). An M2
+        /// row has no such field.
+        #[serde(default)]
+        adopted: bool,
     },
     MemberLeft {
         member: MemberId,
@@ -61,6 +70,37 @@ pub enum RoomEventKind {
     },
     SettingsChanged,
     BriefChanged,
+    // M3 (`docs/design-m3.md`, section 3.4).
+    /// `trigger` is `None` for a compaction of the provider. `after_tokens`
+    /// is `None` when the hub appends the event: `MeasureCompaction` writes
+    /// it later into the same row.
+    Compacted {
+        member: MemberId,
+        cause: CompactionCause,
+        trigger: Option<ContextTrigger>,
+        before_tokens: Option<u64>,
+        after_tokens: Option<u64>,
+    },
+    CompactionFailed {
+        member: MemberId,
+        trigger: ContextTrigger,
+    },
+    Restarted {
+        member: MemberId,
+        reason: RestartReason,
+        trigger: Option<ContextTrigger>,
+    },
+    RestartFailed {
+        member: MemberId,
+    },
+    MemberEdited {
+        member: MemberId,
+    },
+    /// Only the M3 migration writes it (decision 8): the agents that run on
+    /// Full auto because an earlier version had no other preset.
+    FullAutoNotice {
+        members: Vec<MemberId>,
+    },
 }
 
 impl RoomEventKind {
@@ -81,6 +121,12 @@ impl RoomEventKind {
             Self::CloseDeclined { .. } => "close_declined",
             Self::SettingsChanged => "settings_changed",
             Self::BriefChanged => "brief_changed",
+            Self::Compacted { .. } => "compacted",
+            Self::CompactionFailed { .. } => "compaction_failed",
+            Self::Restarted { .. } => "restarted",
+            Self::RestartFailed { .. } => "restart_failed",
+            Self::MemberEdited { .. } => "member_edited",
+            Self::FullAutoNotice { .. } => "full_auto_notice",
         }
     }
 }
@@ -122,6 +168,7 @@ mod tests {
             RoomEventKind::MemberJoined {
                 member: m.clone(),
                 catch_up: CatchUpKind::LastMessages,
+                adopted: false,
             },
             RoomEventKind::MemberLeft { member: m.clone() },
             RoomEventKind::Paused {
@@ -142,10 +189,32 @@ mod tests {
                 until: 9,
             },
             RoomEventKind::RoutingEscalated { seq: 2 },
-            RoomEventKind::CloseProposed { seq: 7, by: m },
+            RoomEventKind::CloseProposed {
+                seq: 7,
+                by: m.clone(),
+            },
             RoomEventKind::CloseDeclined { seq: 7 },
             RoomEventKind::SettingsChanged,
             RoomEventKind::BriefChanged,
+            RoomEventKind::Compacted {
+                member: m.clone(),
+                cause: CompactionCause::Requested,
+                trigger: Some(ContextTrigger::Threshold),
+                before_tokens: Some(9),
+                after_tokens: None,
+            },
+            RoomEventKind::CompactionFailed {
+                member: m.clone(),
+                trigger: ContextTrigger::Human,
+            },
+            RoomEventKind::Restarted {
+                member: m.clone(),
+                reason: RestartReason::Handoff,
+                trigger: None,
+            },
+            RoomEventKind::RestartFailed { member: m.clone() },
+            RoomEventKind::MemberEdited { member: m.clone() },
+            RoomEventKind::FullAutoNotice { members: vec![m] },
         ]
     }
 
@@ -161,9 +230,41 @@ mod tests {
             serde_json::to_value(RoomEventKind::MemberJoined {
                 member: MemberId::from("m"),
                 catch_up: CatchUpKind::ModeratorSummary,
+                adopted: false,
             })
             .unwrap(),
-            json!({ "type": "member_joined", "member": "m", "catchUp": "moderator_summary" })
+            json!({ "type": "member_joined", "member": "m", "catchUp": "moderator_summary",
+                    "adopted": false })
+        );
+    }
+
+    #[test]
+    fn an_m2_member_joined_reads_as_not_adopted() {
+        let kind: RoomEventKind = serde_json::from_value(
+            json!({ "type": "member_joined", "member": "m", "catchUp": "none" }),
+        )
+        .unwrap();
+        assert_eq!(
+            kind,
+            RoomEventKind::MemberJoined {
+                member: MemberId::from("m"),
+                catch_up: CatchUpKind::None,
+                adopted: false,
+            }
+        );
+    }
+
+    #[test]
+    fn the_notice_of_the_migration_reads() {
+        // The data step of the M3 migration writes this payload.
+        let kind: RoomEventKind =
+            serde_json::from_value(json!({ "type": "full_auto_notice", "members": ["a", "b"] }))
+                .unwrap();
+        assert_eq!(
+            kind,
+            RoomEventKind::FullAutoNotice {
+                members: vec![MemberId::from("a"), MemberId::from("b")]
+            }
         );
     }
 }

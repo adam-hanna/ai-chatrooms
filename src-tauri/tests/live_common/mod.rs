@@ -410,7 +410,9 @@ pub fn brief(event: &DriverEvent) -> String {
         DriverEvent::TextDelta { .. } => "TextDelta".to_owned(),
         DriverEvent::ToolCall { name, .. } => format!("ToolCall({name})"),
         DriverEvent::ToolResult { ok, .. } => format!("ToolResult(ok={ok})"),
-        DriverEvent::PermissionRequest { tool, .. } => format!("PermissionRequest({tool})"),
+        DriverEvent::PermissionRequest(request) => {
+            format!("PermissionRequest({})", request.tool)
+        }
         DriverEvent::PermissionClosed { .. } => "PermissionClosed".to_owned(),
         DriverEvent::Usage { .. } => "Usage".to_owned(),
         DriverEvent::TurnCompleted { stop, .. } => format!("TurnCompleted({stop:?})"),
@@ -711,6 +713,9 @@ impl Rig {
                     prompt: String::new(),
                     is_moderator: false,
                     worktree: false,
+                    permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+                    context_policy: None,
+                    compact_threshold: None,
                 })
                 .collect(),
             base_branch: None,

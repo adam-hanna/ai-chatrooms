@@ -179,6 +179,9 @@ mod tests {
                     prompt: String::new(),
                     is_moderator: n == 0,
                     worktree: true,
+                    permission_preset: crate::model::PermissionPreset::FullAuto,
+                    context_policy: None,
+                    compact_threshold: None,
                 })
                 .collect(),
         }

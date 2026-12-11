@@ -412,13 +412,14 @@ pub trait DriverFactory: Send + Sync {   // M1 methods, then:
     fn capabilities(&self) -> Capabilities;
 }
 pub enum DriverEvent { /* M1 values; changed: */
-    PermissionRequest {
-        id: PermissionId,
-        tool: String,
-        input: serde_json::Value,   // the exact input, for the tray
-        key: String,                // the match key of an "Always allow" rule (section 7.2)
-        note: Option<String>,       // a warning for the tray, in the words of the driver
-    },
+    PermissionRequest(Box<PermissionRequest>),   // in a box: see "Adjustments of the contracts issue (#270)"
+}
+pub struct PermissionRequest {
+    pub id: PermissionId,
+    pub tool: String,
+    pub input: serde_json::Value,   // the exact input, for the tray
+    pub key: String,                // the match key of an "Always allow" rule (section 7.2)
+    pub note: Option<String>,       // a warning for the tray, in the words of the driver
 }
 pub enum DriverError { /* M1 values */
     /// The change is valid, but this process cannot apply it. The supervisor resumes the
@@ -582,11 +583,12 @@ pub enum Effect {  // M1, M2 values; changed:
     Compact(Option<String>),                  // the keep text for the driver
     RoomEvent(RoomEventKind),                 // through the hub (11.2)
     MeasureCompaction(u64),
-    ResetSeen(ContextRevs),                   // the revisions of the card of this process
+    ResetSeen,                                // the actor sends the revisions of the card of this process
     PromptHandoff(InputId),                   // the handoff request turn (8.6)
     SaveHandoff(String),                      // the note into the open session row, before it ends
     Apply { model: Option<Option<String>>, effort: Option<Option<Effort>>,
             preset: Option<PermissionPreset> },   // only the parts that changed
+    Reply(Result<(), SupervisorError>),       // the answer to the command of this step (#270)
 }
 ```
 
@@ -603,7 +605,7 @@ M3 adds no effect that starts or resumes a driver. Each restart is a sequence of
 
 ### 6.5 Start facts and first turns
 
-The actor reads `Store::start_facts` at its start and gives it to `Machine::new(.., facts)`. At `Begin` the machine chooses:
+The actor reads `Store::start_facts` at its start and gives it to `Machine::with_setup(MachineSetup { facts, settings, capabilities, rules }, ids)`. `Machine::new(open_session, ids)` stays for the M1 and M2 tests. At `Begin` the machine chooses:
 
 | Facts | First steps | First turn |
 | --- | --- | --- |
@@ -616,7 +618,7 @@ The actor reads `Store::start_facts` at its start and gives it to `Machine::new(
 
 - A session that the machine starts in the same actor with a pending kind (`Handoff`, `StartFresh`) keeps that kind for its `PromptFirstTurn`. A crash before the new row opens loses only the kind `StartFresh`: the next start is `Plain`, which also has the catch-up of `members.catch_up`.
 - The new session row of `Start` opens at the first `TurnStarted` (M1). The origin is `restarted` for `Handoff` and `StartFresh`, else `started`.
-- At the completion of a first turn the machine sends `MarkReady`.
+- At the completion of a first turn of the kind `Adopted`, `Handoff` or `StartFresh` the machine sends `MarkReady`. A failed first turn sends none: the next start runs it again. A `Plain` first turn sends none, because a row with the origin `started` needs no ready mark. Thus the M1 and M2 effect sequences do not change.
 - `PromptFirstTurn(id, kind)`: the actor renders `Plain` as in M2, and calls the hook of the kind (`actor::context::handoff_first_turn`, `actor::session::adopt_first_turn`, `actor::session::start_fresh_first_turn`) for the others.
 
 ## 7. Permission presets and approvals (PRD 6.4, F6, 11.7)
@@ -714,7 +716,7 @@ A `Compacted { cause: Provider }` can come in each state (#6, #11). The machine 
 The card itself survives each compaction in the instruction channel, so M3 does not send it again (PRD 8.4, tested on both CLIs). But the card of a process holds the roster, the brief and the prompt of the moment of its start (design-m2 7.1). After a compaction the summary can lose the update blocks that came later in turn inputs. Thus:
 
 - The actor keeps `card_revs: ContextRevs`, the revisions of the room and of the member when it rendered the instructions of the current process (`card.rs` returns them with the text).
-- At each compaction, of each cause, the machine sends `ResetSeen(card_revs)`. The hub sets `seen` to the smaller value of each part (`reset_seen`). The next delivery turn of the agent then carries the `[members]` line, the brief block and the `[you]` block again when the card is older than the room (design-m2 7.2, section 11.5). A repeat, never a loss.
+- At each compaction, of each cause, the machine sends `ResetSeen`, and the actor gives the hub the revisions of the card of its process (`card_revs`). The hub sets `seen` to the smaller value of each part (`reset_seen`). The next delivery turn of the agent then carries the `[members]` line, the brief block and the `[you]` block again when the card is older than the room (design-m2 7.2, section 11.5). A repeat, never a loss.
 - **A compaction inside a turn** (the normal case of a provider compaction on Claude, and possible on Codex). The `FinishInputs` of that turn must not raise `seen` back for a part that the turn did not carry. Thus `input_revs` keeps only the parts that the batch carried (`PartialRevs { roster, brief, prompt: Option<u32> }`; design-m2 7.1 kept the revisions of the room for each part), and `finish_revs` raises only those parts. A part that the turn carried came in a user message after or during the compaction, and both CLIs keep that message (#6, #11).
 - A reset starts no turn.
 
@@ -1072,6 +1074,25 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 | design-m2 7.1 seen revisions | A third part `prompt`, and the reset at each compaction (8.5) |
 | design-m2 11.3 "`room://event` adds the event with no duplicate" | An event with a known `id` replaces it |
 | design-m2 10, agent form | The preset is a select; the context policy is in the form |
+
+**Adjustments of the contracts issue (#270).** The wave 0 issue found these gaps and closed them in the code and in this document:
+
+- **State of the hooks.** Each hook file of `machine/` keeps its state in a part struct (`ApprovalPart`, `ContextPart`, `SessionPart`, `ControlPart`), with `new(&MachineSetup)`. The parts are fields of `Machine`. The issue of a hook file adds its fields to its part only, and edits no line of `machine/mod.rs`.
+- **The constructor.** `Machine::with_setup(MachineSetup, ids)` takes the start facts, the agent settings, the capabilities and the rules. `Machine::new(open_session, ids)` stays and calls it, so the M1 and M2 tests do not change.
+- **Replies.** A command with a reply gets `Effect::Reply(Result<(), SupervisorError>)` from its step. The actor keeps the replies of the commands in a queue and sends each one at the end of its step; a step with no `Reply` answers `Ok(())`. A stopped member, or a command before `Begin`, answers `NotRunning`. New `SupervisorError` values: `NotRunning`, `NotAnswerable`, `Unsupported(&'static str)` (kind `invalid`).
+- **More hooks.** `on_input_turn_end` (the end of a delivery turn, for 8.3), `keep_text` (the `[keep]` text of the next turn, 11.5), `on_handoff_turn_end(turn, stop, text)`, `on_approval_effect_failed` and `on_context_effect_failed`. The calls `Call::Compact` and `Call::Apply` keep the one-call rule of the M1 call state.
+- **The handoff text.** The machine joins the `TextDelta` of the handoff request turn, at most `MAX_HANDOFF_NOTE_BYTES` (32 KB), cut at a char boundary. The input of this turn never gets `FinishInputs`.
+- **`ResetSeen`** has no payload: the actor keeps the revisions of its card (`card_revs`, from `render_instructions`, which now returns them with the text).
+- **Interrupt and the answer to a request** go to the driver while a turn runs. The actor calls them with `side_call`: it takes the driver with `try_lock`, else the result is `TurnRunning`.
+- **Start facts.** An open row with the origin `restarted` that is not ready and has no note gives `StartFresh` again. A failed resume with `UnknownSession` (not of an adoption) starts a new session with the first turn kind of the old row.
+- **The manager.** A full inbox of a member gives a forward task, so that the manager never waits. `AnswerApproval` reads the approval row in a task to find the member, then sends `Answer` to its actor. `close_stale` runs before the scan of the rooms.
+- **`DriverEvent::PermissionRequest`** has its fields in a box (`PermissionRequest(Box<PermissionRequest>)`). The two new fields made each `DriverEvent` 48 bytes larger, and the memory bound of one Claude line (`tests/claude_line_memory.rs`, "minimal tool results") failed. With the box the size of `DriverEvent` does not change. The Codex queue counts the box in the memory of the event.
+- **`request_compact`** is in the tool list of the moderator and calls the hub (`HubHandle::request_compact`); the result is `{"member", "action"}`. Until #276 the hub answers `NotImplemented`. The bus tests that list the moderator tools have the seventh tool.
+- **New API.** `ProviderService::capabilities(&ProviderId)`, `Member::agent_settings()`, `impl Default for AgentSettings` (Edit in worktree, Compact, 75), `render_first_turn_plain` (the M2 first turn), `hub::members::{agent_fields, adoption_of}`.
+- **Provisional values.** `agent_fields` keeps Full auto until #276 (section 7.1); the UI sends `full_auto` until #283. An add with `adopt` returns `NotImplemented` until #276. The texts of the first turns `Adopted`, `Handoff` and `StartFresh` are placeholders until #277.
+- **Source check.** `tests/m1_scenario.rs` has one list of M3 stub files for each issue (`STUBS_273`, `STUBS_276`, `STUBS_278`, `STUBS_279`, `STUBS_280`). An issue makes only its own list empty.
+- **Tests.** The migration test that writes M2 rows is in `store/hub.rs`, because only that file writes the hub tables (`tests/architecture.rs`). The machine tests of 6.4, 6.5 and 9.3 are in `machine/start_tests.rs`.
+- **The UI.** The exhaustive switches of `memberText.ts` (`session_not_found`), `timeline/describe.ts` (the M3 room events, a placeholder text until #282) and `state/controller.ts` (`approval://changed`) have the new values. The wizard draft and Add agent send the new fields of `NewAgent` and `NewMember`.
 
 ## 16. PRD changes proposed
 
