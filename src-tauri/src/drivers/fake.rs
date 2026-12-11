@@ -31,8 +31,8 @@
 //!   `Ok` and changes nothing. When the turn ends with a request still open
 //!   (an interrupt, a `DenyAndStop` of another request, or the end of the
 //!   steps), the fake sends `PermissionClosed` for it before
-//!   `TurnCompleted`. An exit sends no `PermissionClosed`: `Exited` is the
-//!   last event.
+//!   `TurnCompleted`. At an exit it sends `PermissionClosed` for each open
+//!   request before `Exited`.
 //! - The calls that are not turns (`compact`, `set_model`,
 //!   `set_permission_preset`, `list_sessions`, `describe_session`) take
 //!   their results from [`FakeScript::calls`].
@@ -45,6 +45,20 @@
 //!   provider and of its drivers.
 //! - `set_model`, `set_permission_preset` and `compact` while a turn runs
 //!   are violations: the supervisor calls them only while no turn runs.
+//! - Each call checks its capability ([`Capabilities`]) and returns
+//!   `DriverError::Unsupported` when it is off, as a real driver does:
+//!   `resume`, `steer`, `interrupt`, `compact` (and its keep text with
+//!   `compact_keep`), `answer_permission` (`permission_requests`),
+//!   `set_model` (`set_model_live`), `list_sessions` and
+//!   `describe_session` (`list_sessions`). Where the design says that the
+//!   supervisor checks the capability first, the call is also a violation:
+//!   `compact` with `compact` off and a keep text with `compact_keep` off
+//!   (section 8.2, 8.3), `list_sessions` with `list_sessions` off (section
+//!   9.1). A `PermissionRequest` step with `permission_requests` off is a
+//!   script error.
+//! - Event steps in [`FakeScript::calls`] that no `compact` can take, and
+//!   turn steps there, are script errors (violations) at the start of the
+//!   script.
 //!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
 //! while a turn of a prompt runs (it also panics, as design 9 says), a call after a call
@@ -326,6 +340,36 @@ impl FakeStep {
     }
 }
 
+/// The steps of [`FakeScript::calls`] that no call can take: a turn step,
+/// and an event step that is not directly before a `CompactResult` (with
+/// only event steps between them).
+fn call_script_errors(calls: &[FakeStep]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut events: Vec<usize> = Vec::new();
+    let stray = |events: &mut Vec<usize>, errors: &mut Vec<String>| {
+        for index in events.drain(..) {
+            errors.push(format!(
+                "script error: calls step {index} is an event step that no compact takes; put it directly before a CompactResult"
+            ));
+        }
+    };
+    for (index, step) in calls.iter().enumerate() {
+        match step.call_kind() {
+            Some(CallKind::Compact) => events.clear(),
+            Some(_) => stray(&mut events, &mut errors),
+            None if step.is_compact_event() => events.push(index),
+            None => {
+                stray(&mut events, &mut errors);
+                errors.push(format!(
+                    "script error: calls step {index} ({step:?}) is a turn step; put it in a turn"
+                ));
+            }
+        }
+    }
+    stray(&mut events, &mut errors);
+    errors
+}
+
 /// The kind of a call that is not a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallKind {
@@ -447,7 +491,8 @@ impl FakeControl {
     /// has, and the progress of that script.
     pub fn script(&self, member: &MemberId, script: FakeScript) {
         let mut state = self.shared.lock();
-        state.member(member).script = Some(ScriptRun::new(script));
+        let run = state.start_script(member, script);
+        state.member(member).script = Some(run);
     }
 
     /// The first member with no script whose instruction text holds `text`
@@ -500,8 +545,22 @@ impl FakeControl {
     /// Sends one event from the live driver of the member, in a turn or
     /// not, for example a `Compacted { cause: Provider }` while the member
     /// is idle (`docs/design-m3.md`, section 8.4). Returns `false` when the
-    /// member has no live driver.
+    /// member has no live driver. A `PermissionRequest` or a
+    /// `PermissionClosed` here is a script error (a violation), and it is not
+    /// sent: a request comes only while its turn runs (section 5.1). Use the
+    /// steps of a turn for them.
     pub async fn send_event(&self, member: &MemberId, event: DriverEvent) -> bool {
+        if matches!(
+            event,
+            DriverEvent::PermissionRequest(_) | DriverEvent::PermissionClosed { .. }
+        ) {
+            self.shared.violation(
+                member,
+                "script error: send_event with a permission event; use the steps of a turn"
+                    .to_owned(),
+            );
+            return false;
+        }
         let live = self
             .shared
             .lock()
@@ -817,6 +876,16 @@ impl SharedState {
         self.members.entry(member.clone()).or_default()
     }
 
+    /// A new run of `script` for the member. Each step of
+    /// [`FakeScript::calls`] that no call can take is a violation.
+    fn start_script(&mut self, member: &MemberId, script: FakeScript) -> ScriptRun {
+        for error in call_script_errors(&script.calls) {
+            tracing::warn!(%member, violation = %error, "FakeDriver: contract violation");
+            self.violations.push(format!("{member}: {error}"));
+        }
+        ScriptRun::new(script)
+    }
+
     /// The script run of the member. A member with no script takes the first
     /// text script that matches its instructions, else the default script.
     fn script_run(&mut self, member: &MemberId, instructions: &str) -> &mut ScriptRun {
@@ -833,7 +902,8 @@ impl SharedState {
                 Some(index) => self.text_scripts.remove(index).1,
                 None => self.default_script.clone(),
             };
-            self.member(member).script = Some(ScriptRun::new(script));
+            let run = self.start_script(member, script);
+            self.member(member).script = Some(run);
         }
         self.member(member)
             .script
@@ -1238,11 +1308,38 @@ impl Live {
         }
     }
 
-    /// The exit of the process in a turn or in a resume: marks the driver as
-    /// exited and sends `Exited`, in one step.
-    async fn exit_now(&self, code: Option<i32>, own_turn: Option<&TurnId>) {
+    /// Marks the driver as exited at once, so that no later event of a turn
+    /// passes, and takes the open requests. `None` when the driver already
+    /// ended.
+    fn begin_exit(
+        &self,
+        code: Option<i32>,
+        own_turn: Option<&TurnId>,
+    ) -> Option<Vec<PermissionId>> {
+        let mut state = self.lock();
+        let open: Vec<PermissionId> = state
+            .permissions
+            .iter()
+            .map(|open| open.id.clone())
+            .collect();
+        state.mark_exited(code, own_turn).then_some(open)
+    }
+
+    /// The end of an exit: `PermissionClosed` for each request that was open
+    /// (`docs/design-m3.md`, section 5.1: the process exits), then `Exited`.
+    /// Only a close of the driver stops it. The driver is not alive, so no
+    /// other event comes between them.
+    async fn send_exit(&self, open: Vec<PermissionId>, code: Option<i32>) {
+        for id in open {
+            let sent = self
+                .send_with(|state| (!state.closed).then_some(DriverEvent::PermissionClosed { id }))
+                .await;
+            if !sent {
+                return;
+            }
+        }
         self.send_with(|state| {
-            if !state.mark_exited(code, own_turn) {
+            if state.closed {
                 return None;
             }
             state.exited_sent = true;
@@ -1251,13 +1348,22 @@ impl Live {
         .await;
     }
 
-    /// `FakeControl::exit`: a sync caller. The state changes at once, so that
-    /// no later event passes. `Exited` goes out from a task, unless the driver
-    /// is closed first.
-    fn exit_from_outside(self: Arc<Self>, code: Option<i32>, guard: TaskGuard) -> bool {
-        if !self.lock().mark_exited(code, None) {
-            return false;
+    /// The exit of the process in a turn or in a resume: marks the driver as
+    /// exited, then sends `PermissionClosed` for each open request and
+    /// `Exited`.
+    async fn exit_now(&self, code: Option<i32>, own_turn: Option<&TurnId>) {
+        if let Some(open) = self.begin_exit(code, own_turn) {
+            self.send_exit(open, code).await;
         }
+    }
+
+    /// `FakeControl::exit`: a sync caller. The state changes at once, so that
+    /// no later event passes. The closes of the open requests and `Exited`
+    /// go out from a task, unless the driver is closed first.
+    fn exit_from_outside(self: Arc<Self>, code: Option<i32>, guard: TaskGuard) -> bool {
+        let Some(open) = self.begin_exit(code, None) else {
+            return false;
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::warn!("FakeControl::exit with no tokio runtime: no Exited event");
             return true;
@@ -1265,14 +1371,7 @@ impl Live {
         let live = Arc::clone(&self);
         let task = runtime.spawn(async move {
             let _guard = guard;
-            live.send_with(|state| {
-                if state.closed {
-                    return None;
-                }
-                state.exited_sent = true;
-                Some(DriverEvent::Exited { code })
-            })
-            .await;
+            live.send_exit(open, code).await;
         });
         self.lock().keep(task.abort_handle());
         true
@@ -1440,6 +1539,7 @@ impl FakeDriver {
 
     async fn do_resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
         self.launch(cfg)?;
+        self.check_capability(|caps| caps.resume, "resume", false)?;
         let (resume, route) = {
             let mut state = self.shared.lock();
             let run = state.script_run(&self.member, &cfg.instructions);
@@ -1566,6 +1666,28 @@ impl FakeDriver {
 impl FakeDriver {
     /// A violation when a turn runs: the supervisor calls `what` only while
     /// no turn runs.
+    /// `DriverError::Unsupported(what)` when the capability is off, as a
+    /// real driver does. With `checked_first`, the design says that the
+    /// supervisor checks the capability before the call, so the call is
+    /// also a violation.
+    fn check_capability(
+        &self,
+        on: impl FnOnce(&Capabilities) -> bool,
+        what: &'static str,
+        checked_first: bool,
+    ) -> DriverResult<()> {
+        if on(&self.shared.lock().capabilities) {
+            return Ok(());
+        }
+        if checked_first {
+            self.shared.violation(
+                &self.member,
+                format!("{what} while its capability is off (the supervisor checks it first)"),
+            );
+        }
+        Err(DriverError::Unsupported(what))
+    }
+
     fn check_no_turn(&self, what: &str) {
         let running = self.live.lock().turn.is_some();
         if running {
@@ -1589,8 +1711,14 @@ impl FakeDriver {
         self.take_call(kind).and_then(|mut steps| steps.pop())
     }
 
-    async fn do_compact(&mut self) -> DriverResult<()> {
+    async fn do_compact(&mut self, keep: Option<&str>) -> DriverResult<()> {
         self.check_alive()?;
+        // Sections 8.2 and 8.3: the machine restarts with no `compact`, and
+        // sends no keep text with no `compact_keep`.
+        self.check_capability(|caps| caps.compact, "compact", true)?;
+        if keep.is_some() {
+            self.check_capability(|caps| caps.compact_keep, "compact keep text", true)?;
+        }
         self.check_no_turn("compact");
         let mut steps = self.take_call(CallKind::Compact).unwrap_or_default();
         let result = match steps.pop() {
@@ -1641,6 +1769,8 @@ impl FakeDriver {
 
     fn do_set_model(&mut self, model: Option<&str>) -> DriverResult<()> {
         self.check_alive()?;
+        // Section 10.1: `Unsupported` gives the reload, as `RestartNeeded`.
+        self.check_capability(|caps| caps.set_model_live, "set_model", false)?;
         self.check_no_turn("set_model");
         if let Some(model) = model
             && model != FAKE_MODEL
@@ -1670,6 +1800,8 @@ impl FakeDriver {
 
     fn do_list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
         self.check_alive()?;
+        // Section 9.1: the command checks `listSessions` first.
+        self.check_capability(|caps| caps.list_sessions, "list_sessions", true)?;
         let mut sessions = match self.take_result(CallKind::Sessions) {
             Some(FakeStep::Sessions(sessions)) => sessions,
             _ => Vec::new(),
@@ -1682,6 +1814,7 @@ impl FakeDriver {
 
     fn do_describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary> {
         self.check_alive()?;
+        self.check_capability(|caps| caps.list_sessions, "describe_session", false)?;
         match self.take_result(CallKind::Describe) {
             Some(FakeStep::Describe(result)) => {
                 result.map_err(|failure| failure.error("describe_session", id.as_str()))
@@ -1764,6 +1897,7 @@ impl AgentDriver for FakeDriver {
         self.enter(FakeCall::Steer(input.text.clone()));
         let result = self
             .check_alive()
+            .and_then(|()| self.check_capability(|caps| caps.steer, "steer", false))
             .and_then(|()| match self.live.lock().turn.as_mut() {
                 Some(running) => {
                     running.inputs.push(input.id);
@@ -1777,7 +1911,9 @@ impl AgentDriver for FakeDriver {
 
     async fn interrupt(&mut self) -> DriverResult<()> {
         self.enter(FakeCall::Interrupt);
-        let result = self.check_alive();
+        let result = self
+            .check_alive()
+            .and_then(|()| self.check_capability(|caps| caps.interrupt, "interrupt", false));
         if result.is_ok() {
             self.live.interrupt().await;
         }
@@ -1786,15 +1922,17 @@ impl AgentDriver for FakeDriver {
     }
 
     async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
-        self.enter(FakeCall::Compact(keep));
-        let result = self.do_compact().await;
+        self.enter(FakeCall::Compact(keep.clone()));
+        let result = self.do_compact(keep.as_deref()).await;
         self.leave();
         result
     }
 
     async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
         self.enter(FakeCall::AnswerPermission(id.clone(), d.clone()));
-        let result = self.check_alive();
+        let result = self.check_alive().and_then(|()| {
+            self.check_capability(|caps| caps.permission_requests, "answer_permission", false)
+        });
         if result.is_ok() {
             self.live.answer(&id, d).await;
         }
@@ -1928,6 +2066,15 @@ async fn run_turn(
                     Some(event)
                 })
                 .await
+            }
+            FakeStep::PermissionRequest { .. }
+                if !shared.lock().capabilities.permission_requests =>
+            {
+                shared.violation(
+                    &member,
+                    format!("script error: step {index} is a permission request, and the capability permission_requests is off"),
+                );
+                true
             }
             FakeStep::PermissionRequest {
                 id,

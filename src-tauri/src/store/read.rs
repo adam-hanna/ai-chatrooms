@@ -2123,7 +2123,16 @@ mod m3_tests {
 
     #[tokio::test]
     async fn transcript_pages_back_with_no_gap_and_no_overlap() {
-        let (_dir, store, mut writer) = open().await;
+        // A clock that does not move: each turn has the same `started_at`,
+        // so only the `rowid` decides the order.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with_clock(
+            &dir.path().join(super::super::DATABASE_FILE),
+            std::sync::Arc::new(crate::clock::ManualClock::new(1_000)),
+        )
+        .await
+        .unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
         let alpha = room("alpha");
         let (a, b) = (agent(&alpha, "a"), agent(&alpha, "b"));
         writer
@@ -2145,11 +2154,10 @@ mod m3_tests {
                     .unwrap(),
             );
         }
-        // Several turns start in the same millisecond: the order of the
-        // rows decides.
         turns(&store, &a.id, &sessions[0], 5).await;
         turns(&store, &b.id, &sessions[1], 2).await;
         let all = supervisor.turns_of(&a.id).await.unwrap();
+        assert!(all.iter().all(|turn| turn.started_at == 1_000));
 
         let mut pages = Vec::new();
         let mut before: Option<TurnId> = None;

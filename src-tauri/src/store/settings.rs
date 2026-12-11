@@ -2,12 +2,16 @@
 //! section 12; PRD 11.8, #52): the `app_meta` key
 //! [`AGENT_DEFAULTS_KEY`](crate::model::AGENT_DEFAULTS_KEY), as JSON.
 
-use super::{Store, StoreResult, rows};
+use super::{Store, StoreError, StoreResult, rows};
 use crate::model::{AGENT_DEFAULTS_KEY, AgentDefaults, clamp_compact_threshold};
+
+/// The JSON name of `AgentDefaults::compact_threshold`.
+const THRESHOLD_FIELD: &str = "compactThreshold";
 
 impl Store {
     /// The defaults for new agents. A missing key or field gives the
-    /// default. The threshold is clamped to its range.
+    /// default. The threshold is read as a number, rounded and clamped to
+    /// its range, as the row mapping of `members.compact_threshold` does.
     ///
     /// # Errors
     ///
@@ -17,8 +21,24 @@ impl Store {
         let Some(text) = self.setting(AGENT_DEFAULTS_KEY).await? else {
             return Ok(AgentDefaults::default());
         };
-        let mut defaults: AgentDefaults = rows::parse_json(&text, AGENT_DEFAULTS_KEY)?;
-        defaults.compact_threshold = clamp_compact_threshold(f64::from(defaults.compact_threshold));
+        let mut value: serde_json::Value = rows::parse_json(&text, AGENT_DEFAULTS_KEY)?;
+        // A number that is not a `u8` (300, 74.6) does not fail the read.
+        let threshold =
+            value
+                .as_object_mut()
+                .and_then(|fields| match fields.get(THRESHOLD_FIELD) {
+                    Some(serde_json::Value::Number(number)) => {
+                        let number = number.as_f64();
+                        fields.remove(THRESHOLD_FIELD);
+                        number
+                    }
+                    _ => None,
+                });
+        let mut defaults: AgentDefaults = serde_json::from_value(value)
+            .map_err(|error| StoreError::Corrupt(format!("{AGENT_DEFAULTS_KEY}: {error}")))?;
+        defaults.compact_threshold = clamp_compact_threshold(
+            threshold.unwrap_or_else(|| f64::from(defaults.compact_threshold)),
+        );
         Ok(defaults)
     }
 
@@ -43,7 +63,6 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::super::StoreError;
     use super::super::hub::testing::open;
     use super::*;
     use crate::model::{ContextPolicy, PermissionPreset};
@@ -98,6 +117,26 @@ mod tests {
                 ..AgentDefaults::default()
             }
         );
+        for (stored, read) in [("300", 95), ("74.6", 75), ("10", 50)] {
+            write_raw(&store, &format!(r#"{{"compactThreshold":{stored}}}"#)).await;
+            assert_eq!(
+                store.agent_defaults().await.unwrap().compact_threshold,
+                read,
+                "{stored}"
+            );
+        }
+        // The field name is the serde name of the type.
+        assert!(
+            serde_json::to_value(AgentDefaults::default())
+                .unwrap()
+                .get(THRESHOLD_FIELD)
+                .is_some()
+        );
+        write_raw(&store, r#"{"compactThreshold":"high"}"#).await;
+        assert!(matches!(
+            store.agent_defaults().await,
+            Err(StoreError::Corrupt(_))
+        ));
         write_raw(&store, "not json").await;
         assert!(matches!(
             store.agent_defaults().await,

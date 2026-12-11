@@ -1674,19 +1674,39 @@ async fn a_closed_step_ends_a_request_and_the_end_of_a_turn_closes_the_rest() {
 }
 
 #[tokio::test]
-async fn an_exit_ends_a_waiting_request_with_no_close() {
-    let mut h = harness(turn(vec![permission("p1")])).await;
+async fn an_exit_closes_each_open_request_before_exited() {
+    let mut h = harness(turn(vec![unwaited("p1"), permission("p2")])).await;
+    started(&mut h).await;
+    h.driver.prompt(input("one")).await.unwrap();
+    for _ in 0..3 {
+        next(&mut h.events).await;
+    }
+    assert!(h.control.exit(&member(), Some(1)));
+    assert_eq!(
+        until_end(&mut h.events).await,
+        [
+            closed("p1"),
+            closed("p2"),
+            DriverEvent::Exited { code: Some(1) }
+        ]
+    );
+    assert!(h.control.open_permissions(&member()).is_empty());
+    assert!(nothing_waits(&mut h.events).await);
+    no_tasks_in_time(&h.control).await;
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn an_exit_step_closes_the_open_request_before_exited() {
+    let mut h = harness(turn(vec![unwaited("p1"), FakeStep::Exit(Some(2))])).await;
     started(&mut h).await;
     h.driver.prompt(input("one")).await.unwrap();
     next(&mut h.events).await;
-    next(&mut h.events).await;
-    assert!(h.control.exit(&member(), Some(1)));
     assert_eq!(
-        next(&mut h.events).await,
-        DriverEvent::Exited { code: Some(1) }
+        until_end(&mut h.events).await[1..],
+        [closed("p1"), DriverEvent::Exited { code: Some(2) }]
     );
-    assert!(h.control.open_permissions(&member()).is_empty());
-    no_tasks_in_time(&h.control).await;
+    assert!(h.control.violations().is_empty());
 }
 
 #[tokio::test]
@@ -1923,4 +1943,189 @@ async fn a_call_result_in_a_turn_is_a_script_error() {
     let violations = h.control.violations();
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert!(violations[0].contains("FakeScript::calls"));
+}
+
+/// The capabilities with each one on but the one that `off` turns off.
+fn without(off: impl FnOnce(&mut Capabilities)) -> Capabilities {
+    let mut capabilities = fake_capabilities();
+    off(&mut capabilities);
+    capabilities
+}
+
+/// A harness with a started session and these capabilities.
+async fn started_with(capabilities: Capabilities) -> Harness {
+    let mut h = harness(FakeScript::default()).await;
+    started(&mut h).await;
+    h.control.set_capabilities(capabilities);
+    h
+}
+
+fn unsupported<T: std::fmt::Debug>(result: DriverResult<T>, what: &str) -> bool {
+    matches!(result, Err(DriverError::Unsupported(name)) if name == what)
+}
+
+#[tokio::test]
+async fn compact_with_compact_off_is_unsupported_and_a_violation() {
+    let mut h = started_with(without(|caps| caps.compact = false)).await;
+    assert!(unsupported(h.driver.compact(None).await, "compact"));
+    assert!(nothing_waits(&mut h.events).await, "no Compacted");
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("compact while its capability is off"));
+}
+
+#[tokio::test]
+async fn a_keep_text_with_compact_keep_off_is_unsupported_and_a_violation() {
+    let mut h = started_with(without(|caps| caps.compact_keep = false)).await;
+    assert!(unsupported(
+        h.driver.compact(Some("keep this".into())).await,
+        "compact keep text"
+    ));
+    assert!(nothing_waits(&mut h.events).await);
+    assert_eq!(h.control.violations().len(), 1);
+    // With no keep text the compaction runs.
+    h.driver.compact(None).await.unwrap();
+    assert!(matches!(
+        next(&mut h.events).await,
+        DriverEvent::Compacted { .. }
+    ));
+    assert_eq!(h.control.violations().len(), 1);
+}
+
+#[tokio::test]
+async fn set_model_with_set_model_live_off_is_unsupported() {
+    let mut h = started_with(without(|caps| caps.set_model_live = false)).await;
+    assert!(unsupported(
+        h.driver.set_model(None, None).await,
+        "set_model"
+    ));
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn list_sessions_off_refuses_the_list_with_a_violation_and_describe_with_none() {
+    let mut h = started_with(without(|caps| caps.list_sessions = false)).await;
+    assert!(unsupported(
+        h.driver.list_sessions(Path::new("/repo")).await,
+        "list_sessions"
+    ));
+    assert_eq!(h.control.violations().len(), 1);
+    assert!(unsupported(
+        h.driver.describe_session(&SessionId::from("s")).await,
+        "describe_session"
+    ));
+    assert_eq!(h.control.violations().len(), 1);
+}
+
+#[tokio::test]
+async fn interrupt_and_steer_are_unsupported_when_their_capability_is_off() {
+    let mut h = harness(turn(vec![FakeStep::Wait("gate".into())])).await;
+    started(&mut h).await;
+    h.driver.prompt(input("one")).await.unwrap();
+    next(&mut h.events).await;
+    h.control.set_capabilities(without(|caps| {
+        caps.interrupt = false;
+        caps.steer = false;
+    }));
+    assert!(unsupported(h.driver.interrupt().await, "interrupt"));
+    assert!(unsupported(h.driver.steer(input("two")).await, "steer"));
+    assert!(nothing_waits(&mut h.events).await, "the turn still runs");
+    h.control.release("gate");
+    assert!(matches!(
+        until_end(&mut h.events).await.last(),
+        Some(DriverEvent::TurnCompleted {
+            stop: StopReason::Completed,
+            ..
+        })
+    ));
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn resume_is_unsupported_with_resume_off() {
+    let h = harness(FakeScript::default()).await;
+    h.control
+        .set_capabilities(without(|caps| caps.resume = false));
+    let mut driver = h.driver;
+    assert!(unsupported(
+        driver.resume(&cfg(), &SessionId::from("s")).await,
+        "resume"
+    ));
+}
+
+#[tokio::test]
+async fn permission_requests_off_refuses_answers_and_request_steps() {
+    let mut h = harness(turn(vec![permission("p1"), FakeStep::Text("after".into())])).await;
+    started(&mut h).await;
+    h.control
+        .set_capabilities(without(|caps| caps.permission_requests = false));
+    assert!(unsupported(
+        h.driver
+            .answer_permission(PermissionId::from("p1"), Decision::Allow)
+            .await,
+        "answer_permission"
+    ));
+    h.driver.prompt(input("one")).await.unwrap();
+    next(&mut h.events).await;
+    // The request step does not run: the turn goes on.
+    let events = until_end(&mut h.events).await;
+    assert!(matches!(events[0], DriverEvent::TextDelta { .. }));
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("permission_requests is off"));
+}
+
+#[tokio::test]
+async fn call_steps_that_no_call_can_take_are_script_errors() {
+    let compacted = FakeStep::Compacted {
+        cause: CompactionCause::Requested,
+        before: None,
+    };
+    let h = harness(FakeScript {
+        calls: vec![
+            compacted.clone(),
+            FakeStep::SetModelResult(Ok(())),
+            compacted.clone(),
+            FakeStep::CompactResult(Ok(())),
+            FakeStep::Text("not a call".into()),
+            compacted,
+        ],
+        ..FakeScript::default()
+    })
+    .await;
+    let violations = h.control.violations();
+    assert_eq!(violations.len(), 3, "{violations:?}");
+    assert!(violations[0].contains("calls step 0"));
+    assert!(violations[1].contains("calls step 4") && violations[1].contains("turn step"));
+    assert!(violations[2].contains("calls step 5"));
+    // A valid list has no error.
+    let (_provider, control) = FakeProvider::new("fake");
+    control.script(
+        &member(),
+        FakeScript {
+            calls: vec![
+                FakeStep::Compacted {
+                    cause: CompactionCause::Requested,
+                    before: None,
+                },
+                FakeStep::CompactResult(Ok(())),
+                FakeStep::Sessions(Vec::new()),
+            ],
+            ..FakeScript::default()
+        },
+    );
+    assert!(control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn send_event_refuses_a_permission_event() {
+    let mut h = harness(FakeScript::default()).await;
+    started(&mut h).await;
+    let FakeStep::Event(request) = unwaited("p1") else {
+        unreachable!()
+    };
+    assert!(!h.control.send_event(&member(), request).await);
+    assert!(!h.control.send_event(&member(), closed("p1")).await);
+    assert!(nothing_waits(&mut h.events).await);
+    assert_eq!(h.control.violations().len(), 2);
 }
