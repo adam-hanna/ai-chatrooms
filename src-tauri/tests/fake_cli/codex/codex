@@ -120,6 +120,19 @@
 # first turn and a delta of the new turn; the new turn ends `completed` after
 # FAKE_CODEX_SLOW, in the background). Each of slow, startfirst and startlate
 # then runs until an interrupt.
+#
+# M3 (#275): approve (`item/started` of a command, then
+# `item/commandExecution/requestApproval` with a numeric `id`, a `reason` and
+# `availableDecisions` with no `decline`; the answer gives
+# `serverRequest/resolved`, `item/completed` (`completed` for accept, else
+# `declined`) and `turn/completed` (`interrupted` for cancel, else
+# `completed`); a `turn/interrupt` while the request waits gets its result
+# but ends nothing, as when Codex waits for the request, C7 of #271), and
+# filechange (the same with `item/fileChange/requestApproval` and the
+# `changes` of the started item). `thread/compact/start` gives a compaction
+# turn (`app-server-compact`). `thread/list` gives one thread in the `cwd` of
+# the request, `thread/read` the same thread, or `-32600` for an ID that
+# starts with `unknown`. `turn/steer` gives its result.
 
 set -u
 dir=${FAKE_CODEX_DIR:?FAKE_CODEX_DIR is not set}
@@ -192,6 +205,13 @@ late_thread=
 late_turn=
 resume_thread=
 resume_turn=
+# The approval request that waits (M3): its id, thread, turn and item.
+srv=0
+approve_id=
+approve_thread=
+approve_turn=
+approve_item=
+approve_type=
 # The started turns that wait for an end, as "thread=turn" words.
 running=
 
@@ -230,7 +250,7 @@ model_list() {
 	cursor=$(field "$line" cursor)
 	efforts='[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"},{"reasoningEffort":"max"}]'
 	if [ -z "$cursor" ]; then
-		send "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"fake-model-a\",\"model\":\"fake-model-a\",\"displayName\":\"Fake A\",\"hidden\":false,\"isDefault\":true,\"supportedReasoningEfforts\":$efforts}],\"nextCursor\":\"1\"}}"
+		send "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"fake-model-a\",\"model\":\"fake-model-a\",\"displayName\":\"Fake A\",\"hidden\":false,\"isDefault\":true,\"defaultReasoningEffort\":\"medium\",\"supportedReasoningEfforts\":$efforts}],\"nextCursor\":\"1\"}}"
 	else
 		send "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"fake-model-b\",\"model\":\"fake-model-b\",\"displayName\":\"Fake B\",\"hidden\":false,\"isDefault\":false,\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"}]},{\"id\":\"fake-hidden\",\"model\":\"fake-hidden\",\"displayName\":\"Hidden\",\"hidden\":true,\"isDefault\":false,\"supportedReasoningEfforts\":$efforts}],\"nextCursor\":null}}"
 	fi
@@ -524,6 +544,12 @@ keep_running() {
 turn_interrupt() {
 	target=$(field "$line" turnId)
 	target_thread=$(field "$line" threadId)
+	if [ -n "$approve_id" ] && [ "$target" = "$approve_turn" ]; then
+		# Codex waits for the request: the turn does not end (C7).
+		send "{\"id\":$id,\"result\":{}}"
+		printf '%s\n' "$target" >>"$dir/interrupted"
+		return
+	fi
 	case " $running " in
 	*" $target_thread=$target "*)
 		running=$(printf '%s\n' "$running" | sed "s# $target_thread=$target##")
@@ -717,6 +743,23 @@ turn_start() {
 		delta "$thread" "$turn" "$big"
 		completed "$thread" "$turn" completed null
 		;;
+	approve | filechange)
+		started "$thread" "$turn"
+		approve_id=$srv
+		srv=$((srv + 1))
+		approve_thread=$thread
+		approve_turn=$turn
+		approve_item="item-$turn"
+		approve_type=fileChange
+		if [ "${text%% *}" = approve ]; then
+			approve_type=commandExecution
+			send "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"$approve_item\",\"command\":\"/bin/zsh -lc 'touch a.txt'\",\"cwd\":\"/fake/work\",\"status\":\"inProgress\"},\"threadId\":\"$thread\",\"turnId\":\"$turn\"},\"emittedAtMs\":1}"
+			send "{\"method\":\"item/commandExecution/requestApproval\",\"id\":$approve_id,\"params\":{\"kind\":\"command\",\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"itemId\":\"$approve_item\",\"reason\":\"May I touch a.txt?\",\"command\":\"/bin/zsh -lc 'touch a.txt'\",\"cwd\":\"/fake/work\",\"proposedExecpolicyAmendment\":[\"touch\",\"a.txt\"],\"availableDecisions\":[\"accept\",{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"touch\",\"a.txt\"]}},\"cancel\"]}}"
+		else
+			send "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"fileChange\",\"id\":\"$approve_item\",\"changes\":[{\"path\":\"/fake/work/a.txt\",\"kind\":{\"type\":\"add\"},\"diff\":\"hi\\n\"}],\"status\":\"inProgress\"},\"threadId\":\"$thread\",\"turnId\":\"$turn\"},\"emittedAtMs\":1}"
+			send "{\"method\":\"item/fileChange/requestApproval\",\"id\":$approve_id,\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"itemId\":\"$approve_item\",\"reason\":null,\"grantRoot\":null}}"
+		fi
+		;;
 	alone)
 		started "$thread" "$turn"
 		delta "$thread" "$turn" "before "
@@ -770,6 +813,26 @@ while IFS= read -r line; do
 		completed "$wait_thread" "$wait_turn" completed null
 		continue
 		;;
+	*'"decision"'*)
+		answered=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+		decision=$(field "$line" decision)
+		if [ -n "$approve_id" ] && [ "$answered" = "$approve_id" ]; then
+			send "{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"$approve_thread\",\"requestId\":$approve_id},\"emittedAtMs\":1}"
+			item_status=declined
+			end_status=completed
+			case "$decision" in
+			accept) item_status=completed ;;
+			cancel) end_status=interrupted ;;
+			esac
+			send "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"$approve_type\",\"id\":\"$approve_item\",\"status\":\"$item_status\",\"changes\":[]},\"threadId\":\"$approve_thread\",\"turnId\":\"$approve_turn\"},\"emittedAtMs\":1}"
+			if [ "$end_status" = completed ]; then
+				delta "$approve_thread" "$approve_turn" "$decision"
+			fi
+			completed "$approve_thread" "$approve_turn" "$end_status" null
+			approve_id=
+		fi
+		continue
+		;;
 	esac
 	if [ -n "$silent" ] && [ "$method" = "$silent" ]; then
 		continue
@@ -796,6 +859,35 @@ while IFS= read -r line; do
 	turn/start) turn_start ;;
 	turn/interrupt) turn_interrupt ;;
 	thread/unsubscribe) thread_unsubscribe ;;
+	turn/steer)
+		send "{\"id\":$id,\"result\":{\"turnId\":\"$(field "$line" expectedTurnId)\"}}"
+		;;
+	thread/list)
+		cwd=$(field "$line" cwd)
+		send "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"listed-thread\",\"preview\":\"the first prompt\",\"cwd\":\"$cwd\",\"updatedAt\":1797000000,\"source\":\"vscode\",\"path\":\"/fake/.codex/sessions/x.jsonl\"}],\"nextCursor\":null}}"
+		;;
+	thread/read)
+		thread=$(field "$line" threadId)
+		case "$thread" in
+		unknown*)
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"thread not found: $thread\"}}"
+			;;
+		*)
+			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"preview\":\"the first prompt\",\"cwd\":\"/fake/work\",\"updatedAt\":1797000000,\"status\":{\"type\":\"notLoaded\"},\"turns\":[]}}}"
+			;;
+		esac
+		;;
+	thread/compact/start)
+		thread=$(field "$line" threadId)
+		send "{\"id\":$id,\"result\":{}}"
+		count=$((count + 1))
+		compaction="compact-$$-$count"
+		started "$thread" "$compaction"
+		send "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"contextCompaction\",\"id\":\"cc-$compaction\"},\"threadId\":\"$thread\",\"turnId\":\"$compaction\"},\"emittedAtMs\":1}"
+		usage "$thread" "$compaction"
+		send "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"contextCompaction\",\"id\":\"cc-$compaction\"},\"threadId\":\"$thread\",\"turnId\":\"$compaction\"},\"emittedAtMs\":1}"
+		completed "$thread" "$compaction" completed null
+		;;
 	"") ;;
 	*)
 		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"unknown method\"}}"

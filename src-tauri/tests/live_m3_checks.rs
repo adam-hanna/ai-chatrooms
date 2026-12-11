@@ -9,8 +9,8 @@
 //! "skipped" and starts no process. The models come from
 //! `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` (the
 //! issue names them; model names never go in the source). The test reads
-//! both variables first and fails before it starts a process when one is
-//! missing. Each process runs with the effort `low`. `docs/drivers.md`, "M3
+//! the variable of each provider of the chosen groups first, and fails
+//! before it starts a process when one is missing. Each process runs with the effort `low`. `docs/drivers.md`, "M3
 //! live checks (#271)", gives the run command.
 //!
 //! The checks talk the raw protocols of the CLIs (stream-json control
@@ -31,10 +31,25 @@
 //! | `c4` | C4 Claude: two requests at once, an interrupt while a request waits, a deny with `interrupt: true` | 3 |
 //! | `c7` | C7 Codex: two requests at once, `turn/interrupt` while a request waits, the decision `cancel` | 2 |
 //!
+//! `AICHATROOMS_LIVE_M3_GROUPS` selects the groups: a comma list of the
+//! names above, for example `c7` or `c1,c7`. With no variable, each group
+//! runs. A variable with no name, or an unknown name, fails the test before
+//! a process starts. The test reads the model variable, and starts the
+//! provider check and the model check, only for a provider that a chosen
+//! group uses (`c7` needs no Claude model and starts no `claude` process). The groups
+//! run in the order of the table. Each check of a group that is not in the
+//! list gets the line "not run". The run command of group `c7` only:
+//!
+//! ```sh
+//! AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M3_GROUPS=c7 \
+//!   AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
+//!   pnpm --dir <worktree> test:rust --test live_m3_checks -- --nocapture --test-threads=1
+//! ```
+//!
 //! Safety rules:
 //!
-//! - A hard stop at 11 real turns (the sum of the plan), and at the plan of
-//!   each check. Each turn that the test starts counts before it starts. A
+//! - A hard stop at the sum of the plan of the chosen groups (11 real turns
+//!   for each group), and at the plan of each check. Each turn that the test starts counts before it starts. A
 //!   turn that a CLI starts by itself counts when its start is seen (Codex
 //!   `turn/started`) or at its `result` (Claude), and the run stops when the
 //!   count passes the cap. The test tries nothing again.
@@ -249,9 +264,66 @@ fn plan_of(check: &str) -> usize {
         .map_or(0, |(_, turns)| *turns)
 }
 
-/// The hard stop of the run: the sum of the plan.
+/// The hard stop of a run of each group: the sum of the plan.
 fn turn_cap() -> usize {
     PLAN.iter().map(|(_, turns)| turns).sum()
+}
+
+/// The variable that selects the groups of a run (a comma list).
+const GROUPS_VAR: &str = "AICHATROOMS_LIVE_M3_GROUPS";
+
+/// The groups of a run, in the order of `GROUPS`, from the value of
+/// `GROUPS_VAR`. Only an absent variable (`None`) is each group. A value
+/// with no name (an empty variable of a script) and an unknown name are
+/// errors.
+fn chosen_groups(value: Option<&str>) -> Result<Vec<&'static str>, String> {
+    let Some(value) = value else {
+        return Ok(GROUPS.iter().map(|(group, _)| *group).collect());
+    };
+    let names: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err(format!(
+            "{GROUPS_VAR} is set but names no group; remove it to run each group"
+        ));
+    }
+    if let Some(unknown) = names
+        .iter()
+        .find(|name| !GROUPS.iter().any(|(group, _)| group == *name))
+    {
+        let known: Vec<&str> = GROUPS.iter().map(|(group, _)| *group).collect();
+        return Err(format!(
+            "{GROUPS_VAR} names the unknown group {unknown:?}; the groups are {known:?}"
+        ));
+    }
+    Ok(GROUPS
+        .iter()
+        .map(|(group, _)| *group)
+        .filter(|group| names.contains(group))
+        .collect())
+}
+
+/// The groups of each provider: a rig of a provider starts only when a
+/// chosen group uses it.
+const CLAUDE_GROUPS: &[&str] = &["c3", "c4"];
+const CODEX_GROUPS: &[&str] = &["c1", "c2", "c7"];
+
+/// True when one of `groups` is in `of`.
+fn uses(groups: &[&str], of: &[&str]) -> bool {
+    groups.iter().any(|group| of.contains(group))
+}
+
+/// The hard stop of a run of `groups`: the sum of the plan of their checks.
+fn cap_of(groups: &[&str]) -> usize {
+    GROUPS
+        .iter()
+        .filter(|(group, _)| groups.contains(group))
+        .flat_map(|(_, checks)| checks.iter())
+        .map(|check| plan_of(check))
+        .sum()
 }
 
 /// The variables that keep the git configuration of the user out of each
@@ -1434,10 +1506,10 @@ impl<'a> Proc<'a> {
 // ---------------------------------------------------------------------------
 
 struct Ctx {
-    claude: Rig,
-    codex: Rig,
-    claude_model: String,
-    codex_model: String,
+    /// The rig and the model of a provider. `None` when no chosen group
+    /// uses the provider: the run then starts no process of that CLI.
+    claude: Option<(Rig, String)>,
+    codex: Option<(Rig, String)>,
     /// The private temporary folder of the run: raw records, launch files
     /// and the check directories.
     temp: PathBuf,
@@ -1509,7 +1581,8 @@ impl Ctx {
         cwd: &Path,
         mode: &str,
     ) -> Result<Proc<'_>, String> {
-        let cfg = self.launch_config(&self.claude, member, cwd, &self.claude_model);
+        let (rig, model) = self.claude()?;
+        let cfg = self.launch_config(rig, member, cwd, model);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         let files = claude_launch::write_launch_files(&self.temp.join(format!("launch-{n}")), &cfg)
             .map_err(|error| format!("cannot write the launch files: {error}"))?;
@@ -1518,8 +1591,25 @@ impl Ctx {
             claude_launch::TOOL_SEARCH_VAR.to_owned(),
             "false".to_owned(),
         ));
-        let args = claude_args(&files, mode, &self.claude_model);
-        Proc::spawn(self, &self.claude, group, CLAUDE, args, cwd, extra).await
+        let args = claude_args(&files, mode, model);
+        Proc::spawn(self, rig, group, CLAUDE, args, cwd, extra).await
+    }
+
+    /// The Claude rig and model, or an error when no chosen group uses
+    /// Claude.
+    fn claude(&self) -> Result<(&Rig, &str), String> {
+        self.claude
+            .as_ref()
+            .map(|(rig, model)| (rig, model.as_str()))
+            .ok_or_else(|| format!("no chosen group uses {CLAUDE}"))
+    }
+
+    /// The Codex rig and model, or an error when no chosen group uses Codex.
+    fn codex(&self) -> Result<(&Rig, &str), String> {
+        self.codex
+            .as_ref()
+            .map(|(rig, model)| (rig, model.as_str()))
+            .ok_or_else(|| format!("no chosen group uses {CODEX}"))
     }
 
     /// A `codex app-server` process after its handshake. `experimental`
@@ -1534,7 +1624,8 @@ impl Ctx {
             .into_iter()
             .map(OsString::from)
             .collect();
-        let mut p = Proc::spawn(self, &self.codex, group, CODEX, args, &cwd, git_env()).await?;
+        let (rig, _) = self.codex()?;
+        let mut p = Proc::spawn(self, rig, group, CODEX, args, &cwd, git_env()).await?;
         let mut params =
             codex_proto::initialize_params("aichatrooms-live-m3", env!("CARGO_PKG_VERSION"));
         if experimental {
@@ -1561,7 +1652,8 @@ impl Ctx {
         let read = p.call("config/read", cwd_params, REPLY_LIMIT).await?;
         let disabled =
             codex_proto::server_names_from_config_read(&read).map_err(|e| e.to_string())?;
-        let cfg = self.launch_config(&self.codex, member, cwd, &self.codex_model);
+        let (rig, model) = self.codex()?;
+        let cfg = self.launch_config(rig, member, cwd, model);
         let params = codex_thread_params(&cfg, &disabled, approval, sandbox)?;
         p.call("thread/start", params, REPLY_LIMIT).await
     }
@@ -1693,7 +1785,7 @@ impl Ctx {
     /// changed, and the turn count is not over the cap. An error means that
     /// the run must stop.
     async fn safe_to_go_on(&self, group: &str) -> Result<(), String> {
-        for rig in [&self.claude, &self.codex] {
+        for (rig, _) in self.claude.iter().chain(self.codex.iter()) {
             rig.note_processes();
             let deadline = Instant::now() + GONE_LIMIT;
             while !rig.manager.live_children().is_empty() && Instant::now() < deadline {
@@ -3766,6 +3858,31 @@ async fn run_group(ctx: &Ctx, group: &str, checks: &[&'static str]) {
 fn m3_checks_0_the_helpers_with_no_process() {
     // The plan: 11 turns, each check in one group.
     assert_eq!(turn_cap(), 11);
+    // The group filter: no value is each group; the order is that of
+    // `GROUPS`; an unknown name is an error.
+    let all: Vec<&str> = GROUPS.iter().map(|(group, _)| *group).collect();
+    assert_eq!(chosen_groups(None).unwrap(), all);
+    for empty in ["", ",", " , "] {
+        assert!(
+            chosen_groups(Some(empty))
+                .unwrap_err()
+                .contains("names no group"),
+            "{empty:?}"
+        );
+    }
+    // Each group belongs to one provider; `c7` uses Codex only.
+    for group in &all {
+        assert!(uses(&[*group], CLAUDE_GROUPS) != uses(&[*group], CODEX_GROUPS));
+    }
+    assert!(!uses(&["c7"], CLAUDE_GROUPS) && uses(&["c7"], CODEX_GROUPS));
+    assert_eq!(cap_of(&all), turn_cap());
+    assert_eq!(chosen_groups(Some("c7")).unwrap(), ["c7"]);
+    assert_eq!(cap_of(&["c7"]), 2);
+    assert_eq!(chosen_groups(Some("c7, c1")).unwrap(), ["c1", "c7"]);
+    assert_eq!(cap_of(&["c1", "c7"]), 4);
+    assert_eq!(cap_of(&["c3"]), 1);
+    assert!(chosen_groups(Some("c9")).unwrap_err().contains("\"c9\""));
+    assert!(chosen_groups(Some("c1,C7")).is_err());
     let mut seen: Vec<&str> = GROUPS
         .iter()
         .flat_map(|(_, checks)| checks.iter().copied())
@@ -4365,8 +4482,16 @@ async fn m3_checks_c1_to_c9() {
     if !live(TEST) {
         return;
     }
-    // The models first: with no model variable, no process starts.
-    let (claude_model, codex_model) = (model_of(CLAUDE), model_of(CODEX));
+    // The groups and the models first: with an unknown group or no model
+    // variable, no process starts.
+    let groups = chosen_groups(std::env::var(GROUPS_VAR).ok().as_deref())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let cap = cap_of(&groups);
+    println!("LIVE {TEST}: the groups {groups:?}, at most {cap} real turns");
+    // Only the providers of the chosen groups: their model variables, and
+    // later their rigs.
+    let claude_model = uses(&groups, CLAUDE_GROUPS).then(|| model_of(CLAUDE));
+    let codex_model = uses(&groups, CODEX_GROUPS).then(|| model_of(CODEX));
     let _one = one_at_a_time(TEST);
     result_heading(TEST);
     let settings = SettingsFiles::snapshot();
@@ -4387,31 +4512,48 @@ async fn m3_checks_c1_to_c9() {
 
     // The rigs: the provider check (installed, the flags, the subscription
     // login, no route variable) and the bus of the bus calls.
-    let claude_rig = Rig::new(claude::factory::new_factory(), &["c3", "c4"], &[]).await;
-    let codex_rig = Rig::new(codex::factory::new_factory(), &["c1", "c2", "c7"], &[]).await;
-    check_model(&claude_rig, "c3", &claude_model).await;
-    check_model(&codex_rig, "c1", &codex_model).await;
-    let versions: BTreeMap<String, String> = [&claude_rig, &codex_rig]
+    let claude = match claude_model {
+        Some(model) => {
+            let rig = Rig::new(claude::factory::new_factory(), CLAUDE_GROUPS, &[]).await;
+            check_model(&rig, "c3", &model).await;
+            Some((rig, model))
+        }
+        None => None,
+    };
+    let codex = match codex_model {
+        Some(model) => {
+            let rig = Rig::new(codex::factory::new_factory(), CODEX_GROUPS, &[]).await;
+            check_model(&rig, "c1", &model).await;
+            Some((rig, model))
+        }
+        None => None,
+    };
+    let versions: BTreeMap<String, String> = claude
         .iter()
-        .filter_map(|rig| version_of(rig).map(|version| (rig.provider.clone(), version)))
+        .chain(codex.iter())
+        .filter_map(|(rig, _)| version_of(rig).map(|version| (rig.provider.clone(), version)))
+        .collect();
+    let models: Vec<String> = claude
+        .iter()
+        .chain(codex.iter())
+        .map(|(rig, model)| format!("{} {model}", rig.provider))
         .collect();
     *shared.versions.lock().unwrap() = versions.clone();
     result(
         &format!("{TEST_DIR} CLIs"),
         &format!(
-            "versions {versions:?}; models: claude {claude_model}, codex {codex_model}; effort \
-             low; the subscription login, no route variable; the cap {} real turns",
-            turn_cap()
+            "versions {versions:?}; models: {}; effort \
+             low; the subscription login, no route variable; the groups {groups:?}; the cap \
+             {cap} real turns",
+            models.join(", ")
         ),
     );
 
     let ctx = Ctx {
-        claude: claude_rig,
-        codex: codex_rig,
-        claude_model,
-        codex_model,
+        claude,
+        codex,
         temp: temp_path,
-        meter: Meter::new(turn_cap()),
+        meter: Meter::new(cap),
         answered: Mutex::new(BTreeSet::new()),
         shared: Arc::clone(&shared),
         settings: SettingsFiles::snapshot(),
@@ -4421,6 +4563,15 @@ async fn m3_checks_c1_to_c9() {
 
     let mut stopped: Option<String> = None;
     for (group, checks) in GROUPS {
+        if !groups.contains(group) {
+            for &check in *checks {
+                ctx.answer(
+                    check,
+                    &format!("not run: the group {group} is not in {GROUPS_VAR}"),
+                );
+            }
+            continue;
+        }
         if let Some(reason) = &stopped {
             for &check in *checks {
                 ctx.answer(
@@ -4439,8 +4590,12 @@ async fn m3_checks_c1_to_c9() {
     result(&format!("{TEST_DIR} turns"), &ctx.meter.summary());
 
     let Ctx { claude, codex, .. } = ctx;
-    claude.finish(&format!("{TEST} (claude rig)")).await;
-    codex.finish(&format!("{TEST} (codex rig)")).await;
+    if let Some((rig, _)) = claude {
+        rig.finish(&format!("{TEST} (claude rig)")).await;
+    }
+    if let Some((rig, _)) = codex {
+        rig.finish(&format!("{TEST} (codex rig)")).await;
+    }
     let (summaries, log_token_lines) = out.finish();
 
     // The end checks: the launch arguments, the core log, the output

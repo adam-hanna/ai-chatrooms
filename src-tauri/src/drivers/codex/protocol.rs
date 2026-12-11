@@ -34,7 +34,9 @@ use serde::de::{self, Deserialize};
 use serde_json::{Map, Value, json};
 
 use crate::bus_mcp::SERVER_NAME;
-use crate::drivers::{DriverError, DriverResult, LaunchConfig, ModelInfo, TurnInput};
+use crate::drivers::{
+    DriverError, DriverResult, LaunchConfig, ModelInfo, SessionSummary, TurnInput,
+};
 use crate::model::{Effort, LaunchEnv, PermissionPreset, Route, SessionId};
 
 /// The longest line that [`parse_line`] accepts. The reader of `server.rs`
@@ -108,7 +110,26 @@ pub mod method {
     /// subscription as soon as it is idle, and sends `thread/closed`. The
     /// parameters come from [`super::thread_unsubscribe_params`].
     pub const THREAD_UNSUBSCRIBE: &str = "thread/unsubscribe";
+    /// Gives a reason of a deny to the agent (#12; M3). The parameters come
+    /// from [`super::turn_steer_params`].
+    pub const TURN_STEER: &str = "turn/steer";
+    /// Starts a compaction turn (#11; M3).
+    pub const THREAD_COMPACT_START: &str = "thread/compact/start";
+    /// The threads of one working directory (#8, C9 of #271; M3).
+    pub const THREAD_LIST: &str = "thread/list";
+    /// One thread with no turns (C9 of #271; M3).
+    pub const THREAD_READ: &str = "thread/read";
 }
+
+/// The request of the server for a command (#12; M3).
+pub const COMMAND_APPROVAL: &str = "item/commandExecution/requestApproval";
+
+/// The request of the server for a file change (#12; M3).
+pub const FILE_CHANGE_APPROVAL: &str = "item/fileChange/requestApproval";
+
+/// The notification that a request of the server ended: an answer, or a
+/// close by Codex (#12, C1 and C7 of #271).
+pub const SERVER_REQUEST_RESOLVED: &str = "serverRequest/resolved";
 
 /// The notification that Codex sends when it unloaded a thread (#205).
 pub const THREAD_CLOSED: &str = "thread/closed";
@@ -501,6 +522,15 @@ const PARAMS: Keep = Keep::Object(
         ("name", TEXT),
         ("status", TEXT),
         ("failureReason", TEXT),
+        // The approval requests (`approval_request`) and
+        // `serverRequest/resolved` (`resolved_request_id`), M3 (#275).
+        ("requestId", ID),
+        ("command", TEXT),
+        ("cwd", TEXT),
+        ("reason", TEXT),
+        ("grantRoot", TEXT),
+        ("additionalPermissions", Keep::Whole),
+        ("networkApprovalContext", Keep::Whole),
         // `account/rateLimits/updated` (#217): only the members that
         // `parser::rate_limit_reset` reads. Never `planType`.
         (
@@ -548,14 +578,33 @@ const RESULT: Keep = Keep::Object(
                     ),
                     ("name", TEXT),
                     ("runtimeStatus", TEXT),
+                    // `model/list` (`default_efforts_from_model_list`) and
+                    // `thread/list` (`sessions_from_thread_list`), M3.
+                    ("defaultReasoningEffort", TEXT),
+                    ("id", ID),
+                    ("preview", TEXT),
+                    ("cwd", TEXT),
+                    ("updatedAt", NUMBER),
                 ],
             )),
         ),
         ("nextCursor", TEXT),
-        ("thread", ID_OBJECT),
+        ("thread", THREAD),
         ("modelProvider", TEXT),
         ("turn", ID_OBJECT),
         ("status", TEXT),
+    ],
+);
+
+/// `result.thread` of `thread/start`, `thread/resume` and `thread/read`
+/// (`opened_thread`, `session_from_thread_read`). Never the history.
+const THREAD: Keep = Keep::Object(
+    Text::Empty,
+    &[
+        ("id", ID),
+        ("preview", TEXT),
+        ("cwd", TEXT),
+        ("updatedAt", NUMBER),
     ],
 );
 
@@ -1282,8 +1331,8 @@ pub fn model_list_params(cursor: Option<&str>) -> Value {
 /// Each one gets `{"enabled": false}`. When it holds the bus name (`room`),
 /// the result is `DriverError::InvalidConfig`: a thread `config` merges with
 /// the configuration of the user and does not replace it (#9), and the merge
-/// of the bus entry with a user entry of the same name is not tested. M1 maps
-/// only `FullAuto`: a different preset is `DriverError::Unsupported`.
+/// of the bus entry with a user entry of the same name is not tested. Each
+/// preset maps as [`preset_settings`] says (`docs/design-m3.md`, section 5.3).
 pub fn thread_start_params(cfg: &LaunchConfig, disabled_servers: &[String]) -> DriverResult<Value> {
     Ok(Value::Object(thread_params(cfg, disabled_servers)?))
 }
@@ -1308,7 +1357,7 @@ fn thread_params(
     match cfg.launch_env {
         LaunchEnv::Native => {}
     }
-    let (approval_policy, sandbox) = preset_settings(cfg.permission_preset)?;
+    let (approval_policy, sandbox) = preset_settings(cfg.permission_preset);
     let mut servers = Map::new();
     for name in disabled_servers {
         if name == SERVER_NAME {
@@ -1367,20 +1416,74 @@ fn project_trust(cwd: &str) -> Value {
     Value::Object(projects)
 }
 
-/// `approvalPolicy` and `sandbox` of a preset (PRD 6.4; #12). M1 maps only
-/// Full auto (design 2.2).
-fn preset_settings(preset: PermissionPreset) -> DriverResult<(&'static str, &'static str)> {
+/// `approvalPolicy` and `sandbox` of a preset (PRD 6.4; #12; decision 4 of
+/// `docs/design-m3.md`):
+///
+/// - Ask: `on-request` + `read-only`. An edit asks. A command that only
+///   reads runs with no request. A command that writes is blocked by the
+///   sandbox, unless the model asks to run it with no sandbox (C1 of #271).
+/// - Edit in worktree: `on-request` + `workspace-write`. No git folder is
+///   writable from the sandbox, so each commit asks (C2 of #271).
+/// - Full auto: `never` + `danger-full-access`.
+///
+/// The trust of the working directory is `trusted` for each preset
+/// ([`project_trust`], decision 11).
+fn preset_settings(preset: PermissionPreset) -> (&'static str, &'static str) {
     match preset {
-        PermissionPreset::FullAuto => Ok(("never", "danger-full-access")),
-        PermissionPreset::Ask | PermissionPreset::EditWorktree => Err(DriverError::Unsupported(
-            "a permission preset other than Full auto (M3)",
-        )),
+        PermissionPreset::Ask => ("on-request", "read-only"),
+        PermissionPreset::EditWorktree => ("on-request", "workspace-write"),
+        PermissionPreset::FullAuto => ("never", "danger-full-access"),
+    }
+}
+
+/// `sandboxPolicy` of a `turn/start` for a preset (#12; design-m3 5.3).
+/// Edit in worktree has no writable root but the working directory:
+/// `writableRoots` is always empty, and the temporary folders are not
+/// writable (`excludeTmpdirEnvVar`, `excludeSlashTmp`). With `writableRoots:
+/// []` no git folder is writable (C2 of #271).
+pub fn sandbox_policy(preset: PermissionPreset) -> Value {
+    match preset {
+        PermissionPreset::Ask => json!({ "type": "readOnly", "networkAccess": false }),
+        PermissionPreset::EditWorktree => json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true,
+        }),
+        PermissionPreset::FullAuto => json!({ "type": "dangerFullAccess" }),
+    }
+}
+
+/// The settings that the driver sends on each `turn/start` (design-m3 5.3):
+/// the preset, and the model and the effort when the driver knows them. A
+/// change of `set_model` or `set_permission_preset` thus applies from the
+/// next turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSettings {
+    pub preset: PermissionPreset,
+    /// `None`: the thread keeps its model.
+    pub model: Option<String>,
+    /// The Codex value of the effort (`low`, or a value with no normalized
+    /// level such as `xhigh`, from `defaultReasoningEffort`). `None`: the
+    /// thread keeps its effort.
+    pub effort: Option<String>,
+}
+
+impl TurnSettings {
+    /// The settings of a `LaunchConfig`, at each start and each resume.
+    pub fn of(cfg: &LaunchConfig) -> Self {
+        Self {
+            preset: cfg.permission_preset,
+            model: cfg.model.clone(),
+            effort: cfg.effort.map(|effort| effort_value(effort).to_owned()),
+        }
     }
 }
 
 /// The Codex value of a normalized effort level: the value of the same name
 /// (PRD 6.3; #10).
-fn effort_value(effort: Effort) -> &'static str {
+pub fn effort_value(effort: Effort) -> &'static str {
     match effort {
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -1419,6 +1522,408 @@ pub fn turn_start_params(thread: &SessionId, input: &TurnInput) -> Value {
         "threadId": thread.as_str(),
         "input": [{ "type": "text", "text": input.text, "text_elements": [] }],
     })
+}
+
+/// [`turn_start_params`] with the settings of the driver: `approvalPolicy`
+/// and `sandboxPolicy` of the preset on each `turn/start`, and `model` and
+/// `effort` when they are known (#10, #12; design-m3 5.3).
+pub fn turn_start_params_with(
+    thread: &SessionId,
+    input: &TurnInput,
+    settings: &TurnSettings,
+) -> Value {
+    let (approval_policy, _) = preset_settings(settings.preset);
+    let mut params = turn_start_params(thread, input);
+    params["approvalPolicy"] = json!(approval_policy);
+    params["sandboxPolicy"] = sandbox_policy(settings.preset);
+    if let Some(model) = &settings.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = &settings.effort {
+        params["effort"] = json!(effort);
+    }
+    params
+}
+
+/// The parameters of `turn/steer` for the active turn `vendor_turn` (#10,
+/// #12): one text input. Codex takes it when the step in progress ends.
+pub fn turn_steer_params(thread: &SessionId, vendor_turn: &str, text: &str) -> Value {
+    json!({
+        "threadId": thread.as_str(),
+        "expectedTurnId": vendor_turn,
+        "input": [{ "type": "text", "text": text, "text_elements": [] }],
+    })
+}
+
+/// The parameters of `thread/compact/start` (#11). It has no keep text.
+pub fn thread_compact_start_params(thread: &SessionId) -> Value {
+    json!({ "threadId": thread.as_str() })
+}
+
+/// The source kinds of `thread/list`: each kind, so that the list holds the
+/// threads of the terminal, of `codex exec` and of the app-server (whose
+/// source is `vscode`, C9 of #271).
+pub const THREAD_SOURCE_KINDS: &[&str] = &["cli", "vscode", "exec", "appServer"];
+
+/// The most sessions of `list_sessions` (design-m3 5.1).
+pub const MAX_SESSIONS: usize = 50;
+
+/// The parameters of `thread/list` for one working directory, newest first
+/// (#8, C9 of #271).
+pub fn thread_list_params(cwd: &Path) -> DriverResult<Value> {
+    Ok(json!({
+        "cwd": cwd_text(cwd)?,
+        "sourceKinds": THREAD_SOURCE_KINDS,
+        "sortKey": "updated_at",
+        "limit": MAX_SESSIONS,
+    }))
+}
+
+/// The parameters of `thread/read` with no turns (C9 of #271). It starts no
+/// turn.
+pub fn thread_read_params(thread: &SessionId) -> Value {
+    json!({ "threadId": thread.as_str(), "includeTurns": false })
+}
+
+/// The sessions of a `thread/list` result, newest first, at most
+/// [`MAX_SESSIONS`]. An entry with no `id` or no `cwd` is skipped.
+pub fn sessions_from_thread_list(result: &Value) -> Result<Vec<SessionSummary>, ProtocolError> {
+    let data = result
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(ProtocolError::shape(
+            "the thread/list result",
+            "no `data` array",
+        ))?;
+    let mut sessions: Vec<SessionSummary> = data.iter().filter_map(session_of).collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.last_active));
+    sessions.truncate(MAX_SESSIONS);
+    Ok(sessions)
+}
+
+/// The session of a `thread/read` result.
+pub fn session_from_thread_read(result: &Value) -> Result<SessionSummary, ProtocolError> {
+    result
+        .get("thread")
+        .and_then(session_of)
+        .ok_or(ProtocolError::shape(
+            "the thread/read result",
+            "no `thread` with `id` and `cwd`",
+        ))
+}
+
+/// One thread of `thread/list` or `thread/read`: `id`, `cwd`, `preview` (the
+/// first prompt), `updatedAt` (unix seconds).
+fn session_of(thread: &Value) -> Option<SessionSummary> {
+    let id = thread
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let cwd = thread
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())?;
+    let preview = thread.get("preview").and_then(Value::as_str).unwrap_or("");
+    let last_active = thread
+        .get("updatedAt")
+        .and_then(Value::as_i64)
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .unwrap_or(0);
+    Some(SessionSummary {
+        id: SessionId::from(id),
+        first_prompt: preview.to_owned(),
+        cwd: cwd.into(),
+        last_active,
+    })
+}
+
+/// The default effort (`defaultReasoningEffort`, the Codex value) of each
+/// model of one `model/list` page, by model ID. A hidden model is skipped.
+pub fn default_efforts_from_model_list(
+    result: &Value,
+) -> Result<Vec<(String, Option<String>)>, ProtocolError> {
+    let data = result
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(ProtocolError::shape(
+            "the model/list result",
+            "no `data` array",
+        ))?;
+    Ok(data
+        .iter()
+        .filter(|entry| entry.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter_map(|entry| {
+            let model = entry.get("model").and_then(Value::as_str)?;
+            let effort = entry
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_owned);
+            Some((model.to_owned(), effort))
+        })
+        .collect())
+}
+
+/// The kind of an approval request of the server (#12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Command,
+    FileChange,
+}
+
+impl ApprovalKind {
+    /// The kind of a request method. `None`: the request is not an approval
+    /// request that the driver answers.
+    pub fn of(method: &str) -> Option<Self> {
+        match method {
+            COMMAND_APPROVAL => Some(Self::Command),
+            FILE_CHANGE_APPROVAL => Some(Self::FileChange),
+            _ => None,
+        }
+    }
+
+    /// `PermissionRequest.tool`.
+    pub fn tool(self) -> &'static str {
+        match self {
+            Self::Command => "commandExecution",
+            Self::FileChange => "fileChange",
+        }
+    }
+}
+
+/// The members of an approval request that the driver reads (#12, C1 of
+/// #271). `availableDecisions` is not read: the driver does not filter its
+/// answer by that list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRequest {
+    pub kind: ApprovalKind,
+    /// `turnId`: the Codex turn of the request.
+    pub turn: String,
+    /// `itemId`: the item of the action.
+    pub item: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    /// The text of the agent. It explains the action and does not decide it,
+    /// so it is not in the match key.
+    pub reason: Option<String>,
+    /// A file change that also asks for a folder (no recording has one).
+    pub grant_root: Option<String>,
+    /// The members of a command request that ask for more than the command
+    /// (`additionalPermissions`, `networkApprovalContext`), when not `null`.
+    /// No recording has them. They decide the action, so they go in the
+    /// input and in the match key.
+    pub extra: Map<String, Value>,
+}
+
+/// Reads the `params` of an approval request of the kind `kind`.
+pub fn approval_request(
+    kind: ApprovalKind,
+    params: &Value,
+) -> Result<ApprovalRequest, ProtocolError> {
+    const WHAT: &str = "an approval request";
+    let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+    let turn = text("turnId")
+        .filter(|turn| !turn.is_empty())
+        .ok_or(ProtocolError::shape(WHAT, "no `turnId`"))?;
+    let item = text("itemId")
+        .filter(|item| !item.is_empty())
+        .ok_or(ProtocolError::shape(WHAT, "no `itemId`"))?;
+    let mut extra = Map::new();
+    let (command, cwd) = match kind {
+        ApprovalKind::Command => {
+            for key in ["additionalPermissions", "networkApprovalContext"] {
+                if let Some(value) = params.get(key).filter(|value| !value.is_null()) {
+                    extra.insert(key.to_owned(), value.clone());
+                }
+            }
+            (
+                Some(text("command").ok_or(ProtocolError::shape(WHAT, "no `command` text"))?),
+                Some(text("cwd").ok_or(ProtocolError::shape(WHAT, "no `cwd` text"))?),
+            )
+        }
+        ApprovalKind::FileChange => (None, None),
+    };
+    Ok(ApprovalRequest {
+        kind,
+        turn,
+        item,
+        command,
+        cwd,
+        reason: text("reason"),
+        grant_root: text("grantRoot").filter(|root| !root.is_empty()),
+        extra,
+    })
+}
+
+/// The note of a command request for the tray (design-m3 5.3): an accepted
+/// command runs with no sandbox (#12).
+pub const COMMAND_NOTE: &str = "After Allow, this command runs with no sandbox. It can change \
+                                files outside the working directory.";
+
+/// The note of a file change request with a `grantRoot`.
+pub const GRANT_ROOT_NOTE: &str = "This request also asks to write in the folder of grantRoot.";
+
+/// What the tray shows of an approval request, and its match key
+/// (design-m3 5.1, 5.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalInput {
+    pub tool: &'static str,
+    pub input: Value,
+    pub key: String,
+    pub note: Option<String>,
+}
+
+/// The input, the match key and the note of a request. A command: the input
+/// is `{command, cwd, reason}`, and the key leaves out `reason`. A file
+/// change: the input is `{changes}`, from the `item/started` of the same
+/// item. With no known `changes`, or with a value that the parse cut (it
+/// holds [`CUT_MARK`]), the result is `None`: the request does not show the
+/// full action, and a cut value must never become an "Always allow" key, so
+/// the driver declines it.
+pub fn approval_input(request: &ApprovalRequest, changes: Option<&Value>) -> Option<ApprovalInput> {
+    let tool = request.kind.tool();
+    let mut input = Map::new();
+    let mut key = Map::new();
+    key.insert("tool".into(), json!(tool));
+    let note = match request.kind {
+        ApprovalKind::Command => {
+            input.insert("command".into(), json!(request.command));
+            input.insert("cwd".into(), json!(request.cwd));
+            input.insert("reason".into(), json!(request.reason));
+            key.insert("command".into(), json!(request.command));
+            key.insert("cwd".into(), json!(request.cwd));
+            Some(COMMAND_NOTE.to_owned())
+        }
+        ApprovalKind::FileChange => {
+            let changes = changes.filter(|changes| !changes.is_null())?;
+            input.insert("changes".into(), changes.clone());
+            key.insert("changes".into(), changes.clone());
+            request.grant_root.as_ref().map(|root| {
+                input.insert("grantRoot".into(), json!(root));
+                key.insert("grantRoot".into(), json!(root));
+                GRANT_ROOT_NOTE.to_owned()
+            })
+        }
+    };
+    for (name, value) in &request.extra {
+        input.insert(name.clone(), value.clone());
+        key.insert(name.clone(), value.clone());
+    }
+    if key.values().any(holds_cut_mark) {
+        return None;
+    }
+    Some(ApprovalInput {
+        tool,
+        input: Value::Object(input),
+        key: canonical_json(&Value::Object(key)),
+        note,
+    })
+}
+
+/// True when `value` holds the cut mark of the parse: a text that holds it,
+/// a list item, or an object key (`cut_value`). A real text with the same
+/// words also counts: the driver then declines on the safe side.
+pub fn holds_cut_mark(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(CUT_MARK),
+        Value::Array(items) => items.iter().any(holds_cut_mark),
+        Value::Object(members) => members
+            .iter()
+            .any(|(name, value)| name == CUT_MARK || holds_cut_mark(value)),
+        _ => false,
+    }
+}
+
+/// The `id` of an approval request from the head of a line that the driver
+/// cannot parse. Only the recorded shape counts:
+/// `{"method":"<approval method>","id":<number>,` (C1 of #271).
+pub fn approval_request_id_of_head(head: &[u8]) -> Option<Value> {
+    for method in [COMMAND_APPROVAL, FILE_CHANGE_APPROVAL] {
+        let prefix = format!("{{\"method\":\"{method}\",\"id\":");
+        let Some(rest) = head.strip_prefix(prefix.as_bytes()) else {
+            continue;
+        };
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 || rest.get(digits) != Some(&b',') {
+            return None;
+        }
+        let id: u64 = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+        return Some(Value::from(id));
+    }
+    None
+}
+
+/// The decision of an answer to an approval request (C1, C2, C7 of #271).
+/// The app never sends `acceptWithExecpolicyAmendment` or `acceptForSession`:
+/// they keep a rule in Codex or in the configuration of the user (PRD 12).
+/// The answer is not filtered by `availableDecisions`: `decline` is not in
+/// that list and still works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Accept,
+    Decline,
+    /// Deny and stop: the turn ends `interrupted` (C7 of #271, turn 2).
+    Cancel,
+}
+
+impl ApprovalDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// The answer line to the approval request `id`.
+pub fn approval_answer(id: &Value, decision: ApprovalDecision) -> String {
+    response(id, json!({ "decision": decision.as_str() }))
+}
+
+/// `requestId` of `serverRequest/resolved`: a number or a text.
+pub fn resolved_request_id(params: &Value) -> Option<&Value> {
+    params
+        .get("requestId")
+        .filter(|id| id.is_u64() || id.is_i64() || id.is_string())
+}
+
+/// The canonical JSON text of a value: the keys of each object sorted, no
+/// white space (design-m3 5.1, the match key).
+pub fn canonical_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(members) => {
+            let mut sorted: Vec<(&String, &Value)> = members.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (index, (key, item)) in sorted.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                write_canonical(item, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
 }
 
 /// The parameters of `turn/interrupt` for one Codex turn of a thread (#10).
@@ -2467,19 +2972,34 @@ mod tests {
         }
     }
 
+    /// Decisions 4 and 11 of design-m3: each preset maps to its approval
+    /// policy and sandbox, on `thread/start` and `thread/resume`, and the
+    /// working directory is trusted on each preset.
     #[test]
-    fn a_preset_other_than_full_auto_is_unsupported_and_a_bad_config_is_invalid() {
-        for preset in [PermissionPreset::Ask, PermissionPreset::EditWorktree] {
+    fn each_preset_maps_to_its_policy_and_sandbox_and_a_bad_config_is_invalid() {
+        for (preset, policy, sandbox) in [
+            (PermissionPreset::Ask, "on-request", "read-only"),
+            (
+                PermissionPreset::EditWorktree,
+                "on-request",
+                "workspace-write",
+            ),
+            (PermissionPreset::FullAuto, "never", "danger-full-access"),
+        ] {
             let mut cfg = config();
             cfg.permission_preset = preset;
-            assert!(matches!(
-                thread_start_params(&cfg, &[]),
-                Err(DriverError::Unsupported(_))
-            ));
-            assert!(matches!(
-                thread_resume_params(&cfg, &SessionId::from("t"), &[]),
-                Err(DriverError::Unsupported(_))
-            ));
+            for params in [
+                thread_start_params(&cfg, &[]).unwrap(),
+                thread_resume_params(&cfg, &SessionId::from("t"), &[]).unwrap(),
+            ] {
+                assert_eq!(params["approvalPolicy"], policy);
+                assert_eq!(params["sandbox"], sandbox);
+                assert_eq!(
+                    params["config"]["projects"]["/work/repo"]["trust_level"],
+                    "trusted"
+                );
+                assert_eq!(params["config"]["features.apps"], false);
+            }
         }
         let mut cfg = config();
         cfg.cwd = PathBuf::from("relative/dir");
@@ -2544,6 +3064,373 @@ mod tests {
         };
         let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
         assert_eq!(turn_start_params(&thread, &input), recorded);
+    }
+
+    // M3 (#275): the settings of each turn, the approval requests, the
+    // sessions.
+
+    /// The `params` of the first request of the server with `method` in a
+    /// recorded run.
+    fn server_request(name: &str, method: &str) -> (Value, Value) {
+        stdout_lines(&run_dir(name))
+            .iter()
+            .find_map(|line| match parse_line(line) {
+                Ok(Incoming::ServerRequest {
+                    id,
+                    method: found,
+                    params,
+                }) if found == method => Some((id, params)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} has no {method} request"))
+    }
+
+    /// The `changes` of the first `fileChange` item that started in a run.
+    fn started_changes(name: &str) -> Value {
+        stdout_lines(&run_dir(name))
+            .iter()
+            .find_map(|line| match parse_line(line) {
+                Ok(Incoming::Notification { method, params })
+                    if method == "item/started" && params["item"]["type"] == "fileChange" =>
+                {
+                    Some(params["item"]["changes"].clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn turn_start_params_with_the_ask_preset_equal_the_recorded_request() {
+        let recorded = recorded_params("app-server-m3-ask", method::TURN_START);
+        let input = TurnInput {
+            id: InputId::from("in-1"),
+            text: recorded["input"][0]["text"].as_str().unwrap().to_owned(),
+        };
+        let thread = SessionId::from(recorded["threadId"].as_str().unwrap());
+        let settings = TurnSettings {
+            preset: PermissionPreset::Ask,
+            model: None,
+            effort: None,
+        };
+        assert_eq!(turn_start_params_with(&thread, &input, &settings), recorded);
+    }
+
+    #[test]
+    fn each_turn_start_carries_the_preset_and_the_known_model_and_effort() {
+        let input = TurnInput {
+            id: InputId::from("in-1"),
+            text: "hi".into(),
+        };
+        let thread = SessionId::from("t");
+        for (preset, policy, kind) in [
+            (PermissionPreset::Ask, "on-request", "readOnly"),
+            (
+                PermissionPreset::EditWorktree,
+                "on-request",
+                "workspaceWrite",
+            ),
+            (PermissionPreset::FullAuto, "never", "dangerFullAccess"),
+        ] {
+            let mut settings = TurnSettings::of(&LaunchConfig {
+                permission_preset: preset,
+                ..config()
+            });
+            let params = turn_start_params_with(&thread, &input, &settings);
+            assert_eq!(params["approvalPolicy"], policy);
+            assert_eq!(params["sandboxPolicy"]["type"], kind);
+            assert_eq!(params["model"], "model-from-the-list");
+            assert_eq!(params["effort"], "low");
+            // Edit in worktree: no writable root, no temporary folder.
+            if preset == PermissionPreset::EditWorktree {
+                assert_eq!(params["sandboxPolicy"]["writableRoots"], json!([]));
+                assert_eq!(params["sandboxPolicy"]["excludeTmpdirEnvVar"], true);
+                assert_eq!(params["sandboxPolicy"]["excludeSlashTmp"], true);
+                assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
+            }
+            // With no model and no effort, the thread keeps its values.
+            settings.model = None;
+            settings.effort = None;
+            let params = turn_start_params_with(&thread, &input, &settings);
+            assert!(params.get("model").is_none() && params.get("effort").is_none());
+        }
+    }
+
+    /// C1 of #271: the command request has `reason` and `availableDecisions`
+    /// with no `decline`. The input has the reason; the key leaves it out.
+    #[test]
+    fn a_recorded_command_request_gives_its_input_key_and_note() {
+        let (id, params) = server_request("app-server-m3-ask", COMMAND_APPROVAL);
+        let request = approval_request(ApprovalKind::Command, &params).unwrap();
+        assert!(request.reason.is_some());
+        let input = approval_input(&request, None).unwrap();
+        assert_eq!(input.tool, "commandExecution");
+        assert_eq!(
+            input.input,
+            json!({ "command": params["command"], "cwd": params["cwd"], "reason": params["reason"] })
+        );
+        assert_eq!(
+            input.key,
+            canonical_json(&json!({ "tool": "commandExecution",
+                "command": params["command"], "cwd": params["cwd"] }))
+        );
+        assert!(input.key.starts_with(r#"{"command":"#), "{}", input.key);
+        assert!(!input.key.contains("reason") && !input.key.contains("Allow creating"));
+        assert_eq!(input.note.as_deref(), Some(COMMAND_NOTE));
+        // `decline` is not in `availableDecisions`, and a deny still sends it.
+        assert!(!params.to_string().contains("decline"));
+        assert_eq!(
+            approval_answer(&id, ApprovalDecision::Decline),
+            format!("{{\"id\":{id},\"result\":{{\"decision\":\"decline\"}}}}\n")
+        );
+        // Two requests for the same action with other reasons share a key.
+        let mut other = request.clone();
+        other.reason = Some("another text".into());
+        assert_eq!(approval_input(&other, None).unwrap().key, input.key);
+        other.reason = None;
+        assert_eq!(approval_input(&other, None).unwrap().key, input.key);
+    }
+
+    /// #12, C1 of #271: the file change request has no input. The input is
+    /// `changes` of the started item with the same `itemId`.
+    #[test]
+    fn a_recorded_file_change_request_takes_the_changes_of_its_started_item() {
+        let (_, params) = server_request("app-server-m3-ask", FILE_CHANGE_APPROVAL);
+        let request = approval_request(ApprovalKind::FileChange, &params).unwrap();
+        assert_eq!(
+            (request.reason.as_deref(), request.grant_root.as_deref()),
+            (None, None)
+        );
+        let changes = started_changes("app-server-m3-ask");
+        let input = approval_input(&request, Some(&changes)).unwrap();
+        assert_eq!(input.input, json!({ "changes": changes }));
+        assert_eq!(
+            input.key,
+            canonical_json(&json!({ "tool": "fileChange", "changes": changes }))
+        );
+        assert_eq!(input.note, None);
+        // With no known changes the request shows no action: no input.
+        assert_eq!(approval_input(&request, None), None);
+        assert_eq!(approval_input(&request, Some(&Value::Null)), None);
+        // A folder that the request also asks for is in the key and the note.
+        let mut wide = request.clone();
+        wide.grant_root = Some("/w".into());
+        let input = approval_input(&wide, Some(&changes)).unwrap();
+        assert!(input.key.contains(r#""grantRoot":"/w""#));
+        assert_eq!(input.note.as_deref(), Some(GRANT_ROOT_NOTE));
+    }
+
+    #[test]
+    fn an_approval_request_with_no_turn_item_command_or_cwd_is_an_error() {
+        for (kind, params) in [
+            (
+                ApprovalKind::Command,
+                json!({ "itemId": "i", "command": "ls", "cwd": "/w" }),
+            ),
+            (
+                ApprovalKind::Command,
+                json!({ "turnId": "v", "command": "ls", "cwd": "/w" }),
+            ),
+            (
+                ApprovalKind::Command,
+                json!({ "turnId": "v", "itemId": "i", "cwd": "/w" }),
+            ),
+            (
+                ApprovalKind::Command,
+                json!({ "turnId": "v", "itemId": "i", "command": ["ls"], "cwd": "/w" }),
+            ),
+            (
+                ApprovalKind::Command,
+                json!({ "turnId": "v", "itemId": "i", "command": "ls" }),
+            ),
+            (ApprovalKind::FileChange, json!({ "turnId": "v" })),
+        ] {
+            assert!(approval_request(kind, &params).is_err(), "{params}");
+        }
+        assert_eq!(
+            ApprovalKind::of(COMMAND_APPROVAL),
+            Some(ApprovalKind::Command)
+        );
+        assert_eq!(
+            ApprovalKind::of(FILE_CHANGE_APPROVAL),
+            Some(ApprovalKind::FileChange)
+        );
+        assert_eq!(ApprovalKind::of("item/tool/requestUserInput"), None);
+    }
+
+    /// No answer carries a rule that Codex keeps (PRD 12).
+    #[test]
+    fn the_answers_are_accept_decline_and_cancel_only() {
+        let id = json!(3);
+        let lines: Vec<String> = [
+            ApprovalDecision::Accept,
+            ApprovalDecision::Decline,
+            ApprovalDecision::Cancel,
+        ]
+        .into_iter()
+        .map(|decision| approval_answer(&id, decision))
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                "{\"id\":3,\"result\":{\"decision\":\"accept\"}}\n",
+                "{\"id\":3,\"result\":{\"decision\":\"decline\"}}\n",
+                "{\"id\":3,\"result\":{\"decision\":\"cancel\"}}\n",
+            ]
+        );
+        assert_eq!(
+            approval_answer(&json!("srv-1"), ApprovalDecision::Accept),
+            "{\"id\":\"srv-1\",\"result\":{\"decision\":\"accept\"}}\n"
+        );
+    }
+
+    /// Review of PR #292, P2-3: a value that the parse cut never becomes a
+    /// key: `changes`, an extra member, or the command.
+    #[test]
+    fn a_request_with_a_cut_value_has_no_input() {
+        let (_, params) = server_request("app-server-m3-ask", COMMAND_APPROVAL);
+        let request = approval_request(ApprovalKind::Command, &params).unwrap();
+        assert!(approval_input(&request, None).is_some());
+        let mut cut = request.clone();
+        cut.extra.insert(
+            "additionalPermissions".into(),
+            json!({ "a": 1, CUT_MARK: true }),
+        );
+        assert_eq!(approval_input(&cut, None), None);
+        let mut cut = request.clone();
+        cut.extra
+            .insert("networkApprovalContext".into(), json!(["x", CUT_MARK]));
+        assert_eq!(approval_input(&cut, None), None);
+        let mut cut = request.clone();
+        cut.command = Some(format!("touch a{CUT_MARK}"));
+        assert_eq!(approval_input(&cut, None), None);
+        let (_, params) = server_request("app-server-m3-ask", FILE_CHANGE_APPROVAL);
+        let request = approval_request(ApprovalKind::FileChange, &params).unwrap();
+        let changes = started_changes("app-server-m3-ask");
+        assert!(approval_input(&request, Some(&changes)).is_some());
+        assert_eq!(approval_input(&request, Some(&json!([CUT_MARK]))), None);
+        assert_eq!(
+            approval_input(
+                &request,
+                Some(&json!([{ "path": "a", "diff": format!("x{CUT_MARK}") }]))
+            ),
+            None
+        );
+        assert!(!holds_cut_mark(&json!({ "a": ["b", { "c": 1 }] })));
+    }
+
+    #[test]
+    fn the_id_of_an_unread_request_comes_only_from_the_recorded_shape() {
+        let head = |method: &str, rest: &str| format!("{{\"method\":\"{method}\",\"id\":{rest}");
+        assert_eq!(
+            approval_request_id_of_head(head(COMMAND_APPROVAL, "12,\"params\"").as_bytes()),
+            Some(json!(12))
+        );
+        assert_eq!(
+            approval_request_id_of_head(head(FILE_CHANGE_APPROVAL, "0,").as_bytes()),
+            Some(json!(0))
+        );
+        for bad in [
+            head(COMMAND_APPROVAL, "\"s\","),
+            head(COMMAND_APPROVAL, "12"),
+            head(COMMAND_APPROVAL, ","),
+            head(COMMAND_APPROVAL, "99999999999999999999999,"),
+            head("item/tool/requestUserInput", "1,"),
+            format!("{{\"id\":1,\"method\":\"{COMMAND_APPROVAL}\","),
+        ] {
+            assert_eq!(approval_request_id_of_head(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn canonical_json_sorts_each_key_and_has_no_white_space() {
+        let value = json!({ "b": [{ "z": 1, "a": "x y" }], "a": null, "c": { "d": true } });
+        assert_eq!(
+            canonical_json(&value),
+            r#"{"a":null,"b":[{"a":"x y","z":1}],"c":{"d":true}}"#
+        );
+    }
+
+    /// C9 of #271: `thread/list` and `thread/read` of the recorded run.
+    #[test]
+    fn the_recorded_thread_list_and_thread_read_give_the_session() {
+        let list = recorded_params("app-server-m3-ask", method::THREAD_LIST);
+        let cwd = PathBuf::from(list["cwd"].as_str().unwrap());
+        assert_eq!(thread_list_params(&cwd).unwrap(), list);
+        let read = recorded_params("app-server-m3-ask", method::THREAD_READ);
+        let thread = SessionId::from(read["threadId"].as_str().unwrap());
+        assert_eq!(thread_read_params(&thread), read);
+
+        let sessions =
+            sessions_from_thread_list(&recorded_result("app-server-m3-ask", method::THREAD_LIST))
+                .unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.id, thread);
+        assert_eq!(session.cwd, cwd);
+        assert!(session.first_prompt.starts_with("Do these four steps"));
+        assert_eq!(session.last_active, 1_797_005_449_000);
+        let read =
+            session_from_thread_read(&recorded_result("app-server-m3-ask", method::THREAD_READ))
+                .unwrap();
+        assert_eq!(&read, session);
+        // The list is newest first and has at most 50 entries; an entry with
+        // no `id` or no `cwd` is skipped.
+        let mut data: Vec<Value> = (0..60)
+            .map(|n| json!({ "id": format!("t{n}"), "cwd": "/w", "updatedAt": n }))
+            .collect();
+        data.push(json!({ "cwd": "/w", "updatedAt": 999 }));
+        data.push(json!({ "id": "x", "updatedAt": 999 }));
+        let sessions = sessions_from_thread_list(&json!({ "data": data })).unwrap();
+        assert_eq!(sessions.len(), MAX_SESSIONS);
+        assert_eq!(sessions[0].id.as_str(), "t59");
+        assert!(
+            sessions
+                .windows(2)
+                .all(|pair| pair[0].last_active >= pair[1].last_active)
+        );
+        assert!(session_from_thread_read(&json!({ "thread": { "id": "t" } })).is_err());
+    }
+
+    #[test]
+    fn the_recorded_model_list_gives_the_default_effort_of_each_model() {
+        let defaults = default_efforts_from_model_list(&recorded_result(
+            "app-server-model-list",
+            "model/list",
+        ))
+        .unwrap();
+        assert!(!defaults.is_empty());
+        assert!(defaults.iter().all(|(_, effort)| effort.is_some()));
+        let hidden = json!({ "data": [
+            { "model": "a", "hidden": true, "defaultReasoningEffort": "low" },
+            { "model": "b", "defaultReasoningEffort": "xhigh" },
+            { "model": "c" },
+        ] });
+        assert_eq!(
+            default_efforts_from_model_list(&hidden).unwrap(),
+            [
+                ("b".to_owned(), Some("xhigh".to_owned())),
+                ("c".to_owned(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_steer_compact_and_resolved_messages_have_their_shape() {
+        let thread = SessionId::from("t");
+        assert_eq!(
+            turn_steer_params(&thread, "v", "why"),
+            json!({ "threadId": "t", "expectedTurnId": "v",
+                "input": [{ "type": "text", "text": "why", "text_elements": [] }] })
+        );
+        let recorded = recorded_params("app-server-compact", method::THREAD_COMPACT_START);
+        let compacted = SessionId::from(recorded["threadId"].as_str().unwrap());
+        assert_eq!(thread_compact_start_params(&compacted), recorded);
+        assert_eq!(
+            resolved_request_id(&json!({ "threadId": "t", "requestId": 0 })),
+            Some(&json!(0))
+        );
+        assert_eq!(resolved_request_id(&json!({ "requestId": [1] })), None);
     }
 
     // Readers of results.
@@ -3278,6 +4165,9 @@ mod tests {
                         out.push(format!("{:?}", mcp_server_statuses(result)));
                         out.push(format!("{:?}", mcp_server_status_next_cursor(result)));
                         out.push(format!("{:?}", unsubscribe_status(result)));
+                        out.push(format!("{:?}", sessions_from_thread_list(result)));
+                        out.push(format!("{:?}", session_from_thread_read(result)));
+                        out.push(format!("{:?}", default_efforts_from_model_list(result)));
                         let mut parser = parser_with_turn("other", None);
                         out.push(format!(
                             "{:?}",
@@ -3314,6 +4204,14 @@ mod tests {
             Ok(Incoming::ServerRequest { id, method, params }) => {
                 out.push(format!("request {id} {method}"));
                 out.extend(param_readings(params));
+                for kind in [ApprovalKind::Command, ApprovalKind::FileChange] {
+                    let request = approval_request(kind, params);
+                    out.push(format!("{request:?}"));
+                    if let Ok(request) = request {
+                        let changes = json!([{ "path": "a" }]);
+                        out.push(format!("{:?}", approval_input(&request, Some(&changes))));
+                    }
+                }
             }
         }
         out
@@ -3332,6 +4230,7 @@ mod tests {
             format!("{:?}", params["delta"].as_str()),
             format!("{:?}", params["item"]["type"].as_str()),
             format!("{:?}", params["item"]["text"].as_str()),
+            format!("{:?}", resolved_request_id(params)),
         ]
     }
 
@@ -3455,7 +4354,18 @@ mod tests {
             resumed.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["modelProvider", "thread"]
         );
-        assert_eq!(resumed["thread"].as_object().unwrap().len(), 1);
+        // `thread` keeps only `id`, `preview`, `cwd` and `updatedAt` (M3).
+        assert!(
+            resumed["thread"].as_object().unwrap().keys().all(|key| [
+                "id",
+                "preview",
+                "cwd",
+                "updatedAt"
+            ]
+            .contains(&key.as_str())),
+            "{resumed}"
+        );
+        assert!(resumed["thread"].get("turns").is_none());
         // The e-mail address of the account is not kept.
         let line = json!({ "id": 1, "result": { "account": {
             "type": "chatgpt", "email": "EMAIL", "planType": "PLAN" },
@@ -3952,6 +4862,24 @@ mod tests {
             json!({ "id": 7, "error": { "code": -1, "message": "no" } }),
             json!({ "id": "r1", "method": "item/tool/requestUserInput",
                 "params": { "threadId": "t", "itemId": "m1" } }),
+            // M3: the approval requests, their close, `thread/list`,
+            // `thread/read` and the default effort of `model/list`.
+            json!({ "id": 9, "method": COMMAND_APPROVAL, "params": { "threadId": "t",
+                "turnId": "v1", "itemId": "c1", "command": "touch a", "cwd": "/w",
+                "reason": "why", "availableDecisions": ["accept", "cancel"],
+                "additionalPermissions": { "network": true },
+                "networkApprovalContext": { "host": "example.com" } } }),
+            json!({ "id": 10, "method": FILE_CHANGE_APPROVAL, "params": { "threadId": "t",
+                "turnId": "v1", "itemId": "f1", "reason": null, "grantRoot": "/w/sub" } }),
+            json!({ "method": SERVER_REQUEST_RESOLVED,
+                "params": { "threadId": "t", "requestId": 9 } }),
+            json!({ "id": 11, "result": { "data": [{ "id": "t", "preview": "first",
+                "cwd": "/w", "updatedAt": 1_800_000_000, "source": "vscode" }] } }),
+            json!({ "id": 12, "result": { "thread": { "id": "t", "preview": "first",
+                "cwd": "/w", "updatedAt": 1_800_000_000, "turns": [] } } }),
+            json!({ "id": 13, "result": { "data": [{ "model": "a", "displayName": "A",
+                "isDefault": true, "defaultReasoningEffort": "xhigh",
+                "supportedReasoningEfforts": [] }] } }),
         ]
     }
 

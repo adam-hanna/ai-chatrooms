@@ -64,6 +64,39 @@ const MAX_ENDED_TURNS: usize = 64;
 /// one is forgotten (it counts as ended).
 const MAX_STALE_TURNS: usize = 64;
 
+/// The most `changes` of started file change items that the parser keeps
+/// for a file change request (M3, #12). Above the limit, the oldest one is
+/// forgotten, and a request for it is declined.
+const MAX_KEPT_CHANGES: usize = 8;
+
+/// The most memory of the `changes` of one kept file change. Larger
+/// `changes` are not kept: a request for them is declined, so that the tray
+/// never shows a cut input under a match key.
+pub const MAX_KEPT_CHANGE_BYTES: usize = 1024 * 1024;
+
+/// The state of a compaction that the driver asked for with
+/// `thread/compact/start` (M3, #11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Compaction {
+    None,
+    /// The request is sent: the next turn that starts with no `turn/start`
+    /// of the driver is the compaction turn.
+    Expected,
+    /// The compaction turn runs. It sends no `TurnStarted` and no
+    /// `TurnCompleted` (design-m3 5.1: the step is not a turn).
+    Running {
+        vendor: String,
+        /// The `contextCompaction` item completed.
+        compacted: bool,
+        /// The text of the last `error` of the turn.
+        error: Option<String>,
+    },
+}
+
+/// The end of a compaction of the driver: `Ok` when the `contextCompaction`
+/// item completed and the turn ended `completed`, else the reason.
+pub type CompactionEnd = Result<(), String>;
+
 /// A Codex turn that the parser ended by force (or that started while another
 /// turn was active and then was ended by force), and that Codex has not ended
 /// yet. Codex can still run it: a `turn/start` now would steer it (#10).
@@ -146,6 +179,12 @@ pub struct ThreadParser {
     stale: Vec<(StaleTurn, bool)>,
     /// A protocol error left a turn that only `fail_active_turn` ends.
     blocked: bool,
+    /// The `changes` of the started file change items, by item ID, oldest
+    /// first. `None`: the changes were too large to keep.
+    changes: VecDeque<(String, Option<Value>)>,
+    compaction: Compaction,
+    /// The end of the compaction of the driver, until the server takes it.
+    compaction_end: Option<CompactionEnd>,
 }
 
 struct Turn {
@@ -197,6 +236,64 @@ impl ThreadParser {
             next: None,
             stale: Vec::new(),
             blocked: false,
+            changes: VecDeque::new(),
+            compaction: Compaction::None,
+            compaction_end: None,
+        }
+    }
+
+    /// The `changes` of the started file change item `item`, for its
+    /// request (#12: the request has no input). `None`: no started item, or
+    /// changes that were too large to keep.
+    pub fn file_changes(&self, item: &str) -> Option<&Value> {
+        self.changes
+            .iter()
+            .find(|(id, _)| id == item)
+            .and_then(|(_, changes)| changes.as_ref())
+    }
+
+    /// The driver sent `thread/compact/start`: the next turn that Codex
+    /// starts with no `turn/start` is the compaction turn (#11). It gives
+    /// `Compacted { cause: Requested }` and no `TurnStarted` or
+    /// `TurnCompleted`. [`Self::take_compaction_end`] gives its end.
+    pub fn expect_compaction(&mut self) {
+        self.compaction = Compaction::Expected;
+        self.compaction_end = None;
+    }
+
+    /// The request `thread/compact/start` failed: no compaction turn comes.
+    pub fn cancel_compaction(&mut self) {
+        if self.compaction == Compaction::Expected {
+            self.compaction = Compaction::None;
+        }
+    }
+
+    /// The compaction did not end in the limit of the driver. A compaction
+    /// turn that runs becomes a stale turn: `take_interrupts` gives it.
+    pub fn abandon_compaction(&mut self) {
+        if let Compaction::Running { vendor, .. } =
+            std::mem::replace(&mut self.compaction, Compaction::None)
+        {
+            self.make_stale(&vendor, true);
+        }
+        self.compaction_end = None;
+    }
+
+    /// The end of the compaction of the driver, one time.
+    pub fn take_compaction_end(&mut self) -> Option<CompactionEnd> {
+        self.compaction_end.take()
+    }
+
+    /// True while a compaction of the driver is asked for or runs.
+    pub fn is_compacting(&self) -> bool {
+        self.compaction != Compaction::None
+    }
+
+    /// The Codex turn of the compaction of the driver, when it runs.
+    fn compaction_turn(&self) -> Option<&str> {
+        match &self.compaction {
+            Compaction::Running { vendor, .. } => Some(vendor),
+            _ => None,
         }
     }
 
@@ -224,7 +321,7 @@ impl ThreadParser {
     /// `false` between the send of `turn/start` and its result: the driver
     /// keeps its own flag for that window (rule 1 of [`ThreadParser`]).
     pub fn has_turn(&self) -> bool {
-        self.active.is_some() || self.expected.is_some()
+        self.active.is_some() || self.expected.is_some() || self.is_compacting()
     }
 
     /// True when the active turn has no input: Codex started it alone, with
@@ -331,6 +428,16 @@ impl ThreadParser {
         if let Some(next) = self.next.take() {
             self.make_stale(&next, true);
         }
+        match std::mem::replace(&mut self.compaction, Compaction::None) {
+            Compaction::None => {}
+            Compaction::Expected => {
+                self.compaction_end = Some(Err("the compaction did not start".into()));
+            }
+            Compaction::Running { vendor, .. } => {
+                self.make_stale(&vendor, true);
+                self.compaction_end = Some(Err("the compaction turn did not end".into()));
+            }
+        }
         self.in_compaction = false;
         self.blocked = false;
         events
@@ -427,7 +534,19 @@ impl ThreadParser {
             turn.started = true;
             return Ok(Vec::new());
         }
-        if self.is_ended(vendor) {
+        if self.is_ended(vendor) || self.compaction_turn() == Some(vendor) {
+            return Ok(Vec::new());
+        }
+        // The turn of `thread/compact/start`: no `TurnStarted` (#11).
+        if self.compaction == Compaction::Expected
+            && self.active.is_none()
+            && self.expected.is_none()
+        {
+            self.compaction = Compaction::Running {
+                vendor: vendor.to_owned(),
+                compacted: false,
+                error: None,
+            };
             return Ok(Vec::new());
         }
         if let Some(active) = &self.active {
@@ -496,6 +615,9 @@ impl ThreadParser {
         }
         if self.next.as_deref() == Some(vendor) {
             return self.kept_turn_completed(vendor, params);
+        }
+        if self.compaction_turn() == Some(vendor) {
+            return Ok(self.compaction_turn_completed(vendor, params));
         }
         if self.is_ended(vendor) {
             return Ok(Vec::new());
@@ -631,6 +753,30 @@ impl ThreadParser {
         ])
     }
 
+    /// `turn/completed` of the compaction turn: no event. The end goes to
+    /// [`Self::take_compaction_end`].
+    fn compaction_turn_completed(&mut self, vendor: &str, params: &Value) -> Vec<DriverEvent> {
+        let Compaction::Running {
+            compacted, error, ..
+        } = std::mem::replace(&mut self.compaction, Compaction::None)
+        else {
+            return Vec::new();
+        };
+        self.remember_ended(vendor);
+        self.in_compaction = false;
+        let status = params["turn"].get("status").and_then(Value::as_str);
+        self.compaction_end = Some(match (compacted, status) {
+            (true, Some("completed")) => Ok(()),
+            _ => Err(error.unwrap_or_else(|| {
+                format!(
+                    "the compaction turn ended {} with no compaction",
+                    short(status.unwrap_or("with no status"))
+                )
+            })),
+        });
+        Vec::new()
+    }
+
     fn text_delta(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
         const WHAT: &str = "item/agentMessage/delta";
         let text = params
@@ -669,6 +815,9 @@ impl ThreadParser {
             }
             "fileChange" => {
                 let changes = item.get("changes").cloned().unwrap_or(Value::Null);
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    self.keep_changes(id, &changes);
+                }
                 ("fileChange".to_owned(), json!({ "changes": changes }))
             }
             "mcpToolCall" => {
@@ -686,7 +835,9 @@ impl ThreadParser {
             "contextCompaction" => {
                 // Only a compaction in the active turn holds back `Usage`.
                 let turn = params.get("turnId").and_then(Value::as_str);
-                if self.active.is_some() && turn.is_none_or(|turn| self.is_active(turn)) {
+                if (self.active.is_some() && turn.is_none_or(|turn| self.is_active(turn)))
+                    || (self.compaction_turn().is_some() && turn == self.compaction_turn())
+                {
                     self.in_compaction = true;
                 }
                 return Ok(Vec::new());
@@ -725,14 +876,27 @@ impl ThreadParser {
             "mcpToolCall" => mcp_result(item),
             "contextCompaction" => {
                 self.in_compaction = false;
+                let turn = params.get("turnId").and_then(Value::as_str);
+                let cause = match &mut self.compaction {
+                    Compaction::Running {
+                        vendor, compacted, ..
+                    } if turn.is_none_or(|turn| turn == vendor) => {
+                        *compacted = true;
+                        CompactionCause::Requested
+                    }
+                    _ => CompactionCause::Provider,
+                };
                 return Ok(vec![DriverEvent::Compacted {
-                    cause: CompactionCause::Provider,
+                    cause,
                     before_tokens: self.last_context_tokens,
                 }]);
             }
             _ => return Ok(Vec::new()),
         };
         let id = item_id(item, WHAT)?;
+        if kind == "fileChange" {
+            self.changes.retain(|(kept, _)| kept != id);
+        }
         // A result can arrive after `turn/completed` (#10). It needs only the
         // `ToolCall` of the same item.
         if self.open_tools.remove(id).is_none() {
@@ -772,8 +936,10 @@ impl ThreadParser {
             ))?),
         };
         // The count in a compaction is an estimate with no base instructions
-        // (#11). The next model request gives the true size.
-        if self.in_compaction {
+        // (#11). The next model request gives the true size. Each count of
+        // the compaction turn of the driver is such an estimate.
+        let turn = params.get("turnId").and_then(Value::as_str);
+        if self.in_compaction || (turn.is_some() && turn == self.compaction_turn()) {
             return Ok(Vec::new());
         }
         self.last_context_tokens = Some(context_tokens);
@@ -802,6 +968,17 @@ impl ThreadParser {
         let message = redact_bus_url(message);
         let kind = error_kind(error.get("codexErrorInfo"), &message, recoverable);
         let turn = params.get("turnId").and_then(Value::as_str);
+        if kind != ErrorKind::LoginNeeded
+            && let Compaction::Running { vendor, error, .. } = &mut self.compaction
+            && turn.is_none_or(|turn| turn == vendor)
+        {
+            // An error of the compaction turn: the compaction fails with it.
+            // It is not an error of a delivery turn.
+            if !recoverable {
+                *error = Some(message);
+            }
+            return Ok(Vec::new());
+        }
         if kind != ErrorKind::LoginNeeded
             && turn.is_some_and(|turn| self.is_ended(turn) || self.is_stale(turn))
         {
@@ -873,6 +1050,19 @@ impl ThreadParser {
             self.ended.pop_front();
         }
         self.ended.push_back(vendor_turn.to_owned());
+    }
+
+    /// Keeps the `changes` of a started file change item for its request.
+    fn keep_changes(&mut self, id: &str, changes: &Value) {
+        if self.changes.iter().any(|(kept, _)| kept == id) {
+            return;
+        }
+        if self.changes.len() >= MAX_KEPT_CHANGES {
+            self.changes.pop_front();
+        }
+        let kept = (crate::drivers::codex::server::value_memory(changes) <= MAX_KEPT_CHANGE_BYTES)
+            .then(|| changes.clone());
+        self.changes.push_back((id.to_owned(), kept));
     }
 
     fn remember_tool(&mut self, id: &str) {
@@ -1261,6 +1451,8 @@ pub(crate) mod test_support {
         pub deltas: Vec<String>,
         /// The text of each completed `agentMessage` item, in order.
         pub replies: Vec<String>,
+        /// The end of each compaction of `thread/compact/start` (M3).
+        pub compaction_ends: Vec<super::CompactionEnd>,
     }
 
     /// Replays the stdout of one run through `parse_line` and one
@@ -1296,6 +1488,9 @@ pub(crate) mod test_support {
                     Some("thread/start" | "thread/resume") => {
                         thread = Some(opened_thread(&result).unwrap().id);
                     }
+                    // M3: the driver marks the compaction before it sends
+                    // the request; the result comes before the turn.
+                    Some("thread/compact/start") => parser.expect_compaction(),
                     Some("turn/start") => {
                         let input = InputId::from(format!("input-{id}"));
                         match parser.on_turn_start_result(&input, &result) {
@@ -1325,6 +1520,7 @@ pub(crate) mod test_support {
                         Ok(events) => replay.events.extend(events),
                         Err(error) => replay.errors.push((number, error)),
                     }
+                    replay.compaction_ends.extend(parser.take_compaction_end());
                 }
                 Incoming::ServerRequest { method, .. } => replay.server_requests.push(method),
             }
@@ -1894,9 +2090,10 @@ mod tests {
 
     #[test]
     fn app_server_compact_turn_has_no_usage_from_inside_the_compaction() {
-        // M1 sends no `thread/compact/start`, so the parser reports this
-        // compaction turn as a turn with no input and a `Provider` cause.
-        assert_summary(
+        // M3: the compaction turn of `thread/compact/start` gives no
+        // `TurnStarted`, no `TurnCompleted` and no `Usage`, and
+        // `Compacted { Requested }` (design-m3 5.1, 5.3).
+        let replay = assert_summary(
             "app-server-compact",
             &[
                 "started turn-1",
@@ -1915,15 +2112,154 @@ mod tests {
                 "text \"ok ZETA\"",
                 "usage 37856 Some(258400) in=37849 out=7",
                 "completed turn-3 Completed [\"input-5\"]",
+                "compacted Requested before=Some(37856)",
                 "started turn-4",
-                "compacted Provider before=Some(37856)",
-                "completed turn-4 Completed []",
-                "started turn-5",
                 "text \"PLUM-42, Heron, 7431 ZETA\"",
                 "usage 14934 Some(258400) in=14917 out=17",
-                "completed turn-5 Completed [\"input-8\"]",
+                "completed turn-4 Completed [\"input-8\"]",
             ],
         );
+        assert_eq!(replay.compaction_ends, [Ok(())]);
+    }
+
+    /// C7 of #271, turn 1: HTTP 429 in `responseTooManyFailedAttempts` with
+    /// `willRetry: false` keeps the M2 rule (`RateLimited`). Turn 2: the
+    /// decision `cancel` ends the turn `interrupted`.
+    #[test]
+    fn app_server_m3_cancel_gives_rate_limited_then_an_interrupted_turn() {
+        let replay = assert_summary(
+            "app-server-m3-cancel",
+            &[
+                "started turn-1",
+                "error RateLimited { resets_at: None } recoverable=false",
+                "completed turn-1 Failed [\"input-4\"]",
+                "started turn-2",
+                "call exec-859ca1fa-079e-450d-a7b2-4bf4aea9a1fb commandExecution",
+                "result exec-859ca1fa-079e-450d-a7b2-4bf4aea9a1fb ok=false",
+                "usage 14009 Some(258400) in=13939 out=70",
+                "completed turn-2 Interrupted [\"input-5\"]",
+            ],
+        );
+        assert_eq!(
+            replay.server_requests,
+            ["item/commandExecution/requestApproval"]
+        );
+    }
+
+    /// The file change request has no input: the parser keeps `changes` of
+    /// the started item until its end (#12, C1 of #271).
+    #[test]
+    fn the_parser_keeps_the_changes_of_a_started_file_change_until_its_end() {
+        let mut parser = running();
+        let changes = json!([{ "path": "/w/a.txt", "kind": { "type": "add" }, "diff": "hi\n" }]);
+        let started = json!({ "threadId": "t", "turnId": "v1",
+            "item": { "type": "fileChange", "id": "f1", "changes": changes, "status": "inProgress" } });
+        parser.on_notification("item/started", &started).unwrap();
+        assert_eq!(parser.file_changes("f1"), Some(&changes));
+        assert_eq!(parser.file_changes("f2"), None);
+        let completed = json!({ "threadId": "t", "turnId": "v1",
+            "item": { "type": "fileChange", "id": "f1", "changes": changes, "status": "declined" } });
+        parser
+            .on_notification("item/completed", &completed)
+            .unwrap();
+        assert_eq!(parser.file_changes("f1"), None);
+        // Changes over the limit are not kept; the oldest go first.
+        let big = json!([{ "path": "x".repeat(MAX_KEPT_CHANGE_BYTES), "diff": "" }]);
+        let started = json!({ "threadId": "t", "turnId": "v1",
+            "item": { "type": "fileChange", "id": "big", "changes": big } });
+        parser.on_notification("item/started", &started).unwrap();
+        assert_eq!(parser.file_changes("big"), None);
+        for n in 0..MAX_KEPT_CHANGES {
+            let started = json!({ "threadId": "t", "turnId": "v1",
+                "item": { "type": "fileChange", "id": format!("k{n}"), "changes": [] } });
+            parser.on_notification("item/started", &started).unwrap();
+        }
+        assert!(parser.file_changes("k0").is_some());
+        assert_eq!(parser.changes.len(), MAX_KEPT_CHANGES);
+    }
+
+    /// A compaction of the driver: the usage of its turn is an estimate and
+    /// gives no `Usage`, an error of its turn fails it, and a prompt sees a
+    /// turn (design-m3 5.3, 8.3).
+    #[test]
+    fn a_compaction_turn_gives_no_turn_events_and_its_error_fails_it() {
+        let mut parser = counter_parser();
+        parser.expect_compaction();
+        assert!(parser.has_turn() && parser.is_busy());
+        assert!(
+            parser
+                .on_notification("turn/started", &started("c1"))
+                .unwrap()
+                .is_empty()
+        );
+        let usage_of = |turn: &str| {
+            json!({ "threadId": "t", "turnId": turn,
+            "tokenUsage": { "last": { "totalTokens": 9, "inputTokens": 9, "outputTokens": 0 },
+                "modelContextWindow": 100 } })
+        };
+        assert!(
+            parser
+                .on_notification("thread/tokenUsage/updated", &usage_of("c1"))
+                .unwrap()
+                .is_empty()
+        );
+        let error = json!({ "threadId": "t", "turnId": "c1", "willRetry": false,
+            "error": { "message": "compaction failed", "codexErrorInfo": "other" } });
+        assert!(parser.on_notification("error", &error).unwrap().is_empty());
+        assert!(parser.take_compaction_end().is_none());
+        assert!(
+            parser
+                .on_notification("turn/completed", &completed("c1", "failed", Value::Null))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            parser.take_compaction_end(),
+            Some(Err("compaction failed".to_owned()))
+        );
+        assert!(!parser.has_turn());
+        // A turn that ends with no compaction item fails too.
+        parser.expect_compaction();
+        parser
+            .on_notification("turn/started", &started("c2"))
+            .unwrap();
+        parser
+            .on_notification("turn/completed", &completed("c2", "completed", Value::Null))
+            .unwrap();
+        assert!(matches!(parser.take_compaction_end(), Some(Err(_))));
+        // A failed request: no compaction turn comes, and a turn of the CLI
+        // is a normal turn again.
+        parser.expect_compaction();
+        parser.cancel_compaction();
+        assert!(!parser.has_turn());
+        let events = parser
+            .on_notification("turn/started", &started("v9"))
+            .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [DriverEvent::TurnStarted { .. }]
+        ));
+    }
+
+    /// A compaction that does not end in the limit: its turn becomes a stale
+    /// turn and gets `turn/interrupt`. A process exit fails it.
+    #[test]
+    fn an_abandoned_or_failed_compaction_turn_is_stale_and_ends() {
+        let mut parser = counter_parser();
+        parser.expect_compaction();
+        parser
+            .on_notification("turn/started", &started("c1"))
+            .unwrap();
+        parser.abandon_compaction();
+        assert_eq!(parser.take_interrupts(), ["c1"]);
+        assert!(parser.take_compaction_end().is_none());
+        parser.expect_compaction();
+        parser
+            .on_notification("turn/started", &started("c2"))
+            .unwrap();
+        assert!(parser.fail_active_turn().is_empty());
+        assert!(matches!(parser.take_compaction_end(), Some(Err(_))));
+        assert!(parser.take_interrupts().contains(&"c2".to_owned()));
     }
 
     #[test]
