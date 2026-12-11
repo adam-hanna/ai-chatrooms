@@ -161,6 +161,10 @@ pub const SHUTDOWN_LIMIT: Duration = Duration::from_millis(4500);
 pub const FINISH_FLUSH_LIMIT: Duration = Duration::from_millis(500);
 /// The first backoff delay of a failed hub or store effect.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+
+/// The time limit of a side call (`interrupt`, `answer_permission`): both
+/// return after the write to the CLI (`docs/design-m3.md`, section 5.1).
+pub const SIDE_CALL_LIMIT: Duration = Duration::from_secs(2);
 /// The longest backoff delay.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The longest time that `UiEvent::Activity` joins text deltas.
@@ -779,6 +783,15 @@ struct Actor {
     command_replies: VecDeque<Reply<()>>,
     /// The revisions of the card of the current process (section 8.5).
     card_revs: ContextRevs,
+    /// `MarkReady` found no open row: the `OpenSession` of the session
+    /// failed and waits for its retry. The actor marks the row ready when
+    /// that `OpenSession` succeeds (review of PR #289, P2-6).
+    ready_owed: bool,
+    /// The state of each hook file of the actor (section 6.3). The issue of
+    /// a hook file adds its fields to its own struct.
+    approval_hooks: approval::ApprovalHooks,
+    context_hooks: context::ContextHooks,
+    session_hooks: session::SessionHooks,
 }
 
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
@@ -915,6 +928,10 @@ pub(crate) async fn run_actor(
         stopping: false,
         command_replies: VecDeque::new(),
         card_revs: ContextRevs::default(),
+        ready_owed: false,
+        approval_hooks: approval::ApprovalHooks::default(),
+        context_hooks: context::ContextHooks::default(),
+        session_hooks: session::SessionHooks::default(),
     };
     actor.run().await
 }
@@ -1318,6 +1335,9 @@ impl Actor {
                     tracing::info!(member = %self.id(), origin = origin.as_str(), "the session is durable");
                     self.session_row = Some((row, vendor));
                     self.effect_ok("OpenSession");
+                    if std::mem::take(&mut self.ready_owed) {
+                        self.mark_ready().await;
+                    }
                 }
                 Err(error) => {
                     let effect = Effect::OpenSession {
@@ -1329,7 +1349,10 @@ impl Actor {
                 }
             },
             Effect::EndSession => match self.end_session().await {
-                Ok(()) => self.effect_ok("EndSession"),
+                Ok(()) => {
+                    self.ready_owed = false;
+                    self.effect_ok("EndSession");
+                }
                 Err(error) => self.effect_failed(Effect::EndSession, &error),
             },
             Effect::BeginTurn { turn, input } => self.begin_turn(turn, input).await,
@@ -1377,14 +1400,7 @@ impl Actor {
                 self.stopping = true;
             }
             // M3 (`docs/design-m3.md`, section 6.4).
-            Effect::MarkReady => match self.supervisor_store.mark_session_ready(self.id()).await {
-                Ok(()) => self.effect_ok("MarkReady"),
-                // No open row: a later `EndSession` came first.
-                Err(StoreError::NotFound(_)) => {
-                    tracing::debug!(member = %self.id(), "MarkReady with no open session row");
-                }
-                Err(error) => self.effect_failed(Effect::MarkReady, &error),
-            },
+            Effect::MarkReady => self.mark_ready().await,
             Effect::OpenApproval(new) => approval::open(self, new).await,
             Effect::AnswerPermission {
                 id,
@@ -1401,11 +1417,18 @@ impl Actor {
                     );
                 }
             }
+            Effect::PermissionLog { turn, log } => approval::transcript(self, turn, log).await,
             Effect::Compact(keep) => context::compact(self, keep).await,
-            Effect::RoomEvent(kind) => context::room_event(self, kind).await,
+            Effect::RoomEvent(kind) => self.room_event(kind).await,
             Effect::MeasureCompaction(after) => context::measure(self, after).await,
             Effect::ResetSeen => context::reset_seen(self).await,
-            Effect::SaveHandoff(note) => context::save_handoff(self, note).await,
+            Effect::EndSessionWithNote { vendor, note } => {
+                let result = self.end_session_with_note(&vendor, &note).await;
+                if result.is_ok() {
+                    self.ready_owed = false;
+                }
+                self.ready.push_back(Input::HandoffEnded(result));
+            }
             Effect::PromptHandoff(input) => {
                 // Section 8.6: a turn with the trigger `handoff`.
                 let text = handoff_request_text().to_owned();
@@ -1428,11 +1451,69 @@ impl Actor {
         }
     }
 
+    /// `MarkReady`: `ready_at` of the open row. With no open row the
+    /// `OpenSession` of the session waits for its retry: the actor marks the
+    /// row at its success (`ready_owed`).
+    async fn mark_ready(&mut self) {
+        match self.supervisor_store.mark_session_ready(self.id()).await {
+            Ok(()) => self.effect_ok("MarkReady"),
+            Err(StoreError::NotFound(_)) => {
+                tracing::debug!(member = %self.id(), "MarkReady waits for the open session row");
+                self.ready_owed = true;
+            }
+            Err(error) => self.effect_failed(Effect::MarkReady, &error),
+        }
+    }
+
+    /// `EndSessionWithNote` (`docs/design-m3.md`, section 8.6): the note and
+    /// the end of the row of `vendor`, in one store write. The open row must
+    /// be the row of `vendor`; else the result is `NotFound` and nothing is
+    /// written.
+    async fn end_session_with_note(
+        &mut self,
+        vendor: &SessionId,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        let open = self
+            .supervisor_store
+            .open_session_of(&self.member.id)
+            .await?;
+        match open {
+            Some(row) if row.vendor == *vendor => {
+                self.supervisor_store
+                    .end_session_with_note(&row.id, note)
+                    .await?;
+                self.session_row = None;
+                Ok(())
+            }
+            _ => Err(StoreError::NotFound(
+                "the session to hand off has no open row".to_owned(),
+            )),
+        }
+    }
+
+    /// `Effect::RoomEvent` (section 11.2): the room event of the member
+    /// through the hub. The hub writes the row and emits it.
+    async fn room_event(&mut self, kind: crate::model::RoomEventKind) {
+        let result = self
+            .ctx
+            .hub
+            .member_event(self.id().clone(), kind.clone())
+            .await;
+        match result {
+            Ok(_) => self.effect_ok("RoomEvent"),
+            Err(error) => self.effect_failed(Effect::RoomEvent(kind), &error),
+        }
+    }
+
     /// A driver call next to the pending call: `Interrupt`, or an answer to
-    /// a permission request (`docs/design-m3.md`, section 10.2). A turn runs
-    /// and its prompt call returned, so the driver is free. A pending call
-    /// that holds the driver gives `TurnRunning` at once: the actor never
-    /// waits for it. The call has the limit of `prompt`.
+    /// a permission request (`docs/design-m3.md`, sections 5.1 and 10.2). A
+    /// turn runs and its prompt call returned, so the driver is free. A
+    /// pending call that holds the driver gives `TurnRunning` at once: the
+    /// actor never waits for it. Both methods return after the write to the
+    /// CLI and never wait for an answer of the CLI (design 5.1), so the call
+    /// has the short limit [`SIDE_CALL_LIMIT`]: the actor reads no driver
+    /// event during it.
     async fn side_call<F>(&mut self, call: F) -> DriverResult<()>
     where
         F: for<'a> FnOnce(&'a mut Box<dyn AgentDriver>) -> DriverFuture<'a>,
@@ -1446,7 +1527,7 @@ impl Actor {
         let Ok(mut driver) = slot.try_lock() else {
             return Err(DriverError::TurnRunning);
         };
-        let limit = self.ctx.limits.prompt;
+        let limit = SIDE_CALL_LIMIT;
         let sleep = self.ctx.clock.sleep_until(self.ctx.clock.now() + limit);
         tokio::select! {
             result = call(&mut driver) => result,
@@ -2464,7 +2545,8 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::MeasureCompaction(_) => "MeasureCompaction",
         Effect::ResetSeen => "ResetSeen",
         Effect::PromptHandoff(_) => "PromptHandoff",
-        Effect::SaveHandoff(_) => "SaveHandoff",
+        Effect::EndSessionWithNote { .. } => "EndSessionWithNote",
+        Effect::PermissionLog { .. } => "PermissionLog",
         Effect::Apply { .. } => "Apply",
         Effect::Reply(_) => "Reply",
     }
@@ -2624,6 +2706,10 @@ mod tests {
             stopping: false,
             command_replies: VecDeque::new(),
             card_revs: ContextRevs::default(),
+            ready_owed: false,
+            approval_hooks: approval::ApprovalHooks::default(),
+            context_hooks: context::ContextHooks::default(),
+            session_hooks: session::SessionHooks::default(),
         };
         (dir, hub_rx, actor, fake)
     }
@@ -2632,6 +2718,36 @@ mod tests {
     /// the machine gets the refusal as an exit (design 2.2, "A dropped
     /// call"). No sequence of the machine reaches it today (review round 3
     /// of PR #132), so this test calls the method itself.
+    /// Review of PR #289, P2-6: a `MarkReady` that finds no open row (the
+    /// `OpenSession` failed and waits for its retry) marks the row when the
+    /// `OpenSession` succeeds.
+    #[tokio::test]
+    async fn mark_ready_with_no_open_row_marks_the_row_when_it_opens() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        actor.perform(Effect::MarkReady).await;
+        assert!(actor.ready_owed);
+        assert!(actor.ready.is_empty(), "no EffectFailed");
+        actor
+            .perform(Effect::OpenSession {
+                vendor: SessionId::from("v1"),
+                route: Route::Subscription,
+                origin: SessionOrigin::Adopted,
+            })
+            .await;
+        assert!(!actor.ready_owed);
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.unwrap().ready);
+    }
+
     #[tokio::test]
     async fn a_poisoned_driver_gets_no_prompt() {
         let (_dir, _hub, mut actor, fake) = test_actor().await;

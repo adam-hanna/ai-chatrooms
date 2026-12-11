@@ -4,7 +4,8 @@
 //! `mod.rs` calls [`Machine::on_start_fresh`] for `Input::StartFresh`,
 //! [`Machine::on_edited`] for `Input::Edited`, [`Machine::due_apply_step`]
 //! at each step to `idle` (before `due_context_step` and the claim), and
-//! [`Machine::on_applied`] for the result of `Apply`. The sequences of
+//! [`Machine::on_applied`] for the result of `Apply`
+//! ([`Machine::on_applied_in_error`] while the member is in `error`). The sequences of
 //! section 6.4 are in `mod.rs`: `start_fresh_session`, `reload` and
 //! `issue_apply`. [`SessionPart`] holds the state of this file (the values
 //! of the process, a pending Edit).
@@ -51,5 +52,12 @@ impl Machine {
     pub(super) fn on_applied(&mut self, result: DriverResult<()>, out: &mut Vec<Effect>) {
         let _ = result;
         Self::log(out, "Applied is ignored: Edit is not built");
+    }
+
+    /// The result of `Apply` while the member is in `error`. `mod.rs` took
+    /// the call; the member stays in `error`.
+    pub(super) fn on_applied_in_error(&mut self, result: DriverResult<()>, out: &mut Vec<Effect>) {
+        let _ = result;
+        Self::log(out, "Applied after the member error");
     }
 }

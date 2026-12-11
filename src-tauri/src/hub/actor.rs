@@ -2638,6 +2638,49 @@ mod tests {
         assert!(h.sink.take().is_empty());
     }
 
+    /// `docs/design-m3.md`, section 13.2 (review of PR #289, P2-5): a
+    /// change into or out of `needs_approval` also emits the room with its
+    /// new count. Another change emits only the member.
+    #[tokio::test]
+    async fn a_needs_approval_change_emits_the_room_with_its_count() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+        h.sink.take();
+        let room_counts = |events: &[UiEvent]| -> Vec<u32> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    UiEvent::RoomChanged(summary) => Some(summary.needs_approval),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                MemberStatus::new(MemberState::NeedsApproval),
+            )
+            .await
+            .unwrap();
+        assert_eq!(room_counts(&h.sink.take()), [1]);
+        // A second status in `needs_approval` changes no count.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                MemberStatus::new(MemberState::NeedsApproval),
+            )
+            .await
+            .unwrap();
+        assert_eq!(room_counts(&h.sink.take()), Vec::<u32>::new());
+        h.hub
+            .set_member_status(impl_id.clone(), MemberStatus::new(MemberState::Running))
+            .await
+            .unwrap();
+        assert_eq!(room_counts(&h.sink.take()), [0]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_handles_the_queue_then_each_call_gives_stopped() {
         let mut h = Harness::new().await;

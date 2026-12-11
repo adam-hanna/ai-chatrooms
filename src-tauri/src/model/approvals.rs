@@ -35,6 +35,41 @@ text_enum!(ApprovalState {
     Closed => "closed",
 });
 
+/// Who decided a permission request: one field of the `permission` row of
+/// the transcript (section 7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionBy {
+    /// The human, in the tray.
+    Human,
+    /// An "Always allow" rule of the member.
+    Rule,
+    /// The app: a close, or a deny with no tray row (section 7.3).
+    App,
+}
+text_enum!(PermissionBy {
+    Human => "human",
+    Rule => "rule",
+    App => "app",
+});
+
+/// The payload of one `turn_events` row of the kind `permission` (section
+/// 7.5): one for each request and one for each answer. The tool input stays
+/// in the `approvals` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionLog {
+    /// `None` for a request with no tray row (a rule, or the app).
+    pub approval: Option<ApprovalId>,
+    /// The name of the tool. It is not the input.
+    pub tool: String,
+    /// `open` for the request, else the answer.
+    pub decision: ApprovalState,
+    pub by: PermissionBy,
+}
+
 /// The answer of the human to a request (PRD 11.7).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]

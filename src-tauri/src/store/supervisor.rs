@@ -253,24 +253,26 @@ impl SupervisorStore {
         Ok(())
     }
 
-    /// PRD 8.5 step 2: writes the handoff note into the open session row of
-    /// the member, before that row ends (`docs/design-m3.md`, section 4.2).
+    /// PRD 8.5 step 2 (`docs/design-m3.md`, section 8.6): writes the handoff
+    /// note into the session row `id` and ends that row, in one statement.
+    /// The note is thus in the store exactly when the old session has
+    /// ended. A row that ended keeps its first `ended_at`; the note is
+    /// written again, so a repeat is harmless.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] when the member has no open row.
-    pub async fn save_handoff_note(&self, member: &MemberId, note: &str) -> StoreResult<()> {
+    /// Returns [`StoreError::NotFound`] when the row does not exist.
+    pub async fn end_session_with_note(&self, id: &SessionRowId, note: &str) -> StoreResult<()> {
         let result = sqlx::query(
-            "UPDATE sessions SET handoff_note = ? WHERE member_id = ? AND ended_at IS NULL",
+            "UPDATE sessions SET handoff_note = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?",
         )
         .bind(note)
-        .bind(member.as_str())
+        .bind(self.clock.now())
+        .bind(id.as_str())
         .execute(&self.writer)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound(format!(
-                "member {member} has no open session"
-            )));
+            return Err(StoreError::NotFound(format!("session {}", id.as_str())));
         }
         Ok(())
     }
@@ -331,7 +333,9 @@ impl SupervisorStore {
                 })
             })
             .transpose()?;
-        // The newest ended row. Only the open row can be later than it.
+        // The newest ended row. Only the open row can be later than it. Only
+        // `end_session_with_note` writes a note, and only into a row as it
+        // ends, so an open row never has a note.
         let last_ended: Option<Option<String>> = sqlx::query_scalar(
             "SELECT handoff_note FROM sessions \
              WHERE member_id = ? AND ended_at IS NOT NULL \
@@ -694,10 +698,10 @@ mod tests {
                 .ready
         );
 
-        // A restart with handoff: the note goes into the open row, the row
-        // ends, and the next start gets the note.
+        // A restart with handoff: one write puts the note into the row and
+        // ends it, and the next start gets the note.
         let error = supervisor
-            .save_handoff_note(&a.id, "the note")
+            .end_session_with_note(&SessionRowId::from("none"), "the note")
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
@@ -713,10 +717,17 @@ mod tests {
             .await
             .unwrap();
         supervisor
-            .save_handoff_note(&a.id, "the note")
+            .end_session_with_note(&first, "the note")
             .await
             .unwrap();
-        supervisor.end_session(&first).await.unwrap();
+        let ended = session_ended_at(&supervisor, &first).await;
+        assert!(ended.is_some());
+        // A repeat is harmless: the row keeps its first end.
+        supervisor
+            .end_session_with_note(&first, "the note")
+            .await
+            .unwrap();
+        assert_eq!(session_ended_at(&supervisor, &first).await, ended);
         let facts = supervisor.start_facts(&a.id).await.unwrap();
         assert!(facts.open_session.is_none());
         assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
@@ -738,6 +749,56 @@ mod tests {
         assert_eq!(facts.handoff_note, None);
         // The debug text holds no note.
         assert!(!format!("{facts:?}").contains("the note"));
+        // A later Start fresh ends that row with no note. A crash before the
+        // next row opens gets no old note (review of PR #289, P1-1).
+        let second = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        supervisor.end_session(&second.id).await.unwrap();
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note, None);
+    }
+
+    /// Review of PR #289, P1-1: the note goes only into the row of its ID,
+    /// never into a newer row of the member.
+    #[tokio::test]
+    async fn the_note_goes_only_into_the_row_of_its_id() {
+        let (_dir, _store, supervisor, a, _b) = setup().await;
+        let old = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v1"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        supervisor
+            .end_session_with_note(&old, "note")
+            .await
+            .unwrap();
+        let new = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("v2"),
+                SessionOrigin::Restarted,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        // A late repeat of the write for the old row.
+        supervisor
+            .end_session_with_note(&old, "note")
+            .await
+            .unwrap();
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!(open.id, new);
+        let note: Option<String> =
+            sqlx::query_scalar("SELECT handoff_note FROM sessions WHERE id = ?")
+                .bind(new.as_str())
+                .fetch_one(&supervisor.reader)
+                .await
+                .unwrap();
+        assert_eq!(note, None);
     }
 
     #[tokio::test]

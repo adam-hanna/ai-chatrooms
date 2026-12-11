@@ -412,6 +412,18 @@ fn a_new_data_directory_is_private() {
 /// Issue #167: the core keeps the focus server of `claim`. At the shutdown
 /// it stops answering and removes the focus file, and the next claim is
 /// the first copy.
+/// The value of `count` when it is `want`, or at the time limit `WAIT`.
+async fn wait_for_count(count: &AtomicUsize, want: usize) -> usize {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let value = count.load(Ordering::SeqCst);
+        if value == want || tokio::time::Instant::now() >= deadline {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_shutdown_closes_the_focus_server_of_the_claim() {
     let dir = tempfile::tempdir().unwrap();
@@ -442,7 +454,9 @@ async fn the_shutdown_closes_the_focus_server_of_the_claim() {
         instance::claim(dir.path(), || {}).await.unwrap(),
         Claim::Second { focused: true }
     ));
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // The focus server writes its answer before it calls the callback
+    // (`instance.rs`, `wait_for_count`): wait for the count.
+    assert_eq!(wait_for_count(&count, 1).await, 1);
     tokio::time::timeout(WAIT, core.shutdown()).await.unwrap();
     assert!(!dir.path().join(FOCUS_FILE).exists());
     assert!(!ask_focus(dir.path()).await);

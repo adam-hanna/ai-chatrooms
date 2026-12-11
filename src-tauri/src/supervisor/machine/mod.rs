@@ -129,8 +129,8 @@ use crate::hub::TurnBatch;
 use crate::model::{
     AgentSettings, ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, ContextRequest,
     ContextTrigger, Effort, FirstTurnKind, Hold, HoldReason, InputId, MemberError, MemberErrorKind,
-    MemberState, MemberStatus, NewApproval, PermissionId, PermissionPreset, RoomEventKind, Route,
-    Seq, SessionId, SessionOrigin, TurnId, UnixMillis,
+    MemberState, MemberStatus, NewApproval, PermissionId, PermissionLog, PermissionPreset,
+    RoomEventKind, Route, Seq, SessionId, SessionOrigin, TurnId, UnixMillis,
 };
 use crate::store::{InputOutcome, StartFacts, StoreError};
 
@@ -199,6 +199,9 @@ enum Call {
     Compact,
     /// M3: `set_model` or `set_permission_preset` (section 10.1).
     Apply,
+    /// M3: the store write of `EndSessionWithNote` (section 8.6). No driver
+    /// call; the restart waits for its result.
+    EndHandoff,
 }
 
 /// The progress of a `start` or a `resume`.
@@ -440,6 +443,7 @@ impl fmt::Debug for Machine {
             Call::Prompt(input) => format!("Prompt({})", SafeId(input.as_str())),
             Call::Compact => "Compact".to_owned(),
             Call::Apply => "Apply".to_owned(),
+            Call::EndHandoff => "EndHandoff".to_owned(),
         });
         f.debug_struct("Machine")
             .field("state", &self.state)
@@ -671,6 +675,8 @@ pub enum Input {
     Edited(AgentSettings),
     /// The result of `set_model` or `set_permission_preset`.
     Applied(DriverResult<()>),
+    /// The result of `EndSessionWithNote` (section 8.6).
+    HandoffEnded(Result<(), StoreError>),
 }
 
 /// One row of the transcript of a turn: a driver event and the turn that it
@@ -791,8 +797,20 @@ pub enum Effect {
     /// `prompt` with the handoff request text (section 8.6). The result is
     /// [`Input::Prompted`].
     PromptHandoff(InputId),
-    /// Write the handoff note into the open session row, before it ends.
-    SaveHandoff(String),
+    /// Restart with handoff (section 8.6): one store transaction writes the
+    /// note into the row of the open session `vendor` and ends that row. The
+    /// result is [`Input::HandoffEnded`]. No other effect follows in the same
+    /// step: the new session starts only after the success.
+    EndSessionWithNote {
+        vendor: SessionId,
+        note: String,
+    },
+    /// One `permission` row of the transcript, in the turn of the request
+    /// (section 7.5).
+    PermissionLog {
+        turn: TurnId,
+        log: PermissionLog,
+    },
     /// `set_model` and `set_permission_preset` with the parts that changed.
     /// The result is [`Input::Applied`].
     Apply {
@@ -1206,7 +1224,22 @@ impl fmt::Debug for Effect {
                 .debug_tuple("PromptHandoff")
                 .field(&SafeId(input.as_str()))
                 .finish(),
-            Effect::SaveHandoff(note) => write!(f, "SaveHandoff(<{} bytes>)", note.len()),
+            Effect::EndSessionWithNote { vendor, note } => f
+                .debug_struct("EndSessionWithNote")
+                .field("vendor", &SafeId(vendor.as_str()))
+                .field("note", &format_args!("<{} bytes>", note.len()))
+                .finish(),
+            Effect::PermissionLog { turn, log } => f
+                .debug_struct("PermissionLog")
+                .field("turn", &SafeId(turn.as_str()))
+                .field(
+                    "approval",
+                    &log.approval.as_ref().map(|id| SafeId(id.as_str())),
+                )
+                .field("tool", &SafeId(&log.tool))
+                .field("decision", &log.decision)
+                .field("by", &log.by)
+                .finish(),
             Effect::Apply {
                 model,
                 effort,
@@ -1301,6 +1334,7 @@ impl fmt::Debug for Input {
                 .debug_tuple("Applied")
                 .field(&RedactedResult(result.as_ref().map(|()| None)))
                 .finish(),
+            Input::HandoffEnded(result) => f.debug_tuple("HandoffEnded").field(result).finish(),
         }
     }
 }
@@ -1385,7 +1419,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::MeasureCompaction(_) => "MeasureCompaction",
         Effect::ResetSeen => "ResetSeen",
         Effect::PromptHandoff(_) => "PromptHandoff",
-        Effect::SaveHandoff(_) => "SaveHandoff",
+        Effect::EndSessionWithNote { .. } => "EndSessionWithNote",
+        Effect::PermissionLog { .. } => "PermissionLog",
         Effect::Apply { .. } => "Apply",
         Effect::Reply(_) => "Reply",
     }
@@ -1475,26 +1510,33 @@ impl Machine {
             Input::RulesChanged(rules) => self.on_rules(rules, out),
             Input::Context { request, trigger } => self.on_context(request, trigger, out),
             Input::CompactDone(result) => {
-                if self.take_call(&Call::Compact, "CompactDone", out) {
-                    let exit = self.exit_seen.take();
-                    self.on_compact_result(result, out);
-                    if let Some(code) = exit {
-                        self.on_exit(code, out);
+                match self.take_call(&Call::Compact, "CompactDone", out) {
+                    Some(false) => {
+                        let exit = self.exit_seen.take();
+                        self.on_compact_result(result, out);
+                        if let Some(code) = exit {
+                            self.on_exit(code, out);
+                        }
                     }
+                    Some(true) => self.on_compact_result_in_error(result, out),
+                    None => {}
                 }
             }
             Input::StopTurn => self.on_stop_turn(out),
             Input::StartFresh => self.on_start_fresh(out),
             Input::Edited(settings) => self.on_edited(settings, out),
-            Input::Applied(result) => {
-                if self.take_call(&Call::Apply, "Applied", out) {
+            Input::Applied(result) => match self.take_call(&Call::Apply, "Applied", out) {
+                Some(false) => {
                     let exit = self.exit_seen.take();
                     self.on_applied(result, out);
                     if let Some(code) = exit {
                         self.on_exit(code, out);
                     }
                 }
-            }
+                Some(true) => self.on_applied_in_error(result, out),
+                None => {}
+            },
+            Input::HandoffEnded(result) => self.on_handoff_ended(result, out),
         }
     }
 
@@ -1509,19 +1551,17 @@ impl Machine {
         }
     }
 
-    /// Takes the pending call when it is `call` (`Compact` or `Apply`). A
-    /// result in `error` only ends the call.
-    fn take_call(&mut self, call: &Call, name: &str, out: &mut Vec<Effect>) -> bool {
+    /// Takes the pending call when it is `call` (`Compact` or `Apply`).
+    /// Returns `None` when no such call is pending, else `Some(true)` when
+    /// the member is in `error` (the caller gives the result to the `_in_error`
+    /// hook of its file) and `Some(false)` otherwise.
+    fn take_call(&mut self, call: &Call, name: &str, out: &mut Vec<Effect>) -> Option<bool> {
         if self.call.as_ref() != Some(call) {
             Self::log(out, format!("{name} with no such pending call is ignored"));
-            return false;
+            return None;
         }
         self.call = None;
-        if self.state == MemberState::Error {
-            Self::log(out, format!("{name} after the member error is ignored"));
-            return false;
-        }
-        true
+        Some(self.state == MemberState::Error)
     }
 
     /// The work that is due after each input: a claim in `idle` or `held`,
@@ -1798,13 +1838,57 @@ impl Machine {
 
     // ---- the M3 sequences of `docs/design-m3.md`, section 6.4 ----
 
-    /// Restart with handoff (section 8.6): the note goes into the open row
-    /// before it ends, then a new session whose first turn is `Handoff`.
-    /// The caller checks that no call is pending.
+    /// Restart with handoff (section 8.6), step 1: `EndSessionWithNote`, one
+    /// store transaction that writes the note into the row of the open
+    /// session and ends that row. The new session starts only at the
+    /// success ([`Machine::on_handoff_ended`]). The state stays (the
+    /// handoff step is `compacting`), and no claim occurs while the write is
+    /// pending. The caller checks that no call is pending.
     #[allow(dead_code, reason = "machine/context.rs calls it (#279)")]
     fn restart_with_handoff(&mut self, note: String, out: &mut Vec<Effect>) {
-        out.push(Effect::SaveHandoff(note));
-        self.end_session_for_restart(FirstTurnKind::Handoff, out);
+        let Some(vendor) = self.open_session.clone() else {
+            // No durable session: nothing to hand off. The hook decides.
+            self.on_handoff_end_failed(
+                StoreError::NotFound("the member has no open session".to_owned()),
+                out,
+            );
+            return;
+        };
+        self.call = Some(Call::EndHandoff);
+        out.push(Effect::EndSessionWithNote { vendor, note });
+    }
+
+    /// `HandoffEnded`. At the success the old row has ended with the note:
+    /// the new session starts with the first turn `Handoff`. A crash from
+    /// now on keeps the note: the start facts give it to the next start.
+    /// At a failure the old session stays open, and the hook of
+    /// `context.rs` decides the next step.
+    fn on_handoff_ended(&mut self, result: Result<(), StoreError>, out: &mut Vec<Effect>) {
+        if self.call != Some(Call::EndHandoff) {
+            Self::log(out, "HandoffEnded with no pending write is ignored");
+            return;
+        }
+        self.call = None;
+        match result {
+            Ok(()) => {
+                // The exit of the old driver does not matter now: the
+                // driver is dropped for the new session.
+                self.exit_seen = None;
+                if self.state == MemberState::Error {
+                    // A `Retry` starts the new session with its kind.
+                    self.clear_session(FirstTurnKind::Handoff);
+                } else {
+                    self.start_new_session(FirstTurnKind::Handoff, out);
+                }
+            }
+            Err(error) => {
+                let exit = self.exit_seen.take();
+                self.on_handoff_end_failed(error, out);
+                if let Some(code) = exit {
+                    self.on_exit(code, out);
+                }
+            }
+        }
     }
 
     /// Start fresh (section 9.4): the open row ends, then a new session whose
@@ -1813,17 +1897,23 @@ impl Machine {
     fn start_fresh_session(&mut self, out: &mut Vec<Effect>) {
         self.adopt = None;
         self.restarts = 0;
-        self.end_session_for_restart(FirstTurnKind::StartFresh, out);
+        out.push(Effect::EndSession);
+        self.start_new_session(FirstTurnKind::StartFresh, out);
     }
 
-    /// `EndSession`, `SetStatus(starting)`, `DropDriver`, `Start` with the
-    /// first turn `kind`.
-    fn end_session_for_restart(&mut self, kind: FirstTurnKind, out: &mut Vec<Effect>) {
-        out.push(Effect::EndSession);
+    /// Forgets the open session; the next start is a `Start` with the first
+    /// turn `kind`.
+    fn clear_session(&mut self, kind: FirstTurnKind) {
         self.open_session = None;
         self.open_route = None;
         self.resume_kind = None;
         self.start_kind = kind;
+    }
+
+    /// `SetStatus(starting)`, `DropDriver`, `Start` with the first turn
+    /// `kind`. The row of the old session ended before.
+    fn start_new_session(&mut self, kind: FirstTurnKind, out: &mut Vec<Effect>) {
+        self.clear_session(kind);
         self.state = MemberState::Starting;
         self.error = None;
         self.hold = None;
@@ -2691,8 +2781,10 @@ impl Machine {
             // is `idle` (design 4.2). A first turn is not progress: a loop of
             // first turns and exits must end (design 4.2).
             self.keep_lost_output(&turn, stop);
-            // M3 (section 6.5): the session is ready.
-            if stop != StopReason::Failed && turn.kind != FirstTurnKind::Plain {
+            // M3 (section 6.5): the session is ready when the first turn
+            // completed. An interrupted turn (Stop turn, a shutdown) can end
+            // before the agent read its first turn: it runs again.
+            if stop == StopReason::Completed && turn.kind != FirstTurnKind::Plain {
                 self.resume_kind = None;
                 out.push(Effect::MarkReady);
             }
@@ -2807,13 +2899,17 @@ impl Machine {
             }
             Effect::OpenApproval(_)
             | Effect::AnswerPermission { .. }
-            | Effect::CloseApprovals(_) => {
+            | Effect::CloseApprovals(_)
+            | Effect::PermissionLog { .. } => {
                 self.on_approval_effect_failed(effect, out);
             }
-            Effect::RoomEvent(_)
-            | Effect::MeasureCompaction(_)
-            | Effect::ResetSeen
-            | Effect::SaveHandoff(_) => self.on_context_effect_failed(effect, out),
+            Effect::MeasureCompaction(_) | Effect::ResetSeen => {
+                self.on_context_effect_failed(effect, out);
+            }
+            // A room event is a record for the human. No member state
+            // depends on it, and the hub can refuse it for good (a closed
+            // room): it is not sent again.
+            Effect::RoomEvent(_) => Self::log(out, "RoomEvent failed; the event is lost"),
             Effect::BeginTurn { .. }
             | Effect::EndTurn { .. }
             | Effect::MarkCliTurn(_)
@@ -2836,6 +2932,7 @@ impl Machine {
             | Effect::Compact(_)
             | Effect::PromptHandoff(_)
             | Effect::Apply { .. }
+            | Effect::EndSessionWithNote { .. }
             | Effect::Reply(_) => {
                 Self::log(
                     out,
@@ -3023,8 +3120,11 @@ impl Machine {
             });
             self.last_turn = Some(id.clone());
         }
-        // The handoff request turn carries no delivery.
-        if !turn.first && !turn.handoff {
+        // The handoff request turn carries no delivery. Its hook records
+        // that the step ended (section 8.6, step 4).
+        if turn.handoff {
+            self.on_handoff_turn_aborted(stop, out);
+        } else if !turn.first {
             out.push(Effect::FinishInputs {
                 inputs: vec![turn.input],
                 turn: turn.id,
@@ -3244,7 +3344,9 @@ impl Machine {
                     stop: StopReason::Interrupted,
                 });
             }
-            if !turn.first && !turn.handoff {
+            if turn.handoff {
+                self.on_handoff_turn_aborted(StopReason::Interrupted, out);
+            } else if !turn.first {
                 inputs.push(turn.input);
             }
             turn_id = turn.id;
@@ -8379,7 +8481,7 @@ mod tests {
         /// An M3 input for the termination property (section 6.4): each one
         /// reaches a stub of wave 0, or a result with no pending call.
         fn m3_input(choice: u8) -> Input {
-            match choice % 9 {
+            match choice % 10 {
                 0 => Input::StopTurn,
                 1 => Input::StartFresh,
                 2 => Input::Context {
@@ -8394,6 +8496,7 @@ mod tests {
                 5 => Input::RulesChanged(Vec::new()),
                 6 => Input::CompactDone(Ok(())),
                 7 => Input::Applied(Ok(())),
+                8 => Input::HandoffEnded(Ok(())),
                 _ => Input::ApprovalOpened(PermissionId::from("p-1"), Ok(ApprovalId::from("ap-1"))),
             }
         }
@@ -8829,7 +8932,8 @@ mod tests {
                     | Effect::MeasureCompaction(_)
                     | Effect::ResetSeen
                     | Effect::PromptHandoff(_)
-                    | Effect::SaveHandoff(_)
+                    | Effect::EndSessionWithNote { .. }
+                    | Effect::PermissionLog { .. }
                     | Effect::Apply { .. } => {
                         panic!("{effect:?}: no input of this test gives this effect here");
                     }

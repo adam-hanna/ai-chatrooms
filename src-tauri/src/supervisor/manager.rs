@@ -45,7 +45,7 @@
 //! The counted attempt makes a delivery `failed` at the third panic in a turn
 //! of it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -187,6 +187,7 @@ pub fn spawn_supervisor_with(
         pending_starts: HashSet::new(),
         early_retries: HashSet::new(),
         cleanups: Vec::new(),
+        forwarding: HashMap::new(),
         scan_due: None,
         scan_failures: 0,
         models: ModelLists::default(),
@@ -263,6 +264,10 @@ struct Manager {
     /// The tasks that the shutdown aborts and does not wait for: the
     /// cleanups of a panic, the ends of a session row, the model tasks.
     cleanups: Vec<AbortHandle>,
+    /// The members with a forward task (their inbox was full), and the
+    /// commands that came after it. They go to the actor in their order
+    /// (review of PR #289, P3-4).
+    forwarding: HashMap<MemberId, VecDeque<MemberCommand>>,
     /// The time of the next try of the startup scan.
     scan_due: Option<Duration>,
     scan_failures: u32,
@@ -544,9 +549,15 @@ impl Manager {
     }
 
     /// Puts an M3 command in the inbox of the actor of `member`. Never
-    /// waits: a full inbox gives a task that waits for room. With no actor,
-    /// a command with a reply gets `UnknownMember`.
+    /// waits: a full inbox gives a task that waits for room. The commands
+    /// to one member keep their order: while a forward task runs, a later
+    /// command waits behind it. With no actor, a command with a reply gets
+    /// `UnknownMember`.
     fn send_to_actor(&mut self, member: MemberId, command: MemberCommand) {
+        if let Some(queue) = self.forwarding.get_mut(&member) {
+            queue.push_back(command);
+            return;
+        }
         let Some((link, _)) = self.actors.get(&member) else {
             refuse(command, SupervisorError::UnknownMember(member));
             return;
@@ -557,18 +568,47 @@ impl Manager {
                 refuse(command, SupervisorError::UnknownMember(member));
             }
             Err(TrySendError::Full(command)) => {
-                let inbox = link.inbox();
-                let token = self.token.clone();
-                let handle = self.tasks.spawn(async move {
-                    let _token = token;
-                    // A closed inbox drops the command: its reply gives
-                    // `Stopped` to the caller.
-                    let _ = inbox.send(command).await;
-                    TaskEnd::Forwarded
-                });
-                self.owners.insert(handle.id(), Owner::Forward(member));
-                self.cleanups.retain(|cleanup| !cleanup.is_finished());
-                self.cleanups.push(handle);
+                self.forwarding.insert(member.clone(), VecDeque::new());
+                self.spawn_forward(member, command);
+            }
+        }
+    }
+
+    /// A task that waits for room in the inbox of `member`. With no actor,
+    /// the command and each command behind it get `UnknownMember`.
+    fn spawn_forward(&mut self, member: MemberId, command: MemberCommand) {
+        let Some((link, _)) = self.actors.get(&member) else {
+            refuse(command, SupervisorError::UnknownMember(member.clone()));
+            for command in self.forwarding.remove(&member).unwrap_or_default() {
+                refuse(command, SupervisorError::UnknownMember(member.clone()));
+            }
+            return;
+        };
+        let inbox = link.inbox();
+        let token = self.token.clone();
+        let handle = self.tasks.spawn(async move {
+            let _token = token;
+            // A closed inbox drops the command: its reply gives `Stopped`
+            // to the caller.
+            let _ = inbox.send(command).await;
+            TaskEnd::Forwarded
+        });
+        self.owners.insert(handle.id(), Owner::Forward(member));
+        self.cleanups.retain(|cleanup| !cleanup.is_finished());
+        self.cleanups.push(handle);
+    }
+
+    /// The forward task of `member` ended: the next command that waits goes
+    /// next, in its order.
+    fn forward_next(&mut self, member: MemberId) {
+        let next = match self.forwarding.get_mut(&member) {
+            Some(queue) => queue.pop_front(),
+            None => return,
+        };
+        match next {
+            Some(command) => self.spawn_forward(member, command),
+            None => {
+                self.forwarding.remove(&member);
             }
         }
     }
@@ -673,6 +713,7 @@ impl Manager {
             (_, Ok(TaskEnd::SessionEnded(member))) => {
                 tracing::debug!(member = %member, "the session row of a stopped member ended");
             }
+            (Some(Owner::Forward(member)), Ok(TaskEnd::Forwarded)) => self.forward_next(member),
             (_, Ok(TaskEnd::Forwarded | TaskEnd::Sessions)) => {}
             (
                 _,
@@ -692,6 +733,7 @@ impl Manager {
             ),
             (Some(Owner::Forward(member)), Err(error)) => {
                 tracing::warn!(member = %member, panic = error.is_panic(), "a command to an actor was dropped");
+                self.forward_next(member);
             }
             (Some(Owner::Sessions(provider)), Err(error)) => {
                 tracing::warn!(provider = %provider, panic = error.is_panic(), "a session task stopped with no result");

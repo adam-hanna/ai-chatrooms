@@ -5,14 +5,21 @@
 //! the manager calls at startup before any actor starts.
 //!
 //! The actor writes the `approvals` rows through `SupervisorStore` and emits
-//! `approval://changed` for each row that changed.
+//! `approval://changed` for each row that changed. [`transcript`] writes
+//! the `permission` row of the transcript (`Effect::PermissionLog`,
+//! section 7.5).
+//!
+//! [`ApprovalHooks`] holds the state of this file in the actor.
 //!
 //! Wave 0 (#270) gives the stubs. Issue #278 writes them.
 
 use super::Actor;
 use crate::drivers::Decision;
 use crate::events::EventSink;
-use crate::model::{ApprovalId, ApprovalRule, ApprovalState, MemberId, NewApproval, PermissionId};
+use crate::model::{
+    ApprovalId, ApprovalRule, ApprovalState, MemberId, NewApproval, PermissionId, PermissionLog,
+    TurnId,
+};
 use crate::store::{Store, StoreError};
 use crate::supervisor::machine::Input;
 
@@ -27,6 +34,17 @@ pub(super) async fn rules(store: &Store, member: &MemberId) -> Vec<ApprovalRule>
 /// quit and crash"), and the tray gets each closed row.
 pub(crate) async fn close_stale(store: &Store, events: &dyn EventSink) {
     let _ = (store, events);
+}
+
+/// The approval state of the actor.
+#[derive(Debug, Default)]
+pub(super) struct ApprovalHooks {}
+
+/// `Effect::PermissionLog`: one `turn_events` row of the kind `permission`
+/// in `turn` (section 7.5). A failure goes to `Effect::EffectFailed`.
+pub(super) async fn transcript(actor: &mut Actor, turn: TurnId, log: PermissionLog) {
+    let _ = (turn, log, &actor.approval_hooks);
+    tracing::debug!(member = %actor.id(), "the permission row is not built");
 }
 
 /// `Effect::OpenApproval`: writes the row, emits it, and gives

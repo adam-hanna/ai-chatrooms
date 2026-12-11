@@ -3,7 +3,7 @@
 //! and the sequences of 6.4.
 
 use super::*;
-use crate::model::Route;
+use crate::model::{PermissionBy, Route};
 use crate::store::OpenSessionFacts;
 
 const ROUTE: Route = Route::Subscription;
@@ -92,6 +92,26 @@ fn complete_first_turn(m: &mut Machine, n: u32, t: &str) -> Vec<Effect> {
         turn_completed(t, StopReason::Completed, vec![input(n)]),
     )));
     effects
+}
+
+fn batch() -> crate::hub::TurnBatch {
+    crate::hub::TurnBatch {
+        room_name: "room".to_owned(),
+        recipient_name: "impl".to_owned(),
+        items: vec![crate::hub::TurnItem {
+            seq: 1,
+            from_name: "human".to_owned(),
+            from_kind: crate::model::MemberKind::Human,
+            kind: crate::model::MessageKind::Task,
+            reply_to: None,
+            body: "Fix the bug.".to_owned(),
+            routing: Default::default(),
+        }],
+        roster: None,
+        brief: None,
+        needs_routing: 0,
+        you: None,
+    }
 }
 
 fn has_mark_ready(effects: &[Effect]) -> bool {
@@ -368,24 +388,37 @@ fn idle_member() -> Machine {
     m
 }
 
+/// Gives `HandoffEnded(Ok)`, then `Started(Ok)` and `SessionReady` of
+/// `vendor`. Returns the effects after the write.
+fn handoff_ok(m: &mut Machine, vendor: &str) -> Vec<Effect> {
+    let mut effects = main_effects(step(m, Input::HandoffEnded(Ok(()))));
+    effects.extend(start_ok(m, vendor));
+    effects
+}
+
+/// Section 8.6 (review of PR #289, P1-1): one write ends the old row with
+/// the note, and the new session starts only after its success.
 #[test]
-fn restart_with_handoff_saves_the_note_before_the_session_ends() {
+fn restart_with_handoff_ends_the_old_row_with_the_note_then_starts() {
     let mut m = idle_member();
     let mut out = Vec::new();
     m.restart_with_handoff("the note".to_owned(), &mut out);
     assert_eq!(
         main_effects(out),
+        vec![Effect::EndSessionWithNote {
+            vendor: session("s0"),
+            note: "the note".to_owned(),
+        }]
+    );
+    // No claim while the write is pending.
+    assert!(main_effects(step(&mut m, Input::Wake)).is_empty());
+    assert_eq!(
+        handoff_ok(&mut m, "n1"),
         vec![
-            Effect::SaveHandoff("the note".to_owned()),
-            Effect::EndSession,
             Effect::DropDriver,
             Effect::Start,
+            Effect::PromptFirstTurn(input(2), FirstTurnKind::Handoff),
         ]
-    );
-    assert_eq!(m.state(), MemberState::Starting);
-    assert_eq!(
-        start_ok(&mut m, "n1"),
-        vec![Effect::PromptFirstTurn(input(2), FirstTurnKind::Handoff)]
     );
     let effects = complete_first_turn(&mut m, 2, "t2");
     assert!(
@@ -397,6 +430,191 @@ fn restart_with_handoff_saves_the_note_before_the_session_ends() {
         "{effects:?}"
     );
     assert!(has_mark_ready(&effects));
+}
+
+/// A failed write: the restart does not go on. No `EndSession`, no new
+/// driver; the old session stays open, and the member claims again.
+#[test]
+fn a_failed_handoff_write_keeps_the_old_session() {
+    let mut m = idle_member();
+    let mut out = Vec::new();
+    m.restart_with_handoff("the note".to_owned(), &mut out);
+    let effects = main_effects(step(
+        &mut m,
+        Input::HandoffEnded(Err(StoreError::Corrupt("locked".to_owned()))),
+    ));
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::EndSession | Effect::DropDriver | Effect::Start | Effect::Resume(_)
+        )),
+        "{effects:?}"
+    );
+    assert_eq!(m.open_session(), Some(&session("s0")));
+    assert_eq!(m.start_kind(), FirstTurnKind::Plain);
+    assert_eq!(
+        main_effects(step(&mut m, Input::Wake)),
+        vec![Effect::Claim(input(2))]
+    );
+}
+
+/// An exit of the old process while the write is pending: at the success
+/// the new session starts, and the exit is moot. At a failure the exit
+/// restarts the old session.
+#[test]
+fn an_exit_during_the_handoff_write_waits_for_its_result() {
+    let exited = || Input::Driver(DriverEvent::Exited { code: Some(1) });
+    let mut m = idle_member();
+    m.restart_with_handoff("note".to_owned(), &mut Vec::new());
+    assert!(main_effects(step(&mut m, exited())).is_empty());
+    assert_eq!(
+        main_effects(step(&mut m, Input::HandoffEnded(Ok(())))),
+        vec![Effect::DropDriver, Effect::Start]
+    );
+
+    let mut m = idle_member();
+    m.restart_with_handoff("note".to_owned(), &mut Vec::new());
+    step(&mut m, exited());
+    let effects = main_effects(step(
+        &mut m,
+        Input::HandoffEnded(Err(StoreError::Corrupt("locked".to_owned()))),
+    ));
+    assert!(
+        effects.contains(&Effect::Resume(session("s0"))),
+        "{effects:?}"
+    );
+}
+
+/// Section 6.5, first bullet (review of PR #289, P2-1): a session that the
+/// machine started in this actor keeps its first turn kind. An exit in the
+/// `Handoff` first turn resumes the new session and runs that turn again.
+#[test]
+fn an_exit_in_a_handoff_first_turn_resumes_with_the_same_kind() {
+    let mut m = idle_member();
+    m.restart_with_handoff("note".to_owned(), &mut Vec::new());
+    handoff_ok(&mut m, "n1");
+    step(&mut m, Input::Prompted(input(2), Ok(TurnId::from("t2"))));
+    let effects = main_effects(step(&mut m, turn_started("t2")));
+    assert!(
+        effects.contains(&Effect::OpenSession {
+            vendor: session("n1"),
+            route: ROUTE,
+            origin: SessionOrigin::Restarted,
+        }),
+        "{effects:?}"
+    );
+    let effects = main_effects(step(
+        &mut m,
+        Input::Driver(DriverEvent::Exited { code: Some(1) }),
+    ));
+    assert!(
+        effects.contains(&Effect::Resume(session("n1"))),
+        "{effects:?}"
+    );
+    assert_eq!(
+        resume_ok(&mut m, "n1"),
+        vec![Effect::PromptFirstTurn(input(3), FirstTurnKind::Handoff)]
+    );
+}
+
+/// Review of PR #289, P3-1: an interrupted first turn does not make the
+/// session ready; it runs again at the next start.
+#[test]
+fn an_interrupted_first_turn_gives_no_mark_ready() {
+    let mut m = machine(StartFacts {
+        adopt: Some(session("v6")),
+        ..StartFacts::default()
+    });
+    step(&mut m, Input::Begin);
+    resume_ok(&mut m, "v6");
+    step(&mut m, Input::Prompted(input(1), Ok(TurnId::from("t1"))));
+    step(&mut m, turn_started("t1"));
+    let effects = step(
+        &mut m,
+        turn_completed("t1", StopReason::Interrupted, vec![input(1)]),
+    );
+    assert!(!has_mark_ready(&effects), "{effects:?}");
+}
+
+/// Review of PR #289, P2-3: an exit in the handoff request turn reaches the
+/// hook of `context.rs`.
+#[test]
+fn an_aborted_handoff_turn_reaches_its_hook() {
+    let mut m = idle_member();
+    let mut out = Vec::new();
+    m.prompt_handoff(&mut out);
+    step(&mut m, Input::Prompted(input(2), Ok(TurnId::from("h1"))));
+    step(&mut m, turn_started("h1"));
+    let effects = step(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
+    assert!(
+        effects.contains(&Effect::Log("the handoff turn was aborted".to_owned())),
+        "{effects:?}"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::FinishInputs { .. })),
+        "{effects:?}"
+    );
+}
+
+/// Review of PR #289, P2-3: a `CompactDone` in `error` reaches the hook.
+#[test]
+fn a_compact_result_in_error_reaches_its_hook() {
+    let mut m = idle_member();
+    m.issue_compact(None, &mut Vec::new());
+    step(
+        &mut m,
+        Input::Driver(DriverEvent::Error {
+            message: "log in".to_owned(),
+            kind: ErrorKind::LoginNeeded,
+            recoverable: false,
+        }),
+    );
+    assert_eq!(m.state(), MemberState::Error);
+    let effects = step(&mut m, Input::CompactDone(Ok(())));
+    assert!(
+        effects.contains(&Effect::Log(
+            "CompactDone after the member error".to_owned()
+        )),
+        "{effects:?}"
+    );
+}
+
+/// Review of PR #289, P1-2: a permission request gives its `permission`
+/// rows (design 7.5) in the turn of the request.
+#[test]
+fn a_permission_request_gives_its_transcript_rows() {
+    let mut m = idle_member();
+    step(&mut m, Input::Claimed(input(2), Some(batch())));
+    step(&mut m, Input::Prompted(input(2), Ok(TurnId::from("t2"))));
+    step(&mut m, turn_started("t2"));
+    let effects = main_effects(step(
+        &mut m,
+        Input::Driver(DriverEvent::PermissionRequest(Box::new(
+            crate::drivers::PermissionRequest {
+                id: PermissionId::from("p1"),
+                tool: "Bash".to_owned(),
+                input: serde_json::json!({}),
+                key: "Bash".to_owned(),
+                note: None,
+            },
+        ))),
+    ));
+    let rows: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PermissionLog { turn, log } => Some((turn.clone(), log.decision, log.by)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (TurnId::from("t2"), ApprovalState::Open, PermissionBy::App),
+            (TurnId::from("t2"), ApprovalState::Denied, PermissionBy::App),
+        ]
+    );
 }
 
 #[test]
@@ -508,7 +726,13 @@ fn each_command_with_a_reply_gets_one_reply() {
 fn debug_of_the_new_values_holds_no_text() {
     let secret = "secret text";
     let values = [
-        format!("{:?}", Effect::SaveHandoff(secret.to_owned())),
+        format!(
+            "{:?}",
+            Effect::EndSessionWithNote {
+                vendor: session("s0"),
+                note: secret.to_owned(),
+            }
+        ),
         format!("{:?}", Effect::Compact(Some(secret.to_owned()))),
         format!(
             "{:?}",

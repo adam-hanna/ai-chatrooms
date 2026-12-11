@@ -10,14 +10,21 @@
 //! - [`Machine::due_context_step`] at each step to `idle` or `held`, after
 //!   `due_apply_step` and before the claim.
 //! - [`Machine::on_compact_result`] for `CompactDone` (`mod.rs` took the
-//!   call), and [`Machine::on_handoff_turn_end`] at the end of the handoff
-//!   request turn, with its joined text.
+//!   call), and [`Machine::on_compact_result_in_error`] for a `CompactDone`
+//!   that comes while the member is in `error`.
+//! - [`Machine::on_handoff_turn_end`] at the end of the handoff request turn,
+//!   with its joined text, and [`Machine::on_handoff_turn_aborted`] when an
+//!   exit, a stop or a shutdown ends that turn.
+//! - [`Machine::on_handoff_end_failed`] when `EndSessionWithNote` failed (the
+//!   old session stays open). At its success `mod.rs` starts the new
+//!   session.
 //! - [`Machine::on_input_turn_end`] after the inputs of a delivery turn are
 //!   finished (the threshold, the keep text), and [`Machine::keep_text`] for
 //!   the `TurnExtras` of each `Prompt`.
 //!
 //! The sequences of section 6.4 are in `mod.rs`: `issue_compact`,
-//! `prompt_handoff` and `restart_with_handoff`. [`ContextPart`] holds the
+//! `prompt_handoff` and `restart_with_handoff`. The room events of this file
+//! go out as `Effect::RoomEvent`, which `mod.rs` and the actor handle. [`ContextPart`] holds the
 //! state of this file (the meter, the queued request, the keep text).
 //!
 //! Wave 0 (#270) gives the stubs, with the behaviour of M2: `Usage` goes to
@@ -26,7 +33,10 @@
 
 use super::{Effect, Machine, MachineSetup};
 use crate::drivers::{DriverEvent, DriverResult, StopReason};
-use crate::model::{ContextReport, ContextRequest, ContextTrigger, QueuedContext, TurnId};
+use crate::model::{
+    ContextReport, ContextRequest, ContextTrigger, MemberState, QueuedContext, TurnId,
+};
+use crate::store::StoreError;
 use crate::supervisor::SupervisorError;
 
 /// The context state of the machine.
@@ -101,6 +111,35 @@ impl Machine {
         self.after_turn(out);
     }
 
+    /// A `CompactDone` while the member is in `error`: `mod.rs` took the
+    /// call, and the member stays in `error`.
+    pub(super) fn on_compact_result_in_error(
+        &mut self,
+        result: DriverResult<()>,
+        out: &mut Vec<Effect>,
+    ) {
+        let _ = result;
+        Self::log(out, "CompactDone after the member error");
+    }
+
+    /// An exit, a stop or a shutdown ended the handoff request turn (section
+    /// 8.6, step 4). `mod.rs` ended the turn row and sets the state; this
+    /// hook only records the end of the step.
+    pub(super) fn on_handoff_turn_aborted(&mut self, stop: StopReason, out: &mut Vec<Effect>) {
+        let _ = stop;
+        Self::log(out, "the handoff turn was aborted");
+    }
+
+    /// `EndSessionWithNote` failed: the old session row stays open with no
+    /// note, and no new session starts (section 8.6).
+    pub(super) fn on_handoff_end_failed(&mut self, error: StoreError, out: &mut Vec<Effect>) {
+        let _ = error;
+        Self::log(out, "the handoff note was not written; the session stays");
+        if self.state == MemberState::Compacting {
+            self.become_idle(out);
+        }
+    }
+
     /// The end of a delivery turn, after its inputs are finished (section
     /// 8.2: the threshold; section 11.5: the keep text).
     pub(super) fn on_input_turn_end(&mut self, stop: StopReason, out: &mut Vec<Effect>) {
@@ -112,8 +151,7 @@ impl Machine {
         None
     }
 
-    /// A failed `RoomEvent`, `MeasureCompaction`, `ResetSeen` or
-    /// `SaveHandoff`.
+    /// A failed `MeasureCompaction` or `ResetSeen`.
     pub(super) fn on_context_effect_failed(&mut self, effect: Effect, out: &mut Vec<Effect>) {
         let _ = effect;
         Self::log(out, "a context effect failed; it is ignored");

@@ -11,13 +11,21 @@
 //! [`ApprovalPart`] holds the state of this file in the machine: the rules,
 //! the open requests and `resume_state`. Its `Debug` prints no tool input.
 //!
+//! The `permission` rows of the transcript (section 7.5) go out as
+//! `Effect::PermissionLog { turn, log }`: one for each request and one for
+//! each answer, also for an answer by a rule or by the app.
+//! [`Machine::permission_turn`] gives the turn of a request.
+//!
 //! Wave 0 (#270) gives the stubs: a request gets `Deny` with no reason, and
 //! an answer gets `NotImplemented`. Issue #278 writes the rows of section
 //! 7.3.
 
 use super::{Effect, Machine, MachineSetup};
 use crate::drivers::{Decision, DriverEvent};
-use crate::model::{ApprovalAnswer, ApprovalId, ApprovalRule, PermissionId};
+use crate::model::{
+    ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, PermissionBy, PermissionId,
+    PermissionLog, TurnId,
+};
 use crate::store::StoreError;
 use crate::supervisor::SupervisorError;
 
@@ -42,6 +50,19 @@ impl Machine {
                     out,
                     "a permission request is denied: approvals are not built",
                 );
+                if let Some(turn) = self.permission_turn() {
+                    for decision in [ApprovalState::Open, ApprovalState::Denied] {
+                        out.push(Effect::PermissionLog {
+                            turn: turn.clone(),
+                            log: PermissionLog {
+                                approval: None,
+                                tool: request.tool.clone(),
+                                decision,
+                                by: PermissionBy::App,
+                            },
+                        });
+                    }
+                }
                 out.push(Effect::AnswerPermission {
                     id: request.id,
                     decision: Decision::Deny { reason: None },
@@ -87,7 +108,16 @@ impl Machine {
         let _ = (&self.approval, out);
     }
 
-    /// A failed `OpenApproval`, `AnswerPermission` or `CloseApprovals`.
+    /// The turn of a request: the turn of the CLI that runs, else the turn of
+    /// the prompt when it started. `None` when no turn runs.
+    pub(super) fn permission_turn(&self) -> Option<TurnId> {
+        self.cli_turn
+            .clone()
+            .or_else(|| self.turn.as_ref().and_then(|turn| turn.id.clone()))
+    }
+
+    /// A failed `OpenApproval`, `AnswerPermission`, `CloseApprovals` or
+    /// `PermissionLog`.
     pub(super) fn on_approval_effect_failed(&mut self, effect: Effect, out: &mut Vec<Effect>) {
         let _ = effect;
         Self::log(out, "an approval effect failed; it is ignored");

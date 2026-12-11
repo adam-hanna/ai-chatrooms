@@ -38,6 +38,8 @@ CREATE INDEX approval_rules ON approvals(member_id, match_key)
 CREATE INDEX sessions_by_vendor ON sessions(vendor_session_id);
 
 -- Decision 8: one notice in each room that has an active agent on Full auto from M1 or M2.
+-- The hub writes the preset of each agent since M1 (#101), so no agent row has a NULL
+-- preset; the actor would run such a row on Full auto, and it gets no notice here.
 INSERT INTO room_events (room_id, at_seq, type, payload_json, created_at)
   SELECT m.room_id, r.next_seq - 1, 'full_auto_notice',
          json_object('members', json_group_array(m.id)),
