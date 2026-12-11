@@ -2611,8 +2611,11 @@ impl Machine {
         // A rate limit of that turn is not a rate limit of the input.
         turn.rate_limited = None;
         // Issue #278 (review round 1, P1-1): the turn ended, so its requests
-        // and its stop end first. The input waits for its own turn.
-        self.close_approvals(out);
+        // and its stop end first. The input waits for its own turn, so no
+        // other step sends the status.
+        if self.close_approvals(out) {
+            self.set_status(out);
+        }
         out.push(Effect::MarkCliTurn(turn_id.clone()));
         out.push(Effect::EndTurn {
             turn: turn_id.clone(),
@@ -2637,7 +2640,7 @@ impl Machine {
     ) {
         self.cli_turn = None;
         let stopped = self.stop_asked();
-        self.close_approvals(out);
+        let changed = self.close_approvals(out);
         out.push(Effect::EndTurn {
             turn: turn_id.clone(),
             stop,
@@ -2668,6 +2671,9 @@ impl Machine {
         }
         if self.state == MemberState::Running && self.turn.is_none() {
             self.after_turn(out);
+        } else if changed {
+            // An input waits for its turn: the member stays `running`.
+            self.set_status(out);
         }
     }
 
@@ -2782,7 +2788,7 @@ impl Machine {
         // first. Section 10.2: a turn after Stop turn finishes its inputs as
         // `Interrupted`.
         let stopped = self.stop_asked();
-        self.close_approvals(out);
+        let changed = self.close_approvals(out);
         if turn.begun {
             out.push(Effect::EndTurn {
                 turn: turn_id.clone(),
@@ -2820,7 +2826,8 @@ impl Machine {
                 self.resume_kind = None;
                 out.push(Effect::MarkReady);
             }
-            if stop == StopReason::Failed {
+            // Section 10.2: a stopped first turn sets no hold.
+            if Self::stopped_finish(stopped, stop) == StopReason::Failed {
                 Self::log(out, "the first turn failed");
                 // `docs/design-m2.md`, section 6.2: a rate-limited first turn
                 // makes the member `held`, not `idle`.
@@ -2861,10 +2868,16 @@ impl Machine {
         }
         if self.cli_turn.is_none() {
             self.after_turn(out);
-        } else if self.rate_hold_due.take().is_some() {
-            // A turn of the CLI still runs: the member is busy until its
-            // end, and the claim after it asks again.
-            Self::log(out, "a rate limit while a turn of the CLI runs");
+        } else {
+            if changed {
+                // A turn of the CLI still runs: the member stays `running`.
+                self.set_status(out);
+            }
+            if self.rate_hold_due.take().is_some() {
+                // A turn of the CLI still runs: the member is busy until its
+                // end, and the claim after it asks again.
+                Self::log(out, "a rate limit while a turn of the CLI runs");
+            }
         }
     }
 

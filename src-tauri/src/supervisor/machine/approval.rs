@@ -462,8 +462,11 @@ impl Machine {
     /// first turn sets the next state with its status (an automatic restart
     /// sets `starting` again only when the state is not `starting`), so the
     /// hub never keeps the state `needs_approval` after the end of the turn.
-    /// The caller sets the status.
-    pub(super) fn close_approvals(&mut self, out: &mut Vec<Effect>) {
+    /// Returns `true` when the state changed. The caller then sends the
+    /// status, unless it sets the next state with its status directly
+    /// after (review round 2 of PR #297).
+    pub(super) fn close_approvals(&mut self, out: &mut Vec<Effect>) -> bool {
+        let before = self.state;
         self.end_stop();
         let open = std::mem::take(&mut self.approval.open);
         let answered = std::mem::take(&mut self.approval.answered);
@@ -488,6 +491,7 @@ impl Machine {
             }
         }
         self.approval.resume_state = None;
+        self.state != before
     }
 
     /// The turn of a request: the turn of the CLI that runs, else the turn of
@@ -1187,6 +1191,81 @@ mod tests {
                 log(None, ApprovalState::Denied, PermissionBy::App),
             ]
         );
+    }
+
+    /// Review round 2 of PR #297: when a turn ends while the input of a
+    /// prompt waits, the member stays `running`, and the status says so.
+    #[test]
+    fn the_end_of_a_turn_with_a_waiting_input_sends_the_running_status() {
+        for prompt_returns_first in [false, true] {
+            let mut m = Machine::with_setup(setup(Vec::new(), Some("s0")), counter());
+            step(&mut m, Input::Begin);
+            step(&mut m, Input::Resumed(Ok(())));
+            step(
+                &mut m,
+                driver(DriverEvent::SessionReady {
+                    session_id: SessionId::from("s0"),
+                    route: Route::Subscription,
+                }),
+            );
+            step(&mut m, Input::Claimed(InputId::from("in-1"), Some(batch())));
+            // A turn of the CLI begins while the prompt waits (issue #195).
+            step(
+                &mut m,
+                driver(DriverEvent::TurnStarted {
+                    turn_id: TurnId::from("c1"),
+                }),
+            );
+            if prompt_returns_first {
+                // `prompt` gives another turn: `c1` is a turn of the CLI
+                // (`end_cli_turn`), and the input waits for `t1`.
+                step(
+                    &mut m,
+                    Input::Prompted(InputId::from("in-1"), Ok(TurnId::from("t1"))),
+                );
+            }
+            step(&mut m, request("p1", "ls"));
+            assert_eq!(m.state(), MemberState::NeedsApproval);
+            let effects = main(step(
+                &mut m,
+                driver(DriverEvent::TurnCompleted {
+                    turn_id: TurnId::from("c1"),
+                    stop: StopReason::Completed,
+                    inputs: Vec::new(),
+                }),
+            ));
+            assert_eq!(m.state(), MemberState::Running);
+            let statuses: Vec<_> = effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::SetStatus(_)))
+                .collect();
+            assert_eq!(
+                statuses,
+                vec![&Effect::SetStatus(m.status())],
+                "{effects:?}"
+            );
+        }
+        // A normal end sends one status (`idle`), not two.
+        let mut m = running(Vec::new());
+        step(&mut m, request("p1", "ls"));
+        let effects = step(
+            &mut m,
+            driver(DriverEvent::TurnCompleted {
+                turn_id: TurnId::from("t1"),
+                stop: StopReason::Completed,
+                inputs: vec![InputId::from("in-1")],
+            }),
+        );
+        let statuses: Vec<_> = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::SetStatus(_)))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![&Effect::SetStatus(m.status())],
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Idle);
     }
 
     #[test]

@@ -447,7 +447,11 @@ mod tests {
     /// `TurnRunning`. The stop and the requests of that turn end with it.
     #[test]
     fn the_turn_paths_of_issue_195_end_the_stop_and_the_requests() {
-        for stop_first in [true, false] {
+        // 0: Stop turn before the turn of the CLI begins. 1: a request in
+        // that turn, then Stop turn. 2: Stop turn after that turn ended,
+        // while the prompt still waits (review round 2 of PR #297).
+        for case in 0..3 {
+            let stop_first = case == 0;
             let mut m = idle(true);
             step(&mut m, Input::Claimed(InputId::from("in-1"), Some(batch())));
             if stop_first {
@@ -459,7 +463,7 @@ mod tests {
                     turn_id: TurnId::from("c1"),
                 }),
             );
-            if !stop_first {
+            if case == 1 {
                 step(&mut m, request("p1"));
                 assert_eq!(m.state(), MemberState::NeedsApproval);
                 step(&mut m, Input::StopTurn);
@@ -474,10 +478,15 @@ mod tests {
             ));
             // The tentative turn ended: its stop and its requests end.
             assert!(!m.stop_asked());
-            if !stop_first {
+            if case == 1 {
                 assert_eq!(effects[0], Effect::CloseApprovals(None), "{effects:?}");
             }
             assert_eq!(m.state(), MemberState::Running);
+            if case == 2 {
+                // Only `return_refused_input` can end this stop.
+                assert_eq!(main(step(&mut m, Input::StopTurn)), vec![Effect::Interrupt]);
+                assert!(m.stop_asked());
+            }
             step(
                 &mut m,
                 Input::Prompted(
