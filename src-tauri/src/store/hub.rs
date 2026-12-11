@@ -15,7 +15,10 @@
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-use super::rows::{self, delivery_message_columns, message_columns, room_columns};
+use super::rows::{
+    self, delivery_message_columns, member_columns, message_columns, room_columns,
+    room_event_columns,
+};
 use super::{StoreClock, StoreError, StoreResult};
 use crate::model::{
     AgentSettings, ContextRevs, DecisionAction, Delivery, DeliveryState, InputId,
@@ -689,7 +692,9 @@ impl HubWriter {
     /// Returns [`StoreError::NotFound`] when the room does not exist.
     /// Returns [`StoreError::Conflict`] when the name is taken in the room,
     /// also by a removed member, when the member is the moderator and the
-    /// room has an active moderator, or when the ID is taken.
+    /// room has an active moderator, when the ID is taken, or when an active
+    /// member adopts the same session (`one_adopter`, `docs/design-m3.md`,
+    /// section 9.2).
     pub async fn add_member(&mut self, member: &Member) -> StoreResult<Room> {
         let room = &member.room_id;
         let mut tx = rows::begin_write(&self.writer).await?;
@@ -1067,49 +1072,166 @@ impl HubWriter {
     }
 }
 
-/// The M3 writes of wave 0 (`docs/design-m3.md`, section 4.2). Each one
-/// returns [`StoreError::NotImplemented`] until issue #273 writes it.
+/// The newest `compacted` event of a member. It uses `room_events_by_room`.
+pub(super) const LAST_COMPACTED: &str = concat!(
+    "SELECT ",
+    room_event_columns!(),
+    " FROM room_events WHERE room_id = ?1 AND type = ?2 \
+       AND json_extract(payload_json, '$.member') = ?3 \
+     ORDER BY id DESC LIMIT 1"
+);
+
+/// The M3 writes (`docs/design-m3.md`, section 4.2).
 impl HubWriter {
-    /// Replaces the [`AgentSettings`] of an active agent. A new role adds
-    /// `roster_rev + 1`; a new role or prompt adds `prompt_rev + 1`. Returns
-    /// the row after the change and the room.
+    /// Replaces the [`AgentSettings`] of an active agent (section 10.1). A
+    /// new role adds `roster_rev + 1` to the room, so that the other agents
+    /// see it. A new role or a new prompt adds `prompt_rev + 1` to the
+    /// member, so that the agent sees it in its `[you]` block (section
+    /// 11.4). One transaction. Returns the row after the change and the
+    /// room.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when the member does not exist, and
+    /// [`StoreError::Conflict`] when it is removed or is not an agent. Then
+    /// nothing changes.
     pub async fn edit_member(
         &mut self,
         member: &MemberId,
         settings: &AgentSettings,
     ) -> StoreResult<(Member, Room)> {
-        let _ = (member, settings);
-        Err(StoreError::NotImplemented)
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            member_columns!(),
+            " FROM members WHERE id = ?"
+        ))
+        .bind(member.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("member {member}")))?;
+        let old = rows::member_from_row(&row)?;
+        if let Some(at) = old.removed_at {
+            return Err(StoreError::Conflict(format!(
+                "member {member} is removed since {at}"
+            )));
+        }
+        if old.kind != MemberKind::Agent {
+            return Err(StoreError::Conflict(format!(
+                "member {member} is not an agent"
+            )));
+        }
+        let new_role = settings.role != old.role;
+        let new_prompt = settings.prompt != old.prompt;
+        let row = sqlx::query(concat!(
+            "UPDATE members SET role = ?, prompt = ?, model = ?, effort = ?, \
+               permission_preset = ?, context_policy = ?, compact_threshold = ?, \
+               prompt_rev = prompt_rev + ? \
+             WHERE id = ? RETURNING ",
+            member_columns!()
+        ))
+        .bind(&settings.role)
+        .bind(&settings.prompt)
+        .bind(settings.model.as_deref())
+        .bind(settings.effort.map(|effort| effort.as_str()))
+        .bind(settings.permission_preset.as_str())
+        .bind(settings.context_policy.as_str())
+        .bind(f64::from(settings.compact_threshold))
+        .bind(i64::from(new_role || new_prompt))
+        .bind(member.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let edited = rows::member_from_row(&row)?;
+        let room = sqlx::query(concat!(
+            "UPDATE rooms SET roster_rev = roster_rev + ? WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(i64::from(new_role))
+        .bind(edited.room_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let room = rows::room_from_row(&room)?;
+        tx.commit().await?;
+        Ok((edited, room))
     }
 
     /// `seen` := the smaller value of `seen` and `card`, for each part
-    /// (section 8.5).
+    /// (section 8.5). No part goes up.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when the member does not exist.
     pub async fn reset_seen(&mut self, member: &MemberId, card: &ContextRevs) -> StoreResult<()> {
-        let _ = (member, card);
-        Err(StoreError::NotImplemented)
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let seen: Option<String> = sqlx::query_scalar("SELECT seen_json FROM members WHERE id = ?")
+            .bind(member.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let seen = seen.ok_or_else(|| StoreError::NotFound(format!("member {member}")))?;
+        let seen: ContextRevs = rows::parse_json(&seen, "seen_json")?;
+        let lower = ContextRevs {
+            roster: seen.roster.min(card.roster),
+            brief: seen.brief.min(card.brief),
+            prompt: seen.prompt.min(card.prompt),
+        };
+        if lower != seen {
+            sqlx::query("UPDATE members SET seen_json = ? WHERE id = ?")
+                .bind(rows::to_json(&lower, "seen_json")?)
+                .bind(member.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
-    /// Writes `after_tokens` into the last `Compacted` event of the member
-    /// that has none. `None` when there is no such event.
+    /// Writes `after_tokens` into the newest `Compacted` event of the
+    /// member, when that event has none (section 8.3, step 5). Returns the
+    /// changed event. `None` when the member has no `Compacted` event, or
+    /// when its newest one has `after_tokens`: an older event never gets a
+    /// later value.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when the member does not exist.
     pub async fn measure_compaction(
         &mut self,
         member: &MemberId,
         after: u64,
     ) -> StoreResult<Option<RoomEvent>> {
-        let _ = (member, after);
-        Err(StoreError::NotImplemented)
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let room: Option<String> = sqlx::query_scalar("SELECT room_id FROM members WHERE id = ?")
+            .bind(member.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let room = room.ok_or_else(|| StoreError::NotFound(format!("member {member}")))?;
+        let row = sqlx::query(LAST_COMPACTED)
+            .bind(&room)
+            .bind("compacted")
+            .bind(member.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut event = rows::room_event_from_row(&row)?;
+        let RoomEventKind::Compacted { after_tokens, .. } = &mut event.kind else {
+            return Err(StoreError::Corrupt(format!(
+                "room event {} has the type compacted and another payload",
+                event.id
+            )));
+        };
+        if after_tokens.is_some() {
+            return Ok(None);
+        }
+        *after_tokens = Some(after);
+        sqlx::query("UPDATE room_events SET payload_json = ? WHERE id = ?")
+            .bind(rows::room_event_payload(&event.kind)?)
+            .bind(event.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(event))
     }
 }
 
@@ -1155,7 +1277,7 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
             error,
             || {
                 format!(
-                    "member {:?} ({}) of room {room}: the name, the ID or the moderator is not unique",
+                    "member {:?} ({}) of room {room}: the name, the ID, the moderator or the adopted session is not unique",
                     member.name, member.id
                 )
             },
@@ -4540,5 +4662,264 @@ mod tests {
         .unwrap();
         let error = store.room_events(&alpha.id, None, 10).await.unwrap_err();
         assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
+    }
+}
+
+/// The tests of the M3 writes (`docs/design-m3.md`, sections 4.2, 8.3, 8.5,
+/// 9.2 and 11.4).
+#[cfg(test)]
+mod m3_tests {
+    use super::super::Store;
+    use super::testing::{agent, human, open, room};
+    use super::*;
+    use crate::model::{
+        AgentSettings, CompactionCause, ContextPolicy, ContextTrigger, Effort, PermissionPreset,
+        SessionId,
+    };
+
+    /// A room with a human and the agents `a` and `b`.
+    async fn setup() -> (
+        tempfile::TempDir,
+        Store,
+        HubWriter,
+        Room,
+        Member,
+        Member,
+        Member,
+    ) {
+        let (dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a, b) = (human(&alpha), agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        (dir, store, writer, alpha, h, a, b)
+    }
+
+    fn settings_of(member: &Member) -> AgentSettings {
+        AgentSettings {
+            role: member.role.clone(),
+            prompt: member.prompt.clone(),
+            model: member.model.clone(),
+            effort: member.effort,
+            permission_preset: member
+                .permission_preset
+                .unwrap_or(PermissionPreset::FullAuto),
+            context_policy: member.context_policy,
+            compact_threshold: member.compact_threshold,
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_member_writes_each_setting_and_the_revisions_of_the_you_block() {
+        let (_dir, store, mut writer, alpha, _h, a, _b) = setup().await;
+        let start = store.room(&alpha.id).await.unwrap().unwrap();
+
+        // No role and no prompt change: no revision.
+        let settings = AgentSettings {
+            model: None,
+            effort: Some(Effort::High),
+            permission_preset: PermissionPreset::Ask,
+            context_policy: ContextPolicy::Manual,
+            compact_threshold: 60,
+            ..settings_of(&a)
+        };
+        let (member, room) = writer.edit_member(&a.id, &settings).await.unwrap();
+        assert_eq!(member.model, None);
+        assert_eq!(member.effort, Some(Effort::High));
+        assert_eq!(member.permission_preset, Some(PermissionPreset::Ask));
+        assert_eq!(member.context_policy, ContextPolicy::Manual);
+        assert_eq!(member.compact_threshold, 60);
+        assert_eq!(member.prompt_rev, 0);
+        assert_eq!(room.roster_rev, start.roster_rev);
+        assert_eq!(store.member(&a.id).await.unwrap(), Some(member.clone()));
+
+        // A new prompt: prompt_rev + 1 only.
+        let prompt = AgentSettings {
+            prompt: "a new prompt".to_owned(),
+            ..settings.clone()
+        };
+        let (member, room) = writer.edit_member(&a.id, &prompt).await.unwrap();
+        assert_eq!(member.prompt, "a new prompt");
+        assert_eq!(member.prompt_rev, 1);
+        assert_eq!(room.roster_rev, start.roster_rev);
+
+        // A new role and a new prompt: roster_rev + 1 and prompt_rev + 1.
+        let role = AgentSettings {
+            role: "a new role".to_owned(),
+            prompt: "a third prompt".to_owned(),
+            ..prompt
+        };
+        let (member, room) = writer.edit_member(&a.id, &role).await.unwrap();
+        assert_eq!(member.role, "a new role");
+        assert_eq!(member.prompt_rev, 2);
+        assert_eq!(room.roster_rev, start.roster_rev + 1);
+        assert_eq!(store.room(&alpha.id).await.unwrap(), Some(room.clone()));
+        assert_eq!(store.member(&a.id).await.unwrap(), Some(member));
+    }
+
+    #[tokio::test]
+    async fn edit_member_refuses_a_missing_removed_or_human_member_and_changes_nothing() {
+        let (_dir, store, mut writer, alpha, h, a, b) = setup().await;
+        writer.remove_member(&b.id, 5).await.unwrap();
+        let before = store.room_snapshot(&alpha.id).await.unwrap();
+        let settings = AgentSettings {
+            role: "x".to_owned(),
+            ..settings_of(&a)
+        };
+        assert!(matches!(
+            writer.edit_member(&MemberId::from("none"), &settings).await,
+            Err(StoreError::NotFound(_))
+        ));
+        for member in [&b, &h] {
+            assert!(matches!(
+                writer.edit_member(&member.id, &settings).await,
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        assert_eq!(store.room_snapshot(&alpha.id).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn reset_seen_takes_the_smaller_value_of_each_part_and_never_raises_one() {
+        let (_dir, store, mut writer, _alpha, _h, a, _b) = setup().await;
+        let seen = ContextRevs {
+            roster: 5,
+            brief: 5,
+            prompt: 5,
+        };
+        writer.set_seen(&a.id, &seen).await.unwrap();
+        let card = ContextRevs {
+            roster: 3,
+            brief: 7,
+            prompt: 5,
+        };
+        writer.reset_seen(&a.id, &card).await.unwrap();
+        let lower = ContextRevs {
+            roster: 3,
+            brief: 5,
+            prompt: 5,
+        };
+        assert_eq!(store.member(&a.id).await.unwrap().unwrap().seen, lower);
+        let higher = ContextRevs {
+            roster: 9,
+            brief: 9,
+            prompt: 9,
+        };
+        writer.reset_seen(&a.id, &higher).await.unwrap();
+        assert_eq!(store.member(&a.id).await.unwrap().unwrap().seen, lower);
+        assert!(matches!(
+            writer.reset_seen(&MemberId::from("none"), &card).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    fn compacted(member: &Member, before: u64) -> RoomEventKind {
+        RoomEventKind::Compacted {
+            member: member.id.clone(),
+            cause: CompactionCause::Requested,
+            trigger: Some(ContextTrigger::Threshold),
+            before_tokens: Some(before),
+            after_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn measure_compaction_writes_only_the_newest_open_event_of_the_member() {
+        let (_dir, store, mut writer, alpha, _h, a, b) = setup().await;
+        assert_eq!(writer.measure_compaction(&a.id, 10).await.unwrap(), None);
+        let older = writer
+            .append_room_event(&alpha.id, &compacted(&a, 100), 1)
+            .await
+            .unwrap();
+        let newer = writer
+            .append_room_event(&alpha.id, &compacted(&a, 200), 2)
+            .await
+            .unwrap();
+        let other = writer
+            .append_room_event(&alpha.id, &compacted(&b, 300), 3)
+            .await
+            .unwrap();
+        writer
+            .append_room_event(&alpha.id, &RoomEventKind::Resumed, 4)
+            .await
+            .unwrap();
+
+        let measured = writer.measure_compaction(&a.id, 20).await.unwrap().unwrap();
+        let mut expected = newer.clone();
+        if let RoomEventKind::Compacted { after_tokens, .. } = &mut expected.kind {
+            *after_tokens = Some(20);
+        }
+        assert_eq!(measured, expected);
+        // The newest event has a value: no older event gets a later one.
+        assert_eq!(writer.measure_compaction(&a.id, 30).await.unwrap(), None);
+        let events = store.room_events(&alpha.id, None, 10).await.unwrap();
+        let find = |id: i64| events.iter().find(|event| event.id == id).unwrap().clone();
+        assert_eq!(find(newer.id), expected);
+        assert_eq!(find(older.id), older);
+        assert_eq!(find(other.id), other);
+        assert!(matches!(
+            writer.measure_compaction(&MemberId::from("none"), 1).await,
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(
+            compacted(&a, 0).type_str(),
+            "compacted",
+            "the type that measure_compaction reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn last_compacted_uses_the_room_index() {
+        let (_dir, store, _writer) = open().await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LAST_COMPACTED}"
+        )))
+        .bind("room")
+        .bind("compacted")
+        .bind("member")
+        .fetch_all(&store.writer)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| rows::get_text(row, "detail").unwrap())
+        .collect();
+        let text = plan.join("\n");
+        assert!(
+            plan.iter().any(|step| step.contains("room_events_by_room")),
+            "{text}"
+        );
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn add_member_refuses_a_second_active_adopter_of_one_session() {
+        let (_dir, store, mut writer, alpha, _h, _a, _b) = setup().await;
+        let beta = room("beta");
+        writer.create_room(&beta, &[human(&beta)]).await.unwrap();
+        let mut first = agent(&alpha, "first");
+        first.adopt_session = Some(SessionId::from("vendor"));
+        writer.add_member(&first).await.unwrap();
+        let mut second = agent(&beta, "second");
+        second.adopt_session = Some(SessionId::from("vendor"));
+        let before = store.room(&beta.id).await.unwrap();
+        assert!(matches!(
+            writer.add_member(&second).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.room(&beta.id).await.unwrap(), before);
+        // A removed adopter does not hold the session.
+        writer.remove_member(&first.id, 5).await.unwrap();
+        writer.add_member(&second).await.unwrap();
+        assert_eq!(
+            store
+                .member(&second.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .adopt_session,
+            Some(SessionId::from("vendor"))
+        );
     }
 }

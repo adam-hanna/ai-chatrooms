@@ -586,18 +586,49 @@ fn pending_count_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<(MemberI
     ))
 }
 
-/// The M3 reads of wave 0 (`docs/design-m3.md`, section 4.2). Each one
-/// returns [`StoreError::NotImplemented`] until issue #273 writes it.
+/// The member of a session row with this vendor ID, also of an ended row,
+/// else of an active member that adopts this ID. It uses `sessions_by_vendor`
+/// and `one_adopter`.
+pub(super) const SESSION_OWNER: &str = "SELECT member_id FROM sessions WHERE vendor_session_id = ?1 \
+     UNION ALL \
+     SELECT id FROM members WHERE adopt_session = ?1 AND removed_at IS NULL \
+     LIMIT 1";
+
+/// The vendor IDs that the app knows for one provider (section 9.1).
+const VENDOR_SESSIONS: &str = "SELECT s.vendor_session_id FROM sessions s \
+       JOIN members m ON m.id = s.member_id WHERE m.provider = ?1 \
+     UNION \
+     SELECT adopt_session FROM members \
+       WHERE provider = ?1 AND adopt_session IS NOT NULL AND removed_at IS NULL";
+
+/// The highest `seq` of a `done` delivery of a member. It uses
+/// `deliveries_by_recipient`.
+pub(super) const LAST_DONE_SEQ: &str =
+    "SELECT MAX(seq) FROM deliveries WHERE recipient = ? AND state = ?";
+
+/// The turns of a member before a position (`started_at`, `rowid`), newest
+/// first. It uses `turns_by_member`.
+pub(super) const TRANSCRIPT_TURNS: &str = "SELECT id, member_id, session_id, trigger, state, \
+       input, context_tokens, context_window, input_tokens, output_tokens, started_at, ended_at \
+     FROM turns WHERE member_id = ?1 AND (?2 IS NULL OR (started_at, rowid) < (?2, ?3)) \
+     ORDER BY started_at DESC, rowid DESC LIMIT ?4";
+
+/// The M3 reads (`docs/design-m3.md`, section 4.2).
 impl Store {
     /// The member of each session row with this vendor ID, also an ended one
-    /// (D9), or of an active member whose `adopt_session` is this ID.
+    /// (D9), or of an active member whose `adopt_session` is this ID. A
+    /// session row comes first. A removed member that adopted the ID and has
+    /// no session row does not count.
     ///
     /// # Errors
     ///
     /// Returns a [`StoreError`].
     pub async fn session_owner(&self, vendor: &SessionId) -> StoreResult<Option<MemberId>> {
-        let _ = vendor;
-        Err(StoreError::NotImplemented)
+        let owner: Option<String> = sqlx::query_scalar(SESSION_OWNER)
+            .bind(vendor.as_str())
+            .fetch_optional(&self.reader)
+            .await?;
+        Ok(owner.map(MemberId))
     }
 
     /// The vendor IDs of each session row of the provider and each
@@ -608,35 +639,89 @@ impl Store {
     ///
     /// Returns a [`StoreError`].
     pub async fn vendor_sessions(&self, provider: &ProviderId) -> StoreResult<HashSet<SessionId>> {
-        let _ = provider;
-        Err(StoreError::NotImplemented)
+        let ids: Vec<String> = sqlx::query_scalar(VENDOR_SESSIONS)
+            .bind(provider.as_str())
+            .fetch_all(&self.reader)
+            .await?;
+        Ok(ids.into_iter().map(SessionId).collect())
     }
 
     /// The highest `seq` of a `done` delivery of the member (the handoff
-    /// note, section 8.6).
+    /// note, section 8.6). `None` when the member has none.
     ///
     /// # Errors
     ///
     /// Returns a [`StoreError`].
     pub async fn last_done_seq(&self, member: &MemberId) -> StoreResult<Option<Seq>> {
-        let _ = member;
-        Err(StoreError::NotImplemented)
+        let seq: Option<Seq> = sqlx::query_scalar(LAST_DONE_SEQ)
+            .bind(member.as_str())
+            .bind(DeliveryState::Done.as_str())
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(seq)
     }
 
-    /// The transcript drawer: the last `limit` turns before `before`, newest
-    /// last, each with its rows.
+    /// The transcript drawer: the last `limit` turns of the member before
+    /// the turn `before` (`None`: the newest turns), newest last, each with
+    /// its rows in `idx` order. The order is the order of `turns_of`, so the
+    /// first turn of a page is the `before` of the page before it, and pages
+    /// have no gap. One read transaction.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when `before` is not a turn of the
+    /// member.
     pub async fn transcript(
         &self,
         member: &MemberId,
         before: Option<&TurnId>,
         limit: u32,
     ) -> StoreResult<Vec<(TurnRow, Vec<TurnEventRow>)>> {
-        let _ = (member, before, limit);
-        Err(StoreError::NotImplemented)
+        let mut tx = self.reader.begin().await?;
+        let position: Option<(UnixMillis, i64)> = match before {
+            None => None,
+            Some(turn) => {
+                let position: Option<(UnixMillis, i64)> = sqlx::query_as(
+                    "SELECT started_at, rowid FROM turns WHERE id = ? AND member_id = ?",
+                )
+                .bind(turn.as_str())
+                .bind(member.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+                Some(position.ok_or_else(|| {
+                    StoreError::NotFound(format!("turn {turn} of member {member}"))
+                })?)
+            }
+        };
+        let rows = sqlx::query(TRANSCRIPT_TURNS)
+            .bind(member.as_str())
+            .bind(position.map(|(started_at, _)| started_at))
+            .bind(position.map(|(_, rowid)| rowid))
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut turns = rows
+            .iter()
+            .map(super::supervisor::turn_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        turns.reverse();
+        let mut transcript = Vec::with_capacity(turns.len());
+        for turn in turns {
+            let rows = sqlx::query(
+                "SELECT turn_id, idx, type, payload_json FROM turn_events \
+                 WHERE turn_id = ? ORDER BY idx",
+            )
+            .bind(turn.id.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
+            let events = rows
+                .iter()
+                .map(super::supervisor::turn_event_from_row)
+                .collect::<StoreResult<Vec<_>>>()?;
+            transcript.push((turn, events));
+        }
+        tx.commit().await?;
+        Ok(transcript)
     }
 }
 
@@ -1869,5 +1954,354 @@ mod tests {
             not_implemented(&store.delete_template(&template).await),
         ];
         assert_eq!(results, [false; 27]);
+    }
+}
+
+/// The tests of the M3 reads (`docs/design-m3.md`, section 4.2).
+#[cfg(test)]
+mod m3_tests {
+    use serde_json::json;
+
+    use super::super::hub::testing::{agent, human, open, room, send};
+    use super::super::{InputOutcome, NewTurn};
+    use super::*;
+    use crate::model::{InputId, Route, SessionOrigin, SessionRowId, TurnEventKind, TurnTrigger};
+
+    #[tokio::test]
+    async fn session_owner_reads_the_session_rows_and_the_adopters_that_are_active() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (a, mut b, mut c) = (agent(&alpha, "a"), agent(&alpha, "b"), agent(&alpha, "c"));
+        b.adopt_session = Some(SessionId::from("adopted"));
+        c.adopt_session = Some(SessionId::from("dropped"));
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone(), b.clone(), c.clone()])
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        let row = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("ended"),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        supervisor.end_session(&row).await.unwrap();
+        writer.remove_member(&c.id, 5).await.unwrap();
+
+        let owner = |id: &str| {
+            let store = store.clone();
+            let id = SessionId::from(id);
+            async move { store.session_owner(&id).await }
+        };
+        assert_eq!(owner("ended").await.unwrap(), Some(a.id.clone()));
+        assert_eq!(owner("adopted").await.unwrap(), Some(b.id.clone()));
+        assert_eq!(owner("dropped").await.unwrap(), None);
+        assert_eq!(owner("unknown").await.unwrap(), None);
+        // A removed member keeps its session rows (D9).
+        writer.remove_member(&a.id, 6).await.unwrap();
+        assert_eq!(owner("ended").await.unwrap(), Some(a.id.clone()));
+    }
+
+    #[tokio::test]
+    async fn vendor_sessions_holds_the_session_rows_and_the_adopters_of_the_provider() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (a, mut b, mut c, mut d) = (
+            agent(&alpha, "a"),
+            agent(&alpha, "b"),
+            agent(&alpha, "c"),
+            agent(&alpha, "d"),
+        );
+        b.adopt_session = Some(SessionId::from("adopted"));
+        c.adopt_session = Some(SessionId::from("dropped"));
+        d.provider = Some(ProviderId::from("other"));
+        d.adopt_session = Some(SessionId::from("other adopted"));
+        writer
+            .create_room(
+                &alpha,
+                &[human(&alpha), a.clone(), b.clone(), c.clone(), d.clone()],
+            )
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        for (member, vendor) in [(&a, "row"), (&d, "other row")] {
+            supervisor
+                .open_session(
+                    &member.id,
+                    &SessionId::from(vendor),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+        }
+        writer.remove_member(&c.id, 5).await.unwrap();
+
+        let fake = store
+            .vendor_sessions(&ProviderId::from("fake"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fake,
+            HashSet::from([SessionId::from("row"), SessionId::from("adopted")])
+        );
+        let other = store
+            .vendor_sessions(&ProviderId::from("other"))
+            .await
+            .unwrap();
+        assert_eq!(
+            other,
+            HashSet::from([
+                SessionId::from("other row"),
+                SessionId::from("other adopted")
+            ])
+        );
+        assert!(
+            store
+                .vendor_sessions(&ProviderId::from("none"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn last_done_seq_is_the_highest_done_delivery_of_the_member() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a, b) = (human(&alpha), agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.last_done_seq(&a.id).await.unwrap(), None);
+        send(&mut writer, &alpha, &h, &[&a, &b]).await;
+        let second = send(&mut writer, &alpha, &h, &[&a]).await;
+        let input = InputId::from("in");
+        writer.claim_deliveries(&a.id, &input).await.unwrap();
+        writer
+            .finish_inputs(&a.id, &[input], None, InputOutcome::Done)
+            .await
+            .unwrap();
+        // A later pending delivery does not count.
+        send(&mut writer, &alpha, &h, &[&a]).await;
+        assert_eq!(store.last_done_seq(&a.id).await.unwrap(), Some(second));
+        assert_eq!(store.last_done_seq(&b.id).await.unwrap(), None);
+        assert_eq!(
+            store.last_done_seq(&MemberId::from("none")).await.unwrap(),
+            None
+        );
+    }
+
+    /// Writes `count` turns of the member, each with `idx` + 1 events.
+    async fn turns(store: &Store, member: &MemberId, session: &SessionRowId, count: usize) {
+        let supervisor = store.supervisor();
+        for index in 0..count {
+            let id = TurnId::new_v7();
+            supervisor
+                .begin_turn(&NewTurn {
+                    id: id.clone(),
+                    member: member.clone(),
+                    session: session.clone(),
+                    trigger: TurnTrigger::Delivery,
+                    input: format!("turn {index}"),
+                })
+                .await
+                .unwrap();
+            for idx in 0..=index {
+                let idx = u32::try_from(idx).unwrap();
+                supervisor
+                    .append_turn_event(&id, idx, TurnEventKind::Text, &json!({ "idx": idx }))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_pages_back_with_no_gap_and_no_overlap() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (a, b) = (agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        let mut sessions = Vec::new();
+        for member in [&a, &b] {
+            sessions.push(
+                supervisor
+                    .open_session(
+                        &member.id,
+                        &SessionId::new_v7(),
+                        SessionOrigin::Started,
+                        Route::Subscription,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Several turns start in the same millisecond: the order of the
+        // rows decides.
+        turns(&store, &a.id, &sessions[0], 5).await;
+        turns(&store, &b.id, &sessions[1], 2).await;
+        let all = supervisor.turns_of(&a.id).await.unwrap();
+
+        let mut pages = Vec::new();
+        let mut before: Option<TurnId> = None;
+        loop {
+            let page = store.transcript(&a.id, before.as_ref(), 2).await.unwrap();
+            let Some((first, _)) = page.first() else {
+                break;
+            };
+            before = Some(first.id.clone());
+            assert!(page.len() <= 2);
+            pages.insert(0, page);
+        }
+        assert_eq!(pages.len(), 3);
+        let read: Vec<(TurnRow, Vec<TurnEventRow>)> = pages.into_iter().flatten().collect();
+        let turns: Vec<TurnRow> = read.iter().map(|(turn, _)| turn.clone()).collect();
+        assert_eq!(turns, all, "newest last, no gap and no overlap");
+        for (turn, events) in &read {
+            assert_eq!(events, &supervisor.turn_events(&turn.id).await.unwrap());
+        }
+        assert_eq!(read[4].1.len(), 5);
+
+        assert!(store.transcript(&a.id, None, 0).await.unwrap().is_empty());
+        let newest = store.transcript(&a.id, None, 10).await.unwrap();
+        assert_eq!(newest.len(), 5);
+        let of_b = supervisor.turns_of(&b.id).await.unwrap();
+        for wrong in [TurnId::from("none"), of_b[1].id.clone()] {
+            assert!(matches!(
+                store.transcript(&a.id, Some(&wrong), 2).await,
+                Err(StoreError::NotFound(_))
+            ));
+        }
+    }
+
+    /// The query plan of a query with these parameters.
+    async fn plan_of(store: &Store, query: &str, binds: &[&str]) -> Vec<String> {
+        let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")));
+        for bind in binds {
+            plan = plan.bind(*bind);
+        }
+        plan.fetch_all(&store.reader)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| rows::get_text(row, "detail").unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_m3_reads_use_their_indexes() {
+        let (_dir, store, _writer) = open().await;
+        for (query, binds, indexes) in [
+            (
+                SESSION_OWNER,
+                &["v"][..],
+                &["sessions_by_vendor", "one_adopter"][..],
+            ),
+            (
+                LAST_DONE_SEQ,
+                &["m", "done"][..],
+                &["deliveries_by_recipient"][..],
+            ),
+            (
+                TRANSCRIPT_TURNS,
+                &["m", "1", "1", "10"][..],
+                &["turns_by_member"][..],
+            ),
+        ] {
+            let plan = plan_of(&store, query, binds).await;
+            let text = plan.join("\n");
+            for index in indexes {
+                assert!(
+                    plan.iter().any(|step| step.contains(index)),
+                    "{index}: {text}"
+                );
+            }
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{query}: {text}"
+            );
+        }
+    }
+
+    // `NotImplemented` is permanent. No M3 method of the store returns it.
+    #[tokio::test]
+    async fn no_m3_store_method_returns_not_implemented() {
+        use crate::model::{
+            AgentSettings, ApprovalId, ApprovalState, ContextRevs, NewApproval, PermissionId,
+        };
+
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let a = agent(&alpha, "a");
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone()])
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        let approval = ApprovalId::from("none");
+        let new = NewApproval {
+            member_id: a.id.clone(),
+            room_id: alpha.id.clone(),
+            turn_id: None,
+            permission_id: PermissionId::from("p"),
+            tool: "t".to_owned(),
+            input_json: "{}".to_owned(),
+            match_key: "{}".to_owned(),
+            note: None,
+        };
+        let ni = |error: Option<&StoreError>| matches!(error, Some(StoreError::NotImplemented));
+        let results = [
+            ni(supervisor.open_approval(&new).await.err().as_ref()),
+            ni(supervisor
+                .answer_approval(&approval, ApprovalState::Allowed, false, None)
+                .await
+                .err()
+                .as_ref()),
+            ni(supervisor.close_approvals(&a.id, None).await.err().as_ref()),
+            ni(supervisor.close_all_open_approvals().await.err().as_ref()),
+            ni(store.open_approvals().await.err().as_ref()),
+            ni(store.approval(&approval).await.err().as_ref()),
+            ni(store.approval_rules(&a.id).await.err().as_ref()),
+            ni(store.revoke_rule(&approval).await.err().as_ref()),
+            ni(store
+                .session_owner(&SessionId::from("s"))
+                .await
+                .err()
+                .as_ref()),
+            ni(store
+                .vendor_sessions(&ProviderId::from("fake"))
+                .await
+                .err()
+                .as_ref()),
+            ni(store.last_done_seq(&a.id).await.err().as_ref()),
+            ni(store.transcript(&a.id, None, 1).await.err().as_ref()),
+            ni(store.agent_defaults().await.err().as_ref()),
+            ni(store
+                .set_agent_defaults(&Default::default())
+                .await
+                .err()
+                .as_ref()),
+            ni(writer
+                .edit_member(&a.id, &AgentSettings::default())
+                .await
+                .err()
+                .as_ref()),
+            ni(writer
+                .reset_seen(&a.id, &ContextRevs::default())
+                .await
+                .err()
+                .as_ref()),
+            ni(writer.measure_compaction(&a.id, 1).await.err().as_ref()),
+        ];
+        assert_eq!(results, [false; 17]);
     }
 }
