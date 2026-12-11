@@ -20,8 +20,18 @@
 //! 6. `mcpServerStatus/list {threadId}`: only the bus started, and it is
 //!    connected (#9).
 //!
-//! M1 implements `capabilities`, `list_models`, `start`, `resume`, `prompt`
-//! and `shutdown`. The other methods return `DriverError::Unsupported`.
+//! M3 (`docs/design-m3.md`, sections 5.1 and 5.3) adds the presets Ask and
+//! Edit in worktree, the approval requests and their answers, `interrupt`,
+//! `compact`, `set_model`, `set_permission_preset`, `list_sessions` and
+//! `describe_session`. The driver keeps the preset, the model and the effort
+//! ([`TurnSettings`]) and sends them on each `turn/start`. `steer` stays
+//! `Unsupported` (decision 1).
+//!
+//! The driver never writes the configuration of Codex: it sends no write
+//! request of the configuration, and no answer carries a rule that Codex
+//! keeps (`acceptWithExecpolicyAmendment`, `acceptForSession`). The trust of
+//! the working directory goes in the thread `config` on each start and each
+//! resume, for each preset (decision 11).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -31,7 +41,8 @@ use serde_json::Value;
 
 use super::factory::LOGIN_COMMAND;
 use super::protocol::{
-    self, McpCheckFailure, McpStartupState, McpStatusPages, RouteProblem, RpcError, method,
+    self, ApprovalDecision, McpCheckFailure, McpStartupState, McpStatusPages, RouteProblem,
+    RpcError, TurnSettings, method,
 };
 use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL};
 use crate::drivers::{
@@ -77,6 +88,8 @@ pub struct CodexDriver {
     handle: MemberHandle,
     key: MemberKey,
     thread: Option<SessionId>,
+    /// The settings of the next `turn/start`. `None` before the first start.
+    settings: Option<TurnSettings>,
     options: CodexOptions,
     /// `true` from the start of a call to its end. When it is still `true` at
     /// the next call, the supervisor dropped the future of the earlier call.
@@ -98,6 +111,7 @@ impl CodexDriver {
             key: handle.key,
             handle,
             thread: None,
+            settings: None,
             options,
             in_call: false,
             broken: false,
@@ -192,6 +206,7 @@ impl CodexDriver {
             tracing::debug!(member = %self.member, "SessionReady waits in the queue");
         }
         self.thread = Some(session.clone());
+        self.settings = Some(TurnSettings::of(cfg));
         tracing::info!(
             member = %self.member,
             resumed = resume.is_some(),
@@ -204,23 +219,78 @@ impl CodexDriver {
         let Some(thread) = &self.thread else {
             return Err(DriverError::NoSession);
         };
-        let params = protocol::turn_start_params(thread, input);
+        let Some(settings) = &self.settings else {
+            return Err(DriverError::NoSession);
+        };
+        let params = protocol::turn_start_params_with(thread, input, settings);
         server
             .start_turn(self.key, &input.id, params, self.options.request_timeout)
             .await?
             .map_err(|error| DriverError::Protocol(format!("turn/start failed: {error}")))
     }
+
+    /// The model and the effort of the next turns (design-m3 5.1, 10.1).
+    /// `None` is the default of Codex: the `isDefault` model of `model/list`
+    /// and its `defaultReasoningEffort` (a thread keeps its last values,
+    /// #10).
+    async fn change_model(
+        &mut self,
+        server: &AppServer,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> DriverResult<()> {
+        if self.settings.is_none() {
+            return Err(DriverError::NoSession);
+        }
+        let (models, defaults) = model_pages(server, &self.options).await?;
+        let id = match model {
+            Some(model) => model.to_owned(),
+            None => models
+                .iter()
+                .find(|model| model.is_default)
+                .map(|model| model.id.clone())
+                .ok_or_else(|| DriverError::InvalidConfig("Codex lists no default model".into()))?,
+        };
+        let info = models.iter().find(|model| model.id == id).ok_or_else(|| {
+            DriverError::InvalidConfig(format!("the model {id} is not in the model list of Codex"))
+        })?;
+        let effort = match effort {
+            Some(effort) if !info.effort_levels.contains(&effort) => {
+                return Err(DriverError::InvalidConfig(format!(
+                    "the model {id} has no effort level {}",
+                    effort.as_str()
+                )));
+            }
+            Some(effort) => Some(protocol::effort_value(effort).to_owned()),
+            None => defaults
+                .into_iter()
+                .find(|(model, _)| *model == id)
+                .and_then(|(_, effort)| effort),
+        };
+        if let Some(settings) = &mut self.settings {
+            settings.model = Some(id);
+            settings.effort = effort;
+        }
+        Ok(())
+    }
 }
 
-/// What this code does in M1 and M2 (design 2.2). Issue #275 sets the
-/// tested values of PRD 6.1 (`docs/design-m3.md`, section 5.1). The factory
-/// gives the same value.
+/// The tested values of PRD 6.1 (`docs/drivers.md`, "Capabilities";
+/// `docs/design-m3.md`, section 5.1). `steer` stays `false` in M3 (decision
+/// 1). `compact_keep` is `false`: `thread/compact/start` has no keep text
+/// (#11). The factory gives the same value.
 pub(crate) fn codex_capabilities() -> Capabilities {
     Capabilities {
         resume: true,
-        reports_context_usage: true,
+        list_sessions: true,
+        steer: false,
+        compact: true,
+        compact_keep: false,
+        set_model_live: true,
         effort_levels: Effort::ALL.to_vec(),
-        ..Capabilities::default()
+        reports_context_usage: true,
+        permission_requests: true,
+        interrupt: true,
     }
 }
 
@@ -251,8 +321,14 @@ impl AgentDriver for CodexDriver {
         result
     }
 
-    async fn list_sessions(&mut self, _cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
-        Err(DriverError::Unsupported("list_sessions (M2)"))
+    /// `thread/list` of the working directory (design-m3 5.3; C9 of #271).
+    /// It holds the threads of the app too (source `vscode`): the supervisor
+    /// filters them.
+    async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+        let server = self.begin("list_sessions")?;
+        let result = list_threads(&server, cwd, &self.options).await;
+        self.in_call = false;
+        result
     }
 
     async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
@@ -266,32 +342,79 @@ impl AgentDriver for CodexDriver {
         Err(DriverError::Unsupported("steer (M3)"))
     }
 
+    /// Returns after the write, with no `.await`: the call cannot be dropped
+    /// in its middle (design-m3 5.1).
     async fn interrupt(&mut self) -> DriverResult<()> {
-        Err(DriverError::Unsupported("interrupt (M3)"))
+        let server = self.begin("interrupt")?;
+        let result = server.interrupt(self.key);
+        self.in_call = false;
+        result
     }
 
-    async fn compact(&mut self, _keep: Option<String>) -> DriverResult<()> {
-        Err(DriverError::Unsupported("compact (M3)"))
+    /// `thread/compact/start` (#11). Codex takes no keep text
+    /// (`Capabilities.compact_keep` is `false`).
+    async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
+        if keep.is_some() {
+            return Err(DriverError::Unsupported(
+                "a keep text of a Codex compaction",
+            ));
+        }
+        let server = self.begin("compact")?;
+        let result = server
+            .compact(
+                self.key,
+                self.options.request_timeout,
+                self.options.compact_timeout,
+            )
+            .await;
+        self.in_call = false;
+        result
     }
 
-    async fn answer_permission(&mut self, _id: PermissionId, _d: Decision) -> DriverResult<()> {
-        Err(DriverError::Unsupported("answer_permission (M3)"))
+    /// Allow is `accept`, Deny is `decline` (the reason goes with
+    /// `turn/steer`), Deny and stop is `cancel` (design-m3 5.3). Returns
+    /// after the write, with no `.await`.
+    async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
+        let server = self.begin("answer_permission")?;
+        let (decision, reason) = match &d {
+            Decision::Allow => (ApprovalDecision::Accept, None),
+            Decision::Deny { reason } => (ApprovalDecision::Decline, reason.as_deref()),
+            Decision::DenyAndStop => (ApprovalDecision::Cancel, None),
+        };
+        let result = server.answer(self.key, &id, decision, reason);
+        self.in_call = false;
+        result
     }
 
-    async fn set_model(
-        &mut self,
-        _model: Option<&str>,
-        _effort: Option<Effort>,
-    ) -> DriverResult<()> {
-        Err(DriverError::Unsupported("set_model (M3)"))
+    async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()> {
+        let server = self.begin("set_model")?;
+        let result = self.change_model(&server, model, effort).await;
+        self.in_call = false;
+        result
     }
 
-    async fn describe_session(&mut self, _id: &SessionId) -> DriverResult<SessionSummary> {
-        Err(DriverError::Unsupported("describe_session (M3)"))
+    /// `thread/read` with no turns (C9 of #271). An unknown thread is
+    /// `UnknownSession`.
+    async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary> {
+        let server = self.begin("describe_session")?;
+        let result = read_thread(&server, id, &self.options).await;
+        self.in_call = false;
+        result
     }
 
-    async fn set_permission_preset(&mut self, _preset: PermissionPreset) -> DriverResult<()> {
-        Err(DriverError::Unsupported("set_permission_preset (M3)"))
+    /// The preset of the next turns: `turn/start` carries it (design-m3
+    /// 5.3). No restart is necessary.
+    async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
+        let _server = self.begin("set_permission_preset")?;
+        let result = match &mut self.settings {
+            Some(settings) => {
+                settings.preset = preset;
+                Ok(())
+            }
+            None => Err(DriverError::NoSession),
+        };
+        self.in_call = false;
+        result
     }
 
     /// Ends the use of the thread. The driver sends no event after this call.
@@ -365,7 +488,19 @@ async fn check_route(server: &AppServer, options: &CodexOptions) -> DriverResult
 
 /// Each page of `model/list` (#10).
 async fn list_models(server: &AppServer, options: &CodexOptions) -> DriverResult<Vec<ModelInfo>> {
+    Ok(model_pages(server, options).await?.0)
+}
+
+/// The default effort of a model, by model ID (the Codex value).
+type DefaultEfforts = Vec<(String, Option<String>)>;
+
+/// Each page of `model/list`: the models and their default efforts.
+async fn model_pages(
+    server: &AppServer,
+    options: &CodexOptions,
+) -> DriverResult<(Vec<ModelInfo>, DefaultEfforts)> {
     let mut models = Vec::new();
+    let mut defaults = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let result = server
@@ -377,9 +512,10 @@ async fn list_models(server: &AppServer, options: &CodexOptions) -> DriverResult
             .await?
             .map_err(|error| DriverError::Protocol(format!("model/list failed: {error}")))?;
         models.extend(protocol::models_from_model_list(&result)?);
+        defaults.extend(protocol::default_efforts_from_model_list(&result)?);
         match protocol::model_list_next_cursor(&result)? {
             Some(next) => cursor = Some(next),
-            None => return Ok(models),
+            None => return Ok((models, defaults)),
         }
     }
     Err(DriverError::Protocol(format!(
@@ -525,6 +661,50 @@ async fn open_thread(
             Err(error) => return Err(open_error(method, error, resume)),
         }
     }
+}
+
+/// `thread/list` of one working directory (#8, C9 of #271).
+async fn list_threads(
+    server: &AppServer,
+    cwd: &Path,
+    options: &CodexOptions,
+) -> DriverResult<Vec<SessionSummary>> {
+    let result = server
+        .call(
+            method::THREAD_LIST,
+            protocol::thread_list_params(cwd)?,
+            options.request_timeout,
+        )
+        .await?
+        .map_err(|error| failed_with_code(method::THREAD_LIST, &error))?;
+    Ok(protocol::sessions_from_thread_list(&result)?)
+}
+
+/// The JSON-RPC code of an invalid request. `thread/read` gives it for a
+/// thread that Codex does not know.
+const INVALID_REQUEST: i64 = -32600;
+
+/// `thread/read` of one thread with no turns (C9 of #271).
+async fn read_thread(
+    server: &AppServer,
+    id: &SessionId,
+    options: &CodexOptions,
+) -> DriverResult<SessionSummary> {
+    let result = server
+        .call(
+            method::THREAD_READ,
+            protocol::thread_read_params(id),
+            options.request_timeout,
+        )
+        .await?
+        .map_err(|error| {
+            if error.code == INVALID_REQUEST {
+                DriverError::UnknownSession(id.to_string())
+            } else {
+                failed_with_code(method::THREAD_READ, &error)
+            }
+        })?;
+    Ok(protocol::session_from_thread_read(&result)?)
 }
 
 /// [`AppServer::unload_thread`] in the request limit (#205).

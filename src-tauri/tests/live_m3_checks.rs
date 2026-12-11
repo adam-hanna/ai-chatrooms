@@ -31,10 +31,22 @@
 //! | `c4` | C4 Claude: two requests at once, an interrupt while a request waits, a deny with `interrupt: true` | 3 |
 //! | `c7` | C7 Codex: two requests at once, `turn/interrupt` while a request waits, the decision `cancel` | 2 |
 //!
+//! `AICHATROOMS_LIVE_M3_GROUPS` selects the groups: a comma list of the
+//! names above, for example `c7` or `c1,c7`. With no variable, each group
+//! runs. An unknown name fails the test before a process starts. The groups
+//! run in the order of the table. Each check of a group that is not in the
+//! list gets the line "not run". The run command of group `c7` only:
+//!
+//! ```sh
+//! AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M3_GROUPS=c7 \
+//!   AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
+//!   pnpm --dir <worktree> test:rust --test live_m3_checks -- --nocapture --test-threads=1
+//! ```
+//!
 //! Safety rules:
 //!
-//! - A hard stop at 11 real turns (the sum of the plan), and at the plan of
-//!   each check. Each turn that the test starts counts before it starts. A
+//! - A hard stop at the sum of the plan of the chosen groups (11 real turns
+//!   for each group), and at the plan of each check. Each turn that the test starts counts before it starts. A
 //!   turn that a CLI starts by itself counts when its start is seen (Codex
 //!   `turn/started`) or at its `result` (Claude), and the run stops when the
 //!   count passes the cap. The test tries nothing again.
@@ -249,9 +261,48 @@ fn plan_of(check: &str) -> usize {
         .map_or(0, |(_, turns)| *turns)
 }
 
-/// The hard stop of the run: the sum of the plan.
+/// The hard stop of a run of each group: the sum of the plan.
 fn turn_cap() -> usize {
     PLAN.iter().map(|(_, turns)| turns).sum()
+}
+
+/// The variable that selects the groups of a run (a comma list).
+const GROUPS_VAR: &str = "AICHATROOMS_LIVE_M3_GROUPS";
+
+/// The groups of a run, in the order of `GROUPS`, from the value of
+/// `GROUPS_VAR`. No value, or a value with no name, is each group. An
+/// unknown name is an error.
+fn chosen_groups(value: Option<&str>) -> Result<Vec<&'static str>, String> {
+    let names: Vec<&str> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if let Some(unknown) = names
+        .iter()
+        .find(|name| !GROUPS.iter().any(|(group, _)| group == *name))
+    {
+        let known: Vec<&str> = GROUPS.iter().map(|(group, _)| *group).collect();
+        return Err(format!(
+            "{GROUPS_VAR} names the unknown group {unknown:?}; the groups are {known:?}"
+        ));
+    }
+    Ok(GROUPS
+        .iter()
+        .map(|(group, _)| *group)
+        .filter(|group| names.is_empty() || names.contains(group))
+        .collect())
+}
+
+/// The hard stop of a run of `groups`: the sum of the plan of their checks.
+fn cap_of(groups: &[&str]) -> usize {
+    GROUPS
+        .iter()
+        .filter(|(group, _)| groups.contains(group))
+        .flat_map(|(_, checks)| checks.iter())
+        .map(|check| plan_of(check))
+        .sum()
 }
 
 /// The variables that keep the git configuration of the user out of each
@@ -3766,6 +3817,19 @@ async fn run_group(ctx: &Ctx, group: &str, checks: &[&'static str]) {
 fn m3_checks_0_the_helpers_with_no_process() {
     // The plan: 11 turns, each check in one group.
     assert_eq!(turn_cap(), 11);
+    // The group filter: no value is each group; the order is that of
+    // `GROUPS`; an unknown name is an error.
+    let all: Vec<&str> = GROUPS.iter().map(|(group, _)| *group).collect();
+    assert_eq!(chosen_groups(None).unwrap(), all);
+    assert_eq!(chosen_groups(Some(" , ")).unwrap(), all);
+    assert_eq!(cap_of(&all), turn_cap());
+    assert_eq!(chosen_groups(Some("c7")).unwrap(), ["c7"]);
+    assert_eq!(cap_of(&["c7"]), 2);
+    assert_eq!(chosen_groups(Some("c7, c1")).unwrap(), ["c1", "c7"]);
+    assert_eq!(cap_of(&["c1", "c7"]), 4);
+    assert_eq!(cap_of(&["c3"]), 1);
+    assert!(chosen_groups(Some("c9")).unwrap_err().contains("\"c9\""));
+    assert!(chosen_groups(Some("c1,C7")).is_err());
     let mut seen: Vec<&str> = GROUPS
         .iter()
         .flat_map(|(_, checks)| checks.iter().copied())
@@ -4365,7 +4429,12 @@ async fn m3_checks_c1_to_c9() {
     if !live(TEST) {
         return;
     }
-    // The models first: with no model variable, no process starts.
+    // The groups and the models first: with an unknown group or no model
+    // variable, no process starts.
+    let groups = chosen_groups(std::env::var(GROUPS_VAR).ok().as_deref())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let cap = cap_of(&groups);
+    println!("LIVE {TEST}: the groups {groups:?}, at most {cap} real turns");
     let (claude_model, codex_model) = (model_of(CLAUDE), model_of(CODEX));
     let _one = one_at_a_time(TEST);
     result_heading(TEST);
@@ -4400,8 +4469,8 @@ async fn m3_checks_c1_to_c9() {
         &format!("{TEST_DIR} CLIs"),
         &format!(
             "versions {versions:?}; models: claude {claude_model}, codex {codex_model}; effort \
-             low; the subscription login, no route variable; the cap {} real turns",
-            turn_cap()
+             low; the subscription login, no route variable; the groups {groups:?}; the cap \
+             {cap} real turns"
         ),
     );
 
@@ -4411,7 +4480,7 @@ async fn m3_checks_c1_to_c9() {
         claude_model,
         codex_model,
         temp: temp_path,
-        meter: Meter::new(turn_cap()),
+        meter: Meter::new(cap),
         answered: Mutex::new(BTreeSet::new()),
         shared: Arc::clone(&shared),
         settings: SettingsFiles::snapshot(),
@@ -4421,6 +4490,15 @@ async fn m3_checks_c1_to_c9() {
 
     let mut stopped: Option<String> = None;
     for (group, checks) in GROUPS {
+        if !groups.contains(group) {
+            for &check in *checks {
+                ctx.answer(
+                    check,
+                    &format!("not run: the group {group} is not in {GROUPS_VAR}"),
+                );
+            }
+            continue;
+        }
         if let Some(reason) = &stopped {
             for &check in *checks {
                 ctx.answer(

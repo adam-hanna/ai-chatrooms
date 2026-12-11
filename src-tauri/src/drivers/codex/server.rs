@@ -79,14 +79,16 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::parser::{ThreadParser, rate_limit_reset, with_reset};
+use super::parser::{CompactionEnd, ThreadParser, rate_limit_reset, with_reset};
 use super::protocol::{
-    self, Incoming, MAX_LINE_BYTES, McpStartup, McpStartupState, PendingRequests, ProtocolError,
-    RpcError, method, opened_thread, redact_bus_url, thread_id_of,
+    self, ApprovalDecision, ApprovalKind, Incoming, MAX_LINE_BYTES, McpStartup, McpStartupState,
+    PendingRequests, ProtocolError, RpcError, method, opened_thread, redact_bus_url, thread_id_of,
 };
 use crate::bus_mcp::SERVER_NAME;
-use crate::drivers::{DriverError, DriverEvent, DriverResult, ErrorKind, StopReason};
-use crate::model::{InputId, SessionId, TurnId, UnixMillis};
+use crate::drivers::{
+    DriverError, DriverEvent, DriverResult, ErrorKind, PermissionRequest, StopReason,
+};
+use crate::model::{InputId, PermissionId, SessionId, TurnId, UnixMillis};
 use crate::process::{ChildControl, ChildSpec, ExitInfo, ManagedChild, ProcessSpawner};
 
 /// `clientInfo.name` of `initialize`. Codex writes it as the `originator` of
@@ -159,6 +161,18 @@ const MAX_EARLY_TURNS: usize = 4;
 /// answer to a server request.
 const MAX_WRITER_BACKLOG: usize = 1024 * 1024;
 
+/// The most approval requests that are open at the same time on one thread
+/// (M3). Codex sends one for each action that waits; more is an error of
+/// Codex, and such a request gets `decline`.
+const MAX_OPEN_APPROVALS: usize = 64;
+
+/// The most reasons of denies that wait for their send (M3).
+const MAX_PENDING_STEERS: usize = 16;
+
+/// The text of the `turn/steer` that gives the reason of a deny to the agent
+/// (design-m3 5.3).
+const DENY_REASON_PREFIX: &str = "The human denied the last request. Reason: ";
+
 /// The memory of one JSON value in place: the `Value` itself.
 pub const VALUE_COST: usize = std::mem::size_of::<Value>();
 /// The memory of an object with keys: its first `BTreeMap` node. The same
@@ -205,6 +219,13 @@ pub struct CodexOptions {
     pub queue_bytes: usize,
     /// The budget of the event queue of one member, in events.
     pub queue_events: usize,
+    /// The wait for `serverRequest/resolved` of each open approval request
+    /// after `turn/interrupt` (design-m3 5.3, the C7 fallback). Then each
+    /// request that is still open gets `cancel`.
+    pub interrupt_cancel_after: Duration,
+    /// The limit of `compact`: from the `thread/compact/start` result to the
+    /// end of the compaction turn.
+    pub compact_timeout: Duration,
 }
 
 impl Default for CodexOptions {
@@ -220,6 +241,8 @@ impl Default for CodexOptions {
             max_line_bytes: MAX_LINE_BYTES,
             queue_bytes: 8 * 1024 * 1024,
             queue_events: 4096,
+            interrupt_cancel_after: Duration::from_secs(5),
+            compact_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -1008,6 +1031,46 @@ struct Member {
     bus_startup: Option<McpStartup>,
     /// The names of the other servers that sent a start status.
     started_servers: Vec<String>,
+    /// The open approval requests of the thread, oldest first (M3). An
+    /// answered request is not here: a second answer writes nothing.
+    approvals: Vec<OpenApproval>,
+    /// The reasons of denies that the driver did not send yet (M3).
+    steers: Vec<PendingSteer>,
+    /// `interrupt` came while the turn of the driver had no `turn/started`.
+    /// The `turn/interrupt` goes out at its start (#10: Codex refuses it
+    /// before).
+    interrupt_at_start: bool,
+    /// The waiter of `AppServer::compact` (M3).
+    compaction_done: Option<oneshot::Sender<CompactionEnd>>,
+}
+
+/// An approval request of the server that waits for its answer (M3).
+struct OpenApproval {
+    /// The JSON-RPC `id` of the request, for the answer.
+    rpc_id: Value,
+    /// `PermissionRequest.id`: the thread and the `id`.
+    permission: PermissionId,
+    /// The turn of the request, as the supervisor knows it.
+    turn: TurnId,
+    /// The Codex turn of the request.
+    vendor_turn: String,
+    item: String,
+}
+
+/// The reason of a deny. It goes to the agent with `turn/steer` when Codex
+/// closed the request (`serverRequest/resolved`) or ended its item. An
+/// interrupt or the end of the turn drops it (a stop cancels each steered
+/// message that has not started).
+struct PendingSteer {
+    rpc_id: Value,
+    item: String,
+    vendor_turn: String,
+    text: String,
+}
+
+/// The text of a JSON-RPC `id` for a `PermissionId`.
+fn id_text(id: &Value) -> String {
+    id.as_str().map_or_else(|| id.to_string(), str::to_owned)
 }
 
 impl Member {
@@ -1024,6 +1087,10 @@ impl Member {
             overflow_turn: None,
             bus_startup: None,
             started_servers: Vec::new(),
+            approvals: Vec::new(),
+            steers: Vec::new(),
+            interrupt_at_start: false,
+            compaction_done: None,
         }
     }
 
@@ -1040,11 +1107,70 @@ impl Member {
         self.overflow_turn = None;
         self.bus_startup = None;
         self.started_servers.clear();
+        self.approvals.clear();
+        self.steers.clear();
+        self.interrupt_at_start = false;
+        self.compaction_done = None;
+    }
+
+    /// Closes the open approval requests of the turn `turn` (each one when
+    /// `None`) with no answer: `PermissionClosed` for each (design-m3 5.1).
+    fn close_approvals(&mut self, turn: Option<&TurnId>) {
+        let (closed, open): (Vec<OpenApproval>, Vec<OpenApproval>) =
+            std::mem::take(&mut self.approvals)
+                .into_iter()
+                .partition(|approval| turn.is_none_or(|turn| approval.turn == *turn));
+        self.approvals = open;
+        for approval in closed {
+            self.queue.push(DriverEvent::PermissionClosed {
+                id: approval.permission,
+            });
+        }
+    }
+
+    /// Codex closed the request `id` (`serverRequest/resolved`): a request
+    /// with no answer gets `PermissionClosed`. Returns the reason of a deny
+    /// of that request to send now.
+    fn request_resolved(&mut self, id: &Value) -> Option<PendingSteer> {
+        if let Some(index) = self
+            .approvals
+            .iter()
+            .position(|approval| approval.rpc_id == *id)
+        {
+            let approval = self.approvals.remove(index);
+            tracing::debug!("Codex closed an approval request with no answer");
+            self.queue.push(DriverEvent::PermissionClosed {
+                id: approval.permission,
+            });
+        }
+        let index = self.steers.iter().position(|steer| steer.rpc_id == *id)?;
+        Some(self.steers.remove(index))
+    }
+
+    /// The reason of a deny whose item ended (`item/completed`), when
+    /// `serverRequest/resolved` did not come first.
+    fn steer_of_item(&mut self, item: &str) -> Option<PendingSteer> {
+        let index = self.steers.iter().position(|steer| steer.item == item)?;
+        Some(self.steers.remove(index))
     }
 
     /// Delivers one event. Returns the Codex turn to interrupt when this
-    /// event starts an overflow episode.
+    /// event starts an overflow episode. The end of a turn, and the exit,
+    /// close the open approval requests of the turn first.
     fn deliver(&mut self, event: DriverEvent) -> Option<(SessionId, String)> {
+        match &event {
+            DriverEvent::TurnCompleted { turn_id, .. } => {
+                let turn = turn_id.clone();
+                self.close_approvals(Some(&turn));
+                self.steers.clear();
+                self.interrupt_at_start = false;
+            }
+            DriverEvent::Exited { .. } => {
+                self.close_approvals(None);
+                self.steers.clear();
+            }
+            _ => {}
+        }
         let event = match event {
             DriverEvent::TurnCompleted {
                 turn_id,
@@ -1537,6 +1663,12 @@ struct State {
     /// thread of the process. `route` gives it to each `RateLimited` error
     /// with no reset time, when it is still in the future.
     rate_reset: Option<UnixMillis>,
+    /// The `turn/steer` requests (the reason of a deny) to send after the
+    /// lock is free: thread, Codex turn, text (M3).
+    steers: Vec<(SessionId, String, String)>,
+    /// The approval requests that get `cancel` after the lock is free: the
+    /// requests of a driver that left (M3).
+    cancels: Vec<Value>,
 }
 
 impl State {
@@ -1562,6 +1694,8 @@ impl State {
             deferred_unsubscribes: Vec::new(),
             unsubscribes: Vec::new(),
             rate_reset: None,
+            steers: Vec::new(),
+            cancels: Vec::new(),
         }
     }
 
@@ -2051,6 +2185,10 @@ impl State {
             return Some(member);
         };
         self.threads.remove(&thread);
+        // A request that waits holds its turn in Codex: `cancel` ends it.
+        self.cancels
+            .extend(member.approvals.drain(..).map(|approval| approval.rpc_id));
+        member.steers.clear();
         let _ = member.parser.fail_active_turn();
         let interrupts = member.take_interrupts();
         self.interrupts.extend(interrupts);
@@ -2201,6 +2339,25 @@ impl State {
         if method == protocol::MCP_STARTUP_STATUS_UPDATED && member.note_server(params) {
             self.bus_status = true;
         }
+        // The close of a request of the server, and the end of the item of a
+        // deny: the reason of the deny goes to the agent now (M3).
+        let steer = if method == protocol::SERVER_REQUEST_RESOLVED {
+            protocol::resolved_request_id(params).and_then(|id| member.request_resolved(id))
+        } else if method == "item/completed" {
+            params
+                .get("item")
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|item| member.steer_of_item(item))
+        } else {
+            None
+        };
+        if let (Some(steer), Some(thread)) = (steer, member.thread.clone()) {
+            self.steers.push((thread, steer.vendor_turn, steer.text));
+        }
+        let Some(member) = self.members.get_mut(&key) else {
+            return;
+        };
         let vendor = turn_of(params);
         // The notifications of a turn that waits for the `turn/start` result.
         if let Some(vendor) = vendor
@@ -2244,12 +2401,114 @@ impl State {
         // Rule 3 of `ThreadParser`, after each notification and after
         // `fail_active_turn`.
         interrupts.extend(member.take_interrupts());
+        // An `interrupt` that came before the start of the turn (M3).
+        if member.interrupt_at_start
+            && let (Some(vendor), Some(thread)) =
+                (member.parser.active_vendor_turn(), member.thread.as_ref())
+        {
+            interrupts.push((thread.clone(), vendor.to_owned()));
+            member.interrupt_at_start = false;
+        }
+        // The end of the compaction of the driver (M3).
+        if let Some(end) = member.parser.take_compaction_end()
+            && let Some(done) = member.compaction_done.take()
+        {
+            let _ = done.send(end);
+        }
         // The thread has no turn and no stale turn now: a `prompt` that
         // waits for a stale turn wakes.
         if busy && !member.parser.is_busy() {
             self.guard_changed = true;
         }
         self.interrupts.extend(interrupts);
+    }
+
+    /// An approval request of the server (M3; design-m3 5.1, 5.3). The
+    /// request of the active turn of a driver goes to the supervisor as
+    /// `PermissionRequest`. Returns the answer that the driver gives at once:
+    ///
+    /// - `cancel` for a thread that no driver holds: the turn stops.
+    /// - `decline` for a request that the driver cannot show: a request of a
+    ///   turn that is not the active turn, a request that it cannot read, a
+    ///   file change with no known `changes`, an input over the limit, or
+    ///   too many open requests.
+    ///
+    /// `None`: the request waits for the answer of the human, or it is a
+    /// repeat of an open request.
+    fn approval_request(
+        &mut self,
+        id: &Value,
+        kind: ApprovalKind,
+        params: &Value,
+    ) -> Option<ApprovalDecision> {
+        let key = thread_id_of(params).and_then(|thread| self.threads.get(&thread).copied());
+        let Some(member) = key.and_then(|key| self.members.get_mut(&key)) else {
+            tracing::debug!("an approval request of a thread with no driver gets cancel");
+            return Some(ApprovalDecision::Cancel);
+        };
+        let thread = member.thread.clone()?;
+        let request = match protocol::approval_request(kind, params) {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::debug!(%error, "an approval request that the driver cannot read");
+                return Some(ApprovalDecision::Decline);
+            }
+        };
+        let (Some(turn), Some(vendor)) = (
+            member.parser.active_turn().cloned(),
+            member.parser.active_vendor_turn(),
+        ) else {
+            tracing::debug!("an approval request with no active turn gets decline");
+            return Some(ApprovalDecision::Decline);
+        };
+        if vendor != request.turn {
+            tracing::debug!("an approval request of a turn that is not active gets decline");
+            return Some(ApprovalDecision::Decline);
+        }
+        let permission = PermissionId(format!("{thread}/{}", id_text(id)));
+        if member
+            .approvals
+            .iter()
+            .any(|approval| approval.permission == permission)
+        {
+            return None;
+        }
+        if member.approvals.len() >= MAX_OPEN_APPROVALS {
+            tracing::debug!("too many open approval requests; this one gets decline");
+            return Some(ApprovalDecision::Decline);
+        }
+        let Some(input) =
+            protocol::approval_input(&request, member.parser.file_changes(&request.item))
+        else {
+            tracing::debug!("a file change request with no known changes gets decline");
+            return Some(ApprovalDecision::Decline);
+        };
+        if value_memory(&input.input) > MAX_TOOL_INPUT_BYTES {
+            tracing::debug!("an approval request over the input limit gets decline");
+            return Some(ApprovalDecision::Decline);
+        }
+        member.approvals.push(OpenApproval {
+            rpc_id: id.clone(),
+            permission: permission.clone(),
+            turn,
+            vendor_turn: request.turn,
+            item: request.item,
+        });
+        tracing::debug!(
+            tool = input.tool,
+            "a Codex approval request waits for its answer"
+        );
+        // A request is few by design: the queue always keeps it.
+        let _ = member.deliver(DriverEvent::PermissionRequest(Box::new(
+            PermissionRequest {
+                id: permission,
+                tool: input.tool.to_owned(),
+                input: input.input,
+                key: input.key,
+                note: input.note,
+            },
+        )));
+        None
     }
 
     /// A `turn/started` or `turn/completed` of an orphan turn.
@@ -2481,13 +2740,87 @@ impl Shared {
             Ok(Incoming::Notification { method, params }) => {
                 self.on_notification(&method, &params);
             }
-            Ok(Incoming::ServerRequest { id, method, .. }) => self.on_server_request(&id, &method),
+            Ok(Incoming::ServerRequest { id, method, params }) => {
+                self.on_server_request(&id, &method, &params);
+            }
             Err(error) => {
                 tracing::debug!(%error, "Codex sent a line that is not a message; it is skipped");
             }
         }
         self.send_interrupts();
         self.send_unsubscribes();
+        self.send_steers();
+        self.send_cancels();
+    }
+
+    /// Sends each `turn/steer` (the reason of a deny) that the state
+    /// collected. Its answer is not read: a failed steer only loses the
+    /// reason.
+    fn send_steers(self: &Arc<Self>) {
+        let steers = std::mem::take(&mut self.lock().steers);
+        for (thread, vendor, text) in steers {
+            let params = protocol::turn_steer_params(&thread, &vendor, &text);
+            self.send_detached(method::TURN_STEER, params, PendingKind::Call);
+        }
+    }
+
+    /// Answers `cancel` to each approval request that the state collected.
+    fn send_cancels(&self) {
+        let cancels = std::mem::take(&mut self.lock().cancels);
+        for id in cancels {
+            self.write(protocol::approval_answer(&id, ApprovalDecision::Cancel));
+        }
+    }
+
+    /// The C7 fallback (design-m3 5.3): `open` are the approval requests of
+    /// the turn that waited at `turn/interrupt`. Each one that got no
+    /// `serverRequest/resolved` after `interrupt_cancel_after` gets
+    /// `cancel` (the deny and stop of Codex) and `PermissionClosed`. When
+    /// Codex closes the requests itself, this finds none.
+    fn cancel_after_interrupt(self: &Arc<Self>, key: MemberKey, open: Vec<PermissionId>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let weak: Weak<Self> = Arc::downgrade(self);
+        let mut exited = self.exited.subscribe();
+        let after = self.options.interrupt_cancel_after;
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(after) => {}
+                _ = exited.wait_for(Option::is_some) => return,
+            }
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let ids: Vec<Value> = {
+                let mut state = shared.lock();
+                let Some(member) = state.members.get_mut(&key) else {
+                    return;
+                };
+                let (late, rest): (Vec<OpenApproval>, Vec<OpenApproval>) =
+                    std::mem::take(&mut member.approvals)
+                        .into_iter()
+                        .partition(|approval| open.contains(&approval.permission));
+                member.approvals = rest;
+                late.into_iter()
+                    .map(|approval| {
+                        member.queue.push(DriverEvent::PermissionClosed {
+                            id: approval.permission,
+                        });
+                        approval.rpc_id
+                    })
+                    .collect()
+            };
+            if !ids.is_empty() {
+                tracing::debug!(
+                    count = ids.len(),
+                    "no serverRequest/resolved after turn/interrupt; the driver answers cancel"
+                );
+            }
+            for id in ids {
+                shared.write(protocol::approval_answer(&id, ApprovalDecision::Cancel));
+            }
+        });
     }
 
     fn on_response(&self, id: u64, result: Result<Value, RpcError>) {
@@ -2641,9 +2974,7 @@ impl Shared {
         }
     }
 
-    fn on_server_request(&self, id: &Value, method: &str) {
-        // The M1 settings cause no request: the approval policy is `never`,
-        // and the bus entry approves the bus tools (#9, #12).
+    fn on_server_request(&self, id: &Value, method: &str, params: &Value) {
         // The answer repeats the ID: none for a long ID, and none while the
         // writer is behind (Codex does not read stdin), so that the answers
         // cannot fill the memory.
@@ -2656,9 +2987,18 @@ impl Shared {
             );
             return;
         }
+        // The two approval requests of the Ask and Edit in worktree presets
+        // (M3). The bus entry approves the bus tools (#9, C8 of #271).
+        if let Some(kind) = ApprovalKind::of(method) {
+            let answer = self.lock().approval_request(id, kind, params);
+            if let Some(decision) = answer {
+                self.write(protocol::approval_answer(id, decision));
+            }
+            return;
+        }
         tracing::debug!(
             method = short(method),
-            "Codex sent a request that M1 does not expect; it gets an error answer"
+            "Codex sent a request that the driver does not expect; it gets an error answer"
         );
         self.write(protocol::error_response(
             id,
@@ -2686,6 +3026,8 @@ impl Shared {
         state.interrupts.clear();
         state.late_turns.clear();
         state.late_codex.clear();
+        state.steers.clear();
+        state.cancels.clear();
         let mut members: Vec<(MemberKey, Member)> = state.members.drain().collect();
         state.threads.clear();
         drop(state);
@@ -2873,6 +3215,7 @@ impl AppServer {
         };
         member.queue.end(true);
         drop(state);
+        self.shared.send_cancels();
         self.shared.send_interrupts();
         self.shared.send_unsubscribes();
     }
@@ -3223,6 +3566,223 @@ impl AppServer {
         if tokio::time::timeout(limit, flushed).await.is_err() {
             tracing::debug!("the events of a Codex turn did not reach the supervisor in time");
         }
+    }
+
+    /// Stops the running turn of the driver `key` (design-m3 5.1, 5.3). It
+    /// returns after the write and waits for no answer: the result is the
+    /// `TurnCompleted` of the turn.
+    ///
+    /// - A started turn gets `turn/interrupt`. The reasons of denies that
+    ///   wait are dropped. When approval requests of the turn wait, the C7
+    ///   fallback runs ([`Shared::cancel_after_interrupt`]).
+    /// - A turn of the driver with no `turn/started` yet gets its
+    ///   `turn/interrupt` at its start (Codex refuses it before, #10).
+    /// - With no turn, nothing is sent: a repeat is harmless.
+    pub(crate) fn interrupt(&self, key: MemberKey) -> DriverResult<()> {
+        let open = {
+            let mut state = self.shared.lock();
+            if state.exit.is_some() {
+                return Err(state.exit_error());
+            }
+            let Some(member) = state.members.get_mut(&key) else {
+                return Err(DriverError::Protocol("the driver is shut down".into()));
+            };
+            member.steers.clear();
+            let Some(thread) = member.thread.clone() else {
+                return Ok(());
+            };
+            match member.parser.active_vendor_turn().map(str::to_owned) {
+                Some(vendor) => {
+                    let open: Vec<PermissionId> = member
+                        .approvals
+                        .iter()
+                        .filter(|approval| approval.vendor_turn == vendor)
+                        .map(|approval| approval.permission.clone())
+                        .collect();
+                    state.interrupts.push((thread, vendor));
+                    open
+                }
+                None => {
+                    if member.turn_requested
+                        || !member.early.is_empty()
+                        || member.parser.waiting_turn().is_some()
+                    {
+                        member.interrupt_at_start = true;
+                    }
+                    Vec::new()
+                }
+            }
+        };
+        self.shared.send_interrupts();
+        if !open.is_empty() {
+            self.shared.cancel_after_interrupt(key, open);
+        }
+        Ok(())
+    }
+
+    /// Answers the open approval request `id` of the driver `key` (design-m3
+    /// 5.1, 5.3). It returns after the write. A request that is not open (it
+    /// was answered or closed) gets nothing. A deny with `reason` sends the
+    /// reason to the agent with `turn/steer` when Codex closed the request.
+    pub(crate) fn answer(
+        &self,
+        key: MemberKey,
+        id: &PermissionId,
+        decision: ApprovalDecision,
+        reason: Option<&str>,
+    ) -> DriverResult<()> {
+        let rpc_id = {
+            let mut state = self.shared.lock();
+            if state.exit.is_some() {
+                return Ok(());
+            }
+            let Some(member) = state.members.get_mut(&key) else {
+                return Ok(());
+            };
+            let Some(index) = member
+                .approvals
+                .iter()
+                .position(|approval| approval.permission == *id)
+            else {
+                tracing::debug!("an answer to an approval request that is not open");
+                return Ok(());
+            };
+            let approval = member.approvals.remove(index);
+            if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty())
+                && member.steers.len() < MAX_PENDING_STEERS
+            {
+                member.steers.push(PendingSteer {
+                    rpc_id: approval.rpc_id.clone(),
+                    item: approval.item,
+                    vendor_turn: approval.vendor_turn,
+                    text: format!("{DENY_REASON_PREFIX}{reason}"),
+                });
+            }
+            approval.rpc_id
+        };
+        tracing::debug!(
+            decision = decision.as_str(),
+            "the driver answers a Codex approval request"
+        );
+        if self
+            .shared
+            .write(protocol::approval_answer(&rpc_id, decision))
+        {
+            Ok(())
+        } else {
+            Err(self.shared.lock().exit_error())
+        }
+    }
+
+    /// `thread/compact/start` on the thread of the driver `key`, then a wait
+    /// for the end of the compaction turn, at most `compact_limit` (design-m3
+    /// 5.3; #11). The `Compacted { cause: Requested }` event reaches the
+    /// supervisor before the return. No turn may run.
+    pub(crate) async fn compact(
+        &self,
+        key: MemberKey,
+        limit: Duration,
+        compact_limit: Duration,
+    ) -> DriverResult<()> {
+        let (thread, done) = {
+            let mut state = self.shared.lock();
+            if state.exit.is_some() {
+                return Err(state.exit_error());
+            }
+            let Some(member) = state.members.get(&key) else {
+                return Err(DriverError::Protocol("the driver is shut down".into()));
+            };
+            let Some(thread) = member.thread.clone().filter(|_| !member.opening) else {
+                return Err(DriverError::NoSession);
+            };
+            if member.has_turn() || member.parser.is_busy() || state.late_guard(&thread).is_some() {
+                return Err(DriverError::TurnRunning);
+            }
+            let Some(member) = state.members.get_mut(&key) else {
+                return Err(DriverError::Protocol("the driver is shut down".into()));
+            };
+            member.parser.expect_compaction();
+            let (sender, done) = oneshot::channel();
+            member.compaction_done = Some(sender);
+            (thread, done)
+        };
+        let sent = self
+            .shared
+            .request(
+                method::THREAD_COMPACT_START,
+                protocol::thread_compact_start_params(&thread),
+                PendingKind::Call,
+                limit,
+            )
+            .await;
+        let failure = match sent {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(DriverError::Protocol(format!(
+                "{} failed: {error}",
+                method::THREAD_COMPACT_START
+            ))),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = failure {
+            self.end_compaction(key, false);
+            return Err(error);
+        }
+        match tokio::time::timeout(compact_limit, done).await {
+            Ok(Ok(Ok(()))) => {
+                // `Compacted` is in the queue: it reaches the supervisor
+                // before the return, as `SessionReady` does.
+                let flushed = self
+                    .shared
+                    .lock()
+                    .members
+                    .get(&key)
+                    .and_then(|member| member.queue.flush());
+                if let Some(flushed) = flushed {
+                    self.wait_flush(flushed).await;
+                }
+                Ok(())
+            }
+            Ok(Ok(Err(text))) => Err(DriverError::Protocol(format!(
+                "the compaction failed: {}",
+                cut_text(redact_bus_url(&text), MAX_TEXT_BYTES)
+            ))),
+            Ok(Err(_)) => {
+                let state = self.shared.lock();
+                Err(if state.exit.is_some() {
+                    state.exit_error()
+                } else {
+                    DriverError::Protocol("the compaction ended with no result".into())
+                })
+            }
+            Err(_) => {
+                self.end_compaction(key, true);
+                Err(DriverError::Timeout(compact_limit))
+            }
+        }
+    }
+
+    /// A compaction that failed (`abandon: false`: no compaction turn comes)
+    /// or that did not end in its limit (`abandon: true`: its turn gets
+    /// `turn/interrupt`).
+    fn end_compaction(&self, key: MemberKey, abandon: bool) {
+        {
+            let mut state = self.shared.lock();
+            let Some(member) = state.members.get_mut(&key) else {
+                return;
+            };
+            member.compaction_done = None;
+            if abandon {
+                member.parser.abandon_compaction();
+            } else {
+                member.parser.cancel_compaction();
+            }
+            let interrupts = member.take_interrupts();
+            state.interrupts.extend(interrupts);
+        }
+        self.shared.send_interrupts();
+        self.shared
+            .guard_changes
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 
     /// Drops this handle. When it was the last handle, the process stops,
@@ -4159,15 +4719,15 @@ mod tests {
         );
         assert!(!shared.lock().members[&key].parser.has_turn());
         assert!(queue.lock().items.is_empty());
-        shared.on_server_request(&json!(1), "item/tool/requestUserInput");
+        shared.on_server_request(&json!(1), "item/tool/requestUserInput", &json!({}));
         assert!(matches!(lines.try_recv(), Ok(WriterMessage::Line(_))));
         shared
             .backlog
             .store(MAX_WRITER_BACKLOG + 1, Ordering::SeqCst);
-        shared.on_server_request(&json!(2), "item/tool/requestUserInput");
+        shared.on_server_request(&json!(2), "item/tool/requestUserInput", &json!({}));
         assert!(lines.try_recv().is_err());
         shared.backlog.store(0, Ordering::SeqCst);
-        shared.on_server_request(&json!("y".repeat(MAX_ID_BYTES)), "x");
+        shared.on_server_request(&json!("y".repeat(MAX_ID_BYTES)), "x", &json!({}));
         assert!(lines.try_recv().is_err());
     }
 
@@ -6063,5 +6623,485 @@ mod tests {
              before the turn/start result: 4 events were dropped and 0 text parts were joined"
         );
         assert_eq!(got.len(), 4);
+    }
+
+    // M3 (#275): approval requests, their answers and closes, interrupt,
+    // and the C7 fallback.
+
+    /// A member on `t` with a turn of `prompt` that runs: Codex turn `v1`.
+    fn running_turn(shared: &Arc<Shared>) -> (MemberKey, Arc<EventQueue>, TurnId) {
+        let (key, queue) = member_on_t(shared);
+        let (id, _input, mut answer) = waiting_turn(shared, key);
+        turn_result(shared, id, "v1");
+        turn_started(shared, "v1");
+        let turn = answer_turn(&mut answer);
+        take(&queue);
+        (key, queue, turn)
+    }
+
+    fn command_request(shared: &Arc<Shared>, id: Value, turn: &str, item: &str) {
+        line(
+            shared,
+            &json!({ "id": id, "method": protocol::COMMAND_APPROVAL, "params": {
+                "threadId": "t", "turnId": turn, "itemId": item, "kind": "command",
+                "command": "/bin/zsh -lc 'touch a.txt'", "cwd": "/w",
+                "reason": format!("why {item}"),
+                "availableDecisions": ["accept",
+                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["touch"] } },
+                    "cancel"] } }),
+        );
+    }
+
+    fn resolved(shared: &Arc<Shared>, id: Value) {
+        note(
+            shared,
+            protocol::SERVER_REQUEST_RESOLVED,
+            &json!({ "threadId": "t", "requestId": id }),
+        );
+    }
+
+    /// Each line of the writer, as JSON.
+    fn written(lines: &mut mpsc::UnboundedReceiver<WriterMessage>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(WriterMessage::Line(text)) = lines.try_recv() {
+            out.push(serde_json::from_str(&text).unwrap());
+        }
+        out
+    }
+
+    /// The decisions of the answer lines, by request `id`.
+    fn decisions(lines: &[Value]) -> Vec<(Value, String)> {
+        lines
+            .iter()
+            .filter_map(|line| {
+                let decision = line.get("result")?.get("decision")?.as_str()?;
+                Some((line["id"].clone(), decision.to_owned()))
+            })
+            .collect()
+    }
+
+    fn requests_of(events: &[DriverEvent]) -> Vec<PermissionRequest> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::PermissionRequest(request) => Some((**request).clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn closed_of(events: &[DriverEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::PermissionClosed { id } => Some(id.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Two requests open at once on one thread: each gives one event with
+    /// the `key` with no `reason` and the note of a command, a repeat gives
+    /// none, and each answer writes one decision. A second answer writes
+    /// nothing. No answer is `acceptWithExecpolicyAmendment`.
+    #[test]
+    fn two_open_requests_give_two_events_and_each_answer_writes_once() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue, turn) = running_turn(&shared);
+        written(&mut lines);
+        command_request(&shared, json!(0), "v1", "i0");
+        command_request(&shared, json!(1), "v1", "i1");
+        command_request(&shared, json!(1), "v1", "i1");
+        let requests = requests_of(&take(&queue));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].id.as_str(), "t/0");
+        assert_eq!(requests[1].id.as_str(), "t/1");
+        assert_eq!(requests[0].tool, "commandExecution");
+        assert_eq!(
+            requests[0].input,
+            json!({ "command": "/bin/zsh -lc 'touch a.txt'", "cwd": "/w", "reason": "why i0" })
+        );
+        assert_eq!(
+            requests[0].key,
+            r#"{"command":"/bin/zsh -lc 'touch a.txt'","cwd":"/w","tool":"commandExecution"}"#
+        );
+        assert_eq!(
+            requests[0].key, requests[1].key,
+            "the reason is not in the key"
+        );
+        assert_eq!(requests[0].note.as_deref(), Some(protocol::COMMAND_NOTE));
+        assert!(
+            written(&mut lines).is_empty(),
+            "a request waits for the human"
+        );
+        assert_eq!(shared.lock().members[&key].approvals[0].turn, turn);
+
+        server
+            .answer(key, &requests[1].id, ApprovalDecision::Accept, None)
+            .unwrap();
+        server
+            .answer(key, &requests[0].id, ApprovalDecision::Decline, None)
+            .unwrap();
+        // A repeat and an unknown ID write nothing.
+        server
+            .answer(key, &requests[0].id, ApprovalDecision::Accept, None)
+            .unwrap();
+        server
+            .answer(
+                key,
+                &PermissionId::from("t/9"),
+                ApprovalDecision::Accept,
+                None,
+            )
+            .unwrap();
+        let out = written(&mut lines);
+        assert_eq!(
+            decisions(&out),
+            [
+                (json!(1), "accept".to_owned()),
+                (json!(0), "decline".to_owned())
+            ]
+        );
+        for line in &out {
+            let text = line.to_string();
+            assert!(!text.contains("acceptWithExecpolicyAmendment"), "{text}");
+            assert!(!text.contains("acceptForSession"), "{text}");
+        }
+        // The close of an answered request gives no `PermissionClosed`.
+        resolved(&shared, json!(0));
+        resolved(&shared, json!(1));
+        assert!(closed_of(&take(&queue)).is_empty());
+        // No turn/steer for a deny with no reason.
+        assert!(written(&mut lines).is_empty());
+    }
+
+    /// A close with no answer: `serverRequest/resolved`, the end of the turn
+    /// (before its `TurnCompleted`), and the exit. No silence warning (no
+    /// `Error`) while a request waits.
+    #[test]
+    fn a_request_closes_at_resolved_at_the_turn_end_and_at_the_exit() {
+        let (shared, mut lines) = shared();
+        let (key, queue, _turn) = running_turn(&shared);
+        command_request(&shared, json!(0), "v1", "i0");
+        command_request(&shared, json!(1), "v1", "i1");
+        command_request(&shared, json!(2), "v1", "i2");
+        resolved(&shared, json!(0));
+        turn_completed(&shared, "v1", "completed");
+        let events = take(&queue);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::Error { .. }))
+        );
+        let shapes: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::PermissionClosed { id } => Some(format!("closed {id}")),
+                DriverEvent::TurnCompleted { .. } => Some("end".to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shapes, ["closed t/0", "closed t/1", "closed t/2", "end"]);
+        assert!(shared.lock().members[&key].approvals.is_empty());
+        assert!(decisions(&written(&mut lines)).is_empty());
+
+        // The exit closes each open request before `Exited`.
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        turn_result(&shared, id, "v2");
+        turn_started(&shared, "v2");
+        command_request(&shared, json!(3), "v2", "i3");
+        take(&queue);
+        shared.finish(ExitInfo {
+            code: Some(1),
+            signal: None,
+        });
+        let events = take(&queue);
+        assert_eq!(closed_of(&events), ["t/3"]);
+        assert!(matches!(events.last(), Some(DriverEvent::Exited { .. })));
+    }
+
+    /// A request that the driver cannot show gets an answer at once: a
+    /// request of a turn that is not active, or of a thread with no driver
+    /// (`cancel`), a file change with no known changes, an unreadable one.
+    #[test]
+    fn a_request_that_the_driver_cannot_show_gets_an_answer_at_once() {
+        let (shared, mut lines) = shared();
+        let (_key, queue, _turn) = running_turn(&shared);
+        written(&mut lines);
+        command_request(&shared, json!(0), "v-other", "i0");
+        line(
+            &shared,
+            &json!({ "id": 1, "method": protocol::FILE_CHANGE_APPROVAL, "params": {
+                "threadId": "t", "turnId": "v1", "itemId": "unknown-item",
+                "reason": null, "grantRoot": null } }),
+        );
+        line(
+            &shared,
+            &json!({ "id": 2, "method": protocol::COMMAND_APPROVAL, "params": {
+                "threadId": "t", "turnId": "v1", "itemId": "i2" } }),
+        );
+        line(
+            &shared,
+            &json!({ "id": 3, "method": protocol::COMMAND_APPROVAL, "params": {
+                "threadId": "gone", "turnId": "v1", "itemId": "i3",
+                "command": "ls", "cwd": "/w" } }),
+        );
+        assert!(requests_of(&take(&queue)).is_empty());
+        assert_eq!(
+            decisions(&written(&mut lines)),
+            [
+                (json!(0), "decline".to_owned()),
+                (json!(1), "decline".to_owned()),
+                (json!(2), "decline".to_owned()),
+                (json!(3), "cancel".to_owned()),
+            ]
+        );
+    }
+
+    /// The file change request takes `changes` of its started item (C1 of
+    /// #271: `reason` and `grantRoot` are `null`).
+    #[test]
+    fn a_file_change_request_shows_the_changes_of_its_started_item() {
+        let (shared, mut lines) = shared();
+        let (_key, queue, _turn) = running_turn(&shared);
+        let changes = json!([{ "path": "/w/a.txt", "kind": { "type": "add" }, "diff": "hi\n" }]);
+        note(
+            &shared,
+            "item/started",
+            &json!({ "threadId": "t", "turnId": "v1", "item": { "type": "fileChange",
+                "id": "f1", "changes": changes, "status": "inProgress" } }),
+        );
+        written(&mut lines);
+        line(
+            &shared,
+            &json!({ "id": 0, "method": protocol::FILE_CHANGE_APPROVAL, "params": {
+                "threadId": "t", "turnId": "v1", "itemId": "f1",
+                "reason": null, "grantRoot": null } }),
+        );
+        let requests = requests_of(&take(&queue));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].tool, "fileChange");
+        assert_eq!(requests[0].input, json!({ "changes": changes }));
+        assert_eq!(
+            requests[0].key,
+            protocol::canonical_json(&json!({ "tool": "fileChange", "changes": changes }))
+        );
+        assert_eq!(requests[0].note, None);
+        assert!(written(&mut lines).is_empty());
+    }
+
+    /// A deny with a reason: `decline`, then `turn/steer` with
+    /// `expectedTurnId` when Codex closed the request. An interrupt drops a
+    /// reason that did not go out yet.
+    #[test]
+    fn a_deny_reason_goes_with_turn_steer_and_an_interrupt_drops_it() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue, _turn) = running_turn(&shared);
+        command_request(&shared, json!(0), "v1", "i0");
+        command_request(&shared, json!(1), "v1", "i1");
+        let requests = requests_of(&take(&queue));
+        written(&mut lines);
+        server
+            .answer(
+                key,
+                &requests[0].id,
+                ApprovalDecision::Decline,
+                Some("not now"),
+            )
+            .unwrap();
+        let out = written(&mut lines);
+        assert_eq!(decisions(&out), [(json!(0), "decline".to_owned())]);
+        assert_eq!(out.len(), 1, "the steer waits for the close");
+        resolved(&shared, json!(0));
+        let out = written(&mut lines);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["method"], method::TURN_STEER);
+        assert_eq!(out[0]["params"]["expectedTurnId"], "v1");
+        assert_eq!(
+            out[0]["params"]["input"][0]["text"],
+            "The human denied the last request. Reason: not now"
+        );
+        // A second deny with a reason, then an interrupt before the close:
+        // no steer goes out.
+        server
+            .answer(
+                key,
+                &requests[1].id,
+                ApprovalDecision::Decline,
+                Some("stop"),
+            )
+            .unwrap();
+        server.interrupt(key).unwrap();
+        resolved(&shared, json!(1));
+        note(
+            &shared,
+            "item/completed",
+            &json!({ "threadId": "t", "turnId": "v1", "item": { "type": "commandExecution",
+                "id": "i1", "status": "declined" } }),
+        );
+        let methods: Vec<Value> = written(&mut lines)
+            .into_iter()
+            .filter_map(|line| line.get("method").cloned())
+            .collect();
+        assert_eq!(methods, [json!(method::TURN_INTERRUPT)]);
+    }
+
+    /// `turn/interrupt` goes out only after `turn/started`: an interrupt of a
+    /// turn that did not start goes out at its start, and with no turn
+    /// nothing goes out (a repeat is harmless).
+    #[test]
+    fn an_interrupt_goes_out_after_turn_started_only() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, _queue) = member_on_t(&shared);
+        server.interrupt(key).unwrap();
+        assert!(written(&mut lines).is_empty());
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        server.interrupt(key).unwrap();
+        turn_result(&shared, id, "v1");
+        assert!(interrupted(&mut lines).is_empty());
+        turn_started(&shared, "v1");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        turn_completed(&shared, "v1", "interrupted");
+        server.interrupt(key).unwrap();
+        assert!(written(&mut lines).is_empty());
+    }
+
+    /// The C7 fallback (design-m3 5.3): a request that gets no
+    /// `serverRequest/resolved` after `turn/interrupt` gets `cancel` and
+    /// `PermissionClosed`. A request that Codex closed gets nothing.
+    #[tokio::test(start_paused = true)]
+    async fn after_an_interrupt_each_request_that_stays_open_gets_cancel() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue, _turn) = running_turn(&shared);
+        command_request(&shared, json!(0), "v1", "i0");
+        command_request(&shared, json!(1), "v1", "i1");
+        take(&queue);
+        written(&mut lines);
+        server.interrupt(key).unwrap();
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        // Codex closes one request at the interrupt, not the other.
+        resolved(&shared, json!(0));
+        assert_eq!(closed_of(&take(&queue)), ["t/0"]);
+        tokio::time::sleep(shared.options.interrupt_cancel_after / 2).await;
+        assert!(decisions(&written(&mut lines)).is_empty());
+        tokio::time::sleep(shared.options.interrupt_cancel_after).await;
+        while shared.tasks.live() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            decisions(&written(&mut lines)),
+            [(json!(1), "cancel".to_owned())]
+        );
+        assert_eq!(closed_of(&take(&queue)), ["t/1"]);
+        assert!(shared.lock().members[&key].approvals.is_empty());
+        turn_completed(&shared, "v1", "interrupted");
+        // When Codex closes each request, the fallback answers nothing.
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        turn_result(&shared, id, "v2");
+        turn_started(&shared, "v2");
+        command_request(&shared, json!(2), "v2", "i2");
+        server.interrupt(key).unwrap();
+        resolved(&shared, json!(2));
+        turn_completed(&shared, "v2", "interrupted");
+        tokio::time::sleep(shared.options.interrupt_cancel_after * 2).await;
+        let out = written(&mut lines);
+        assert!(decisions(&out).is_empty(), "{out:?}");
+    }
+
+    /// A driver that leaves answers `cancel` to each request that waits.
+    #[test]
+    fn a_driver_that_leaves_cancels_its_open_requests() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, _queue, _turn) = running_turn(&shared);
+        command_request(&shared, json!(0), "v1", "i0");
+        written(&mut lines);
+        server.remove_member(key);
+        let out = written(&mut lines);
+        assert_eq!(decisions(&out), [(json!(0), "cancel".to_owned())]);
+        assert!(
+            out.iter()
+                .any(|line| line["method"] == method::TURN_INTERRUPT)
+        );
+    }
+
+    /// `compact`: `thread/compact/start`, then the compaction turn gives
+    /// `Compacted { Requested }` before the return and no turn events. A
+    /// turn that runs gives `TurnRunning`.
+    #[tokio::test]
+    async fn compact_waits_for_the_end_of_the_compaction_turn() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        let compact = server.compact(key, Duration::from_secs(5), Duration::from_secs(5));
+        tokio::pin!(compact);
+        let request = tokio::select! {
+            result = &mut compact => panic!("compact ended early: {result:?}"),
+            Some(WriterMessage::Line(text)) = lines.recv() => {
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+        assert_eq!(request["method"], method::THREAD_COMPACT_START);
+        assert_eq!(request["params"], json!({ "threadId": "t" }));
+        // A prompt now gets `TurnRunning`.
+        assert!(shared.lock().members[&key].has_turn());
+        line(&shared, &json!({ "id": request["id"], "result": {} }));
+        turn_started(&shared, "c1");
+        note(
+            &shared,
+            "item/started",
+            &json!({ "threadId": "t", "turnId": "c1", "item": { "type": "contextCompaction", "id": "x" } }),
+        );
+        note(
+            &shared,
+            "item/completed",
+            &json!({ "threadId": "t", "turnId": "c1", "item": { "type": "contextCompaction", "id": "x" } }),
+        );
+        turn_completed(&shared, "c1", "completed");
+        // `take` stands in for the forwarder; the flush mark answers when
+        // the forwarder passes it.
+        let forwarder = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move {
+                let mut events = Vec::new();
+                for _ in 0..200 {
+                    {
+                        let mut state = queue.lock();
+                        while let Some((item, _)) = state.items.pop_front() {
+                            match item {
+                                Forward::Event(event) => events.push(event),
+                                Forward::Flush(done) => {
+                                    let _ = done.send(());
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                events
+            })
+        };
+        assert!(compact.await.is_ok());
+        let events = forwarder.await.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [DriverEvent::Compacted {
+                cause: crate::drivers::CompactionCause::Requested,
+                ..
+            }]
+        ));
+        assert!(!shared.lock().members[&key].has_turn());
+        // A turn that runs refuses a compaction.
+        let (_id, _input, _answer) = waiting_turn(&shared, key);
+        assert!(matches!(
+            server
+                .compact(key, Duration::from_secs(1), Duration::from_secs(1))
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
     }
 }

@@ -13,12 +13,13 @@ use ai_chatrooms::cli_env::AgentEnv;
 use ai_chatrooms::drivers::codex::factory::{CodexFactory, CodexOptions, new_factory_with};
 use ai_chatrooms::drivers::codex::server::{CUT_MARK, MAX_TOOL_INPUT_BYTES, value_memory};
 use ai_chatrooms::drivers::{
-    AgentDriver, BusUrl, CredentialState, DriverContext, DriverError, DriverEvent, DriverFactory,
-    ErrorKind, LaunchConfig, StartCheck, StopReason, TurnInput,
+    AgentDriver, BusUrl, CredentialState, Decision, DriverContext, DriverError, DriverEvent,
+    DriverFactory, ErrorKind, LaunchConfig, PermissionRequest, StartCheck, StopReason, TurnInput,
 };
 use ai_chatrooms::logging::{self, LogCapture};
 use ai_chatrooms::model::{
-    Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId, TurnId,
+    CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId,
+    TurnId,
 };
 use ai_chatrooms::process::{ProcessManager, ProcessSpawner, platform};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
@@ -534,7 +535,7 @@ async fn start_fails_closed_for_each_failed_check() {
 }
 
 #[tokio::test]
-async fn a_model_or_an_effort_that_is_not_in_the_list_and_another_preset_are_refused() {
+async fn a_model_or_an_effort_that_is_not_in_the_list_is_refused() {
     let harness = Harness::new(&[]).await;
     let (mut driver, mut events) = harness.driver().await;
     let mut cfg = harness.config();
@@ -557,15 +558,6 @@ async fn a_model_or_an_effort_that_is_not_in_the_list_and_another_preset_are_ref
         Err(DriverError::InvalidConfig(_))
     ));
     assert!(harness.requests("thread/start").is_empty());
-    // Another preset sends no request at all (M1 maps Full auto only).
-    let reads = harness.requests("account/read").len();
-    let mut cfg = harness.config();
-    cfg.permission_preset = PermissionPreset::EditWorktree;
-    assert!(matches!(
-        driver.start(&cfg).await,
-        Err(DriverError::Unsupported(_))
-    ));
-    assert_eq!(harness.requests("account/read").len(), reads);
     assert!(events.try_recv().is_err());
     // The model list of the driver: two pages, no hidden model.
     let models = driver.list_models().await.unwrap();
@@ -2623,5 +2615,309 @@ async fn a_restart_leaves_the_running_turn_of_the_other_member_alone() {
     for driver in [&mut driver, &mut keeper] {
         driver.shutdown().await.unwrap();
     }
+    harness.assert_clean().await;
+}
+
+// M3 (#275): presets, approvals, interrupt, compact, model, sessions.
+
+/// The settings of each start, resume and turn (design-m3 5.3, decisions 4
+/// and 11): the preset maps to its policy and sandbox, the working directory
+/// is trusted on each preset, Edit in worktree has no writable root, and the
+/// driver never writes the configuration of Codex.
+#[tokio::test]
+async fn each_preset_goes_on_each_start_resume_and_turn() {
+    let harness = Harness::new(&[]).await;
+    for (preset, policy, sandbox, kind) in [
+        (PermissionPreset::Ask, "on-request", "read-only", "readOnly"),
+        (
+            PermissionPreset::EditWorktree,
+            "on-request",
+            "workspace-write",
+            "workspaceWrite",
+        ),
+        (
+            PermissionPreset::FullAuto,
+            "never",
+            "danger-full-access",
+            "dangerFullAccess",
+        ),
+    ] {
+        let mut cfg = harness.config();
+        cfg.permission_preset = preset;
+        let (mut driver, mut events) = harness.driver().await;
+        let session = driver.start(&cfg).await.unwrap();
+        turn(&mut driver, &mut events, "hello").await;
+        driver.shutdown().await.unwrap();
+        let (mut driver, mut events) = harness.driver().await;
+        driver.resume(&cfg, &session).await.unwrap();
+        turn(&mut driver, &mut events, "hello").await;
+        driver.shutdown().await.unwrap();
+        let opened: Vec<Value> = harness
+            .stdin()
+            .into_iter()
+            .filter(|line| {
+                (line["method"] == "thread/start" || line["method"] == "thread/resume")
+                    && line["params"]["approvalPolicy"] == policy
+                    && line["params"]["sandbox"] == sandbox
+            })
+            .collect();
+        assert_eq!(opened.len(), 2, "{preset:?}");
+        for line in &opened {
+            let params = &line["params"];
+            assert_eq!(params["sandbox"], sandbox);
+            let cwd = cfg.cwd.to_str().unwrap();
+            assert_eq!(params["config"]["projects"][cwd]["trust_level"], "trusted");
+            assert_eq!(params["config"]["features.apps"], false);
+        }
+        let turns: Vec<Value> = harness
+            .requests("turn/start")
+            .into_iter()
+            .filter(|line| line["params"]["sandboxPolicy"]["type"] == kind)
+            .collect();
+        assert_eq!(turns.len(), 2, "{preset:?}");
+        for line in &turns {
+            assert_eq!(line["params"]["approvalPolicy"], policy);
+        }
+    }
+    let all = harness.stdin();
+    for line in &all {
+        let text = line.to_string();
+        assert!(!text.contains("config/value/write"), "{text}");
+        assert!(!text.contains("config/batchWrite"), "{text}");
+        assert!(!text.contains("acceptWithExecpolicyAmendment"), "{text}");
+        if let Some(roots) = line["params"]["sandboxPolicy"]["writableRoots"].as_array() {
+            assert!(roots.is_empty(), "{text}");
+        }
+    }
+    harness.assert_clean().await;
+}
+
+/// The request of the turn `text`: its events up to `PermissionRequest`.
+async fn request_of(
+    driver: &mut Box<dyn AgentDriver>,
+    events: &mut mpsc::Receiver<DriverEvent>,
+    text: &str,
+) -> (TurnId, PermissionRequest) {
+    let turn = driver.prompt(input(text)).await.unwrap();
+    let got = until(events, |event| {
+        matches!(event, DriverEvent::PermissionRequest(_))
+    })
+    .await;
+    let Some(DriverEvent::PermissionRequest(request)) = got.last() else {
+        panic!("{got:?}");
+    };
+    (turn, (**request).clone())
+}
+
+fn decisions(harness: &Harness) -> Vec<String> {
+    harness
+        .stdin()
+        .iter()
+        .filter_map(|line| line["result"]["decision"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Allow is `accept`, Deny is `decline` and the reason goes with
+/// `turn/steer`, Deny and stop is `cancel` and the turn ends interrupted
+/// (design-m3 5.3; C1 and C7 of #271).
+#[tokio::test]
+async fn each_decision_gives_its_answer_and_its_turn_end() {
+    let harness = Harness::new(&[]).await;
+    let mut cfg = harness.config();
+    cfg.permission_preset = PermissionPreset::Ask;
+    let (mut driver, mut events) = harness.driver().await;
+    driver.start(&cfg).await.unwrap();
+    events.try_recv().unwrap();
+
+    let (_, request) = request_of(&mut driver, &mut events, "approve").await;
+    assert_eq!(request.tool, "commandExecution");
+    assert_eq!(request.input["reason"], "May I touch a.txt?");
+    assert!(!request.key.contains("May I"), "{}", request.key);
+    assert!(request.note.is_some());
+    driver
+        .answer_permission(request.id.clone(), Decision::Allow)
+        .await
+        .unwrap();
+    // A repeat answer writes nothing.
+    driver
+        .answer_permission(request.id.clone(), Decision::Allow)
+        .await
+        .unwrap();
+    let got = until(&mut events, is_completed).await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    assert_eq!(text_of(&got), "accept");
+    assert_eq!(decisions(&harness), ["accept"]);
+
+    let (_, request) = request_of(&mut driver, &mut events, "filechange").await;
+    assert_eq!(request.tool, "fileChange");
+    assert_eq!(request.input["changes"][0]["path"], "/fake/work/a.txt");
+    assert_eq!(request.note, None);
+    driver
+        .answer_permission(
+            request.id.clone(),
+            Decision::Deny {
+                reason: Some("not this file".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let got = until(&mut events, is_completed).await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    assert_eq!(decisions(&harness), ["accept", "decline"]);
+    let deadline = Instant::now() + LIMIT;
+    while harness.requests("turn/steer").is_empty() {
+        assert!(Instant::now() < deadline, "no turn/steer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let steer = &harness.requests("turn/steer")[0]["params"];
+    assert_eq!(
+        steer["input"][0]["text"],
+        "The human denied the last request. Reason: not this file"
+    );
+    assert!(steer["expectedTurnId"].is_string());
+
+    let (_, request) = request_of(&mut driver, &mut events, "approve").await;
+    driver
+        .answer_permission(request.id.clone(), Decision::DenyAndStop)
+        .await
+        .unwrap();
+    let got = until(&mut events, is_completed).await;
+    assert_eq!(completed_of(&got).1, StopReason::Interrupted);
+    assert_eq!(decisions(&harness), ["accept", "decline", "cancel"]);
+    assert!(
+        !got.iter()
+            .any(|event| matches!(event, DriverEvent::PermissionClosed { .. }))
+    );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// C7 of #271: `turn/interrupt` while a request waits ends nothing; after
+/// the fallback time the driver answers `cancel`, the request closes and
+/// the turn ends interrupted.
+#[tokio::test]
+async fn an_interrupt_while_a_request_waits_cancels_it_after_the_fallback_time() {
+    let mut options = options();
+    options.interrupt_cancel_after = Duration::from_millis(300);
+    let harness = Harness::with_options(&[], options).await;
+    let mut cfg = harness.config();
+    cfg.permission_preset = PermissionPreset::EditWorktree;
+    let (mut driver, mut events) = harness.driver().await;
+    driver.start(&cfg).await.unwrap();
+    events.try_recv().unwrap();
+    let (_, request) = request_of(&mut driver, &mut events, "approve").await;
+    driver.interrupt().await.unwrap();
+    harness.wait_interrupted(1).await;
+    let got = until(&mut events, is_completed).await;
+    let closed: Vec<&DriverEvent> = got
+        .iter()
+        .filter(|event| matches!(event, DriverEvent::PermissionClosed { .. }))
+        .collect();
+    assert_eq!(closed, [&DriverEvent::PermissionClosed { id: request.id }]);
+    assert_eq!(completed_of(&got).1, StopReason::Interrupted);
+    assert_eq!(decisions(&harness), ["cancel"]);
+    // With no turn, an interrupt sends nothing.
+    driver.interrupt().await.unwrap();
+    assert_eq!(harness.requests("turn/interrupt").len(), 1);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// `compact` (#11): `thread/compact/start`, `Compacted { Requested }` and no
+/// turn events. A keep text is `Unsupported`.
+#[tokio::test]
+async fn compact_gives_compacted_and_no_turn_events() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, session) = started(&harness).await;
+    assert!(matches!(
+        driver.compact(Some("keep this".into())).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    driver.compact(None).await.unwrap();
+    let DriverEvent::Compacted { cause, .. } = events.try_recv().unwrap() else {
+        panic!("no Compacted");
+    };
+    assert_eq!(cause, CompactionCause::Requested);
+    let request = &harness.requests("thread/compact/start")[0];
+    assert_eq!(request["params"], json!({ "threadId": session.as_str() }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(events.try_recv().is_err(), "no turn events");
+    // A turn after the compaction is normal.
+    let (_, _, got) = turn(&mut driver, &mut events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// `set_model(None, None)` is the `isDefault` model and its default effort;
+/// a model or effort that is not in the list is refused; the next turn
+/// carries the model and the effort. `set_permission_preset` changes the
+/// policy of the next turn.
+#[tokio::test]
+async fn set_model_and_set_permission_preset_change_the_next_turn() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    driver.set_model(None, None).await.unwrap();
+    turn(&mut driver, &mut events, "hello").await;
+    let last = harness.requests("turn/start").pop().unwrap();
+    assert_eq!(last["params"]["model"], "fake-model-a");
+    assert_eq!(last["params"]["effort"], "medium");
+    assert!(matches!(
+        driver.set_model(Some("fake-model-z"), None).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        driver
+            .set_model(Some("fake-model-b"), Some(Effort::High))
+            .await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    driver
+        .set_model(Some("fake-model-b"), Some(Effort::Low))
+        .await
+        .unwrap();
+    driver
+        .set_permission_preset(PermissionPreset::Ask)
+        .await
+        .unwrap();
+    turn(&mut driver, &mut events, "hello").await;
+    let last = harness.requests("turn/start").pop().unwrap();
+    assert_eq!(last["params"]["model"], "fake-model-b");
+    assert_eq!(last["params"]["effort"], "low");
+    assert_eq!(last["params"]["approvalPolicy"], "on-request");
+    assert_eq!(last["params"]["sandboxPolicy"]["type"], "readOnly");
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// `list_sessions` and `describe_session` (C9 of #271).
+#[tokio::test]
+async fn list_and_describe_sessions_read_thread_list_and_thread_read() {
+    let harness = Harness::new(&[]).await;
+    let (mut driver, _events, _) = started(&harness).await;
+    let cwd = harness.config().cwd;
+    let sessions = driver.list_sessions(&cwd).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id.as_str(), "listed-thread");
+    assert_eq!(sessions[0].cwd, cwd);
+    assert_eq!(sessions[0].first_prompt, "the first prompt");
+    assert_eq!(sessions[0].last_active, 1_797_000_000_000);
+    let list = &harness.requests("thread/list")[0]["params"];
+    assert_eq!(list["sortKey"], "updated_at");
+    assert_eq!(list["limit"], 50);
+    let read = driver
+        .describe_session(&SessionId::from("listed-thread"))
+        .await
+        .unwrap();
+    assert_eq!(read.first_prompt, "the first prompt");
+    assert_eq!(
+        harness.requests("thread/read")[0]["params"]["includeTurns"],
+        false
+    );
+    assert!(matches!(
+        driver.describe_session(&SessionId::from("unknown-1")).await,
+        Err(DriverError::UnknownSession(_))
+    ));
+    driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }
