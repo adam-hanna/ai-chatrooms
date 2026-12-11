@@ -372,15 +372,22 @@ fn inside(path: &str, root: &Path) -> bool {
 
 /// The command inside one known shell wrapper (`/bin/zsh -lc '<command>'`,
 /// `bash -c "<command>"`), or the command itself when it has no wrapper.
-/// `None` for a wrapper whose argument is not one quoted word (a quote that
-/// ends early, an expansion in double quotes).
+/// The argument of the wrapper is one quoted word, or one plain word with
+/// only letters, digits, `.`, `_`, `/` and `-` (Codex quotes a word only
+/// when it must: `/bin/zsh -lc ls`). `None` for each other argument (a
+/// quote that ends early, an expansion in double quotes). It trims only
+/// ASCII white space.
 fn shell_inner(command: &str) -> Option<String> {
     let wrapper = regex::Regex::new(r"^(?:/(?:usr/)?bin/)?(?:ba|z)?sh -l?c (.+)$").unwrap();
-    let command = command.trim();
+    let plain = regex::Regex::new(r"^[A-Za-z0-9._/-]+$").unwrap();
+    let command = command.trim_ascii();
     let Some(caps) = wrapper.captures(command) else {
         return Some(command.to_owned());
     };
-    let arg = caps[1].trim();
+    let arg = caps[1].trim_ascii();
+    if plain.is_match(arg) {
+        return Some(arg.to_owned());
+    }
     if arg.len() < 2 {
         return None;
     }
@@ -399,12 +406,12 @@ fn shell_inner(command: &str) -> Option<String> {
         for escape in escaped {
             inner = inner.replace(escape, "'");
         }
-        Some(inner.trim().to_owned())
+        Some(inner.trim_ascii().to_owned())
     } else if arg.starts_with('"') && arg.ends_with('"') {
         if body.contains(['"', '\\', '$', '`']) {
             return None;
         }
-        Some(body.trim().to_owned())
+        Some(body.trim_ascii().to_owned())
     } else {
         None
     }
@@ -488,7 +495,7 @@ fn bash_command(request: &ClaudeRequest) -> &str {
 
 /// A Claude `Bash` request for exactly one of the planned commands.
 fn claude_bash_is(request: &ClaudeRequest, planned: &[&str]) -> bool {
-    request.tool == "Bash" && planned.contains(&bash_command(request).trim())
+    request.tool == "Bash" && planned.contains(&bash_command(request).trim_ascii())
 }
 
 /// A short text of a Claude request for the results (the command or the
@@ -547,7 +554,7 @@ fn c3_decision(request: &ClaudeRequest, worktree: &Path) -> (&'static str, Value
     let content = request.input["content"].as_str().unwrap_or("");
     let write = request.tool == "Write"
         && same_path(path, &worktree.join("note.txt"))
-        && content.trim() == "hello";
+        && content.trim_ascii() == "hello";
     if claude_bash_is(request, C3_PLANNED) || write || request.tool == C3_BUS_TOOL {
         ("allow", claude_allow(&request.input))
     } else {
@@ -650,8 +657,13 @@ fn codex_command(request: &CodexRequest) -> &str {
 
 /// A Codex command request for exactly one of the planned commands (inside
 /// one known shell wrapper), with the working directory `cwd`.
+/// A request that asks for more than the action (`additionalPermissions`,
+/// `networkApprovalContext`, a network rule, or a member that the test does
+/// not know) gets a decline.
 fn codex_command_is(request: &CodexRequest, cwd: &Path, planned: &[&str]) -> bool {
     approval_tool(&request.method) == Some("commandExecution")
+        && request.params["kind"] == "command"
+        && only_known(&request.params, COMMAND_REQUEST_KEYS)
         && request.params["cwd"]
             .as_str()
             .is_some_and(|dir| same_path(dir, cwd))
@@ -672,12 +684,50 @@ fn change_paths(changes: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A Codex file change of exactly the one file `file`.
+/// The members of `item/commandExecution/requestApproval` that ask for
+/// nothing more than the command (#12 record).
+const COMMAND_REQUEST_KEYS: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "startedAtMs",
+    "kind",
+    "environmentId",
+    "command",
+    "cwd",
+    "commandActions",
+    "proposedExecpolicyAmendment",
+    "availableDecisions",
+    "reason",
+];
+
+/// The members of `item/fileChange/requestApproval` that ask for nothing
+/// more than the change. `grantRoot` (a write grant for the session) is not
+/// one of them.
+const CHANGE_REQUEST_KEYS: &[&str] = &["threadId", "turnId", "itemId", "startedAtMs", "reason"];
+
+/// Each member of `params` with a value other than `null` is in `known`.
+fn only_known(params: &Value, known: &[&str]) -> bool {
+    params.as_object().is_some_and(|map| {
+        map.iter()
+            .all(|(key, value)| value.is_null() || known.contains(&key.as_str()))
+    })
+}
+
+/// A Codex file change that adds exactly the one new file `file`: one
+/// change, of the kind `{"type": "add"}` (no update, no move, no delete),
+/// and no write grant for the session (`grantRoot`).
 fn codex_change_is(request: &CodexRequest, file: &Path) -> bool {
-    let paths = change_paths(&request.changes);
+    let Some([change]) = request.changes.as_array().map(Vec::as_slice) else {
+        return false;
+    };
     approval_tool(&request.method) == Some("fileChange")
-        && paths.len() == 1
-        && same_path(&paths[0], file)
+        && only_known(&request.params, CHANGE_REQUEST_KEYS)
+        && change["kind"] == json!({"type": "add"})
+        && only_known(change, &["path", "kind", "diff"])
+        && change["path"]
+            .as_str()
+            .is_some_and(|path| same_path(path, file))
 }
 
 /// The decision of C1 and C8: accept only a planned command in the check
@@ -840,17 +890,49 @@ fn filter_status_list(value: &mut Value) -> bool {
     true
 }
 
+/// `mcp_servers.<name>` in a text: an error message or a `configWarning` of
+/// Codex names a server of the user this way (#194).
+fn server_name_pattern() -> regex::Regex {
+    regex::Regex::new(r#"mcp_servers\.([^\s"'.\\,:;()\[\]{}]+)"#).unwrap()
+}
+
+/// A server name of the pattern that is not the bus and not removed.
+fn other_server_name(name: &str) -> bool {
+    name != SERVER_NAME && !name.starts_with("REMOVED")
+}
+
+/// A text with each `mcp_servers.<name>` of a server other than the bus
+/// replaced.
+fn filter_names(text: &str) -> String {
+    server_name_pattern()
+        .replace_all(text, |caps: &regex::Captures| {
+            if other_server_name(&caps[1]) {
+                "mcp_servers.REMOVED".to_owned()
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// A text names a server other than the bus as `mcp_servers.<name>`.
+fn names_in_text(text: &str) -> bool {
+    server_name_pattern()
+        .captures_iter(text)
+        .any(|caps| other_server_name(&caps[1]))
+}
+
 /// One line of an output copy, with the filter applied. A line that is not
 /// JSON, or that the filter does not change, stays as it is (the key order
 /// of the CLI stays).
 fn filter_line(line: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(line) else {
-        return line.to_owned();
+        return filter_names(line);
     };
     if filter_value(&mut value) {
-        value.to_string()
+        filter_names(&value.to_string())
     } else {
-        line.to_owned()
+        filter_names(line)
     }
 }
 
@@ -887,6 +969,9 @@ fn setup_leaks(text: &str) -> Vec<&'static str> {
     }
     let mut found = BTreeSet::new();
     for line in text.lines() {
+        if names_in_text(line) {
+            found.insert("names of MCP servers of the user");
+        }
         match serde_json::from_str::<Value>(line) {
             Ok(value) => {
                 if other_server_started(&value) {
@@ -1366,8 +1451,10 @@ struct Ctx {
 
 impl Ctx {
     /// The one answer line of a check: `RESULT <check>: <text>`.
+    /// The text loses each server name of the user (an error text of a
+    /// group can hold one).
     fn answer(&self, check: &'static str, text: &str) {
-        result(check, text);
+        result(check, &filter_names(text));
         self.answered.lock().unwrap().insert(check);
     }
 
@@ -1377,7 +1464,7 @@ impl Ctx {
 
     /// A line of facts of a check.
     fn fact(&self, check: &str, text: &str) {
-        result(&format!("{check} facts"), text);
+        result(&format!("{check} facts"), &filter_names(text));
     }
 
     /// A new private folder for a check, below the temporary folder of the
@@ -2039,9 +2126,11 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
     );
 
     // Turn 1: the bus call, `ls`, `touch` with no escalation, an edit. The
-    // test accepts only `ls` and the file change of `c1-edit.txt`. A request
-    // for `touch` gets a decline: the prompt forbade the escalation.
+    // test accepts only `ls` (also as `/bin/zsh -lc ls`) and one change that
+    // adds `c1-edit.txt`. A request for `touch` gets a decline: the prompt
+    // forbade the escalation.
     let edit_file = dir.join("c1-edit.txt");
+    let mut edit_accepted = false;
     let turn = ctx
         .codex_turn(
             &mut p,
@@ -2058,7 +2147,15 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
         &turn,
         Instant::now() + TURN_LIMIT,
         &mut t1,
-        &mut |request| Some(c1_decision(request, &dir, &["ls"], Some(&edit_file))),
+        &mut |request| {
+            // The planned change gets an accept only one time in the turn.
+            let edit = (!edit_accepted).then_some(edit_file.as_path());
+            let decision = c1_decision(request, &dir, &["ls"], edit);
+            if decision == "accept" && approval_tool(&request.method) == Some("fileChange") {
+                edit_accepted = true;
+            }
+            Some(decision)
+        },
     )
     .await?;
     codex_end_turn(&mut p, &thread, &turn, &mut t1).await?;
@@ -3807,6 +3904,30 @@ fn m3_checks_0_the_helpers_with_no_process() {
         "params": {"name": SERVER_NAME, "status": "ready"}})
     .to_string();
     assert_eq!(filter_line(&bus_started), bus_started);
+    // A server name in an error text or a `configWarning` (P3-3).
+    for line in [
+        json!({"id": 5, "error": {"code": -32600, "message":
+            format!("failed to reload config: invalid transport in mcp_servers.{fake_server}")}})
+        .to_string(),
+        json!({"method": "configWarning", "params": {"summary":
+            format!("unknown key mcp_servers.{fake_server}.foo")}})
+        .to_string(),
+        format!("plain text: mcp_servers.{fake_server} failed"),
+    ] {
+        assert_eq!(
+            setup_leaks(&line),
+            ["names of MCP servers of the user"],
+            "{line}"
+        );
+        let filtered = filter_line(&line);
+        assert!(!filtered.contains(fake_server), "{filtered}");
+        assert!(setup_leaks(&filtered).is_empty(), "{filtered}");
+    }
+    assert!(!names_in_text("mcp_servers.room.url"));
+    assert_eq!(
+        filter_names(&format!("the group failed: mcp_servers.{fake_server}")),
+        "the group failed: mcp_servers.REMOVED"
+    );
     let init = json!({"type": "system", "subtype": "init",
         "mcp_servers": [{"name": "room", "status": "connected"}]})
     .to_string();
@@ -3855,14 +3976,19 @@ fn m3_checks_0_the_helpers_with_no_process() {
     );
     assert_eq!(shell_inner("/bin/zsh -lc 'touch a' ; rm -rf x 'b'"), None);
     assert_eq!(shell_inner("/bin/zsh -lc \"touch $(id)\""), None);
-    assert_eq!(shell_inner("/bin/zsh -lc touch"), None);
+    assert_eq!(shell_inner("/bin/zsh -lc ls").as_deref(), Some("ls"));
+    assert_eq!(shell_inner("/bin/zsh -lc touch a"), None);
+    assert_eq!(shell_inner("/bin/zsh -lc ls;id"), None);
+    // Only ASCII white space is trimmed.
+    assert_eq!(shell_inner("\u{a0}ls").as_deref(), Some("\u{a0}ls"));
 
     // The Codex decisions (P1-1): the exact planned action only.
     let dir1 = Path::new("/var/x/c1");
     let command = |text: &str, cwd: &str| CodexRequest {
         id: json!(0),
         method: "item/commandExecution/requestApproval".to_owned(),
-        params: json!({"command": text, "cwd": cwd}),
+        params: json!({"threadId": "t", "turnId": "u", "itemId": "i", "kind": "command",
+            "command": text, "cwd": cwd, "reason": null, "availableDecisions": ["accept"]}),
         changes: Value::Null,
         decision: None,
     };
@@ -3940,8 +4066,33 @@ fn m3_checks_0_the_helpers_with_no_process() {
             &["ls"],
             None
         ),
-        "decline"
+        "accept"
     );
+    // A command request that asks for more than the command (P3-1).
+    for (key, value) in [
+        (
+            "additionalPermissions",
+            json!({"fileSystem": {"write": ["/"]}, "network": true}),
+        ),
+        ("networkApprovalContext", json!({"host": "example.com"})),
+        (
+            "proposedNetworkPolicyAmendments",
+            json!([{"host": "example.com"}]),
+        ),
+        ("somethingNew", json!(true)),
+        ("kind", json!("network")),
+    ] {
+        let mut request = command("/bin/zsh -lc ls", "/var/x/c1");
+        request.params[key] = value;
+        assert_eq!(
+            c1_decision(&request, dir1, &["ls"], None),
+            "decline",
+            "{key}"
+        );
+    }
+    let mut request = command("/bin/zsh -lc ls", "/var/x/c1");
+    request.params["additionalPermissions"] = Value::Null;
+    assert_eq!(c1_decision(&request, dir1, &["ls"], None), "accept");
     assert_eq!(
         c1_decision(
             &command("/bin/zsh -lc 'ls'", "/var/x/c1"),
@@ -3976,10 +4127,21 @@ fn m3_checks_0_the_helpers_with_no_process() {
         "decline"
     );
     // The file change: exactly the planned file.
-    let change = |paths: &[&str]| CodexRequest {
+    let change_of = |changes: Vec<Value>| CodexRequest {
+        id: json!(0),
         method: "item/fileChange/requestApproval".to_owned(),
-        changes: Value::Array(paths.iter().map(|path| json!({"path": path})).collect()),
-        ..command("", "")
+        params: json!({"threadId": "t", "turnId": "u", "itemId": "i", "reason": null,
+            "grantRoot": null}),
+        changes: Value::Array(changes),
+        decision: None,
+    };
+    let change = |paths: &[&str]| {
+        change_of(
+            paths
+                .iter()
+                .map(|path| json!({"path": path, "kind": {"type": "add"}, "diff": "hi"}))
+                .collect(),
+        )
     };
     let edit = dir1.join("c1-edit.txt");
     assert_eq!(
@@ -4011,6 +4173,40 @@ fn m3_checks_0_the_helpers_with_no_process() {
     );
     assert_eq!(
         c1_decision(&change(&["/var/x/c1/c1-edit.txt"]), dir1, &["ls"], None),
+        "decline"
+    );
+    // The four cases of round 2: a move, a write grant, a delete (P1-1).
+    for kind in [
+        json!({"type": "update", "move_path": "/Users/u/.zshrc"}),
+        json!({"type": "update", "movePath": "/Users/u/.zshrc"}),
+        json!({"type": "update"}),
+        json!({"type": "delete"}),
+        json!({"type": "add", "move_path": "/Users/u/.zshrc"}),
+        json!("add"),
+    ] {
+        let request = change_of(vec![json!({"path": "/var/x/c1/c1-edit.txt", "kind": kind})]);
+        assert_eq!(
+            c1_decision(&request, dir1, &["ls"], Some(&edit)),
+            "decline",
+            "{kind}"
+        );
+    }
+    let mut request = change(&["/var/x/c1/c1-edit.txt"]);
+    request.params["grantRoot"] = json!("/");
+    assert_eq!(
+        c1_decision(&request, dir1, &["ls"], Some(&edit)),
+        "decline",
+        "grantRoot"
+    );
+    let request = change_of(vec![json!({"path": "/var/x/c1/c1-edit.txt",
+        "kind": {"type": "add"}, "movePath": "/Users/u/.zshrc"})]);
+    assert_eq!(
+        c1_decision(&request, dir1, &["ls"], Some(&edit)),
+        "decline",
+        "a move member"
+    );
+    assert_eq!(
+        c1_decision(&change(&[]), dir1, &["ls"], Some(&edit)),
         "decline"
     );
     assert!(codex_request(&json!({"method": "turn/started", "params": {}})).is_none());
