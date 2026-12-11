@@ -1,0 +1,1 @@
+Write a handoff note for your next session: the current task, the state of the work, the decisions, the open items, the relevant files and commits. Reply with the note only. Do not call a tool.
