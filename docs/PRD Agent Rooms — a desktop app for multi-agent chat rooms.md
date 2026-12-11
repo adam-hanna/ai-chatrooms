@@ -54,6 +54,7 @@ Moving everything into the app changes the core design: the app drives each agen
 - [x] External members are resolved (issue #23). The owner decided on 2026-12-03 that they do not ship in v1. Section 6.5 stays as a design note.
 - [x] The product name is resolved (issue #24): AI Chatrooms (D12).
 - [x] The driver process model is resolved (issue #19): D11.
+- [x] The M3 decisions are resolved. The owner accepted the 13 decisions of `docs/design-m3.md`, section 17, on 2026-12-10 (PR #269). Issue #272 put the PRD changes of its section 16 into this document. Each changed passage names its design section.
 
 No question is open on 2026-12-03. Each M0 spike is complete, and section 5 holds the results of process cleanup (#18) and of the Finder-launched app (#33). One owner step stays open on #33: a run of the spike bundle that starts with a double-click in Finder.
 
@@ -106,7 +107,7 @@ Removing an agent ends its session, keeps its messages, and leaves its worktree 
 This covers two agents the user has been coordinating by hand in terminals.
 
 1. The user clicks Add agent, then Existing session, and picks the provider.
-2. The app lists that provider's recent sessions with first prompt, working directory and last-active time, filtered to the room's repo path. The user can also paste a session ID. The Claude driver reads the transcript files of the CLI for this list, and the Codex driver calls `thread/list` (#3, #8).
+2. The app lists that provider's recent sessions with first prompt, working directory and last-active time. The list holds only the sessions whose working directory is exactly the room's repo path: a subfolder does not count. A session that the app knows is not in the list: each session of the app, also of another room or an ended one, and each session that an active member adopted (D9). The user can also paste a session ID. A pasted ID can have another working directory: the UI shows it and asks the user to confirm it (`docs/design-m3.md`, section 9.1). The Claude driver reads the transcript files of the CLI for this list, and the Codex driver calls `thread/list` (#3, #8).
 3. The app tells the user to exit that session in the terminal, and the user confirms. Neither CLI refuses a second process on one session (#3), so this step is the only protection.
 4. The supervisor resumes the session through the driver, attaches the bus tools, and sends the protocol card as the session's next turn. The driver also passes the card in the instruction channel, so that the card is in effect after the next compaction (section 8.2).
 5. The agent appears in the room with its earlier context intact.
@@ -118,6 +119,7 @@ What an adopted session keeps and loses:
 - It keeps its context, its working directory, and the instruction files of that directory (`CLAUDE.md`, `AGENTS.md`).
 - It loses the MCP servers that it had in the terminal. The app attaches only the bus (section 12).
 - It gets the permission preset of the agent form. Neither CLI stores the permission mode in the session (#7, #12).
+- Codex: the thread config marks the working directory as trusted, as for each Codex member and on each preset (decision 11 of `docs/design-m3.md`, sections 5.3 and 17). The app never writes the trust to the configuration of the user. The trust decides only which project layers load; the preset still limits what the agent can do. The cost: in a folder that the user marked untrusted, the project layers (`.codex/config.toml`, hooks, rules) load in the thread. The agent form says so for an adopted Codex session.
 
 Model and effort are editable at adoption. Both CLIs accept a new model and a new effort on resume (#5, #10).
 
@@ -126,12 +128,14 @@ Model and effort are editable at adoption. Both CLIs accept a new model and a ne
 - The composer supports `@name` and `@all`. A message with a recipient goes straight to it.
 - A message with no recipient goes to the moderator. In a room with no moderator the composer requires a recipient.
 - The user can stop any agent's running turn. A stop also cancels each urgent message that the agent has not started (#5). On Codex, a shell command that the agent started can stay alive after the stop (#10, #18).
+- What a stop does (`docs/design-m3.md`, section 10.2, decision 13). The deliveries of the stopped turn go to `done`: the agent got them, and the human stopped the work on purpose. When a permission request of the turn waits, the supervisor first answers each open request with the deny-and-stop answer of the CLI (Claude Code `interrupt: true`, Codex `cancel`), then sends the interrupt.
+- Milestones (decision 1 of `docs/design-m3.md`). Stop turn comes in M3. Urgent messages (steer) come in M4.
 - The user can mark a message urgent so it is injected into a running turn where the driver supports steering. Both drivers support it. An urgent message does not stop the work in progress: the agent gets it when the tool call or the model request in progress ends (#5, #10). The longest wait is the run time of that tool. To change the work of an agent at once, the user stops the turn and then posts.
 
 ### F5. Compact or restart an agent
 
 1. Each agent shows a context meter. The user clicks Compact and may type what to keep. Claude Code uses that text to make the summary (#6). Codex accepts no such text: the app gives the text to the agent with its next turn (#11, section 8.4).
-2. The supervisor waits until the agent is idle, runs the compaction, and posts a system event with the size before the compaction. The size after it is added when the driver reports it: at once for Claude Code, after the next turn for Codex (section 8.4). The protocol card stays in effect through the compaction, so the supervisor does not send it again (#6, #9, #11).
+2. The supervisor waits until the agent is idle, runs the compaction, and adds the room event `Compacted` with the size before the compaction (`docs/design-m3.md`, section 3.4). It is a room event, not a message. A compaction that the human asks for also runs in a held member, but not at a rate limit (section 8.4, "Timing"). The size after it is added when the driver reports it: at once for Claude Code, after the next turn for Codex (section 8.4). The protocol card stays in effect through the compaction, so the supervisor does not send it again (#6, #9, #11). The roster, brief and prompt updates of later turn inputs come again in the next turn input (section 8.4, "Re-injection").
 3. Restart with handoff is offered beside it: the agent writes a handoff note, its session ends, and a fresh session starts from the card, the brief and the note.
 
 ### F6. Answer a permission request
@@ -142,7 +146,7 @@ Model and effort are editable at adoption. Both CLIs accept a new model and a ne
 
 What the spikes add (#7, #12):
 
-- **Always allow.** The app keeps the rule, in the `approvals` table. Neither CLI keeps such a rule longer than its process. When a later request of the same agent matches a rule, the supervisor answers Allow itself and the tray does not show the request. A request matches when it has the same tool and the same input (proposed). A wider match needs its own design.
+- **Always allow.** The app keeps the rule, in the `approvals` table. Neither CLI keeps such a rule longer than its process. When a later request of the same agent matches a rule, the supervisor answers Allow itself and the tray does not show the request. A request matches a rule when its match key is equal to the key of the rule (decision 5 of `docs/design-m3.md`, sections 5.1 to 5.3 and 7.2). The driver gives the key: the tool and the input, with the text that only explains the action left out. The agent writes that text again for each request: the `reason` of a Codex command request, and the `description` of a Claude Code tool input (for `Bash` also `timeout`). A wider match, for example a prefix rule for shell commands, needs its own design.
 - **Deny with a reason.** The reason reaches the agent on both CLIs, and the turn continues. On Codex the driver sends the reason as a steered message after the deny (tested one time).
 - **Allow once on Codex.** An accepted command runs with no sandbox, so it can write outside the working directory. The tray says this on each Codex command request.
 - **A request can close with no answer.** When the turn stops or the tool call of the request ends, the driver reports it and the tray removes the request.
@@ -514,7 +518,7 @@ Do not launch Claude with `--bare`. Bare mode does not use the subscription logi
 
 | Preset | Meaning | Driver mapping |
 | --- | --- | --- |
-| Ask | Every file edit and command asks the user. | The provider's strictest ask mode, with requests routed to the approvals tray. It is not the provider default (#12). |
+| Ask | Every file edit and command asks the user. On Codex a command asks less (see below). | The provider's strictest ask mode, with requests routed to the approvals tray. It is not the provider default (#12). |
 | Edit in worktree | The agent works freely inside its working directory and asks before anything outside it. Claude Code asks more often than Codex: it asks before most commands. This is the default preset. | Provider's accept-edits or workspace-write mode. |
 | Full auto | Nothing asks. The agent runs with the safety checks of its CLI off. | Provider's bypass mode. The UI shows a warning badge on the agent. |
 
@@ -528,7 +532,7 @@ The tested mapping (`docs/drivers.md`, "Permissions (#7)" and "Permissions (#12)
 
 | Preset | Claude Code | Codex (`codex app-server`) |
 | --- | --- | --- |
-| Ask | `--permission-mode default` and a permission route | `approvalPolicy: "untrusted"`, sandbox `read-only` |
+| Ask | `--permission-mode default` and a permission route | `approvalPolicy: "on-request"`, sandbox `read-only` (decision 4 of `docs/design-m3.md`, section 5.3). The spikes tested `untrusted`; the new mapping is not tested before live check C1 |
 | Edit in worktree | `--permission-mode acceptEdits` and a permission route | `approvalPolicy: "on-request"`, sandbox `workspace-write` |
 | Full auto | `--permission-mode bypassPermissions`. `--dangerously-skip-permissions` is the short form of the same mode (from the vendor documentation, not run in a spike). | `approvalPolicy: "never"`, sandbox `danger-full-access`. On `codex exec` the flag is `--dangerously-bypass-approvals-and-sandbox` (not run in a spike). |
 
@@ -541,7 +545,7 @@ Tested behaviour of each preset (#7, #12):
 
 | Preset | Claude Code | Codex |
 | --- | --- | --- |
-| Ask | A file write, `touch`, `python3 -c ...` and an MCP tool call each cause a request. A read-only command such as `ls` causes no request. | A file edit and a shell command each cause a request. `ls` also causes a request. |
+| Ask | A file write, `touch`, `python3 -c ...` and an MCP tool call each cause a request. A read-only command such as `ls` causes no request. | With `untrusted`: a file edit and a shell command each cause a request. `ls` also causes a request. The v1 mapping is not `untrusted` (see "Codex, Ask" below). |
 | Edit in worktree | A file write in the working directory causes no request. A file write outside it causes a request. `touch` and `rm` on paths in the working directory cause no request. Other commands (`python3 -c ...`) cause a request. | An edit in the working directory causes no request. An edit outside causes a request. A command causes no request: it runs in the sandbox. A command that writes outside is blocked with no request, unless the agent asks to run it with no sandbox. |
 | Full auto | A file write in and outside the working directory, and a shell command, cause no request. | An edit and a command cause no request, in and outside the working directory. There is no sandbox. |
 
@@ -553,10 +557,11 @@ More facts for the drivers:
 - **Codex, Edit in worktree:** no tested setting gives "edits are free, each command asks". The sandbox also permits writes to `$TMPDIR`. `sandboxPolicy` on `turn/start` with `excludeTmpdirEnvVar: true` and `excludeSlashTmp: true` stops that (#12).
 - **Codex, outside the working directory:** an edit outside asks. A command that writes outside does not ask by itself: the sandbox blocks it, and the agent can then ask to run it with no sandbox, which causes a request (#12).
 - **Codex, "Allow once":** an accepted command runs with no sandbox. It can write outside the working directory (#12). The approvals tray says so (section 11.7).
-- **Codex, Ask:** `untrusted` works as the `approvalPolicy` parameter. The same value as a configuration key is refused as "no longer supported", so the vendor can remove it (#12, section 14).
+- **Codex, Ask:** `untrusted` works as the `approvalPolicy` parameter. The same value as a configuration key is refused as "no longer supported", and the vendor documentation retires it (#12, section 14). Thus v1 maps Ask on Codex to `approvalPolicy: "on-request"` and sandbox `read-only` (decision 4 of `docs/design-m3.md`, sections 5.3 and 17). This changes the meaning of Ask on Codex: an edit asks, and a command that only reads runs with no request. A command that writes is blocked by the sandbox with no request, unless the model asks to run it with no sandbox. Ask on Codex thus asks less than Ask on Claude Code, which asks for such a command. Live check C1 (`docs/design-m3.md`, section 14.3) tests this behaviour.
+- **Settings files of Claude Code** (decision 10 of `docs/design-m3.md`, sections 5.2 and 17). The permission rules of the Claude settings files apply to the agents: the user settings (`~/.claude/settings.json`) and the project files that a repository can commit (`.claude/settings.json`, and `.claude/settings.local.json` when present). An allow rule in any of them lets an agent on Ask or Edit in worktree act with no request. A repository that the user did not write can bring such rules. The app does not isolate these files: `--setting-sources` is not tested, and it also drops the deny rules of the user. The help of the preset select and the docs say: "Allow rules in your Claude settings, and in `.claude/settings.json` of the repository, also apply."
 - **Full auto:** the vendor page of Claude Code says that some actions still end in a prompt or a denial in this mode. Not tested (#7).
 - **A change of the preset on a live session** works on the two CLIs (section 6.1, `set_permission_preset`).
-- **Not tested:** a Codex working directory that is a git worktree. The `.git` data of a worktree is outside the working directory, so `git commit` in the `workspace-write` sandbox can fail (#12). Test it when worktrees land in M2 (section 14).
+- **Codex, Edit in worktree, git** (decision 4 of `docs/design-m3.md`, sections 5.3 and 17). The vendor page says that `.git` is read-only in the `workspace-write` sandbox, also the gitdir of a worktree, which is outside the working directory. Thus `git commit` fails in the sandbox. The model can ask to run it with no sandbox, the human answers in the tray, and Allow once runs it with no sandbox. No git folder is writable from the sandbox: `writableRoots` stays empty. A writable git common folder is refused, because it holds `config` and `hooks/`: a sandboxed agent could then set a hook or `core.fsmonitor`, and the next git command outside the sandbox would run that program. Live check C2 (`docs/design-m3.md`, section 14.3) tests the commit in a worktree.
 
 ### 6.5 External members (deferred)
 
@@ -765,12 +770,12 @@ The working directory of an agent can hold instruction files that the app does n
   - Claude Code: the driver reads `maxTokens` and `totalTokens` from the control request `get_context_usage` after each turn, and reports them as `context_window` and `context_tokens`. In the test, the model window was 1,000,000 tokens, `maxTokens` was 400,000, and the CLI compacts at about 367,000 (#6). 75% of the model window is 750,000, which comes after the provider's trigger. 75% of `maxTokens` is 300,000, which comes before it. `maxTokens` is correct only after the first reply of the model in a process, so the driver reports no window before that.
   - Codex: `context_window` is `modelContextWindow` of `thread/tokenUsage/updated` (258,400 in each test). The default threshold of Codex's own compaction is not tested (#11). If Codex compacts first, the supervisor handles it as a provider-initiated compaction.
   - Tested options that this rule does not use: `--autocompact <tokens>` sets the Claude window for one launch (smallest value 100k, and the CLI then compacts at 67,000). `DISABLE_AUTO_COMPACT=1` stops the compaction of Claude Code. `model_auto_compact_token_limit` in the thread `config` sets the Codex trigger (tested with 20,000). The fallback with one process per turn has no `get_context_usage` after a turn in the same process: it passes `--autocompact <tokens>` and uses that value as the window (#6).
-- **Timing.** A request is recorded and runs when the agent is next `idle`. A running turn is never interrupted to compact.
-- **Procedure.** Set `compacting`. Call `compact(keep)`, where `keep` is the user's text plus the default: name and role, room rules, current task, open questions, commit hashes. Wait for completion. Post a system event with the token count before the compaction. Add the count after the compaction to that event when the next `Usage` event arrives: at once for Claude Code, and after the next turn for Codex (section 6.1). Until then the context meter keeps its last value and shows it as stale.
+- **Timing.** A request is recorded and runs when the agent is next `idle`. A running turn is never interrupted to compact. One exception (decision 12 of `docs/design-m3.md`, section 8.2): a compaction or a restart that the human asks for also runs in a `held` member when the room is paused, the room has no free turn slot or the agent reached its turn limit. It does not run at a rate limit. A request of the moderator or of the threshold waits for `idle`.
+- **Procedure.** Set `compacting`. Call `compact(keep)`, where `keep` is the user's text plus the default: name and role, room rules, current task, open questions, commit hashes. Wait for completion. Add the room event `Compacted` with the token count before the compaction (`docs/design-m3.md`, sections 3.4 and 8.3). It is a room event, not a message. Add the count after the compaction to that event when the next `Usage` event arrives: at once for Claude Code, and after the next turn for Codex (section 6.1). Until then the context meter keeps its last value and shows it as stale.
 - **Keep text when `compact_keep` is false (proposed).** Codex accepts no keep text (#11). The supervisor calls `compact(None)`. It puts the user's keep text at the start of that agent's next turn input, labelled as a note from the human. It does not send the default list: the name, the role and the room rules are in the card, and the vendor service makes the summary. In the tested threads, a Codex compaction kept each earlier user message word for word. This is tested only for threads with 1 to 3 user messages.
-- **The card after a compaction.** The card lives in the instruction channel of each CLI and survives a compaction under the rule of section 8.2: the process that compacts has the card. Tested for a manual and for a provider-initiated compaction on both CLIs (#6, #9, #11). Thus v1 does not send the card again after a compaction. `members.card_reinject_due` and the re-injection below stay in the design for a later driver that has no instruction channel.
-- **Re-injection.** The card is prepended to the agent's next turn input. It does not start a turn of its own.
-- **Provider-initiated compaction.** When a driver reports a compaction with the cause `Provider`, the supervisor posts the same system event. The member state does not change: such a compaction can arrive while the member is `running` (#6, #11). The vendor documentation of Claude Code also names a compaction of an idle session. It is not tested (#6).
+- **The card after a compaction.** The card lives in the instruction channel of each CLI and survives a compaction under the rule of section 8.2: the process that compacts has the card. Tested for a manual and for a provider-initiated compaction on both CLIs (#6, #9, #11). Thus v1 does not send the card again after a compaction. `members.card_reinject_due` and the re-injection of the card stay in the design for a later driver that has no instruction channel: the card is then prepended to the agent's next turn input.
+- **Re-injection.** In v1, re-injection means that the updates come again (`docs/design-m3.md`, section 8.5). The card of a process holds the roster, the brief and the prompt of the moment of its start. Later changes reached the agent in turn inputs, and the summary of a compaction can lose them. Thus after each compaction, of each cause, the next delivery turn of the agent carries the roster line, the brief block and the block of its own role and prompt again, when the card is older than the room. A repeat is possible, a loss is not. A re-injection does not start a turn of its own.
+- **Provider-initiated compaction.** When a driver reports a compaction with the cause `Provider`, the supervisor adds the same room event. The member state does not change: such a compaction can arrive while the member is `running` (#6, #11). The vendor documentation of Claude Code also names a compaction of an idle session. It is not tested (#6).
 - **What must not reach the room.** The compaction step of Claude Code prints the summary as a synthetic user event, and that text holds the path of the transcript file. The driver does not post it and does not send it as `TextDelta` (#6, section 12).
 - **Unsupported.** If `capabilities().compact` is false, the button reads Restart with handoff.
 - Deliveries that arrive during compaction stay `pending`. A Codex compaction is a turn that accepts no steer (from the schema, not tested, #10).
@@ -788,7 +793,7 @@ Each agent has a context policy setting: `compact`, `restart`, or `manual`. Defa
 
 ### 8.6 Failures
 
-- Unexpected process exit: one automatic `resume` of the same session. If that fails the member shows the error with Retry and Start fresh. An exit of the Codex process is an exit for each Codex member, and each one resumes its thread on the new process (decision D11).
+- Unexpected process exit: automatic resumes of the same session, at most 3 with no progress (`docs/design.md`, section 4.2; `docs/design-m3.md`, section 16, item 6). Then the member shows the error with Retry and Start fresh. Start fresh ends the session and starts a new one with the catch-up of the last 20 messages. The context of the old session is lost, and the confirmation says so (`docs/design-m3.md`, section 9.4). An exit of the Codex process is an exit for each Codex member, and each one resumes its thread on the new process (decision D11).
 - A process that exits in a turn: the session is usable after the resume on both CLIs. The reply in progress is lost, and no usage arrives for that turn (#3, #8). The deliveries of that turn return to `pending` (section 7.4). On Codex the prompt of the killed turn stays in the thread, so the agent sees those messages two times (#8).
 - A kill of a CLI process can leave the commands of the agent alive (#3, #10). "Process cleanup" in section 5 owns this (#18).
 - Login needed: when a driver reports `ErrorKind::LoginNeeded`, the supervisor stops the turn queue of that member and the app shows the instruction of section 5 (e). It checks the state again with the no-turn check when the user retries (#32).
@@ -814,12 +819,12 @@ Agents reach the room through one MCP server named `room`, served by the app at 
 | `read_log` | Everyone | `since_seq?: int`, `limit?: int` (default 20, max 100), `from?: string` | Returns room messages in order. Read-only. With `since_seq`, the messages with a greater `seq`. Without it, the last `limit` messages. |
 | `route` | Moderator | `seq: int`, `to: string[]`, `note?: string` | Delivers an unaddressed message to the named members. |
 | `dismiss` | Moderator | `seq: int`, `reason: string` | Marks an unaddressed message as needing no recipient. |
-| `request_compact` | Moderator | `member: string` | Queues compaction or restart for that member per its context policy. |
+| `request_compact` | Moderator | `member: string` | Queues compaction or restart for that member per its context policy. The moderator can name itself. The tool refuses an agent with the policy `manual` (`ContextManual`) and tells the moderator to ask the human (`docs/design-m3.md`, section 11.3). |
 | `close_room` | Moderator | `summary: string` | Posts a close proposal for the human to accept: a message of kind `result` from the moderator to the human, with the summary as its body, and the room event `CloseProposed`. Returns `{seq}` of that message. |
 | `read` | External members (deferred, not in v1) | none | Returns that member's pending deliveries. |
 | `ack` | External members (deferred, not in v1) | `seqs: int[]` | Marks those deliveries done. |
 | `wait_for_messages` | External members (deferred, not in v1) | `timeout_s?: int` (max 100) | Blocks until a delivery is pending, then returns it as `read` does. Returns `NO_MESSAGES` on timeout. |
-| `permission_prompt` | Claude driver, fallback only | `tool_name: string`, `input: object`, `tool_use_id: string` (#7) | Not used by the long-lived Claude process, which gets permission requests as control requests (section 6.2). It is necessary only for the fallback with one process per turn. It blocks until the human answers, then returns one text block that holds JSON: `{"behavior":"allow","updatedInput":{...}}` or `{"behavior":"deny","message":"..."}`. |
+| `permission_prompt` | Claude driver, fallback only (not built in M3) | `tool_name: string`, `input: object`, `tool_use_id: string` (#7) | Not used by the long-lived Claude process, which gets permission requests as control requests (section 6.2). It is necessary only for the fallback with one process per turn, which v1 does not use. M3 does not build it (decision 2 of `docs/design-m3.md`, sections 1 and 17). It blocks until the human answers, then returns one text block that holds JSON: `{"behavior":"allow","updatedInput":{...}}` or `{"behavior":"deny","message":"..."}`. |
 
 Requirements:
 
@@ -875,6 +880,7 @@ CREATE TABLE members (
   status_json       TEXT NOT NULL DEFAULT '{}',  -- the error and the route that the UI shows with the state
   token_hash        TEXT,               -- external members only (section 9)
   card_reinject_due INTEGER NOT NULL DEFAULT 0,
+  adopt_session     TEXT,               -- vendor session ID of an adopted session (M3)
   joined_seq        INTEGER NOT NULL,
   removed_at        INTEGER,
   UNIQUE (room_id, name)
@@ -890,6 +896,7 @@ CREATE TABLE sessions (
   route             TEXT,               -- subscription | api_key
   handoff_note      TEXT,
   started_at        INTEGER NOT NULL,
+  ready_at          INTEGER,            -- the first turn completed; NULL: send it again at the next resume (M3)
   ended_at          INTEGER
 );
 
@@ -959,16 +966,21 @@ CREATE TABLE turn_events (              -- the agent's transcript
 );
 
 CREATE TABLE approvals (
-  id          TEXT PRIMARY KEY,
-  member_id   TEXT NOT NULL REFERENCES members(id),
-  turn_id     TEXT,
-  tool        TEXT NOT NULL,
-  input_json  TEXT NOT NULL,
-  state       TEXT NOT NULL,            -- open | allowed | denied
-  remember    INTEGER NOT NULL DEFAULT 0,
-  reason      TEXT,
-  created_at  INTEGER NOT NULL,
-  answered_at INTEGER
+  id            TEXT PRIMARY KEY,
+  member_id     TEXT NOT NULL REFERENCES members(id),
+  room_id       TEXT NOT NULL REFERENCES rooms(id),
+  turn_id       TEXT,
+  permission_id TEXT NOT NULL,          -- the ID of the request in the driver
+  tool          TEXT NOT NULL,
+  input_json    TEXT NOT NULL,          -- the exact input
+  match_key     TEXT NOT NULL,          -- from the driver (section 4, F6)
+  note          TEXT,                   -- from the driver, for example the Codex sandbox warning
+  state         TEXT NOT NULL,          -- open | allowed | denied | closed
+  remember      INTEGER NOT NULL DEFAULT 0,
+  reason        TEXT,
+  created_at    INTEGER NOT NULL,
+  answered_at   INTEGER,
+  revoked_at    INTEGER                 -- the user removed the rule
 );
 
 CREATE TABLE room_events (              -- joins, leaves, compactions, pauses, guardrail hits
@@ -1005,7 +1017,9 @@ Notes:
 
 - The human is a `members` row with kind `human` in every room.
 - The kind `external` stays in the schema for the deferred external members (section 6.5). v1 creates no such row.
-- An "Always allow" rule is an `approvals` row with `remember = 1` and the state `allowed`. The supervisor reads these rows to answer a later request that matches (section 4, F6).
+- An "Always allow" rule is an `approvals` row with `remember = 1`, the state `allowed` and no `revoked_at`. The supervisor reads these rows to answer a later request with the same `match_key` (section 4, F6).
+- An `approvals` row with the state `closed` is a request that ended with no answer: the driver closed it, its turn ended, the user stopped the turn, the process exited or the app quit (`docs/design-m3.md`, section 7.4).
+- The M3 columns (`approvals.room_id`, `permission_id`, `match_key`, `note`, `revoked_at`, `sessions.ready_at`, `members.adopt_session`) and the state `closed` come from `docs/design-m3.md`, sections 4.1 and 16, item 3. That migration is the exact schema: it also adds `members.prompt_rev`, the indexes, and the room event of decision 8.
 - `members.effort` holds a normalized level. `members.model` holds the value that the model list of the provider gave (section 6.3).
 - Text deltas are coalesced into one `text` event per contiguous block before they are written. Do not store one row per token.
 - `rooms.next_seq` is read and incremented in the same transaction that inserts the message.
@@ -1034,7 +1048,7 @@ The main window has three columns: rooms on the left, the selected room's timeli
 ### 11.3 Composer
 
 - `@` autocompletes member names and `@all`.
-- Kind selector, default `message`. Urgent toggle.
+- Kind selector, default `message`. Urgent toggle (M4: section 4, F4; decision 1 of `docs/design-m3.md`).
 - Enter sends. Shift+Enter adds a line.
 
 ### 11.4 Members panel
@@ -1065,11 +1079,11 @@ The same form is used in the New room wizard, Add agent and Edit. Add agent has 
 | Model | Select | From the provider at runtime: both CLIs give a model list with no turn (section 6.3). `providers.json` is the fallback for Claude Code. |
 | Effort | Segmented control | Only the levels the chosen model supports, from `low`, `medium`, `high`, `max`. Disabled for a model with no effort setting (section 6.3). |
 | Prompt | Multi-line text | Appended after the protocol card and brief. |
-| Permission preset | Select | Ask, Edit in worktree, Full auto. The start value is the default from the settings (section 11.8), which is Edit in worktree unless the user changed it. Each option shows one line that says what the chosen provider asks for (section 6.4). |
+| Permission preset | Select | Ask, Edit in worktree, Full auto. The start value is the default from the settings (section 11.8), which is Edit in worktree unless the user changed it. Each option shows one line that says what the chosen provider asks for (section 6.4). For Claude Code the help says: "Allow rules in your Claude settings, and in `.claude/settings.json` of the repository, also apply." (section 6.4, decision 10 of `docs/design-m3.md`). |
 | Worktree | Toggle | Disabled when the room has no repo path. Off and locked for adopted sessions. |
 | Context policy | Select and percent | Compact, Restart or Manual, with the threshold. |
 
-Editing model or effort on a running agent applies at its next turn where the driver supports a live change. Otherwise the form says a restart with handoff is required and offers it. Both v1 drivers support the live change (#5, #10). A change of the permission preset also applies at the next turn (section 6.1). An edit of the prompt changes the instruction text, which reaches a running session only after its next compaction (section 8.2): the form says so and offers Restart with handoff.
+Editing model or effort on a running agent applies at its next turn where the driver supports a live change. Otherwise the form says a restart with handoff is required and offers it. Both v1 drivers support the live change (#5, #10). A change of the permission preset also applies at the next turn (section 6.1). On Claude Code a change to or from Full auto restarts the process of the agent, and its context stays: the form says so (`docs/design-m3.md`, section 10.1). An edit of the role or of the prompt reaches a running session at its next delivery turn: the turn input carries the new role and prompt in a `[you]` block (`docs/design-m3.md`, sections 10.1 and 11.4, decision 6). The next process gets them in its card. A new role also reaches the other agents in their roster line. The context policy and the threshold apply at once. In a running room, the moderator toggle is not editable in M3 (decision 6).
 
 ### 11.7 Approvals tray
 
@@ -1082,7 +1096,7 @@ Editing model or effort on a running agent applies at its next turn where the dr
 
 ### 11.8 Settings
 
-The settings are one page with these groups. The design of this page needs its own issue: this section gives only its content.
+The settings are one page with these groups. The design of this page needs its own issue: this section gives only its content. The group "Defaults for new agents" comes in M3 (#52), without the provider, model and effort for each role preset. The other groups come in M4 (decision 3 of `docs/design-m3.md`, section 12).
 
 - **Providers.** For each provider: detected path, version, login status and, beside it, the route in use (subscription or API key), with a Test button that runs a trivial headless prompt. The login status and the route come from the no-turn check of section 5 (d), so the page shows them with no prompt spent. For "Login needed", the page shows the login command of the provider.
 - **Defaults for new agents.** The agent form starts with these values, and the user can change each one for each agent.
@@ -1114,7 +1128,9 @@ The app runs code-writing agents with the user's own permissions, so the require
   - Codex: the `config/read` result (the full configuration of the user: trusted paths, profiles, each MCP server entry with its arguments and variables), and the `account/read` result (e-mail address) (#9, #32).
   - The plan of the subscription. The driver tests only that a plan field is present (section 5 (d)).
 - **The compaction summary of Claude Code is not a message.** The CLI prints it as a synthetic user event, and the text holds the path of the transcript file with the home directory. The driver never posts it to a room and never shows it as text of the agent (#6).
-- **The app does not change the files of the user.** A driver never calls the Codex methods `config/value/write` and `config/batchWrite`. The Claude driver never answers a permission request with a rule for `localSettings`, `userSettings` or `projectSettings`: the CLI writes such a rule to a settings file (#7, #9).
+- **The app does not change the files of the user.** A driver never calls the Codex methods `config/value/write` and `config/batchWrite`. The Claude driver never answers a permission request with a rule for `localSettings`, `userSettings` or `projectSettings`: the CLI writes such a rule to a settings file (#7, #9). The Codex driver never answers with `acceptWithExecpolicyAmendment`, which can write the configuration of the user (`docs/design-m3.md`, section 5.3).
+- **Codex project trust** (decision 11 of `docs/design-m3.md`, sections 5.3 and 17). The thread config sends `trusted` for the working directory of each Codex member, on each preset, also for an adopted session in a folder of the user. The rule that the app never causes a write to the settings of a CLI comes first (#194). The trust decides only which project layers load; the preset still limits what the agent can do. In a folder that the user marked untrusted, the project layers (`.codex/config.toml`, hooks, rules) thus load in the thread. The agent form says so for an adopted Codex session (section 4, F3).
+- **Claude settings files apply.** The allow rules of the Claude settings files of the user and of the repository apply to the agents on Ask and Edit in worktree (section 6.4, decision 10 of `docs/design-m3.md`).
 - **Credentials.** The app stores none and does not log the environment it passes to child processes.
 - **Data at rest.** Transcripts can contain source code and secrets. They stay in the local database. Delete room removes all its rows. Export is an explicit user action.
 - **Logs.** Rotating log files in the app data directory. Message bodies and tool inputs are logged only at debug level.
@@ -1126,10 +1142,10 @@ Build in this order. Each milestone ends in something the owner can run, and non
 | Milestone | Scope | Done when |
 | --- | --- | --- |
 | M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code and Codex headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. Every spike runs on the subscription login with no API key in the environment, and records the evidence of the route used. |
-| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 and M2 have no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. The rule stays until M3 adds the other presets and the tray (decided on 2026-12-09). Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4. No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
+| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 and M2 have no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. The rule stays until M3 adds the other presets and the tray (decided on 2026-12-09). M3 ends it. Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (decision 8 of `docs/design-m3.md`, sections 3.4 and 4.1). Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4. No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
-| M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection, restart with handoff. Editing model and effort. Failure handling. | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
-| M4 Breadth | `providers.json`. Export, the settings page, provider detection, notifications, installer. | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. |
+| M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection (in v1: the roster, brief and prompt updates come again after each compaction, section 8.4), restart with handoff. Editing model, effort, preset, context policy, role and prompt. Stop turn (section 4, F4). The settings group "Defaults for new agents" (section 11.8). Failure handling. The engineering design is `docs/design-m3.md` (sections 1 and 16, decisions 1, 3 and 6). | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
+| M4 Breadth | `providers.json`. Export, the other groups of the settings page, provider detection, notifications, installer. Urgent messages (steer) (section 4, F4; decision 1 of `docs/design-m3.md`). | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. |
 | After v1 | External members (section 6.5). Gemini CLI and the ACP driver. Windows and WSL. | Not planned. Each one needs its own spikes first. |
 
 State of M0 on 2026-12-03: M0 is complete.
@@ -1167,8 +1183,8 @@ The design depends on two vendor protocols that change often, so the largest ris
 | Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Resolved in M0: the raw protocol did interrupt, steer, and model and effort change (#5, D11). No sidecar. The fallback is one process per turn, which loses steer and the live model change. |
 | The drivers use interfaces that the vendors do not document | The Claude control requests (`initialize`, `get_context_usage`, `get_settings`, `mcp_status`, `set_model`, `apply_flag_settings`), the fields of `system/compact_boundary` after `pre_tokens`, and the transcript file format are not documented interfaces. A CLI update can remove them. | Each parser fails closed: an unknown shape gives "unknown", not a wrong value. `providers.json` is the fallback for the Claude model list. The recorded fixtures of section 13 show a change at once. |
 | Codex MCP isolation is a deny list | Codex has no strict flag. The driver disables the servers that it finds. A server that the user adds between the read and the start can load. | The driver checks the started servers after each `thread/start` and `thread/resume`, and stops the thread if a server other than the bus started (#9). |
-| The Ask preset of Codex depends on `untrusted` | The same value is refused as a configuration key ("no longer supported"). The vendor can remove the request parameter also. | The startup check of the Codex driver covers it. The replacement in the schema (`granular`) needs an experimental capability and is not tested (#12). |
-| The Codex sandbox and git worktrees | The `.git` data of a worktree is outside the working directory. In the preset Edit in worktree, which is the default, `git commit` by a Codex agent can fail in the `workspace-write` sandbox. Not tested (#12). | Test it at the start of M2, when worktrees land. `writableRoots` for the git directory is the candidate fix, and it is not tested. |
+| The Ask preset of Codex depended on `untrusted` | The same value is refused as a configuration key ("no longer supported"), and the vendor documentation retires it. | Resolved by decision 4 of `docs/design-m3.md`: Ask on Codex is `on-request` with the sandbox `read-only` (section 6.4). The cost: Ask on Codex asks less than Ask on Claude Code. Live check C1 tests it. The replacement in the schema (`granular`) needs an experimental capability and is not tested (#12). |
+| The Codex sandbox and git worktrees | The vendor page says that `.git` is read-only in the `workspace-write` sandbox, also the gitdir of a worktree. In the preset Edit in worktree, which is the default, `git commit` by a Codex agent fails in the sandbox. | Decision 4 of `docs/design-m3.md`: no git folder is writable from the sandbox. A commit asks: the model asks to run it with no sandbox, and Allow once runs it with no sandbox (section 6.4). A writable git common folder is refused: it lets a sandboxed agent write a hook or git configuration that a later git command outside the sandbox runs. Live check C2 tests the commit. |
 | The provider compacts before the app | The CLI compacts below the model window, and the Codex default threshold is not tested. | The window rule of section 8.4, and the supervisor accepts a provider-initiated compaction in each state. |
 | The terminal copy of an adopted session is still open | Two processes on one session diverge. | The confirmation step in F3. Where the provider exposes it, check for a running process on that session first. |
 | Shared rate limits | Several agents on one subscription login drain one allowance. | The concurrent-turn limit in section 7.5 and the `held` state. Several processes can share one login (#32). The failure at the limit is not tested for either CLI. |

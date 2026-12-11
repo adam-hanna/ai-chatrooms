@@ -11,7 +11,7 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 ## Current state
 
-Milestones M0 and M1 (PRD 13) are complete. The core runs a room of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools `send`, `members` and `read_log`, process cleanup, and the React UI of one room. Milestone M2 is in progress.
+Milestones M0, M1 and M2 (PRD 13) are complete. The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (except `request_compact` and `permission_prompt`), routing and guardrails, worktrees, process cleanup, and the React UI with the New room wizard and templates. Milestone M3 ("Sessions and context") is in progress.
 
 - `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below.
 - `store/` opens SQLite in WAL mode in the data directory (see "Data directory" below) and runs the migrations in `src-tauri/migrations/` at start. It has one write connection and a read-only pool.
@@ -21,7 +21,9 @@ Milestones M0 and M1 (PRD 13) are complete. The core runs a room of Claude Code 
 
 The engineering design for M1 is `docs/design.md`. It fixes the module map, the shared types, the driver trait, the store API, the actor layout and the UI boundary.
 
-The engineering design for M2 is `docs/design-m2.md`. It changes the M1 contracts that its section 13 lists, and its section 15 holds the decisions of the owner. Read it before you write M2 code. The M2 contracts (types, migration, stubs and hand-off points) are in the code since issue #213. A stub returns a `NotImplemented` error until the issue that owns its file builds it.
+The engineering design for M2 is `docs/design-m2.md`. It changes the M1 contracts that its section 13 lists, and its section 15 holds the decisions of the owner. The M2 contracts (types, migration, stubs and hand-off points) are in the code since issue #213.
+
+The engineering design for M3 is `docs/design-m3.md`. It changes the M1 and M2 contracts that its section 15 lists. Its section 16 lists the PRD changes, and its section 17 holds the decisions of the owner (accepted on 2026-12-10, PR #269). `docs/design-m3-issues.md` gives the issues of each wave and the files that each issue owns. Read `docs/design-m3.md` before you write M3 code. Issue #270 puts the M3 contracts (types, migration, trait, commands, stubs) in the code. A stub returns a `NotImplemented` error until the issue that owns its file builds it.
 
 The code blocks of each design are the contract between the issues of its milestone: change a contract only together with that document, in the same PR. Each issue lists the files that it owns. Do not edit a file that your issue does not own.
 
@@ -182,8 +184,9 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - A driver judges a Claude turn by `terminal_reason`, then `is_error`, then `subtype`. It never uses the exit code alone (PRD 6.1).
 - A stop of a turn also cancels each steered message that has not started (PRD 6.1).
 - The app keeps each "Always allow" rule itself. The app never writes to the settings files of the user or of a CLI (PRD 4, F6, PRD 12).
+- The app does not isolate the permission rules of the Claude settings files (`docs/design-m3.md`, decision 10). The user settings (`~/.claude/settings.json`) and the project files that a repository can commit (`.claude/settings.json`, `.claude/settings.local.json`) apply to the agents. An allow rule in any of them lets an agent on Ask or Edit in worktree act with no request. Do not add `--setting-sources`: it is not tested, and it also drops the deny rules of the user. The help of the preset select and the docs say: "Allow rules in your Claude settings, and in `.claude/settings.json` of the repository, also apply." (PRD 6.4).
 - Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
-- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). Interim rule for M1 and M2: they have no approvals tray, so each agent runs on Full auto and the UI shows the warning badge. M3 adds the tray (PRD 13, M1; `docs/design-m2.md`, decision 1).
+- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). The interim rule of M1 and M2 ("each agent runs on Full auto", PRD 13, M1; `docs/design-m2.md`, decision 1) ends with M3. M3 adds the approvals tray, and the hub writes the preset of the agent form (`docs/design-m3.md`, section 7.1). Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (`docs/design-m3.md`, decision 8). Do not change their preset in a migration.
 - The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
 - Database changes are migrations from day one. Do not edit or rename a migration after it is merged into `develop`. Add a new one ("Parallel work" above).
 
