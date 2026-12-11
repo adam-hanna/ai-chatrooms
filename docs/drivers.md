@@ -4058,3 +4058,38 @@ The run hit no rate limit. No Codex turn failed, and no turn error text was reco
 ### New CLI output
 
 The run had two output kinds that no committed fixture had: the Codex `item/started` and `item/completed` of a `reasoning` item (`summary` and `content` empty). The fixture `codex-0.158.0/app-server-reasoning/` holds one turn with these items, and the Codex parser tests replay it. Claude Code 2.1.341 gave no new output kind. Its version is not in the `TESTED_VERSIONS` of the Claude parser, so the tests do not replay a fixture of it.
+
+## M3 live checks (#271)
+
+`src-tauri/tests/live_m3_checks.rs` holds the live checks C1 to C9 of `docs/design-m3.md`, section 14.3. Each check replaces a "not tested" that design-m3 sections 5.2, 5.3 and 10.2 depend on. The checks talk the raw protocols (stream-json control messages and app-server JSON-RPC), with the launch settings of the drivers: the Claude arguments of `launch.rs` with the mode of the preset and `--permission-prompt-tool stdio`, and the Codex parameters of `thread_start_params` with the approval policy and the sandbox of the preset. The drivers on `develop` do not have the M3 answers yet.
+
+**Status: not run yet.** The orchestrator runs it one time, with the approval of the owner, and then writes the results here: the CLI versions, the exact messages (scrubbed), the turn count of each check, and "Not tested" for each point that stays open.
+
+### The run
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_m3_checks -- --nocapture --test-threads=1
+```
+
+- Without `AICHATROOMS_LIVE_TESTS=1`, the test prints "skipped" and starts no process. It reads both model variables first and fails before it starts a process when one is missing. Each process runs with the effort `low`.
+- The test stops at 11 real turns, the sum of the plan below, and at the plan of each check. It counts each turn before the turn starts, and also each turn that a CLI starts by itself. It tries nothing again.
+- Time limits: 40 minutes for the run, 12 minutes for each group, 240 s for each turn, 120 s for the first request of a turn, 25 s for a second request, 60 s for the end of a turn after a stop.
+- A failed group does not stop the other groups. Each check that a group did not answer gets the line "not answered in this run" with the reason. The run stops early only when it is not safe to go on: a process of the test is still alive after its stop, or a settings file of a CLI changed.
+- The results go to `src-tauri/target/tmp/live/live_m3_checks-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md` (one `RESULT <check>:` line for each check, and lines of facts), `records/m3_checks/<group>/` (stdout, arguments, stdin and stderr of each process) and `core-m3_checks.log`. Each file is scrubbed, and the leak check reads each file at the end, also when a check fails.
+
+| Group | Checks | Real turns |
+| --- | --- | --- |
+| `c1` | C1 Codex Ask (`on-request` + `read-only`): an edit, `ls`, `touch` with no escalation, `touch` with escalation; `untrusted` and `granular` on `thread/start` (no turn). C8 the bus call on Ask. C9 `thread/list` and `thread/read` (no turn). | 2 |
+| `c2` | C2 Codex Edit in worktree in a git worktree (`writableRoots: []`): `git commit` in the sandbox, then with escalation and Allow once. A write from the sandbox to `<common dir>/config`, a file in `<common dir>/hooks/`, `<worktree gitdir>/HEAD` and a file in `<common dir>/info/`, with a write in the worktree as the control. | 3 (2 when `command/exec` gives a valid probe) |
+| `c3` | C3 Claude `acceptEdits` in a git worktree: `git commit`. C5 the bus call and a `Write` on `acceptEdits` with `--permission-prompt-tool stdio` and `--allowedTools mcp__room`. C6 `get_context_usage` with `detail: "summary"` (no turn). | 1 |
+| `c4` | C4 Claude on `default`: two `Read` calls in parallel outside the working directory (two requests at once?), an `interrupt` while a request waits (`control_cancel_request`? the `result`?), a deny with `interrupt: true` on the long-lived process. | 3 |
+| `c7` | C7 Codex on Ask: two requests at once on one thread, `turn/interrupt` while a request waits (`serverRequest/resolved`?), the decision `cancel`. | 2 |
+
+### Safety of the run
+
+- Each agent works in a new throwaway directory of the test, below the temporary folder of the system, with its own git repository. The worktrees of C2 and C3 have the layout of the app (`<repo>/.aichatrooms/worktrees/live/<member>`). Each git command of the test and of the agents runs with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`. Each repository has a local identity, no signing, and a local `core.hooksPath`.
+- An answer of the test allows only the action of the prompt, inside the directory of the check. Each other request gets a deny. No answer carries a rule that a CLI writes to a file (no `updatedPermissions`, no `acceptWithExecpolicyAmendment`).
+- Each Claude process has `--strict-mcp-config` and no `--bare`. The bus URL goes only into the MCP configuration file (mode 0600) or the thread `config` on stdin. The end of the run checks the arguments of each recorded process and the core log for a token.
+- Each process starts and stops through the process manager. Only a process with the same pid and start time gets a signal.
+- The test code never opens a file in `~/.claude`, `~/.claude.json` or `~/.codex`. The Codex thread `config` trusts the working directory, so Codex does not write `~/.codex/config.toml` (#194). The settings files of the CLIs must have the same size and modification time at the end.
