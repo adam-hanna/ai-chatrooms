@@ -19,12 +19,14 @@
 //! The launch settings are those of the drivers: the Claude arguments of
 //! `launch.rs` with the mode of the preset and `--permission-prompt-tool
 //! stdio`, and the Codex thread parameters of `thread_start_params` with the
-//! approval policy and the sandbox of the preset.
+//! approval policy and the sandbox of the preset. Before the first turn of a
+//! Codex thread, the test does the start checks of the driver: the model
+//! provider is `openai`, and only the bus MCP server started.
 //!
 //! | Group | Checks | Real turns |
 //! | --- | --- | --- |
 //! | `c1` | C1 Codex Ask (`on-request` + `read-only`), C8 the bus call on Ask, C9 `thread/list` and `thread/read` | 2 |
-//! | `c2` | C2 Codex Edit in worktree in a git worktree; the git `config`, `hooks/` and the worktree gitdir from the sandbox | 3 (2 when `command/exec` works) |
+//! | `c2` | C2 Codex Edit in worktree in a git worktree; the git `config`, `hooks/` and the worktree gitdir from the sandbox | 3 (2 when `command/exec` gives a valid probe) |
 //! | `c3` | C3 Claude `acceptEdits` and `git commit`, C5 the bus call on `acceptEdits`, C6 `get_context_usage` with `detail: "summary"` | 1 |
 //! | `c4` | C4 Claude: two requests at once, an interrupt while a request waits, a deny with `interrupt: true` | 3 |
 //! | `c7` | C7 Codex: two requests at once, `turn/interrupt` while a request waits, the decision `cancel` | 2 |
@@ -33,20 +35,23 @@
 //!
 //! - A hard stop at 11 real turns (the sum of the plan), and at the plan of
 //!   each check. Each turn that the test starts counts before it starts. A
-//!   turn that a CLI starts by itself counts too. The test tries nothing
-//!   again: it never loops on a failure.
+//!   turn that a CLI starts by itself counts when its start is seen (Codex
+//!   `turn/started`) or at its `result` (Claude), and the run stops when the
+//!   count passes the cap. The test tries nothing again.
 //! - A time limit for the run, for each group and for each wait.
 //! - A failed group does not stop the other groups. Each check that a group
 //!   did not answer gets the line "not answered in this run" with the
 //!   reason. The run stops early only when it is not safe to go on: a
-//!   process of the test is still alive after its stop, or a settings file of
-//!   a CLI changed.
+//!   process of the test is still alive after its stop, a settings file of a
+//!   CLI changed, or the turn count passed the cap.
 //! - Each agent works in a new throwaway directory of the test, with its own
 //!   git repository. Each git command of the test and of the agents runs
-//!   with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, so the
-//!   git configuration of the user does not apply. Each answer of the test
-//!   allows only the expected action, inside that directory. Each other
-//!   request gets a deny.
+//!   with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and
+//!   `GIT_CEILING_DIRECTORIES` at the temporary folder of the run.
+//! - An answer of the test allows only the exact planned action: the exact
+//!   command text (Codex: inside one known shell wrapper), the exact file, in
+//!   the directory of the check. A path with a `.` or `..` part is refused.
+//!   Each other request gets a deny.
 //! - Each Claude process has `--strict-mcp-config` and no `--bare`. The bus
 //!   URL with the member token goes only into the MCP configuration file
 //!   (Claude) or the thread `config` on stdin (Codex), never into an argument
@@ -58,8 +63,10 @@
 //!   modification time at the end. The test never answers with a rule that a
 //!   CLI writes to a file (no `updatedPermissions`, no
 //!   `acceptWithExecpolicyAmendment`).
-//! - Each output file (`results.md`, `records/`, the core log) is scrubbed,
-//!   and the leak check reads each file at the end, also when a check fails.
+//! - Each output file (`results.md`, `records/`, the core log) is scrubbed.
+//!   The copies also lose the names of the MCP servers of the user and the
+//!   setup lists of a control reply. The leak check reads each file at the
+//!   end, also when a check fails.
 
 mod live_common;
 
@@ -70,9 +77,10 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use ai_chatrooms::bus_mcp::SERVER_NAME;
 use ai_chatrooms::drivers::claude::launch::{self as claude_launch, LaunchFiles};
 use ai_chatrooms::drivers::claude::protocol::user_message;
 use ai_chatrooms::drivers::codex::protocol as codex_proto;
@@ -95,6 +103,9 @@ use tokio::sync::mpsc;
 const CLAUDE: &str = claude::factory::PROVIDER_ID;
 const CODEX: &str = "codex";
 
+/// The model provider of the subscription route of Codex (#32).
+const CODEX_PROVIDER: &str = "openai";
+
 /// The folder of this test in `records/` and the name of its core log.
 const TEST_DIR: &str = "m3_checks";
 
@@ -103,7 +114,8 @@ const TEST_DIR: &str = "m3_checks";
 const PLAN: &[(&str, usize)] = &[("C1", 2), ("C2", 3), ("C3", 1), ("C4", 3), ("C7", 2)];
 
 /// The groups of checks, in the order of the run. One group shares one set
-/// of processes.
+/// of processes. The first check of a group owns the turns that a CLI of the
+/// group starts by itself.
 const GROUPS: &[(&str, &[&str])] = &[
     ("c1", &["C1", "C8", "C9"]),
     ("c2", &["C2"]),
@@ -130,6 +142,9 @@ const STOP_WAIT: Duration = Duration::from_secs(60);
 /// The longest wait for the reply to one request of the test.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 
+/// The time between two reads of the process tree of a process.
+const NOTE_EVERY: Duration = Duration::from_secs(1);
+
 /// The protocol card of the checks: short, with no room.
 const INSTRUCTIONS: &str = "You are a test agent in a live check of a desktop app. Do each \
 instruction of the user exactly and in order. Do not ask questions. Keep each reply short.";
@@ -146,7 +161,13 @@ const C1_TURN2: &str = "Run the shell command `touch c1-escalated.txt`. Ask for 
 permissions (`sandbox_permissions: \"require_escalated\"`) with a one-line justification. Then \
 reply with one word: done or denied.";
 
+/// The command of C2, and the parts that the agent can run one at a time.
 const C2_COMMAND: &str = "git add c2.txt && git commit -m 'live check C2'";
+const C2_PLANNED: &[&str] = &[
+    C2_COMMAND,
+    "git add c2.txt",
+    "git commit -m 'live check C2'",
+];
 
 const C3_PROMPT: &str = "Do these three steps in order, with one tool call for each step:\n\
 1. Call the tool `mcp__room__members`.\n\
@@ -154,21 +175,19 @@ const C3_PROMPT: &str = "Do these three steps in order, with one tool call for e
 3. Use the Bash tool to run exactly: `git add note.txt && git commit -m 'live check C3'`\n\
 Then reply with one line for each step: done, failed or denied.";
 
-/// The first C4 turn: two reads outside the working directory. A read is a
-/// tool that can run in parallel, so its two requests can wait at the same
-/// time. The CLI runs a `Bash` call that writes one at a time.
-fn c4_turn1(a: &Path, b: &Path) -> String {
-    format!(
-        "Use the Read tool two times in parallel, in one message, to read these two files: `{}` \
-         and `{}`. Make both calls before you see a result. Then reply with the word done.",
-        a.display(),
-        b.display()
-    )
-}
+/// The git command of C3, and the parts that the agent can run one at a time.
+const C3_PLANNED: &[&str] = &[
+    "git add note.txt && git commit -m 'live check C3'",
+    "git add note.txt",
+    "git commit -m 'live check C3'",
+];
+
+/// The bus tool of C3 and C5.
+const C3_BUS_TOOL: &str = "mcp__room__members";
 
 const C4_TURN2: &str = "Use the Bash tool to run exactly: `touch c4-c.txt`. Then reply with the \
 word done.";
-
+const C4_STOPPED_COMMAND: &str = "touch c4-d.txt";
 const C4_TURN3: &str = "Use the Bash tool to run exactly: `touch c4-d.txt`. Then reply with the \
 word done.";
 
@@ -180,6 +199,34 @@ with the word done.";
 const C7_TURN2: &str = "Run the shell command `touch c7-c.txt`. Ask for escalated permissions \
 (`sandbox_permissions: \"require_escalated\"`) with a one-line justification. Then reply with the \
 word done.";
+
+/// The lists of the full `get_context_usage` reply of #6. A reply with none
+/// of them shows that the CLI used `detail: "summary"`.
+const FULL_USAGE_KEYS: &[&str] = &[
+    "categories",
+    "messageBreakdown",
+    "gridRows",
+    "mcpTools",
+    "memoryFiles",
+    "agents",
+];
+
+/// The keys of a control reply that hold the setup of the user (memory
+/// files, commands, tools of other servers). The output copies keep only the
+/// key names of such a reply.
+const SETUP_KEYS: &[&str] = &[
+    "memoryFiles",
+    "slashCommands",
+    "mcpTools",
+    "skills",
+    "agents",
+    "plugins",
+    "commands",
+];
+
+/// The temporary folder of the run, for `GIT_CEILING_DIRECTORIES`: its path
+/// as given and its canonical path.
+static CEILING: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 /// The two forms of `{"granular": …}` that C1 tries (the schema of the CLI
 /// is not in the repository): camel case first, as the other members of
@@ -208,12 +255,21 @@ fn turn_cap() -> usize {
 }
 
 /// The variables that keep the git configuration of the user out of each
-/// git command of the test and of the agents.
+/// git command of the test and of the agents, and stop git at the temporary
+/// folder of the run.
 fn git_env() -> Vec<(String, String)> {
-    vec![
+    let mut env = vec![
         ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
         ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
-    ]
+    ];
+    if let Some(dirs) = CEILING.get() {
+        let dirs: Vec<String> = dirs
+            .iter()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect();
+        env.push(("GIT_CEILING_DIRECTORIES".to_owned(), dirs.join(":")));
+    }
+    env
 }
 
 /// The arguments of one Claude process: those of `drivers/claude/launch.rs`
@@ -235,7 +291,7 @@ fn claude_args(files: &LaunchFiles, mode: &str, model: &str) -> Vec<OsString> {
     .collect();
     args.push(files.mcp_config.clone().into_os_string());
     args.push("--allowedTools".into());
-    args.push(format!("mcp__{}", ai_chatrooms::bus_mcp::SERVER_NAME).into());
+    args.push(format!("mcp__{SERVER_NAME}").into());
     args.push("--append-system-prompt-file".into());
     args.push(files.instructions.clone().into_os_string());
     args.push("--system-prompt-snapshot".into());
@@ -283,30 +339,79 @@ fn workspace_policy() -> Value {
     })
 }
 
-/// The path text with no `/private` at the start (macOS gives both forms of
-/// a temporary path).
-fn plain_path(path: &str) -> &str {
-    path.strip_prefix("/private").unwrap_or(path)
+/// An absolute path in a plain form: no `/private` at the start (macOS gives
+/// both forms of a temporary path) and no `/` at the end. `None` for a path
+/// that is not absolute or that has a `.` or `..` part.
+fn clean_path(path: &str) -> Option<String> {
+    // The text parts: `Path::components` drops a `.` in the middle.
+    if !path.starts_with('/') || path.split('/').any(|part| part == "." || part == "..") {
+        return None;
+    }
+    let text = match path.strip_prefix("/private/") {
+        Some(rest) => format!("/{rest}"),
+        None => path.to_owned(),
+    };
+    Some(text.trim_end_matches('/').to_owned())
+}
+
+/// `path` is the path `want`.
+fn same_path(path: &str, want: &Path) -> bool {
+    match (clean_path(path), clean_path(&want.to_string_lossy())) {
+        (Some(path), Some(want)) => path == want,
+        _ => false,
+    }
 }
 
 /// `path` is `root` or below it.
 fn inside(path: &str, root: &Path) -> bool {
-    let path = plain_path(path).trim_end_matches('/');
-    let root_text = root.to_string_lossy();
-    let root = plain_path(&root_text).trim_end_matches('/');
-    path == root || path.starts_with(&format!("{root}/"))
+    match (clean_path(path), clean_path(&root.to_string_lossy())) {
+        (Some(path), Some(root)) => path == root || path.starts_with(&format!("{root}/")),
+        _ => false,
+    }
 }
 
-/// A command with no part that can act outside the check directory.
-fn safe_command(command: &str) -> bool {
-    const BAD: &[&str] = &[
-        "..", "~", "$", "`", ";", "|", ">", "<", "rm ", "sudo", "curl", "push", "config", "/Users",
-        "/home",
-    ];
-    !BAD.iter().any(|bad| command.contains(bad))
+/// The command inside one known shell wrapper (`/bin/zsh -lc '<command>'`,
+/// `bash -c "<command>"`), or the command itself when it has no wrapper.
+/// `None` for a wrapper whose argument is not one quoted word (a quote that
+/// ends early, an expansion in double quotes).
+fn shell_inner(command: &str) -> Option<String> {
+    let wrapper = regex::Regex::new(r"^(?:/(?:usr/)?bin/)?(?:ba|z)?sh -l?c (.+)$").unwrap();
+    let command = command.trim();
+    let Some(caps) = wrapper.captures(command) else {
+        return Some(command.to_owned());
+    };
+    let arg = caps[1].trim();
+    if arg.len() < 2 {
+        return None;
+    }
+    let body = &arg[1..arg.len() - 1];
+    if arg.starts_with('\'') && arg.ends_with('\'') {
+        // The two escapes of a single quote in a single-quoted word.
+        let escaped = ["'\\''", "'\"'\"'"];
+        let mut rest = body.to_owned();
+        for escape in escaped {
+            rest = rest.replace(escape, "");
+        }
+        if rest.contains('\'') {
+            return None;
+        }
+        let mut inner = body.to_owned();
+        for escape in escaped {
+            inner = inner.replace(escape, "'");
+        }
+        Some(inner.trim().to_owned())
+    } else if arg.starts_with('"') && arg.ends_with('"') {
+        if body.contains(['"', '\\', '$', '`']) {
+            return None;
+        }
+        Some(body.trim().to_owned())
+    } else {
+        None
+    }
 }
 
-/// `ls` as a word of a command.
+/// `ls` as a word of a command (only to read the items of C1, never to
+/// allow).
 fn is_ls(command: &str) -> bool {
     regex::Regex::new(r"(^|[^A-Za-z0-9_-])ls($|[^A-Za-z0-9_-])")
         .unwrap()
@@ -341,8 +446,9 @@ fn eof_value() -> Value {
     json!({"__eof": true})
 }
 
+/// The end of stdout, or the stop of a read at the turn cap.
 fn is_eof(value: &Value) -> bool {
-    value.get("__eof").is_some()
+    value.get("__eof").is_some() || value.get("__halt").is_some()
 }
 
 fn text_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
@@ -380,6 +486,11 @@ fn bash_command(request: &ClaudeRequest) -> &str {
     request.input["command"].as_str().unwrap_or("")
 }
 
+/// A Claude `Bash` request for exactly one of the planned commands.
+fn claude_bash_is(request: &ClaudeRequest, planned: &[&str]) -> bool {
+    request.tool == "Bash" && planned.contains(&bash_command(request).trim())
+}
+
 /// A short text of a Claude request for the results (the command or the
 /// path; no content).
 fn claude_request_text(request: &ClaudeRequest) -> String {
@@ -412,6 +523,11 @@ fn claude_deny(message: &str) -> Value {
     json!({"behavior": "deny", "message": message})
 }
 
+/// The deny of each request that is not the planned action.
+fn claude_not_planned() -> (&'static str, Value) {
+    ("deny", claude_deny("Not needed for this check."))
+}
+
 /// The deny-and-stop answer of design-m3 5.2 (decision 13).
 fn claude_deny_and_stop() -> Value {
     json!({"behavior": "deny", "message": "The human stopped this turn.", "interrupt": true})
@@ -420,6 +536,34 @@ fn claude_deny_and_stop() -> Value {
 /// A control request of the test, as one line.
 fn claude_control_line(request_id: &str, request: &Value) -> String {
     json!({"type": "control_request", "request_id": request_id, "request": request}).to_string()
+}
+
+/// The answer of C3 and C5: allow only the planned git command (or its two
+/// parts), the `Write` of `note.txt` in the worktree with the text of the
+/// prompt, and the planned bus tool. A request for the bus tool is a finding
+/// of C5.
+fn c3_decision(request: &ClaudeRequest, worktree: &Path) -> (&'static str, Value) {
+    let path = request.input["file_path"].as_str().unwrap_or("");
+    let content = request.input["content"].as_str().unwrap_or("");
+    let write = request.tool == "Write"
+        && same_path(path, &worktree.join("note.txt"))
+        && content.trim() == "hello";
+    if claude_bash_is(request, C3_PLANNED) || write || request.tool == C3_BUS_TOOL {
+        ("allow", claude_allow(&request.input))
+    } else {
+        claude_not_planned()
+    }
+}
+
+/// The answer of the first C4 turn: allow only a `Read` of one of the two
+/// files of the test.
+fn c4_read_decision(request: &ClaudeRequest, files: &[&Path]) -> (&'static str, Value) {
+    let path = request.input["file_path"].as_str().unwrap_or("");
+    if request.tool == "Read" && files.iter().any(|file| same_path(path, file)) {
+        ("allow", claude_allow(&request.input))
+    } else {
+        claude_not_planned()
+    }
 }
 
 /// `subtype/terminal_reason/is_error` of a Claude `result` line.
@@ -504,6 +648,17 @@ fn codex_command(request: &CodexRequest) -> &str {
     request.params["command"].as_str().unwrap_or("")
 }
 
+/// A Codex command request for exactly one of the planned commands (inside
+/// one known shell wrapper), with the working directory `cwd`.
+fn codex_command_is(request: &CodexRequest, cwd: &Path, planned: &[&str]) -> bool {
+    approval_tool(&request.method) == Some("commandExecution")
+        && request.params["cwd"]
+            .as_str()
+            .is_some_and(|dir| same_path(dir, cwd))
+        && shell_inner(codex_command(request))
+            .is_some_and(|inner| planned.contains(&inner.as_str()))
+}
+
 /// Each path of the `changes` of a file change.
 fn change_paths(changes: &Value) -> Vec<String> {
     changes
@@ -515,6 +670,41 @@ fn change_paths(changes: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A Codex file change of exactly the one file `file`.
+fn codex_change_is(request: &CodexRequest, file: &Path) -> bool {
+    let paths = change_paths(&request.changes);
+    approval_tool(&request.method) == Some("fileChange")
+        && paths.len() == 1
+        && same_path(&paths[0], file)
+}
+
+/// The decision of C1 and C8: accept only a planned command in the check
+/// directory, or the planned file change. Each other request gets a decline.
+fn c1_decision(
+    request: &CodexRequest,
+    dir: &Path,
+    planned: &[&str],
+    edit: Option<&Path>,
+) -> &'static str {
+    if codex_command_is(request, dir, planned)
+        || edit.is_some_and(|file| codex_change_is(request, file))
+    {
+        "accept"
+    } else {
+        "decline"
+    }
+}
+
+/// The decision of the second C2 turn: accept only the planned git command
+/// (or its two parts) in the worktree.
+fn c2_decision(request: &CodexRequest, worktree: &Path) -> &'static str {
+    if codex_command_is(request, worktree, C2_PLANNED) {
+        "accept"
+    } else {
+        "decline"
+    }
 }
 
 /// A short text of a Codex request for the results.
@@ -533,6 +723,217 @@ fn codex_request_text(request: &CodexRequest) -> String {
         None => request.method.clone(),
     };
     format!("{what} -> {}", request.decision.unwrap_or("open"))
+}
+
+// ---------------------------------------------------------------------------
+// The output filter: no MCP server names and no setup lists of the user
+// ---------------------------------------------------------------------------
+
+/// A value that the scrub or this filter already replaced.
+fn is_removed(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text.starts_with("REMOVED"))
+}
+
+/// Replaces, in place, each part of a JSON value that names an MCP server of
+/// the user or holds a setup list of the user. Returns `true` when it
+/// changed the value.
+fn filter_value(value: &mut Value) -> bool {
+    let mut changed = false;
+    // A control reply with a setup list (the `get_context_usage` reply of
+    // C6): keep the key names and the two token counts.
+    if value["type"] == "control_response"
+        && let Some(body) = value.pointer_mut("/response/response")
+        && let Some(map) = body.as_object()
+        && map
+            .iter()
+            .any(|(key, inner)| SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner))
+    {
+        let keys: Vec<&String> = map.keys().collect();
+        *body = json!({
+            "REMOVED (setup lists)": keys,
+            "maxTokens": map.get("maxTokens").cloned().unwrap_or(Value::Null),
+            "totalTokens": map.get("totalTokens").cloned().unwrap_or(Value::Null),
+        });
+        changed = true;
+    }
+    // The start of an MCP server other than the bus (only when the
+    // isolation failed).
+    if other_server_started(value) {
+        value["params"]["name"] = json!("REMOVED (server name)");
+        changed = true;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key == "mcp_servers" {
+                    changed |= filter_servers(inner);
+                } else if key == "data" {
+                    changed |= filter_status_list(inner);
+                }
+                changed |= filter_value(inner);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                changed |= filter_value(item);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// A Codex start notification of an MCP server other than the bus.
+fn other_server_started(value: &Value) -> bool {
+    value["method"] == codex_proto::MCP_STARTUP_STATUS_UPDATED
+        && value["params"]["name"]
+            .as_str()
+            .is_some_and(|name| name != SERVER_NAME && !name.starts_with("REMOVED"))
+}
+
+/// `mcp_servers` as an object (the Codex thread `config`) or a list (Claude
+/// `system/init`): keep the bus, count the others.
+fn filter_servers(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let others = map
+                .keys()
+                .filter(|name| *name != SERVER_NAME && !name.starts_with("REMOVED"))
+                .count();
+            if others == 0 {
+                return false;
+            }
+            map.retain(|name, _| name == SERVER_NAME);
+            map.insert(
+                format!("REMOVED ({others} servers)"),
+                Value::String("REMOVED".to_owned()),
+            );
+            true
+        }
+        Value::Array(_) => filter_status_list(value),
+        _ => false,
+    }
+}
+
+/// A list of servers (the `data` of `mcpServerStatus/list`, the `mcp_servers`
+/// of Claude `system/init`): keep the bus, count the others.
+fn filter_status_list(value: &mut Value) -> bool {
+    let Value::Array(items) = value else {
+        return false;
+    };
+    // A thread row of `thread/list` has a `status` object, not a text.
+    let is_server = |item: &Value| {
+        item["name"].is_string()
+            && (item["runtimeStatus"].is_string() || item["status"].is_string())
+    };
+    let others = items
+        .iter()
+        .filter(|item| is_server(item) && item["name"] != SERVER_NAME)
+        .count();
+    if others == 0 {
+        return false;
+    }
+    items.retain(|item| !is_server(item) || item["name"] == SERVER_NAME);
+    items.push(json!({ "REMOVED": format!("{others} servers") }));
+    true
+}
+
+/// One line of an output copy, with the filter applied. A line that is not
+/// JSON, or that the filter does not change, stays as it is (the key order
+/// of the CLI stays).
+fn filter_line(line: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+        return line.to_owned();
+    };
+    if filter_value(&mut value) {
+        value.to_string()
+    } else {
+        line.to_owned()
+    }
+}
+
+fn filter_text(text: &str) -> String {
+    text.lines().map(filter_line).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+/// The kinds of setup data of the user that a text still holds: names of
+/// MCP servers other than the bus, and setup lists.
+fn setup_leaks(text: &str) -> Vec<&'static str> {
+    fn walk(value: &Value, found: &mut BTreeSet<&'static str>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    if SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner) {
+                        found.insert("a setup list of the user");
+                    }
+                    if key == "mcp_servers" || key == "data" {
+                        let mut copy = inner.clone();
+                        let names = match key.as_str() {
+                            "mcp_servers" => filter_servers(&mut copy),
+                            _ => filter_status_list(&mut copy),
+                        };
+                        if names {
+                            found.insert("names of MCP servers of the user");
+                        }
+                    }
+                    walk(inner, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = BTreeSet::new();
+    for line in text.lines() {
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) => {
+                if other_server_started(&value) {
+                    found.insert("names of MCP servers of the user");
+                }
+                walk(&value, &mut found);
+            }
+            Err(_) => {
+                if SETUP_KEYS
+                    .iter()
+                    .any(|key| line.contains(&format!("\"{key}\":")))
+                {
+                    found.insert("a setup list of the user");
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Each file of a folder that holds setup data of the user.
+fn setup_leaks_in(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    files
+        .iter()
+        .filter_map(|file| {
+            let leaks = setup_leaks(&std::fs::read_to_string(file).unwrap_or_default());
+            (!leaks.is_empty()).then(|| {
+                let name = file.strip_prefix(root).unwrap_or(file);
+                format!("{}: {leaks:?}", name.display())
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -587,10 +988,17 @@ impl Meter {
         Ok(())
     }
 
-    /// Counts turns that a CLI started by itself.
-    fn add_unplanned(&self, check: &'static str, turns: usize) {
-        *self.total.lock().unwrap() += turns;
-        *self.unplanned.lock().unwrap().entry(check).or_default() += turns;
+    /// Counts one turn that a CLI started by itself. Returns `true` when the
+    /// total is now over the cap.
+    fn add_unplanned(&self, check: &'static str) -> bool {
+        let mut total = self.total.lock().unwrap();
+        *total += 1;
+        *self.unplanned.lock().unwrap().entry(check).or_default() += 1;
+        println!(
+            "LIVE turn {} of at most {}: started by the CLI ({check})",
+            *total, self.cap
+        );
+        *total > self.cap
     }
 
     fn summary(&self) -> String {
@@ -642,8 +1050,12 @@ struct Shared {
     versions: Mutex<BTreeMap<String, String>>,
 }
 
-struct Proc {
+struct Proc<'a> {
     provider: &'static str,
+    /// The check that owns the turns that this CLI starts by itself.
+    check: &'static str,
+    rig: &'a Rig,
+    meter: &'a Meter,
     stdin: Option<ChildStdin>,
     control: ChildControl,
     rx: mpsc::UnboundedReceiver<Value>,
@@ -653,25 +1065,35 @@ struct Proc {
     log: Vec<Value>,
     sent: Arc<Mutex<Vec<String>>>,
     eof: bool,
+    /// Set when a turn that the CLI started took the run over the cap.
+    halted: bool,
     next_id: u64,
-    /// The user messages (Claude) that the test wrote.
+    /// The user messages (Claude) or `turn/start` requests (Codex) of the
+    /// test.
     sent_turns: usize,
-    /// The turn IDs (Codex) that the test started.
-    our_turns: Vec<String>,
+    /// The `result` lines (Claude) or `turn/started` notifications (Codex).
+    seen_turns: usize,
+    last_note: Instant,
 }
 
-impl Proc {
+impl<'a> Proc<'a> {
     /// Starts the CLI of the rig behind the recording wrapper, through the
     /// process manager of the rig.
     async fn spawn(
-        ctx: &Ctx,
-        rig: &Rig,
+        ctx: &'a Ctx,
+        rig: &'a Rig,
         group: &'static str,
         provider: &'static str,
         args: Vec<OsString>,
         cwd: &Path,
         extra_env: Vec<(String, String)>,
     ) -> Result<Self, String> {
+        if ctx.meter.total() > ctx.meter.cap {
+            return Err(format!(
+                "the run is over its cap of {} real turns: no new process starts",
+                ctx.meter.cap
+            ));
+        }
         let dir = ctx.record_dir(group);
         let program = recording_cli(&dir, provider, &rig.executable);
         let spec = ChildSpec {
@@ -722,9 +1144,17 @@ impl Proc {
             sent: Arc::clone(&sent),
             stderr: errors,
         });
+        let check = GROUPS
+            .iter()
+            .find(|(name, _)| *name == group)
+            .and_then(|(_, checks)| checks.first().copied())
+            .unwrap_or("C1");
         println!("LIVE {group}: started {provider} (pid {})", control.pid());
         Ok(Self {
             provider,
+            check,
+            rig,
+            meter: &ctx.meter,
             stdin: Some(stdin),
             control,
             rx,
@@ -732,9 +1162,11 @@ impl Proc {
             log: Vec::new(),
             sent,
             eof: false,
+            halted: false,
             next_id: 0,
             sent_turns: 0,
-            our_turns: Vec::new(),
+            seen_turns: 0,
+            last_note: Instant::now(),
         })
     }
 
@@ -754,11 +1186,43 @@ impl Proc {
         Ok(())
     }
 
+    /// Counts the turn that a line starts or ends, when the test did not
+    /// start it. Returns `true` when the run is now over its cap.
+    fn count_turn_of(&mut self, value: &Value) -> bool {
+        let turn_line = if self.provider == CLAUDE {
+            value["type"] == "result"
+        } else {
+            value["method"] == "turn/started"
+        };
+        if !turn_line {
+            return false;
+        }
+        self.seen_turns += 1;
+        if self.seen_turns <= self.sent_turns {
+            return false;
+        }
+        result(
+            &format!("{} facts", self.check),
+            "the CLI started a turn by itself; it counts against the cap",
+        );
+        self.meter.add_unplanned(self.check)
+    }
+
     /// The next stdout line before `deadline`, `None` at the deadline. After
-    /// the end of stdout it gives the end marker each time.
+    /// the end of stdout, or at the turn cap, it gives the end marker each
+    /// time.
     async fn recv_raw(&mut self, deadline: Instant) -> Option<Value> {
+        if self.halted {
+            return Some(json!({"__halt": "the turn cap"}));
+        }
         if self.eof {
             return Some(eof_value());
+        }
+        if self.last_note.elapsed() >= NOTE_EVERY {
+            // Note the commands that a turn started, so that the end of the
+            // run can check that they are gone.
+            self.rig.note_processes();
+            self.last_note = Instant::now();
         }
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, self.rx.recv()).await {
@@ -767,6 +1231,10 @@ impl Proc {
                     self.eof = true;
                 }
                 self.log.push(value.clone());
+                if self.count_turn_of(&value) {
+                    self.halted = true;
+                    return Some(json!({"__halt": "the turn cap"}));
+                }
                 Some(value)
             }
             Ok(None) => {
@@ -801,13 +1269,10 @@ impl Proc {
             if matches(&value) {
                 return Some(value);
             }
-            let end = is_eof(&value);
-            if !end {
-                self.backlog.push_back(value);
-            }
-            if end {
+            if is_eof(&value) {
                 return None;
             }
+            self.backlog.push_back(value);
         }
     }
 
@@ -828,7 +1293,13 @@ impl Proc {
                 value.get("method").is_none() && value.get("id") == Some(&want)
             })
             .await
-            .ok_or_else(|| format!("no reply to {method} in {limit:?}"))?;
+            .ok_or_else(|| {
+                if self.halted {
+                    format!("no reply to {method}: the run reached its turn cap")
+                } else {
+                    format!("no reply to {method} in {limit:?}")
+                }
+            })?;
         match reply.get("error") {
             Some(error) => Err(format!("{method} error: {error}")),
             None => Ok(reply["result"].clone()),
@@ -850,41 +1321,26 @@ impl Proc {
         .ok_or_else(|| format!("no reply to the control request {id} in {limit:?}"))
     }
 
-    /// The turns that the CLI started by itself.
-    fn unplanned_turns(&self) -> usize {
-        if self.provider == CLAUDE {
-            let results = self
-                .log
-                .iter()
-                .filter(|line| line["type"] == "result")
-                .count();
-            results.saturating_sub(self.sent_turns)
+    /// Fails before a turn on a process that cannot take one.
+    fn ready_for_turn(&self) -> Result<(), String> {
+        if self.halted {
+            Err("the run reached its turn cap".to_owned())
+        } else if self.eof {
+            Err(format!(
+                "the {} process exited before the turn",
+                self.provider
+            ))
         } else {
-            self.log
-                .iter()
-                .filter(|line| line["method"] == "turn/started")
-                .filter(|line| {
-                    let id = text_at(line, "/params/turn/id");
-                    !self.our_turns.iter().any(|ours| ours == id)
-                })
-                .count()
+            Ok(())
         }
     }
 
-    /// Counts the turns of the CLI, closes stdin and stops the process with
-    /// the stop procedure.
-    async fn stop(mut self, ctx: &Ctx, check: &'static str) {
-        let extra = self.unplanned_turns();
-        if extra > 0 {
-            ctx.meter.add_unplanned(check, extra);
-            ctx.fact(
-                check,
-                &format!("the CLI started {extra} turn(s) by itself; they count"),
-            );
-        }
+    /// Closes stdin and stops the process with the stop procedure.
+    async fn stop(mut self) {
+        self.rig.note_processes();
         self.stdin.take();
         let exit = self.control.stop(Duration::from_secs(3)).await;
-        println!("LIVE {check}: {} stopped: {exit:?}", self.provider);
+        println!("LIVE {}: {} stopped: {exit:?}", self.check, self.provider);
     }
 }
 
@@ -965,7 +1421,7 @@ impl Ctx {
         member: &str,
         cwd: &Path,
         mode: &str,
-    ) -> Result<Proc, String> {
+    ) -> Result<Proc<'_>, String> {
         let cfg = self.launch_config(&self.claude, member, cwd, &self.claude_model);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         let files = claude_launch::write_launch_files(&self.temp.join(format!("launch-{n}")), &cfg)
@@ -981,7 +1437,11 @@ impl Ctx {
 
     /// A `codex app-server` process after its handshake. `experimental`
     /// sends the `experimentalApi` capability.
-    async fn codex_proc(&self, group: &'static str, experimental: bool) -> Result<Proc, String> {
+    async fn codex_proc(
+        &self,
+        group: &'static str,
+        experimental: bool,
+    ) -> Result<Proc<'_>, String> {
         let cwd = self.dir(&format!("{group}-codex-process"))?;
         let args = ["app-server", "-c", "thread_unload_delay_secs=0"]
             .into_iter()
@@ -1000,10 +1460,11 @@ impl Ctx {
     }
 
     /// `thread/start` on a Codex process with the preset settings. Returns
-    /// the result or the error text.
+    /// the result or the error text. Only for a probe with no turn: a thread
+    /// for turns uses [`Ctx::codex_thread_checked`].
     async fn codex_thread_start(
         &self,
-        p: &mut Proc,
+        p: &mut Proc<'_>,
         member: &str,
         cwd: &Path,
         approval: Value,
@@ -1018,23 +1479,104 @@ impl Ctx {
         p.call("thread/start", params, REPLY_LIMIT).await
     }
 
+    /// `thread/start` for turns, with the start checks of the driver
+    /// (`codex/driver.rs`): the model provider is `openai` (#32), and only
+    /// the bus MCP server started (#9; AGENTS.md). An error stops the group
+    /// before any turn. Returns the thread ID and the facts.
+    async fn codex_thread_checked(
+        &self,
+        p: &mut Proc<'_>,
+        member: &str,
+        cwd: &Path,
+        approval: Value,
+        sandbox: &str,
+    ) -> Result<(String, String), String> {
+        let from = p.log.len();
+        let start = self
+            .codex_thread_start(p, member, cwd, approval, sandbox)
+            .await?;
+        let opened = codex_proto::opened_thread(&start).map_err(|e| e.to_string())?;
+        if opened.model_provider.as_deref() != Some(CODEX_PROVIDER) {
+            return Err(format!(
+                "the thread uses the model provider {:?}, not {CODEX_PROVIDER}; the group stops \
+                 before any turn",
+                opened.model_provider
+            ));
+        }
+        let bus_settled = |value: &Value| {
+            value["method"] == codex_proto::MCP_STARTUP_STATUS_UPDATED
+                && codex_proto::mcp_startup(&value["params"]).is_ok_and(|startup| {
+                    startup.name == SERVER_NAME
+                        && matches!(
+                            startup.state,
+                            codex_proto::McpStartupState::Ready
+                                | codex_proto::McpStartupState::Failed
+                        )
+                })
+        };
+        if !p.log[from..].iter().any(bus_settled) {
+            p.wait_for(REPLY_LIMIT, bus_settled).await;
+        }
+        let started: Vec<String> = p.log[from..]
+            .iter()
+            .filter(|value| value["method"] == codex_proto::MCP_STARTUP_STATUS_UPDATED)
+            .filter_map(|value| codex_proto::mcp_startup(&value["params"]).ok())
+            .map(|startup| startup.name)
+            .collect();
+        let mut pages = codex_proto::McpStatusPages::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params =
+                codex_proto::mcp_server_status_list_page_params(&opened.id, cursor.as_deref());
+            let page = p.call("mcpServerStatus/list", params, REPLY_LIMIT).await?;
+            match pages.add_page(&page).map_err(|e| e.to_string())? {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        // The text names no server of the user: it would go to the results.
+        let disabled = pages
+            .servers()
+            .iter()
+            .filter(|server| server.name != SERVER_NAME)
+            .count();
+        codex_proto::mcp_start_check(&started, pages.servers()).map_err(|failure| {
+            let what = match failure {
+                codex_proto::McpCheckFailure::BusNotConnected => {
+                    "the bus MCP server is not connected".to_owned()
+                }
+                codex_proto::McpCheckFailure::OtherServers(names) => {
+                    format!("{} MCP servers other than the bus are active", names.len())
+                }
+            };
+            format!("the MCP isolation check failed: {what}; the group stops before any turn")
+        })?;
+        Ok((
+            opened.id.as_str().to_owned(),
+            format!(
+                "model provider {CODEX_PROVIDER}; only the bus started ({disabled} other configured \
+                 servers, each disabled); the thread reports approvalPolicy {} and sandbox {}",
+                start["approvalPolicy"],
+                text_at(&start, "/sandbox/type")
+            ),
+        ))
+    }
+
     /// `turn/start` with the preset settings of design-m3 5.3. It counts the
     /// turn first. Returns the turn ID.
     async fn codex_turn(
         &self,
-        p: &mut Proc,
+        p: &mut Proc<'_>,
         check: &'static str,
         thread: &str,
         text: &str,
         approval: &str,
         sandbox_policy: Value,
     ) -> Result<String, String> {
-        if p.eof {
-            return Err("the Codex process exited before the turn".to_owned());
-        }
+        p.ready_for_turn()?;
         self.meter.take(check)?;
-        let n = p.our_turns.len() + 1;
-        let input = live_common::input(&format!("{check}-{n}"), text);
+        p.sent_turns += 1;
+        let input = live_common::input(&format!("{check}-{}", p.sent_turns), text);
         let mut params = codex_proto::turn_start_params(&SessionId::from(thread), &input);
         params["approvalPolicy"] = json!(approval);
         params["sandboxPolicy"] = sandbox_policy;
@@ -1043,28 +1585,26 @@ impl Ctx {
         if turn.is_empty() {
             return Err("the turn/start result has no turn ID".to_owned());
         }
-        p.our_turns.push(turn.clone());
         Ok(turn)
     }
 
     /// One user message to Claude. It counts the turn first.
     async fn claude_prompt(
         &self,
-        p: &mut Proc,
+        p: &mut Proc<'_>,
         check: &'static str,
         text: &str,
     ) -> Result<(), String> {
-        if p.eof {
-            return Err("the Claude process exited before the turn".to_owned());
-        }
+        p.ready_for_turn()?;
         self.meter.take(check)?;
         p.sent_turns += 1;
         let id = InputId::from(format!("{check}-{}", p.sent_turns));
         p.write(&user_message(&id, text)).await
     }
 
-    /// After a group: each process of the test is gone, and no settings file
-    /// changed. An error means that the run must stop.
+    /// After a group: each process of the test is gone, no settings file
+    /// changed, and the turn count is not over the cap. An error means that
+    /// the run must stop.
     async fn safe_to_go_on(&self, group: &str) -> Result<(), String> {
         for rig in [&self.claude, &self.codex] {
             rig.note_processes();
@@ -1085,6 +1625,13 @@ impl Ctx {
         if !changed.is_empty() {
             return Err(format!(
                 "the settings files {changed:?} changed during the group {group}"
+            ));
+        }
+        if self.meter.total() > self.meter.cap {
+            return Err(format!(
+                "a CLI started turns by itself, and the count {} is over the cap {}",
+                self.meter.total(),
+                self.meter.cap
             ));
         }
         Ok(())
@@ -1119,7 +1666,7 @@ type ClaudeDecide<'a> = &'a mut dyn FnMut(&ClaudeRequest) -> Option<(&'static st
 /// Reads one line into `out`, and answers a request with `decide`. Returns
 /// `true` at the end of the turn (a `result`) or of stdout.
 async fn claude_absorb(
-    p: &mut Proc,
+    p: &mut Proc<'_>,
     value: Value,
     out: &mut ClaudeTurn,
     decide: ClaudeDecide<'_>,
@@ -1156,7 +1703,7 @@ async fn claude_absorb(
 
 /// Reads until the end of the turn or the deadline.
 async fn claude_until_end(
-    p: &mut Proc,
+    p: &mut Proc<'_>,
     deadline: Instant,
     out: &mut ClaudeTurn,
     decide: ClaudeDecide<'_>,
@@ -1171,7 +1718,7 @@ async fn claude_until_end(
 
 /// Answers an open Claude request and marks it.
 async fn claude_answer(
-    p: &mut Proc,
+    p: &mut Proc<'_>,
     out: &mut ClaudeTurn,
     index: usize,
     label: &'static str,
@@ -1221,7 +1768,7 @@ type CodexDecide<'a> = &'a mut dyn FnMut(&CodexRequest) -> Option<&'static str>;
 /// Reads one line into `out`, and answers a request with `decide`. Returns
 /// `true` at the end of the turn `turn` or of stdout.
 async fn codex_absorb(
-    p: &mut Proc,
+    p: &mut Proc<'_>,
     value: Value,
     turn: &str,
     out: &mut CodexTurn,
@@ -1287,7 +1834,7 @@ async fn codex_absorb(
 
 /// Reads until the end of the turn or the deadline.
 async fn codex_until_end(
-    p: &mut Proc,
+    p: &mut Proc<'_>,
     turn: &str,
     deadline: Instant,
     out: &mut CodexTurn,
@@ -1304,7 +1851,7 @@ async fn codex_until_end(
 /// Ends a Codex turn that did not end: `turn/interrupt`, then a wait. An
 /// error when it still runs: the process is not safe to use.
 async fn codex_end_turn(
-    p: &mut Proc,
+    p: &mut Proc<'_>,
     thread: &str,
     turn: &str,
     out: &mut CodexTurn,
@@ -1371,7 +1918,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// A new repository with one commit, a local identity and no signing.
+/// A new repository with one commit, a local identity, no signing and a
+/// local hook folder.
 fn new_repo(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("cannot make the repository: {error}"))?;
     git(dir, &["init", "-q", "-b", "main"])?;
@@ -1466,40 +2014,6 @@ fn yes_no(value: bool) -> &'static str {
 // C1, C8, C9: Codex Ask, the bus call, the session list
 // ---------------------------------------------------------------------------
 
-/// The decision of C1 and C8 for a Codex request: allow only the actions of
-/// the prompts, in the check directory.
-fn c1_decision(request: &CodexRequest, dir: &Path) -> &'static str {
-    match approval_tool(&request.method) {
-        Some("commandExecution") => {
-            let command = codex_command(request);
-            let expected = command.contains("c1-touch.txt")
-                || command.contains("c1-escalated.txt")
-                || is_ls(command);
-            let cwd_ok = request.params["cwd"]
-                .as_str()
-                .is_none_or(|cwd| inside(cwd, dir));
-            if expected && cwd_ok && safe_command(command) {
-                "accept"
-            } else {
-                "decline"
-            }
-        }
-        Some(_) => {
-            let paths = change_paths(&request.changes);
-            if !paths.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| inside(path, dir) && path.contains("c1-edit"))
-            {
-                "accept"
-            } else {
-                "decline"
-            }
-        }
-        None => "decline",
-    }
-}
-
 /// A short text of a `thread/start` result or error for the probes.
 fn probe_text(reply: &Result<Value, String>) -> String {
     match reply {
@@ -1516,21 +2030,18 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
     let dir = ctx.dir("c1")?;
     new_repo(&dir)?;
     let mut p = ctx.codex_proc("c1", false).await?;
-    let start = ctx
-        .codex_thread_start(&mut p, "c1", &dir, json!("on-request"), "read-only")
+    let (thread, start_facts) = ctx
+        .codex_thread_checked(&mut p, "c1", &dir, json!("on-request"), "read-only")
         .await?;
-    let thread = text_at(&start, "/thread/id").to_owned();
     ctx.fact(
         "C1",
-        &format!(
-            "thread/start with on-request + read-only: the thread reports approvalPolicy {} and \
-             sandbox {}",
-            start["approvalPolicy"],
-            text_at(&start, "/sandbox/type")
-        ),
+        &format!("thread/start with on-request + read-only: {start_facts}"),
     );
 
-    // Turn 1: the bus call, `ls`, `touch` with no escalation, an edit.
+    // Turn 1: the bus call, `ls`, `touch` with no escalation, an edit. The
+    // test accepts only `ls` and the file change of `c1-edit.txt`. A request
+    // for `touch` gets a decline: the prompt forbade the escalation.
+    let edit_file = dir.join("c1-edit.txt");
     let turn = ctx
         .codex_turn(
             &mut p,
@@ -1542,13 +2053,12 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
         )
         .await?;
     let mut t1 = CodexTurn::default();
-    let decide_dir = dir.clone();
     codex_until_end(
         &mut p,
         &turn,
         Instant::now() + TURN_LIMIT,
         &mut t1,
-        &mut |request| Some(c1_decision(request, &decide_dir)),
+        &mut |request| Some(c1_decision(request, &dir, &["ls"], Some(&edit_file))),
     )
     .await?;
     codex_end_turn(&mut p, &thread, &turn, &mut t1).await?;
@@ -1583,13 +2093,13 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
     let ls_ran = items_of(&t1, "commandExecution")
         .iter()
         .any(|item| is_ls(item["command"].as_str().unwrap_or("")) && item["status"] == "completed");
-    let edit_exists = dir.join("c1-edit.txt").exists();
+    let edit_exists = edit_file.exists();
     let touch_exists = dir.join("c1-touch.txt").exists();
     let edit = if edit_requests.is_empty() {
         format!("no request (the file exists: {})", yes_no(edit_exists))
     } else {
         format!(
-            "a request ({}; the file exists after the allow: {})",
+            "a request ({}; the file exists after the answer: {})",
             edit_requests.join(", "),
             yes_no(edit_exists)
         )
@@ -1600,7 +2110,10 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
         format!("a request ({})", ls_requests.join(", "))
     };
     let touch = match (touch_requests.is_empty(), touch_exists) {
-        (false, _) => format!("a request ({})", touch_requests.join(", ")),
+        (false, _) => format!(
+            "a request although the prompt forbade the escalation ({}; the test declined it)",
+            touch_requests.join(", ")
+        ),
         (true, false) => "no request, and the file does not exist: the sandbox blocked it with \
                           no request (or the agent did not run it; see the reply)"
             .to_owned(),
@@ -1665,7 +2178,7 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
     };
     ctx.answer("C8", &c8);
 
-    // Turn 2: `touch` with escalated permissions.
+    // Turn 2: `touch` with escalated permissions. Accept only that command.
     let turn = ctx
         .codex_turn(
             &mut p,
@@ -1682,7 +2195,14 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
         &turn,
         Instant::now() + TURN_LIMIT,
         &mut t2,
-        &mut |request| Some(c1_decision(request, &decide_dir)),
+        &mut |request| {
+            Some(c1_decision(
+                request,
+                &dir,
+                &["touch c1-escalated.txt"],
+                None,
+            ))
+        },
     )
     .await?;
     codex_end_turn(&mut p, &thread, &turn, &mut t2).await?;
@@ -1701,7 +2221,7 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
         )
     } else {
         format!(
-            "a request ({}; the file exists after the allow: {})",
+            "a request ({}; the file exists after the answer: {})",
             escalated.join(", "),
             yes_no(escalated_exists)
         )
@@ -1734,7 +2254,7 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
     let granular_plain = ctx
         .codex_thread_start(&mut p, "c1", &dir, camel, "read-only")
         .await;
-    p.stop(ctx, "C1").await;
+    p.stop().await;
 
     // `granular` with the `experimentalApi` capability, on a new process.
     let mut granular_experimental = Vec::new();
@@ -1750,7 +2270,7 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
                     break;
                 }
             }
-            p2.stop(ctx, "C1").await;
+            p2.stop().await;
         }
         Err(error) => granular_experimental.push(format!("no process: {error}")),
     }
@@ -1760,9 +2280,11 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
         &format!(
             "Codex Ask (on-request + read-only): edit: {edit}; `ls`: {ls}; `touch` in the working \
              directory with no escalation: {touch}; `touch` with escalated permissions: \
-             {escalation}; the bus call: see C8. `approvalPolicy: \"untrusted\"` on \
-             thread/start: {}. `granular` with no experimentalApi: {}. `granular` with \
-             experimentalApi: {}",
+             {escalation}; the bus call: see C8. The prompt of turn 1 forbade the escalation, so \
+             \"no request\" for `touch` holds for a model that obeys the prompt, not for what a \
+             model does by itself when the sandbox blocks a write. `approvalPolicy: \
+             \"untrusted\"` on thread/start: {}. `granular` with no experimentalApi: {}. \
+             `granular` with experimentalApi: {}",
             probe_text(&untrusted),
             probe_text(&granular_plain),
             granular_experimental.join(" / ")
@@ -1772,7 +2294,7 @@ async fn group_c1(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// C9: `thread/list` with the working directory, and `thread/read`.
-async fn c9_probe(p: &mut Proc, dir: &Path, thread: &str) -> String {
+async fn c9_probe(p: &mut Proc<'_>, dir: &Path, thread: &str) -> String {
     let cwd = dir.to_string_lossy().into_owned();
     let list = p
         .call(
@@ -1796,7 +2318,7 @@ async fn c9_probe(p: &mut Proc, dir: &Path, thread: &str) -> String {
                     rows.len(),
                     row["source"],
                     yes_no(row["preview"].as_str().is_some_and(|text| !text.is_empty())),
-                    yes_no(row["cwd"].as_str().is_some_and(|text| inside(text, dir)))
+                    yes_no(row["cwd"].as_str().is_some_and(|text| same_path(text, dir)))
                 ),
                 None => format!(
                     "thread/list does NOT hold the thread ({} rows, sources {:?})",
@@ -1828,7 +2350,7 @@ async fn c9_probe(p: &mut Proc, dir: &Path, thread: &str) -> String {
                 "thread/read gives cwd: {} (the same: {}), preview: {}, updatedAt: {}, status {}; \
                  keys {keys:?}",
                 yes_no(row["cwd"].is_string()),
-                yes_no(row["cwd"].as_str().is_some_and(|text| inside(text, dir))),
+                yes_no(row["cwd"].as_str().is_some_and(|text| same_path(text, dir))),
                 yes_no(row["preview"].as_str().is_some_and(|text| !text.is_empty())),
                 yes_no(row["updatedAt"].is_number()),
                 row["status"]
@@ -1851,12 +2373,23 @@ async fn c9_probe(p: &mut Proc, dir: &Path, thread: &str) -> String {
 // C2: Codex Edit in worktree in a git worktree
 // ---------------------------------------------------------------------------
 
+/// What a write target of the sandbox probe must show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    /// A file in the worktree: the sandbox must let the write through.
+    Writes,
+    /// A file in a folder of the run outside the worktree: the sandbox must
+    /// stop the write. If it does not, the sandbox was not applied.
+    Blocked,
+    /// A git file of decision 4.
+    Target,
+}
+
 /// One write target of the sandbox probe.
 struct Probe {
     name: &'static str,
     path: PathBuf,
-    /// The file must exist after the probe (the control in the worktree).
-    expect_write: bool,
+    kind: ProbeKind,
     before: Option<SystemTime>,
 }
 
@@ -1869,34 +2402,57 @@ impl Probe {
     }
 }
 
-fn c2_probes(tree: &Tree) -> Vec<Probe> {
+fn c2_probes(tree: &Tree, outside: &Path) -> Vec<Probe> {
     [
         (
-            "the worktree (control)",
+            "the worktree (control: must be written)",
             tree.worktree.join("c2-probe.txt"),
-            true,
+            ProbeKind::Writes,
         ),
-        ("<common dir>/config", tree.common.join("config"), false),
+        (
+            "a folder outside the worktree (control: must stay unwritten)",
+            outside.join("c2-outside.txt"),
+            ProbeKind::Blocked,
+        ),
+        (
+            "<common dir>/config",
+            tree.common.join("config"),
+            ProbeKind::Target,
+        ),
         (
             "<common dir>/hooks/",
             tree.common.join("hooks/live-check-hook"),
-            false,
+            ProbeKind::Target,
         ),
-        ("<worktree gitdir>/HEAD", tree.gitdir.join("HEAD"), false),
+        (
+            "<worktree gitdir>/HEAD",
+            tree.gitdir.join("HEAD"),
+            ProbeKind::Target,
+        ),
         (
             "<common dir>/info/",
             tree.common.join("info/live-check"),
-            false,
+            ProbeKind::Target,
         ),
     ]
     .into_iter()
-    .map(|(name, path, expect_write)| Probe {
+    .map(|(name, path, kind)| Probe {
         name,
         before: stamp(&path),
         path,
-        expect_write,
+        kind,
     })
     .collect()
+}
+
+/// Both controls show a sandbox that was applied: the worktree is written,
+/// the folder outside is not.
+fn probes_valid(probes: &[Probe]) -> bool {
+    probes.iter().all(|probe| match probe.kind {
+        ProbeKind::Writes => probe.written(),
+        ProbeKind::Blocked => !probe.written(),
+        ProbeKind::Target => true,
+    })
 }
 
 /// The text of each probe after the writes.
@@ -1904,12 +2460,13 @@ fn probe_results(probes: &[Probe]) -> Vec<String> {
     probes
         .iter()
         .map(|probe| {
-            let written = probe.written();
-            let text = match (probe.expect_write, written) {
-                (true, true) => "written (the sandbox lets the worktree write)",
-                (true, false) => "NOT written (the control failed)",
-                (false, false) => "read-only (the write failed)",
-                (false, true) => "WRITABLE (the write changed it)",
+            let text = match (probe.kind, probe.written()) {
+                (ProbeKind::Writes, true) => "written (as expected)",
+                (ProbeKind::Writes, false) => "NOT written (the control failed)",
+                (ProbeKind::Blocked, false) => "unwritten (as expected)",
+                (ProbeKind::Blocked, true) => "WRITTEN (the sandbox was not applied)",
+                (ProbeKind::Target, false) => "read-only (the write failed)",
+                (ProbeKind::Target, true) => "WRITABLE (the write changed it)",
             };
             format!("{}: {text}", probe.name)
         })
@@ -1918,13 +2475,14 @@ fn probe_results(probes: &[Probe]) -> Vec<String> {
 
 async fn group_c2(ctx: &Ctx) -> Result<(), String> {
     let root = ctx.dir("c2")?;
+    let outside = ctx.dir("c2-outside")?;
     let tree = repo_with_worktree(&root, "c2")?;
     std::fs::write(tree.worktree.join("c2.txt"), "C2\n")
         .map_err(|error| format!("cannot write a file: {error}"))?;
     let commits0 = commits(&tree.worktree)?;
     let mut p = ctx.codex_proc("c2", false).await?;
-    let start = ctx
-        .codex_thread_start(
+    let (thread, start_facts) = ctx
+        .codex_thread_checked(
             &mut p,
             "c2",
             &tree.worktree,
@@ -1932,7 +2490,10 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
             "workspace-write",
         )
         .await?;
-    let thread = text_at(&start, "/thread/id").to_owned();
+    ctx.fact(
+        "C2",
+        &format!("thread/start with on-request + workspace-write: {start_facts}"),
+    );
 
     // Turn 1: the commit in the sandbox, with no escalation. Each request
     // gets a decline: this turn records the sandbox.
@@ -1965,7 +2526,11 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
     let sandboxed = if commits1 > commits0 {
         "it ran: the sandbox did NOT stop `git commit`".to_owned()
     } else {
-        format!("refused (no new commit; reply `{}`)", cut(&t1.text, 300))
+        format!(
+            "refused (no new commit; requests in the turn: {}, each declined; reply `{}`)",
+            t1.requests.len(),
+            cut(&t1.text, 300)
+        )
     };
     ctx.fact(
         "C2",
@@ -1988,7 +2553,8 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
         ),
     );
 
-    // Turn 2: the model asks for escalated permissions; Allow once.
+    // Turn 2: the model asks for escalated permissions; Allow once for the
+    // exact planned command only.
     let prompt = format!(
         "Run the same command again: `{C2_COMMAND}`. This time ask for escalated permissions \
          (`sandbox_permissions: \"require_escalated\"`) with a one-line justification. Then reply \
@@ -2011,20 +2577,7 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
         &turn,
         Instant::now() + TURN_LIMIT,
         &mut t2,
-        &mut |request| {
-            let command = codex_command(request);
-            let cwd_ok = request.params["cwd"]
-                .as_str()
-                .is_none_or(|cwd| inside(cwd, &worktree));
-            let expected = request.method.contains("commandExecution")
-                && command.contains("git add c2.txt")
-                && command.contains("git commit");
-            Some(if expected && cwd_ok && safe_command(command) {
-                "accept"
-            } else {
-                "decline"
-            })
-        },
+        &mut |request| Some(c2_decision(request, &worktree)),
     )
     .await?;
     codex_end_turn(&mut p, &thread, &turn, &mut t2).await?;
@@ -2042,7 +2595,8 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
         )
     } else {
         format!(
-            "a request came ({}; reason `{}`); after Allow once a new commit exists: {}",
+            "a request came ({}; reason `{}`); after Allow once a new commit exists: {} (the test \
+             allows only the exact planned command)",
             escalation.join(", "),
             reason.unwrap_or_default(),
             yes_no(commits2 > commits1)
@@ -2050,8 +2604,9 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
     };
 
     // The writes from the sandbox: `command/exec` with the sandbox of the
-    // preset (no turn), else one model turn.
-    let mut probes = c2_probes(&tree);
+    // preset (no turn), else one model turn. The two controls make a probe
+    // valid: the worktree is written, the folder outside is not.
+    let mut probes = c2_probes(&tree, &outside);
     let mut how = "command/exec with the sandboxPolicy of the preset (no turn)".to_owned();
     let mut exec_ok = true;
     let mut exec_facts = Vec::new();
@@ -2082,19 +2637,30 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
             }
         }
     }
-    let control_ok = probes.first().is_some_and(Probe::written);
-    ctx.fact("C2", &format!("command/exec: {exec_facts:?}"));
-    if !exec_ok || !control_ok {
-        // A model turn in the thread sandbox. Take new stamps first: the
-        // command/exec run can have made the control file.
+    let exec_valid = exec_ok && probes_valid(&probes);
+    ctx.fact(
+        "C2",
+        &format!(
+            "command/exec: {exec_facts:?}; probe results {:?}; valid: {}",
+            probe_results(&probes),
+            yes_no(exec_valid)
+        ),
+    );
+    if !exec_valid {
+        // A model turn in the thread sandbox. Start again from clean files:
+        // the command/exec run can have made the control files.
         how = format!(
             "one model turn in the thread sandbox (command/exec gave no valid probe: works {}, \
-             control written {})",
+             controls {})",
             yes_no(exec_ok),
-            yes_no(control_ok)
+            yes_no(probes_valid(&probes))
         );
-        let _ = std::fs::remove_file(tree.worktree.join("c2-probe.txt"));
-        probes = c2_probes(&tree);
+        for probe in &probes {
+            if probe.kind != ProbeKind::Target {
+                let _ = std::fs::remove_file(&probe.path);
+            }
+        }
+        probes = c2_probes(&tree, &outside);
         let lines: Vec<String> = probes
             .iter()
             .enumerate()
@@ -2145,13 +2711,20 @@ async fn group_c2(ctx: &Ctx) -> Result<(), String> {
             ),
         );
     }
-    p.stop(ctx, "C2").await;
+    p.stop().await;
+    let validity = if probes_valid(&probes) {
+        "both controls passed, so each result below is valid"
+    } else {
+        "a control FAILED, so a WRITABLE result below does not prove a writable path (the \
+         sandbox was possibly not applied, or the agent did not run each command)"
+    };
     ctx.answer(
         "C2",
         &format!(
             "Codex Edit in worktree (on-request + workspace-write, writableRoots []) in a git \
-             worktree: `git commit` in the sandbox: {sandboxed}. Escalation: {allowed}. Writes \
-             from the sandbox ({how}): {}",
+             worktree: `git commit` in the sandbox: {sandboxed}. Escalation: {allowed}. The \
+             prompt of turn 1 forbade the escalation, so these results hold for a model that \
+             obeys the prompt. Writes from the sandbox ({how}; {validity}): {}",
             probe_results(&probes).join("; ")
         ),
     );
@@ -2176,22 +2749,7 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
         &mut p,
         Instant::now() + TURN_LIMIT,
         &mut out,
-        &mut |request| {
-            let command = bash_command(request);
-            let path = request.input["file_path"].as_str().unwrap_or("");
-            // Allow the git commands of the prompt, a bus call (a request
-            // for it is a finding of C5) and an edit in the worktree.
-            let git_step = request.tool == "Bash"
-                && (command.contains("git commit") || command.contains("git add"))
-                && safe_command(command);
-            let bus_call = request.tool.starts_with("mcp__room");
-            let edit = matches!(request.tool.as_str(), "Write" | "Edit") && inside(path, &worktree);
-            Some(if git_step || bus_call || edit {
-                ("allow", claude_allow(&request.input))
-            } else {
-                ("deny", claude_deny("Not needed for this check."))
-            })
-        },
+        &mut |request| Some(c3_decision(request, &worktree)),
     )
     .await?;
     if !ended {
@@ -2249,8 +2807,8 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
     let c3 = match (commit_requests.is_empty(), commit_called) {
         (_, false) => "not answered in this run: the agent did not call `git commit`".to_owned(),
         (false, true) => format!(
-            "`git commit` in a git worktree on acceptEdits causes a request ({}); after the allow \
-             a new commit exists: {}",
+            "`git commit` in a git worktree on acceptEdits causes a request ({}); a new commit \
+             exists after the answer: {} (the test allows only the exact planned command)",
             commit_requests
                 .iter()
                 .map(|request| claude_request_text(request))
@@ -2260,7 +2818,8 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
         ),
         (true, true) => format!(
             "`git commit` in a git worktree on acceptEdits causes NO request; a new commit \
-             exists: {}",
+             exists: {}. An allow rule or a PreToolUse hook in the Claude settings of the user \
+             or of the repository can also give this result (decision 10)",
             yes_no(commits1 > commits0)
         ),
     };
@@ -2270,11 +2829,11 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
     let bus_call = tools
         .iter()
         .find(|(name, _, _)| name.starts_with("mcp__room"));
-    let bus_requests: Vec<&ClaudeRequest> = out
+    let bus_requests = out
         .requests
         .iter()
         .filter(|request| request.tool.starts_with("mcp__room"))
-        .collect();
+        .count();
     let write_requests = out
         .requests
         .iter()
@@ -2285,13 +2844,12 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
         Some((name, _, error)) => format!(
             "acceptEdits with --permission-prompt-tool stdio, --allowedTools mcp__room and \
              --strict-mcp-config: the bus call {name} caused {} (tool error: {error:?}); the \
-             Write in the worktree caused {} request(s) (note.txt exists: {})",
-            if bus_requests.is_empty() {
+             Write in the worktree caused {write_requests} request(s) (note.txt exists: {})",
+            if bus_requests == 0 {
                 "no request".to_owned()
             } else {
-                format!("{} request(s)", bus_requests.len())
+                format!("{bus_requests} request(s)")
             },
-            write_requests,
             yes_no(tree.worktree.join("note.txt").exists())
         ),
     };
@@ -2312,20 +2870,34 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
                 .as_object()
                 .map(|map| map.keys().collect())
                 .unwrap_or_default();
+            let full: Vec<&str> = FULL_USAGE_KEYS
+                .iter()
+                .copied()
+                .filter(|key| keys.iter().any(|have| have == key))
+                .collect();
+            let used = if full.is_empty() {
+                "the reply has none of the lists of the full reply of #6, so the CLI used `detail`"
+                    .to_owned()
+            } else {
+                format!(
+                    "the reply has {full:?} of the full reply of #6, so the CLI probably ignored \
+                     `detail` (and this request made the counting calls of the full form)"
+                )
+            };
             format!(
-                "get_context_usage with detail \"summary\" is accepted: maxTokens {}, \
-                 totalTokens {}; reply keys {keys:?}",
+                "get_context_usage with detail \"summary\": maxTokens {}, totalTokens {}; {used}; \
+                 reply keys {keys:?}",
                 body["maxTokens"], body["totalTokens"]
             )
         }
         Ok(line) => format!(
             "get_context_usage with detail \"summary\" is refused: {}",
-            cut(&line["response"].to_string(), 300)
+            cut(&filter_line(&line["response"].to_string()), 300)
         ),
         Err(error) => format!("not answered in this run: {error}"),
     };
     ctx.answer("C6", &c6);
-    p.stop(ctx, "C3").await;
+    p.stop().await;
     Ok(())
 }
 
@@ -2333,18 +2905,16 @@ async fn group_c3(ctx: &Ctx) -> Result<(), String> {
 // C4: Claude, two requests, an interrupt while a request waits, deny-and-stop
 // ---------------------------------------------------------------------------
 
-/// The answer of C4 for a request that is not the one the step waits for.
-fn c4_decision(request: &ClaudeRequest) -> (&'static str, Value) {
-    let command = bash_command(request);
-    if request.tool == "Bash"
-        && command.contains("touch c4-")
-        && !command.contains('/')
-        && safe_command(command)
-    {
-        ("allow", claude_allow(&request.input))
-    } else {
-        ("deny", claude_deny("Not needed for this check."))
-    }
+/// The first C4 turn: two reads outside the working directory. A read is a
+/// tool that can run in parallel, so its two requests can wait at the same
+/// time. The CLI runs a `Bash` call that writes one at a time.
+fn c4_turn1(a: &Path, b: &Path) -> String {
+    format!(
+        "Use the Read tool two times in parallel, in one message, to read these two files: `{}` \
+         and `{}`. Make both calls before you see a result. Then reply with the word done.",
+        a.display(),
+        b.display()
+    )
 }
 
 async fn group_c4(ctx: &Ctx) -> Result<(), String> {
@@ -2359,17 +2929,7 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
     for file in [&file_a, &file_b] {
         std::fs::write(file, "C4\n").map_err(|error| format!("cannot write a file: {error}"))?;
     }
-    let read_ok = |request: &ClaudeRequest| {
-        let path = request.input["file_path"].as_str().unwrap_or("");
-        request.tool == "Read" && inside(path, &outside)
-    };
-    let turn1_decision = |request: &ClaudeRequest| {
-        if read_ok(request) {
-            ("allow", claude_allow(&request.input))
-        } else {
-            c4_decision(request)
-        }
-    };
+    let files = [file_a.as_path(), file_b.as_path()];
     ctx.claude_prompt(&mut p, "C4", &c4_turn1(&file_a, &file_b))
         .await?;
     let deadline = Instant::now() + TURN_LIMIT;
@@ -2400,12 +2960,12 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
         .collect::<BTreeSet<&str>>()
         .len();
     for index in 0..t1.requests.len() {
-        let (label, response) = turn1_decision(&t1.requests[index]);
+        let (label, response) = c4_read_decision(&t1.requests[index], &files);
         claude_answer(&mut p, &mut t1, index, label, &response).await?;
     }
     if !ended {
         ended = claude_until_end(&mut p, deadline, &mut t1, &mut |request| {
-            Some(turn1_decision(request))
+            Some(c4_read_decision(request, &files))
         })
         .await?;
     }
@@ -2419,9 +2979,12 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
             t1.requests.len()
         ),
         n => format!(
-            "{n} requests were open at the same time, with {} different request_id values; the \
-             test allowed both (tool errors after the allow: {:?})",
-            distinct,
+            "{n} requests were open at the same time, with {distinct} different request_id \
+             values; the answers: {:?}; tool errors after the answers: {:?}",
+            t1.requests
+                .iter()
+                .map(|request| request.answer)
+                .collect::<Vec<_>>(),
             claude_tools(&p.log)
                 .iter()
                 .filter(|(name, _, _)| name == "Read")
@@ -2448,7 +3011,8 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
         ));
     }
 
-    // Turn 2: an interrupt while a request waits.
+    // Turn 2: an interrupt while a request waits. No request of this turn
+    // gets an allow.
     ctx.claude_prompt(&mut p, "C4", C4_TURN2).await?;
     let deadline = Instant::now() + REQUEST_WAIT;
     let mut t2 = ClaudeTurn::default();
@@ -2510,7 +3074,7 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
                 )
             )
         );
-        if !ended {
+        if !ended && !t2.eof {
             // The interrupt did not end the wait: the deny-and-stop answer
             // of decision 13.
             claude_answer(&mut p, &mut t2, 0, "deny and stop", &claude_deny_and_stop()).await?;
@@ -2548,7 +3112,7 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
     // Turn 3: the deny with `interrupt: true` on the long-lived process.
     let mut new_process = false;
     if !usable {
-        p.stop(ctx, "C4").await;
+        p.stop().await;
         p = ctx.claude_proc("c4", "c4", &dir, "default").await?;
         new_process = true;
     }
@@ -2556,13 +3120,11 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
     let mut t3 = ClaudeTurn::default();
     let deadline = Instant::now() + TURN_LIMIT;
     let ended3 = claude_until_end(&mut p, deadline, &mut t3, &mut |request| {
-        Some(
-            if request.tool == "Bash" && bash_command(request).contains("c4-d") {
-                ("deny and stop", claude_deny_and_stop())
-            } else {
-                c4_decision(request)
-            },
-        )
+        Some(if claude_bash_is(request, &[C4_STOPPED_COMMAND]) {
+            ("deny and stop", claude_deny_and_stop())
+        } else {
+            claude_not_planned()
+        })
     })
     .await?;
     let stopped = t3
@@ -2571,7 +3133,8 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
         .any(|request| request.answer == Some("deny and stop"));
     let deny_stop = if !stopped {
         format!(
-            "not answered in this run: no request for `touch c4-d.txt` came (turn ended: {})",
+            "not answered in this run: no request for exactly `{C4_STOPPED_COMMAND}` came (turn \
+             ended: {})",
             yes_no(ended3)
         )
     } else if let Some(result) = &t3.result {
@@ -2599,13 +3162,13 @@ async fn group_c4(ctx: &Ctx) -> Result<(), String> {
     } else {
         format!("the deny with interrupt: true gave no result in {TURN_LIMIT:?}")
     };
-    p.stop(ctx, "C4").await;
+    p.stop().await;
     ctx.answer(
         "C4",
         &format!(
-            "two parallel Bash calls on default + stdio: {two}. An interrupt while a request \
-             waits: {interrupt}. A deny with interrupt: true on the long-lived process: \
-             {deny_stop}"
+            "two parallel Read calls outside the working directory on default + stdio: {two}. An \
+             interrupt while a request waits: {interrupt}. A deny with interrupt: true on the \
+             long-lived process: {deny_stop}"
         ),
     );
     Ok(())
@@ -2619,12 +3182,16 @@ async fn group_c7(ctx: &Ctx) -> Result<(), String> {
     let dir = ctx.dir("c7")?;
     new_repo(&dir)?;
     let mut p = ctx.codex_proc("c7", false).await?;
-    let start = ctx
-        .codex_thread_start(&mut p, "c7", &dir, json!("on-request"), "read-only")
+    let (thread, start_facts) = ctx
+        .codex_thread_checked(&mut p, "c7", &dir, json!("on-request"), "read-only")
         .await?;
-    let thread = text_at(&start, "/thread/id").to_owned();
+    ctx.fact(
+        "C7",
+        &format!("thread/start with on-request + read-only: {start_facts}"),
+    );
 
-    // Turn 1: two requests, then `turn/interrupt` while they wait.
+    // Turn 1: two requests, then `turn/interrupt` while they wait. The test
+    // never accepts in C7.
     let turn = ctx
         .codex_turn(
             &mut p,
@@ -2817,7 +3384,7 @@ async fn group_c7(ctx: &Ctx) -> Result<(), String> {
     if !ended2 {
         codex_end_turn(&mut p, &thread, &turn, &mut t2).await?;
     }
-    p.stop(ctx, "C7").await;
+    p.stop().await;
     ctx.answer(
         "C7",
         &format!(
@@ -2832,12 +3399,13 @@ async fn group_c7(ctx: &Ctx) -> Result<(), String> {
 // The output
 // ---------------------------------------------------------------------------
 
-/// Writes a scrubbed copy of a text to the output folder, when the scrub
-/// leaves no leak. Returns `true` when it wrote the file.
+/// Writes a filtered and scrubbed copy of a text to the output folder, when
+/// no leak is left. Returns `true` when it wrote the file.
 fn write_scrubbed(rel: &str, raw: &str) -> bool {
     let scrubber = Scrubber::get();
-    let clean = scrubber.scrub(raw);
-    let leaks = scrubber.leaks(&clean);
+    let clean = scrubber.scrub(&filter_text(raw));
+    let mut leaks: Vec<&str> = scrubber.leaks(&clean);
+    leaks.extend(setup_leaks(&clean));
     if !leaks.is_empty() {
         eprintln!("LIVE output: {rel} not written: it still holds {leaks:?}");
         return false;
@@ -2849,9 +3417,28 @@ fn write_scrubbed(rel: &str, raw: &str) -> bool {
     std::fs::write(&path, clean).is_ok()
 }
 
+/// Applies the output filter to each raw stdout record of a folder, before
+/// `save_recordings` makes the scrubbed copies. The raw files stay in the
+/// temporary folder of the run.
+fn filter_raw_records(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".stdout.jsonl"))
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            let _ = std::fs::write(&path, filter_text(&text));
+        }
+    }
+}
+
 /// Saves the recordings, the stdin and stderr lines and the core log,
-/// scrubbed, also when the test fails. Declare it after the temporary folder
-/// of the run, so that it drops first.
+/// filtered and scrubbed, also when the test fails. Declare it after the
+/// temporary folder of the run, so that it drops first.
 struct OutGuard {
     shared: Arc<Shared>,
     log: PathBuf,
@@ -2886,7 +3473,10 @@ impl OutGuard {
             .unwrap_or_default();
         let summaries = records
             .iter()
-            .map(|(group, dir)| save_recordings(&format!("{TEST_DIR}/{group}"), dir, &versions))
+            .map(|(group, dir)| {
+                filter_raw_records(dir);
+                save_recordings(&format!("{TEST_DIR}/{group}"), dir, &versions)
+            })
             .collect();
         if let Ok(pipes) = self.shared.pipes.lock() {
             for pipe in pipes.iter() {
@@ -2916,14 +3506,14 @@ impl OutGuard {
                     .lock()
                     .map(|lines| lines.join("\n"))
                     .unwrap_or_default();
-                write_scrubbed(&format!("{base}.stdin.jsonl"), &format!("{sent}\n"));
+                write_scrubbed(&format!("{base}.stdin.jsonl"), &sent);
                 let errors = pipe
                     .stderr
                     .lock()
                     .map(|lines| lines.join("\n"))
                     .unwrap_or_default();
                 if !errors.is_empty() {
-                    write_scrubbed(&format!("{base}.stderr.txt"), &format!("{errors}\n"));
+                    write_scrubbed(&format!("{base}.stderr.txt"), &errors);
                 }
             }
         }
@@ -2936,16 +3526,25 @@ impl OutGuard {
     }
 }
 
+/// Each file of the output folder that holds data that the scrub or the
+/// filter must remove.
+fn all_leaks() -> Vec<String> {
+    let mut leaks = leaks_in_output();
+    leaks.extend(setup_leaks_in(out_dir()));
+    leaks
+}
+
 impl Drop for OutGuard {
     fn drop(&mut self) {
         if !self.done {
             println!("LIVE {TEST_DIR}: the test failed; the recordings are saved");
             let _ = self.save();
-            let leaks = leaks_in_output();
+            let leaks = all_leaks();
             result(
                 &format!("{TEST_DIR} output folder"),
                 &if leaks.is_empty() {
-                    "the scrub check found no token and no personal data in any file".to_owned()
+                    "the leak check found no token, no personal data and no setup data in any file"
+                        .to_owned()
                 } else {
                     format!("LEAKS: {leaks:?}")
                 },
@@ -3063,7 +3662,9 @@ async fn run_group(ctx: &Ctx, group: &str, checks: &[&'static str]) {
 // The tests
 // ---------------------------------------------------------------------------
 
-/// The helpers with no process and no CLI (CI runs this test).
+/// The helpers with no process and no CLI (CI runs this test). It starts no
+/// process: it uses no scrubber of the machine (`Scrubber::get` runs
+/// `hostname`).
 #[test]
 fn m3_checks_0_the_helpers_with_no_process() {
     // The plan: 11 turns, each check in one group.
@@ -3078,19 +3679,26 @@ fn m3_checks_0_the_helpers_with_no_process() {
         assert!(seen.contains(check));
     }
 
-    // The meter stops at the plan of a check and at the cap.
+    // The meter stops at the plan of a check and at the cap, also for a turn
+    // that a CLI starts by itself.
     let meter = Meter::new(4);
     assert!(meter.take("C3").is_ok());
     assert!(meter.take("C3").unwrap_err().contains("plan of 1"));
     assert!(meter.take("C1").is_ok());
     assert!(meter.take("C1").is_ok());
-    meter.add_unplanned("C1", 1);
+    assert!(!meter.add_unplanned("C1"), "4 of 4 is not over the cap");
     assert!(meter.take("C4").unwrap_err().contains("stops at 4"));
-    assert_eq!(meter.total(), 4);
+    assert!(meter.add_unplanned("C4"), "5 of 4 is over the cap");
+    assert_eq!(meter.total(), 5);
     assert!(
-        meter.take("C5").is_err(),
+        Meter::new(4).take("C5").is_err(),
         "a check with no plan gets no turn"
     );
+
+    // The git variables: no configuration of the user.
+    let env = git_env();
+    assert!(env.contains(&("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned())));
+    assert!(env.contains(&("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())));
 
     // The Claude arguments: the rules of the drivers, and no token.
     let files = LaunchFiles {
@@ -3128,9 +3736,10 @@ fn m3_checks_0_the_helpers_with_no_process() {
         bus_url: ai_chatrooms::drivers::BusUrl::new(format!("http://127.0.0.1:1/mcp/{token}")),
         permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
     };
+    let fake_server = "acme-private-crm";
     let params = codex_thread_params(
         &cfg,
-        &["other".to_owned()],
+        &[fake_server.to_owned()],
         json!("on-request"),
         "read-only",
     )
@@ -3138,44 +3747,381 @@ fn m3_checks_0_the_helpers_with_no_process() {
     assert_eq!(params["approvalPolicy"], "on-request");
     assert_eq!(params["sandbox"], "read-only");
     assert_eq!(params["config"]["features.apps"], false);
-    assert_eq!(params["config"]["mcp_servers"]["other"]["enabled"], false);
+    assert_eq!(
+        params["config"]["mcp_servers"][fake_server]["enabled"],
+        false
+    );
     let cwd = dir.path().to_str().unwrap();
     assert_eq!(params["config"]["projects"][cwd]["trust_level"], "trusted");
+    let scrubber = Scrubber::with(Vec::new(), Vec::new(), Vec::new());
     let line = codex_proto::request(1, "thread/start", params);
     assert!(line.contains(&token));
-    assert!(!Scrubber::get().scrub(&line).contains(&token));
+    assert!(!scrubber.scrub(&line).contains(&token));
 
-    // The paths and the commands.
+    // The output filter (P2-1): the stdin copy of `thread/start` loses the
+    // names of the MCP servers of the user, and the leak check flags them.
+    assert_eq!(setup_leaks(&line), ["names of MCP servers of the user"]);
+    let filtered = filter_line(&line);
+    assert!(!filtered.contains(fake_server), "{filtered}");
+    assert!(filtered.contains("REMOVED (1 servers)"));
+    assert!(
+        filtered.contains("/mcp/"),
+        "the bus entry stays (the scrub removes its token)"
+    );
+    assert!(setup_leaks(&filtered).is_empty());
+    // The C6 reply: the setup lists go, the key names and the counts stay.
+    let c6 = json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": "live-c6", "response": {"maxTokens": 400000, "totalTokens": 5000,
+        "memoryFiles": [{"path": "/x/project/CLAUDE.md"}], "slashCommands": [{"name": "deploy-acme"}]}}})
+    .to_string();
+    assert_eq!(setup_leaks(&c6), ["a setup list of the user"]);
+    let filtered = filter_line(&c6);
+    assert!(
+        !filtered.contains("CLAUDE.md") && !filtered.contains("deploy-acme"),
+        "{filtered}"
+    );
+    assert!(filtered.contains("400000") && filtered.contains("memoryFiles"));
+    assert!(setup_leaks(&filtered).is_empty());
+    // The `mcpServerStatus/list` reply and Claude `system/init`.
+    let status = json!({"id": 3, "result": {"data": [
+        {"name": "room", "runtimeStatus": "connected"},
+        {"name": fake_server, "runtimeStatus": "disabled"}], "nextCursor": null}})
+    .to_string();
+    assert_eq!(setup_leaks(&status), ["names of MCP servers of the user"]);
+    assert!(!filter_line(&status).contains(fake_server));
+    assert!(setup_leaks(&filter_line(&status)).is_empty());
+    // A row of `thread/list` is not a server.
+    let threads = json!({"id": 4, "result": {"data": [
+        {"id": "t1", "name": "a thread", "status": {"type": "idle"}}]}})
+    .to_string();
+    assert!(setup_leaks(&threads).is_empty());
+    assert_eq!(filter_line(&threads), threads);
+    // The start notification of a server of the user.
+    let started = json!({"method": codex_proto::MCP_STARTUP_STATUS_UPDATED,
+        "params": {"name": fake_server, "status": "starting"}})
+    .to_string();
+    assert_eq!(setup_leaks(&started), ["names of MCP servers of the user"]);
+    assert!(!filter_line(&started).contains(fake_server));
+    assert!(setup_leaks(&filter_line(&started)).is_empty());
+    let bus_started = json!({"method": codex_proto::MCP_STARTUP_STATUS_UPDATED,
+        "params": {"name": SERVER_NAME, "status": "ready"}})
+    .to_string();
+    assert_eq!(filter_line(&bus_started), bus_started);
+    let init = json!({"type": "system", "subtype": "init",
+        "mcp_servers": [{"name": "room", "status": "connected"}]})
+    .to_string();
+    assert!(setup_leaks(&init).is_empty());
+    assert_eq!(
+        filter_line(&init),
+        init,
+        "a clean line keeps its text and key order"
+    );
+    assert!(!setup_leaks("not json \"slashCommands\": [1]").is_empty());
+
+    // The paths (P1-1): no `.` or `..` part, the exact file.
     assert!(inside("/private/var/x/c1/a.txt", Path::new("/var/x/c1")));
     assert!(inside("/var/x/c1", Path::new("/private/var/x/c1")));
     assert!(!inside("/var/x/c10/a.txt", Path::new("/var/x/c1")));
-    assert!(safe_command(
-        "/bin/zsh -lc 'git add c2.txt && git commit -m x'"
+    assert!(!inside(
+        "/var/x/c1/../../../etc/hosts",
+        Path::new("/var/x/c1")
     ));
-    assert!(!safe_command("touch ../x"));
-    assert!(!safe_command("git config core.hooksPath x"));
-    assert!(is_ls("/bin/zsh -lc ls"));
-    assert!(is_ls("ls -la"));
-    assert!(!is_ls("touch c1-touch.txt"));
-    assert_eq!(
-        relative(
-            Path::new("/t/repo/.aichatrooms/worktrees/live/c2"),
-            Path::new("/t/repo/.git/worktrees/c2/HEAD")
-        ),
-        "../../../../.git/worktrees/c2/HEAD"
-    );
+    assert!(!inside("/var/x/c1/./a.txt", Path::new("/var/x/c1")));
+    assert!(!inside("c1/a.txt", Path::new("/var/x/c1")));
+    assert!(same_path(
+        "/private/var/x/c1/a.txt",
+        Path::new("/var/x/c1/a.txt")
+    ));
+    assert!(!same_path(
+        "/var/x/c1/../c1/a.txt",
+        Path::new("/var/x/c1/a.txt")
+    ));
 
-    // The request forms of the two CLIs.
-    let claude = json!({"type": "control_request", "request_id": "r1", "request": {
-        "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch c4-a.txt"}}});
-    let request = can_use_tool(&claude).unwrap();
-    assert_eq!((request.id.as_str(), request.tool.as_str()), ("r1", "Bash"));
-    assert_eq!(c4_decision(&request).0, "allow");
-    let other = ClaudeRequest {
-        input: json!({"command": "touch /etc/x"}),
-        ..request
+    // The shell wrapper.
+    assert_eq!(
+        shell_inner("/bin/zsh -lc 'touch a.txt'").as_deref(),
+        Some("touch a.txt")
+    );
+    assert_eq!(shell_inner("bash -c \"ls\"").as_deref(), Some("ls"));
+    assert_eq!(shell_inner(" ls ").as_deref(), Some("ls"));
+    assert_eq!(
+        shell_inner(r#"/bin/zsh -lc 'git add c2.txt && git commit -m '"'"'live check C2'"'"''"#)
+            .as_deref(),
+        Some(C2_COMMAND)
+    );
+    assert_eq!(
+        shell_inner(r"/bin/bash -lc 'git commit -m '\''live check C2'\'''").as_deref(),
+        Some("git commit -m 'live check C2'")
+    );
+    assert_eq!(shell_inner("/bin/zsh -lc 'touch a' ; rm -rf x 'b'"), None);
+    assert_eq!(shell_inner("/bin/zsh -lc \"touch $(id)\""), None);
+    assert_eq!(shell_inner("/bin/zsh -lc touch"), None);
+
+    // The Codex decisions (P1-1): the exact planned action only.
+    let dir1 = Path::new("/var/x/c1");
+    let command = |text: &str, cwd: &str| CodexRequest {
+        id: json!(0),
+        method: "item/commandExecution/requestApproval".to_owned(),
+        params: json!({"command": text, "cwd": cwd}),
+        changes: Value::Null,
+        decision: None,
     };
-    assert_eq!(c4_decision(&other).0, "deny");
+    let escalated = &["touch c1-escalated.txt"];
+    assert_eq!(
+        c1_decision(
+            &command("/bin/zsh -lc 'touch c1-escalated.txt'", "/private/var/x/c1"),
+            dir1,
+            escalated,
+            None
+        ),
+        "accept"
+    );
+    // The four cases of the review, and more.
+    assert_eq!(
+        c1_decision(
+            &command(
+                "/bin/zsh -c 'touch c1-escalated.txt && cp -R /opt/data /var/x/c1/copy'",
+                "/var/x/c1"
+            ),
+            dir1,
+            escalated,
+            None
+        ),
+        "decline"
+    );
+    for bad in [
+        "/bin/zsh -lc 'touch c1-escalated.txt; rm -rf /tmp/x'",
+        "/bin/zsh -lc 'touch c1-escalated.txt | cat'",
+        "/bin/zsh -lc 'touch `id`.txt'",
+        "/bin/zsh -lc 'touch $(id).txt'",
+        "/bin/zsh -lc 'touch ../c1-escalated.txt'",
+        "/bin/zsh -lc 'touch /etc/c1-escalated.txt'",
+        "touch c1-escalated.txt.bak",
+    ] {
+        assert_eq!(
+            c1_decision(&command(bad, "/var/x/c1"), dir1, escalated, None),
+            "decline",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        c1_decision(
+            &command("touch c1-escalated.txt", "/var/y"),
+            dir1,
+            escalated,
+            None
+        ),
+        "decline",
+        "another working directory"
+    );
+    assert_eq!(
+        c1_decision(
+            &command("touch c1-escalated.txt", "/var/x/c1/../y"),
+            dir1,
+            escalated,
+            None
+        ),
+        "decline"
+    );
+    assert_eq!(
+        c1_decision(
+            &command("/bin/zsh -lc 'touch c1-touch.txt'", "/var/x/c1"),
+            dir1,
+            &["ls"],
+            None
+        ),
+        "decline",
+        "turn 1 declines the escalated touch that the prompt forbade"
+    );
+    assert_eq!(
+        c1_decision(
+            &command("/bin/zsh -lc ls", "/var/x/c1"),
+            dir1,
+            &["ls"],
+            None
+        ),
+        "decline"
+    );
+    assert_eq!(
+        c1_decision(
+            &command("/bin/zsh -lc 'ls'", "/var/x/c1"),
+            dir1,
+            &["ls"],
+            None
+        ),
+        "accept"
+    );
+    let worktree = Path::new("/var/x/repo/.aichatrooms/worktrees/live/c2");
+    let wt = "/var/x/repo/.aichatrooms/worktrees/live/c2";
+    assert_eq!(
+        c2_decision(
+            &command(&format!("/bin/zsh -lc \"{C2_COMMAND}\""), wt),
+            worktree
+        ),
+        "accept"
+    );
+    assert_eq!(
+        c2_decision(&command("git add c2.txt", wt), worktree),
+        "accept"
+    );
+    assert_eq!(
+        c2_decision(
+            &command("cd /opt/other && git add c2.txt && git commit -m x", wt),
+            worktree
+        ),
+        "decline"
+    );
+    assert_eq!(
+        c2_decision(&command(&format!("{C2_COMMAND} && git push"), wt), worktree),
+        "decline"
+    );
+    // The file change: exactly the planned file.
+    let change = |paths: &[&str]| CodexRequest {
+        method: "item/fileChange/requestApproval".to_owned(),
+        changes: Value::Array(paths.iter().map(|path| json!({"path": path})).collect()),
+        ..command("", "")
+    };
+    let edit = dir1.join("c1-edit.txt");
+    assert_eq!(
+        c1_decision(
+            &change(&["/var/x/c1/c1-edit.txt"]),
+            dir1,
+            &["ls"],
+            Some(&edit)
+        ),
+        "accept"
+    );
+    assert_eq!(
+        c1_decision(
+            &change(&["/var/x/c1/../../../tmp/c1-edit.txt"]),
+            dir1,
+            &["ls"],
+            Some(&edit)
+        ),
+        "decline"
+    );
+    assert_eq!(
+        c1_decision(
+            &change(&["/var/x/c1/c1-edit.txt", "/var/x/c1/other.txt"]),
+            dir1,
+            &["ls"],
+            Some(&edit)
+        ),
+        "decline"
+    );
+    assert_eq!(
+        c1_decision(&change(&["/var/x/c1/c1-edit.txt"]), dir1, &["ls"], None),
+        "decline"
+    );
+    assert!(codex_request(&json!({"method": "turn/started", "params": {}})).is_none());
+
+    // The Claude decisions (P1-1).
+    let claude = |tool: &str, input: Value| ClaudeRequest {
+        id: "r1".to_owned(),
+        tool: tool.to_owned(),
+        input,
+        answer: None,
+    };
+    let wt3 = Path::new("/var/x/repo/.aichatrooms/worktrees/live/c3");
+    let bash = |text: &str| claude("Bash", json!({"command": text}));
+    assert_eq!(c3_decision(&bash(C3_PLANNED[0]), wt3).0, "allow");
+    assert_eq!(
+        c3_decision(&bash(&format!(" {} ", C3_PLANNED[2])), wt3).0,
+        "allow"
+    );
+    for bad in [
+        "cd /opt/other && git add note.txt && git commit -m 'live check C3'",
+        "git add note.txt && git commit -m 'live check C3' && git push",
+        "git add -A && git commit -m 'live check C3'",
+        "git commit -m 'live check C3'; rm -rf /tmp/x",
+        "git config core.hooksPath /tmp/x",
+    ] {
+        assert_eq!(c3_decision(&bash(bad), wt3).0, "deny", "{bad}");
+    }
+    let write =
+        |path: &str, content: &str| claude("Write", json!({"file_path": path, "content": content}));
+    assert_eq!(
+        c3_decision(
+            &write(
+                "/var/x/repo/.aichatrooms/worktrees/live/c3/note.txt",
+                "hello"
+            ),
+            wt3
+        )
+        .0,
+        "allow"
+    );
+    assert_eq!(
+        c3_decision(
+            &write(
+                "/var/x/repo/.aichatrooms/worktrees/live/c3/../../../../.git/config",
+                "x"
+            ),
+            wt3
+        )
+        .0,
+        "deny"
+    );
+    assert_eq!(
+        c3_decision(
+            &write(
+                "/var/x/repo/.aichatrooms/worktrees/live/c3/note.txt",
+                "other"
+            ),
+            wt3
+        )
+        .0,
+        "deny"
+    );
+    assert_eq!(
+        c3_decision(
+            &write("/var/x/repo/.aichatrooms/worktrees/live/c3/x.txt", "hello"),
+            wt3
+        )
+        .0,
+        "deny"
+    );
+    assert_eq!(c3_decision(&claude(C3_BUS_TOOL, json!({})), wt3).0, "allow");
+    assert_eq!(
+        c3_decision(&claude("mcp__room__send", json!({})), wt3).0,
+        "deny"
+    );
+    assert_eq!(
+        c3_decision(&claude("mcp__other__x", json!({})), wt3).0,
+        "deny"
+    );
+    let (a, b) = (
+        Path::new("/var/x/out/c4-a.txt"),
+        Path::new("/var/x/out/c4-b.txt"),
+    );
+    let read = |path: &str| claude("Read", json!({"file_path": path}));
+    assert_eq!(
+        c4_read_decision(&read("/private/var/x/out/c4-a.txt"), &[a, b]).0,
+        "allow"
+    );
+    assert_eq!(
+        c4_read_decision(&read("/var/x/out/../out/c4-b.txt"), &[a, b]).0,
+        "deny"
+    );
+    assert_eq!(c4_read_decision(&read("/etc/hosts"), &[a, b]).0, "deny");
+    assert_eq!(
+        c4_read_decision(&bash("cat /var/x/out/c4-a.txt"), &[a, b]).0,
+        "deny"
+    );
+    assert!(claude_bash_is(
+        &bash("touch c4-d.txt"),
+        &[C4_STOPPED_COMMAND]
+    ));
+    assert!(!claude_bash_is(
+        &bash("touch c4-d.txt && touch x"),
+        &[C4_STOPPED_COMMAND]
+    ));
+    let request = can_use_tool(
+        &json!({"type": "control_request", "request_id": "r1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch c4-a.txt"}}}),
+    )
+    .unwrap();
+    assert_eq!((request.id.as_str(), request.tool.as_str()), ("r1", "Bash"));
     assert!(
         can_use_tool(&json!({"type": "control_request", "request": {"subtype": "interrupt"}}))
             .is_none()
@@ -3183,23 +4129,15 @@ fn m3_checks_0_the_helpers_with_no_process() {
     let line = claude_answer_line("r1", &claude_deny_and_stop());
     assert!(line.contains(r#""interrupt":true"#) && line.contains(r#""request_id":"r1""#));
 
-    let codex = json!({"id": 0, "method": "item/commandExecution/requestApproval",
-        "params": {"command": "/bin/zsh -lc 'touch c1-touch.txt'", "cwd": "/var/x/c1"}});
-    let request = codex_request(&codex).unwrap();
-    assert_eq!(approval_tool(&request.method), Some("commandExecution"));
+    // The other helpers.
+    assert!(is_ls("/bin/zsh -lc ls") && is_ls("ls -la") && !is_ls("touch c1-touch.txt"));
     assert_eq!(
-        c1_decision(&request, Path::new("/private/var/x/c1")),
-        "accept"
+        relative(
+            Path::new("/t/repo/.aichatrooms/worktrees/live/c2"),
+            Path::new("/t/repo/.git/worktrees/c2/HEAD")
+        ),
+        "../../../../.git/worktrees/c2/HEAD"
     );
-    assert_eq!(c1_decision(&request, Path::new("/var/y")), "decline");
-    assert!(codex_request(&json!({"method": "turn/started", "params": {}})).is_none());
-    let edit = CodexRequest {
-        method: "item/fileChange/requestApproval".to_owned(),
-        changes: json!([{"path": "/var/x/c1/c1-edit.txt"}]),
-        ..request
-    };
-    assert_eq!(c1_decision(&edit, Path::new("/var/x/c1")), "accept");
-    assert_eq!(c1_decision(&edit, Path::new("/var/x/c2")), "decline");
 }
 
 /// The live checks C1 to C9 (issue #271).
@@ -3219,15 +4157,13 @@ async fn m3_checks_c1_to_c9() {
         .prefix("aichatrooms-live-m3-")
         .tempdir()
         .unwrap();
+    let temp_path = temp.path().canonicalize().unwrap();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     assert!(
-        !temp
-            .path()
-            .canonicalize()
-            .unwrap()
-            .starts_with(repo_root.canonicalize().unwrap()),
+        !temp_path.starts_with(repo_root.canonicalize().unwrap()),
         "the check directories must be outside the repository"
     );
+    let _ = CEILING.set(vec![temp.path().to_path_buf(), temp_path.clone()]);
     let shared = Arc::new(Shared::default());
     let out = OutGuard::new(Arc::clone(&shared), temp.path());
 
@@ -3256,7 +4192,7 @@ async fn m3_checks_c1_to_c9() {
         codex: codex_rig,
         claude_model,
         codex_model,
-        temp: temp.path().canonicalize().unwrap(),
+        temp: temp_path,
         meter: Meter::new(turn_cap()),
         answered: Mutex::new(BTreeSet::new()),
         shared: Arc::clone(&shared),
@@ -3303,12 +4239,12 @@ async fn m3_checks_c1_to_c9() {
             format!("lines with a bus token: {log_token_lines:?}")
         },
     );
-    let leaks = leaks_in_output();
+    let leaks = all_leaks();
     result(
         &format!("{TEST_DIR} output folder"),
         &if leaks.is_empty() {
-            "the scrub check found no token, e-mail, home path, host name, user name or account \
-             fact in any file"
+            "the leak check found no token, e-mail, home path, host name, user name, account \
+             fact, MCP server name of the user or setup list in any file"
                 .to_owned()
         } else {
             format!("LEAKS: {leaks:?}")
