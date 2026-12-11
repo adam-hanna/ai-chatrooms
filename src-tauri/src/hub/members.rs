@@ -1,18 +1,24 @@
 //! The M3 commands of the hub (`docs/design-m3.md`, sections 9.2, 10.1 and
 //! 11): `EditMember`, `RequestCompact`, `ResetSeen`, the room events of the
-//! supervisor (`MemberEvent`, `MeasureCompaction`), and the M3 fields of a
-//! new agent.
+//! supervisor (`MemberEvent`, `MeasureCompaction`), the M3 fields of a new
+//! agent, and the adoption of a session at `AddMember`.
 //!
-//! `actor.rs` dispatches each command to this file. Wave 0 (#270) gives the
-//! hooks. Each command returns [`HubError::NotImplemented`] until issue #276
-//! writes it. [`agent_fields`] keeps the interim rule of M1 and M2 (each
-//! agent runs on Full auto) until #276 ends it (section 7.1).
+//! `actor.rs` dispatches each command to this file. Each command keeps the
+//! rules of that file: it reads the rows that it needs before its write, and
+//! after its commit it does no step that can fail the command. The order
+//! after the commit is the UI events, then the signal to the supervisor,
+//! then the answer. [`After`] has no field for the M3 signals
+//! (`member_edited`, `context_request`), so a command that sends one applies
+//! its events itself first.
 
 use super::actor::{After, Hub};
+use super::validate::{compact_target, validate_agent_settings};
 use super::{ContextAction, HubError};
+use crate::events::UiEvent;
 use crate::model::{
-    AgentSettings, ContextPolicy, ContextRevs, DEFAULT_COMPACT_THRESHOLD, MemberId, MemberView,
-    NewAgent, NewMember, PermissionPreset, RoomEvent, RoomEventKind, SessionId,
+    AgentSettings, ContextPolicy, ContextRequest, ContextRevs, ContextTrigger,
+    DEFAULT_COMPACT_THRESHOLD, Member, MemberId, MemberKind, MemberView, NewAgent, NewMember,
+    PermissionPreset, RoomEvent, RoomEventKind, RoomEventView, RoomId, RoomState, SessionId,
     clamp_compact_threshold,
 };
 
@@ -27,13 +33,14 @@ pub struct AgentFields {
 
 /// The M3 fields of a new agent. `create_room` and `add_member` call it.
 ///
-/// The context policy and the threshold come from the form, else from the
-/// defaults of section 8.7. The preset stays Full auto until issue #276:
-/// the drivers map the other presets from waves 1 (#274, #275), and the
-/// interim rule of M1 and M2 ends with the approvals tray (section 7.1).
+/// The preset is the preset of the agent form: the interim rule of M1 and
+/// M2 (each agent runs on Full auto) ends with M3 (section 7.1). The
+/// context policy and the threshold come from the form, else from the
+/// defaults of section 8.7. A threshold out of its range is clamped, as the
+/// row mapping does.
 pub fn agent_fields(agent: &NewAgent) -> AgentFields {
     AgentFields {
-        permission_preset: PermissionPreset::FullAuto,
+        permission_preset: agent.permission_preset,
         context_policy: agent
             .context_policy
             .unwrap_or_else(|| ContextPolicy::default_for(agent.is_moderator)),
@@ -45,78 +52,240 @@ pub fn agent_fields(agent: &NewAgent) -> AgentFields {
     }
 }
 
-/// The adopted session of a new member (section 9.2): the vendor ID that
-/// goes into `members.adopt_session`, with the working directory from the
-/// CLI. `None` for a member that starts a new session.
-///
-/// # Errors
-///
-/// Wave 0: [`HubError::NotImplemented`] for a member with `adopt`, until
-/// issue #276 writes the checks of section 9.2.
-pub fn adoption_of(member: &NewMember) -> Result<Option<(SessionId, String)>, HubError> {
-    match &member.adopt {
-        None => Ok(None),
-        Some(_) => Err(HubError::NotImplemented("add_member with adopt")),
+/// `true` for an agent that is not removed.
+fn is_active_agent(member: &Member) -> bool {
+    member.kind == MemberKind::Agent && member.removed_at.is_none()
+}
+
+/// The member that a room event of the supervisor is about, for the kinds
+/// that `MemberEvent` accepts (section 11.2). `None` for each other kind.
+fn event_member(kind: &RoomEventKind) -> Option<&MemberId> {
+    match kind {
+        RoomEventKind::Compacted { member, .. }
+        | RoomEventKind::CompactionFailed { member, .. }
+        | RoomEventKind::Restarted { member, .. }
+        | RoomEventKind::RestartFailed { member } => Some(member),
+        _ => None,
     }
 }
 
 impl Hub {
-    /// `EditMember` (section 10.1).
+    /// The adopted session of a new member (section 9.2): the vendor ID
+    /// that goes into `members.adopt_session`, with the working directory
+    /// that the command checked against the CLI. `None` for a member that
+    /// starts a new session.
+    ///
+    /// `validate_new_member` made the checks that need no read. This check
+    /// reads `Store::session_owner`: a session row with the ID (also of an
+    /// ended session, or of another room), or an active member that adopts
+    /// it, gives [`HubError::SessionInUse`]. The hub task makes it, so no
+    /// other add comes between the check and the write. The unique index
+    /// `one_adopter` is the last guard (`add_member` maps its `Conflict`).
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::SessionInUse`], or [`HubError::Store`].
+    pub(super) async fn adoption_of(
+        &self,
+        member: &NewMember,
+    ) -> Result<Option<(SessionId, String)>, HubError> {
+        let Some(adopt) = &member.adopt else {
+            return Ok(None);
+        };
+        if let Some(owner) = self.store.session_owner(&adopt.session_id).await? {
+            tracing::debug!(owner = %owner, "the hub refused an adopt of a session that a member uses");
+            return Err(HubError::SessionInUse);
+        }
+        Ok(Some((adopt.session_id.clone(), adopt.cwd.clone())))
+    }
+
+    /// `EditMember` (section 10.1): replaces the [`AgentSettings`] of an
+    /// active agent in a `running` or `paused` room.
+    ///
+    /// The store adds `prompt_rev + 1` for a new role or prompt, and
+    /// `roster_rev + 1` for a new role, in one transaction. After the
+    /// commit: `MemberChanged`, `RoomChanged` when the role changed (the
+    /// roster), the room event `MemberEdited`, then `member_edited`. Settings
+    /// that are equal to the row are no change: nothing is written and no
+    /// signal goes out.
     pub(super) async fn edit_member(
         &mut self,
         member: &MemberId,
         settings: &AgentSettings,
     ) -> Result<(MemberView, After), HubError> {
-        let _ = (member, settings);
-        Err(HubError::NotImplemented("edit_member"))
+        let old = self.member_row(member).await?;
+        if !is_active_agent(&old) {
+            return Err(HubError::MemberNotFound(member.clone()));
+        }
+        let room = self.room_row(&old.room_id).await?;
+        if !matches!(room.state, RoomState::Running | RoomState::Paused) {
+            return Err(HubError::InvalidRoomState { state: room.state });
+        }
+        validate_agent_settings(settings)?;
+        let pending = self.pending_of(&old).await?;
+        if *settings == old.agent_settings() {
+            return Ok((MemberView::from_member(&old, pending), After::default()));
+        }
+
+        let (edited, updated) = self.writer.edit_member(member, settings).await?;
+        let role_changed = edited.role != old.role;
+        tracing::info!(
+            room = %room.id,
+            member = %member,
+            role = role_changed,
+            prompt = edited.prompt != old.prompt,
+            "the hub changed the settings of an agent"
+        );
+
+        // After the commit: no step that can fail the command.
+        let mut after = After::default();
+        let view = MemberView::from_member(&edited, pending);
+        after.events.push(UiEvent::MemberChanged(view.clone()));
+        if role_changed {
+            match self.summary_of(&updated).await {
+                Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
+                Err(error) => {
+                    tracing::warn!(room = %room.id, %error, "cannot read the room after an edit; the next change sends it");
+                }
+            }
+        }
+        let kind = RoomEventKind::MemberEdited {
+            member: member.clone(),
+        };
+        self.logged_event(&room.id, kind, &mut after).await;
+        // The events first, then the signal, then the answer.
+        self.apply(after);
+        self.link.member_edited(member.clone());
+        Ok((view, After::default()))
     }
 
     /// `RequestCompact`: the bus tool `request_compact` of the moderator
     /// (section 11.3).
+    ///
+    /// The checks, in this order: the caller is the active moderator
+    /// (`NotModerator`); the room is not `closed` (`InvalidRoomState`); the
+    /// name is an active agent (`UnknownMember`); its policy is not `manual`
+    /// (`ContextManual`). Then `context_request(member, ByPolicy, Moderator)`
+    /// and the action of the policy. The hub writes nothing: the supervisor
+    /// queues the request (one at most), so a second request queues
+    /// nothing new.
     pub(super) async fn request_compact(
         &mut self,
         caller: &MemberId,
         target: &str,
     ) -> Result<(ContextAction, After), HubError> {
-        let _ = (caller, target);
-        Err(HubError::NotImplemented("request_compact"))
+        let caller = self.member_row(caller).await?;
+        if !is_active_agent(&caller) || !caller.is_moderator {
+            return Err(HubError::NotModerator);
+        }
+        let room = self.room_row(&caller.room_id).await?;
+        if room.state == RoomState::Closed {
+            return Err(HubError::InvalidRoomState { state: room.state });
+        }
+        let roster = self.store.members(&room.id).await?;
+        let agent = compact_target(target, &roster)?;
+        let action = match agent.context_policy {
+            ContextPolicy::Compact => ContextAction::Compact,
+            ContextPolicy::Restart => ContextAction::Restart,
+            ContextPolicy::Manual => return Err(HubError::ContextManual(agent.name.clone())),
+        };
+        tracing::info!(
+            room = %room.id,
+            member = %agent.id,
+            action = action.as_str(),
+            "the moderator asked for less context of an agent"
+        );
+        self.link.context_request(
+            agent.id.clone(),
+            ContextRequest::ByPolicy,
+            ContextTrigger::Moderator,
+        );
+        Ok((action, After::default()))
     }
 
-    /// `ResetSeen` (section 8.5).
+    /// `ResetSeen` (section 8.5): `seen` := the smaller value of `seen` and
+    /// `card`, for each part. The next delivery turn of the agent then
+    /// carries each part that its card does not hold. It starts no turn and
+    /// sends no event.
     pub(super) async fn reset_seen(
         &mut self,
         member: &MemberId,
         card: &ContextRevs,
     ) -> Result<((), After), HubError> {
-        let _ = (member, card);
-        Err(HubError::NotImplemented("reset_seen"))
+        self.member_row(member).await?;
+        self.writer.reset_seen(member, card).await?;
+        tracing::debug!(member = %member, "the hub reset the context revisions of an agent");
+        Ok(((), After::default()))
     }
 
-    /// `MemberEvent`: a room event of the supervisor (section 11.2).
+    /// `MemberEvent`: a room event of the supervisor (section 11.2). Only
+    /// `Compacted`, `CompactionFailed`, `Restarted` and `RestartFailed`,
+    /// and only about the member itself. The hub appends the event and
+    /// emits `room://event`. A failed write answers the error: the
+    /// supervisor decides about a repeat.
     pub(super) async fn member_event(
         &mut self,
         member: &MemberId,
         kind: RoomEventKind,
     ) -> Result<(RoomEvent, After), HubError> {
-        let _ = (member, kind);
-        Err(HubError::NotImplemented("member_event"))
+        match event_member(&kind) {
+            Some(about) if about == member => {}
+            Some(_) => {
+                return Err(HubError::InvalidArguments(
+                    "a member can report a room event only about itself".into(),
+                ));
+            }
+            None => {
+                return Err(HubError::InvalidArguments(format!(
+                    "the supervisor cannot report the room event {}",
+                    kind.type_str()
+                )));
+            }
+        }
+        let row = self.member_row(member).await?;
+        let event = self
+            .writer
+            .append_room_event(&row.room_id, &kind, self.clock.now())
+            .await?;
+        let mut after = After::default();
+        after
+            .events
+            .push(UiEvent::RoomEvent(RoomEventView::from_event(&event)));
+        Ok((event, after))
     }
 
-    /// `MeasureCompaction` (sections 8.3 and 11.2).
+    /// `MeasureCompaction` (sections 8.3 and 11.2): writes `after_tokens`
+    /// into the last `Compacted` event of the member that has none, and
+    /// emits `room://event` again with the same `id`. With no such event it
+    /// writes nothing and emits nothing.
     pub(super) async fn measure_compaction(
         &mut self,
         member: &MemberId,
         after: u64,
     ) -> Result<((), After), HubError> {
-        let _ = (member, after);
-        Err(HubError::NotImplemented("measure_compaction"))
+        self.member_row(member).await?;
+        let mut effects = After::default();
+        if let Some(event) = self.writer.measure_compaction(member, after).await? {
+            effects
+                .events
+                .push(UiEvent::RoomEvent(RoomEventView::from_event(&event)));
+        }
+        Ok(((), effects))
+    }
+
+    /// Writes a room event after a commit. A failure is logged: the commit
+    /// stays, with no event.
+    async fn logged_event(&mut self, room: &RoomId, kind: RoomEventKind, after: &mut After) {
+        if let Err(error) = self.room_event(room, kind, after).await {
+            tracing::warn!(room = %room, %error, "cannot write a room event");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CatchUp, ProviderId};
+    use crate::model::{CompactionCause, ProviderId};
 
     fn agent() -> NewAgent {
         NewAgent {
@@ -135,28 +304,56 @@ mod tests {
     }
 
     #[test]
-    fn the_fields_take_the_defaults_of_the_role_and_keep_full_auto() {
+    fn the_fields_take_the_preset_of_the_form_and_the_defaults_of_the_role() {
         let fields = agent_fields(&agent());
-        assert_eq!(fields.permission_preset, PermissionPreset::FullAuto);
+        assert_eq!(fields.permission_preset, PermissionPreset::Ask);
         assert_eq!(fields.context_policy, ContextPolicy::Compact);
         assert_eq!(fields.compact_threshold, DEFAULT_COMPACT_THRESHOLD);
         let moderator = NewAgent {
             is_moderator: true,
             compact_threshold: Some(99),
+            permission_preset: PermissionPreset::FullAuto,
             ..agent()
         };
         let fields = agent_fields(&moderator);
+        assert_eq!(fields.permission_preset, PermissionPreset::FullAuto);
         assert_eq!(fields.context_policy, ContextPolicy::Restart);
         assert_eq!(fields.compact_threshold, 95);
     }
 
     #[test]
-    fn a_member_with_no_adopt_starts_a_new_session() {
-        let member = NewMember {
-            agent: agent(),
-            catch_up: CatchUp::default(),
-            adopt: None,
-        };
-        assert_eq!(adoption_of(&member).unwrap(), None);
+    fn member_event_accepts_only_the_four_kinds_of_the_supervisor() {
+        let m = MemberId::from("m");
+        let kinds = [
+            RoomEventKind::Compacted {
+                member: m.clone(),
+                cause: CompactionCause::Provider,
+                trigger: None,
+                before_tokens: None,
+                after_tokens: None,
+            },
+            RoomEventKind::CompactionFailed {
+                member: m.clone(),
+                trigger: ContextTrigger::Human,
+            },
+            RoomEventKind::Restarted {
+                member: m.clone(),
+                reason: crate::model::RestartReason::Handoff,
+                trigger: None,
+            },
+            RoomEventKind::RestartFailed { member: m.clone() },
+        ];
+        for kind in &kinds {
+            assert_eq!(event_member(kind), Some(&m), "{kind:?}");
+        }
+        for kind in [
+            RoomEventKind::MemberEdited { member: m.clone() },
+            RoomEventKind::BriefChanged,
+            RoomEventKind::FullAutoNotice {
+                members: vec![m.clone()],
+            },
+        ] {
+            assert_eq!(event_member(&kind), None, "{kind:?}");
+        }
     }
 }
