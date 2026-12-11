@@ -135,7 +135,7 @@ fn session_from_row(row: &SqliteRow) -> StoreResult<SessionRow> {
     })
 }
 
-fn turn_from_row(row: &SqliteRow) -> StoreResult<TurnRow> {
+pub(super) fn turn_from_row(row: &SqliteRow) -> StoreResult<TurnRow> {
     let context_tokens = rows::get_opt_u64(row, "context_tokens")?;
     let input_tokens = rows::get_opt_u64(row, "input_tokens")?;
     let output_tokens = rows::get_opt_u64(row, "output_tokens")?;
@@ -163,7 +163,7 @@ fn turn_from_row(row: &SqliteRow) -> StoreResult<TurnRow> {
     })
 }
 
-fn turn_event_from_row(row: &SqliteRow) -> StoreResult<TurnEventRow> {
+pub(super) fn turn_event_from_row(row: &SqliteRow) -> StoreResult<TurnEventRow> {
     Ok(TurnEventRow {
         turn: TurnId(rows::get_text(row, "turn_id")?),
         idx: rows::get_u32(row, "idx")?,

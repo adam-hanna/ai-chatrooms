@@ -46,10 +46,6 @@ macro_rules! member_columns {
 
 /// The columns of `approvals` that [`approval_from_row`] reads
 /// (`docs/design-m3.md`, section 4.1).
-#[allow(
-    unused_macros,
-    reason = "issue #273 reads approvals in store/approvals.rs"
-)]
 macro_rules! approval_columns {
     () => {
         "id, member_id, room_id, turn_id, permission_id, tool, input_json, match_key, note, \
@@ -102,10 +98,6 @@ macro_rules! delivery_message_columns {
     };
 }
 
-#[allow(
-    unused_imports,
-    reason = "issue #273 uses approval_columns in store/approvals.rs"
-)]
 pub(super) use approval_columns;
 pub(super) use {
     decision_columns, delivery_columns, delivery_message_columns, member_columns, message_columns,
@@ -364,7 +356,6 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
 }
 
 /// A row of `approvals` ([`approval_columns`]).
-#[allow(dead_code, reason = "issue #273 reads approvals in store/approvals.rs")]
 pub(super) fn approval_from_row(row: &SqliteRow) -> StoreResult<Approval> {
     Ok(Approval {
         id: ApprovalId(get_text(row, "id")?),
