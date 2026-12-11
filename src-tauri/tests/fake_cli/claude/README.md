@@ -10,7 +10,8 @@ At each start in the stream mode, the script checks its own arguments and enviro
 - `-p`, `--strict-mcp-config`, `--verbose`, `--input-format stream-json` or `--output-format stream-json` is missing.
 - The permission mode is `plan`.
 - `ENABLE_TOOL_SEARCH` is not `false`.
-- A session process (`--session-id` or `--resume`) has no `--include-partial-messages`, no `--mcp-config`, no `--append-system-prompt-file`, no `--system-prompt-snapshot off`, a mode other than `bypassPermissions`, or `--allowedTools` other than `mcp__room`.
+- A session process (`--session-id` or `--resume`) has no `--include-partial-messages`, no `--mcp-config`, no `--append-system-prompt-file`, no `--system-prompt-snapshot off`, a mode that is not the mode of a preset (`default`, `acceptEdits`, `bypassPermissions`), no `--permission-prompt-tool stdio`, or `--allowedTools` other than `mcp__room`.
+- An answer to a permission request holds `updatedPermissions`, or answers a request that does not wait.
 - No flag follows the value of `--mcp-config` or `--allowedTools` (both are variadic).
 - The MCP configuration file or the instruction file does not have the mode `-rw-------`, or its directory does not have the mode `drwx------`.
 - The member token of the bus URL (read from the MCP configuration file) is in an argument or in the environment.
@@ -33,6 +34,7 @@ The script replays the recorded lines of `tests/fixtures/claude-2.1.335/`, with 
 - `mcp_status`: a line of `bus/control-mcp-status/responses.jsonl`, with the bus URL of the MCP configuration file in `config.url` (the real CLI puts the URL with the token there).
 - A user message: `stdout.jsonl` (one turn with partial messages), or `bus/mcp-echo/stdout.jsonl` for the scenario `tool`. The recording of `stdout.jsonl` ran with no MCP server, so its `system/init` has `"mcp_servers":[]`. The script puts the bus (`room`, `connected`) in it, as the real CLI with `--mcp-config` does (`bus/mcp-echo`).
 - A user message with a `uuid` (each message of the driver): first `command_lifecycle` `queued` and `started` with that `uuid`, as the real CLI sends them (issue #201), then the lines of the scenario. The scenarios `cli_turn`, `prompt_race`, `prompt_race_exit` and `prompt_joined` replay the recorded lifecycle lines, with the `uuid` of the message in place of the recorded one.
+- M3 (#274): `get_context_usage` (`maxTokens` 400000, with a setup list that the driver must not keep), `set_model` (an error for `no-such-model`), `apply_flag_settings`, `get_settings` (with a settings value that the driver must not log), `set_permission_mode` (the reply and a `system/status` line), and `interrupt`. A user message `/compact ...` replays lines 9 to 15 of `context/manual-long-lived/stdout.jsonl` (the `/compact` step of #6).
 - End of stdin: exit with code 0.
 
 The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `control_error` are not recorded. The script builds them from the shapes that `docs/drivers.md` gives ("Results that are not a good turn", "Claude Code: no credential", "Control requests on stdin").
@@ -80,6 +82,9 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `prompt_race_exit` | `prompt_race`, but each later message gets lines 31 to 52 (the turn of the message starts), then the script exits with code 1. |
 | `prompt_joined` | `prompt_race`, but the CLI takes each later message into its own turn: lines 31 to 46, `started` of the message, the `result` of the turn of the CLI with the message in `user_message_uuids`, then `completed`. This order is not recorded (`docs/drivers.md`, "Steer"). |
 | `stderr_noise` | 3000 stderr lines that hold the bus URL, before the replies. |
+| `permission` | M3. Each user message gets a turn that asks for `Bash` `touch p.txt` with a `can_use_tool` request (`req-p1`) and waits. An `allow` answer completes the turn, a deny gives the reason to the tool result and completes the turn, and a deny with `interrupt: true` ends it with `aborted_streaming`. An `interrupt` while the request waits gives `control_cancel_request`, the reply, and an `aborted_streaming` result, as in C4 of #271. The record gets `ANSWER allow`, `ANSWER deny` or `ANSWER deny-stop`. |
+| `compact_noop` | M3. A `/compact` message gets the "does nothing" lines of `docs/drivers.md` (no `compact_result`, no boundary). |
+| `effort_ignored` | M3. `apply_flag_settings` answers `success` and changes nothing, as the CLI does for a bad value (#5). |
 
 ## `help-2.1.335.txt`
 

@@ -26,8 +26,9 @@ use ai_chatrooms::drivers::claude::launch::{
 use ai_chatrooms::drivers::claude::parser::{Parsed, StreamParser, models_from_initialize};
 use ai_chatrooms::drivers::claude::protocol::user_message;
 use ai_chatrooms::drivers::{
-    AgentDriver, BusUrl, CredentialState, DriverContext, DriverError, DriverEvent, DriverFactory,
-    EVENT_CHANNEL_CAPACITY, ErrorKind, LaunchConfig, StartCheck, StopReason, TurnInput,
+    AgentDriver, BusUrl, CredentialState, Decision, DriverContext, DriverError, DriverEvent,
+    DriverFactory, EVENT_CHANNEL_CAPACITY, ErrorKind, LaunchConfig, StartCheck, StopReason,
+    TurnInput,
 };
 use ai_chatrooms::model::{
     Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId, TurnId,
@@ -383,6 +384,8 @@ fn launch_gives_the_exact_arguments_of_a_start_and_of_a_resume() {
         "off",
         "--permission-mode",
         "bypassPermissions",
+        "--permission-prompt-tool",
+        "stdio",
     ];
     let expected = |session: [&str; 2], extra: &[&str]| -> Vec<String> {
         common_head
@@ -438,18 +441,55 @@ fn launch_never_passes_bare_plan_the_url_or_the_instructions() {
     }
 }
 
+/// M3 (`docs/design-m3.md`, section 5.2): the mode of each preset, with
+/// `--permission-prompt-tool stdio`, `--allowedTools mcp__room` and
+/// `--strict-mcp-config` on each preset, on a start and on a resume. Never
+/// `--bare`, `plan` or `--setting-sources`.
 #[test]
-fn launch_refuses_other_presets_and_bad_values() {
+fn launch_maps_each_preset_to_its_mode_and_the_stdio_route() {
     let id = SessionId::from(SESSION);
     let mut config = cfg(Path::new("/repo"));
-    for preset in [PermissionPreset::Ask, PermissionPreset::EditWorktree] {
+    for (preset, mode) in [
+        (PermissionPreset::Ask, "default"),
+        (PermissionPreset::EditWorktree, "acceptEdits"),
+        (PermissionPreset::FullAuto, "bypassPermissions"),
+    ] {
         config.permission_preset = preset;
-        assert!(matches!(
-            launch::launch(&config, SessionArg::New(&id), &files()),
-            Err(DriverError::Unsupported(_))
-        ));
+        for session in [SessionArg::New(&id), SessionArg::Resume(&id)] {
+            let args = strings(&launch::launch(&config, session, &files()).unwrap().args);
+            let after = |flag: &str| {
+                let at = args.iter().position(|arg| arg == flag).unwrap();
+                args[at + 1].clone()
+            };
+            assert_eq!(after("--permission-mode"), mode, "{args:?}");
+            assert_eq!(after("--permission-prompt-tool"), "stdio", "{args:?}");
+            assert_eq!(after("--allowedTools"), "mcp__room", "{args:?}");
+            assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+            for refused in [
+                "--bare",
+                "plan",
+                "--setting-sources",
+                "--dangerously-skip-permissions",
+            ] {
+                assert!(!args.iter().any(|arg| arg == refused), "{args:?}");
+            }
+            // Each flag of a preset is in the flag check of `cli_env`.
+            let descriptor = factory::descriptor();
+            for flag in args.iter().filter(|arg| arg.starts_with('-')) {
+                assert!(
+                    descriptor.required_flags.contains(&flag.as_str())
+                        || descriptor.undeclared_flags.contains(&flag.as_str()),
+                    "{flag}"
+                );
+            }
+        }
     }
-    config.permission_preset = PermissionPreset::FullAuto;
+}
+
+#[test]
+fn launch_refuses_bad_values() {
+    let id = SessionId::from(SESSION);
+    let mut config = cfg(Path::new("/repo"));
     config.model = Some("--bare".to_owned());
     assert!(matches!(
         launch::launch(&config, SessionArg::New(&id), &files()),
@@ -744,8 +784,13 @@ async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
     let models = models_from_initialize(&reply["response"]["response"]).unwrap();
     assert_eq!(driver.list_models().await.unwrap(), models);
     let capabilities = driver.capabilities();
+    // The tested values of PRD 6.1, with `steer: false` in M3 (design-m3
+    // 5.1, decision 1). The factory gives the same value.
     assert!(capabilities.resume && capabilities.reports_context_usage);
-    assert!(!capabilities.steer && !capabilities.compact && !capabilities.permission_requests);
+    assert!(capabilities.compact && capabilities.compact_keep && capabilities.permission_requests);
+    assert!(capabilities.list_sessions && capabilities.set_model_live && capabilities.interrupt);
+    assert!(!capabilities.steer);
+    assert_eq!(new_factory().capabilities(), capabilities);
     assert_quiet(&mut events).await;
     let child = rig.live_child();
     driver.shutdown().await.unwrap();
@@ -2048,39 +2093,433 @@ async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() 
     assert_quiet(&mut events).await;
 }
 
+/// Steer stays unsupported in M3 (decision 1). An interrupt with no
+/// running turn sends nothing. A second start is refused.
 #[tokio::test]
-async fn the_m3_calls_are_unsupported_and_a_second_start_is_refused() {
+async fn steer_is_unsupported_an_idle_interrupt_sends_nothing_and_a_second_start_is_refused() {
     let rig = Rig::new().await;
-    let (mut driver, _events, _id) = started(&rig, "normal").await;
-    assert!(matches!(
-        driver.interrupt().await,
-        Err(DriverError::Unsupported(_))
-    ));
+    let (mut driver, mut events, _id) = started(&rig, "normal").await;
     assert!(matches!(
         driver.steer(input("i1", "x")).await,
         Err(DriverError::Unsupported(_))
     ));
-    assert!(matches!(
-        driver.compact(None).await,
-        Err(DriverError::Unsupported(_))
-    ));
-    assert!(matches!(
-        driver.list_sessions(&rig.work()).await,
-        Err(DriverError::Unsupported(_))
-    ));
-    assert!(matches!(
-        driver.set_model(Some("m"), Some(Effort::Low)).await,
-        Err(DriverError::Unsupported(_))
-    ));
-    assert!(matches!(
-        driver.set_permission_preset(PermissionPreset::Ask).await,
-        Err(DriverError::Unsupported(_))
-    ));
+    driver.interrupt().await.unwrap();
     assert!(matches!(
         driver.start(&cfg(&rig.work())).await,
         Err(DriverError::Protocol(_))
     ));
+    assert_quiet(&mut events).await;
+    assert!(
+        !rig.stdin_lines()
+            .iter()
+            .any(|line| line.contains("interrupt")),
+        "{:?}",
+        rig.stdin_lines()
+    );
     driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------
+// M3 (#274) on the fake CLI
+// ---------------------------------------------------------------------------
+
+/// Starts a session with a preset.
+async fn started_with(
+    rig: &Rig,
+    scenario: &str,
+    preset: PermissionPreset,
+) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+    let (mut driver, mut events) = rig.driver(scenario).await;
+    let mut config = cfg(&rig.work());
+    config.permission_preset = preset;
+    driver.start(&config).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    (driver, events)
+}
+
+/// The `PermissionRequest` of the next turn of the scenario `permission`.
+async fn next_request(
+    driver: &mut Box<dyn AgentDriver>,
+    events: &mut mpsc::Receiver<DriverEvent>,
+    id: &str,
+) -> ai_chatrooms::drivers::PermissionRequest {
+    driver.prompt(input(id, "touch p.txt")).await.unwrap();
+    let got = until(events, |event| {
+        matches!(event, DriverEvent::PermissionRequest(_))
+    })
+    .await;
+    let Some(DriverEvent::PermissionRequest(request)) = got.last() else {
+        unreachable!()
+    };
+    (**request).clone()
+}
+
+fn turn_stop(events: &[DriverEvent]) -> Option<StopReason> {
+    events.iter().find_map(|event| match event {
+        DriverEvent::TurnCompleted { stop, .. } => Some(*stop),
+        _ => None,
+    })
+}
+
+/// Ask on the fake: the request goes out with its key; Allow, Stop turn
+/// (`DenyAndStop`, then `interrupt`) and an interrupt while a request waits
+/// (`control_cancel_request`) each end the turn as the CLI does (C4).
+#[tokio::test]
+async fn permission_requests_round_trip_on_the_fake() {
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::INFO);
+    let (mut driver, mut events) = started_with(&rig, "permission", PermissionPreset::Ask).await;
+    let args = rig
+        .recorded()
+        .into_iter()
+        .find(|line| line.starts_with("ARGS "))
+        .unwrap();
+    assert!(
+        args.contains("--permission-mode default --permission-prompt-tool stdio"),
+        "{args}"
+    );
+
+    // Allow.
+    let request = next_request(&mut driver, &mut events, "i1").await;
+    assert_eq!(request.id.as_str(), "req-p1");
+    assert_eq!(request.tool, "Bash");
+    assert_eq!(
+        request.input,
+        serde_json::json!({"command": "touch p.txt", "description": "Create p.txt"})
+    );
+    assert_eq!(
+        request.key,
+        r#"{"input":{"command":"touch p.txt"},"tool":"Bash"}"#
+    );
+    driver
+        .answer_permission(request.id.clone(), Decision::Allow)
+        .await
+        .unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(turn_stop(&got), Some(StopReason::Completed), "{got:?}");
+
+    // Stop turn: deny and stop, then the interrupt finds no turn.
+    let request = next_request(&mut driver, &mut events, "i2").await;
+    driver
+        .answer_permission(request.id.clone(), Decision::DenyAndStop)
+        .await
+        .unwrap();
+    driver.interrupt().await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert_eq!(turn_stop(&got), Some(StopReason::Interrupted), "{got:?}");
+    assert!(!got.iter().any(|e| matches!(e, DriverEvent::Error { .. })));
+
+    // An interrupt while the request waits: the cancel closes it.
+    let request = next_request(&mut driver, &mut events, "i3").await;
+    driver.interrupt().await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        got.contains(&DriverEvent::PermissionClosed {
+            id: request.id.clone()
+        }),
+        "{got:?}"
+    );
+    assert_eq!(turn_stop(&got), Some(StopReason::Interrupted), "{got:?}");
+    // The answer after the close writes nothing.
+    driver
+        .answer_permission(request.id, Decision::Allow)
+        .await
+        .unwrap();
+    assert_quiet(&mut events).await;
+    driver.shutdown().await.unwrap();
+
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+    let answers: Vec<String> = rig
+        .recorded()
+        .into_iter()
+        .filter(|line| line.starts_with("ANSWER "))
+        .collect();
+    assert_eq!(answers, ["ANSWER allow", "ANSWER deny-stop"]);
+    for line in rig.stdin_lines() {
+        assert!(!line.contains("updatedPermissions"), "{line}");
+        if line.contains(r#""interrupt":true"#) {
+            assert!(line.contains(r#""behavior":"deny""#), "{line}");
+        }
+    }
+    let text = logs.text();
+    assert!(
+        !text.contains("touch p.txt"),
+        "the tool input is in the log: {text}"
+    );
+}
+
+/// `set_model` with `get_settings`, `set_permission_mode`, and the window
+/// of `get_context_usage` (one request, with the second prompt). No log
+/// line holds the settings of the user or a setup list.
+#[tokio::test]
+async fn model_preset_and_window_controls_on_the_fake() {
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
+    let (mut driver, mut events) =
+        started_with(&rig, "normal", PermissionPreset::EditWorktree).await;
+    let models = driver.list_models().await.unwrap();
+    let model = models
+        .iter()
+        .find(|m| m.effort_levels.contains(&Effort::High) && !m.is_default)
+        .unwrap();
+    driver
+        .set_model(Some(&model.id), Some(Effort::High))
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver
+            .set_model(Some("no-such-model"), Some(Effort::High))
+            .await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    driver
+        .set_permission_preset(PermissionPreset::Ask)
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver
+            .set_permission_preset(PermissionPreset::FullAuto)
+            .await,
+        Err(DriverError::RestartNeeded(_))
+    ));
+    assert!(matches!(
+        driver.set_model(None, Some(Effort::High)).await,
+        Err(DriverError::RestartNeeded(_))
+    ));
+    let mut windows = Vec::new();
+    for turn in 0..3 {
+        driver
+            .prompt(input(&format!("i{turn}"), "hello"))
+            .await
+            .unwrap();
+        let got = until(&mut events, is_turn_end).await;
+        windows.extend(got.iter().filter_map(|event| match event {
+            DriverEvent::Usage { context_window, .. } => Some(*context_window),
+            _ => None,
+        }));
+    }
+    assert_eq!(windows, [None, Some(400_000), Some(400_000)]);
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+    let stdin = rig.stdin_lines();
+    let subtypes: Vec<String> = stdin
+        .iter()
+        .filter_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            value["request"]["subtype"].as_str().map(str::to_owned)
+        })
+        .filter(|subtype| subtype != "initialize" && subtype != "mcp_status")
+        .collect();
+    assert_eq!(
+        subtypes,
+        [
+            "set_model",
+            "apply_flag_settings",
+            "get_settings",
+            "set_permission_mode",
+            "get_context_usage"
+        ]
+    );
+    let text = logs.text();
+    for secret in ["SETTINGS-SECRET", "SETUP-LIST-SECRET", TOKEN, EMAIL] {
+        assert!(!text.contains(secret), "{secret} is in the log: {text}");
+    }
+}
+
+/// The CLI ignores an effort value that it does not apply: `get_settings`
+/// shows it, and `set_model` fails.
+#[tokio::test]
+async fn an_effort_that_the_cli_does_not_apply_fails() {
+    let rig = Rig::new().await;
+    let (mut driver, _events) = started_with(&rig, "effort_ignored", PermissionPreset::Ask).await;
+    let models = driver.list_models().await.unwrap();
+    let model = models
+        .iter()
+        .find(|m| m.effort_levels.contains(&Effort::Max) && !m.is_default)
+        .unwrap();
+    assert!(matches!(
+        driver.set_model(Some(&model.id), Some(Effort::Max)).await,
+        Err(DriverError::Protocol(_))
+    ));
+    // Review round 1 of PR #291, P2-2: the CLI can have the new model now.
+    // The process started with no `--model`, but the default of the CLI needs
+    // a new process, and so does each later change.
+    assert!(matches!(
+        driver.set_model(None, None).await,
+        Err(DriverError::RestartNeeded(_))
+    ));
+    assert!(matches!(
+        driver.set_model(Some(&model.id), Some(Effort::Max)).await,
+        Err(DriverError::RestartNeeded(_))
+    ));
+    driver.shutdown().await.unwrap();
+}
+
+/// `/compact` on the fake: the recorded step of #6 gives `Compacted
+/// { Requested }` before the return, and no turn. A `/compact` that does
+/// nothing is an error.
+#[tokio::test]
+async fn compact_on_the_fake() {
+    for (scenario, compacts) in [("normal", true), ("compact_noop", false)] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) =
+            started_with(&rig, scenario, PermissionPreset::EditWorktree).await;
+        let result = driver.compact(Some("Keep the port.".to_owned())).await;
+        let mut got = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            got.push(event);
+        }
+        if compacts {
+            result.unwrap();
+            assert!(
+                matches!(
+                    got.as_slice(),
+                    [DriverEvent::Compacted {
+                        cause: ai_chatrooms::drivers::CompactionCause::Requested,
+                        before_tokens: Some(_)
+                    }]
+                ),
+                "{got:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(DriverError::Protocol(_))),
+                "{result:?}"
+            );
+            assert!(got.is_empty(), "{got:?}");
+        }
+        // The process stays usable: a turn after the step.
+        driver.prompt(input("i1", "hello")).await.unwrap();
+        let got = until(&mut events, is_turn_end).await;
+        assert_eq!(turn_stop(&got), Some(StopReason::Completed));
+        driver.shutdown().await.unwrap();
+        assert_eq!(rig.fake_failures(), Vec::<String>::new());
+        let compact = rig
+            .stdin_lines()
+            .into_iter()
+            .find(|line| line.contains("/compact"))
+            .unwrap();
+        assert!(
+            compact.contains(r#""content":"/compact Keep the port.""#),
+            "{compact}"
+        );
+    }
+}
+
+/// The session scan on a temporary config folder (`CLAUDE_CONFIG_DIR`):
+/// newest first, only the sessions of the working directory, and
+/// `describe_session` across projects. It needs no process, and no log line
+/// holds a prompt or a personal line.
+#[tokio::test]
+async fn the_session_scan_reads_a_temporary_config_folder() {
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::TRACE);
+    let config = rig.dir.path().join("config");
+    let work = std::fs::canonicalize(rig.work()).unwrap();
+    let name: String = work
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let project = config.join("projects").join(&name);
+    let other = config.join("projects").join("-other");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let ids = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+    ];
+    let file = |dir: &Path, id: &str, cwd: &Path, prompt: &str| {
+        let lines = [
+            serde_json::json!({"type": "session-owner", "accountUuid": "ACCOUNT-SECRET"}),
+            serde_json::json!({"type": "attachment", "attachment": {"type": "session_context",
+                "email": EMAIL}, "cwd": cwd}),
+            serde_json::json!({"type": "user", "cwd": cwd, "sessionId": id,
+                "message": {"role": "user", "content": prompt}}),
+        ];
+        let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        std::fs::write(
+            dir.join(format!("{id}.jsonl")),
+            text.join(
+                "
+",
+            ),
+        )
+        .unwrap();
+    };
+    file(&project, ids[0], &work, "PROMPT-OLD fix the parser");
+    std::thread::sleep(Duration::from_millis(20));
+    file(&project, ids[1], &work, "PROMPT-NEW add a test");
+    // Same directory name, another working directory: not listed.
+    file(
+        &project,
+        ids[2],
+        Path::new("/somewhere/else"),
+        "PROMPT-ELSE",
+    );
+    file(
+        &other,
+        "44444444-4444-4444-8444-444444444444",
+        Path::new("/x"),
+        "PROMPT-X",
+    );
+    std::fs::write(project.join("not-a-session.jsonl"), "{}").unwrap();
+
+    let env = rig.env_with("normal", &[("CLAUDE_CONFIG_DIR", config.to_str().unwrap())]);
+    let (sender, _events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    let mut driver = new_factory()
+        .create(DriverContext {
+            member: member(),
+            executable: fake_cli(),
+            env,
+            spawner: Arc::clone(&rig.manager) as _,
+            scratch_dir: rig.scratch(),
+            events: sender,
+        })
+        .await
+        .unwrap();
+    let sessions = driver.list_sessions(&rig.work()).await.unwrap();
+    let got: Vec<(&str, &str)> = sessions
+        .iter()
+        .map(|s| (s.id.as_str(), s.first_prompt.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (ids[1], "PROMPT-NEW add a test"),
+            (ids[0], "PROMPT-OLD fix the parser")
+        ]
+    );
+    assert!(sessions.iter().all(|s| s.cwd == work && s.last_active > 0));
+    let one = driver
+        .describe_session(&SessionId::from("44444444-4444-4444-8444-444444444444"))
+        .await
+        .unwrap();
+    assert_eq!(one.cwd, Path::new("/x"));
+    assert_eq!(one.first_prompt, "PROMPT-X");
+    for unknown in ["55555555-5555-4555-8555-555555555555", "--bare", "../x"] {
+        assert!(
+            matches!(
+                driver.describe_session(&SessionId::from(unknown)).await,
+                Err(DriverError::UnknownSession(_))
+            ),
+            "{unknown}"
+        );
+    }
+    assert!(
+        rig.manager.live_children().is_empty(),
+        "the scan starts no process"
+    );
+    driver.shutdown().await.unwrap();
+    let text = logs.text();
+    for secret in ["PROMPT-", "ACCOUNT-SECRET", EMAIL] {
+        assert!(!text.contains(secret), "{secret} is in the log: {text}");
+    }
 }
 
 #[tokio::test]

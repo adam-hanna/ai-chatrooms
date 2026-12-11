@@ -70,7 +70,7 @@ use crate::model::{Effort, InputId, Route, SessionId, TurnId, UnixMillis};
 /// The versions of Claude Code whose recorded output the tests replay. Each
 /// version has a fixture directory `tests/fixtures/claude-<version>/`, and a
 /// test fails when it is missing.
-pub const TESTED_VERSIONS: &[&str] = &["2.1.335"];
+pub const TESTED_VERSIONS: &[&str] = &["2.1.335", "2.1.341"];
 
 /// The longest `ToolResult.summary`, in bytes.
 pub const MAX_SUMMARY_BYTES: usize = 4096;
@@ -174,9 +174,13 @@ const OTHER_TYPES: &[&str] = &[
     "system",
     "control_response",
     "control_request",
+    "control_cancel_request",
     "rate_limit_event",
     "command_lifecycle",
 ];
+
+/// The subtype of a permission request of the CLI (M3).
+pub const PERMISSION_REQUEST: &str = "can_use_tool";
 
 /// The top-level fields that [`scan_lost_prefix`] found in the start of a
 /// lost line. A field is `None` when the start does not hold its whole value.
@@ -190,6 +194,10 @@ pub struct LostPrefix {
     pub is_error: Option<bool>,
     /// The key `local_command` is in the start.
     pub local_command: bool,
+    /// The top-level `request_id` of a control request (#263).
+    pub request_id: Option<String>,
+    /// `subtype` of the top-level `request` object (#263).
+    pub request_subtype: Option<String>,
     /// A key that the scan reads came two times: the scan stopped, and the
     /// line is not known.
     pub conflict: bool,
@@ -368,11 +376,46 @@ impl<'a> Scan<'a> {
                     facts.local_command = true;
                     self.skip()?;
                 }
+                b"\"request_id\"" => {
+                    set(&mut facts.request_id, self.string()?, &mut facts.conflict)?;
+                }
+                b"\"request\"" if self.peek()? == b'{' => self.request(facts)?,
                 _ => self.skip()?,
             }
             match self.peek()? {
                 b',' => self.at += 1,
                 _ => return Some(()),
+            }
+        }
+    }
+
+    /// The `request` object of a control request: only its `subtype` (#263).
+    fn request(&mut self, facts: &mut LostPrefix) -> Option<()> {
+        self.expect(b'{')?;
+        if self.peek()? == b'}' {
+            self.at += 1;
+            return Some(());
+        }
+        loop {
+            let key = self.raw_string()?;
+            self.expect(b':')?;
+            match key {
+                b"\"subtype\"" => {
+                    set(
+                        &mut facts.request_subtype,
+                        self.string()?,
+                        &mut facts.conflict,
+                    )?;
+                }
+                _ => self.skip()?,
+            }
+            match self.peek()? {
+                b',' => self.at += 1,
+                b'}' => {
+                    self.at += 1;
+                    return Some(());
+                }
+                _ => return None,
             }
         }
     }
@@ -399,8 +442,21 @@ pub enum Parsed {
     Init(InitInfo),
     /// The reply to a control request of the driver. Do not log its payload.
     Control(ControlResponse),
-    /// A control request of the CLI, for example `can_use_tool` (M3).
-    Request(ControlRequest),
+    /// A control request of the CLI, for example `can_use_tool` (M3). In a
+    /// box, so that it does not make each result larger (the memory bound of
+    /// one line, `tests/claude_line_memory.rs`).
+    Request(Box<ControlRequest>),
+    /// `control_cancel_request`: the CLI ended its control request with this
+    /// ID, with no answer (M3, C4 of #271).
+    CancelRequest(String),
+    /// A `can_use_tool` request that was too large to read (#263): the start
+    /// of the line holds its `request_id`. The driver denies it by that ID.
+    OversizeRequest(String),
+    /// The `result` of a slash command of the driver (M3: `/compact`).
+    /// `compacted`: a `compact_result: "success"` or a
+    /// `system/compact_boundary` came before it (`docs/drivers.md`, "A
+    /// `/compact` that does nothing").
+    CommandDone { compacted: bool },
     /// A line of a known type with an unknown shape. The text of the error
     /// holds no content, so the driver can log it.
     Invalid(ProtocolError),
@@ -475,6 +531,12 @@ pub struct StreamParser {
     /// The driver wrote a slash command, and its `result` did not come yet
     /// ([`StreamParser::on_command`]). Its `system/init` starts no turn.
     command_pending: bool,
+    /// The slash command of the driver compacted the session: a
+    /// `compact_result: "success"` or a `system/compact_boundary` came.
+    command_compacted: bool,
+    /// The slash command of the driver gave a `system/compact_boundary`
+    /// (and thus its `Compacted` event).
+    command_boundary: bool,
     /// The prompt that the driver wrote and whose turn did not start
     /// ([`StreamParser::written_prompt`]).
     written: Option<WrittenPrompt>,
@@ -596,6 +658,13 @@ impl StreamParser {
     /// `result` ends the command. M1 writes no slash command.
     pub fn on_command(&mut self) {
         self.command_pending = true;
+        self.command_compacted = false;
+        self.command_boundary = false;
+    }
+
+    /// The driver wrote a slash command, and its `result` did not come yet.
+    pub fn command_pending(&self) -> bool {
+        self.command_pending
     }
 
     /// Forgets the steered inputs that the CLI cancelled, for example those of
@@ -811,7 +880,7 @@ impl StreamParser {
                     // Any `result` ends a compaction, and a slash command
                     // when no turn runs.
                     self.compacting = false;
-                    self.command_pending &= self.turn.is_some();
+                    self.end_command(out);
                 }
                 out.push(Parsed::Invalid(error));
                 if result_of_turn {
@@ -854,6 +923,10 @@ impl StreamParser {
                 pre_tokens,
             }) => {
                 self.compacting = false;
+                if self.command_pending {
+                    self.command_compacted = true;
+                    self.command_boundary = true;
+                }
                 // A compaction that the driver did not request is `Provider`.
                 // M1 requests none, so an unknown trigger is `Provider`.
                 let cause = match trigger {
@@ -865,12 +938,20 @@ impl StreamParser {
                     before_tokens: pre_tokens,
                 }));
             }
-            Inbound::System(System::Status { status, .. }) => match status.as_deref() {
-                Some("compacting") => self.compacting = true,
-                // `null` ends a compaction, good or failed.
-                None => self.compacting = false,
-                Some(_) => {}
-            },
+            Inbound::System(System::Status {
+                status,
+                compact_result,
+            }) => {
+                if self.command_pending && compact_result.as_deref() == Some("success") {
+                    self.command_compacted = true;
+                }
+                match status.as_deref() {
+                    Some("compacting") => self.compacting = true,
+                    // `null` ends a compaction, good or failed.
+                    None => self.compacting = false,
+                    Some(_) => {}
+                }
+            }
             Inbound::System(System::Other { .. }) => {}
             Inbound::RateLimitEvent(info) => self.on_rate_limit(&info),
             Inbound::StreamEvent(event) => self.on_stream_event(event, out),
@@ -878,7 +959,10 @@ impl StreamParser {
             Inbound::User(user) => on_user(user, out),
             Inbound::Result(result) => self.on_result(result, out),
             Inbound::ControlResponse(reply) => out.push(Parsed::Control(reply)),
-            Inbound::ControlRequest(request) => out.push(Parsed::Request(request)),
+            Inbound::ControlRequest(request) => out.push(Parsed::Request(Box::new(request))),
+            Inbound::ControlCancelRequest { request_id } => {
+                out.push(Parsed::CancelRequest(request_id));
+            }
             Inbound::CommandLifecycle(lifecycle) => self.on_lifecycle(lifecycle, out),
             Inbound::Unknown { kind } => {
                 debug!(
@@ -1053,8 +1137,8 @@ impl StreamParser {
         let limit = self.limit.take();
         if self.turn.is_none() {
             // The reply of a slash command, or a stray result.
-            self.command_pending = false;
-            debug!("claude: ignored a result with no running turn");
+            self.end_command(out);
+            debug!("claude: a result with no running turn");
             return;
         }
         if compaction_open {
@@ -1149,6 +1233,18 @@ impl StreamParser {
                     out.push(Parsed::Lost(error));
                 }
             },
+            // A `can_use_tool` request that is too large (#263): its start
+            // names the request, so the driver can deny it. With no readable
+            // `request_id`, the M1 rule stays: the line is dropped.
+            Some("control_request")
+                if facts.request_subtype.as_deref() == Some(PERMISSION_REQUEST)
+                    && facts.request_id.as_deref().is_some_and(|id| !id.is_empty()) =>
+            {
+                debug!(%error, "claude: a permission request is too large to read");
+                if let Some(id) = facts.request_id {
+                    out.push(Parsed::OversizeRequest(id));
+                }
+            }
             Some(kind) if EVENT_TYPES.contains(&kind) => {
                 debug!(%error, kind, "claude: dropped a line that is not the end of the turn");
                 out.push(Parsed::LostEvents);
@@ -1171,8 +1267,8 @@ impl StreamParser {
         let compaction_open = std::mem::take(&mut self.compacting);
         let limit = self.limit.take();
         if self.turn.is_none() {
-            self.command_pending = false;
-            debug!("claude: ignored a lost result with no running turn");
+            self.end_command(out);
+            debug!("claude: a lost result with no running turn");
             return;
         }
         debug!(
@@ -1202,6 +1298,24 @@ impl StreamParser {
             }));
         }
         self.finish_turn(stop, &[], out);
+    }
+
+    /// A `result` with no running turn ends the slash command of the driver.
+    fn end_command(&mut self, out: &mut Vec<Parsed>) {
+        if self.turn.is_none() && self.command_pending {
+            self.command_pending = false;
+            let compacted = std::mem::take(&mut self.command_compacted);
+            // `compact_result: "success"` with no boundary (no recording
+            // shows it): the step still gives its `Compacted` event, so that
+            // it goes out before `compact` returns (design-m3 5.1).
+            if compacted && !std::mem::take(&mut self.command_boundary) {
+                out.push(Parsed::Event(DriverEvent::Compacted {
+                    cause: CompactionCause::Requested,
+                    before_tokens: None,
+                }));
+            }
+            out.push(Parsed::CommandDone { compacted });
+        }
     }
 
     /// Ends the running turn. `uuids` are the `user_message_uuids` of the
@@ -1576,8 +1690,8 @@ mod tests {
     use serde_json::json;
 
     use super::super::protocol::{
-        ControlBody, MAX_LINE_BYTES, MAX_PROBLEMS_PER_LINE, SYNTHETIC_MODEL, control_request,
-        parse_line, user_message,
+        ControlBody, MAX_KEPT_VALUE_BYTES, MAX_LINE_BYTES, MAX_PROBLEMS_PER_LINE, SYNTHETIC_MODEL,
+        control_request, parse_line, user_message,
     };
     use super::*;
     use crate::bus_mcp::SERVER_NAME;
@@ -1685,6 +1799,9 @@ mod tests {
         Control {
             request_id: String,
         },
+        /// M3: the answer of the driver to a control request of the CLI
+        /// (`can_use_tool`). The parser keeps no state for it.
+        Answer,
     }
 
     /// The stdin lines of a fixture. A fixture with no stdin file, or with a
@@ -1730,6 +1847,7 @@ mod tests {
                 Some("control_request") => Input::Control {
                     request_id: value["request_id"].as_str().unwrap().to_owned(),
                 },
+                Some("control_response") => Input::Answer,
                 other => panic!("{}: stdin type {other:?}", path.display()),
             })
             .collect()
@@ -1800,6 +1918,13 @@ mod tests {
             }
         }
 
+        /// A stdout line that `stop` accepts was read already.
+        fn was_read(&self, stop: impl Fn(&Value) -> bool) -> bool {
+            self.stdout.iter().zip(&self.read).any(|(line, read)| {
+                *read && serde_json::from_str::<Value>(line).is_ok_and(|value| stop(&value))
+            })
+        }
+
         fn finish(mut self) -> Vec<Parsed> {
             while let Some(index) = self.read.iter().position(|read| !read) {
                 self.read(index);
@@ -1833,11 +1958,19 @@ mod tests {
             for input in &inputs {
                 replay.write(input);
                 match input {
-                    Input::Control { request_id } => replay.read_until(|line| {
-                        line["type"] == "control_response"
-                            && line["response"]["request_id"] == request_id.as_str()
-                    }),
+                    Input::Control { request_id } => {
+                        let reply = |line: &Value| {
+                            line["type"] == "control_response"
+                                && line["response"]["request_id"] == request_id.as_str()
+                        };
+                        // An interrupt can end the turn before its reply
+                        // line was read in order (C4 of #271).
+                        if !replay.was_read(reply) {
+                            replay.read_until(reply);
+                        }
+                    }
                     Input::User { .. } => replay.read_until(|line| line["type"] == "result"),
+                    Input::Answer => {}
                 }
             }
         }
@@ -1896,6 +2029,9 @@ mod tests {
                 Parsed::Request(request) => {
                     format!("request {} {}", request.request_id, request.subtype)
                 }
+                Parsed::CancelRequest(id) => format!("cancel request {id}"),
+                Parsed::OversizeRequest(id) => format!("oversize request {id}"),
+                Parsed::CommandDone { compacted } => format!("command done compacted={compacted}"),
                 Parsed::Invalid(error) => format!("invalid: {error}"),
                 Parsed::Lost(error) => format!("lost: {error}"),
                 Parsed::Event(event) => match event {
@@ -2727,6 +2863,7 @@ mod tests {
             render(&out),
             [
                 "init first route-signal-bad",
+                "command done compacted=false",
                 "start t1",
                 "init route-signal-bad"
             ]
@@ -2829,6 +2966,7 @@ mod tests {
                 "control ctx-3 ok",
                 "init",
                 "compacted Requested before=Some(11049)",
+                "command done compacted=true",
                 "control ctx-5 ok",
                 "start t3",
                 "init",
@@ -3880,6 +4018,8 @@ mod tests {
                 is_error: Some(false),
                 local_command: false,
                 conflict: false,
+                request_id: None,
+                request_subtype: None,
             }
         );
         // A value that the end of the start cuts is not read.
@@ -5032,5 +5172,210 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // M3 (#274): the recordings of the live checks of #271 (claude 2.1.341)
+    // ---------------------------------------------------------------------
+
+    fn m3_fixture(path: &str) -> PathBuf {
+        fixtures_root().join("claude-2.1.341").join(path)
+    }
+
+    /// C4: two requests open at the same time; an interrupt while a request
+    /// waits gives `control_cancel_request` first and an `Interrupted` turn;
+    /// a deny with `interrupt: true` gives an `Interrupted` turn. Each turn
+    /// of the long-lived process has its own `system/init`, and the session
+    /// stays the same.
+    #[test]
+    fn the_c4_recording_gives_requests_a_cancel_and_interrupted_turns() {
+        let parsed = replay_dir(&m3_fixture("permissions/interrupt-and-deny-stop"));
+        let lines = render(&parsed);
+        let requests: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("request "))
+            .collect();
+        assert_eq!(requests.len(), 4, "{lines:#?}");
+        assert!(requests.iter().all(|line| line.ends_with(" can_use_tool")));
+        let ends: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("end "))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                "end t1 completed [C4-1]",
+                "end t2 interrupted [C4-2]",
+                "end t3 interrupted [C4-3]"
+            ],
+            "{lines:#?}"
+        );
+        // The cancel of the waiting request comes before the end of turn 2.
+        let cancel = lines
+            .iter()
+            .position(|line| line == "cancel request d9c27e15-aefd-4381-907b-116a0aa0fde2")
+            .expect("the cancel request");
+        let end = lines
+            .iter()
+            .position(|line| line == "end t2 interrupted [C4-2]")
+            .unwrap();
+        assert!(cancel < end, "{lines:#?}");
+        // An interrupt is a stop, not a failure: no `Error` event.
+        assert!(
+            !lines.iter().any(|line| line.starts_with("error")),
+            "{lines:#?}"
+        );
+        // One init for each turn; only the first is the first of the parser.
+        let inits: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("init"))
+            .collect();
+        assert_eq!(inits, ["init first", "init", "init"], "{lines:#?}");
+        // Each request has the fields of the driver.
+        for parsed in &parsed {
+            if let Parsed::Request(request) = parsed {
+                assert!(request.tool_name.is_some() && request.input.is_some());
+                assert!(request.tool_use_id.is_some() && !request.input_cut);
+            }
+        }
+    }
+
+    /// C3, C5, C6: `system/vcs_state_changed` gives no event; the request of
+    /// `git commit` and the `get_context_usage` reply are read.
+    #[test]
+    fn the_c3_recording_ignores_vcs_state_changed() {
+        let dir = m3_fixture("permissions/accept-edits-commit");
+        let vcs = read_lines(&dir.join("stdout.jsonl"))
+            .into_iter()
+            .find(|line| line.contains("vcs_state_changed"))
+            .unwrap();
+        let (mut parser, _) = running();
+        assert_eq!(parser.on_line(&vcs), [Parsed::Ignore]);
+        let lines = render(&replay_dir(&dir));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("request ") || line.starts_with("end "))
+                .collect::<Vec<_>>(),
+            [
+                "request c448fcb5-0685-457f-9be5-1decaea1666e can_use_tool",
+                "end t1 completed [C3-1]"
+            ],
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"control live-c6 ok".to_owned()),
+            "{lines:#?}"
+        );
+        // The parse keeps only the two counts of the reply.
+        let reply = reply_payload(&dir.join("stdout.jsonl"), "live-c6");
+        let line = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": "live-c6", "response": reply}});
+        let Ok(Inbound::ControlResponse(response)) = parse_line(&line.to_string()) else {
+            panic!("not a control response");
+        };
+        assert_eq!(
+            response.outcome.unwrap(),
+            json!({"maxTokens": 400000, "totalTokens": 48974})
+        );
+    }
+
+    /// #263: the start of a `can_use_tool` line that is too large names the
+    /// request: the driver denies it by its ID. With no readable ID, or for
+    /// another subtype, the M1 rule stays (the line is dropped).
+    #[test]
+    fn an_oversize_permission_request_is_named_by_its_start() {
+        let head = r#"{"type":"control_request","request_id":"req-9","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"content":"xxxxxxxx"#;
+        let (mut parser, _) = running();
+        let error = ProtocolError::TooLong {
+            bytes: 40_000_000,
+            limit: MAX_LINE_BYTES,
+        };
+        assert_eq!(
+            parser.on_lost_line(head.as_bytes(), error.clone()),
+            [Parsed::OversizeRequest("req-9".to_owned())]
+        );
+        assert!(parser.running_turn().is_some());
+        for start in [
+            r#"{"type":"control_request","request":{"subtype":"can_use_tool","input":{"a":"#,
+            r#"{"type":"control_request","request_id":"req-9","request":{"subtype":"hook_callback","x":"#,
+            r#"{"type":"control_request","request_id":"req-9","request":{"tool_name":"#,
+            r#"{"type":"control_request","request_id":"req-"#,
+        ] {
+            assert_eq!(
+                parser.on_lost_line(start.as_bytes(), error.clone()),
+                [Parsed::Ignore],
+                "{start}"
+            );
+        }
+        let facts = scan_lost_prefix(head.as_bytes());
+        assert_eq!(facts.request_id.as_deref(), Some("req-9"));
+        assert_eq!(facts.request_subtype.as_deref(), Some("can_use_tool"));
+    }
+
+    /// #263: an input over the budget of the line is cut: the request is
+    /// marked, so that the driver never allows a cut input.
+    #[test]
+    fn a_permission_request_with_a_cut_input_is_marked() {
+        let big = "y".repeat(MAX_KEPT_VALUE_BYTES + 10);
+        let line = json!({"type": "control_request", "request_id": "r1",
+            "request": {"subtype": "can_use_tool", "tool_name": "Write",
+                "input": {"file_path": "/a", "content": big}, "tool_use_id": "t1"}});
+        let (mut parser, _) = running();
+        let parsed = parser.on_line(&line.to_string());
+        let request = parsed
+            .iter()
+            .find_map(|parsed| match parsed {
+                Parsed::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        assert!(request.input_cut);
+        let small = json!({"type": "control_request", "request_id": "r2",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                "input": {"command": "ls SECRET-INPUT", "description": "List"}, "tool_use_id": "t2"}});
+        let parsed = parser.on_line(&small.to_string());
+        let [Parsed::Request(request)] = parsed.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert!(!request.input_cut);
+        assert_eq!(
+            request.input,
+            Some(json!({"command": "ls SECRET-INPUT", "description": "List"}))
+        );
+        assert_eq!(request.tool_use_id.as_deref(), Some("t2"));
+        // The `Debug` form holds no input.
+        assert!(!format!("{request:?}").contains("SECRET-INPUT"));
+    }
+
+    /// A `/compact` that does nothing (`docs/drivers.md`): the `result`
+    /// comes with no `compact_result` and no boundary.
+    #[test]
+    fn a_compact_that_does_nothing_ends_with_compacted_false() {
+        let mut parser = StreamParser::new();
+        parser.on_command();
+        let mut out = feed(
+            &mut parser,
+            json!({"type": "system", "subtype": "init", "session_id": "s"}),
+        );
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "assistant", "message": {"id": "m", "model": "<synthetic>",
+                "content": [{"type": "text", "text": "Error: No messages to compact"}]},
+                "parent_tool_use_id": null}),
+        ));
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+                "result": "", "local_command": "compact", "session_id": "s"}),
+        ));
+        assert_eq!(
+            render(&out),
+            [
+                "init first route-signal-bad",
+                "command done compacted=false"
+            ]
+        );
+        assert!(!parser.command_pending());
     }
 }

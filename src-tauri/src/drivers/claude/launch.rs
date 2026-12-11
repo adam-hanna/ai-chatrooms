@@ -14,6 +14,9 @@
 //!   CLI does not keep them.
 //! - Never `--bare`: bare mode does not read the subscription login (#32).
 //! - Never the plan mode: it refuses each bus tool call (#4).
+//! - The permission mode of the preset, and `--permission-prompt-tool stdio`
+//!   on each preset (`docs/design-m3.md`, section 5.2). Never
+//!   `--setting-sources` (decision 10).
 //! - `--strict-mcp-config` on each start: the agent reaches the bus and no
 //!   other MCP server (PRD 12).
 //! - The bus URL holds the member token. It goes only into the MCP
@@ -58,6 +61,28 @@ pub const SYSTEM_PROMPT_SNAPSHOT: &str = "off";
 /// The permission mode of the preset Full auto (PRD 6.4, #7).
 pub const FULL_AUTO_MODE: &str = "bypassPermissions";
 
+/// The permission mode of the preset Ask (PRD 6.4, #7).
+pub const ASK_MODE: &str = "default";
+
+/// The permission mode of the preset Edit in worktree (PRD 6.4, #7; C3 and
+/// C5 of #271).
+pub const EDIT_WORKTREE_MODE: &str = "acceptEdits";
+
+/// The value of `--permission-prompt-tool`: the CLI sends each permission
+/// request as a `can_use_tool` control request on stdout (#7). Each preset
+/// gets it: with no route, the CLI denies each action that needs a request.
+pub const PERMISSION_PROMPT_TOOL: &str = "stdio";
+
+/// The permission mode of a preset. Never `plan`: plan mode refuses the bus
+/// tools (#4).
+pub fn permission_mode(preset: PermissionPreset) -> &'static str {
+    match preset {
+        PermissionPreset::Ask => ASK_MODE,
+        PermissionPreset::EditWorktree => EDIT_WORKTREE_MODE,
+        PermissionPreset::FullAuto => FULL_AUTO_MODE,
+    }
+}
+
 /// Each flag that [`launch`] can pass. The provider descriptor lists them as
 /// `required_flags`, so that the flag check of `cli_env` finds a CLI that does
 /// not know one of them (PRD 13). A test compares this list with the
@@ -76,6 +101,7 @@ pub const FLAGS: &[&str] = &[
     "--append-system-prompt-file",
     "--system-prompt-snapshot",
     "--permission-mode",
+    "--permission-prompt-tool",
     "--model",
     "--effort",
 ];
@@ -125,8 +151,6 @@ impl std::fmt::Debug for Launch {
 ///
 /// # Errors
 ///
-/// - `Unsupported` for a permission preset other than Full auto (M1,
-///   `docs/design.md`, section 2.2).
 /// - `InvalidConfig` for a model value that the CLI can read as a flag, or
 ///   for a session ID that is not a UUID in a new session.
 /// - `UnknownSession` for a resume of an ID that is not a UUID: the driver
@@ -138,11 +162,6 @@ pub fn launch(
 ) -> DriverResult<Launch> {
     match cfg.launch_env {
         LaunchEnv::Native => {}
-    }
-    if cfg.permission_preset != PermissionPreset::FullAuto {
-        return Err(DriverError::Unsupported(
-            "a permission preset other than Full auto (M3)",
-        ));
     }
     let mut args: Vec<OsString> = [
         "-p",
@@ -185,8 +204,12 @@ pub fn launch(
     args.push(files.instructions.clone().into_os_string());
     args.push("--system-prompt-snapshot".into());
     args.push(SYSTEM_PROMPT_SNAPSHOT.into());
+    // M3 (`docs/design-m3.md`, section 5.2): the mode of the preset, and the
+    // route of the permission requests on each preset.
     args.push("--permission-mode".into());
-    args.push(FULL_AUTO_MODE.into());
+    args.push(permission_mode(cfg.permission_preset).into());
+    args.push("--permission-prompt-tool".into());
+    args.push(PERMISSION_PROMPT_TOOL.into());
     if let Some(model) = &cfg.model {
         check_model_value(model)?;
         args.push("--model".into());
