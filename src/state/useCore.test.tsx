@@ -75,6 +75,8 @@ describe("start", () => {
     expect(core.log.slice(0, 2)).toEqual(["listen", "listening"]);
     expect([...core.log.slice(2)].sort()).toEqual([
       "appInfo",
+      "getAgentDefaults",
+      "listApprovals",
       "listProviders",
       "listRooms",
       "listTemplates",

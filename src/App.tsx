@@ -1,8 +1,12 @@
 import { type JSX, useCallback, useMemo, useState } from "react";
+import type { AgentDefaults } from "./bindings/AgentDefaults";
+import type { MemberView } from "./bindings/MemberView";
 import type { NewRoom } from "./bindings/NewRoom";
 import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
+import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
+import { SettingsPage } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
@@ -12,7 +16,10 @@ import "./App.css";
 /**
  * The app shell (docs/design-m2.md, sections 11.3 and 11.4). It shows the
  * startup of the core, then the rooms sidebar and, next to it, the active
- * room or the New room wizard.
+ * room, the New room wizard or the settings page.
+ *
+ * M3 (docs/design-m3.md, section 13.4): the header holds the approvals tray
+ * (the open requests of each room) and the Settings button.
  */
 export function App(props: { api?: CoreApi }): JSX.Element {
   const { state, actions } = useCore(props.api);
@@ -34,6 +41,14 @@ export function App(props: { api?: CoreApi }): JSX.Element {
     [actions],
   );
   const showSidebar = state.core.state === "ready" && state.roomsLoaded;
+  // The core sends the names with each request. The members of the active
+  // room are the second source of the tray.
+  const roomMembers = state.room?.members;
+  const findMember = useCallback(
+    (memberId: string): MemberView | null => roomMembers?.[memberId] ?? null,
+    [roomMembers],
+  );
+  const settingsOpen = state.view === "settings";
   // The first screen of the wizard: the room form, or the template list of
   // the Templates button (docs/design-m2.md, 11.5). A UI choice of the shell.
   const [wizardStart, setWizardStart] = useState<WizardStart>("room");
@@ -49,7 +64,29 @@ export function App(props: { api?: CoreApi }): JSX.Element {
     <div className="app">
       <header className="app-bar">
         <span className="app-name">{appName ?? " "}</span>
+        {state.core.state === "ready" && (
+          <div className="app-bar-actions">
+            <ApprovalsTray
+              approvals={state.approvals}
+              rooms={state.rooms}
+              members={findMember}
+              onAnswer={actions.answerApproval}
+            />
+            <button
+              type="button"
+              aria-pressed={settingsOpen}
+              onClick={settingsOpen ? actions.closeSettings : actions.openSettings}
+            >
+              Settings
+            </button>
+          </div>
+        )}
       </header>
+      <Notice
+        what="The open approval requests could not be read"
+        error={state.readErrors.approvals}
+        onRetry={actions.reload}
+      />
       <div className="app-body">
         {showSidebar && (
           <div className="app-sidebar">
@@ -90,7 +127,16 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         />
       );
     }
+    if (state.view === "settings") {
+      return renderSettings();
+    }
     if (state.view === "wizard") {
+      // The defaults for the agent forms of the wizard (docs/design-m3.md,
+      // section 12), passed with a spread: a `Wizard` that does not declare
+      // them yet still builds.
+      const wizardM3: { defaults: AgentDefaults | undefined } = {
+        defaults: state.agentDefaults ?? undefined,
+      };
       return (
         <div className="app-wizard">
           <Notice
@@ -112,6 +158,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
             api={actions.wizardApi}
             onCreate={createRoom}
             onCancel={actions.closeWizard}
+            {...wizardM3}
           />
         </div>
       );
@@ -155,7 +202,38 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         onReload={actions.reload}
         calls={calls}
         templateNames={templateNames}
+        transcript={state.transcript}
+        transcriptError={state.readErrors.transcript}
+        agentDefaults={state.agentDefaults}
       />
+    );
+  }
+
+  function renderSettings(): JSX.Element {
+    if (state.agentDefaults === null) {
+      return state.readErrors.agentDefaults === null ? (
+        <Status text="Reading the settings…" />
+      ) : (
+        <ReadFailed
+          what="The settings could not be read."
+          error={state.readErrors.agentDefaults}
+          onRetry={actions.reload}
+        />
+      );
+    }
+    return (
+      <div className="app-settings">
+        <Notice
+          what="The settings could not be read again"
+          error={state.readErrors.agentDefaults}
+          onRetry={actions.reload}
+        />
+        <SettingsPage
+          defaults={state.agentDefaults}
+          onSave={actions.saveAgentDefaults}
+          onClose={actions.closeSettings}
+        />
+      </div>
     );
   }
 }
@@ -178,6 +256,18 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     inspectRepo: (path) => actions.inspectRepo(path),
     listModels: (provider, refresh) => actions.listModels(provider, refresh),
     worktreeStatus: (memberId) => actions.worktreeStatus(memberId),
+    compactMember: (memberId, keep) => actions.compactMember(memberId, keep),
+    restartMember: (memberId) => actions.restartMember(memberId),
+    stopTurn: (memberId) => actions.stopTurn(memberId),
+    startFresh: (memberId) => actions.startFresh(memberId),
+    editMember: (memberId, settings) => actions.editMember(memberId, settings),
+    listSessions: (provider) => actions.listSessions(roomId, provider),
+    describeSession: (provider, sessionId) => actions.describeSession(provider, sessionId),
+    listRules: (memberId) => actions.listApprovalRules(memberId),
+    revokeRule: (ruleId) => actions.revokeApprovalRule(ruleId),
+    openTranscript: (memberId) => actions.openTranscript(memberId),
+    loadOlderTurns: () => actions.loadOlderTurns(),
+    closeTranscript: () => actions.closeTranscript(),
   };
 }
 

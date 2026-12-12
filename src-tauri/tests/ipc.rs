@@ -2088,6 +2088,8 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
             id: ai_chatrooms::model::ApprovalId::from("approval-1"),
             room_id: RoomId::from(ROOM),
             member_id: MemberId::from(REVIEWER),
+            member_name: Some(REVIEWER.to_owned()),
+            room_name: Some("Review loop".to_owned()),
             tool: "Bash".to_owned(),
             input: "{}".to_owned(),
             cwd: None,

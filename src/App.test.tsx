@@ -10,9 +10,11 @@ import { EVENTS } from "./core/events";
 import { resetSeen, seen, timelineSeqs } from "./features/room/testDoubles";
 import { DEFAULT_ROOM_SETTINGS } from "./features/roomSettings/limits";
 import { ROOM_EVENTS_LIMIT } from "./state/controller";
-import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
+import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   appended,
+  approval,
+  approvalChanged,
   flushPromises,
   HUMAN,
   member,
@@ -43,6 +45,9 @@ vi.mock("./features/roomSettings/RoomSettings", async () => ({
 }));
 vi.mock("./features/wizard/Wizard", async () => ({
   Wizard: (await import("./features/room/testDoubles")).WizardDouble,
+}));
+vi.mock("./features/settings/SettingsPage", async () => ({
+  SettingsPage: (await import("./features/room/testDoubles")).SettingsPageDouble,
 }));
 
 failOnConsoleErrors();
@@ -450,7 +455,10 @@ describe("with the Tauri IPC", () => {
             return [provider("a")];
           case COMMANDS.listRooms:
           case COMMANDS.listTemplates:
+          case COMMANDS.listApprovals:
             return [];
+          case COMMANDS.getAgentDefaults:
+            return AGENT_DEFAULTS;
           default:
             return undefined;
         }
@@ -481,7 +489,10 @@ describe("with the Tauri IPC", () => {
             return messages(1, 1);
           case COMMANDS.readRoomEvents:
           case COMMANDS.listTemplates:
+          case COMMANDS.listApprovals:
             return [];
+          case COMMANDS.getAgentDefaults:
+            return AGENT_DEFAULTS;
           default:
             return undefined;
         }
@@ -500,9 +511,13 @@ describe("with the Tauri IPC", () => {
           void emit(EVENTS.coreReady, INFO);
           return new Promise<never>(() => undefined);
         }
+        if (cmd === COMMANDS.getAgentDefaults) {
+          return AGENT_DEFAULTS;
+        }
         return cmd === COMMANDS.listRooms ||
           cmd === COMMANDS.listProviders ||
-          cmd === COMMANDS.listTemplates
+          cmd === COMMANDS.listTemplates ||
+          cmd === COMMANDS.listApprovals
           ? []
           : undefined;
       },
@@ -510,5 +525,88 @@ describe("with the Tauri IPC", () => {
     );
     render(<App />);
     expect((await settledScreen()).getByText("Test App")).toBeTruthy();
+  });
+});
+
+describe("M3: the approvals tray and the settings page (docs/design-m3.md, 13.4)", () => {
+  test("the header shows the open requests of list_approvals and approval://changed", async () => {
+    const core = new FakeCore();
+    core.manual("listApprovals");
+    render(<App api={core.api} />);
+    await settle(() => core.listen());
+    await waitForCall(core, "listApprovals");
+    await settle(() => {
+      core.resolve("appInfo", INFO);
+      core.resolve("listProviders", []);
+      core.resolve("listRooms", [summary()]);
+      core.resolve("listApprovals", [approval("a")]);
+    });
+    const button = (await settledScreen()).getByRole("button", { name: /^Approvals/ });
+    expect(button.textContent).toBe("Approvals 1");
+    await settle(() => core.emit(approvalChanged(approval("b", { createdAt: 101 }))));
+    expect(button.textContent).toBe("Approvals 2");
+    await settle(() => core.emit(approvalChanged(approval("a", { state: "closed" }))));
+    expect(button.textContent).toBe("Approvals 1");
+  });
+
+  test("an answer in the tray goes to answer_approval", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    await settle(() => core.emit(approvalChanged(approval("a"))));
+    fireEvent.click(screen.getByRole("button", { name: /^Approvals/ }));
+    const tray = screen.getByRole("region", { name: "Approvals" });
+    // The agent of the active room shows by its name.
+    expect(tray.textContent).toContain("impl");
+    await settle(() => fireEvent.click(within(tray).getByRole("button", { name: "Allow once" })));
+    expect(core.calls("answerApproval")).toEqual([["a", { kind: "allow_once" }]]);
+  });
+
+  test("a failed read of the approvals shows its error, and Try again reads again", async () => {
+    const core = new FakeCore();
+    core.manual("listApprovals");
+    render(<App api={core.api} />);
+    await settle(() => core.listen());
+    await waitForCall(core, "listApprovals");
+    await settle(() => {
+      core.resolve("appInfo", INFO);
+      core.resolve("listProviders", []);
+      core.resolve("listRooms", []);
+      core.reject("listApprovals", { kind: "database", message: "locked" });
+    });
+    const alert = (await settledScreen()).getByRole("alert");
+    expect(alert.textContent).toContain("The open approval requests could not be read: locked");
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    await waitForCall(core, "listApprovals");
+  });
+
+  test("Settings shows the settings page with the defaults, and Close shows the room", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    const settingsButton = screen.getByRole("button", { name: "Settings" });
+    await settle(() => fireEvent.click(settingsButton));
+    expect(settingsButton.getAttribute("aria-pressed")).toBe("true");
+    expect(seen.settings?.defaults).toEqual(AGENT_DEFAULTS);
+    expect(screen.queryByRole("heading", { name: "Review loop" })).toBeNull();
+    const saved = { ...AGENT_DEFAULTS, compactThreshold: 60 };
+    let save: Promise<void> | undefined;
+    await settle(() => {
+      save = seen.settings?.onSave(saved);
+    });
+    expect(core.calls("setAgentDefaults")).toEqual([[saved]]);
+    await settle(() => core.resolve("setAgentDefaults", saved));
+    await expect(save).resolves.toBeUndefined();
+    expect(seen.settings?.defaults).toEqual(saved);
+    await settle(() => seen.settings?.onClose());
+    expect(screen.getByRole("heading", { name: "Review loop" })).toBeTruthy();
+  });
+
+  test("the wizard and the members panel get the defaults for new agents", async () => {
+    const core = await startApp();
+    await showRoom(core);
+    expect(seen.members?.defaults).toEqual(AGENT_DEFAULTS);
+    expect((seen.wizard as { defaults?: unknown } | null)?.defaults).toBeUndefined();
+    fireEvent.click(screen.getByRole("button", { name: "New room" }));
+    await settled(() => expect(seen.wizard).not.toBeNull());
+    expect((seen.wizard as { defaults?: unknown } | null)?.defaults).toEqual(AGENT_DEFAULTS);
   });
 });

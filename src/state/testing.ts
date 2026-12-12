@@ -1,11 +1,13 @@
 // Values for the tests of the UI. The app does not import this file.
 
 import type { ActivityEvent } from "../bindings/ActivityEvent";
+import type { ApprovalView } from "../bindings/ApprovalView";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 
@@ -165,6 +167,58 @@ export const providersChanged = (payload: ProviderStatus[]): CoreEvent => ({
   name: "providers://changed",
   payload,
 });
+
+/** An open permission request of the member `impl` (docs/design-m3.md, section 13.2). */
+export function approval(id: string, change: Partial<ApprovalView> = {}): ApprovalView {
+  return {
+    id,
+    roomId: ROOM_ID,
+    memberId: "impl",
+    memberName: "impl",
+    roomName: "Review loop",
+    tool: "Bash",
+    input: JSON.stringify({ command: `echo ${id}` }),
+    cwd: "/work/repo",
+    note: null,
+    state: "open",
+    reason: null,
+    remember: false,
+    createdAt: 100,
+    answeredAt: null,
+    ...change,
+  };
+}
+
+export const approvalChanged = (payload: ApprovalView): CoreEvent => ({
+  name: "approval://changed",
+  payload,
+});
+
+/** One turn of the transcript drawer. */
+export function turn(id: string, change: Partial<TranscriptTurn> = {}): TranscriptTurn {
+  return {
+    id,
+    trigger: "delivery",
+    state: "completed",
+    input: `input of ${id}`,
+    contextTokens: null,
+    inputTokens: null,
+    outputTokens: null,
+    startedAt: 1,
+    endedAt: 2,
+    events: [],
+    ...change,
+  };
+}
+
+/** The turns `t<first>` to `t<last>`, oldest first. */
+export function turns(first: number, last: number): TranscriptTurn[] {
+  const list: TranscriptTurn[] = [];
+  for (let index = first; index <= last; index += 1) {
+    list.push(turn(`t${index}`, { startedAt: index }));
+  }
+  return list;
+}
 
 /**
  * Lets each waiting promise callback run. The fake core and the controller use

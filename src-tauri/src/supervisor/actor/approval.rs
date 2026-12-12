@@ -22,8 +22,8 @@ use super::Actor;
 use crate::drivers::{Decision, DriverError};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
-    Approval, ApprovalId, ApprovalRule, ApprovalState, ApprovalView, MemberId, NewApproval,
-    PermissionId, PermissionLog, TurnEventKind, TurnId,
+    Approval, ApprovalId, ApprovalOwner, ApprovalRule, ApprovalState, ApprovalView, MemberId,
+    NewApproval, PermissionId, PermissionLog, TurnEventKind, TurnId,
 };
 use crate::store::{Store, StoreError};
 use crate::supervisor::machine::approval::STOP_REASON;
@@ -60,15 +60,15 @@ pub(crate) async fn close_stale(store: &Store, events: &dyn EventSink) {
         );
     }
     for row in &rows {
-        let cwd = match store.member(&row.member_id).await {
-            Ok(member) => member.and_then(|member| member.cwd),
+        let owner = match store.approval_owner(&row.member_id).await {
+            Ok(owner) => owner,
             Err(error) => {
                 tracing::debug!(member = %row.member_id, %error, "cannot read the member of a closed request");
                 None
             }
         };
         events.emit(UiEvent::ApprovalChanged(ApprovalView::from_approval(
-            row, cwd,
+            row, owner,
         )));
     }
 }
@@ -77,14 +77,21 @@ pub(crate) async fn close_stale(store: &Store, events: &dyn EventSink) {
 #[derive(Debug, Default)]
 pub(super) struct ApprovalHooks {}
 
-/// Emits `approval://changed` for one row of the member.
+/// Emits `approval://changed` for one row of the member, with the names
+/// of the member and its room. The actor holds the rows of both; neither
+/// name changes while the member is active.
 fn emit(actor: &Actor, row: &Approval) {
+    let owner = ApprovalOwner {
+        member_name: actor.member.name.clone(),
+        room_name: actor.room.name.clone(),
+        cwd: actor.member.cwd.clone(),
+    };
     actor
         .ctx
         .events
         .emit(UiEvent::ApprovalChanged(ApprovalView::from_approval(
             row,
-            actor.member.cwd.clone(),
+            Some(owner),
         )));
 }
 

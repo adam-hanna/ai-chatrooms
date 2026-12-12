@@ -12,7 +12,9 @@
 
 import type { ActivityEvent } from "../bindings/ActivityEvent";
 import type { ActivityKind } from "../bindings/ActivityKind";
+import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { ApprovalView } from "../bindings/ApprovalView";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
@@ -20,6 +22,7 @@ import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import { shortenHomePaths } from "../core/coreText";
 import type { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -46,11 +49,29 @@ export type RoomCache = {
   eventsFromStart: boolean;
 };
 
-/** The main part of the window: the active room or the New room wizard. A UI choice, not core state. */
-export type View = "room" | "wizard";
+/**
+ * The main part of the window: the active room, the New room wizard or the
+ * settings page (docs/design-m3.md, section 13.3). A UI choice, not core state.
+ */
+export type View = "room" | "wizard" | "settings";
 
 /** The reads of the core that the hook does. Each one has its own error. */
-export type ReadName = "providers" | "rooms" | "room" | "messages" | "templates";
+export type ReadName =
+  | "providers"
+  | "rooms"
+  | "room"
+  | "messages"
+  | "templates"
+  | "approvals"
+  | "agentDefaults"
+  | "transcript";
+
+/**
+ * The transcript of one member (docs/design-m3.md, section 13.3). `turns`
+ * are in the order of the core (the oldest first), with no duplicate.
+ * `fromStart`: the first turn of the member is in `turns`.
+ */
+export type TranscriptCache = { memberId: string; turns: TranscriptTurn[]; fromStart: boolean };
 
 export type UiState = {
   core:
@@ -81,6 +102,17 @@ export type UiState = {
   templates: TemplateSummary[];
   /** The last error of each read. A read that succeeds clears its error. */
   readErrors: Record<ReadName, CoreError | null>;
+  // M3 (docs/design-m3.md, section 13.3).
+  /**
+   * The open permission requests of all rooms, the oldest first
+   * (`createdAt`, then `id`). `list_approvals` gives the list, and
+   * `approval://changed` adds, replaces or removes one row.
+   */
+  approvals: ApprovalView[];
+  /** The defaults for new agents (`get_agent_defaults`). `null` until the first read. */
+  agentDefaults: AgentDefaults | null;
+  /** The transcript drawer of one member of the active room, or `null` when it is closed. */
+  transcript: TranscriptCache | null;
 };
 
 export type Action =
@@ -135,7 +167,27 @@ export type Action =
   | { type: "refresh"; roomId: string; messages: MessageView[] }
   /** A read starts. It clears the last error of that read. */
   | { type: "reading"; read: ReadName }
-  | { type: "readFailed"; read: ReadName; error: CoreError };
+  | { type: "readFailed"; read: ReadName; error: CoreError }
+  // M3 (docs/design-m3.md, section 13.3).
+  /** The result of `list_approvals`: it replaces the list. */
+  | { type: "approvals"; approvals: ApprovalView[] }
+  /** The result of `get_agent_defaults` or `set_agent_defaults`. */
+  | { type: "agentDefaults"; defaults: AgentDefaults }
+  /** Opens the transcript drawer of a member. The controller then reads its last page. */
+  | { type: "openTranscript"; memberId: string }
+  | { type: "closeTranscript" }
+  /**
+   * A page of `read_transcript`. `older: false`: the last page of the member,
+   * which replaces the cached turns that it holds and adds the newer ones.
+   * `older: true`: the page before the first cached turn, which goes before it.
+   */
+  | {
+      type: "transcript";
+      memberId: string;
+      turns: TranscriptTurn[];
+      fromStart: boolean;
+      older: boolean;
+    };
 
 /** The live text of a member is cut to this count of characters. The newest text stays. */
 export const ACTIVITY_TEXT_LIMIT = 4000;
@@ -150,7 +202,19 @@ export const initialState: UiState = {
   room: null,
   view: "room",
   templates: [],
-  readErrors: { providers: null, rooms: null, room: null, messages: null, templates: null },
+  readErrors: {
+    providers: null,
+    rooms: null,
+    room: null,
+    messages: null,
+    templates: null,
+    approvals: null,
+    agentDefaults: null,
+    transcript: null,
+  },
+  approvals: [],
+  agentDefaults: null,
+  transcript: null,
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -190,6 +254,21 @@ export function reduce(state: UiState, action: Action): UiState {
       return withReadError(state, action.read, action.error);
     case "event":
       return reduceEvent(state, action.event);
+    case "approvals":
+      return {
+        ...withReadError(state, "approvals", null),
+        approvals: sortApprovals(action.approvals.filter((item) => item.state === "open")),
+      };
+    case "agentDefaults":
+      return { ...withReadError(state, "agentDefaults", null), agentDefaults: action.defaults };
+    case "openTranscript":
+      return reduceOpenTranscript(state, action.memberId);
+    case "closeTranscript":
+      return state.transcript === null
+        ? state
+        : { ...withReadError(state, "transcript", null), transcript: null };
+    case "transcript":
+      return reduceTranscript(state, action);
   }
 }
 
@@ -240,10 +319,12 @@ function reduceSelect(state: UiState, roomId: string): UiState {
     return state.view === "room" ? state : { ...state, view: "room" };
   }
   // The controller keeps a cache of the active room only (docs/design-m2.md,
-  // 11.3). Drop it, and the errors of its reads.
+  // 11.3). Drop it, and the errors of its reads. The transcript drawer shows
+  // a member of the active room, so it closes too.
   let next = withReadError(state, "room", null);
   next = withReadError(next, "messages", null);
-  return { ...next, activeRoomId: roomId, room: null, view: "room" };
+  next = withReadError(next, "transcript", null);
+  return { ...next, activeRoomId: roomId, room: null, view: "room", transcript: null };
 }
 
 /**
@@ -305,6 +386,8 @@ function reduceSnapshot(
     ...next,
     rooms: { ...state.rooms, [roomId]: mergeSummary(state, snapshot.room) },
     activeRoomId: roomId,
+    // The drawer shows a member of the active room only.
+    transcript: state.activeRoomId === roomId ? state.transcript : null,
     room: {
       members,
       messages,
@@ -492,9 +575,104 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
     case "room://event":
       return reduceRoomEvent(state, event.payload);
     case "approval://changed":
-      // M3 (docs/design-m3.md, section 13.3): issue #281 keeps the tray.
-      return state;
+      return reduceApprovalChanged(state, event.payload);
   }
+}
+
+/** Sorts the requests the oldest first (`createdAt`, then `id`) and removes duplicates: a later item wins. */
+function sortApprovals(list: ApprovalView[]): ApprovalView[] {
+  const byId = new Map<string, ApprovalView>();
+  for (const item of list) {
+    byId.set(item.id, item);
+  }
+  return [...byId.values()].sort((a, b) =>
+    a.createdAt === b.createdAt
+      ? a.id < b.id
+        ? -1
+        : a.id > b.id
+          ? 1
+          : 0
+      : a.createdAt - b.createdAt,
+  );
+}
+
+/**
+ * `approval://changed` (docs/design-m3.md, section 13.3): a request in
+ * `open` is added, or replaces the row with its `id`. Each other state
+ * (allowed, denied, closed) removes the row. The reducer does not remove a
+ * row for any other reason: the tray shows what the core says.
+ */
+function reduceApprovalChanged(state: UiState, approval: ApprovalView): UiState {
+  const index = state.approvals.findIndex((item) => item.id === approval.id);
+  if (approval.state !== "open") {
+    if (index === -1) {
+      return state;
+    }
+    return { ...state, approvals: state.approvals.filter((item) => item.id !== approval.id) };
+  }
+  if (index !== -1) {
+    const approvals = state.approvals.slice();
+    approvals[index] = approval;
+    return { ...state, approvals: sortApprovals(approvals) };
+  }
+  return { ...state, approvals: sortApprovals([...state.approvals, approval]) };
+}
+
+function reduceOpenTranscript(state: UiState, memberId: string): UiState {
+  if (state.transcript?.memberId === memberId) {
+    return state;
+  }
+  return {
+    ...withReadError(state, "transcript", null),
+    transcript: { memberId, turns: [], fromStart: false },
+  };
+}
+
+/**
+ * Merges a page of `read_transcript` into the transcript of its member. A
+ * page of another member (the drawer changed meanwhile) is dropped.
+ *
+ * The last page (`older: false`) replaces each cached turn with the same
+ * `id` and adds the newer turns. The cached turns before the page stay only
+ * when the page joins them (it holds at least one cached turn), so that the
+ * list has no gap. Else the page replaces the cache.
+ *
+ * An older page (`older: true`) goes before the first cached turn. Only the
+ * turns that the cache does not hold go in.
+ */
+function reduceTranscript(
+  state: UiState,
+  action: Extract<Action, { type: "transcript" }>,
+): UiState {
+  const current = state.transcript;
+  if (current === null || current.memberId !== action.memberId) {
+    return state;
+  }
+  const next = withReadError(state, "transcript", null);
+  if (action.older) {
+    const cachedIds = new Set(current.turns.map((turn) => turn.id));
+    const older = action.turns.filter((turn) => !cachedIds.has(turn.id));
+    return {
+      ...next,
+      transcript: {
+        ...current,
+        turns: [...older, ...current.turns],
+        fromStart: action.fromStart,
+      },
+    };
+  }
+  const first = action.turns[0];
+  if (first === undefined) {
+    // The member has no turn.
+    return { ...next, transcript: { ...current, turns: [], fromStart: true } };
+  }
+  // The page is the last turns of the member, so a cached turn that is older
+  // than its first turn stays only when the cache holds that first turn.
+  const firstIndex = current.turns.findIndex((turn) => turn.id === first.id);
+  const joins = firstIndex !== -1;
+  const turns = joins ? [...current.turns.slice(0, firstIndex), ...action.turns] : action.turns;
+  const fromStart = joins ? current.fromStart || action.fromStart : action.fromStart;
+  return { ...next, transcript: { ...current, turns, fromStart } };
 }
 
 function reduceRoomChanged(state: UiState, summary: RoomSummary): UiState {

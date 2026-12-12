@@ -13,7 +13,9 @@
 
 use super::rows::{self, approval_columns};
 use super::{Store, StoreError, StoreResult, SupervisorStore};
-use crate::model::{Approval, ApprovalId, ApprovalState, MemberId, NewApproval, PermissionId};
+use crate::model::{
+    Approval, ApprovalId, ApprovalOwner, ApprovalState, MemberId, NewApproval, PermissionId,
+};
 
 /// The open requests of all rooms, oldest first. It uses `approvals_open`.
 pub(super) const OPEN_APPROVALS: &str = concat!(
@@ -233,6 +235,28 @@ impl Store {
         rows.iter().map(rows::approval_from_row).collect()
     }
 
+    /// The facts of the member of a request that the tray shows: the name of
+    /// the member, the name of its room and its working directory, in one
+    /// read (review round 1 of PR #298). `None` when the member is missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn approval_owner(&self, member: &MemberId) -> StoreResult<Option<ApprovalOwner>> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT members.name, rooms.name, members.cwd FROM members \
+             JOIN rooms ON rooms.id = members.room_id WHERE members.id = ?",
+        )
+        .bind(member.as_str())
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(row.map(|(member_name, room_name, cwd)| ApprovalOwner {
+            member_name,
+            room_name,
+            cwd,
+        }))
+    }
+
     /// One row of `approvals`.
     ///
     /// # Errors
@@ -346,6 +370,28 @@ mod tests {
         );
         // All rooms, oldest first.
         assert_eq!(store.open_approvals().await.unwrap(), [first, second]);
+    }
+
+    #[tokio::test]
+    async fn approval_owner_gives_the_names_of_the_member_and_its_room() {
+        let (_dir, store, _writer, alpha, [a, _b, c]) = setup().await;
+        assert_eq!(
+            store.approval_owner(&a.id).await.unwrap(),
+            Some(ApprovalOwner {
+                member_name: a.name.clone(),
+                room_name: alpha.name.clone(),
+                cwd: a.cwd.clone(),
+            })
+        );
+        let owner = store.approval_owner(&c.id).await.unwrap().unwrap();
+        assert_eq!(
+            (owner.member_name, owner.room_name),
+            ("c".to_owned(), "beta".to_owned())
+        );
+        assert_eq!(
+            store.approval_owner(&MemberId::from("none")).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

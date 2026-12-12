@@ -24,8 +24,8 @@ pub async fn list_approvals(core: State<'_, CoreState>) -> Result<Vec<ApprovalVi
     list_approvals_with(&*ready(&core, "list_approvals").await?).await
 }
 
-/// The body of [`list_approvals`]: each row with the working directory of
-/// its member.
+/// The body of [`list_approvals`]: each row with the names of its member
+/// and its room, and the working directory of the member.
 ///
 /// # Errors
 ///
@@ -40,12 +40,11 @@ pub async fn list_approvals_with(core: &Core) -> Result<Vec<ApprovalView>, Comma
         .map_err(|error| store_error(COMMAND, error))?;
     let mut views = Vec::with_capacity(rows.len());
     for row in &rows {
-        let cwd = store
-            .member(&row.member_id)
+        let owner = store
+            .approval_owner(&row.member_id)
             .await
-            .map_err(|error| store_error(COMMAND, error))?
-            .and_then(|member| member.cwd);
-        views.push(ApprovalView::from_approval(row, cwd));
+            .map_err(|error| store_error(COMMAND, error))?;
+        views.push(ApprovalView::from_approval(row, owner));
     }
     Ok(views)
 }
