@@ -39,8 +39,10 @@
 //!   the actor thus reads the member row first and gives `Edited` before
 //!   `Claimed` when the settings changed (`actor::session::edited_before_batch`).
 //!   The hub writes the row before it answers the Edit, and the same hub
-//!   task answers the claim. Thus no turn starts with the old values after
-//!   the Edit command returned.
+//!   task answers the claim. Thus a batch that the hub gives out after the
+//!   Edit committed starts with the new values. A batch that the hub gave
+//!   out before the commit can still start with the old values, also after
+//!   the Edit command returned (`docs/design-m3.md`, 10.1).
 //! - **`Applied(Ok)`**: the process has the new values. The claim follows.
 //! - **`Applied(Err(RestartNeeded))` or `Err(Unsupported)`**: the reload
 //!   (`DropDriver`, then the M1 `Resume` of the open session with the new

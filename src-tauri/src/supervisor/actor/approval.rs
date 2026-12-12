@@ -18,6 +18,8 @@
 //!
 //! [`ApprovalHooks`] holds the state of this file in the actor.
 
+use std::time::Duration;
+
 use super::Actor;
 use crate::drivers::{Decision, DriverError};
 use crate::events::{EventSink, UiEvent};
@@ -41,15 +43,38 @@ pub(super) async fn rules(store: &Store, member: &MemberId) -> Vec<ApprovalRule>
     }
 }
 
+/// The tries of the startup close of the open requests. A failed write, for
+/// example on a busy database, is tried again after a short wait (review of
+/// PR #303: a row that stays `open` with no live request shows a request in
+/// the tray that nobody can answer).
+const CLOSE_STALE_TRIES: u32 = 4;
+
+/// The wait before the first repeat of the startup close. It doubles at each
+/// repeat.
+const CLOSE_STALE_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The time limit of the whole startup close, with its repeats (AGENTS.md:
+/// a startup step that waits for something outside the core has its own
+/// time limit). One try can wait for the busy timeout of the store.
+const CLOSE_STALE_LIMIT: Duration = Duration::from_secs(15);
+
 /// Startup: each open request ends (`docs/design-m3.md`, section 7.3, "App
 /// quit and crash"), and the tray gets each closed row.
 pub(crate) async fn close_stale(store: &Store, events: &dyn EventSink) {
-    let rows = match store.supervisor().close_all_open_approvals().await {
-        Ok(rows) => rows,
-        Err(error) => {
+    let close = || async move { store.supervisor().close_all_open_approvals().await };
+    let rows = match tokio::time::timeout(CLOSE_STALE_LIMIT, with_tries(close)).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(error)) => {
             // The rows stay open in the tray. An answer to one reaches no
             // actor that knows it and gets `NotAnswerable`.
             tracing::warn!(%error, "cannot close the open requests of the last run");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                limit = ?CLOSE_STALE_LIMIT,
+                "the close of the open requests of the last run did not end in its time limit"
+            );
             return;
         }
     };
@@ -70,6 +95,30 @@ pub(crate) async fn close_stale(store: &Store, events: &dyn EventSink) {
         events.emit(UiEvent::ApprovalChanged(ApprovalView::from_approval(
             row, owner,
         )));
+    }
+}
+
+/// Calls `call` until it succeeds, at most [`CLOSE_STALE_TRIES`] times, with
+/// a wait of [`CLOSE_STALE_BACKOFF`] (doubled at each repeat) between two
+/// tries. Returns the last error.
+async fn with_tries<T, F, Fut>(mut call: F) -> Result<T, StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, StoreError>>,
+{
+    let mut delay = CLOSE_STALE_BACKOFF;
+    let mut tries = 1;
+    loop {
+        match call().await {
+            Ok(value) => return Ok(value),
+            Err(error) if tries < CLOSE_STALE_TRIES => {
+                tracing::warn!(%error, tries, "cannot close the open requests of the last run; the supervisor tries again");
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+                tries += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -233,5 +282,53 @@ pub(super) async fn close(actor: &mut Actor, id: Option<PermissionId>) {
             }
         }
         Err(error) => actor.effect_failed(Effect::CloseApprovals(id), &error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    /// Review of PR #303: a startup close that fails one time (for example
+    /// on a busy database) is tried again and then closes the rows.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_startup_close_is_tried_again() {
+        let calls = AtomicU32::new(0);
+        let result = with_tries(|| async {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(StoreError::Conflict("busy".to_owned()))
+            } else {
+                Ok(7)
+            }
+        })
+        .await;
+        assert_eq!(result.ok(), Some(7));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A close that always fails stops after its tries and gives the error.
+    #[tokio::test(start_paused = true)]
+    async fn a_startup_close_that_always_fails_stops_after_its_tries() {
+        let calls = AtomicU32::new(0);
+        let result: Result<(), StoreError> = with_tries(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::Conflict("busy".to_owned()))
+        })
+        .await;
+        assert!(matches!(result, Err(StoreError::Conflict(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), CLOSE_STALE_TRIES);
+    }
+
+    /// The tries with their waits end before the time limit of the step, so
+    /// a failure gives its own error and not the time limit (the busy
+    /// timeout of the store comes on top in a real failure).
+    #[test]
+    fn the_waits_of_the_tries_fit_in_the_time_limit() {
+        let waits: Duration = (0..CLOSE_STALE_TRIES - 1)
+            .map(|index| CLOSE_STALE_BACKOFF * 2_u32.pow(index))
+            .sum();
+        assert!(waits < CLOSE_STALE_LIMIT);
     }
 }

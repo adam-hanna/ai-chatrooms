@@ -1181,6 +1181,15 @@ const STUBS_279: &[&str] = &[];
 /// Issue #280: adoption, the session list, Edit and Start fresh.
 const STUBS_280: &[&str] = &[];
 
+/// The issues of M2 and of M3 waves 1 to 3 built each stub of wave 0, so
+/// each list is empty now (issue #284). A new stub needs a new list.
+#[test]
+fn each_stub_list_of_m2_and_m3_is_empty() {
+    for (index, list) in M2_STUB_FILES.iter().chain(M3_STUB_FILES).enumerate() {
+        assert_eq!(*list, &[] as &[&str], "stub list {index}");
+    }
+}
+
 /// The rule of the source check itself: a pattern passes, and an arm that
 /// returns the variant does not (review of PR #160, P2-3).
 #[test]
