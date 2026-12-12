@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOption } from "../../bindings/ModelOption";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -8,6 +9,7 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { BUILT_IN_DEFAULTS } from "../agentForm/context";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import type { WizardApi } from "./api";
 import { MAX_AGENTS } from "./draft";
@@ -112,6 +114,7 @@ function renderWizard(props: Partial<WizardProps> & { api?: ReturnType<typeof ma
       onCreate={onCreate}
       onCancel={onCancel}
       initialView={props.initialView}
+      defaults={props.defaults}
     />,
   );
   return { ...view, api, onCreate, onCancel };
@@ -200,7 +203,8 @@ describe("a new room from scratch", () => {
     expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
     nameAgent(1, "impl");
     nameAgent(2, "reviewer");
-    fireEvent.click(within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" }));
+    // The git repository turns on the worktree of each agent (the default).
+    fireEvent.click(within(agentItem(2)).getByRole("checkbox", { name: "Own git worktree" }));
     fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await settle();
@@ -224,9 +228,9 @@ describe("a new room from scratch", () => {
           prompt: "",
           isModerator: false,
           worktree: true,
-          permissionPreset: "full_auto",
-          contextPolicy: null,
-          compactThreshold: null,
+          permissionPreset: BUILT_IN_DEFAULTS.permissionPreset,
+          contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
+          compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
         },
         {
           name: "reviewer",
@@ -237,9 +241,9 @@ describe("a new room from scratch", () => {
           prompt: "",
           isModerator: false,
           worktree: false,
-          permissionPreset: "full_auto",
-          contextPolicy: null,
-          compactThreshold: null,
+          permissionPreset: BUILT_IN_DEFAULTS.permissionPreset,
+          contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
+          compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
         },
       ],
     });
@@ -284,8 +288,9 @@ describe("a new room from scratch", () => {
     renderWizard();
     await settle();
     await fillRoom();
-    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
     const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
+    fireEvent.click(toggle);
+    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
     expect((toggle as HTMLInputElement).disabled).toBe(true);
     expect(screen.queryByLabelText("Base branch")).toBeNull();
   });
@@ -516,7 +521,7 @@ describe("Full auto is visible (review of PR #251, P2-2)", () => {
       ).toBeTruthy();
     }
     const warning = screen.getByRole("complementary", { name: "Full auto warning" });
-    expect(warning.textContent).toContain("Each agent runs on Full auto in this version.");
+    expect(warning.textContent).toContain("Each agent runs on Full auto.");
   });
 });
 
@@ -566,7 +571,17 @@ describe("templates", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await settle();
-    expect(lastSpec(onCreate)).toEqual(TEMPLATE_SPEC);
+    // The template has no policy and no threshold: the defaults fill them.
+    expect(lastSpec(onCreate)).toEqual({
+      ...TEMPLATE_SPEC,
+      agents: TEMPLATE_SPEC.agents.map((agent) => ({
+        ...agent,
+        contextPolicy: agent.isModerator
+          ? BUILT_IN_DEFAULTS.moderatorPolicy
+          : BUILT_IN_DEFAULTS.workerPolicy,
+        compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
+      })),
+    });
     expectAcceptedSpec(lastSpec(onCreate), ["a", "b"]);
   });
 
@@ -699,5 +714,87 @@ describe("templates", () => {
     expect(document.activeElement).toBe(
       screen.getByRole("heading", { name: "Start from a template" }),
     );
+  });
+});
+
+describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
+  const ASK: AgentDefaults = {
+    permissionPreset: "ask",
+    workerPolicy: "manual",
+    moderatorPolicy: "compact",
+    compactThreshold: 60,
+    worktree: false,
+  };
+
+  test("each new agent takes the defaults, and the moderator its own policy", async () => {
+    const { onCreate } = renderWizard({ defaults: ASK });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "lead");
+    nameAgent(2, "impl");
+    fireEvent.click(within(agentItem(1)).getByLabelText("Moderator"));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(
+      lastSpec(onCreate).agents.map((agent) => [
+        agent.permissionPreset,
+        agent.contextPolicy,
+        agent.compactThreshold,
+        agent.worktree,
+      ]),
+    ).toEqual([
+      ["ask", "compact", 60, false],
+      ["ask", "manual", 60, false],
+    ]);
+    expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
+  });
+
+  test("the moderator role that moves gives back the policy of an agent", async () => {
+    const { onCreate } = renderWizard({ defaults: ASK });
+    await settle();
+    await fillRoom();
+    nameAgent(1, "lead");
+    nameAgent(2, "impl");
+    fireEvent.click(within(agentItem(1)).getByLabelText("Moderator"));
+    fireEvent.click(within(agentItem(2)).getByLabelText("Moderator"));
+    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Make moderator" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(lastSpec(onCreate).agents.map((agent) => agent.contextPolicy)).toEqual([
+      "manual",
+      "compact",
+    ]);
+  });
+
+  test("the worktree default applies when the folder is a git repository", async () => {
+    renderWizard({ defaults: { ...ASK, worktree: true } });
+    await settle();
+    const toggle = () =>
+      within(agentItem(1)).getByRole<HTMLInputElement>("checkbox", { name: "Own git worktree" });
+    expect(toggle().checked).toBe(false);
+    await fillRoom();
+    expect(toggle().checked).toBe(true);
+    // A choice of the user stays at the next check.
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    await settle();
+    expect(toggle().checked).toBe(false);
+  });
+
+  test("a default of Full auto shows the badge on each agent and the warning", async () => {
+    renderWizard({ defaults: { ...ASK, permissionPreset: "full_auto" } });
+    await settle();
+    for (const index of [1, 2]) {
+      expect(
+        within(agentItem(index)).getAllByText("Full auto: this agent runs commands without asking")
+          .length,
+      ).toBeGreaterThan(0);
+    }
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain("Each agent runs on Full auto.");
+    fireEvent.change(within(agentItem(1)).getByLabelText("Permission preset"), {
+      target: { value: "edit_worktree" },
+    });
+    expect(warning.textContent).toContain("1 of 2 agents run on Full auto.");
   });
 });

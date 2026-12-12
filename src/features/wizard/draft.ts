@@ -2,12 +2,14 @@
 // section 10). The core does the same checks (`hub/validate.rs`) and is the
 // authority. These checks only give the user a fast answer at the field.
 
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { SettingRange } from "../../bindings/SettingRange";
+import { BUILT_IN_DEFAULTS, policyFor } from "../agentForm/context";
 import { type AgentErrors, agentErrors, hasErrors } from "../agentForm/validate";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 
@@ -61,6 +63,11 @@ export type AgentDraft = {
   agent: NewAgent;
   /** The form of the agent shows. */
   open: boolean;
+  /**
+   * The user or a template set the worktree toggle. Else the toggle follows
+   * the default when the check of the path finds a git repository.
+   */
+  worktreeChosen: boolean;
 };
 
 export type WizardDraft = {
@@ -92,7 +99,19 @@ export function settingsDraft(settings: RoomSettings): SettingsDraft {
   };
 }
 
-export function emptyAgent(provider = ""): NewAgent {
+/**
+ * A new agent with the defaults for new agents (docs/design-m3.md, section
+ * 12): the preset, the policy of an agent that is not the moderator, the
+ * threshold, and the worktree toggle. The worktree is on only when the
+ * default is on and `hasGit` is `true` (the room has a git repository). The
+ * wizard gives `true` and turns the worktree off when the check of the path
+ * finds no repository. Add agent gives `repo?.isGit === true`.
+ */
+export function emptyAgent(
+  provider = "",
+  defaults: AgentDefaults = BUILT_IN_DEFAULTS,
+  hasGit = false,
+): NewAgent {
   return {
     name: "",
     role: "",
@@ -101,12 +120,22 @@ export function emptyAgent(provider = ""): NewAgent {
     effort: null,
     prompt: "",
     isModerator: false,
-    worktree: false,
-    // M3: the interim rule of M1 and M2 stays until the approvals tray
-    // (docs/design-m3.md, section 7.1). Issue #283 sets the defaults.
-    permissionPreset: "full_auto",
-    contextPolicy: null,
-    compactThreshold: null,
+    worktree: defaults.worktree && hasGit,
+    permissionPreset: defaults.permissionPreset,
+    contextPolicy: policyFor(false, defaults),
+    compactThreshold: defaults.compactThreshold,
+  };
+}
+
+/**
+ * An agent of a template with the defaults where the template has no value:
+ * the policy of its role and the threshold. The preset of a template stays.
+ */
+export function withDefaults(agent: NewAgent, defaults: AgentDefaults): NewAgent {
+  return {
+    ...agent,
+    contextPolicy: agent.contextPolicy ?? policyFor(agent.isModerator, defaults),
+    compactThreshold: agent.compactThreshold ?? defaults.compactThreshold,
   };
 }
 
@@ -265,7 +294,7 @@ export function errorList(draft: WizardDraft, errors: DraftErrors): string[] {
     const found = errors.agent[item.key];
     if (found === undefined) return;
     const label = `Agent ${index + 1}`;
-    for (const text of [found.name, found.provider, found.worktree]) {
+    for (const text of [found.name, found.provider, found.worktree, found.threshold]) {
       if (text !== undefined) list.push(`${label}: ${text}`);
     }
   });

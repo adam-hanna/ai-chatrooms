@@ -1005,7 +1005,20 @@ function SettingsPage(props: { defaults: AgentDefaults;
 function AgentForm(props: { /* M2 props */ mode: "new" | "add" | "edit";
   defaults: AgentDefaults;
   sessions?: SessionsApi;      // Add agent only: listSessions, describeSession
-  rules?: RulesApi }): JSX.Element;   // edit only: listRules, revokeRule
+  adopt?: { roomId: string; roomPath: string;          // Add agent only (#283): the choice of the
+            value: AdoptDraft; onChange: (value: AdoptDraft) => void };  // Existing session tab
+  rules?: RulesApi;            // edit only: listRules, revokeRule
+  memberId?: string }): JSX.Element;   // edit only (#283): the member of the rules list
+
+// features/agentForm (#283). Add agent keeps an AdoptDraft, blocks its submit while
+// adoptError(...) is not null, and sends adoptOf(...) in NewMember.adopt.
+type AdoptDraft = { use: boolean; session: SessionOption | null;
+                    terminalClosed: boolean; otherFolder: boolean };
+function adoptError(draft: AdoptDraft, roomPath: string): string | null;
+function adoptOf(draft: AdoptDraft): AdoptSession | null;
+// Add agent fills its agent with emptyAgent(provider, defaults, repo?.isGit === true)
+// (features/wizard/draft.ts). The Edit dialog starts from agentOfMember(member, prompt)
+// and sends settingsOf(agent, defaults) (features/agentForm/context.ts).
 
 function MembersPanel(props: { /* M2 props */ providers: ProviderStatus[];
   onCompact: (memberId: string, keep: string | null) => Promise<void>;
