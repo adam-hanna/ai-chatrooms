@@ -796,6 +796,7 @@ async function runSwitches(
     stopTurn: unused,
     startFresh: unused,
     editMember: unused,
+    getMemberSettings: unused,
     listSessions: unused,
     describeSession: unused,
     readTranscript: unused,

@@ -9,7 +9,6 @@ import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { emptyAgent } from "../wizard/draft";
 import { MembersPanel } from "./MembersPanel";
 import { type PanelProps, ROOM_PROPS } from "./testing";
 import { WORKTREE_READ_INTERVAL_MS } from "./useWorktreeStatus";
@@ -434,8 +433,21 @@ describe("Add agent", () => {
     expect(onAddAgent).toHaveBeenCalledTimes(1);
     expect(onAddAgent.mock.calls[0]).toEqual([
       {
-        // A new agent takes the defaults for new agents (docs/design-m3.md, section 12).
-        agent: { ...emptyAgent("provider-a"), name: "tester" },
+        agent: {
+          name: "tester",
+          role: "",
+          provider: "provider-a",
+          model: null,
+          effort: null,
+          prompt: "",
+          isModerator: false,
+          worktree: false,
+          // M3: the built-in defaults, because the panel has no defaults
+          // (docs/design-m3.md, section 12). Never Full auto.
+          permissionPreset: "edit_worktree",
+          contextPolicy: "compact",
+          compactThreshold: 75,
+        },
         catchUp: { kind: "last_messages", count: 7 },
         adopt: null,
       },

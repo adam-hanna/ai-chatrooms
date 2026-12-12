@@ -90,6 +90,7 @@ type Calls = {
   stopTurn: [memberId: string];
   startFresh: [memberId: string];
   editMember: [memberId: string, settings: AgentSettings];
+  getMemberSettings: [memberId: string];
   listSessions: [roomId: string, provider: string];
   describeSession: [provider: string, sessionId: string];
   readTranscript: [memberId: string, beforeTurnId: string | null, limit: number | null];
@@ -133,6 +134,7 @@ type Results = {
   stopTurn: undefined;
   startFresh: undefined;
   editMember: MemberView;
+  getMemberSettings: AgentSettings;
   listSessions: SessionOption[];
   describeSession: SessionOption;
   readTranscript: TranscriptTurn[];
@@ -198,6 +200,7 @@ export class FakeCore {
     stopTurn: [],
     startFresh: [],
     editMember: [],
+    getMemberSettings: [],
     listSessions: [],
     describeSession: [],
     readTranscript: [],
@@ -251,6 +254,7 @@ export class FakeCore {
     stopTurn: (memberId) => this.call("stopTurn", memberId),
     startFresh: (memberId) => this.call("startFresh", memberId),
     editMember: (memberId, settings) => this.call("editMember", memberId, settings),
+    getMemberSettings: (memberId) => this.call("getMemberSettings", memberId),
     listSessions: (roomId, provider) => this.call("listSessions", roomId, provider),
     describeSession: (provider, sessionId) => this.call("describeSession", provider, sessionId),
     readTranscript: (memberId, beforeTurnId, limit) =>

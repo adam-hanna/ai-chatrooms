@@ -1,0 +1,155 @@
+/*
+ * The transcript drawer (docs/design-m3.md, section 13.4). It uses the
+ * tokens on :root and the classes badge, muted and field-error of
+ * src/styles.css. Each class here starts with "transcript".
+ */
+
+.transcript-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.transcript-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.transcript-header h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+}
+
+.transcript-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Text from the core or from an agent: it cannot change the order of the text around it. */
+.transcript-untrusted {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+.transcript-turns,
+.transcript-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.transcript-turns > li + li {
+  margin-top: var(--space-3);
+}
+
+.transcript-turn {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+
+.transcript-turn-failed {
+  border-color: var(--color-error);
+}
+
+.transcript-turn-interrupted {
+  border-color: var(--color-warning-border);
+}
+
+.transcript-turn-title {
+  margin: 0 0 var(--space-1);
+  font-size: 0.93rem;
+}
+
+.transcript-turn-facts {
+  color: var(--color-muted);
+  font-weight: normal;
+}
+
+.transcript-rows > li + li {
+  margin-top: var(--space-1);
+}
+
+.transcript-row {
+  margin: 0;
+  min-width: 0;
+}
+
+.transcript-row-title {
+  margin: 0;
+  font-size: 0.87rem;
+}
+
+.transcript-row-label {
+  font-weight: 600;
+}
+
+.transcript-tool,
+.transcript-permission,
+.transcript-error,
+.transcript-other {
+  padding: var(--space-1) var(--space-2);
+  border-inline-start: 3px solid var(--color-border);
+  background: var(--color-surface-muted);
+  font-size: 0.87rem;
+}
+
+/* The bus tools of the room (mcp__room__*) have their own style. */
+.transcript-bus {
+  border-inline-start-color: var(--color-accent);
+}
+
+.transcript-permission {
+  border-inline-start-color: var(--color-warning-border);
+}
+
+.transcript-error {
+  border-inline-start-color: var(--color-error);
+  color: var(--color-error);
+}
+
+.transcript-box {
+  margin: var(--space-1) 0 0;
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: inherit;
+  font-size: 0.87rem;
+}
+
+.transcript-tool .transcript-box,
+.transcript-fold-body .transcript-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+}
+
+.transcript-fold-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-accent);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.transcript-cut {
+  margin: var(--space-1) 0 0;
+  font-size: 0.8rem;
+}
+
+.transcript-more {
+  margin-top: var(--space-2);
+}
+
+.transcript-live {
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius);
+}

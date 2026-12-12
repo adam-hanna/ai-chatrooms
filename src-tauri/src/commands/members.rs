@@ -7,9 +7,10 @@
 
 use tauri::State;
 
-use super::support::{hub_error, ready, supervisor_error};
+use super::support::{hub_error, ready, store_error, supervisor_error};
 use crate::error::CommandError;
-use crate::model::{AgentSettings, MemberId, MemberView};
+use crate::hub::HubError;
+use crate::model::{AgentSettings, Member, MemberId, MemberKind, MemberView};
 use crate::state::{Core, CoreState};
 
 /// Starts a member in the state `error` again.
@@ -125,4 +126,149 @@ pub async fn edit_member_with(
         .edit_member(member_id, settings)
         .await
         .map_err(|error| hub_error(COMMAND, error))
+}
+
+/// The current settings of an agent, for the Edit dialog (section 10.1).
+/// `MemberView` has no prompt, because `member://changed` sends the view at
+/// each status change; the dialog reads the prompt with this command
+/// (`docs/design-m3.md`, section 13.1).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn get_member_settings(
+    core: State<'_, CoreState>,
+    member_id: MemberId,
+) -> Result<AgentSettings, CommandError> {
+    get_member_settings_with(&*ready(&core, "get_member_settings").await?, member_id).await
+}
+
+/// The body of [`get_member_settings`]. It reads the member row.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `not_found` for an unknown member, a removed
+/// member or a member that is not an agent, as `edit_member` refuses them.
+pub async fn get_member_settings_with(
+    core: &Core,
+    member_id: MemberId,
+) -> Result<AgentSettings, CommandError> {
+    const COMMAND: &str = "get_member_settings";
+    tracing::debug!(command = COMMAND, member = %member_id, "command");
+    let member = core
+        .store()
+        .member(&member_id)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
+    settings_of(member, &member_id).map_err(|error| hub_error(COMMAND, error))
+}
+
+/// The settings of an active agent ([`Member::agent_settings`]: a member
+/// with no stored preset is Full auto, decision 8). Each other member gives
+/// the error of `edit_member` for it.
+fn settings_of(member: Option<Member>, id: &MemberId) -> Result<AgentSettings, HubError> {
+    match member {
+        Some(member) if member.kind == MemberKind::Agent && member.removed_at.is_none() => {
+            Ok(member.agent_settings())
+        }
+        _ => Err(HubError::MemberNotFound(id.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        ContextPolicy, Effort, LaunchEnv, MemberState, MemberStatus, PermissionPreset, ProviderId,
+        RoomId,
+    };
+
+    fn agent() -> Member {
+        Member {
+            id: MemberId::from("m1"),
+            room_id: RoomId::from("r1"),
+            name: "impl".into(),
+            kind: MemberKind::Agent,
+            role: "implementer".into(),
+            is_moderator: false,
+            provider: Some(ProviderId::from("p1")),
+            model: Some("m".into()),
+            effort: Some(Effort::High),
+            prompt: "Fix the parser.\nKeep the tests.".into(),
+            permission_preset: Some(PermissionPreset::Ask),
+            launch_env: LaunchEnv::Native,
+            cwd: Some("/repo".into()),
+            status: MemberStatus {
+                state: MemberState::Idle,
+                error: None,
+                route: None,
+                hold: None,
+                context: None,
+                queued: None,
+            },
+            joined_seq: 0,
+            removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
+            context_policy: ContextPolicy::Restart,
+            compact_threshold: 60,
+            prompt_rev: 3,
+            adopt_session: None,
+        }
+    }
+
+    fn id() -> MemberId {
+        MemberId::from("m1")
+    }
+
+    #[test]
+    fn an_active_agent_gives_the_settings_of_its_row() {
+        assert_eq!(
+            settings_of(Some(agent()), &id()).unwrap(),
+            AgentSettings {
+                role: "implementer".into(),
+                prompt: "Fix the parser.\nKeep the tests.".into(),
+                model: Some("m".into()),
+                effort: Some(Effort::High),
+                permission_preset: PermissionPreset::Ask,
+                context_policy: ContextPolicy::Restart,
+                compact_threshold: 60,
+            }
+        );
+    }
+
+    #[test]
+    fn no_stored_preset_is_full_auto() {
+        let member = Member {
+            permission_preset: None,
+            ..agent()
+        };
+        assert_eq!(
+            settings_of(Some(member), &id()).unwrap().permission_preset,
+            PermissionPreset::FullAuto
+        );
+    }
+
+    #[test]
+    fn an_unknown_a_removed_and_a_human_member_are_not_found() {
+        let removed = Member {
+            removed_at: Some(5),
+            ..agent()
+        };
+        let human = Member {
+            kind: MemberKind::Human,
+            ..agent()
+        };
+        for member in [None, Some(removed), Some(human)] {
+            let error = settings_of(member, &id()).unwrap_err();
+            assert!(matches!(&error, HubError::MemberNotFound(member) if *member == id()));
+            assert_eq!(
+                hub_error("get_member_settings", error).kind,
+                crate::error::ErrorKind::NotFound
+            );
+        }
+    }
 }

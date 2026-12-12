@@ -87,20 +87,25 @@ export function canDeleteWorktree(
 
 /**
  * An inline question with a confirm button and Cancel. It takes the focus
- * when it shows.
+ * when it shows: on the confirm button, or on Cancel with `focusCancel`.
+ * Use `focusCancel` for an action that loses work, so that a held or a
+ * second Enter on the button that opened the question cannot confirm it.
  */
-function Confirm(props: {
+export function Confirm(props: {
   label: string;
   question: ReactNode;
   confirmLabel: string;
   busy: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  focusCancel?: boolean;
 }): JSX.Element {
   const button = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const focusCancel = props.focusCancel === true;
   useEffect(() => {
-    button.current?.focus();
-  }, []);
+    (focusCancel ? cancel : button).current?.focus();
+  }, [focusCancel]);
   return (
     <fieldset className="member-confirm" aria-label={props.label}>
       <p className="member-confirm-question">{props.question}</p>
@@ -115,7 +120,7 @@ function Confirm(props: {
       >
         {props.busy ? "Working…" : props.confirmLabel}
       </button>{" "}
-      <button type="button" disabled={props.busy} onClick={props.onCancel}>
+      <button type="button" ref={cancel} disabled={props.busy} onClick={props.onCancel}>
         Cancel
       </button>
     </fieldset>
@@ -126,7 +131,10 @@ function Confirm(props: {
  * Moves the focus back to the trigger button when the question closes, so
  * that the keyboard focus is not lost. Returns the function that asks for it.
  */
-function useBackFocus(shown: boolean, trigger: RefObject<HTMLButtonElement | null>): () => void {
+export function useBackFocus(
+  shown: boolean,
+  trigger: RefObject<HTMLButtonElement | null>,
+): () => void {
   const wanted = useRef(false);
   useEffect(() => {
     if (shown && wanted.current) {
@@ -146,7 +154,7 @@ type Step = "idle" | "confirm" | "confirmDirty";
  * Runs `run` and gives its error as text, or `null`. The text comes from
  * the core: the caller shows it as text only.
  */
-async function attempt(run: () => Promise<void>): Promise<string | null> {
+export async function attempt(run: () => Promise<void>): Promise<string | null> {
   try {
     await run();
     return null;

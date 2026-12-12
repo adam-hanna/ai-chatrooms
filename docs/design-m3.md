@@ -945,11 +945,14 @@ The reference parser of the tests (design 4.2) learns the `[you]` and `[keep]` f
 | `stop_turn` | `{ memberId }` | `null` | members |
 | `start_fresh` | `{ memberId }` | `null` | members |
 | `edit_member` | `{ memberId, settings: AgentSettings }` | `MemberView` | members |
+| `get_member_settings` | `{ memberId }` | `AgentSettings` (the current values, with the prompt; no stored preset gives `full_auto`, decision 8) | members |
 | `list_sessions` | `{ roomId, provider }` | `SessionOption[]` | sessions |
 | `describe_session` | `{ provider, sessionId }` | `SessionOption` | sessions |
 | `read_transcript` | `{ memberId, beforeTurnId: string \| null, limit: number \| null }` | `TranscriptTurn[]` (at most 50 turns) | transcript |
 | `get_agent_defaults` | none | `AgentDefaults` | settings |
 | `set_agent_defaults` | `{ defaults: AgentDefaults }` | `AgentDefaults` | settings |
+
+`get_member_settings` (added in PR #301, review of #282): `edit_member` replaces each setting, also the prompt, but `MemberView` has no prompt. `member://changed` sends the view at each status change (the meter, 8.1), so the prompt does not go into the view. The Edit dialog reads the current settings with this command before the form can save. A change of the role to a preset role in the dialog keeps the prompt; "Use the preset prompt" replaces it only on request.
 
 `compact_member` and `restart_member` answer when the request is queued, not when it ran. `Unsupported` (the capability is off) and `NotRunning` give `invalid`.
 
@@ -1025,6 +1028,8 @@ function MembersPanel(props: { /* M2 props */ providers: ProviderStatus[];
   onRestart: (memberId: string) => Promise<void>; onStopTurn: (memberId: string) => Promise<void>;
   onStartFresh: (memberId: string) => Promise<void>;
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  readSettings: (memberId: string) => Promise<AgentSettings>;   // get_member_settings, for Edit
+  defaultsFailed: boolean;               // the read of the defaults failed: Add agent says so
   onOpenTranscript: (memberId: string) => void;
   defaults: AgentDefaults | undefined;   // for the AgentForm of Add agent; undefined before the read
   sessions: SessionsApi;                 // for the AgentForm of Add agent (the room of the view)

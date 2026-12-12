@@ -152,6 +152,7 @@ export type CoreApi = {
   stopTurn(memberId: string): Promise<void>;
   startFresh(memberId: string): Promise<void>;
   editMember(memberId: string, settings: AgentSettings): Promise<MemberView>;
+  getMemberSettings(memberId: string): Promise<AgentSettings>;
   listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
   describeSession(provider: string, sessionId: string): Promise<SessionOption>;
   readTranscript(
@@ -222,6 +223,8 @@ export type CoreActions = {
   stopTurn(memberId: string): Promise<void>;
   startFresh(memberId: string): Promise<void>;
   editMember(memberId: string, settings: AgentSettings): Promise<void>;
+  /** The current settings of an agent, with its prompt (the Edit dialog). */
+  getMemberSettings(memberId: string): Promise<AgentSettings>;
   listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
   describeSession(provider: string, sessionId: string): Promise<SessionOption>;
   /** Opens the transcript drawer of a member and reads its last page. It never rejects. */
@@ -1266,6 +1269,7 @@ export function createCoreController(
     stopTurn: (memberId) => act(() => api.stopTurn(memberId)),
     startFresh: (memberId) => act(() => api.startFresh(memberId)),
     editMember: (memberId, settings) => act(() => api.editMember(memberId, settings)),
+    getMemberSettings: (memberId) => call(() => api.getMemberSettings(memberId)),
     listSessions: (roomId, provider) => call(() => api.listSessions(roomId, provider)),
     describeSession: (provider, sessionId) => call(() => api.describeSession(provider, sessionId)),
     openTranscript(memberId) {
