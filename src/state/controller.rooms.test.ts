@@ -16,7 +16,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { type CoreApi, createCoreController } from "./controller";
-import { FakeCore, INFO } from "./fakeCore";
+import { AGENT_DEFAULTS, FakeCore, INFO } from "./fakeCore";
 import { eventsMissing } from "./reducer";
 import {
   appended,
@@ -536,6 +536,9 @@ class HB {
       room: null,
       messages: null,
       templates: null,
+      approvals: null,
+      agentDefaults: null,
+      transcript: null,
     });
     expect(this.state.providers).toEqual(this.truth.providers);
     const active = this.state.activeRoomId;
@@ -784,6 +787,20 @@ async function runSwitches(
     worktreeStatus: unused,
     deleteWorktree: unused,
     listModels: unused,
+    listApprovals: () => Promise.resolve([]),
+    answerApproval: unused,
+    listApprovalRules: unused,
+    revokeApprovalRule: unused,
+    compactMember: unused,
+    restartMember: unused,
+    stopTurn: unused,
+    startFresh: unused,
+    editMember: unused,
+    listSessions: unused,
+    describeSession: unused,
+    readTranscript: unused,
+    getAgentDefaults: () => Promise.resolve(AGENT_DEFAULTS),
+    setAgentDefaults: unused,
   };
 
   /** The core sends an event, or loses it (with a resync later) when `lossy`. */

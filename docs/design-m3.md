@@ -239,7 +239,10 @@ type NewMember = { /* M2 fields */ adopt: AdoptSession | null };
 type AdoptSession = { sessionId: string; cwd: string; terminalClosed: boolean };
 type SessionOption = { id: string; firstPrompt: string;  // at most 200 characters
                        cwd: string; lastActive: number };
-type ApprovalView = { id: string; roomId: string; memberId: string; tool: string;
+type ApprovalView = { id: string; roomId: string; memberId: string;
+                      memberName: string | null;           // null: the member row is missing
+                      roomName: string | null;             // the room of the member
+                      tool: string;
                       input: string;                       // the exact input, as JSON text
                       cwd: string | null; note: string | null; state: ApprovalState;
                       reason: string | null; remember: boolean; createdAt: number;
@@ -1008,8 +1011,18 @@ function MembersPanel(props: { /* M2 props */ providers: ProviderStatus[];
   onRestart: (memberId: string) => Promise<void>; onStopTurn: (memberId: string) => Promise<void>;
   onStartFresh: (memberId: string) => Promise<void>;
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
-  onOpenTranscript: (memberId: string) => void }): JSX.Element;
+  onOpenTranscript: (memberId: string) => void;
+  defaults: AgentDefaults | undefined;   // for the AgentForm of Add agent; undefined before the read
+  sessions: SessionsApi;                 // for the AgentForm of Add agent (the room of the view)
+  rules: RulesApi }): JSX.Element;       // for the AgentForm of the Edit dialog
+
+function Wizard(props: { /* M2 props */ defaults: AgentDefaults | undefined }): JSX.Element;
+
+function Composer(props: { /* M1 props */
+  mention: { name: string; key: number } | null }): JSX.Element;   // "Message this agent": a new key puts @name in the text
 ```
+
+`RoomView` and `App` give the M3 props of `MembersPanel`, `Wizard` and `Composer` with a spread (#281), so that each part builds before its issue uses them. `ApprovalView.memberName` and `roomName` come from the core with the row (review round 1 of PR #298): the tray is global, and the state of the UI holds the members of the active room only. With no name, the tray shows the member ID and offers no Always allow.
 
 The wave 0 contracts issue makes `ApprovalsTray`, `TranscriptDrawer` and `SettingsPage` as stubs with these props, and adds the new props to `AgentForm` and `MembersPanel` with no behaviour, so that each UI issue owns one directory.
 

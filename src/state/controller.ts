@@ -46,9 +46,30 @@
 // controller reads the pages of room events before the first cached event
 // (`read_room_events` with `beforeId`) until the first cached event comes
 // before the first message to show (`eventsMissing`).
+//
+// M3 (docs/design-m3.md, section 13.3):
+//
+// - Approvals are a part of their own, with a gate and one read at a time,
+//   as the providers. `list_approvals` gives the open requests of all rooms,
+//   and `approval://changed` changes one row. The start and each resync read
+//   the list. An answer that fails reads the list again, so that the tray
+//   shows what the store says: an answer can fail while the request is
+//   still open.
+// - The transcript drawer holds the turns of one member. The controller
+//   reads its last page when the drawer opens, at each resync, and when the
+//   member leaves a turn (`member://changed` from `running`,
+//   `needs_approval` or `compacting` to another state).
+// - The defaults for new agents are read at the start, at each resync and
+//   when the settings page opens.
 
+import type { AgentDefaults } from "../bindings/AgentDefaults";
+import type { AgentSettings } from "../bindings/AgentSettings";
 import type { AppInfo } from "../bindings/AppInfo";
+import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
+import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
+import type { ApprovalView } from "../bindings/ApprovalView";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
+import type { MemberState } from "../bindings/MemberState";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
@@ -64,7 +85,9 @@ import type { RoomPatch } from "../bindings/RoomPatch";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
+import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -119,6 +142,25 @@ export type CoreApi = {
   worktreeStatus(memberId: string): Promise<WorktreeStatus>;
   deleteWorktree(memberId: string, force: boolean): Promise<void>;
   listModels(provider: string, refresh: boolean): Promise<ModelOption[]>;
+  // M3 (docs/design-m3.md, section 13.1).
+  listApprovals(): Promise<ApprovalView[]>;
+  answerApproval(approvalId: string, answer: ApprovalAnswer): Promise<void>;
+  listApprovalRules(memberId: string): Promise<ApprovalRuleView[]>;
+  revokeApprovalRule(ruleId: string): Promise<void>;
+  compactMember(memberId: string, keep: string | null): Promise<void>;
+  restartMember(memberId: string): Promise<void>;
+  stopTurn(memberId: string): Promise<void>;
+  startFresh(memberId: string): Promise<void>;
+  editMember(memberId: string, settings: AgentSettings): Promise<MemberView>;
+  listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
+  describeSession(provider: string, sessionId: string): Promise<SessionOption>;
+  readTranscript(
+    memberId: string,
+    beforeTurnId: string | null,
+    limit: number | null,
+  ): Promise<TranscriptTurn[]>;
+  getAgentDefaults(): Promise<AgentDefaults>;
+  setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults>;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
@@ -165,6 +207,34 @@ export type CoreActions = {
   inspectRepo(path: string): Promise<RepoInfo>;
   listModels(provider: string, refresh: boolean): Promise<ModelOption[]>;
   worktreeStatus(memberId: string): Promise<WorktreeStatus>;
+  // M3 (docs/design-m3.md, sections 13.1 and 13.3).
+  /**
+   * Answers a permission request. When the core refuses the answer, the
+   * controller reads `list_approvals` again before it rejects, so that the
+   * state shows what the store says: the request can be still open (the
+   * record of an earlier answer failed) or closed.
+   */
+  answerApproval(approvalId: string, answer: ApprovalAnswer): Promise<void>;
+  listApprovalRules(memberId: string): Promise<ApprovalRuleView[]>;
+  revokeApprovalRule(ruleId: string): Promise<void>;
+  compactMember(memberId: string, keep: string | null): Promise<void>;
+  restartMember(memberId: string): Promise<void>;
+  stopTurn(memberId: string): Promise<void>;
+  startFresh(memberId: string): Promise<void>;
+  editMember(memberId: string, settings: AgentSettings): Promise<void>;
+  listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
+  describeSession(provider: string, sessionId: string): Promise<SessionOption>;
+  /** Opens the transcript drawer of a member and reads its last page. It never rejects. */
+  openTranscript(memberId: string): void;
+  /** Reads the page of turns before the first cached turn. Rejects with a `CoreError`. */
+  loadOlderTurns(): Promise<void>;
+  closeTranscript(): void;
+  /** Shows the settings page and reads the defaults again. */
+  openSettings(): void;
+  /** Shows the active room again. */
+  closeSettings(): void;
+  /** Writes the defaults for new agents. The state then holds the saved value. */
+  saveAgentDefaults(defaults: AgentDefaults): Promise<void>;
 };
 
 /** The most messages that one `read_messages` call returns (design 8.2). */
@@ -226,16 +296,29 @@ function documentVisible(): boolean {
 /** The default of `keepOlderPages`. */
 export const KEEP_OLDER_PAGES = 2;
 
+/**
+ * The most turns that one `read_transcript` call returns (docs/design-m3.md,
+ * section 13.1). A page with fewer turns holds the first turn of the member.
+ */
+export const TRANSCRIPT_LIMIT = 50;
+
+/** The states of a member in a turn. The drawer reads the last page again when a member leaves them. */
+const TURN_STATES: ReadonlySet<MemberState> = new Set<MemberState>([
+  "running",
+  "needs_approval",
+  "compacting",
+]);
+
 /** The part of the state that an event changes. */
-type Domain = "providers" | "rooms" | "room";
+type Domain = "providers" | "rooms" | "room" | "approvals";
 
 function domainOf(event: CoreEvent): Domain | null {
   switch (event.name) {
     case "core://ready":
     case "core://resync":
-    // M3: issue #281 adds the approvals to the state.
-    case "approval://changed":
       return null;
+    case "approval://changed":
+      return "approvals";
     case "providers://changed":
       return "providers";
     case "room://changed":
@@ -268,11 +351,13 @@ export function createCoreController(
     providers: new EventGate(),
     rooms: new EventGate(),
     room: new EventGate(),
+    approvals: new EventGate(),
   };
   const reads: Record<Domain, PartRead> = {
     providers: { running: null, again: false },
     rooms: { running: null, again: false },
     room: { running: null, again: false },
+    approvals: { running: null, again: false },
   };
   /** The token of the `start` call whose listeners exist. `null`: no reads start by themselves. */
   let live: object | null = null;
@@ -335,6 +420,15 @@ export function createCoreController(
   /** The templates read: a later read wins. */
   let templatesTicket = 0;
   let templatesApplied = 0;
+  /** The defaults read and save: a later call wins. */
+  let defaultsTicket = 0;
+  let defaultsApplied = 0;
+  /**
+   * Each read of the last transcript page takes a ticket. A page of an older
+   * ticket is dropped, and so is its error. Closing the drawer also moves it.
+   */
+  let transcriptTicket = 0;
+  let readingOlderTurns: Promise<void> | null = null;
 
   function roomIsNewer(roomId: string, time: number): boolean {
     return (roomTimes.get(roomId) ?? -1) > time;
@@ -356,8 +450,103 @@ export function createCoreController(
     if (previous.view !== "wizard" && state.view === "wizard" && live !== null) {
       void readTemplates();
     }
+    if (previous.view !== "settings" && state.view === "settings" && live !== null) {
+      void readAgentDefaults();
+    }
+    if (turnEnded(previous, state)) {
+      void readTranscriptLast();
+    }
     followUp();
     markRead();
+  }
+
+  /** `true` when the member of the open drawer left a turn between the two states. */
+  function turnEnded(previous: UiState, next: UiState): boolean {
+    const memberId = next.transcript?.memberId;
+    if (memberId === undefined || previous.room === next.room || live === null) {
+      return false;
+    }
+    const before = previous.room?.members[memberId]?.state;
+    const after = next.room?.members[memberId]?.state;
+    return (
+      before !== undefined &&
+      after !== undefined &&
+      TURN_STATES.has(before) &&
+      !TURN_STATES.has(after)
+    );
+  }
+
+  /** Reads the defaults for new agents. A later read or save wins. */
+  function readAgentDefaults(): Promise<void> {
+    const ticket = ++defaultsTicket;
+    return track("agentDefaults", async () => {
+      const defaults = await api.getAgentDefaults();
+      if (ticket > defaultsApplied) {
+        defaultsApplied = ticket;
+        dispatch({ type: "agentDefaults", defaults });
+      }
+    });
+  }
+
+  /**
+   * Reads the last page of the transcript of the open drawer. A newer read,
+   * or a close of the drawer, drops its page and its error.
+   */
+  async function readTranscriptLast(): Promise<void> {
+    const memberId = state.transcript?.memberId;
+    if (memberId === undefined || live === null) {
+      return;
+    }
+    const ticket = ++transcriptTicket;
+    dispatch({ type: "reading", read: "transcript" });
+    try {
+      const turns = await api.readTranscript(memberId, null, TRANSCRIPT_LIMIT);
+      if (ticket === transcriptTicket && state.transcript?.memberId === memberId) {
+        dispatch({
+          type: "transcript",
+          memberId,
+          turns,
+          fromStart: turns.length < TRANSCRIPT_LIMIT,
+          older: false,
+        });
+      }
+    } catch (reason: unknown) {
+      if (ticket === transcriptTicket && state.transcript?.memberId === memberId) {
+        dispatch({ type: "readFailed", read: "transcript", error: toCoreError(reason) });
+      }
+    }
+  }
+
+  /** Reads the page of turns before the first cached turn of the drawer. */
+  function loadOlderTurns(): Promise<void> {
+    if (readingOlderTurns !== null) {
+      return readingOlderTurns;
+    }
+    const run = call(async () => {
+      const transcript = state.transcript;
+      const first = transcript?.turns[0];
+      if (transcript === null || first === undefined || transcript.fromStart) {
+        return;
+      }
+      const memberId = transcript.memberId;
+      const turns = await api.readTranscript(memberId, first.id, TRANSCRIPT_LIMIT);
+      // The drawer changed, or a read of the last page replaced the cache
+      // meanwhile: this page does not join it. The user can ask again.
+      if (state.transcript?.memberId !== memberId || state.transcript.turns[0]?.id !== first.id) {
+        return;
+      }
+      dispatch({
+        type: "transcript",
+        memberId,
+        turns,
+        fromStart: turns.length < TRANSCRIPT_LIMIT,
+        older: true,
+      });
+    }).finally(() => {
+      readingOlderTurns = null;
+    });
+    readingOlderTurns = run;
+    return run;
   }
 
   /**
@@ -568,6 +757,18 @@ export function createCoreController(
     switch (part) {
       case "providers":
         return track("providers", () => readProviders(false));
+      case "approvals":
+        // The list replaces the rows. A held event that arrived before the
+        // read was sent is older than the list, so it is dropped. The other
+        // held events come after the list, in order.
+        return track("approvals", () =>
+          gated(["approvals"], async () => {
+            const mark = gates.approvals.mark();
+            const approvals = await api.listApprovals();
+            dispatch({ type: "approvals", approvals });
+            gates.approvals.drop(mark, () => true);
+          }),
+        );
       case "rooms":
         return track("rooms", () =>
           gated(["rooms"], async () => {
@@ -854,9 +1055,17 @@ export function createCoreController(
     if (live === null) {
       return;
     }
-    const all: Promise<void>[] = [readPart("providers"), readPart("rooms")];
+    const all: Promise<void>[] = [
+      readPart("providers"),
+      readPart("rooms"),
+      readPart("approvals"),
+      readAgentDefaults(),
+    ];
     if (state.activeRoomId !== null) {
       all.push(readPart("room"));
+    }
+    if (state.transcript !== null) {
+      all.push(readTranscriptLast());
     }
     if (creating > 0) {
       // `create_room` gives a snapshot, so it is a read of the room that was
@@ -935,6 +1144,8 @@ export function createCoreController(
         );
         void readPart("providers");
         void readPart("rooms");
+        void readPart("approvals");
+        void readAgentDefaults();
         // The members panel needs the template names (Save as template asks
         // before it replaces one), also before the wizard opens.
         void readTemplates();
@@ -1034,6 +1245,49 @@ export function createCoreController(
     listModels: (provider, refresh) => call(() => api.listModels(provider, refresh)),
     worktreeStatus: (memberId) => call(() => api.worktreeStatus(memberId)),
 
+    async answerApproval(approvalId, answer) {
+      try {
+        await call(() => api.answerApproval(approvalId, answer));
+      } catch (reason: unknown) {
+        // The request can have closed, or it can be still open (the record
+        // of an earlier answer failed, and the core waits before it tries
+        // again). Read the list, so that the tray shows what the store
+        // says, then give the error to the tray. The read never rejects.
+        if (live !== null) {
+          await readPart("approvals");
+        }
+        throw reason;
+      }
+    },
+    listApprovalRules: (memberId) => call(() => api.listApprovalRules(memberId)),
+    revokeApprovalRule: (ruleId) => act(() => api.revokeApprovalRule(ruleId)),
+    compactMember: (memberId, keep) => act(() => api.compactMember(memberId, keep)),
+    restartMember: (memberId) => act(() => api.restartMember(memberId)),
+    stopTurn: (memberId) => act(() => api.stopTurn(memberId)),
+    startFresh: (memberId) => act(() => api.startFresh(memberId)),
+    editMember: (memberId, settings) => act(() => api.editMember(memberId, settings)),
+    listSessions: (roomId, provider) => call(() => api.listSessions(roomId, provider)),
+    describeSession: (provider, sessionId) => call(() => api.describeSession(provider, sessionId)),
+    openTranscript(memberId) {
+      dispatch({ type: "openTranscript", memberId });
+      void readTranscriptLast();
+    },
+    loadOlderTurns,
+    closeTranscript() {
+      transcriptTicket += 1;
+      dispatch({ type: "closeTranscript" });
+    },
+    openSettings: () => dispatch({ type: "view", view: "settings" }),
+    closeSettings: () => dispatch({ type: "view", view: "room" }),
+    async saveAgentDefaults(defaults) {
+      const ticket = ++defaultsTicket;
+      const saved = await call(() => api.setAgentDefaults(defaults));
+      if (ticket > defaultsApplied) {
+        defaultsApplied = ticket;
+        dispatch({ type: "agentDefaults", defaults: saved });
+      }
+    },
+
     createRoom: async (spec) => {
       creating += 1;
       try {
@@ -1093,6 +1347,15 @@ export function createCoreController(
       }
       if (state.readErrors.templates !== null) {
         all.push(readTemplates());
+      }
+      if (state.readErrors.approvals !== null) {
+        all.push(readPart("approvals"));
+      }
+      if (state.readErrors.agentDefaults !== null) {
+        all.push(readAgentDefaults());
+      }
+      if (state.readErrors.transcript !== null) {
+        all.push(readTranscriptLast());
       }
       await Promise.all(all);
     },

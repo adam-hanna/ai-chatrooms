@@ -38,3 +38,17 @@
     border-bottom: 1px solid var(--color-border);
   }
 }
+
+/* The header: the name of the app, then the approvals tray and Settings at the right (docs/design-m3.md, 13.4). */
+.app-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.app-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}

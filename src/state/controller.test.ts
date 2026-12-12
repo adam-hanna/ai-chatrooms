@@ -503,6 +503,9 @@ class Harness {
       room: null,
       messages: null,
       templates: null,
+      approvals: null,
+      agentDefaults: null,
+      transcript: null,
     });
     expectSuffix(this);
     if (options.model === true) {

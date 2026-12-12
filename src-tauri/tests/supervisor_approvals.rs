@@ -494,8 +494,30 @@ async fn two_requests_are_open_at_one_time() {
     let (room, ids) = h.room(&core, &["a"]).await;
     let a = &ids["a"];
     let task = post(&core, &room, "a", "Remove the files.").await;
-    wait_open(&h.sink, &core, 2).await;
+    let open = wait_open(&h.sink, &core, 2).await;
     let (p1, p2) = (row_of(&core, "p1").await, row_of(&core, "p2").await);
+    // The list and each event name the member and its room (review round 1
+    // of PR #298).
+    for view in &open {
+        assert_eq!(view.member_name.as_deref(), Some("a"));
+        assert_eq!(view.room_name.as_deref(), Some("approvals"));
+    }
+    let events: Vec<_> = h
+        .sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::ApprovalChanged(view) => Some(view),
+            _ => None,
+        })
+        .collect();
+    assert!(!events.is_empty());
+    for view in &events {
+        assert_eq!(
+            (view.member_name.as_deref(), view.room_name.as_deref()),
+            (Some("a"), Some("approvals"))
+        );
+    }
 
     answer_approval_with(
         &core,

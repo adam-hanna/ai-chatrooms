@@ -7,7 +7,16 @@ import type { RoomId } from "./RoomId";
 /**
  * A request as the tray shows it (`approval://changed`, `list_approvals`).
  */
-export type ApprovalView = { id: ApprovalId, roomId: RoomId, memberId: MemberId, tool: string, 
+export type ApprovalView = { id: ApprovalId, roomId: RoomId, memberId: MemberId, 
+/**
+ * The name of the member, read with the row (review round 1 of PR
+ * #298). `None` when the member row is missing.
+ */
+memberName: string | null, 
+/**
+ * The name of the room of the member. `None` when the row is missing.
+ */
+roomName: string | null, tool: string, 
 /**
  * The exact input, as JSON text.
  */

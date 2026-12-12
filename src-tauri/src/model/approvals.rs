@@ -161,6 +161,11 @@ pub struct ApprovalView {
     pub id: ApprovalId,
     pub room_id: RoomId,
     pub member_id: MemberId,
+    /// The name of the member, read with the row (review round 1 of PR
+    /// #298). `None` when the member row is missing.
+    pub member_name: Option<String>,
+    /// The name of the room of the member. `None` when the row is missing.
+    pub room_name: Option<String>,
     pub tool: String,
     /// The exact input, as JSON text.
     pub input: String,
@@ -174,6 +179,15 @@ pub struct ApprovalView {
     pub answered_at: Option<UnixMillis>,
 }
 
+/// The facts of the member of a request that the tray shows with it:
+/// its name, the name of its room and its working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOwner {
+    pub member_name: String,
+    pub room_name: String,
+    pub cwd: Option<String>,
+}
+
 impl fmt::Debug for ApprovalView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApprovalView")
@@ -185,12 +199,19 @@ impl fmt::Debug for ApprovalView {
 }
 
 impl ApprovalView {
-    /// The view of a row, with the working directory of its member.
-    pub fn from_approval(approval: &Approval, cwd: Option<String>) -> Self {
+    /// The view of a row, with the facts of its member. `owner: None` (the
+    /// member row is missing) gives no names and no working directory.
+    pub fn from_approval(approval: &Approval, owner: Option<ApprovalOwner>) -> Self {
+        let (member_name, room_name, cwd) = match owner {
+            Some(owner) => (Some(owner.member_name), Some(owner.room_name), owner.cwd),
+            None => (None, None, None),
+        };
         Self {
             id: approval.id.clone(),
             room_id: approval.room_id.clone(),
             member_id: approval.member_id.clone(),
+            member_name,
+            room_name,
             tool: approval.tool.clone(),
             input: approval.input_json.clone(),
             cwd,
