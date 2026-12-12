@@ -26,6 +26,9 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
   const [removing, setRemoving] = useState<string | null>(null);
   // The rule whose Remove asks for a confirmation.
   const [asking, setAsking] = useState<string | null>(null);
+  // After Cancel, the focus goes back to the Remove button of the rule.
+  const [back, setBack] = useState<string | null>(null);
+  const buttons = useRef(new Map<string, HTMLButtonElement>());
   const [removeError, setRemoveError] = useState<CoreError | null>(null);
   const api = useRef(props.rules);
   api.current = props.rules;
@@ -48,6 +51,18 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
     setRules({ state: "loading" });
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (back !== null && asking === null) {
+      buttons.current.get(back)?.focus();
+      setBack(null);
+    }
+  }, [back, asking]);
+
+  function cancel(ruleId: string): void {
+    setAsking(null);
+    setBack(ruleId);
+  }
 
   async function remove(ruleId: string): Promise<void> {
     setAsking(null);
@@ -101,6 +116,10 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
               </div>
               <button
                 type="button"
+                ref={(element) => {
+                  if (element === null) buttons.current.delete(rule.id);
+                  else buttons.current.set(rule.id, element);
+                }}
                 disabled={removing !== null || asking === rule.id}
                 aria-label={`Remove the rule for ${rule.tool}`}
                 onClick={() => setAsking(rule.id)}
@@ -108,15 +127,28 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
                 {removing === rule.id ? "Removing…" : "Remove"}
               </button>
               {asking === rule.id && (
-                <Confirm
-                  label="Remove the rule"
-                  question="Remove this rule? The agent then asks again before this action."
-                  confirmLabel="Remove rule"
-                  busy={removing !== null}
-                  focusCancel
-                  onConfirm={() => void remove(rule.id)}
-                  onCancel={() => setAsking(null)}
-                />
+                // Escape closes only the question, not the Edit dialog.
+                // biome-ignore lint/a11y/noStaticElementInteractions: the keys come from the buttons inside.
+                <div
+                  className="agent-form-rule-confirm"
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (removing === null) cancel(rule.id);
+                    }
+                  }}
+                >
+                  <Confirm
+                    label="Remove the rule"
+                    question="Remove this rule? The agent then asks again before this action."
+                    confirmLabel="Remove rule"
+                    busy={removing !== null}
+                    focusCancel
+                    onConfirm={() => void remove(rule.id)}
+                    onCancel={() => cancel(rule.id)}
+                  />
+                </div>
               )}
             </li>
           ))}

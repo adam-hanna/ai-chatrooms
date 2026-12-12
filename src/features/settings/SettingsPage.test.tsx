@@ -83,7 +83,7 @@ describe("the settings page", () => {
     });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(save).not.toHaveBeenCalled();
-    expect(screen.getByText(/Enter a threshold from/)).toBeTruthy();
+    expect(screen.getByText(/Enter a whole number from/)).toBeTruthy();
     fireEvent.change(field("Threshold (percent)"), { target: { value: "" } });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(save).not.toHaveBeenCalled();

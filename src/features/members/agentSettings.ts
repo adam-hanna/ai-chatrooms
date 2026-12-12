@@ -84,7 +84,7 @@ export function thresholdError(threshold: number | null): string | null {
   }
   return Number.isInteger(threshold) && threshold >= THRESHOLD_MIN && threshold <= THRESHOLD_MAX
     ? null
-    : `Enter a threshold from ${THRESHOLD_MIN} to ${THRESHOLD_MAX} percent.`;
+    : `Enter a whole number from ${THRESHOLD_MIN} to ${THRESHOLD_MAX} (percent).`;
 }
 
 /**

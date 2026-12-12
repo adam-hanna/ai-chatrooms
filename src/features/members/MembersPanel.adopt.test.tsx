@@ -100,6 +100,73 @@ describe("Add agent, Existing session", () => {
   });
 });
 
+describe("Add agent, the worktree default (docs/design-m3.md, section 12)", () => {
+  const GIT = {
+    path: "/work/repo",
+    isGit: true,
+    toplevel: "/work/repo",
+    branch: "main",
+    branches: ["main"],
+    dirty: false,
+    error: null,
+  };
+
+  async function addOne(change: Partial<PanelProps>) {
+    const onAddAgent = vi.fn<(member: NewMember) => Promise<void>>(() => Promise.resolve());
+    renderPanel({ onAddAgent, ...change });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const box = form.getByLabelText("Own git worktree") as HTMLInputElement;
+    const checked = box.checked;
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "wt" } });
+    await settle(() => fireEvent.click(form.getByRole("button", { name: "Add agent" })));
+    return { checked, sent: onAddAgent.mock.calls[0]?.[0] };
+  }
+
+  test("a git room with the default on: the box is checked and add_member gets it", async () => {
+    const { checked, sent } = await addOne({ repo: GIT });
+    expect(checked).toBe(true);
+    expect(sent?.agent.worktree).toBe(true);
+  });
+
+  test("a room with no git repository: the worktree is off", async () => {
+    const { checked, sent } = await addOne({ repo: { ...GIT, isGit: false, toplevel: null } });
+    expect(checked).toBe(false);
+    expect(sent?.agent.worktree).toBe(false);
+  });
+
+  test("the default off: the worktree is off", async () => {
+    const { checked } = await addOne({
+      repo: GIT,
+      defaults: { ...AGENT_DEFAULTS, worktree: false },
+    });
+    expect(checked).toBe(false);
+  });
+});
+
+describe("Add agent, a refused adoption", () => {
+  test("SessionInUse shows the text of the core", async () => {
+    const onAddAgent = vi.fn(() =>
+      Promise.reject(
+        new CoreError("invalid", "the app already uses this session; choose another session"),
+      ),
+    );
+    renderPanel({ onAddAgent });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    await settle(() => fireEvent.click(form.getByLabelText("Existing session")));
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "old" } });
+    fireEvent.click(within(form.getByRole("group", { name: /Sessions/ })).getByRole("radio"));
+    fireEvent.click(form.getByLabelText("I closed this session in the terminal"));
+    await settle(() => fireEvent.click(form.getByRole("button", { name: "Add agent" })));
+    expect(
+      screen.getByText("the app already uses this session; choose another session"),
+    ).toBeTruthy();
+    // The form stays, with the choice.
+    expect(screen.getByRole("region", { name: "Add agent" })).toBeTruthy();
+  });
+});
+
 describe("the Edit dialog", () => {
   test("name, provider, worktree and moderator are read-only; the rules show", async () => {
     renderPanel();
@@ -129,5 +196,20 @@ describe("the Edit dialog", () => {
       permissionPreset: "ask",
       contextPolicy: "manual",
     });
+  });
+
+  test("Escape in the Remove question closes only the question", async () => {
+    renderPanel();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
+    const dialog = within(screen.getByRole("region", { name: "Edit impl" }));
+    const remove = dialog.getByRole("button", { name: "Remove the rule for Bash" });
+    fireEvent.click(remove);
+    await settle();
+    // The focus is on Cancel of the question.
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+    await settle();
+    expect(screen.getByRole("region", { name: "Edit impl" })).toBeTruthy();
+    expect(dialog.queryByRole("group", { name: "Remove the rule" })).toBeNull();
+    expect(document.activeElement).toBe(remove);
   });
 });

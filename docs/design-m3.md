@@ -1008,7 +1008,7 @@ function SettingsPage(props: { defaults: AgentDefaults;
 function AgentForm(props: { /* M2 props */ mode: "new" | "add" | "edit";
   defaults: AgentDefaults;
   sessions?: SessionsApi;      // Add agent only: listSessions, describeSession
-  adopt?: { roomId: string; roomPath: string;          // Add agent only (#283): the choice of the
+  adopt?: { roomId: string; roomPath: string | null;   // Add agent only (#283): the choice of the
             value: AdoptDraft; onChange: (value: AdoptDraft) => void };  // Existing session tab
   rules?: RulesApi;            // edit only: listRules, revokeRule
   memberId?: string }): JSX.Element;   // edit only (#283): the member of the rules list
@@ -1017,7 +1017,7 @@ function AgentForm(props: { /* M2 props */ mode: "new" | "add" | "edit";
 // adoptError(...) is not null, and sends adoptOf(...) in NewMember.adopt.
 type AdoptDraft = { use: boolean; session: SessionOption | null;
                     terminalClosed: boolean; otherFolder: boolean };
-function adoptError(draft: AdoptDraft, roomPath: string): string | null;
+function adoptError(draft: AdoptDraft, roomPath: string | null): string | null;
 function adoptOf(draft: AdoptDraft): AdoptSession | null;
 // A new agent comes from emptyAgent(provider, defaults, hasGit) (features/wizard/draft.ts):
 // never Full auto with no defaults; contextPolicy null until withPolicy at the submit.

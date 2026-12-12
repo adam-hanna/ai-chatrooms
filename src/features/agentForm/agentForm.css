@@ -224,7 +224,7 @@
 }
 
 /* The confirmation of Remove goes on its own line. */
-.agent-form-rule > fieldset {
+.agent-form-rule > .agent-form-rule-confirm {
   flex-basis: 100%;
 }
 

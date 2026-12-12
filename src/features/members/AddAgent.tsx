@@ -26,7 +26,7 @@ import {
 } from "../agentForm/AgentForm";
 import { agentErrors, hasErrors } from "../agentForm/validate";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
-import { type ChangedDefaults, defaultFields, withDefaults, withPolicy } from "./agentSettings";
+import { BUILT_IN_DEFAULTS, type ChangedDefaults, withDefaults, withPolicy } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
 export type AddAgentProps = {
@@ -50,13 +50,18 @@ export type AddAgentProps = {
 
 /**
  * A new agent with the defaults of the settings page (docs/design-m3.md,
- * section 12): the preset and the threshold. With no defaults (before the
- * read, or after a failed read), the built-in defaults: never Full auto.
- * The context policy stays `null` until the add (`withPolicy`), because it
- * depends on the moderator toggle.
+ * section 12): the preset, the threshold, and the worktree when the room
+ * has a git repository. With no defaults (before the read, or after a
+ * failed read), the built-in defaults: never Full auto. The context policy
+ * stays `null` until the add (`withPolicy`), because it depends on the
+ * moderator toggle.
  */
-export function newAgent(provider: string, defaults: AgentDefaults | undefined): NewAgent {
-  return { ...emptyAgent(provider), ...defaultFields(defaults) };
+export function newAgent(
+  provider: string,
+  defaults: AgentDefaults | undefined,
+  hasGit = false,
+): NewAgent {
+  return emptyAgent(provider, defaults ?? BUILT_IN_DEFAULTS, hasGit);
 }
 
 /**
@@ -92,16 +97,25 @@ function catchUpOf(catchUp: CatchUp): CatchUp {
 
 export function AddAgent(props: AddAgentProps): JSX.Element {
   const { room, members, providers, repo } = props;
+  const hasGit = repo?.isGit === true;
   const id = useId();
   const [agent, setAgent] = useState<NewAgent>(() =>
-    newAgent(providers.find((status) => status.usable)?.id ?? "", props.defaults),
+    newAgent(providers.find((status) => status.usable)?.id ?? "", props.defaults, hasGit),
   );
   const [catchUp, setCatchUp] = useState<CatchUp>({
     kind: "last_messages",
     count: CATCH_UP_DEFAULT,
   });
   // The tab "Existing session" (PRD F3; docs/design-m3.md, section 9).
-  const [adopt, setAdopt] = useState<AdoptDraft>(NO_ADOPT);
+  const [adopt, setAdoptState] = useState<AdoptDraft>(NO_ADOPT);
+  // The tab of the current change, before React renders it.
+  const adopting = useRef(false);
+  const setAdopt = (next: AdoptDraft) => {
+    adopting.current = next.use;
+    setAdoptState(next);
+  };
+  // The user set the worktree toggle. Else it follows the default.
+  const worktreeSet = useRef(false);
   const [showErrors, setShowErrors] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -114,10 +128,17 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
     heading.current?.focus();
   }, []);
 
-  // The defaults came (or changed) while the form is open.
+  // The defaults or the git state of the room came (or changed) while the
+  // form is open. The worktree follows the default only when the user did
+  // not set it and no existing session is chosen (it has no worktree).
   useEffect(() => {
-    setAgent((current) => withDefaults(current, props.defaults, changed.current));
-  }, [props.defaults]);
+    setAgent((current) => {
+      const next = withDefaults(current, props.defaults, changed.current);
+      if (worktreeSet.current || adopting.current) return next;
+      const worktree = hasGit && (props.defaults ?? BUILT_IN_DEFAULTS).worktree;
+      return next.worktree === worktree ? next : { ...next, worktree };
+    });
+  }, [props.defaults, hasGit]);
 
   function change(next: NewAgent): void {
     if (next.permissionPreset !== agent.permissionPreset) {
@@ -125,6 +146,10 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
     }
     if (next.compactThreshold !== agent.compactThreshold) {
       changed.current.compactThreshold = true;
+    }
+    // The Existing session tab turns the worktree off: that is no choice of the user.
+    if (next.worktree !== agent.worktree && !adopting.current) {
+      worktreeSet.current = true;
     }
     setAgent(next);
   }

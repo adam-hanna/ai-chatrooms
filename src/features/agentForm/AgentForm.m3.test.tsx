@@ -232,11 +232,11 @@ describe("the context policy and the threshold", () => {
     await settle();
     const field = control<HTMLInputElement>("Threshold (percent)");
     fireEvent.change(field, { target: { value: String(THRESHOLD_MAX + 1) } });
-    expect(screen.queryByText(/Enter a threshold from/)).toBeNull();
+    expect(screen.queryByText(/Enter a whole number from/)).toBeNull();
     fireEvent.blur(field);
     await settle();
     expect(
-      screen.getByText(`Enter a threshold from ${THRESHOLD_MIN} to ${THRESHOLD_MAX} percent.`),
+      screen.getByText(`Enter a whole number from ${THRESHOLD_MIN} to ${THRESHOLD_MAX} (percent).`),
     ).toBeTruthy();
     expect(field.getAttribute("aria-invalid")).toBe("true");
     fireEvent.change(field, { target: { value: "" } });
@@ -368,7 +368,12 @@ describe("edit mode", () => {
     const cancel = within(section).getByRole("button", { name: "Cancel" });
     expect(document.activeElement).toBe(cancel);
     fireEvent.click(cancel);
+    await settle();
     expect(rules.revokeRule).not.toHaveBeenCalled();
+    // The focus goes back to Remove.
+    expect(document.activeElement).toBe(
+      within(section).getByRole("button", { name: "Remove the rule for Bash" }),
+    );
     fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" }));
     await settle(() =>
       fireEvent.click(within(section).getByRole("button", { name: "Remove rule" })),
