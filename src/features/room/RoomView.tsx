@@ -87,6 +87,8 @@ export type MembersM3Props = {
   onOpenTranscript: (memberId: string) => void;
   /** The defaults for new agents, or `undefined` before the first read (as `AgentForm` takes them). */
   defaults: AgentDefaults | undefined;
+  /** The last read of the defaults failed: Add agent says that it uses the built-in defaults. */
+  defaultsFailed: boolean;
   /** Add agent, "Existing session": the sessions of a provider. */
   sessions: SessionsApi;
   /** The Edit dialog: the "Always allow" rules of a member. */
@@ -166,6 +168,8 @@ export type RoomViewProps = {
   transcriptError?: CoreError | null;
   /** The defaults for new agents, or `null` (the default) before the first read. */
   agentDefaults?: AgentDefaults | null;
+  /** The last read of the defaults failed. */
+  agentDefaultsFailed?: boolean;
 };
 
 const NO_NAMES: readonly string[] = [];
@@ -277,6 +281,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     readSettings: calls.memberSettings,
     onOpenTranscript: calls.openTranscript,
     defaults: props.agentDefaults ?? undefined,
+    defaultsFailed: props.agentDefaultsFailed === true,
     sessions,
     rules,
   };

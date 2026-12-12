@@ -30,6 +30,27 @@ export const SHORT_LIMIT = 1_000;
 export const LIVE_LIMIT = 2_000;
 /** The most turns in the DOM. The cache can hold more after many Load older. */
 export const MAX_SHOWN_TURNS = 150;
+/** The count of turns that "Show older turns" and "Show newer turns" move the window. */
+export const TURN_STEP = 50;
+
+/**
+ * The window of the shown turns: the index of the first one, and the count
+ * of loaded turns before and after it. `start` `null` follows the newest
+ * turns. A start out of range stops at the nearest end.
+ */
+export function turnWindow(
+  total: number,
+  start: number | null,
+): { start: number; olderHidden: number; newerHidden: number } {
+  const last = Math.max(0, total - MAX_SHOWN_TURNS);
+  const first = start === null ? last : Math.min(Math.max(0, start), last);
+  return {
+    start: first,
+    olderHidden: first,
+    newerHidden: Math.max(0, total - first - MAX_SHOWN_TURNS),
+  };
+}
+
 /** The rows of a turn that show at first, and the rows that "Show more rows" adds. */
 export const ROW_STEP = 100;
 

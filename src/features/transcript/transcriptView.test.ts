@@ -6,11 +6,13 @@ import { turn } from "../../state/testing";
 import {
   clip,
   clipEnd,
+  MAX_SHOWN_TURNS,
   permissionText,
   RESULT_LIMIT,
   rowsOf,
   TEXT_LIMIT,
   TOOL_INPUT_LIMIT,
+  turnWindow,
   usageText,
 } from "./transcriptView";
 
@@ -121,5 +123,24 @@ describe("usageText", () => {
     expect(
       usageText(turn("t", { contextTokens: 41_000, inputTokens: 1200, outputTokens: 300 })),
     ).toBe("context 41k, in 1.2k, out 300 tokens");
+  });
+});
+
+describe("turnWindow", () => {
+  const max = MAX_SHOWN_TURNS;
+
+  test("few turns: all show", () => {
+    expect(turnWindow(10, null)).toEqual({ start: 0, olderHidden: 0, newerHidden: 0 });
+    expect(turnWindow(10, 5)).toEqual({ start: 0, olderHidden: 0, newerHidden: 0 });
+  });
+
+  test("null follows the newest turns", () => {
+    expect(turnWindow(max + 30, null)).toEqual({ start: 30, olderHidden: 30, newerHidden: 0 });
+  });
+
+  test("a start stops at each end", () => {
+    expect(turnWindow(max + 30, -5)).toEqual({ start: 0, olderHidden: 0, newerHidden: 30 });
+    expect(turnWindow(max + 30, 999)).toEqual({ start: 30, olderHidden: 30, newerHidden: 0 });
+    expect(turnWindow(max + 30, 10)).toEqual({ start: 10, olderHidden: 10, newerHidden: 20 });
   });
 });

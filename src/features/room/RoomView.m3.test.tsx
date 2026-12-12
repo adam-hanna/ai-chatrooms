@@ -109,6 +109,12 @@ describe("MembersPanel", () => {
   test("with no defaults yet, the panel gets undefined", () => {
     renderRoom();
     expect(seen.members?.defaults).toBeUndefined();
+    expect(seen.members?.defaultsFailed).toBe(false);
+  });
+
+  test("a failed read of the defaults reaches the panel", () => {
+    renderRoom({ agentDefaultsFailed: true });
+    expect(seen.members?.defaultsFailed).toBe(true);
   });
 });
 

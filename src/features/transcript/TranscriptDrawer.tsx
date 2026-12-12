@@ -28,9 +28,11 @@ import {
   type Row,
   rowsOf,
   type ToolResult,
+  TURN_STEP,
   toolName,
   triggerLabel,
   turnStateLabel,
+  turnWindow,
   usageText,
 } from "./transcriptView";
 import "./transcript.css";
@@ -81,9 +83,16 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
   // The member of the drawer now: a reply of a read for another member
   // changes nothing (the user switched the drawer during the read).
   const owner = useRef(member.id);
-  // Which end of the cached turns shows when the cache holds more than
-  // `MAX_SHOWN_TURNS`: the newest turns, or the oldest after Load older.
-  const [anchor, setAnchor] = useState<"end" | "start">("end");
+  // The index of the first shown turn when the cache holds more than
+  // `MAX_SHOWN_TURNS`. `null`: the window follows the newest turns. "Show
+  // older turns" and "Show newer turns" move it by `TURN_STEP` and stop at
+  // each end, so that each loaded turn can show.
+  const [windowStart, setWindowStart] = useState<number | null>(null);
+  // The side of the list whose control the user used: the focus goes back
+  // to a control on that side after the window moved.
+  const moved = useRef<"older" | "newer" | null>(null);
+  const olderSide = useRef<HTMLDivElement>(null);
+  const newerSide = useRef<HTMLDivElement>(null);
   // The element that had the focus before the drawer took it (the
   // Transcript button of the card). The focus goes back to it at the close.
   const opener = useRef<HTMLElement | null>(null);
@@ -101,7 +110,7 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
     running.current = false;
     setLoading(false);
     setFailure(null);
-    setAnchor("end");
+    setWindowStart(null);
   }, [member.id]);
 
   // At the close, the focus goes back to the opener when the focus was in
@@ -141,7 +150,8 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
     setFailure(null);
     try {
       await props.onLoadOlder();
-      if (mine()) setAnchor("start");
+      // Show the turns that came: the window goes to the oldest turn.
+      if (mine()) setWindowStart(0);
     } catch (reason: unknown) {
       if (mine()) setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
@@ -153,9 +163,34 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
   }
 
   // At most `MAX_SHOWN_TURNS` turns in the DOM.
-  const hidden = Math.max(0, turns.length - MAX_SHOWN_TURNS);
-  const shown =
-    hidden === 0 ? turns : anchor === "end" ? turns.slice(hidden) : turns.slice(0, MAX_SHOWN_TURNS);
+  const { start, olderHidden, newerHidden } = turnWindow(turns.length, windowStart);
+  const shown = turns.slice(start, start + MAX_SHOWN_TURNS);
+
+  function move(side: "older" | "newer"): void {
+    moved.current = side;
+    setWindowStart(
+      side === "older"
+        ? Math.max(0, start - TURN_STEP)
+        : start + TURN_STEP >= turns.length - MAX_SHOWN_TURNS
+          ? null
+          : start + TURN_STEP,
+    );
+  }
+
+  // After a move, the focus stays on that side: on its control when one is
+  // left (Show older turns, Load older turns, Show newer turns), else on
+  // the heading.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs after each move of the window.
+  useLayoutEffect(() => {
+    const side = moved.current;
+    if (side === null) {
+      return;
+    }
+    moved.current = null;
+    const box = side === "older" ? olderSide.current : newerSide.current;
+    const control = box?.querySelector("button") ?? null;
+    (control ?? heading.current)?.focus();
+  }, [start]);
 
   const live =
     activity !== null && (member.state === "running" || member.state === "needs_approval")
@@ -189,13 +224,23 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
           </button>
         </div>
       </header>
-      {turns.length > 0 && !fromStart && (
-        <div className="transcript-older">
-          <button type="button" aria-disabled={loading} onClick={() => void loadOlder()}>
-            {loading ? "Loading…" : "Load older turns"}
-          </button>
-        </div>
-      )}
+      <div className="transcript-older" ref={olderSide}>
+        {olderHidden > 0 ? (
+          <p className="muted transcript-hidden">
+            {olderHidden} older turns are loaded and not shown.{" "}
+            <button type="button" onClick={() => move("older")}>
+              Show older turns
+            </button>
+          </p>
+        ) : (
+          turns.length > 0 &&
+          !fromStart && (
+            <button type="button" aria-disabled={loading} onClick={() => void loadOlder()}>
+              {loading ? "Loading…" : "Load older turns"}
+            </button>
+          )
+        )}
+      </div>
       {failure !== null && (
         <p className="field-error" role="alert">
           The older turns could not be read:{" "}
@@ -210,30 +255,26 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
         </p>
       ) : (
         <>
-          {fromStart && <p className="muted transcript-start">The first turn of the agent.</p>}
-          {hidden > 0 && anchor === "end" && (
-            <p className="muted transcript-hidden">
-              {hidden} older turns are loaded and not shown.{" "}
-              <button type="button" onClick={() => setAnchor("start")}>
-                Show the oldest turns
-              </button>
-            </p>
+          {fromStart && olderHidden === 0 && (
+            <p className="muted transcript-start">The first turn of the agent.</p>
           )}
           <ol className="transcript-turns" ref={list}>
             {shown.map((turn) => (
-              <li key={turn.id}>
+              <li key={turn.id} data-turn={turn.id}>
                 <TurnItem turn={turn} now={now} />
               </li>
             ))}
           </ol>
-          {hidden > 0 && anchor === "start" && (
-            <p className="muted transcript-hidden">
-              {hidden} newer turns are not shown.{" "}
-              <button type="button" onClick={() => setAnchor("end")}>
-                Show the newest turns
-              </button>
-            </p>
-          )}
+          <div ref={newerSide}>
+            {newerHidden > 0 && (
+              <p className="muted transcript-hidden">
+                {newerHidden} newer turns are not shown.{" "}
+                <button type="button" onClick={() => move("newer")}>
+                  Show newer turns
+                </button>
+              </p>
+            )}
+          </div>
         </>
       )}
       {live !== null && <LivePart activity={live} />}

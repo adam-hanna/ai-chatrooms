@@ -8,8 +8,9 @@
 use tauri::State;
 
 use super::support::{hub_error, ready, store_error, supervisor_error};
-use crate::error::{CommandError, ErrorKind};
-use crate::model::{AgentSettings, Member, MemberId, MemberKind, MemberView, PermissionPreset};
+use crate::error::CommandError;
+use crate::hub::HubError;
+use crate::model::{AgentSettings, Member, MemberId, MemberKind, MemberView};
 use crate::state::{Core, CoreState};
 
 /// Starts a member in the state `error` again.
@@ -147,8 +148,8 @@ pub async fn get_member_settings(
 ///
 /// # Errors
 ///
-/// Returns a [`CommandError`]: `not_found` for an unknown member, `invalid`
-/// for a member that is not an agent.
+/// Returns a [`CommandError`]: `not_found` for an unknown member, a removed
+/// member or a member that is not an agent, as `edit_member` refuses them.
 pub async fn get_member_settings_with(
     core: &Core,
     member_id: MemberId,
@@ -159,38 +160,28 @@ pub async fn get_member_settings_with(
         .store()
         .member(&member_id)
         .await
-        .map_err(|error| store_error(COMMAND, error))?
-        .ok_or_else(|| CommandError::new(ErrorKind::NotFound, "no such member"))?;
-    settings_of(&member)
+        .map_err(|error| store_error(COMMAND, error))?;
+    settings_of(member, &member_id).map_err(|error| hub_error(COMMAND, error))
 }
 
-/// The editable settings of a member row. A member with no stored preset is
-/// an agent of M1 or M2, which runs on Full auto (decision 8).
-fn settings_of(member: &Member) -> Result<AgentSettings, CommandError> {
-    if member.kind != MemberKind::Agent {
-        return Err(CommandError::new(
-            ErrorKind::Invalid,
-            "only an agent has settings",
-        ));
+/// The settings of an active agent ([`Member::agent_settings`]: a member
+/// with no stored preset is Full auto, decision 8). Each other member gives
+/// the error of `edit_member` for it.
+fn settings_of(member: Option<Member>, id: &MemberId) -> Result<AgentSettings, HubError> {
+    match member {
+        Some(member) if member.kind == MemberKind::Agent && member.removed_at.is_none() => {
+            Ok(member.agent_settings())
+        }
+        _ => Err(HubError::MemberNotFound(id.clone())),
     }
-    Ok(AgentSettings {
-        role: member.role.clone(),
-        prompt: member.prompt.clone(),
-        model: member.model.clone(),
-        effort: member.effort,
-        permission_preset: member
-            .permission_preset
-            .unwrap_or(PermissionPreset::FullAuto),
-        context_policy: member.context_policy,
-        compact_threshold: member.compact_threshold,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{
-        ContextPolicy, Effort, LaunchEnv, MemberState, MemberStatus, ProviderId, RoomId,
+        ContextPolicy, Effort, LaunchEnv, MemberState, MemberStatus, PermissionPreset, ProviderId,
+        RoomId,
     };
 
     fn agent() -> Member {
@@ -229,11 +220,14 @@ mod tests {
         }
     }
 
+    fn id() -> MemberId {
+        MemberId::from("m1")
+    }
+
     #[test]
-    fn the_settings_hold_each_field_of_the_row() {
-        let settings = settings_of(&agent()).unwrap();
+    fn an_active_agent_gives_the_settings_of_its_row() {
         assert_eq!(
-            settings,
+            settings_of(Some(agent()), &id()).unwrap(),
             AgentSettings {
                 role: "implementer".into(),
                 prompt: "Fix the parser.\nKeep the tests.".into(),
@@ -253,17 +247,28 @@ mod tests {
             ..agent()
         };
         assert_eq!(
-            settings_of(&member).unwrap().permission_preset,
+            settings_of(Some(member), &id()).unwrap().permission_preset,
             PermissionPreset::FullAuto
         );
     }
 
     #[test]
-    fn the_human_has_no_settings() {
-        let member = Member {
+    fn an_unknown_a_removed_and_a_human_member_are_not_found() {
+        let removed = Member {
+            removed_at: Some(5),
+            ..agent()
+        };
+        let human = Member {
             kind: MemberKind::Human,
             ..agent()
         };
-        assert_eq!(settings_of(&member).unwrap_err().kind, ErrorKind::Invalid);
+        for member in [None, Some(removed), Some(human)] {
+            let error = settings_of(member, &id()).unwrap_err();
+            assert!(matches!(&error, HubError::MemberNotFound(member) if *member == id()));
+            assert_eq!(
+                hub_error("get_member_settings", error).kind,
+                crate::error::ErrorKind::NotFound
+            );
+        }
     }
 }

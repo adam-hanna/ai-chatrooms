@@ -38,6 +38,8 @@ export type AddAgentProps = {
   onClose: () => void;
   /** M3: the defaults for new agents (PRD 11.8), or `undefined` before the first read. */
   defaults?: AgentDefaults | undefined;
+  /** M3: the last read of the defaults failed. */
+  defaultsFailed?: boolean | undefined;
   /** M3: the existing sessions of a provider (section 13.5). */
   sessions?: SessionsApi | undefined;
 };
@@ -179,9 +181,10 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
             defaults={props.defaults}
             sessions={props.sessions}
           />
-          {props.defaults === undefined && (
+          {props.defaults === undefined && props.defaultsFailed === true && (
             <p className="hint">
-              The defaults for new agents are not read. The form uses Edit in worktree.
+              The defaults for new agents could not be read. The form uses the built-in defaults
+              (Edit in worktree).
             </p>
           )}
           {full && (

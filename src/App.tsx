@@ -205,6 +205,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         transcript={state.transcript}
         transcriptError={state.readErrors.transcript}
         agentDefaults={state.agentDefaults}
+        agentDefaultsFailed={state.readErrors.agentDefaults !== null}
       />
     );
   }

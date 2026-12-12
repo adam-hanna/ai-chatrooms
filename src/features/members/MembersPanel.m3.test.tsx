@@ -514,12 +514,16 @@ describe("Transcript and Edit", () => {
 });
 
 describe("Add agent and the defaults", () => {
-  async function add(defaults: PanelProps["defaults"], later?: PanelProps["defaults"]) {
+  async function add(
+    defaults: PanelProps["defaults"],
+    later?: PanelProps["defaults"],
+    defaultsFailed = false,
+  ) {
     const onAddAgent = vi.fn((_member: NewMember) => Promise.resolve());
-    const { update } = renderPanel({ defaults, onAddAgent });
+    const { update } = renderPanel({ defaults, onAddAgent, defaultsFailed });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
     const form = within(screen.getByRole("region", { name: "Add agent" }));
-    const note = form.queryByText(/defaults for new agents are not read/);
+    const note = form.queryByText(/defaults for new agents could not be read/);
     if (later !== undefined) {
       await settle(() => update({ defaults: later }));
     }
@@ -528,8 +532,14 @@ describe("Add agent and the defaults", () => {
     return { agent: onAddAgent.mock.calls[0]?.[0].agent, note };
   }
 
-  test("with no defaults read, a new agent gets Edit in worktree, and the form says so", async () => {
+  test("during the first read, a new agent gets Edit in worktree, with no note", async () => {
     const { agent, note } = await add(undefined);
+    expect(note).toBeNull();
+    expect(agent).toMatchObject({ permissionPreset: "edit_worktree" });
+  });
+
+  test("after a failed read, a new agent gets Edit in worktree, and the form says so", async () => {
+    const { agent, note } = await add(undefined, undefined, true);
     expect(note).not.toBeNull();
     expect(agent).toMatchObject({
       permissionPreset: "edit_worktree",

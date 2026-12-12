@@ -1016,6 +1016,7 @@ function MembersPanel(props: { /* M2 props */ providers: ProviderStatus[];
   onStartFresh: (memberId: string) => Promise<void>;
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
   readSettings: (memberId: string) => Promise<AgentSettings>;   // get_member_settings, for Edit
+  defaultsFailed: boolean;               // the read of the defaults failed: Add agent says so
   onOpenTranscript: (memberId: string) => void;
   defaults: AgentDefaults | undefined;   // for the AgentForm of Add agent; undefined before the read
   sessions: SessionsApi;                 // for the AgentForm of Add agent (the room of the view)

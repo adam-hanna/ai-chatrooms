@@ -91,6 +91,8 @@ export function MembersPanel(props: {
   onOpenTranscript?: ((memberId: string) => void) | undefined;
   /** The defaults for new agents, or `undefined` before the first read. */
   defaults?: AgentDefaults | undefined;
+  /** The last read of the defaults failed. */
+  defaultsFailed?: boolean | undefined;
   /** Add agent, "Existing session": the sessions of a provider. */
   sessions?: SessionsApi | undefined;
   /** The Edit dialog: the "Always allow" rules of a member. */
@@ -193,6 +195,7 @@ export function MembersPanel(props: {
             onAddAgent={props.onAddAgent}
             onClose={() => close("add")}
             defaults={props.defaults}
+            defaultsFailed={props.defaultsFailed === true}
             sessions={props.sessions}
           />
         )}

@@ -157,17 +157,64 @@ describe("the focus", () => {
 });
 
 describe("the count of turns in the DOM", () => {
-  test("at most MAX_SHOWN_TURNS: the newest, then the oldest after Load older", async () => {
-    const many = turns(1, MAX_SHOWN_TURNS + 20);
+  function firstAndLast(): [string, string] {
+    const boxes = document.querySelectorAll(".transcript-turns > li");
+    return [
+      boxes[0]?.getAttribute("data-turn") ?? "",
+      boxes[boxes.length - 1]?.getAttribute("data-turn") ?? "",
+    ];
+  }
+
+  test("each of 400 loaded turns shows on a walk to the oldest and back", () => {
+    const total = 400;
+    renderDrawer({ turns: turns(1, total), fromStart: true });
+    const seenTurns = new Set<string>();
+    const record = () => {
+      expect(screen.getAllByRole("region").length).toBeLessThanOrEqual(MAX_SHOWN_TURNS);
+      for (const item of document.querySelectorAll(".transcript-turns > li")) {
+        seenTurns.add(item.getAttribute("data-turn") ?? "");
+      }
+    };
+    record();
+    expect(firstAndLast()).toEqual([`t${total - MAX_SHOWN_TURNS + 1}`, `t${total}`]);
+    // To the oldest turn.
+    for (;;) {
+      const older = screen.queryByRole("button", { name: "Show older turns" });
+      if (older === null) break;
+      fireEvent.click(older);
+      record();
+      const back =
+        screen.queryByRole("button", { name: "Show older turns" }) ??
+        screen.getByRole("heading", { level: 2 });
+      expect(document.activeElement).toBe(back);
+    }
+    expect(firstAndLast()).toEqual(["t1", `t${MAX_SHOWN_TURNS}`]);
+    expect(seenTurns.size).toBe(total);
+    // Back to the newest turn.
+    for (;;) {
+      const newer = screen.queryByRole("button", { name: "Show newer turns" });
+      if (newer === null) break;
+      fireEvent.click(newer);
+      const after =
+        screen.queryByRole("button", { name: "Show newer turns" }) ??
+        screen.getByRole("heading", { level: 2 });
+      expect(document.activeElement).toBe(after);
+    }
+    expect(firstAndLast()).toEqual([`t${total - MAX_SHOWN_TURNS + 1}`, `t${total}`]);
+  });
+
+  test("Load older shows at the oldest loaded turn, and the turns it reads show", async () => {
+    const many = turns(100, 100 + MAX_SHOWN_TURNS + 19);
     const { update } = renderDrawer({ turns: many });
-    expect(screen.getAllByRole("region")).toHaveLength(MAX_SHOWN_TURNS);
+    expect(screen.queryByRole("button", { name: "Load older turns" })).toBeNull();
     expect(screen.getByText(/20 older turns are loaded and not shown/)).toBeTruthy();
+    while (screen.queryByRole("button", { name: "Show older turns" }) !== null) {
+      fireEvent.click(screen.getByRole("button", { name: "Show older turns" }));
+    }
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Load older turns" })));
-    update({ turns: [...turns(1000, 1009), ...many] });
-    expect(screen.getAllByRole("region")).toHaveLength(MAX_SHOWN_TURNS);
+    update({ turns: [...turns(1, 10), ...many] });
+    expect(firstAndLast()[0]).toBe("t1");
     expect(screen.getByText(/30 newer turns are not shown/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Show the newest turns" }));
-    expect(screen.getByText(/30 older turns are loaded and not shown/)).toBeTruthy();
   });
 });
 
