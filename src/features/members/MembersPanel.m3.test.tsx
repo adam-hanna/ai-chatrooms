@@ -333,7 +333,7 @@ describe("Restart with handoff and Start fresh", () => {
   test("a refusal of Start fresh shows its text", async () => {
     renderPanel({
       members: only({ state: "error" }),
-      onStartFresh: () => Promise.reject(new CoreError("conflict", "the member is not in error")),
+      onStartFresh: () => Promise.reject(new CoreError("invalid", "the member is not in error")),
     });
     fireEvent.click(screen.getByRole("button", { name: "Start impl fresh" }));
     const question = screen.getByRole("group", { name: "Start impl fresh" });
