@@ -86,6 +86,8 @@ export function MembersPanel(props: {
   onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
   onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
   onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
+  /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
+  readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
   onOpenTranscript?: ((memberId: string) => void) | undefined;
   /** The defaults for new agents, or `undefined` before the first read. */
   defaults?: AgentDefaults | undefined;
@@ -113,8 +115,9 @@ export function MembersPanel(props: {
   // room that is not closed).
   const [editing, setEditing] = useState<string | null>(null);
   const editMember = editing === null ? undefined : members.find((item) => item.id === editing);
+  const canEdit = props.onEdit !== undefined && props.readSettings !== undefined;
   const editShown =
-    editMember !== undefined && !isRemoved(editMember) && !roomClosed && props.onEdit !== undefined
+    editMember !== undefined && !isRemoved(editMember) && !roomClosed && canEdit
       ? editMember
       : null;
   const openEdit = useCallback((memberId: string) => setEditing(memberId), []);
@@ -137,7 +140,7 @@ export function MembersPanel(props: {
     onStopTurn: props.onStopTurn,
     onStartFresh: props.onStartFresh,
     onOpenTranscript: props.onOpenTranscript,
-    onOpenEdit: props.onEdit === undefined ? undefined : openEdit,
+    onOpenEdit: canEdit ? openEdit : undefined,
   };
 
   // After a close, the focus goes back to the button that opened the part.
@@ -239,23 +242,27 @@ export function MembersPanel(props: {
                   onFocusLost={focusHeading}
                   {...m3}
                 />
-                {editShown !== null && editShown.id === member.id && props.onEdit !== undefined && (
-                  <EditAgent
-                    member={editShown}
-                    members={members}
-                    providers={providers}
-                    repo={props.repo}
-                    roomHasModerator={room.hasModerator}
-                    listModels={props.listModels}
-                    defaults={props.defaults}
-                    rules={props.rules}
-                    onEdit={props.onEdit}
-                    onClose={() => {
-                      editBack.current = editShown.name;
-                      setEditing(null);
-                    }}
-                  />
-                )}
+                {editShown !== null &&
+                  editShown.id === member.id &&
+                  props.onEdit !== undefined &&
+                  props.readSettings !== undefined && (
+                    <EditAgent
+                      member={editShown}
+                      members={members}
+                      providers={providers}
+                      repo={props.repo}
+                      roomHasModerator={room.hasModerator}
+                      listModels={props.listModels}
+                      defaults={props.defaults}
+                      rules={props.rules}
+                      readSettings={props.readSettings}
+                      onEdit={props.onEdit}
+                      onClose={() => {
+                        editBack.current = editShown.name;
+                        setEditing(null);
+                      }}
+                    />
+                  )}
               </li>
             ))}
           </ul>

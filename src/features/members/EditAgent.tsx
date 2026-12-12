@@ -1,9 +1,10 @@
 // The Edit dialog of an agent (PRD 11.6; docs/design-m3.md, sections 10.1
 // and 13.4): the agent form in edit mode, with the "Always allow" rules.
 // The form itself (`AgentForm`, mode "edit") belongs to issue #283. This
-// file gives it the value of the member and sends `edit_member`.
+// file reads the current settings, gives them to the form and sends
+// `edit_member`.
 
-import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, type JSX, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberView } from "../../bindings/MemberView";
@@ -14,67 +15,11 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { AgentForm, type RulesApi } from "../agentForm/AgentForm";
+import { rolePreset } from "../agentForm/rolePresets";
+import { agentOfMember, settingsOf, thresholdError } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
-/** The range of the compaction threshold (`COMPACT_THRESHOLD_RANGE`, section 3.2). */
-export const THRESHOLD_MIN = 50;
-export const THRESHOLD_MAX = 95;
-
-/**
- * The prompt of the member, or `null` when the core does not send it.
- * `MemberView` has no `prompt` field in the contract of design-m3 3.5, so
- * the Edit dialog cannot show the current prompt (see the PR description).
- * When the core sends the field, this function gives it.
- */
-export function memberPrompt(member: MemberView): string | null {
-  const value: unknown = Reflect.get(member, "prompt");
-  return typeof value === "string" ? value : null;
-}
-
-/** The value of the agent form for a member. */
-export function agentOfMember(member: MemberView): NewAgent {
-  return {
-    name: member.name,
-    role: member.role,
-    provider: member.provider ?? "",
-    model: member.model,
-    effort: member.effort,
-    prompt: memberPrompt(member) ?? "",
-    isModerator: member.isModerator,
-    worktree: member.worktreePath !== null,
-    // An unknown preset shows as Ask, the preset with the most checks: a
-    // save then never turns the checks off by itself.
-    permissionPreset: member.permissionPreset ?? "ask",
-    contextPolicy: member.contextPolicy,
-    compactThreshold: member.compactThreshold,
-  };
-}
-
-/** The settings that `edit_member` gets from the value of the form (it replaces all of them). */
-export function settingsOf(agent: NewAgent, member: MemberView): AgentSettings {
-  const model = agent.model?.trim() ?? "";
-  return {
-    role: agent.role,
-    prompt: agent.prompt,
-    model: model.length === 0 ? null : model,
-    effort: agent.effort,
-    permissionPreset: agent.permissionPreset,
-    contextPolicy: agent.contextPolicy ?? member.contextPolicy,
-    compactThreshold: agent.compactThreshold ?? member.compactThreshold,
-  };
-}
-
-/** The error of the threshold, or `null`. */
-export function thresholdError(threshold: number | null): string | null {
-  if (threshold === null) {
-    return null;
-  }
-  return Number.isInteger(threshold) && threshold >= THRESHOLD_MIN && threshold <= THRESHOLD_MAX
-    ? null
-    : `Enter a threshold from ${THRESHOLD_MIN} to ${THRESHOLD_MAX} percent.`;
-}
-
-export function EditAgent(props: {
+export type EditAgentProps = {
   member: MemberView;
   /** Each member of the room: the names that the agent cannot take. */
   members: readonly MemberView[];
@@ -84,30 +29,127 @@ export function EditAgent(props: {
   listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
   defaults: AgentDefaults | undefined;
   rules: RulesApi | undefined;
+  /** The current settings of the agent (`get_member_settings`). Rejects with a `CoreError`. */
+  readSettings: (memberId: string) => Promise<AgentSettings>;
   /** Rejects with a `CoreError`. */
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
   onClose: () => void;
-}): JSX.Element {
-  const { member } = props;
+};
+
+type Read =
+  | { state: "reading" }
+  | { state: "failed"; text: string }
+  | { state: "ready"; prompt: string };
+
+/**
+ * The Edit dialog. It reads the current prompt from the core first
+ * (`get_member_settings`): the form shows, and Save is possible, only after
+ * that read. `edit_member` replaces each setting, so the prompt of the form
+ * is always the current prompt or a text that the user chose.
+ */
+export function EditAgent(props: EditAgentProps): JSX.Element {
+  const { member, readSettings } = props;
   const id = useId();
-  const [agent, setAgent] = useState<NewAgent>(() => agentOfMember(member));
-  const [showErrors, setShowErrors] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [read, setRead] = useState<Read>({ state: "reading" });
   const heading = useRef<HTMLHeadingElement>(null);
-  const promptKnown = memberPrompt(member) !== null;
+  const reading = useRef(0);
+
+  const load = useCallback(() => {
+    reading.current += 1;
+    const mine = reading.current;
+    setRead({ state: "reading" });
+    readSettings(member.id).then(
+      (settings) => {
+        if (reading.current === mine) setRead({ state: "ready", prompt: settings.prompt });
+      },
+      (reason: unknown) => {
+        if (reading.current === mine) {
+          setRead({
+            state: "failed",
+            text: firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT),
+          });
+        }
+      },
+    );
+  }, [member.id, readSettings]);
 
   useEffect(() => {
     heading.current?.focus();
   }, []);
 
+  useEffect(() => {
+    load();
+    return () => {
+      // An answer after the close changes nothing.
+      reading.current += 1;
+    };
+  }, [load]);
+
+  return (
+    <section className="members-add members-edit" aria-labelledby={`${id}-title`}>
+      <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
+        Edit <span className="members-untrusted">{member.name}</span>
+      </h2>
+      {read.state === "reading" && <p className="muted">Reading the settings of the agent…</p>}
+      {read.state === "failed" && (
+        <div>
+          <p className="field-error" role="alert">
+            The settings of the agent could not be read:{" "}
+            <span className="members-untrusted" dir="auto">
+              {read.text}
+            </span>
+          </p>
+          <div className="members-add-actions">
+            <button type="button" onClick={load}>
+              Try again
+            </button>
+            <button type="button" onClick={props.onClose}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {read.state === "ready" && <EditForm {...props} prompt={read.prompt} />}
+    </section>
+  );
+}
+
+/** The form, with the current prompt of the agent. */
+function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
+  const { member } = props;
+  const [agent, setAgent] = useState<NewAgent>(() => agentOfMember(member, props.prompt));
+  // The prompt of the preset role that the user chose, when it differs from
+  // the prompt of the form. The form never replaces the prompt by itself.
+  const [offer, setOffer] = useState<{ role: string; prompt: string } | null>(null);
+  const [showErrors, setShowErrors] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+
   const threshold = thresholdError(agent.compactThreshold);
-  // With no current prompt, a save would replace the prompt with the text of
-  // the field. Ask for the full prompt, so that an Edit of another field
-  // cannot clear it.
-  const promptMissing = !promptKnown && agent.prompt.trim().length === 0;
-  const blocked = threshold !== null || promptMissing;
+  const blocked = threshold !== null;
   const taken = props.members.filter((item) => item.id !== member.id).map((item) => item.name);
+
+  /**
+   * A change of the role keeps the prompt: the agent form fills the prompt
+   * of a preset role, but an Edit must not replace the prompt of the agent
+   * unless the user asks. "Use the preset prompt" does that.
+   */
+  function change(next: NewAgent): void {
+    if (next.role !== agent.role) {
+      const preset = rolePreset(next.role);
+      setOffer(
+        preset !== undefined && preset.prompt !== agent.prompt
+          ? { role: preset.role, prompt: preset.prompt }
+          : null,
+      );
+      setAgent({ ...next, prompt: agent.prompt });
+      return;
+    }
+    if (next.prompt !== agent.prompt) {
+      setOffer(null);
+    }
+    setAgent(next);
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -128,10 +170,7 @@ export function EditAgent(props: {
   }
 
   return (
-    <section className="members-add members-edit" aria-labelledby={`${id}-title`}>
-      <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
-        Edit <span className="members-untrusted">{member.name}</span>
-      </h2>
+    <>
       <form
         noValidate
         onSubmit={(event) => void submit(event)}
@@ -143,12 +182,6 @@ export function EditAgent(props: {
         }}
       >
         <fieldset className="members-plain" disabled={busy}>
-          {!promptKnown && (
-            <p className="hint" id={`${id}-prompt`}>
-              The app cannot show the current prompt of this agent. A save replaces the prompt, so
-              enter the full prompt.
-            </p>
-          )}
           <AgentForm
             mode="edit"
             value={agent}
@@ -156,19 +189,29 @@ export function EditAgent(props: {
             repo={props.repo}
             roomHasModerator={props.roomHasModerator}
             listModels={props.listModels}
-            onChange={setAgent}
+            onChange={change}
             takenNames={taken}
             showErrors={showErrors}
             defaults={props.defaults}
             rules={props.rules}
           />
-          {showErrors && threshold !== null && <p className="field-error">{threshold}</p>}
-          {showErrors && promptMissing && (
-            <p className="field-error">Enter the prompt of the agent.</p>
+          {offer !== null && (
+            <p className="hint members-edit-offer">
+              The prompt stays as it is.{" "}
+              <button
+                type="button"
+                onClick={() => {
+                  setAgent({ ...agent, prompt: offer.prompt });
+                  setOffer(null);
+                }}
+              >
+                Use the preset prompt of {offer.role}
+              </button>
+            </p>
           )}
-          {showErrors && blocked && (
+          {showErrors && threshold !== null && (
             <p className="field-error" role="alert">
-              Correct the fields above, then click Save again.
+              {threshold}
             </p>
           )}
           <div className="members-add-actions">
@@ -189,6 +232,6 @@ export function EditAgent(props: {
           </span>
         </p>
       )}
-    </section>
+    </>
   );
 }

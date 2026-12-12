@@ -22,6 +22,7 @@ import {
 } from "../agentForm/AgentForm";
 import { agentErrors, hasErrors } from "../agentForm/validate";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
+import { type ChangedDefaults, defaultFields, withDefaults, withPolicy } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
 export type AddAgentProps = {
@@ -43,36 +44,13 @@ export type AddAgentProps = {
 
 /**
  * A new agent with the defaults of the settings page (docs/design-m3.md,
- * section 12): the preset and the threshold. The context policy stays
- * `null` until the add (`withPolicy`), because it depends on the moderator
- * toggle. With no defaults, the values of `emptyAgent`.
+ * section 12): the preset and the threshold. With no defaults (before the
+ * read, or after a failed read), the built-in defaults: never Full auto.
+ * The context policy stays `null` until the add (`withPolicy`), because it
+ * depends on the moderator toggle.
  */
 export function newAgent(provider: string, defaults: AgentDefaults | undefined): NewAgent {
-  const agent = emptyAgent(provider);
-  if (defaults === undefined) {
-    return agent;
-  }
-  return {
-    ...agent,
-    permissionPreset: defaults.permissionPreset,
-    compactThreshold: defaults.compactThreshold,
-  };
-}
-
-/**
- * The agent with the context policy of the defaults when the form left it
- * `null`: the moderator policy for the moderator, else the worker policy
- * (section 12). With no defaults, `null` stays: the core then uses the
- * default of the role.
- */
-export function withPolicy(agent: NewAgent, defaults: AgentDefaults | undefined): NewAgent {
-  if (agent.contextPolicy !== null || defaults === undefined) {
-    return agent;
-  }
-  return {
-    ...agent,
-    contextPolicy: agent.isModerator ? defaults.moderatorPolicy : defaults.workerPolicy,
-  };
+  return { ...emptyAgent(provider), ...defaultFields(defaults) };
 }
 
 /**
@@ -120,10 +98,28 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  // The default fields that the user changed. The defaults that come after
+  // the form opened apply to the other ones.
+  const changed = useRef<ChangedDefaults>({ permissionPreset: false, compactThreshold: false });
 
   useEffect(() => {
     heading.current?.focus();
   }, []);
+
+  // The defaults came (or changed) while the form is open.
+  useEffect(() => {
+    setAgent((current) => withDefaults(current, props.defaults, changed.current));
+  }, [props.defaults]);
+
+  function change(next: NewAgent): void {
+    if (next.permissionPreset !== agent.permissionPreset) {
+      changed.current.permissionPreset = true;
+    }
+    if (next.compactThreshold !== agent.compactThreshold) {
+      changed.current.compactThreshold = true;
+    }
+    setAgent(next);
+  }
 
   const taken = takenNames(members);
   const errors = agentErrors(agent, providers, repo, taken);
@@ -176,13 +172,18 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
             roomHasModerator={room.hasModerator}
             listModels={props.listModels}
             catchUp={{ value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp }}
-            onChange={setAgent}
+            onChange={change}
             takenNames={taken}
             showErrors={showErrors}
             mode="add"
             defaults={props.defaults}
             sessions={props.sessions}
           />
+          {props.defaults === undefined && (
+            <p className="hint">
+              The defaults for new agents are not read. The form uses Edit in worktree.
+            </p>
+          )}
           {full && (
             <p className="field-error">
               A room has at most {MAX_AGENTS} agents. Remove an agent before you add one.

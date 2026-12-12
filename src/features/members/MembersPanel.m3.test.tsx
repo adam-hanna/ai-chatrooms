@@ -4,12 +4,15 @@
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { CapabilityView } from "../../bindings/CapabilityView";
 import type { MemberView } from "../../bindings/MemberView";
+import type { NewMember } from "../../bindings/NewMember";
 import { CoreError } from "../../core/errors";
 import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import { deferred, HUMAN, member, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { ROLE_PRESETS } from "../agentForm/rolePresets";
 import { KEEP_NOTE } from "./contextText";
 import { MembersPanel } from "./MembersPanel";
 import { type PanelProps, ROOM_PROPS } from "./testing";
@@ -42,6 +45,7 @@ function renderPanel(change: Partial<PanelProps> = {}) {
     onStopTurn: vi.fn(() => Promise.resolve()),
     onStartFresh: vi.fn(() => Promise.resolve()),
     onEdit: vi.fn(() => Promise.resolve()),
+    readSettings: () => new Promise<never>(() => undefined),
     onOpenTranscript: vi.fn(),
     defaults: AGENT_DEFAULTS,
     sessions: {
@@ -310,6 +314,18 @@ describe("Restart with handoff and Start fresh", () => {
     expect(screen.queryByRole("group", { name: "Restart impl with a handoff note" })).toBeNull();
   });
 
+  test("the questions of Restart and Start fresh put the focus on Cancel", () => {
+    const { update } = renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Restart impl with a handoff note" }));
+    const restart = screen.getByRole("group", { name: "Restart impl with a handoff note" });
+    expect(document.activeElement).toBe(within(restart).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(restart).getByRole("button", { name: "Cancel" }));
+    update({ members: only({ state: "error" }) });
+    fireEvent.click(screen.getByRole("button", { name: "Start impl fresh" }));
+    const fresh = screen.getByRole("group", { name: "Start impl fresh" });
+    expect(document.activeElement).toBe(within(fresh).getByRole("button", { name: "Cancel" }));
+  });
+
   test("Cancel sends nothing", () => {
     const onRestart = vi.fn(() => Promise.resolve());
     renderPanel({ onRestart });
@@ -354,6 +370,16 @@ describe("Restart with handoff and Start fresh", () => {
 });
 
 describe("Transcript and Edit", () => {
+  const SETTINGS: AgentSettings = {
+    role: "implementer",
+    prompt: "Fix bugs.",
+    model: null,
+    effort: null,
+    permissionPreset: "full_auto",
+    contextPolicy: "compact",
+    compactThreshold: 80,
+  };
+
   test("Transcript opens the drawer of the member", () => {
     const onOpenTranscript = vi.fn();
     renderPanel({ onOpenTranscript });
@@ -361,54 +387,110 @@ describe("Transcript and Edit", () => {
     expect(onOpenTranscript).toHaveBeenCalledWith("impl");
   });
 
-  test("Edit opens the agent form with the values of the member and saves the settings", async () => {
+  test("Edit reads the current prompt first; the form and Save come after the read", async () => {
+    const read = deferred<AgentSettings>();
+    const readSettings = vi.fn(() => read.promise);
     const onEdit = vi.fn(() => Promise.resolve());
-    const withPrompt = {
-      ...member("impl", { role: "implementer", compactThreshold: 80 }),
-      prompt: "Fix bugs.",
-    };
-    renderPanel({ members: [HUMAN, withPrompt], onEdit });
+    renderPanel({ members: only({ compactThreshold: 80 }), readSettings, onEdit });
     fireEvent.click(screen.getByRole("button", { name: "Edit impl" }));
     const form = screen.getByRole("region", { name: "Edit impl" });
-    const role = within(form).getByLabelText("Role") as HTMLInputElement;
-    expect(role.value).toBe("implementer");
+    expect(readSettings).toHaveBeenCalledWith("impl");
+    expect(within(form).getByText("Reading the settings of the agent…")).toBeTruthy();
+    expect(within(form).queryByRole("button", { name: "Save" })).toBeNull();
+    await settle(() => read.resolve(SETTINGS));
     expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Fix bugs.");
-    fireEvent.change(role, { target: { value: "reviewer" } });
+    const role = within(form).getByLabelText("Role") as HTMLInputElement;
+    fireEvent.change(role, { target: { value: " reviewer of code " } });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
     expect(onEdit).toHaveBeenCalledWith("impl", {
-      role: "reviewer",
-      prompt: "Fix bugs.",
-      model: null,
-      effort: null,
-      permissionPreset: "full_auto",
-      contextPolicy: "compact",
-      compactThreshold: 80,
+      ...SETTINGS,
+      role: "reviewer of code",
     });
     expect(screen.queryByRole("region", { name: "Edit impl" })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit impl" }));
   });
 
-  test("with no prompt from the core, Save needs the full prompt", async () => {
-    const onEdit = vi.fn(() => Promise.resolve());
-    renderPanel({ onEdit });
-    fireEvent.click(screen.getByRole("button", { name: "Edit impl" }));
+  test("a failed read shows its text and can be tried again; Save is not offered", async () => {
+    let calls = 0;
+    const readSettings = vi.fn(() => {
+      calls += 1;
+      return calls === 1
+        ? Promise.reject(new CoreError("not_found", "no such member"))
+        : Promise.resolve(SETTINGS);
+    });
+    renderPanel({ readSettings });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
     const form = screen.getByRole("region", { name: "Edit impl" });
-    expect(within(form).getByText(/cannot show the current prompt/)).toBeTruthy();
+    expect(within(form).getByRole("alert").textContent).toBe(
+      "The settings of the agent could not be read: no such member",
+    );
+    expect(within(form).queryByRole("button", { name: "Save" })).toBeNull();
+    await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Try again" })));
+    expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Fix bugs.");
+  });
+
+  test("a preset role keeps the prompt; Use the preset prompt replaces it on request", async () => {
+    const onEdit = vi.fn(() => Promise.resolve());
+    const readSettings = () => Promise.resolve({ ...SETTINGS, prompt: "" });
+    renderPanel({ readSettings, onEdit });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
+    const form = screen.getByRole("region", { name: "Edit impl" });
+    const preset = ROLE_PRESETS[0];
+    if (preset === undefined) throw new Error("no role preset");
+    fireEvent.change(within(form).getByLabelText("Role"), { target: { value: preset.role } });
+    const prompt = within(form).getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(prompt.value).toBe("");
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    expect(onEdit).not.toHaveBeenCalled();
-    expect(within(form).getByText("Enter the prompt of the agent.")).toBeTruthy();
-    fireEvent.change(within(form).getByLabelText("Prompt"), { target: { value: "New prompt." } });
+    expect(onEdit).toHaveBeenLastCalledWith("impl", expect.objectContaining({ prompt: "" }));
+  });
+
+  test("Use the preset prompt puts the prompt of the preset role into the form", async () => {
+    const onEdit = vi.fn(() => Promise.resolve());
+    renderPanel({ readSettings: () => Promise.resolve(SETTINGS), onEdit });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
+    const form = screen.getByRole("region", { name: "Edit impl" });
+    const preset = ROLE_PRESETS.find((item) => item.role !== SETTINGS.role);
+    if (preset === undefined) throw new Error("no role preset");
+    fireEvent.change(within(form).getByLabelText("Role"), { target: { value: preset.role } });
+    expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Fix bugs.");
+    fireEvent.click(
+      within(form).getByRole("button", { name: `Use the preset prompt of ${preset.role}` }),
+    );
+    expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe(
+      preset.prompt,
+    );
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    expect(onEdit).toHaveBeenCalledWith("impl", expect.objectContaining({ prompt: "New prompt." }));
+    expect(onEdit).toHaveBeenCalledWith(
+      "impl",
+      expect.objectContaining({ role: preset.role, prompt: preset.prompt.trim() }),
+    );
+  });
+
+  test("an agent with no stored preset shows Full auto, and a save keeps it", async () => {
+    const onEdit = vi.fn(() => Promise.resolve());
+    renderPanel({
+      members: only({ permissionPreset: null }),
+      readSettings: () => Promise.resolve(SETTINGS),
+      onEdit,
+    });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
+    const form = screen.getByRole("region", { name: "Edit impl" });
+    expect((within(form).getByLabelText("Permission preset") as HTMLSelectElement).value).toBe(
+      "full_auto",
+    );
+    await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
+    expect(onEdit).toHaveBeenCalledWith(
+      "impl",
+      expect.objectContaining({ permissionPreset: "full_auto" }),
+    );
   });
 
   test("a refusal of Edit keeps the form with the text", async () => {
-    const withPrompt = { ...member("impl"), prompt: "p" };
     renderPanel({
-      members: [HUMAN, withPrompt],
+      readSettings: () => Promise.resolve(SETTINGS),
       onEdit: () => Promise.reject(new CoreError("invalid", "the room is closed")),
     });
-    fireEvent.click(screen.getByRole("button", { name: "Edit impl" }));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
     const form = screen.getByRole("region", { name: "Edit impl" });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
     expect(screen.getByRole("region", { name: "Edit impl" })).toBeTruthy();
@@ -417,12 +499,55 @@ describe("Transcript and Edit", () => {
     );
   });
 
-  test("the Edit form closes when the member is removed", () => {
-    const { update } = renderPanel();
-    fireEvent.click(screen.getByRole("button", { name: "Edit impl" }));
+  test("no Edit without the read of the settings", () => {
+    renderPanel({ readSettings: undefined });
+    expect(screen.queryByRole("button", { name: "Edit impl" })).toBeNull();
+  });
+
+  test("the Edit form closes when the member is removed", async () => {
+    const { update } = renderPanel({ readSettings: () => Promise.resolve(SETTINGS) });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
     expect(screen.getByRole("region", { name: "Edit impl" })).toBeTruthy();
     update({ members: only({ removed: true }) });
     expect(screen.queryByRole("region", { name: "Edit impl" })).toBeNull();
+  });
+});
+
+describe("Add agent and the defaults", () => {
+  async function add(defaults: PanelProps["defaults"], later?: PanelProps["defaults"]) {
+    const onAddAgent = vi.fn((_member: NewMember) => Promise.resolve());
+    const { update } = renderPanel({ defaults, onAddAgent });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const note = form.queryByText(/defaults for new agents are not read/);
+    if (later !== undefined) {
+      await settle(() => update({ defaults: later }));
+    }
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "tester" } });
+    await settle(() => fireEvent.click(form.getByRole("button", { name: "Add agent" })));
+    return { agent: onAddAgent.mock.calls[0]?.[0].agent, note };
+  }
+
+  test("with no defaults read, a new agent gets Edit in worktree, and the form says so", async () => {
+    const { agent, note } = await add(undefined);
+    expect(note).not.toBeNull();
+    expect(agent).toMatchObject({
+      permissionPreset: "edit_worktree",
+      contextPolicy: "compact",
+      compactThreshold: 75,
+    });
+  });
+
+  test("the defaults that come after the form opened apply", async () => {
+    const later = { ...AGENT_DEFAULTS, permissionPreset: "ask" as const, compactThreshold: 60 };
+    const { agent } = await add(undefined, later);
+    expect(agent).toMatchObject({ permissionPreset: "ask", compactThreshold: 60 });
+  });
+
+  test("the defaults of the settings page apply, with the worker policy", async () => {
+    const { agent, note } = await add({ ...AGENT_DEFAULTS, workerPolicy: "manual" });
+    expect(note).toBeNull();
+    expect(agent).toMatchObject({ permissionPreset: "edit_worktree", contextPolicy: "manual" });
   });
 });
 

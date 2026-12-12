@@ -23,6 +23,7 @@ import {
   describeSession,
   editMember,
   getAgentDefaults,
+  getMemberSettings,
   getRoom,
   getTemplate,
   inspectRepo,
@@ -184,6 +185,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await stopTurn("m1");
   await startFresh("m1");
   await editMember("m1", settings);
+  await getMemberSettings("m1");
   await listSessions("r1", "p");
   await describeSession("p", "s1");
   await readTranscript("m1", "t1", 20);
@@ -225,6 +227,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "stop_turn", args: { memberId: "m1" } },
     { cmd: "start_fresh", args: { memberId: "m1" } },
     { cmd: "edit_member", args: { memberId: "m1", settings } },
+    { cmd: "get_member_settings", args: { memberId: "m1" } },
     { cmd: "list_sessions", args: { roomId: "r1", provider: "p" } },
     { cmd: "describe_session", args: { provider: "p", sessionId: "s1" } },
     { cmd: "read_transcript", args: { memberId: "m1", beforeTurnId: "t1", limit: 20 } },

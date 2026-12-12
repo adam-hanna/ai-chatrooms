@@ -58,6 +58,7 @@ export const COMMANDS = {
   describeSession: "describe_session",
   editMember: "edit_member",
   getAgentDefaults: "get_agent_defaults",
+  getMemberSettings: "get_member_settings",
   getRoom: "get_room",
   getTemplate: "get_template",
   inspectRepo: "inspect_repo",
@@ -314,6 +315,11 @@ export async function startFresh(memberId: MemberId): Promise<void> {
 /** Replaces the settings of an agent. */
 export function editMember(memberId: MemberId, settings: AgentSettings): Promise<MemberView> {
   return call<MemberView>(COMMANDS.editMember, { memberId, settings });
+}
+
+/** Returns the current settings of an agent, with its prompt (the Edit dialog). */
+export function getMemberSettings(memberId: MemberId): Promise<AgentSettings> {
+  return call<AgentSettings>(COMMANDS.getMemberSettings, { memberId });
 }
 
 /** Returns the sessions of a provider in the repository folder of a room. */

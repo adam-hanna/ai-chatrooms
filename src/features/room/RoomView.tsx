@@ -82,6 +82,8 @@ export type MembersM3Props = {
   onStopTurn: (memberId: string) => Promise<void>;
   onStartFresh: (memberId: string) => Promise<void>;
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
+  readSettings: (memberId: string) => Promise<AgentSettings>;
   onOpenTranscript: (memberId: string) => void;
   /** The defaults for new agents, or `undefined` before the first read (as `AgentForm` takes them). */
   defaults: AgentDefaults | undefined;
@@ -123,6 +125,7 @@ export type RoomCalls = {
   stopTurn: (memberId: string) => Promise<void>;
   startFresh: (memberId: string) => Promise<void>;
   editMember: (memberId: string, settings: AgentSettings) => Promise<void>;
+  memberSettings: (memberId: string) => Promise<AgentSettings>;
   listSessions: (provider: string) => Promise<SessionOption[]>;
   describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
   listRules: (memberId: string) => Promise<ApprovalRuleView[]>;
@@ -271,6 +274,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     onStopTurn: calls.stopTurn,
     onStartFresh: calls.startFresh,
     onEdit: calls.editMember,
+    readSettings: calls.memberSettings,
     onOpenTranscript: calls.openTranscript,
     defaults: props.agentDefaults ?? undefined,
     sessions,
@@ -285,6 +289,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // The drawer shows a member of this room only.
   const transcript = props.transcript ?? null;
   const drawerMember = transcript === null ? null : (room.members[transcript.memberId] ?? null);
+  const drawerOpen = transcript !== null && drawerMember !== null;
   const drawerActivity = drawerMember === null ? null : (room.activity[drawerMember.id] ?? null);
   const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
   // A closed room has no settings: `update_room` needs `running` or `paused`.
@@ -366,7 +371,9 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           />
         </div>
       </section>
-      <aside className="room-members" aria-label="Members">
+      {/* The drawer lies over the members panel: its covered controls leave
+          the tab order while the drawer is open. */}
+      <aside className="room-members" aria-label="Members" inert={drawerOpen}>
         {props.providersError !== null && (
           <div className="notice notice-error" role="alert">
             <span>The providers could not be read: {errorText(props.providersError)}</span>{" "}

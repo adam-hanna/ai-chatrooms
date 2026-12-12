@@ -943,7 +943,11 @@ fn valid_args(command: &str) -> Value {
             "role": "r", "prompt": "", "model": null, "effort": null,
             "permissionPreset": "full_auto", "contextPolicy": "compact", "compactThreshold": 75 } }),
         "get_agent_defaults" | "list_approvals" => json!({}),
-        "list_approval_rules" | "restart_member" | "start_fresh" | "stop_turn" => {
+        "get_member_settings"
+        | "list_approval_rules"
+        | "restart_member"
+        | "start_fresh"
+        | "stop_turn" => {
             json!({ "memberId": REVIEWER })
         }
         "list_sessions" => json!({ "roomId": ROOM, "provider": FAKE }),

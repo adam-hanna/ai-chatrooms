@@ -87,7 +87,9 @@ export function canDeleteWorktree(
 
 /**
  * An inline question with a confirm button and Cancel. It takes the focus
- * when it shows.
+ * when it shows: on the confirm button, or on Cancel with `focusCancel`.
+ * Use `focusCancel` for an action that loses work, so that a held or a
+ * second Enter on the button that opened the question cannot confirm it.
  */
 export function Confirm(props: {
   label: string;
@@ -96,11 +98,14 @@ export function Confirm(props: {
   busy: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  focusCancel?: boolean;
 }): JSX.Element {
   const button = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const focusCancel = props.focusCancel === true;
   useEffect(() => {
-    button.current?.focus();
-  }, []);
+    (focusCancel ? cancel : button).current?.focus();
+  }, [focusCancel]);
   return (
     <fieldset className="member-confirm" aria-label={props.label}>
       <p className="member-confirm-question">{props.question}</p>
@@ -115,7 +120,7 @@ export function Confirm(props: {
       >
         {props.busy ? "Working…" : props.confirmLabel}
       </button>{" "}
-      <button type="button" disabled={props.busy} onClick={props.onCancel}>
+      <button type="button" ref={cancel} disabled={props.busy} onClick={props.onCancel}>
         Cancel
       </button>
     </fieldset>

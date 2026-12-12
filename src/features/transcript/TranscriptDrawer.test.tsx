@@ -7,7 +7,7 @@ import { CoreError } from "../../core/errors";
 import { deferred, member, turn, turns } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { TranscriptDrawer, type TranscriptDrawerProps } from "./TranscriptDrawer";
-import { INPUT_LIMIT, ROW_STEP, TEXT_LIMIT } from "./transcriptView";
+import { INPUT_LIMIT, MAX_SHOWN_TURNS, ROW_STEP, TEXT_LIMIT } from "./transcriptView";
 
 failOnConsoleErrors();
 
@@ -114,6 +114,60 @@ describe("Load older turns", () => {
     const { update } = renderDrawer({ turns: turns(3, 4) });
     update({ turns: [...turns(1, 2), ...turns(3, 4)] });
     expect(screen.getAllByRole("region")).toHaveLength(4);
+  });
+});
+
+describe("a switch of the member", () => {
+  test("a late reply of Load older for the earlier member changes nothing", async () => {
+    const read = deferred<void>();
+    const { update } = renderDrawer({ onLoadOlder: () => read.promise });
+    fireEvent.click(screen.getByRole("button", { name: "Load older turns" }));
+    expect(screen.getByRole("button", { name: "Loading…" })).toBeTruthy();
+    update({ member: member("lead"), turns: turns(5, 6) });
+    expect(screen.getByRole("button", { name: "Load older turns" })).toBeTruthy();
+    await settle(() => read.reject(new CoreError("internal", "read of impl failed")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Load older turns" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Transcript of lead");
+  });
+
+  test("an error of the earlier member goes away", async () => {
+    const { update } = renderDrawer({
+      onLoadOlder: () => Promise.reject(new CoreError("internal", "failed")),
+    });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Load older turns" })));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    update({ member: member("lead") });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("the focus", () => {
+  test("goes back to the button that opened the drawer at the close", () => {
+    const opener = document.createElement("button");
+    opener.textContent = "Transcript";
+    document.body.append(opener);
+    opener.focus();
+    const { unmount } = renderDrawer();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 2 }));
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+});
+
+describe("the count of turns in the DOM", () => {
+  test("at most MAX_SHOWN_TURNS: the newest, then the oldest after Load older", async () => {
+    const many = turns(1, MAX_SHOWN_TURNS + 20);
+    const { update } = renderDrawer({ turns: many });
+    expect(screen.getAllByRole("region")).toHaveLength(MAX_SHOWN_TURNS);
+    expect(screen.getByText(/20 older turns are loaded and not shown/)).toBeTruthy();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Load older turns" })));
+    update({ turns: [...turns(1000, 1009), ...many] });
+    expect(screen.getAllByRole("region")).toHaveLength(MAX_SHOWN_TURNS);
+    expect(screen.getByText(/30 newer turns are not shown/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show the newest turns" }));
+    expect(screen.getByText(/30 older turns are loaded and not shown/)).toBeTruthy();
   });
 });
 
@@ -228,6 +282,29 @@ describe("hostile and long text", () => {
     expect(document.querySelector("img, script, b, i")).toBeNull();
     expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Transcript of <b>impl</b>");
     expect(screen.getAllByText(html, { exact: false }).length).toBeGreaterThan(0);
+  });
+
+  test("a hidden character in a tool name shows as a code point", () => {
+    renderDrawer({
+      member: member("impl", { state: "running" }),
+      activity: { turnId: "t", text: "", tool: "Ba\u200Bsh" },
+      turns: [
+        turn("t1", {
+          events: [
+            event(0, "tool_call", { id: "c", name: "Re\u202Ead", input: {} }),
+            event(1, "permission", {
+              approval: null,
+              tool: "W\u200Brite",
+              decision: "open",
+              by: "app",
+            }),
+          ],
+        }),
+      ],
+    });
+    expect(screen.getByText("Re[U+202E]ad")).toBeTruthy();
+    expect(screen.getByText("W[U+200B]rite")).toBeTruthy();
+    expect(screen.getByText("Ba[U+200B]sh")).toBeTruthy();
   });
 
   test("hidden characters show as code points", () => {

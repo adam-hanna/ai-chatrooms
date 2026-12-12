@@ -1,7 +1,15 @@
 // The transcript drawer of one agent (PRD 11.5; docs/design-m3.md, sections
 // 13.3 to 13.5).
 
-import { type JSX, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type JSX,
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { errorText } from "../../core/coreText";
@@ -15,10 +23,12 @@ import {
   clipEnd,
   INPUT_LIMIT,
   LIVE_LIMIT,
+  MAX_SHOWN_TURNS,
   ROW_STEP,
   type Row,
   rowsOf,
   type ToolResult,
+  toolName,
   triggerLabel,
   turnStateLabel,
   usageText,
@@ -68,14 +78,45 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const running = useRef(false);
+  // The member of the drawer now: a reply of a read for another member
+  // changes nothing (the user switched the drawer during the read).
+  const owner = useRef(member.id);
+  // Which end of the cached turns shows when the cache holds more than
+  // `MAX_SHOWN_TURNS`: the newest turns, or the oldest after Load older.
+  const [anchor, setAnchor] = useState<"end" | "start">("end");
+  // The element that had the focus before the drawer took it (the
+  // Transcript button of the card). The focus goes back to it at the close.
+  const opener = useRef<HTMLElement | null>(null);
 
-  // The drawer takes the focus when it opens, and for each new member.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new member moves the focus again.
-  useEffect(() => {
+  // The drawer takes the focus when it opens, and for each new member. The
+  // state of a read of the earlier member ends.
+  useLayoutEffect(() => {
+    owner.current = member.id;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !active.closest(".transcript-drawer")) {
+      opener.current = active;
+    }
     heading.current?.focus();
     shownOnce.current = false;
+    running.current = false;
+    setLoading(false);
     setFailure(null);
+    setAnchor("end");
   }, [member.id]);
+
+  // At the close, the focus goes back to the opener when the focus was in
+  // the drawer: after the drawer is gone, the focus is on the body. A passive
+  // effect cleans up after the commit, when `RoomView` has made the members
+  // panel active again.
+  useEffect(
+    () => () => {
+      const active = document.activeElement;
+      if ((active === null || active === document.body) && opener.current?.isConnected === true) {
+        opener.current.focus();
+      }
+    },
+    [],
+  );
 
   // The first page: bring the newest turn into view.
   useEffect(() => {
@@ -93,18 +134,28 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
     if (running.current) {
       return;
     }
+    const forMember = member.id;
+    const mine = () => owner.current === forMember;
     running.current = true;
     setLoading(true);
     setFailure(null);
     try {
       await props.onLoadOlder();
+      if (mine()) setAnchor("start");
     } catch (reason: unknown) {
-      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
+      if (mine()) setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
-      running.current = false;
-      setLoading(false);
+      if (mine()) {
+        running.current = false;
+        setLoading(false);
+      }
     }
   }
+
+  // At most `MAX_SHOWN_TURNS` turns in the DOM.
+  const hidden = Math.max(0, turns.length - MAX_SHOWN_TURNS);
+  const shown =
+    hidden === 0 ? turns : anchor === "end" ? turns.slice(hidden) : turns.slice(0, MAX_SHOWN_TURNS);
 
   const live =
     activity !== null && (member.state === "running" || member.state === "needs_approval")
@@ -160,13 +211,29 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
       ) : (
         <>
           {fromStart && <p className="muted transcript-start">The first turn of the agent.</p>}
+          {hidden > 0 && anchor === "end" && (
+            <p className="muted transcript-hidden">
+              {hidden} older turns are loaded and not shown.{" "}
+              <button type="button" onClick={() => setAnchor("start")}>
+                Show the oldest turns
+              </button>
+            </p>
+          )}
           <ol className="transcript-turns" ref={list}>
-            {turns.map((turn) => (
+            {shown.map((turn) => (
               <li key={turn.id}>
                 <TurnItem turn={turn} now={now} />
               </li>
             ))}
           </ol>
+          {hidden > 0 && anchor === "start" && (
+            <p className="muted transcript-hidden">
+              {hidden} newer turns are not shown.{" "}
+              <button type="button" onClick={() => setAnchor("end")}>
+                Show the newest turns
+              </button>
+            </p>
+          )}
         </>
       )}
       {live !== null && <LivePart activity={live} />}
@@ -373,7 +440,7 @@ function LivePart(props: { activity: MemberActivity }): JSX.Element {
         {tool.length > 0 && (
           <>
             {" "}
-            Tool <bdi className="transcript-untrusted">{firstChars(tool, 120)}</bdi>
+            Tool <bdi className="transcript-untrusted">{toolName(tool)}</bdi>
           </>
         )}
       </p>

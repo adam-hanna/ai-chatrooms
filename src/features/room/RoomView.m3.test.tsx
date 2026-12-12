@@ -90,6 +90,22 @@ describe("MembersPanel", () => {
     expect(panel?.defaults).toEqual(AGENT_DEFAULTS);
   });
 
+  test("gets the read of the current settings for the Edit dialog", async () => {
+    const settings = {
+      role: "r",
+      prompt: "p",
+      model: null,
+      effort: null,
+      permissionPreset: "ask" as const,
+      contextPolicy: "compact" as const,
+      compactThreshold: 75,
+    };
+    const calls = fakeRoomCalls({ memberSettings: vi.fn(() => Promise.resolve(settings)) });
+    renderRoom({ calls });
+    await expect(seen.members?.readSettings("impl")).resolves.toEqual(settings);
+    expect(calls.memberSettings).toHaveBeenCalledWith("impl");
+  });
+
   test("with no defaults yet, the panel gets undefined", () => {
     renderRoom();
     expect(seen.members?.defaults).toBeUndefined();
@@ -113,6 +129,20 @@ describe("the transcript drawer", () => {
     void seen.transcript?.onLoadOlder();
     expect(calls.closeTranscript).toHaveBeenCalledTimes(1);
     expect(calls.loadOlderTurns).toHaveBeenCalledTimes(1);
+  });
+
+  test("the covered members panel leaves the tab order while the drawer is open", () => {
+    renderRoom({ transcript: { memberId: "impl", turns: [], fromStart: true } });
+    expect(
+      screen.getByRole("complementary", { name: "Members", hidden: true }).hasAttribute("inert"),
+    ).toBe(true);
+  });
+
+  test("the members panel is active with no drawer", () => {
+    renderRoom();
+    expect(screen.getByRole("complementary", { name: "Members" }).hasAttribute("inert")).toBe(
+      false,
+    );
   });
 
   test("a member that the room does not hold shows no drawer", () => {

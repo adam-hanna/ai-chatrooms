@@ -276,6 +276,7 @@ export function ContextActionsPart(
             </>
           }
           confirmLabel="Restart"
+          focusCancel
           busy={busy === "Restart"}
           onConfirm={() =>
             void run("Restart", () => onRestart(member.id)).then((ok) => {
@@ -296,6 +297,7 @@ export function ContextActionsPart(
             </>
           }
           confirmLabel="Start fresh"
+          focusCancel
           busy={busy === "Start fresh"}
           onConfirm={() =>
             void run("Start fresh", () => onStartFresh(member.id)).then((ok) => {

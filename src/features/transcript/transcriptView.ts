@@ -13,6 +13,7 @@ import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import type { TurnState } from "../../bindings/TurnState";
 import type { TurnTrigger } from "../../bindings/TurnTrigger";
+import { visibleText } from "../approvals/inputView";
 import { tokensText } from "../members/contextText";
 
 /** The most characters of the turn input that the drawer shows. */
@@ -27,6 +28,8 @@ export const RESULT_LIMIT = 10_000;
 export const SHORT_LIMIT = 1_000;
 /** The most characters of the live text of the running turn. The newest stay. */
 export const LIVE_LIMIT = 2_000;
+/** The most turns in the DOM. The cache can hold more after many Load older. */
+export const MAX_SHOWN_TURNS = 150;
 /** The rows of a turn that show at first, and the rows that "Show more rows" adds. */
 export const ROW_STEP = 100;
 
@@ -122,10 +125,17 @@ function jsonText(value: unknown): string {
   }
 }
 
-/** The name of a tool as the drawer shows it. */
+/** The most characters of a tool name or a label. */
+export const NAME_LIMIT = 120;
+
+/**
+ * A tool name or a label as the drawer shows it: cut to `NAME_LIMIT`, and
+ * each hidden character as `[U+XXXX]` (`visibleText` of the tray), so that
+ * a name cannot hide a part of itself.
+ */
 export function toolName(name: string): string {
-  const cut = clip(name, SHORT_LIMIT);
-  return cut.cut > 0 ? `${cut.text}…` : cut.text;
+  const cut = clip(name, NAME_LIMIT);
+  return visibleText(cut.cut > 0 ? `${cut.text}…` : cut.text);
 }
 
 const BY_TEXT: Record<PermissionBy, string> = {
@@ -165,7 +175,12 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
     const payload = parse(event.payload);
     const idx = event.idx;
     if (payload === null) {
-      rows.push({ kind: "other", idx, label: event.kind, text: clip(event.payload, SHORT_LIMIT) });
+      rows.push({
+        kind: "other",
+        idx,
+        label: toolName(String(event.kind)),
+        text: clip(event.payload, SHORT_LIMIT),
+      });
       continue;
     }
     switch (event.kind) {
@@ -233,7 +248,7 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
         rows.push({
           kind: "other",
           idx,
-          label: clip(String(event.kind), 40).text,
+          label: toolName(String(event.kind)),
           text: clip(event.payload, SHORT_LIMIT),
         });
     }
