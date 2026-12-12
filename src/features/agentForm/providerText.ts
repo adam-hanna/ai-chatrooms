@@ -1,8 +1,10 @@
 // The texts that tell the user the status of a provider (PRD 5 (e), PRD 11.6).
 // They decide on the fields of `ProviderStatus`, never on its `id`.
 
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { shortenHome } from "../../core/coreText";
+import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 
 /** A short status for the option of a select. */
 export function providerShortStatus(status: ProviderStatus): string {
@@ -83,3 +85,32 @@ export function providerReasons(status: ProviderStatus): string[] | null {
   }
   return reasons;
 }
+
+// The texts of the permission presets (PRD 6.4; docs/design-m3.md, sections
+// 5.2, 5.3, 7.1 and decisions 4, 10 and 11).
+//
+// `ProviderStatus` has no field that says what a preset does on a provider,
+// and the UI never compares a provider ID with a literal. So each text names
+// the CLI that it is about, and the form shows the texts of each CLI. A
+// follow-up can give these texts from the driver of each provider.
+
+/** What each preset asks for, one line for each CLI. */
+export const PRESET_HELP: Record<PermissionPreset, readonly string[]> = {
+  ask: [
+    "Claude Code asks before each edit and each command.",
+    "Codex asks before each edit. A command that only reads runs with no request. A command that writes is blocked by the sandbox, with no request, unless the agent asks to run it with no sandbox.",
+  ],
+  edit_worktree: [
+    "Edits in the working folder run with no request. Each git commit asks.",
+    "Claude Code asks before other commands. Codex runs other commands in its sandbox, which can write only in the working folder.",
+  ],
+  full_auto: [FULL_AUTO_WARNING],
+};
+
+/** Decision 10: the allow rules of the Claude settings files apply. */
+export const CLAUDE_SETTINGS_HELP =
+  "Allow rules in your Claude settings, and in .claude/settings.json of the repository, also apply.";
+
+/** Decision 11: the trust of a Codex folder for an adopted session. */
+export const CODEX_TRUST_HELP =
+  "For a Codex session, the app marks the folder of the session as trusted in the thread of the agent. The project settings of that folder (.codex/config.toml, hooks, rules) then load, also when you did not trust the folder.";

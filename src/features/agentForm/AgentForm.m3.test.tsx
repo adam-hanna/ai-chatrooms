@@ -1,0 +1,622 @@
+// The M3 parts of the agent form (docs/design-m3.md, sections 9, 10.1, 12,
+// 13.4 and 13.5): the preset, the context policy and threshold, the
+// defaults, edit mode with the rules, and the Existing session tab.
+
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
+import type { NewAgent } from "../../bindings/NewAgent";
+import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { SessionOption } from "../../bindings/SessionOption";
+import { CoreError } from "../../core/errors";
+import { deferred, member, provider } from "../../state/testing";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
+import { emptyAgent } from "../wizard/draft";
+import {
+  type AdoptDraft,
+  AgentForm,
+  type AgentFormProps,
+  adoptError,
+  adoptOf,
+  NO_ADOPT,
+  type RulesApi,
+  type SessionsApi,
+} from "./AgentForm";
+import {
+  agentOfMember,
+  BUILT_IN_DEFAULTS,
+  COMPACT_THRESHOLD_MAX,
+  COMPACT_THRESHOLD_MIN,
+  POLICY_TEXT,
+  settingsOf,
+  thresholdError,
+  withModerator,
+} from "./context";
+import { CLAUDE_SETTINGS_HELP, CODEX_TRUST_HELP, PRESET_HELP } from "./providerText";
+import { agentErrors, editErrors } from "./validate";
+
+failOnConsoleErrors();
+
+afterEach(() => {
+  cleanup();
+});
+
+const ROOM_PATH = "/repo";
+const LISTS = provider("a", {
+  displayName: "Alpha CLI",
+  capabilities: { ...provider("a").capabilities, listSessions: true },
+});
+const NO_LIST = provider("b", { displayName: "Beta CLI" });
+
+const GIT: RepoInfo = {
+  path: ROOM_PATH,
+  isGit: true,
+  toplevel: ROOM_PATH,
+  branch: "main",
+  branches: ["main"],
+  dirty: false,
+  error: null,
+};
+
+const SESSION: SessionOption = {
+  id: "s-1",
+  firstPrompt: "<b>Fix the parser</b>",
+  cwd: ROOM_PATH,
+  lastActive: 1_700_000_000_000,
+};
+const OTHER: SessionOption = { id: "s-2", firstPrompt: "Other", cwd: "/elsewhere", lastActive: 1 };
+
+const RULE: ApprovalRuleView = {
+  id: "r-1",
+  memberId: "m-1",
+  tool: "Bash",
+  input: '{"command":"cargo test"}',
+  createdAt: 1,
+};
+
+type Options = {
+  value?: NewAgent;
+  mode?: AgentFormProps["mode"];
+  defaults?: AgentDefaults;
+  providers?: ProviderStatus[];
+  roomHasModerator?: boolean;
+  showErrors?: boolean;
+  sessions?: Partial<SessionsApi>;
+  adopt?: boolean;
+  rules?: Partial<RulesApi>;
+  memberId?: string;
+  listModels?: AgentFormProps["listModels"];
+};
+
+type HarnessProps = {
+  options: Options;
+  sessions: SessionsApi;
+  rules: RulesApi;
+  onChange: (value: NewAgent) => void;
+  onAdopt: (value: AdoptDraft) => void;
+};
+
+/** The controlled form with its own state, like Add agent and the Edit dialog have. */
+function Harness(props: HarnessProps) {
+  const { options, sessions, rules, onChange, onAdopt } = props;
+  const [value, setValue] = useState(options.value ?? { ...emptyAgent("a"), name: "impl" });
+  const [adopt, setAdopt] = useState<AdoptDraft>(NO_ADOPT);
+  return (
+    <AgentForm
+      value={value}
+      providers={options.providers ?? [LISTS, NO_LIST]}
+      repo={GIT}
+      roomHasModerator={options.roomHasModerator ?? false}
+      listModels={options.listModels ?? (() => Promise.resolve([]))}
+      mode={options.mode}
+      defaults={options.defaults}
+      showErrors={options.showErrors}
+      catchUp={
+        options.mode === "add"
+          ? { value: { kind: "none", count: 0 }, moderatorPresent: false, onChange: () => {} }
+          : undefined
+      }
+      sessions={options.adopt === true ? sessions : undefined}
+      adopt={
+        options.adopt === true
+          ? {
+              roomId: "room-1",
+              roomPath: ROOM_PATH,
+              value: adopt,
+              onChange: (next) => {
+                onAdopt(next);
+                setAdopt(next);
+              },
+            }
+          : undefined
+      }
+      rules={options.mode === "edit" ? rules : undefined}
+      memberId={options.memberId}
+      onChange={(next) => {
+        onChange(next);
+        setValue(next);
+      }}
+    />
+  );
+}
+
+function renderForm(options: Options = {}) {
+  const onChange = vi.fn<(value: NewAgent) => void>();
+  const onAdopt = vi.fn<(value: AdoptDraft) => void>();
+  const sessions = {
+    listSessions: vi.fn(options.sessions?.listSessions ?? (() => Promise.resolve([SESSION]))),
+    describeSession: vi.fn(options.sessions?.describeSession ?? (() => Promise.resolve(OTHER))),
+  };
+  const rules = {
+    listRules: vi.fn(options.rules?.listRules ?? (() => Promise.resolve([RULE]))),
+    revokeRule: vi.fn(options.rules?.revokeRule ?? (() => Promise.resolve())),
+  };
+
+  const view = render(
+    <Harness
+      options={options}
+      sessions={sessions}
+      rules={rules}
+      onChange={onChange}
+      onAdopt={onAdopt}
+    />,
+  );
+  return { ...view, onChange, onAdopt, sessions, rules };
+}
+
+function lastOf<T>(fn: { mock: { calls: T[][] } }): T {
+  const call = fn.mock.calls.at(-1);
+  if (call === undefined) throw new Error("not called");
+  return call[0] as T;
+}
+
+function control<T extends HTMLElement>(label: string | RegExp): T {
+  return screen.getByLabelText(label) as T;
+}
+
+describe("the permission preset", () => {
+  test("the select has the three presets, and a new agent has the default", async () => {
+    renderForm();
+    await settle();
+    const preset = control<HTMLSelectElement>("Permission preset");
+    expect([...preset.options].map((option) => option.textContent)).toEqual([
+      "Ask",
+      "Edit in worktree",
+      "Full auto",
+    ]);
+    expect(preset.value).toBe(BUILT_IN_DEFAULTS.permissionPreset);
+    expect(screen.queryByText("Full auto: this agent runs commands without asking")).toBeNull();
+  });
+
+  test("each preset shows what it asks for, and the allow rules of the Claude settings", async () => {
+    renderForm();
+    await settle();
+    for (const line of PRESET_HELP.edit_worktree) expect(screen.getByText(line)).toBeTruthy();
+    // Decision 4 (d): with Edit in worktree each commit asks.
+    expect(screen.getByText(/Each git commit asks/)).toBeTruthy();
+    expect(screen.getByText(CLAUDE_SETTINGS_HELP)).toBeTruthy();
+    fireEvent.change(control("Permission preset"), { target: { value: "ask" } });
+    await settle();
+    // Decision 4: Ask on Codex changes its meaning.
+    expect(screen.getByText(/Codex asks before each edit/)).toBeTruthy();
+    expect(screen.getByText(CLAUDE_SETTINGS_HELP)).toBeTruthy();
+  });
+
+  test("Full auto shows the badge and its warning", async () => {
+    const { onChange } = renderForm();
+    await settle();
+    fireEvent.change(control("Permission preset"), { target: { value: "full_auto" } });
+    await settle();
+    expect(lastOf(onChange).permissionPreset).toBe("full_auto");
+    expect(screen.getByText("Full auto: this agent runs commands without asking")).toBeTruthy();
+    expect(screen.getByText(FULL_AUTO_WARNING)).toBeTruthy();
+  });
+});
+
+describe("the context policy and the threshold", () => {
+  test("a new agent has the policy and the threshold of the defaults", async () => {
+    renderForm({
+      value: { ...emptyAgent("a", { ...BUILT_IN_DEFAULTS, workerPolicy: "manual" }), name: "x" },
+    });
+    await settle();
+    expect(control<HTMLSelectElement>("When the context is full").value).toBe("manual");
+    expect(screen.getByText(POLICY_TEXT.manual.hint)).toBeTruthy();
+    expect(control<HTMLInputElement>("Threshold (percent)").value).toBe(
+      String(BUILT_IN_DEFAULTS.compactThreshold),
+    );
+  });
+
+  test("a threshold out of the range shows an error after the blur", async () => {
+    const { onChange } = renderForm();
+    await settle();
+    const field = control<HTMLInputElement>("Threshold (percent)");
+    fireEvent.change(field, { target: { value: String(COMPACT_THRESHOLD_MAX + 1) } });
+    expect(screen.queryByText(/Enter a whole number from/)).toBeNull();
+    fireEvent.blur(field);
+    await settle();
+    expect(
+      screen.getByText(
+        `Enter a whole number from ${COMPACT_THRESHOLD_MIN} to ${COMPACT_THRESHOLD_MAX}.`,
+      ),
+    ).toBeTruthy();
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    fireEvent.change(field, { target: { value: "" } });
+    expect(Number.isNaN(lastOf(onChange).compactThreshold)).toBe(true);
+    fireEvent.change(field, { target: { value: "80" } });
+    expect(lastOf(onChange).compactThreshold).toBe(80);
+  });
+
+  test("thresholdError and agentErrors check the range", () => {
+    expect(thresholdError(COMPACT_THRESHOLD_MIN)).toBeNull();
+    expect(thresholdError(COMPACT_THRESHOLD_MAX)).toBeNull();
+    expect(thresholdError(COMPACT_THRESHOLD_MIN - 1)).not.toBeNull();
+    expect(thresholdError(70.5)).not.toBeNull();
+    expect(thresholdError(Number.NaN)).not.toBeNull();
+    const agent = { ...emptyAgent("a"), name: "x", compactThreshold: 99 };
+    expect(agentErrors(agent, [LISTS], GIT).threshold).toBeDefined();
+    expect(agentErrors({ ...agent, compactThreshold: null }, [LISTS], GIT)).toEqual({});
+  });
+
+  test("the moderator toggle gives the moderator policy, and keeps a policy that the user chose", async () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      workerPolicy: "compact",
+      moderatorPolicy: "restart",
+    };
+    const { onChange } = renderForm({ defaults });
+    await settle();
+    fireEvent.click(control("Moderator"));
+    expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: "restart" });
+    fireEvent.click(control("Moderator"));
+    expect(lastOf(onChange)).toMatchObject({ isModerator: false, contextPolicy: "compact" });
+    fireEvent.change(control("When the context is full"), { target: { value: "manual" } });
+    fireEvent.click(control("Moderator"));
+    expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: "manual" });
+  });
+
+  test("withModerator fills a policy that is not set", () => {
+    const agent = { ...emptyAgent("a"), contextPolicy: null };
+    expect(withModerator(agent, true, BUILT_IN_DEFAULTS).contextPolicy).toBe(
+      BUILT_IN_DEFAULTS.moderatorPolicy,
+    );
+  });
+});
+
+describe("the defaults of a new agent", () => {
+  test("emptyAgent takes each default, and the worktree only with git", () => {
+    const defaults: AgentDefaults = {
+      permissionPreset: "ask",
+      workerPolicy: "restart",
+      moderatorPolicy: "manual",
+      compactThreshold: 60,
+      worktree: true,
+    };
+    expect(emptyAgent("a", defaults, true)).toMatchObject({
+      permissionPreset: "ask",
+      contextPolicy: "restart",
+      compactThreshold: 60,
+      worktree: true,
+    });
+    expect(emptyAgent("a", defaults, false).worktree).toBe(false);
+    expect(emptyAgent("a", { ...defaults, worktree: false }, true).worktree).toBe(false);
+  });
+});
+
+describe("edit mode", () => {
+  const edited = agentOfMember(
+    member("m-1", { name: "impl", provider: "a", permissionPreset: "full_auto" }),
+    "Write code.",
+  );
+
+  test("the name, the provider, the moderator and the worktree are read-only", async () => {
+    renderForm({ mode: "edit", value: edited, memberId: "m-1" });
+    await settle();
+    expect(control<HTMLInputElement>("Name").readOnly).toBe(true);
+    expect(control<HTMLSelectElement>("Provider").disabled).toBe(true);
+    expect(control<HTMLInputElement>("Moderator").disabled).toBe(true);
+    expect(control<HTMLInputElement>("Own git worktree").disabled).toBe(true);
+    expect(control<HTMLTextAreaElement>("Prompt").value).toBe("Write code.");
+    expect(screen.getAllByText("Applies at the next turn.").length).toBeGreaterThanOrEqual(5);
+    expect(screen.getAllByText("Applies at once.").length).toBe(2);
+    expect(screen.queryByText("Catch-up")).toBeNull();
+  });
+
+  test("a change from Full auto says that the process can restart", async () => {
+    renderForm({ mode: "edit", value: edited, memberId: "m-1" });
+    await settle();
+    expect(screen.queryByText(/can restart the process/)).toBeNull();
+    fireEvent.change(control("Permission preset"), { target: { value: "edit_worktree" } });
+    expect(screen.getByText(/can restart the process of the agent/)).toBeTruthy();
+    fireEvent.change(control("Permission preset"), { target: { value: "full_auto" } });
+    expect(screen.queryByText(/can restart the process/)).toBeNull();
+  });
+
+  test("an unusable provider is no error in edit mode", () => {
+    const logout = provider("a", { usable: false, credential: "login_needed" });
+    expect(agentErrors(edited, [logout], null).provider).toBeDefined();
+    expect(editErrors(edited)).toEqual({});
+  });
+
+  test("the rules list shows each rule as text, and Remove revokes it and reads again", async () => {
+    let list = [RULE];
+    const { rules } = renderForm({
+      mode: "edit",
+      value: edited,
+      memberId: "m-1",
+      rules: {
+        listRules: () => Promise.resolve(list),
+        revokeRule: () => {
+          list = [];
+          return Promise.resolve();
+        },
+      },
+    });
+    await settle();
+    expect(rules.listRules).toHaveBeenCalledWith("m-1");
+    const section = screen.getByRole("region", { name: "Always allow rules" });
+    expect(within(section).getByText(RULE.input)).toBeTruthy();
+    await settle(() =>
+      fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" })),
+    );
+    expect(rules.revokeRule).toHaveBeenCalledWith("r-1");
+    expect(rules.listRules).toHaveBeenCalledTimes(2);
+    expect(within(section).getByText("This agent has no Always allow rule.")).toBeTruthy();
+  });
+
+  test("a failed read and a failed Remove show the error of the core", async () => {
+    let fail = true;
+    renderForm({
+      mode: "edit",
+      value: edited,
+      memberId: "m-1",
+      rules: {
+        listRules: () =>
+          fail ? Promise.reject(new CoreError("io", "store busy")) : Promise.resolve([RULE]),
+        revokeRule: () => Promise.reject(new CoreError("not_found", "no rule r-1")),
+      },
+    });
+    await settle();
+    expect(screen.getByText("The rules could not be read: store busy")).toBeTruthy();
+    fail = false;
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Read again" })));
+    await settle(() =>
+      fireEvent.click(screen.getByRole("button", { name: "Remove the rule for Bash" })),
+    );
+    expect(screen.getByText("The rule was not removed: no rule r-1")).toBeTruthy();
+  });
+
+  test("settingsOf trims the texts and fills the policy and the threshold", () => {
+    const settings = settingsOf(
+      {
+        ...edited,
+        role: " lead ",
+        prompt: " p ",
+        model: " ",
+        contextPolicy: null,
+        compactThreshold: null,
+      },
+      BUILT_IN_DEFAULTS,
+    );
+    expect(settings).toEqual({
+      role: "lead",
+      prompt: "p",
+      model: null,
+      effort: null,
+      permissionPreset: "full_auto",
+      contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
+      compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
+    });
+  });
+});
+
+describe("the Existing session tab of Add agent", () => {
+  async function openExisting(options: Options = {}) {
+    const view = renderForm({ mode: "add", adopt: true, ...options });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByLabelText("Existing session")));
+    return view;
+  }
+
+  test("the wizard and the Edit dialog have no session tab", async () => {
+    renderForm();
+    await settle();
+    expect(screen.queryByLabelText("Existing session")).toBeNull();
+  });
+
+  test("the tab turns the worktree off and locks it", async () => {
+    const value = { ...emptyAgent("a", BUILT_IN_DEFAULTS, true), name: "x" };
+    expect(value.worktree).toBe(true);
+    const { onChange } = await openExisting({ value });
+    expect(lastOf(onChange).worktree).toBe(false);
+    expect(control<HTMLInputElement>("Own git worktree").disabled).toBe(true);
+  });
+
+  test("the list shows the sessions of the provider, with the first prompt as text", async () => {
+    const { sessions, onAdopt } = await openExisting();
+    expect(sessions.listSessions).toHaveBeenCalledWith("room-1", "a");
+    const list = screen.getByRole("group", { name: "Sessions in the folder of the room" });
+    // The prompt is text: the markup shows as characters.
+    expect(within(list).getByText(SESSION.firstPrompt)).toBeTruthy();
+    expect(list.querySelector("b")).toBeNull();
+    fireEvent.click(within(list).getByRole("radio"));
+    expect(lastOf(onAdopt)).toMatchObject({ use: true, session: SESSION });
+  });
+
+  test("the confirmation is required", async () => {
+    const { onAdopt } = await openExisting({ showErrors: true });
+    expect(screen.getByText("Choose a session, or paste a session ID.")).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("group", { name: /Sessions/ })).getByRole("radio"));
+    expect(screen.getByText("Confirm that you closed the session in the terminal.")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("I closed this session in the terminal"));
+    expect(adoptError(lastOf(onAdopt), ROOM_PATH)).toBeNull();
+    expect(adoptOf(lastOf(onAdopt))).toEqual({
+      sessionId: SESSION.id,
+      cwd: SESSION.cwd,
+      terminalClosed: true,
+    });
+    expect(screen.getByText(CODEX_TRUST_HELP)).toBeTruthy();
+  });
+
+  test("a pasted ID with another folder needs its own confirmation", async () => {
+    const { sessions, onAdopt } = await openExisting();
+    fireEvent.change(screen.getByLabelText("Paste a session ID"), { target: { value: " s-2 " } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Find session" })));
+    expect(sessions.describeSession).toHaveBeenCalledWith("a", "s-2");
+    const chosen = screen.getByRole("region", { name: "Chosen session" });
+    expect(within(chosen).getByText(/This session works in another folder/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("I closed this session in the terminal"));
+    expect(adoptError(lastOf(onAdopt), ROOM_PATH)).toBe(
+      "Confirm the other working directory of the session.",
+    );
+    fireEvent.click(within(chosen).getByLabelText("Use this folder"));
+    expect(adoptError(lastOf(onAdopt), ROOM_PATH)).toBeNull();
+    expect(adoptOf(lastOf(onAdopt))?.cwd).toBe("/elsewhere");
+  });
+
+  test("a provider with no session list offers only the pasted ID", async () => {
+    const value = { ...emptyAgent("b"), name: "x" };
+    const { sessions } = await openExisting({ value });
+    expect(sessions.listSessions).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("This provider cannot list its sessions. Paste a session ID."),
+    ).toBeTruthy();
+    expect(screen.getByLabelText("Paste a session ID")).toBeTruthy();
+  });
+
+  test("a failed list and an unknown ID show the error of the core", async () => {
+    await openExisting({
+      sessions: {
+        listSessions: () => Promise.reject(new CoreError("unavailable", "the CLI is busy")),
+        describeSession: () => Promise.reject(new CoreError("not_found", "no session s-9")),
+      },
+    });
+    expect(screen.getByText("The sessions could not be read: the CLI is busy")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Find session" }));
+    expect(screen.getByText("Enter a session ID.")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Paste a session ID"), { target: { value: "s-9" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Find session" })));
+    expect(screen.getByText("The session was not found: no session s-9")).toBeTruthy();
+  });
+
+  test("a change of the provider drops the chosen session", async () => {
+    const { onAdopt } = await openExisting();
+    fireEvent.click(within(screen.getByRole("group", { name: /Sessions/ })).getByRole("radio"));
+    fireEvent.change(control("Provider"), { target: { value: "b" } });
+    await settle();
+    expect(lastOf(onAdopt).session).toBeNull();
+  });
+
+  test("New session clears the choice", async () => {
+    const { onAdopt } = await openExisting();
+    fireEvent.click(screen.getByLabelText("New session"));
+    expect(lastOf(onAdopt)).toEqual(NO_ADOPT);
+    expect(adoptOf(NO_ADOPT)).toBeNull();
+    expect(adoptError(NO_ADOPT, ROOM_PATH)).toBeNull();
+  });
+});
+
+describe("review round 1 of PR #302", () => {
+  test("Edit keeps a stored effort that the model does not list, and shows it", async () => {
+    const value = { ...emptyAgent("a"), name: "impl", model: "m-x", effort: "high" as const };
+    const { onChange } = renderForm({
+      mode: "edit",
+      value,
+      memberId: "m-1",
+      listModels: () =>
+        Promise.resolve([{ id: "m-x", displayName: "X", isDefault: true, effortLevels: ["low"] }]),
+    });
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    const stored = screen.getByLabelText("High (not in the list)") as HTMLInputElement;
+    expect(stored.checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("Low"));
+    expect(lastOf(onChange).effort).toBe("low");
+  });
+
+  async function openExisting(options: Options = {}) {
+    const view = renderForm({ mode: "add", adopt: true, ...options });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByLabelText("Existing session")));
+    return view;
+  }
+
+  test("the confirmation is cleared for each new session", async () => {
+    const SECOND: SessionOption = { ...SESSION, id: "s-3", firstPrompt: "Second" };
+    const { onAdopt } = await openExisting({
+      sessions: { listSessions: () => Promise.resolve([SESSION, SECOND]) },
+    });
+    const list = () => screen.getByRole("group", { name: /Sessions/ });
+    const closed = () => screen.getByLabelText("I closed this session in the terminal");
+    // Another pick.
+    fireEvent.click(within(list()).getAllByRole("radio")[0] as HTMLElement);
+    fireEvent.click(closed());
+    expect(lastOf(onAdopt).terminalClosed).toBe(true);
+    fireEvent.click(within(list()).getAllByRole("radio")[1] as HTMLElement);
+    expect(lastOf(onAdopt)).toMatchObject({ session: SECOND, terminalClosed: false });
+    // A paste.
+    fireEvent.click(closed());
+    fireEvent.change(screen.getByLabelText("Paste a session ID"), { target: { value: "s-2" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Find session" })));
+    expect(lastOf(onAdopt)).toMatchObject({ session: OTHER, terminalClosed: false });
+    // A change of the provider.
+    fireEvent.click(closed());
+    fireEvent.change(control("Provider"), { target: { value: "b" } });
+    await settle();
+    expect(lastOf(onAdopt)).toMatchObject({ session: null, terminalClosed: false });
+  });
+
+  test("a late list of the earlier provider does not show", async () => {
+    const late = deferred<SessionOption[]>();
+    const TWO = provider("c", {
+      displayName: "Gamma CLI",
+      capabilities: { ...provider("c").capabilities, listSessions: true },
+    });
+    const { sessions } = await openExisting({
+      providers: [LISTS, TWO],
+      sessions: {
+        listSessions: (_room, id) =>
+          id === "a"
+            ? late.promise
+            : Promise.resolve([{ ...SESSION, id: "c-1", firstPrompt: "C" }]),
+      },
+    });
+    fireEvent.change(control("Provider"), { target: { value: "c" } });
+    await settle();
+    expect(sessions.listSessions).toHaveBeenCalledWith("room-1", "c");
+    await settle(() => late.resolve([SESSION]));
+    const list = screen.getByRole("group", { name: /Sessions/ });
+    expect(within(list).getByText("C")).toBeTruthy();
+    expect(within(list).queryByText(SESSION.firstPrompt)).toBeNull();
+  });
+
+  test("a late Find session of the earlier provider chooses nothing", async () => {
+    const late = deferred<SessionOption>();
+    const { onAdopt } = await openExisting({
+      sessions: { describeSession: () => late.promise },
+    });
+    fireEvent.change(screen.getByLabelText("Paste a session ID"), { target: { value: "s-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Find session" }));
+    fireEvent.change(control("Provider"), { target: { value: "b" } });
+    await settle();
+    const calls = onAdopt.mock.calls.length;
+    await settle(() => late.resolve(OTHER));
+    expect(onAdopt.mock.calls.length).toBe(calls);
+    expect(screen.queryByRole("region", { name: "Chosen session" })).toBeNull();
+  });
+
+  test("Enter sends no second lookup while one runs, and a refusal shows its real text", async () => {
+    const late = deferred<SessionOption>();
+    const { sessions } = await openExisting({ sessions: { describeSession: () => late.promise } });
+    const field = screen.getByLabelText("Paste a session ID");
+    fireEvent.change(field, { target: { value: "s-2" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(sessions.describeSession).toHaveBeenCalledTimes(1);
+    await settle(() => late.reject(new CoreError("unavailable", "the CLI did not answer")));
+    expect(screen.getByText("The session could not be read: the CLI did not answer")).toBeTruthy();
+  });
+});

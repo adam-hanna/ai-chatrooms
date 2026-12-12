@@ -1,44 +1,57 @@
-// The agent form of the wizard and of Add agent (PRD 11.6;
-// docs/design-m2.md, sections 10 and 11.5).
+// The agent form of the wizard, of Add agent and of the Edit dialog (PRD 11.6;
+// docs/design-m2.md, sections 10 and 11.5; docs/design-m3.md, sections 9,
+// 10.1, 12 and 13.4).
 
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
-import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { Effort } from "../../bindings/Effort";
 import type { ModelOption } from "../../bindings/ModelOption";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
-import type { SessionOption } from "../../bindings/SessionOption";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
-import { providerReasons, providerShortStatus } from "./providerText";
+import { PresetWarningBadge } from "../members/PresetWarningBadge";
+import {
+  BUILT_IN_DEFAULTS,
+  COMPACT_THRESHOLD_MAX,
+  COMPACT_THRESHOLD_MIN,
+  POLICIES,
+  POLICY_TEXT,
+  PRESET_LABELS,
+  PRESETS,
+  policyFor,
+  withModerator,
+} from "./context";
+import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
+import {
+  CLAUDE_SETTINGS_HELP,
+  PRESET_HELP,
+  providerReasons,
+  providerShortStatus,
+} from "./providerText";
+import { type RulesApi, RulesList } from "./RulesList";
 import { promptForRole, ROLE_PRESETS } from "./rolePresets";
-import { type AgentField, agentErrors, EFFORT_LABELS, EFFORTS, MAX_NAME_LEN } from "./validate";
+import {
+  type AgentField,
+  agentErrors,
+  EFFORT_LABELS,
+  EFFORTS,
+  editErrors,
+  MAX_NAME_LEN,
+} from "./validate";
 import "./agentForm.css";
+
+export type { AdoptDraft, SessionsApi } from "./ExistingSession";
+export { adoptError, adoptOf, NO_ADOPT } from "./ExistingSession";
+export type { RulesApi } from "./RulesList";
 
 /** The range of the count of `last_messages` (`CatchUp.count`). */
 export const CATCH_UP_MIN = 1;
 export const CATCH_UP_MAX = 50;
 /** The count that the form proposes for Last N messages. */
 export const CATCH_UP_DEFAULT = 20;
-
-/**
- * The session list of Add agent, "Existing session" (docs/design-m3.md,
- * section 13.5). Each call rejects with a `CoreError`.
- */
-export type SessionsApi = {
-  listSessions: (roomId: string, provider: string) => Promise<SessionOption[]>;
-  describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
-};
-
-/** The "Always allow" rules of the Edit dialog (section 13.5). */
-export type RulesApi = {
-  listRules: (memberId: string) => Promise<ApprovalRuleView[]>;
-  revokeRule: (ruleId: string) => Promise<void>;
-};
 
 export type AgentFormProps = {
   value: NewAgent;
@@ -59,16 +72,36 @@ export type AgentFormProps = {
   takenNames?: readonly string[] | undefined;
   /** Shows each error, also of a field that the user did not leave yet (after a submit). */
   showErrors?: boolean | undefined;
-  // M3 (docs/design-m3.md, section 13.5). Wave 0 (#270) adds the props with
-  // no behaviour. Issue #283 uses them.
-  /** The form of the wizard, of Add agent or of the Edit dialog. */
+  // M3 (docs/design-m3.md, section 13.5).
+  /**
+   * The form of the wizard, of Add agent or of the Edit dialog. With no
+   * value: `add` when `catchUp` is set, else `new`.
+   */
   mode?: "new" | "add" | "edit" | undefined;
-  /** The defaults of the settings page (PRD 11.8). */
+  /**
+   * The defaults of the settings page (PRD 11.8). The form uses them for the
+   * policy of the moderator toggle. With no value: the built-in defaults.
+   */
   defaults?: AgentDefaults | undefined;
-  /** Add agent only: the existing sessions. */
+  /** Add agent only: the existing sessions. The tab shows with `adopt`. */
   sessions?: SessionsApi | undefined;
-  /** Edit only: the "Always allow" rules of the member. */
+  /**
+   * Add agent only: the choice of the "Existing session" tab. Add agent
+   * keeps it, checks it with `adoptError` and sends `adoptOf` in
+   * `NewMember.adopt`. `roomPath` is the folder of the room.
+   */
+  adopt?:
+    | {
+        roomId: string;
+        roomPath: string;
+        value: AdoptDraft;
+        onChange: (value: AdoptDraft) => void;
+      }
+    | undefined;
+  /** Edit only: the "Always allow" rules of the member. The list shows with `memberId`. */
   rules?: RulesApi | undefined;
+  /** Edit only: the member of the dialog. */
+  memberId?: string | undefined;
 };
 
 /** The state of the model list of the provider of the form. */
@@ -116,7 +149,14 @@ export function effortLevelsOf(
 
 export function AgentForm(props: AgentFormProps): JSX.Element {
   const { value, providers, repo, catchUp } = props;
+  const mode = props.mode ?? (catchUp !== undefined ? "add" : "new");
+  const editing = mode === "edit";
+  const defaults = props.defaults ?? BUILT_IN_DEFAULTS;
+  const adopt = mode === "add" && props.sessions !== undefined ? props.adopt : undefined;
+  const adopting = adopt?.value.use === true;
   const id = useId();
+  // Edit: the preset of the member, for the note of a change to or from Full auto.
+  const [startPreset] = useState(value.permissionPreset);
   const [touched, setTouched] = useState<Partial<Record<AgentField, boolean>>>({});
   const [confirmModerator, setConfirmModerator] = useState(false);
   const [models, setModels] = useState<Models>({ state: "none" });
@@ -140,6 +180,8 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         if (request.current !== mine) return;
         setModels({ state: "loaded", provider, models: list });
         // An effort that the model does not have goes back to the default.
+        // Edit keeps the stored effort: only a user action changes it.
+        if (latest.current.mode === "edit") return;
         const now = latest.current.value;
         const levels = effortLevelsOf(list, now.model);
         if (now.effort !== null && levels !== null && !levels.includes(now.effort)) {
@@ -170,7 +212,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
     }
   }, [confirmModerator]);
 
-  const errors = agentErrors(value, providers, repo, props.takenNames);
+  const errors = editing
+    ? editErrors(value)
+    : agentErrors(value, providers, repo, props.takenNames);
   const shown = (field: AgentField): string | null => {
     const text = errors[field];
     return text !== undefined && (props.showErrors === true || touched[field] === true)
@@ -183,21 +227,120 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const list = models.state === "loaded" ? models.models : null;
   const levels = effortLevelsOf(list, value.model);
   const effortChoices = levels ?? EFFORTS;
-  const noEffort = levels !== null && levels.length === 0;
+  // A stored effort that the model does not list (Edit): keep and show it.
+  const effortUnknown = value.effort !== null && !effortChoices.includes(value.effort);
+  const noEffort = levels !== null && levels.length === 0 && !effortUnknown;
   const modelKnown =
     value.model === null || (list?.some((option) => option.id === value.model) ?? false);
 
-  const nameError = shown("name");
-  const providerFieldError = shown("provider");
-  const worktreeFieldError = shown("worktree");
-  const reasons = selected === undefined ? null : providerReasons(selected);
+  const nameError = editing ? null : shown("name");
+  const providerFieldError = editing ? null : shown("provider");
+  const worktreeFieldError = editing ? null : shown("worktree");
+  const thresholdFieldError = shown("threshold");
+  const reasons = editing || selected === undefined ? null : providerReasons(selected);
 
-  // Add agent cannot move the role in a running room (decision 5).
-  const moderatorLocked = catchUp !== undefined && props.roomHasModerator && !value.isModerator;
-  const worktreeLocked = (repo === null || !repo.isGit) && !value.worktree;
+  // Add agent cannot move the role in a running room (decision 5). Edit
+  // cannot change the role (decision 6).
+  const moderatorLocked =
+    editing || (catchUp !== undefined && props.roomHasModerator && !value.isModerator);
+  // An adopted session works in its own folder (section 9.2). Edit cannot
+  // change the worktree.
+  const worktreeLocked = editing || adopting || ((repo === null || !repo.isGit) && !value.worktree);
+  const policy = value.contextPolicy ?? policyFor(value.isModerator, defaults);
+  const presetRestart =
+    editing && (startPreset === "full_auto") !== (value.permissionPreset === "full_auto");
+  const nextTurn = editing ? <p className="hint">Applies at the next turn.</p> : null;
+
+  const providerField = (
+    <div className="agent-form-field">
+      <label htmlFor={`${id}-provider`}>Provider</label>
+      <select
+        id={`${id}-provider`}
+        value={value.provider}
+        disabled={editing}
+        aria-invalid={providerFieldError !== null}
+        aria-describedby={describedBy(
+          (providerFieldError !== null || reasons !== null) && `${id}-provider-error`,
+        )}
+        onChange={(event) => {
+          touch("provider");
+          change({ provider: event.target.value, model: null, effort: null });
+          // A session belongs to one provider.
+          // The confirmation is for one session: a new session needs it again.
+          if (adopt !== undefined && adopt.value.session !== null) {
+            adopt.onChange({
+              ...adopt.value,
+              session: null,
+              otherFolder: false,
+              terminalClosed: false,
+            });
+          }
+        }}
+      >
+        <option value="" disabled>
+          Choose a provider
+        </option>
+        {providers.map((status) => (
+          <option key={status.id} value={status.id} disabled={!status.usable && !editing}>
+            {status.displayName} ({providerShortStatus(status)})
+          </option>
+        ))}
+        {editing && selected === undefined && value.provider !== "" && (
+          <option value={value.provider}>{value.provider}</option>
+        )}
+      </select>
+      {editing && <p className="hint">The provider cannot change.</p>}
+      {(providerFieldError !== null || reasons !== null) && (
+        <div className="field-error" id={`${id}-provider-error`}>
+          {providerFieldError !== null && <p>{providerFieldError}</p>}
+          {reasons?.map((reason) => (
+            <p key={reason}>{reason}</p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="agent-form">
+      {adopt !== undefined && props.sessions !== undefined && (
+        <fieldset className="agent-form-field agent-form-session-mode">
+          <legend>Session</legend>
+          <div className="agent-form-segments">
+            <SegmentOption
+              name={`${id}-session-mode`}
+              label="New session"
+              checked={!adopting}
+              onSelect={() => adopt.onChange(NO_ADOPT)}
+            />
+            <SegmentOption
+              name={`${id}-session-mode`}
+              label="Existing session"
+              checked={adopting}
+              onSelect={() => {
+                adopt.onChange({ ...NO_ADOPT, use: true });
+                if (value.worktree) change({ worktree: false });
+              }}
+            />
+          </div>
+        </fieldset>
+      )}
+      {adopt !== undefined && props.sessions !== undefined && adopting && (
+        <div className="agent-form-grid agent-form-adopt-grid">
+          {providerField}
+          <div className="agent-form-field agent-form-wide">
+            <ExistingSession
+              provider={selected}
+              roomId={adopt.roomId}
+              roomPath={adopt.roomPath}
+              sessions={props.sessions}
+              value={adopt.value}
+              onChange={adopt.onChange}
+              showErrors={props.showErrors === true}
+            />
+          </div>
+        </div>
+      )}
       <div className="agent-form-grid">
         <div className="agent-form-field">
           <label htmlFor={`${id}-name`}>Name</label>
@@ -206,6 +349,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             type="text"
             autoComplete="off"
             spellCheck={false}
+            readOnly={editing}
             value={value.name}
             aria-invalid={nameError !== null}
             aria-describedby={describedBy(
@@ -216,8 +360,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             onBlur={() => touch("name")}
           />
           <p className="hint" id={`${id}-name-hint`}>
-            Lowercase letters, digits and hyphens. At most {MAX_NAME_LEN} characters. You cannot
-            change it later.
+            {editing
+              ? "The name cannot change."
+              : `Lowercase letters, digits and hyphens. At most ${MAX_NAME_LEN} characters. You cannot change it later.`}
           </p>
           {nameError !== null && (
             <p className="field-error" id={`${id}-name-error`}>
@@ -248,40 +393,10 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <p className="hint" id={`${id}-role-hint`}>
             A preset role fills a default prompt.
           </p>
+          {nextTurn}
         </div>
 
-        <div className="agent-form-field">
-          <label htmlFor={`${id}-provider`}>Provider</label>
-          <select
-            id={`${id}-provider`}
-            value={value.provider}
-            aria-invalid={providerFieldError !== null}
-            aria-describedby={describedBy(
-              (providerFieldError !== null || reasons !== null) && `${id}-provider-error`,
-            )}
-            onChange={(event) => {
-              touch("provider");
-              change({ provider: event.target.value, model: null, effort: null });
-            }}
-          >
-            <option value="" disabled>
-              Choose a provider
-            </option>
-            {providers.map((status) => (
-              <option key={status.id} value={status.id} disabled={!status.usable}>
-                {status.displayName} ({providerShortStatus(status)})
-              </option>
-            ))}
-          </select>
-          {(providerFieldError !== null || reasons !== null) && (
-            <div className="field-error" id={`${id}-provider-error`}>
-              {providerFieldError !== null && <p>{providerFieldError}</p>}
-              {reasons?.map((reason) => (
-                <p key={reason}>{reason}</p>
-              ))}
-            </div>
-          )}
-        </div>
+        {!adopting && providerField}
 
         <div className="agent-form-field">
           <div className="agent-form-label-row">
@@ -325,19 +440,20 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               The models could not be read: {errorText(models.error)}
             </p>
           )}
+          {nextTurn}
         </div>
 
         <fieldset className="agent-form-field agent-form-effort" disabled={noEffort}>
           <legend>Effort</legend>
           <div className="agent-form-segments">
-            <EffortOption
+            <SegmentOption
               name={`${id}-effort`}
               label="Default"
               checked={value.effort === null}
               onSelect={() => change({ effort: null })}
             />
             {effortChoices.map((effort) => (
-              <EffortOption
+              <SegmentOption
                 key={effort}
                 name={`${id}-effort`}
                 label={EFFORT_LABELS[effort]}
@@ -345,8 +461,17 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                 onSelect={() => change({ effort })}
               />
             ))}
+            {effortUnknown && value.effort !== null && (
+              <SegmentOption
+                name={`${id}-effort`}
+                label={`${EFFORT_LABELS[value.effort]} (not in the list)`}
+                checked
+                onSelect={() => {}}
+              />
+            )}
           </div>
           {noEffort && <p className="hint">This model has no effort setting.</p>}
+          {nextTurn}
         </fieldset>
 
         <div className="agent-form-field agent-form-wide">
@@ -361,6 +486,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <p className="hint" id={`${id}-prompt-hint`}>
             The agent gets this text after the protocol card and the brief.
           </p>
+          {nextTurn}
         </div>
 
         <div className="agent-form-field">
@@ -374,20 +500,22 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               onChange={(event) => {
                 if (!event.target.checked) {
                   setConfirmModerator(false);
-                  change({ isModerator: false });
+                  props.onChange(withModerator(value, false, defaults));
                 } else if (props.roomHasModerator) {
                   setConfirmModerator(true);
                 } else {
-                  change({ isModerator: true });
+                  props.onChange(withModerator(value, true, defaults));
                 }
               }}
             />
             Moderator
           </label>
           <p className="hint" id={`${id}-moderator-hint`}>
-            {moderatorLocked
-              ? "The room has a moderator. A room has at most one."
-              : "The moderator decides where a message with no clear recipient goes. A room has at most one."}
+            {editing
+              ? "The moderator role cannot change in Edit."
+              : moderatorLocked
+                ? "The room has a moderator. A room has at most one."
+                : "The moderator decides where a message with no clear recipient goes. A room has at most one."}
           </p>
           {confirmModerator && (
             <fieldset className="agent-form-confirm" aria-label="Move the moderator role">
@@ -397,7 +525,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                 ref={confirmButton}
                 onClick={() => {
                   setConfirmModerator(false);
-                  change({ isModerator: true });
+                  props.onChange(withModerator(value, true, defaults));
                   moderatorToggle.current?.focus();
                 }}
               >
@@ -435,11 +563,15 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             Own git worktree
           </label>
           <p className="hint" id={`${id}-worktree-hint`}>
-            {repo === null
-              ? "Check the repository path first."
-              : repo.isGit
-                ? "The agent works on its own branch in its own folder."
-                : "The repository path is not a git repository."}
+            {editing
+              ? "The worktree cannot change in Edit."
+              : adopting
+                ? "An existing session works in its own folder, with no worktree."
+                : repo === null
+                  ? "Check the repository path first."
+                  : repo.isGit
+                    ? "The agent works on its own branch in its own folder."
+                    : "The repository path is not a git repository."}
           </p>
           {worktreeFieldError !== null && (
             <p className="field-error" id={`${id}-worktree-error`}>
@@ -453,19 +585,71 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <div className="agent-form-preset">
             <select
               id={`${id}-preset`}
-              value="full_auto"
-              disabled
+              value={value.permissionPreset}
               aria-describedby={`${id}-preset-hint`}
+              onChange={(event) => {
+                const preset = PRESETS.find((item) => item === event.target.value);
+                if (preset !== undefined) change({ permissionPreset: preset });
+              }}
             >
-              <option value="full_auto">Full auto</option>
+              {PRESETS.map((preset) => (
+                <option key={preset} value={preset}>
+                  {PRESET_LABELS[preset]}
+                </option>
+              ))}
             </select>
-            <PresetWarningBadge warning="full_auto" />
+            {value.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
           </div>
-          <p className="hint" id={`${id}-preset-hint`}>
-            Each agent runs on Full auto in this version. {FULL_AUTO_WARNING}
-          </p>
+          <div className="hint" id={`${id}-preset-hint`}>
+            {PRESET_HELP[value.permissionPreset].map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+            {value.permissionPreset !== "full_auto" && <p>{CLAUDE_SETTINGS_HELP}</p>}
+          </div>
+          {nextTurn}
+          {presetRestart && (
+            <p className="hint">
+              A change to or from Full auto can restart the process of the agent. Its context stays.
+            </p>
+          )}
         </div>
+
+        <div className="agent-form-field">
+          <label htmlFor={`${id}-policy`}>When the context is full</label>
+          <select
+            id={`${id}-policy`}
+            value={policy}
+            aria-describedby={`${id}-policy-hint`}
+            onChange={(event) => {
+              const next = POLICIES.find((item) => item === event.target.value);
+              if (next !== undefined) change({ contextPolicy: next });
+            }}
+          >
+            {POLICIES.map((item) => (
+              <option key={item} value={item}>
+                {POLICY_TEXT[item].label}
+              </option>
+            ))}
+          </select>
+          <p className="hint" id={`${id}-policy-hint`}>
+            {POLICY_TEXT[policy].hint}
+          </p>
+          {editing && <p className="hint">Applies at once.</p>}
+        </div>
+
+        <ThresholdField
+          id={`${id}-threshold`}
+          value={value.compactThreshold ?? defaults.compactThreshold}
+          error={thresholdFieldError}
+          editing={editing}
+          onChange={(compactThreshold) => change({ compactThreshold })}
+          onBlur={() => touch("threshold")}
+        />
       </div>
+
+      {editing && props.rules !== undefined && props.memberId !== undefined && (
+        <RulesList memberId={props.memberId} rules={props.rules} />
+      )}
 
       {catchUp !== undefined && (
         <CatchUpFields id={id} catchUp={catchUp} showErrors={props.showErrors === true} />
@@ -474,7 +658,63 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   );
 }
 
-function EffortOption(props: {
+/**
+ * The compaction threshold, in percent. The field keeps the text, so that the
+ * user can clear it and type. A text that is not a number gives `NaN`, which
+ * the check refuses.
+ */
+function ThresholdField(props: {
+  id: string;
+  value: number;
+  error: string | null;
+  editing: boolean;
+  onChange: (value: number) => void;
+  onBlur: () => void;
+}): JSX.Element {
+  const { id, value } = props;
+  const [text, setText] = useState(String(value));
+  const [seen, setSeen] = useState(value);
+  // A new value from outside (a template, a reset) replaces the text.
+  if (!Object.is(seen, value)) {
+    setSeen(value);
+    if (!Number.isNaN(value) && Number(text) !== value) setText(String(value));
+  }
+  return (
+    <div className="agent-form-field">
+      <label htmlFor={id}>Threshold (percent)</label>
+      <input
+        id={id}
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        value={text}
+        aria-invalid={props.error !== null}
+        aria-describedby={describedBy(`${id}-hint`, props.error !== null && `${id}-error`)}
+        onChange={(event) => {
+          setText(event.target.value);
+          props.onChange(isNumber(event.target.value) ? Number(event.target.value) : Number.NaN);
+        }}
+        onBlur={props.onBlur}
+      />
+      <p className="hint" id={`${id}-hint`}>
+        The share of the context window that starts the policy. {COMPACT_THRESHOLD_MIN} to{" "}
+        {COMPACT_THRESHOLD_MAX}.
+      </p>
+      {props.editing && <p className="hint">Applies at once.</p>}
+      {props.error !== null && (
+        <p className="field-error" id={`${id}-error`}>
+          {props.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function isNumber(text: string): boolean {
+  return text.trim().length > 0 && Number.isFinite(Number(text));
+}
+
+function SegmentOption(props: {
   name: string;
   label: string;
   checked: boolean;

@@ -4,6 +4,7 @@
 // the agent form. (3) The guardrails, folded. Start calls `onCreate`.
 
 import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
@@ -12,6 +13,7 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { AgentForm } from "../agentForm/AgentForm";
+import { BUILT_IN_DEFAULTS, withModerator } from "../agentForm/context";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
@@ -19,17 +21,22 @@ import { TemplateList } from "../templates/TemplateList";
 import type { WizardApi } from "./api";
 import {
   type AgentDraft,
+  ALL_CHOSEN,
   checkDraft,
+  chosenAfter,
   type DraftErrors,
   emptyAgent,
   emptyDraft,
   errorList,
   isAbsolutePath,
   MAX_AGENTS,
+  NOTHING_CHOSEN,
   otherNames,
   SETTING_FIELDS,
   settingsDraft,
   type WizardDraft,
+  withDefaults,
+  withNewDefaults,
 } from "./draft";
 import "./wizard.css";
 
@@ -44,6 +51,11 @@ export type WizardProps = {
    * of the sidebar). Optional: the default is the room step.
    */
   initialView?: "room" | "templates" | undefined;
+  /**
+   * The defaults for new agents (docs/design-m3.md, section 12). `undefined`
+   * before the first read: the wizard uses the built-in defaults.
+   */
+  defaults?: AgentDefaults | undefined;
 };
 
 /** The wizard starts with this count of agents (one review and fix pair). */
@@ -62,9 +74,16 @@ type CheckOutcome = { state: "done"; info: RepoInfo } | { state: "failed" } | { 
  * The draft after the git state of `target` came: a folder inside a
  * repository becomes the top-level folder (docs/design-m2.md, section 9,
  * "Repository path"), a base branch that the repository does not have goes,
- * and with no git repository no agent can have a worktree.
+ * and with no git repository no agent can have a worktree. With a git
+ * repository, each worktree toggle that nobody set takes the default
+ * (docs/design-m3.md, section 12).
  */
-export function withRepoInfo(draft: WizardDraft, target: string, info: RepoInfo): WizardDraft {
+export function withRepoInfo(
+  draft: WizardDraft,
+  target: string,
+  info: RepoInfo,
+  defaults: AgentDefaults = BUILT_IN_DEFAULTS,
+): WizardDraft {
   const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
   return {
     ...draft,
@@ -73,11 +92,33 @@ export function withRepoInfo(draft: WizardDraft, target: string, info: RepoInfo)
       info.isGit && draft.baseBranch !== null && info.branches.includes(draft.baseBranch)
         ? draft.baseBranch
         : null,
-    agents: info.isGit
-      ? draft.agents
-      : draft.agents.map((item) =>
-          item.agent.worktree ? { ...item, agent: { ...item.agent, worktree: false } } : item,
-        ),
+    agents: draft.agents.map((item) => {
+      const worktree = info.isGit
+        ? item.chosen.worktree
+          ? item.agent.worktree
+          : defaults.worktree
+        : false;
+      return worktree === item.agent.worktree
+        ? item
+        : { ...item, agent: { ...item.agent, worktree } };
+    }),
+  };
+}
+
+/**
+ * The draft after a failed check of the path: no base branch, and each
+ * worktree toggle that only the default turned on goes off, because the app
+ * does not know if the folder is a git repository.
+ */
+export function withoutGit(draft: WizardDraft): WizardDraft {
+  return {
+    ...draft,
+    baseBranch: null,
+    agents: draft.agents.map((item) =>
+      !item.chosen.worktree && item.agent.worktree
+        ? { ...item, agent: { ...item.agent, worktree: false } }
+        : item,
+    ),
   };
 }
 
@@ -89,6 +130,7 @@ function defaultProvider(providers: readonly ProviderStatus[], index: number): s
 
 export function Wizard(props: WizardProps): JSX.Element {
   const { providers, api } = props;
+  const defaults = props.defaults ?? BUILT_IN_DEFAULTS;
   const id = useId();
   const nextKey = useRef(0);
   const newKey = (): number => {
@@ -99,8 +141,9 @@ export function Wizard(props: WizardProps): JSX.Element {
     ...emptyDraft(),
     agents: Array.from({ length: START_AGENTS }, (_, index) => ({
       key: newKey(),
-      agent: emptyAgent(defaultProvider(providers, index)),
+      agent: emptyAgent(defaultProvider(providers, index), defaults),
       open: true,
+      chosen: NOTHING_CHOSEN,
     })),
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
@@ -158,6 +201,19 @@ export function Wizard(props: WizardProps): JSX.Element {
   // The git state applies only to the path that it was read for.
   const repoPath = draft.repoPath.trim();
   const repo = repoCheck?.state === "done" && repoCheck.path === repoPath ? repoCheck.info : null;
+  const hasGit = useRef(false);
+  hasGit.current = repo?.isGit === true;
+
+  // The defaults can arrive after the wizard (the read of the core is slow
+  // or failed first). They fill each field that nobody chose.
+  const stored = props.defaults;
+  useEffect(() => {
+    if (stored === undefined) return;
+    setDraft((current) => ({
+      ...current,
+      agents: current.agents.map((item) => withNewDefaults(item, stored, hasGit.current)),
+    }));
+  }, [stored]);
 
   const templates = [
     ...props.templates
@@ -186,7 +242,7 @@ export function Wizard(props: WizardProps): JSX.Element {
         running.current = null;
         const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
         setRepoCheck({ state: "done", path: top, info, movedFrom: top !== target ? target : null });
-        setDraft((current) => withRepoInfo(current, target, info));
+        setDraft((current) => withRepoInfo(current, target, info, defaults));
         return { state: "done", info };
       },
       (reason: unknown): CheckOutcome => {
@@ -194,7 +250,7 @@ export function Wizard(props: WizardProps): JSX.Element {
         running.current = null;
         setRepoCheck({ state: "failed", path: target, error: toCoreError(reason) });
         // A base branch that no check confirmed does not go to the core.
-        setDraft((current) => ({ ...current, baseBranch: null }));
+        setDraft(withoutGit);
         return { state: "failed" };
       },
     );
@@ -219,9 +275,9 @@ export function Wizard(props: WizardProps): JSX.Element {
       case "stale":
         return null;
       case "failed":
-        return { draft: { ...draft, baseBranch: null }, repo: null };
+        return { draft: withoutGit(draft), repo: null };
       case "done":
-        return { draft: withRepoInfo(draft, target, outcome.info), repo: outcome.info };
+        return { draft: withRepoInfo(draft, target, outcome.info, defaults), repo: outcome.info };
     }
   }
 
@@ -229,10 +285,13 @@ export function Wizard(props: WizardProps): JSX.Element {
     setDraft((current) => ({
       ...current,
       agents: current.agents.map((item) => {
-        if (item.key === key) return { ...item, agent: next };
+        if (item.key === key) {
+          const chosen = chosenAfter(item.chosen, item.agent, next, defaults);
+          return { ...item, agent: next, chosen };
+        }
         // At most one moderator: the role moves to the agent that takes it.
         if (next.isModerator && item.agent.isModerator) {
-          return { ...item, agent: { ...item.agent, isModerator: false } };
+          return { ...item, agent: withModerator(item.agent, false, defaults) };
         }
         return item;
       }),
@@ -245,7 +304,16 @@ export function Wizard(props: WizardProps): JSX.Element {
       ...current,
       agents: [
         ...current.agents.map((item) => ({ ...item, open: false })),
-        { key, agent: emptyAgent(defaultProvider(providers, current.agents.length)), open: true },
+        {
+          key,
+          agent: emptyAgent(
+            defaultProvider(providers, current.agents.length),
+            defaults,
+            repo?.isGit === true,
+          ),
+          open: true,
+          chosen: NOTHING_CHOSEN,
+        },
       ],
     }));
   }
@@ -286,7 +354,12 @@ export function Wizard(props: WizardProps): JSX.Element {
       repoPath: spec.repoPath,
       baseBranch: spec.baseBranch,
       settings: settingsDraft(spec.settings),
-      agents: spec.agents.map((agent) => ({ key: newKey(), agent, open: false })),
+      agents: spec.agents.map((agent) => ({
+        key: newKey(),
+        agent: withDefaults(agent, defaults),
+        open: false,
+        chosen: ALL_CHOSEN,
+      })),
     });
     setChecked(false);
     setSubmitError(null);
@@ -378,6 +451,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   const list = checked !== false ? errorList(draft, errors) : [];
   const moderatorCount = draft.agents.filter((item) => item.agent.isModerator).length;
+  const fullAuto = draft.agents.filter((item) => item.agent.permissionPreset === "full_auto");
 
   return (
     <div className="wizard">
@@ -535,6 +609,12 @@ export function Wizard(props: WizardProps): JSX.Element {
 
           <section className="wizard-card" aria-labelledby={`${id}-agents-title`}>
             <h2 id={`${id}-agents-title`}>2. Agents</h2>
+            {stored === undefined && (
+              <p className="wizard-warning" role="note">
+                The app has not read the saved defaults for new agents. The agents start with Edit
+                in worktree. They take the saved defaults when the app reads them.
+              </p>
+            )}
             <p className="hint">
               {moderatorCount === 0
                 ? "No agent is the moderator. Each message goes to the agents that it names."
@@ -552,6 +632,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                   showErrors={checked !== false}
                   hasError={errors.agent[item.key] !== undefined}
                   listModels={api.listModels}
+                  defaults={defaults}
                   onChange={(next) => updateAgent(item.key, next)}
                   onOpen={(open) => setOpen(item.key, open)}
                   onRemove={() => removeAgent(item.key)}
@@ -627,13 +708,19 @@ export function Wizard(props: WizardProps): JSX.Element {
           </section>
         </fieldset>
 
-        <aside className="wizard-warning wizard-full-auto" aria-label="Full auto warning">
-          <p>
-            <PresetWarningBadge warning="full_auto" />{" "}
-            <strong>Each agent runs on Full auto in this version.</strong>
-          </p>
-          <p>{FULL_AUTO_WARNING}</p>
-        </aside>
+        {fullAuto.length > 0 && (
+          <aside className="wizard-warning wizard-full-auto" aria-label="Full auto warning">
+            <p>
+              <PresetWarningBadge warning="full_auto" />{" "}
+              <strong>
+                {fullAuto.length === draft.agents.length
+                  ? "Each agent runs on Full auto."
+                  : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
+              </strong>
+            </p>
+            <p>{FULL_AUTO_WARNING}</p>
+          </aside>
+        )}
 
         <div className="wizard-actions">
           {submitError !== null && (
@@ -737,6 +824,7 @@ function AgentRow(props: {
   showErrors: boolean;
   hasError: boolean;
   listModels: WizardApi["listModels"];
+  defaults: AgentDefaults;
   onChange: (agent: NewAgent) => void;
   onOpen: (open: boolean) => void;
   onRemove: () => void;
@@ -766,7 +854,7 @@ function AgentRow(props: {
           {parts.length > 0 && <span className="muted"> ({parts.join(", ")})</span>}
           {props.hasError && <span className="field-error"> Has errors</span>}
         </h3>
-        <PresetWarningBadge warning="full_auto" />
+        {agent.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
         <div className="wizard-agent-actions">
           <button
             type="button"
@@ -794,6 +882,8 @@ function AgentRow(props: {
             repo={props.repo}
             roomHasModerator={roomHasModerator}
             listModels={props.listModels}
+            mode="new"
+            defaults={props.defaults}
             onChange={props.onChange}
             takenNames={otherNames(draft, item.key)}
             showErrors={props.showErrors}

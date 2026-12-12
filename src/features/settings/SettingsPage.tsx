@@ -1,8 +1,23 @@
-// The settings page: the defaults of a new agent (PRD 11.8; docs/design-m3.md,
-// section 13.5). Wave 0 (#270) gives the props. Issue #283 builds the page.
+// The settings page: the group "Defaults for new agents" (PRD 6.4, 11.8,
+// #52; docs/design-m3.md, sections 12 and 13.5, decision 3). The core keeps
+// the defaults. A change does not change an agent that exists.
 
-import type { JSX } from "react";
+import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import { errorText } from "../../core/coreText";
+import { type CoreError, toCoreError } from "../../core/errors";
+import {
+  COMPACT_THRESHOLD_MAX,
+  COMPACT_THRESHOLD_MIN,
+  POLICIES,
+  POLICY_TEXT,
+  PRESET_LABELS,
+  PRESETS,
+  thresholdError,
+} from "../agentForm/context";
+import { CLAUDE_SETTINGS_HELP, PRESET_HELP } from "../agentForm/providerText";
+import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import "./settings.css";
 
 export type SettingsPageProps = {
   defaults: AgentDefaults;
@@ -11,14 +26,251 @@ export type SettingsPageProps = {
   onClose: () => void;
 };
 
-/** The stub of wave 0: a Close button only. */
-export function SettingsPage(props: SettingsPageProps): JSX.Element {
+/** The form keeps the threshold as text, so that the user can clear it and type. */
+type Draft = Omit<AgentDefaults, "compactThreshold"> & { threshold: string };
+
+function draftOf(defaults: AgentDefaults): Draft {
+  const { compactThreshold, ...rest } = defaults;
+  return { ...rest, threshold: String(compactThreshold) };
+}
+
+function thresholdOf(text: string): number {
+  return text.trim().length === 0 ? Number.NaN : Number(text.trim());
+}
+
+function sameDraft(a: Draft, b: Draft): boolean {
   return (
-    <section className="settings-page" aria-label="Settings">
-      <p>The settings page is not built yet.</p>
-      <button type="button" onClick={props.onClose}>
-        Close
-      </button>
+    a.permissionPreset === b.permissionPreset &&
+    a.workerPolicy === b.workerPolicy &&
+    a.moderatorPolicy === b.moderatorPolicy &&
+    a.worktree === b.worktree &&
+    thresholdOf(a.threshold) === thresholdOf(b.threshold)
+  );
+}
+
+export function SettingsPage(props: SettingsPageProps): JSX.Element {
+  const id = useId();
+  const saved = draftOf(props.defaults);
+  const [draft, setDraft] = useState<Draft>(saved);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<CoreError | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [checked, setChecked] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const dirty = !sameDraft(draft, saved);
+
+  // New defaults from the core (another save, a resync) replace a form with
+  // no change.
+  const [seen, setSeen] = useState(props.defaults);
+  if (seen !== props.defaults) {
+    setSeen(props.defaults);
+    if (sameDraft(draft, draftOf(seen))) setDraft(draftOf(props.defaults));
+  }
+
+  useEffect(() => {
+    heading.current?.focus();
+  }, []);
+
+  const threshold = thresholdOf(draft.threshold);
+  const thresholdProblem = thresholdError(threshold);
+  const shownThreshold = checked ? thresholdProblem : null;
+  const change = (patch: Partial<Draft>) => {
+    setDraft((current) => ({ ...current, ...patch }));
+    setStatus(null);
+  };
+
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    setChecked(true);
+    setFailure(null);
+    setStatus(null);
+    if (thresholdProblem !== null) return;
+    const { threshold: _text, ...rest } = draft;
+    setBusy(true);
+    try {
+      await props.onSave({ ...rest, compactThreshold: threshold });
+      setStatus("The defaults are saved. They apply to each new agent.");
+      setChecked(false);
+    } catch (reason: unknown) {
+      setFailure(toCoreError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="settings-page" aria-labelledby={`${id}-title`}>
+      <div className="settings-header">
+        <h1 id={`${id}-title`} ref={heading} tabIndex={-1}>
+          Settings
+        </h1>
+        <button type="button" onClick={props.onClose}>
+          Close
+        </button>
+      </div>
+      <form
+        noValidate
+        onSubmit={(event) => void submit(event)}
+        onKeyDown={(event) => {
+          // As Close: also during a save. The save goes on in the core.
+          if (event.key === "Escape") {
+            event.preventDefault();
+            props.onClose();
+          }
+        }}
+      >
+        <fieldset className="settings-group" disabled={busy}>
+          <legend>Defaults for new agents</legend>
+          <p className="hint">
+            The New room wizard and Add agent fill each new agent with these values. You can change
+            each value for one agent. A change here does not change an agent that exists.
+          </p>
+
+          <div className="settings-field">
+            <label htmlFor={`${id}-preset`}>Permission preset</label>
+            <div className="settings-preset">
+              <select
+                id={`${id}-preset`}
+                value={draft.permissionPreset}
+                aria-describedby={`${id}-preset-hint`}
+                onChange={(event) => {
+                  const preset = PRESETS.find((item) => item === event.target.value);
+                  if (preset !== undefined) change({ permissionPreset: preset });
+                }}
+              >
+                {PRESETS.map((preset) => (
+                  <option key={preset} value={preset}>
+                    {PRESET_LABELS[preset]}
+                  </option>
+                ))}
+              </select>
+              {draft.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
+            </div>
+            <div className="hint" id={`${id}-preset-hint`}>
+              {draft.permissionPreset === "full_auto" ? (
+                <p className="settings-warning" role="note">
+                  Each new agent runs on Full auto. {FULL_AUTO_WARNING}
+                </p>
+              ) : (
+                <>
+                  {PRESET_HELP[draft.permissionPreset].map((line) => (
+                    <p key={line}>{line}</p>
+                  ))}
+                  <p>{CLAUDE_SETTINGS_HELP}</p>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="settings-field">
+            <label htmlFor={`${id}-worker`}>When the context is full: agents</label>
+            <select
+              id={`${id}-worker`}
+              value={draft.workerPolicy}
+              aria-describedby={`${id}-worker-hint`}
+              onChange={(event) => {
+                const policy = POLICIES.find((item) => item === event.target.value);
+                if (policy !== undefined) change({ workerPolicy: policy });
+              }}
+            >
+              {POLICIES.map((policy) => (
+                <option key={policy} value={policy}>
+                  {POLICY_TEXT[policy].label}
+                </option>
+              ))}
+            </select>
+            <p className="hint" id={`${id}-worker-hint`}>
+              {POLICY_TEXT[draft.workerPolicy].hint}
+            </p>
+          </div>
+
+          <div className="settings-field">
+            <label htmlFor={`${id}-moderator`}>When the context is full: the moderator</label>
+            <select
+              id={`${id}-moderator`}
+              value={draft.moderatorPolicy}
+              aria-describedby={`${id}-moderator-hint`}
+              onChange={(event) => {
+                const policy = POLICIES.find((item) => item === event.target.value);
+                if (policy !== undefined) change({ moderatorPolicy: policy });
+              }}
+            >
+              {POLICIES.map((policy) => (
+                <option key={policy} value={policy}>
+                  {POLICY_TEXT[policy].label}
+                </option>
+              ))}
+            </select>
+            <p className="hint" id={`${id}-moderator-hint`}>
+              {POLICY_TEXT[draft.moderatorPolicy].hint}
+            </p>
+          </div>
+
+          <div className="settings-field">
+            <label htmlFor={`${id}-threshold`}>Threshold (percent)</label>
+            <input
+              id={`${id}-threshold`}
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={draft.threshold}
+              aria-invalid={shownThreshold !== null}
+              aria-describedby={`${id}-threshold-hint${shownThreshold !== null ? ` ${id}-threshold-error` : ""}`}
+              onChange={(event) => change({ threshold: event.target.value })}
+              onBlur={() => setChecked(true)}
+            />
+            <p className="hint" id={`${id}-threshold-hint`}>
+              The share of the context window that starts the policy. {COMPACT_THRESHOLD_MIN} to{" "}
+              {COMPACT_THRESHOLD_MAX}.
+            </p>
+            {shownThreshold !== null && (
+              <p className="field-error" id={`${id}-threshold-error`}>
+                {shownThreshold}
+              </p>
+            )}
+          </div>
+
+          <div className="settings-field">
+            <label className="settings-check">
+              <input
+                type="checkbox"
+                checked={draft.worktree}
+                aria-describedby={`${id}-worktree-hint`}
+                onChange={(event) => change({ worktree: event.target.checked })}
+              />
+              Own git worktree
+            </label>
+            <p className="hint" id={`${id}-worktree-hint`}>
+              Only when the room has a git repository. An agent that uses an existing session has no
+              worktree.
+            </p>
+          </div>
+
+          <div className="settings-actions">
+            <button type="submit" className="primary" disabled={!dirty}>
+              {busy ? "Saving…" : "Save"}
+            </button>
+            <button
+              type="button"
+              disabled={!dirty}
+              onClick={() => {
+                setDraft(saved);
+                setChecked(false);
+                setFailure(null);
+              }}
+            >
+              Undo changes
+            </button>
+          </div>
+        </fieldset>
+      </form>
+      <div aria-live="polite">{status !== null && <p className="hint">{status}</p>}</div>
+      {failure !== null && (
+        <p className="field-error" role="alert">
+          The defaults were not saved: {errorText(failure)}
+        </p>
+      )}
     </section>
   );
 }

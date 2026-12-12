@@ -7,6 +7,7 @@ import type { Effort } from "../../bindings/Effort";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
+import { thresholdError } from "./context";
 
 /** The longest member name (`MAX_NAME_LEN` in `src-tauri/src/model/mod.rs`). */
 export const MAX_NAME_LEN = 24;
@@ -30,7 +31,7 @@ export const EFFORT_LABELS: Record<Effort, string> = {
 export const EFFORTS = Object.keys(EFFORT_LABELS) as Effort[];
 
 /** The fields of the agent form that can have an error. */
-export type AgentField = "name" | "provider" | "worktree";
+export type AgentField = "name" | "provider" | "worktree" | "threshold";
 
 export type AgentErrors = Partial<Record<AgentField, string>>;
 
@@ -94,6 +95,20 @@ export function agentErrors(
   if (provider !== null) errors.provider = provider;
   const worktree = worktreeError(agent.worktree, repo);
   if (worktree !== null) errors.worktree = worktree;
+  // `null`: the default threshold, which is in the range.
+  const threshold = agent.compactThreshold === null ? null : thresholdError(agent.compactThreshold);
+  if (threshold !== null) errors.threshold = threshold;
+  return errors;
+}
+
+/**
+ * Checks an agent in the Edit dialog. The name, the provider and the worktree
+ * cannot change there, so only the threshold is checked.
+ */
+export function editErrors(agent: NewAgent): AgentErrors {
+  const errors: AgentErrors = {};
+  const threshold = agent.compactThreshold === null ? null : thresholdError(agent.compactThreshold);
+  if (threshold !== null) errors.threshold = threshold;
   return errors;
 }
 
