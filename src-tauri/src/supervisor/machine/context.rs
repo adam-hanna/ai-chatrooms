@@ -580,11 +580,24 @@ impl Machine {
             reason: RestartReason::Handoff,
             trigger,
         }));
-        self.context.report = None;
-        self.context.measure_due = false;
-        self.context.keep = None;
-        self.context.usage = None;
-        self.context.threshold_wait = None;
+        self.clear_context();
+    }
+
+    /// A new session replaces the old one (a restart with handoff, Start
+    /// fresh, a new session after `UnknownSession`): the context state of
+    /// the old session ends. The meter shows "not reported" until the first
+    /// `Usage` of the new session, and no `Usage` of the new session
+    /// measures a compaction of the old one. A queued request was for the
+    /// old session: it is dropped with no room event (section 8.2). A step
+    /// that runs keeps its own state.
+    pub(super) fn clear_context(&mut self) {
+        let context = &mut self.context;
+        context.report = None;
+        context.queued = None;
+        context.measure_due = false;
+        context.keep = None;
+        context.usage = None;
+        context.threshold_wait = None;
     }
 
     /// `EndSessionWithNote` failed: the old session row stays open with no
@@ -1263,6 +1276,126 @@ mod tests {
         );
         step(&mut m, Input::CompactDone(Ok(())));
         assert!(!m.context.measure_due);
+    }
+
+    /// The old session in a member: a meter of 90 of 100, a provider
+    /// compaction whose measure waits, and a Compact of the human queued in
+    /// the turn `t1`. Returns the input of the turn.
+    fn old_session_context(m: &mut Machine) -> InputId {
+        let input = begin_delivery(m, "t1");
+        step(m, usage(90, Some(100)));
+        step(m, compacted(CompactionCause::Provider, None));
+        step(m, human_compact(None));
+        assert!(m.context.measure_due);
+        assert_eq!(m.status().queued, Some(QueuedContext::Compact));
+        input
+    }
+
+    /// Runs the first turn `f1` of a new session `vendor` with a `Usage`,
+    /// and checks that nothing of the old session acts on it: no measure,
+    /// no step.
+    fn new_session_ignores_the_old_context(m: &mut Machine, vendor: &str) {
+        assert_eq!(m.status().context, None);
+        assert_eq!(m.status().queued, None);
+        step(m, Input::Started(Ok(SessionId::from(vendor))));
+        let effects = main(step(
+            m,
+            driver(DriverEvent::SessionReady {
+                session_id: SessionId::from(vendor),
+                route: Route::Subscription,
+            }),
+        ));
+        let first = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PromptFirstTurn(input, _) => Some(input.clone()),
+                _ => None,
+            })
+            .expect("the first turn");
+        step(m, Input::Prompted(first.clone(), Ok(TurnId::from("f1"))));
+        step(m, started("f1"));
+        let effects = main(step(m, usage(5, Some(100))));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::MeasureCompaction(_))),
+            "{effects:?}"
+        );
+        let effects = main(step(m, completed("f1", StopReason::Completed, vec![first])));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Compact(_) | Effect::PromptHandoff(_))),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+        assert_eq!(m.status().context, Some(report(5, Some(100), false)));
+    }
+
+    /// Review round 2 of PR #300, P2-1: Start fresh ends the context state
+    /// of the old session.
+    #[test]
+    fn start_fresh_ends_the_context_of_the_old_session() {
+        let mut m = quiet();
+        old_session_context(&mut m);
+        step(
+            &mut m,
+            driver(DriverEvent::Error {
+                message: "login".to_owned(),
+                kind: crate::drivers::ErrorKind::LoginNeeded,
+                recoverable: false,
+            }),
+        );
+        assert_eq!(m.state(), MemberState::Error);
+        let effects = main(step(&mut m, Input::StartFresh));
+        assert!(effects.contains(&Effect::Start), "{effects:?}");
+        new_session_ignores_the_old_context(&mut m, "s1");
+    }
+
+    /// Review round 2 of PR #300, P2-1: the new session after
+    /// `UnknownSession` ends the context state of the old session.
+    #[test]
+    fn a_new_session_after_unknown_session_ends_the_old_context() {
+        let mut m = quiet();
+        old_session_context(&mut m);
+        let effects = main(step(&mut m, driver(DriverEvent::Exited { code: None })));
+        assert!(effects.contains(&Effect::Resume(SessionId::from("s0"))));
+        let effects = main(step(
+            &mut m,
+            Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned()))),
+        ));
+        assert!(effects.contains(&Effect::Start), "{effects:?}");
+        new_session_ignores_the_old_context(&mut m, "s1");
+    }
+
+    /// Design 6.3: a pending Edit, then a queued compaction, then the claim.
+    /// One call at a time.
+    #[test]
+    fn an_edit_and_a_queued_compaction_run_one_after_the_other() {
+        let mut m = quiet();
+        let input = begin_delivery(&mut m, "t1");
+        step(&mut m, human_compact(None));
+        let mut settings = m.settings.clone();
+        settings.model = Some("other".to_owned());
+        step(&mut m, Input::Edited(settings));
+        let effects = main(step(
+            &mut m,
+            completed("t1", StopReason::Completed, vec![input]),
+        ));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Apply { .. })));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Compact(_) | Effect::Claim(_)))
+        );
+        let effects = main(step(&mut m, Input::Applied(Ok(()))));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Compact(_))));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Claim(_))));
+        let effects = main(step(&mut m, Input::CompactDone(Ok(()))));
+        assert!(
+            matches!(effects.last(), Some(Effect::Claim(_))),
+            "{effects:?}"
+        );
     }
 
     #[test]

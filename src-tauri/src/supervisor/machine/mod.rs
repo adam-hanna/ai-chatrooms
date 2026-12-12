@@ -1924,6 +1924,8 @@ impl Machine {
         self.open_route = None;
         self.resume_kind = None;
         self.start_kind = kind;
+        // #279: the context state of the old session ends with it.
+        self.clear_context();
     }
 
     /// `SetStatus(starting)`, `DropDriver`, `Start` with the first turn
@@ -2022,6 +2024,8 @@ impl Machine {
                 out.push(Effect::EndSession);
                 self.open_session = None;
                 self.open_route = None;
+                // #279: the context state of the old session ends with it.
+                self.clear_context();
                 // A handoff or a Start fresh that was not ready runs in the
                 // new session (`docs/design-m3.md`, section 6.5).
                 if let Some(kind) = self.resume_kind.take()
@@ -2850,7 +2854,11 @@ impl Machine {
                 self.open_new_session(out);
             }
         }
-        self.last_turn = Some(turn_id.clone());
+        // A turn with no `TurnStarted` has no row: a late event (a `Usage`)
+        // must not name it (review round 2 of PR #300).
+        if turn.begun {
+            self.last_turn = Some(turn_id.clone());
+        }
         if turn.handoff {
             // Section 8.6: the hook of `context.rs` decides the next step.
             // The turn has no delivery and is no progress.
@@ -9773,6 +9781,41 @@ mod tests {
             }
             world.finish();
             assert_eq!(world.m.state(), MemberState::Stopped);
+        }
+
+        /// Review round 2 of PR #300: a failed case of
+        /// `a_good_driver_brings_the_member_back_to_idle` (about one CI run
+        /// in a hundred). A `TurnCompleted` with no `TurnStarted` set
+        /// `last_turn`, and a later `Usage` named that turn, which has no
+        /// row.
+        #[test]
+        fn a_late_usage_never_names_a_turn_with_no_turn_started() {
+            let mut world = World::new(true);
+            world.give(Input::Begin);
+            for (action, choice) in [
+                (0, 0),
+                (0, 0),
+                (4, 0),
+                (0, 0),
+                (140, 16),
+                (248, 0),
+                (205, 0),
+                (68, 0),
+                (133, 0),
+                (142, 72),
+                (57, 0),
+                (81, 233),
+            ] {
+                if action % ACTIONS != 13 && action % ACTIONS != 14 {
+                    world.act(action, choice);
+                }
+            }
+            world.settle(&[]);
+            assert_eq!(world.m.state(), MemberState::Idle);
+            world.finish();
+            for turn in &world.begun {
+                assert!(world.ended.contains(turn), "{turn} did not end");
+            }
         }
 
         proptest! {
