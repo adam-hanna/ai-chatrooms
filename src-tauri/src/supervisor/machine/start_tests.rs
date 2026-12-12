@@ -65,7 +65,13 @@ fn turn_completed(id: &str, stop: StopReason, inputs: Vec<InputId>) -> Input {
 fn main_effects(effects: Vec<Effect>) -> Vec<Effect> {
     effects
         .into_iter()
-        .filter(|effect| !matches!(effect, Effect::Log(_) | Effect::SetStatus(_)))
+        // The room events of `context.rs` (#279) have their tests there.
+        .filter(|effect| {
+            !matches!(
+                effect,
+                Effect::Log(_) | Effect::SetStatus(_) | Effect::RoomEvent(_)
+            )
+        })
         .collect()
 }
 
@@ -547,7 +553,9 @@ fn an_aborted_handoff_turn_reaches_its_hook() {
     step(&mut m, turn_started("h1"));
     let effects = step(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
     assert!(
-        effects.contains(&Effect::Log("the handoff turn was aborted".to_owned())),
+        effects.contains(&Effect::Log(
+            "the handoff turn was aborted; the session stays".to_owned()
+        )),
         "{effects:?}"
     );
     assert!(

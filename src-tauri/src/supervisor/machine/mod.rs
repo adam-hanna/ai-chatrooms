@@ -1924,6 +1924,8 @@ impl Machine {
         self.open_route = None;
         self.resume_kind = None;
         self.start_kind = kind;
+        // #279: the context state of the old session ends with it.
+        self.clear_context();
     }
 
     /// `SetStatus(starting)`, `DropDriver`, `Start` with the first turn
@@ -2022,6 +2024,8 @@ impl Machine {
                 out.push(Effect::EndSession);
                 self.open_session = None;
                 self.open_route = None;
+                // #279: the context state of the old session ends with it.
+                self.clear_context();
                 // A handoff or a Start fresh that was not ready runs in the
                 // new session (`docs/design-m3.md`, section 6.5).
                 if let Some(kind) = self.resume_kind.take()
@@ -2568,6 +2572,14 @@ impl Machine {
             out.push(Effect::MarkCliTurn(id.clone()));
         }
         self.cli_turn = turn.id;
+        if turn.handoff {
+            // #279: the handoff request has no delivery. The restart failed,
+            // and the member is busy with the turn of the CLI.
+            self.on_handoff_turn_aborted(StopReason::Failed, out);
+            self.state = MemberState::Running;
+            self.set_status(out);
+            return;
+        }
         out.push(Effect::FinishInputs {
             inputs: vec![turn.input],
             turn: None,
@@ -2592,13 +2604,24 @@ impl Machine {
                 SafeId(turn.input.as_str())
             ),
         );
-        out.push(Effect::FinishInputs {
-            inputs: vec![turn.input],
-            turn: None,
-            outcome: InputOutcome::Retry {
-                count_attempt: false,
-            },
-        });
+        if turn.handoff {
+            // #279: the handoff request has no delivery. The restart failed.
+            self.on_handoff_turn_aborted(StopReason::Failed, out);
+            if self.state == MemberState::Compacting {
+                self.state = MemberState::Running;
+                if self.cli_turn.is_some() {
+                    self.set_status(out);
+                }
+            }
+        } else {
+            out.push(Effect::FinishInputs {
+                inputs: vec![turn.input],
+                turn: None,
+                outcome: InputOutcome::Retry {
+                    count_attempt: false,
+                },
+            });
+        }
         if self.cli_turn.is_none() {
             // Issue #278 (review round 1, P1-1): no turn runs now, so its
             // requests and its stop end, before the state check.
@@ -2630,6 +2653,8 @@ impl Machine {
         turn.id = None;
         turn.begun = false;
         turn.cli_ended = true;
+        // #279: the text of that turn is not the handoff note.
+        turn.text.clear();
         // A rate limit of that turn is not a rate limit of the input.
         turn.rate_limited = None;
         // Issue #278 (review round 1, P1-1): the turn ended, so its requests
@@ -2829,7 +2854,11 @@ impl Machine {
                 self.open_new_session(out);
             }
         }
-        self.last_turn = Some(turn_id.clone());
+        // A turn with no `TurnStarted` has no row: a late event (a `Usage`)
+        // must not name it (review round 2 of PR #300).
+        if turn.begun {
+            self.last_turn = Some(turn_id.clone());
+        }
         if turn.handoff {
             // Section 8.6: the hook of `context.rs` decides the next step.
             // The turn has no delivery and is no progress.
@@ -6439,28 +6468,34 @@ mod tests {
             input: 1,
             output: 2,
         };
+        // #279: a `Usage` also sends the meter in the status.
+        let effects = run(&mut m, Input::Driver(usage.clone()));
         assert_eq!(
-            run(&mut m, Input::Driver(usage.clone())),
-            vec![Effect::Transcript(TranscriptItem {
+            effects[0],
+            Effect::Transcript(TranscriptItem {
                 turn: turn("t1"),
                 event: usage
-            })]
+            })
         );
-        for late in [
-            DriverEvent::TextDelta {
+        let effects = step(
+            &mut m,
+            Input::Driver(DriverEvent::TextDelta {
                 text: "late".to_owned(),
-            },
-            DriverEvent::Compacted {
+            }),
+        );
+        assert!(
+            effects.iter().all(|e| matches!(e, Effect::Log(_))),
+            "{effects:?}"
+        );
+        // #279: a compaction of the provider changes no state; its room
+        // event and the reset of `seen` are in `context.rs`.
+        step(
+            &mut m,
+            Input::Driver(DriverEvent::Compacted {
                 cause: CompactionCause::Provider,
                 before_tokens: None,
-            },
-        ] {
-            let effects = step(&mut m, Input::Driver(late));
-            assert!(
-                effects.iter().all(|e| matches!(e, Effect::Log(_))),
-                "{effects:?}"
-            );
-        }
+            }),
+        );
         assert_eq!(m.state(), MemberState::Idle);
     }
 
@@ -6987,16 +7022,21 @@ mod tests {
             output: 1,
         };
         for event in [call, usage] {
+            // #279: a `Usage` also sends the meter in the status.
+            let effects = run(&mut m, Input::Driver(event.clone()));
             assert_eq!(
-                run(&mut m, Input::Driver(event.clone())),
-                vec![Effect::Transcript(TranscriptItem {
+                effects[0],
+                Effect::Transcript(TranscriptItem {
                     turn: turn("c1"),
                     event,
-                })]
+                })
             );
         }
         // A second `TurnStarted` while the turn runs is a stray.
         assert_eq!(run(&mut m, started("c2")), vec![]);
+        let mut idle = status(MemberState::Idle);
+        idle.context = m.status().context;
+        assert!(idle.context.is_some());
         assert_eq!(
             run(&mut m, completed("c1", StopReason::Completed, vec![])),
             vec![
@@ -7004,7 +7044,7 @@ mod tests {
                     turn: turn("c1"),
                     stop: StopReason::Completed,
                 },
-                Effect::SetStatus(status(MemberState::Idle)),
+                Effect::SetStatus(idle),
                 Effect::Claim(input(2)),
             ]
         );
@@ -8458,8 +8498,14 @@ mod tests {
         /// A driver call that the actor runs.
         #[derive(Debug, Clone, PartialEq)]
         enum Pending {
-            Launch { resume: bool },
+            Launch {
+                resume: bool,
+            },
             Prompt(InputId),
+            /// #279: `compact`.
+            Compact,
+            /// #279: the store write of `EndSessionWithNote`.
+            EndHandoff,
         }
 
         /// What the input of a step was, for the outcome checks.
@@ -8561,6 +8607,9 @@ mod tests {
             /// open row, if one is open, and starts a new session with a
             /// room event.
             fresh_asked: bool,
+            /// #279: a compaction or handoff step ran before the input of
+            /// this step.
+            step_before: bool,
         }
 
         /// An M3 input for the termination property (section 6.4): each one
@@ -8569,8 +8618,14 @@ mod tests {
             match choice % 10 {
                 0 => Input::StopTurn,
                 1 => Input::StartFresh,
+                // #279: a compaction (the policy `compact`) or a restart
+                // with handoff.
                 2 => Input::Context {
-                    request: ContextRequest::ByPolicy,
+                    request: if (choice / 10).is_multiple_of(2) {
+                        ContextRequest::ByPolicy
+                    } else {
+                        ContextRequest::Restart
+                    },
                     trigger: ContextTrigger::Human,
                 },
                 3 => Input::Answer {
@@ -8592,6 +8647,9 @@ mod tests {
                 let mut m = Machine::new(store_session.clone(), counter());
                 // Issue #278: Stop turn sends `Interrupt`.
                 m.capabilities.interrupt = true;
+                // #279: the compaction step.
+                m.capabilities.compact = true;
+                m.capabilities.compact_keep = true;
                 Self {
                     m,
                     store_row: store_session.clone(),
@@ -8630,6 +8688,7 @@ mod tests {
                     rows: HashMap::new(),
                     stop_was_asked: false,
                     fresh_asked: false,
+                    step_before: false,
                 }
             }
 
@@ -8761,6 +8820,8 @@ mod tests {
                     | (Input::Resumed(_), Some(Pending::Launch { resume: true }))
                     | (Input::ProviderFailed(_), Some(Pending::Launch { .. })) => true,
                     (Input::Prompted(id, _), Some(Pending::Prompt(pending))) => id == pending,
+                    (Input::CompactDone(_), Some(Pending::Compact))
+                    | (Input::HandoffEnded(_), Some(Pending::EndHandoff)) => true,
                     _ => false,
                 };
                 // Issue #150: the machine handles an exit at an `Exited` event,
@@ -8808,11 +8869,17 @@ mod tests {
                             self.started_session = Some(id.clone());
                         }
                         Input::Resumed(Ok(())) => self.driver_ready = true,
+                        // #279: one write ended the old row with the note.
+                        Input::HandoffEnded(Ok(())) => {
+                            self.store_session = None;
+                            self.store_row = None;
+                        }
                         _ => {}
                     }
                 }
                 let was_stopped = self.stopped;
                 self.stop_was_asked = self.m.stop_asked();
+                self.step_before = self.m.context.step_runs();
                 if matches!(input, Input::StartFresh) && self.m.state() == MemberState::Error {
                     self.fresh_asked = true;
                 }
@@ -8843,10 +8910,15 @@ mod tests {
                 let status = self.m.status();
                 assert_eq!(status.error.is_some(), status.state == MemberState::Error);
                 // Issue #278: requests make the member `needs_approval`.
-                assert!(!matches!(
-                    status.state,
-                    MemberState::Compacting | MemberState::Held
-                ));
+                // #279: `compacting` only in a step.
+                assert_ne!(status.state, MemberState::Held);
+                assert_eq!(
+                    status.state == MemberState::Compacting,
+                    self.m.context.step_runs()
+                        && !matches!(self.m.state(), MemberState::Error | MemberState::Stopped),
+                    "{:?}",
+                    self.m
+                );
                 if cause == Cause::Shutdown {
                     assert_eq!(self.m.state(), MemberState::Stopped);
                     assert_eq!(effects.last(), Some(&Effect::ShutdownDriver));
@@ -8894,6 +8966,9 @@ mod tests {
                         | Effect::PromptFirstTurn(..)
                         | Effect::Prompt(..)
                         | Effect::DropDriver
+                        | Effect::Compact(_)
+                        | Effect::PromptHandoff(_)
+                        | Effect::EndSessionWithNote { .. }
                 );
                 if is_call {
                     assert!(
@@ -9160,18 +9235,49 @@ mod tests {
                     }
                     Effect::CloseApprovals(None) => self.rows.clear(),
                     Effect::PermissionLog { .. } => {}
-                    // Issue #280: Start fresh adds `Restarted`.
-                    Effect::RoomEvent(_) => {
-                        assert!(std::mem::take(&mut self.fresh_asked), "{effect:?}");
+                    // #279: the compaction step, the handoff turn and the
+                    // write of the note.
+                    Effect::Compact(_) => {
+                        assert!(self.driver_live && self.driver_ready, "{effect:?}");
+                        assert!(self.cli_turn.is_none() && self.waiting.is_none());
+                        self.pending = Some(Pending::Compact);
                     }
+                    Effect::PromptHandoff(id) => {
+                        assert!(self.driver_live && self.driver_ready, "{effect:?}");
+                        assert!(self.cli_turn.is_none() && self.waiting.is_none());
+                        self.pending = Some(Pending::Prompt(id.clone()));
+                        // As a first turn: the CLI starts no turn of its own
+                        // during it.
+                        self.first_prompt = true;
+                        self.exit_in_prompt = false;
+                    }
+                    Effect::EndSessionWithNote { vendor, .. } => {
+                        assert_eq!(Some(vendor), self.store_session.as_ref());
+                        self.pending = Some(Pending::EndHandoff);
+                    }
+                    Effect::RoomEvent(kind) => match kind {
+                        // Issue #280: Start fresh adds `Restarted`.
+                        RoomEventKind::Restarted {
+                            reason: crate::model::RestartReason::StartFresh,
+                            ..
+                        } => {
+                            assert!(std::mem::take(&mut self.fresh_asked), "{effect:?}");
+                        }
+                        // #279: a compaction of the provider can come in
+                        // each state.
+                        RoomEventKind::Compacted { .. } => {}
+                        // #279: the end of a compaction or handoff step that
+                        // ran before this input.
+                        RoomEventKind::CompactionFailed { .. }
+                        | RoomEventKind::Restarted { .. }
+                        | RoomEventKind::RestartFailed { .. } => {
+                            assert!(self.step_before, "{effect:?} with no step");
+                        }
+                        _ => panic!("{effect:?}: the machine sends no such room event"),
+                    },
                     // The first turn of the new session completed.
-                    Effect::MarkReady => {}
-                    Effect::Compact(_)
-                    | Effect::MeasureCompaction(_)
-                    | Effect::ResetSeen
-                    | Effect::PromptHandoff(_)
-                    | Effect::EndSessionWithNote { .. }
-                    | Effect::Apply { .. } => {
+                    Effect::MarkReady | Effect::MeasureCompaction(_) | Effect::ResetSeen => {}
+                    Effect::Apply { .. } => {
                         panic!("{effect:?}: no input of this test gives this effect here");
                     }
                 }
@@ -9454,7 +9560,7 @@ mod tests {
                 let prompt_ok = match &self.pending {
                     None => true,
                     Some(Pending::Prompt(_)) => !self.first_prompt,
-                    Some(Pending::Launch { .. }) => false,
+                    Some(Pending::Launch { .. } | Pending::Compact | Pending::EndHandoff) => false,
                 };
                 // A background task of the agent needs a turn that ran: the
                 // session is durable.
@@ -9574,6 +9680,16 @@ mod tests {
                         }
                         self.give(Input::Prompted(input, Ok(turn_id)));
                     }
+                    Some(Pending::Compact) => {
+                        if event_first {
+                            self.give(Input::Driver(DriverEvent::Compacted {
+                                cause: CompactionCause::Requested,
+                                before_tokens: Some(10),
+                            }));
+                        }
+                        self.give(Input::CompactDone(Ok(())));
+                    }
+                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Ok(()))),
                     None => {}
                 }
             }
@@ -9624,6 +9740,10 @@ mod tests {
                         self.give(Input::Started(Err(error)));
                     }
                     Some(Pending::Prompt(input)) => self.give(Input::Prompted(input, Err(error))),
+                    Some(Pending::Compact) => self.give(Input::CompactDone(Err(error))),
+                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Err(
+                        StoreError::Corrupt("locked".to_owned()),
+                    ))),
                     None => {}
                 }
             }
@@ -9661,6 +9781,41 @@ mod tests {
             }
             world.finish();
             assert_eq!(world.m.state(), MemberState::Stopped);
+        }
+
+        /// Review round 2 of PR #300: a failed case of
+        /// `a_good_driver_brings_the_member_back_to_idle` (about one CI run
+        /// in a hundred). A `TurnCompleted` with no `TurnStarted` set
+        /// `last_turn`, and a later `Usage` named that turn, which has no
+        /// row.
+        #[test]
+        fn a_late_usage_never_names_a_turn_with_no_turn_started() {
+            let mut world = World::new(true);
+            world.give(Input::Begin);
+            for (action, choice) in [
+                (0, 0),
+                (0, 0),
+                (4, 0),
+                (0, 0),
+                (140, 16),
+                (248, 0),
+                (205, 0),
+                (68, 0),
+                (133, 0),
+                (142, 72),
+                (57, 0),
+                (81, 233),
+            ] {
+                if action % ACTIONS != 13 && action % ACTIONS != 14 {
+                    world.act(action, choice);
+                }
+            }
+            world.settle(&[]);
+            assert_eq!(world.m.state(), MemberState::Idle);
+            world.finish();
+            for turn in &world.begun {
+                assert!(world.ended.contains(turn), "{turn} did not end");
+            }
         }
 
         proptest! {
