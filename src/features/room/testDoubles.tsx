@@ -121,6 +121,7 @@ export function fakeRoomCalls(change: Partial<RoomCalls> = {}): RoomCalls {
     stopTurn: () => Promise.resolve(),
     startFresh: () => Promise.resolve(),
     editMember: () => Promise.resolve(),
+    memberSettings: () => Promise.reject(new Error("no settings in this test")),
     listSessions: () => Promise.resolve([]),
     describeSession: () => Promise.reject(new Error("no session in this test")),
     listRules: () => Promise.resolve([]),

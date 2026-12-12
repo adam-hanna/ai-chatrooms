@@ -2,6 +2,7 @@
 // the agent form with its catch-up part.
 
 import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOption } from "../../bindings/ModelOption";
@@ -13,9 +14,15 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
-import { AgentForm, CATCH_UP_DEFAULT, catchUpError } from "../agentForm/AgentForm";
+import {
+  AgentForm,
+  CATCH_UP_DEFAULT,
+  catchUpError,
+  type SessionsApi,
+} from "../agentForm/AgentForm";
 import { agentErrors, hasErrors } from "../agentForm/validate";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
+import { type ChangedDefaults, defaultFields, withDefaults, withPolicy } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
 export type AddAgentProps = {
@@ -29,7 +36,24 @@ export type AddAgentProps = {
   onAddAgent: (member: NewMember) => Promise<void>;
   /** Closes the form: after an add, and for Cancel. */
   onClose: () => void;
+  /** M3: the defaults for new agents (PRD 11.8), or `undefined` before the first read. */
+  defaults?: AgentDefaults | undefined;
+  /** M3: the last read of the defaults failed. */
+  defaultsFailed?: boolean | undefined;
+  /** M3: the existing sessions of a provider (section 13.5). */
+  sessions?: SessionsApi | undefined;
 };
+
+/**
+ * A new agent with the defaults of the settings page (docs/design-m3.md,
+ * section 12): the preset and the threshold. With no defaults (before the
+ * read, or after a failed read), the built-in defaults: never Full auto.
+ * The context policy stays `null` until the add (`withPolicy`), because it
+ * depends on the moderator toggle.
+ */
+export function newAgent(provider: string, defaults: AgentDefaults | undefined): NewAgent {
+  return { ...emptyAgent(provider), ...defaultFields(defaults) };
+}
 
 /**
  * The names that a new agent cannot have: each member of the room, also the
@@ -66,7 +90,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const { room, members, providers, repo } = props;
   const id = useId();
   const [agent, setAgent] = useState<NewAgent>(() =>
-    emptyAgent(providers.find((status) => status.usable)?.id ?? ""),
+    newAgent(providers.find((status) => status.usable)?.id ?? "", props.defaults),
   );
   const [catchUp, setCatchUp] = useState<CatchUp>({
     kind: "last_messages",
@@ -76,10 +100,28 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  // The default fields that the user changed. The defaults that come after
+  // the form opened apply to the other ones.
+  const changed = useRef<ChangedDefaults>({ permissionPreset: false, compactThreshold: false });
 
   useEffect(() => {
     heading.current?.focus();
   }, []);
+
+  // The defaults came (or changed) while the form is open.
+  useEffect(() => {
+    setAgent((current) => withDefaults(current, props.defaults, changed.current));
+  }, [props.defaults]);
+
+  function change(next: NewAgent): void {
+    if (next.permissionPreset !== agent.permissionPreset) {
+      changed.current.permissionPreset = true;
+    }
+    if (next.compactThreshold !== agent.compactThreshold) {
+      changed.current.compactThreshold = true;
+    }
+    setAgent(next);
+  }
 
   const taken = takenNames(members);
   const errors = agentErrors(agent, providers, repo, taken);
@@ -98,7 +140,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
     setBusy(true);
     try {
       await props.onAddAgent({
-        agent: trimmed(agent),
+        agent: withPolicy(trimmed(agent), props.defaults),
         catchUp: catchUpOf(catchUp),
         adopt: null,
       });
@@ -132,10 +174,19 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
             roomHasModerator={room.hasModerator}
             listModels={props.listModels}
             catchUp={{ value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp }}
-            onChange={setAgent}
+            onChange={change}
             takenNames={taken}
             showErrors={showErrors}
+            mode="add"
+            defaults={props.defaults}
+            sessions={props.sessions}
           />
+          {props.defaults === undefined && props.defaultsFailed === true && (
+            <p className="hint">
+              The defaults for new agents could not be read. The form uses the built-in defaults
+              (Edit in worktree).
+            </p>
+          )}
           {full && (
             <p className="field-error">
               A room has at most {MAX_AGENTS} agents. Remove an agent before you add one.
