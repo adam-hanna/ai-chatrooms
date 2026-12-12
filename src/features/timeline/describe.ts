@@ -3,6 +3,7 @@
 // filters and the place of each room event. No React and no DOM.
 
 import type { CatchUpKind } from "../../bindings/CatchUpKind";
+import type { ContextTrigger } from "../../bindings/ContextTrigger";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
@@ -10,6 +11,7 @@ import type { RoomEventKind } from "../../bindings/RoomEventKind";
 import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { RoutingDecisionView } from "../../bindings/RoutingDecisionView";
 import { isRemoved } from "../../state/members";
+import { tokensText } from "../members/contextText";
 
 /** The label of each kind (PRD 7.1). */
 export const KIND_LABELS: Record<MessageKind, string> = {
@@ -239,7 +241,9 @@ export function eventParts(
     case "member_joined":
       return [
         actorPart(members, kind.member, true),
-        ` joined the room.${CATCH_UP_TEXT[kind.catchUp] ?? ""}`,
+        // M3: an adopted session (docs/design-m3.md, section 9.2).
+        kind.adopted === true ? " joined the room with its own session." : " joined the room.",
+        CATCH_UP_TEXT[kind.catchUp] ?? "",
       ];
     case "member_left":
       return [actorPart(members, kind.member, true), " left the room."];
@@ -276,16 +280,77 @@ export function eventParts(
       return ["The room settings changed."];
     case "brief_changed":
       return ["The brief changed. Agents get the new brief with their next turn."];
-    // M3 (docs/design-m3.md, section 3.4): issue #282 writes the texts.
+    // M3 (docs/design-m3.md, sections 3.4 and 13.4).
     case "compacted":
+      return [
+        actorPart(members, kind.member, true),
+        compactedText(kind.beforeTokens, kind.afterTokens),
+        kind.cause === "provider" ? " (by its CLI)." : `${triggerText(kind.trigger)}.`,
+      ];
     case "compaction_failed":
+      return [
+        actorPart(members, kind.member, true),
+        `: the compaction failed${triggerText(kind.trigger)}. Its context stays as it was.`,
+      ];
     case "restarted":
+      return kind.reason === "start_fresh"
+        ? [
+            actorPart(members, kind.member, true),
+            " started fresh: a new session with the last messages of the room.",
+          ]
+        : [
+            actorPart(members, kind.member, true),
+            ` restarted with a handoff note${triggerText(kind.trigger)}.`,
+          ];
     case "restart_failed":
+      return [
+        actorPart(members, kind.member, true),
+        ": the restart with a handoff note failed. Its session stays.",
+      ];
     case "member_edited":
+      return [actorPart(members, kind.member, true), " was edited."];
     case "full_auto_notice":
-      return ["Room event."];
+      return [
+        "These agents run on Full auto because an earlier version had no other preset: ",
+        ...listParts(members, kind.members),
+        ". Use Edit to change it.",
+      ];
     default:
       return unknownValue(kind, ["Room event."]);
+  }
+}
+
+/**
+ * The size of a compaction (section 8.3): "was compacted: 182k → 41k
+ * tokens". The hub writes `afterTokens` later into the same event (section
+ * 8.4), so the text changes when the event comes again.
+ */
+function compactedText(before: number | null, after: number | null): string {
+  if (before !== null && after !== null) {
+    return ` was compacted: ${tokensText(before)} → ${tokensText(after)} tokens`;
+  }
+  if (before !== null) {
+    return ` was compacted at ${tokensText(before)} tokens`;
+  }
+  if (after !== null) {
+    return ` was compacted: now ${tokensText(after)} tokens`;
+  }
+  return " was compacted";
+}
+
+/** Who asked for a compaction or a restart, as the end of a line. */
+function triggerText(trigger: ContextTrigger | null): string {
+  switch (trigger) {
+    case null:
+      return "";
+    case "human":
+      return " (you asked)";
+    case "moderator":
+      return " (the moderator asked)";
+    case "threshold":
+      return " (the threshold)";
+    default:
+      return unknownValue(trigger, "");
   }
 }
 
@@ -295,7 +360,14 @@ export function eventMembers(kind: RoomEventKind): string[] {
     case "member_joined":
     case "member_left":
     case "turn_limit_hit":
+    case "compacted":
+    case "compaction_failed":
+    case "restarted":
+    case "restart_failed":
+    case "member_edited":
       return [kind.member];
+    case "full_auto_notice":
+      return kind.members;
     case "close_proposed":
       return [kind.by];
     default:

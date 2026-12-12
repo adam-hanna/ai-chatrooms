@@ -442,9 +442,11 @@ describe("Add agent", () => {
           prompt: "",
           isModerator: false,
           worktree: false,
-          permissionPreset: "full_auto",
-          contextPolicy: null,
-          compactThreshold: null,
+          // M3: the built-in defaults, because the panel has no defaults
+          // (docs/design-m3.md, section 12). Never Full auto.
+          permissionPreset: "edit_worktree",
+          contextPolicy: "compact",
+          compactThreshold: 75,
         },
         catchUp: { kind: "last_messages", count: 7 },
         adopt: null,

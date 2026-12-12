@@ -24,6 +24,7 @@ command_list! {
     describe_session,
     edit_member,
     get_agent_defaults,
+    get_member_settings,
     get_room,
     get_template,
     inspect_repo,

@@ -205,6 +205,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         transcript={state.transcript}
         transcriptError={state.readErrors.transcript}
         agentDefaults={state.agentDefaults}
+        agentDefaultsFailed={state.readErrors.agentDefaults !== null}
       />
     );
   }
@@ -261,6 +262,7 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     stopTurn: (memberId) => actions.stopTurn(memberId),
     startFresh: (memberId) => actions.startFresh(memberId),
     editMember: (memberId, settings) => actions.editMember(memberId, settings),
+    memberSettings: (memberId) => actions.getMemberSettings(memberId),
     listSessions: (provider) => actions.listSessions(roomId, provider),
     describeSession: (provider, sessionId) => actions.describeSession(provider, sessionId),
     listRules: (memberId) => actions.listApprovalRules(memberId),
