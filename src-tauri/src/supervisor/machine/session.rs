@@ -33,8 +33,14 @@
 //!   values of the process go to the driver: `Apply` with only the changed
 //!   parts. No claim occurs while the call is pending. A batch that comes
 //!   for a claim that was open at the Edit returns with no attempt, and the
-//!   member claims again after the apply step. Thus no turn starts with the
-//!   old values after the Edit.
+//!   member claims again after the apply step. The actor gives this order:
+//!   it reads its inbox only when its queue is empty, so the command of an
+//!   Edit can wait behind the answer of a claim. When a claim gives a batch,
+//!   the actor thus reads the member row first and gives `Edited` before
+//!   `Claimed` when the settings changed (`actor::session::edited_before_batch`).
+//!   The hub writes the row before it answers the Edit, and the same hub
+//!   task answers the claim. Thus no turn starts with the old values after
+//!   the Edit command returned.
 //! - **`Applied(Ok)`**: the process has the new values. The claim follows.
 //! - **`Applied(Err(RestartNeeded))` or `Err(Unsupported)`**: the reload
 //!   (`DropDriver`, then the M1 `Resume` of the open session with the new

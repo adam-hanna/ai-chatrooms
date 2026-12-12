@@ -104,6 +104,32 @@ pub(super) async fn apply(
         .await;
 }
 
+/// A claim gave a batch: an Edit that the hub wrote and answered before
+/// this batch goes to the machine first (`docs/design-m3.md`, section
+/// 10.1). The actor reads its inbox only when its queue is empty, so the
+/// command `Edited` of that Edit is still in the inbox. The hub writes the
+/// row before it answers the Edit, and the same hub task answers the claim,
+/// so the row has the new settings. The machine then returns the batch
+/// with no attempt and applies first. The command `Edited` that comes later
+/// finds the same settings and changes nothing. With equal settings this
+/// gives no input, so it cannot loop. A failed read gives no input: the
+/// command `Edited` still comes.
+pub(super) async fn edited_before_batch(actor: &mut Actor) {
+    let read = actor.ctx.store.member(&actor.member.id).await;
+    match read {
+        Ok(Some(row)) if row.agent_settings() != actor.member.agent_settings() => {
+            tracing::debug!(member = %actor.id(), "an Edit comes before the claimed batch");
+            let settings = row.agent_settings();
+            actor.member = row;
+            actor.ready.push_back(Input::Edited(settings));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::debug!(member = %actor.id(), %error, "cannot read the member before the batch");
+        }
+    }
+}
+
 /// The text of the first turn `Adopted` and its copy for the `turns` row
 /// (section 11.5).
 pub(super) async fn adopt_first_turn(actor: &mut Actor) -> Result<(String, String), DriverError> {

@@ -1282,6 +1282,11 @@ impl Actor {
                 match answer {
                     Ok(claim) => {
                         self.effect_ok("Claim");
+                        if matches!(claim, Claim::Batch(_)) {
+                            // An Edit that the hub answered before this batch
+                            // comes first (`docs/design-m3.md`, 10.1; #280).
+                            session::edited_before_batch(self).await;
+                        }
                         self.ready.push_back(match claim {
                             Claim::Batch(batch) => Input::Claimed(input, Some(batch)),
                             Claim::Nothing => Input::Claimed(input, None),

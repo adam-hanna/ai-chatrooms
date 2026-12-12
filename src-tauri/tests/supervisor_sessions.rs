@@ -754,3 +754,66 @@ async fn start_fresh_ends_the_session_and_sends_the_start_fresh_first_turn() {
     .await;
     shut_down(&core, &h.fake).await;
 }
+
+/// Review round 2 of PR #299: an Edit and a message at the same time. Each
+/// prompt that the driver gets after the Edit command returned comes after
+/// the new preset (design-m3 10.1). Both orders, several rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_prompt_after_the_edit_returned_has_the_old_preset() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, vec![agent("worker")]).await;
+    let member = ids["worker"].clone();
+    for round in 0..16 {
+        let preset = if round % 2 == 0 {
+            PermissionPreset::Ask
+        } else {
+            PermissionPreset::EditWorktree
+        };
+        let before = h.fake.calls(&member).len();
+        let settings = AgentSettings {
+            permission_preset: preset,
+            ..settings_of("worker")
+        };
+        let body = format!("the task of round {round}");
+        let edit = async {
+            edit_member_with(&core, member.clone(), settings)
+                .await
+                .unwrap();
+            // The count of calls when the command returned.
+            h.fake.calls(&member).len()
+        };
+        let post = post(&core, &room, "worker", &body);
+        let (returned_at, seq) = if round % 4 < 2 {
+            tokio::join!(edit, post)
+        } else {
+            let (seq, returned_at) = tokio::join!(post, edit);
+            (returned_at, seq)
+        };
+        wait_done(&h.sink, &core, &room, seq, &member).await;
+        wait_calls(
+            &h.sink,
+            &h.fake,
+            &member,
+            "the preset is applied",
+            |calls| calls[before..].contains(&FakeCall::SetPermissionPreset(preset)),
+        )
+        .await;
+        let calls = h.fake.calls(&member);
+        let applied = before
+            + calls[before..]
+                .iter()
+                .position(|call| *call == FakeCall::SetPermissionPreset(preset))
+                .unwrap_or_else(|| panic!("no preset call in {calls:?}"));
+        for (index, call) in calls.iter().enumerate().skip(returned_at) {
+            if matches!(call, FakeCall::Prompt(_)) {
+                assert!(
+                    index > applied,
+                    "round {round}: a prompt after the Edit returned came before the new preset: {:?}",
+                    &calls[before..]
+                );
+            }
+        }
+    }
+    shut_down(&core, &h.fake).await;
+}
