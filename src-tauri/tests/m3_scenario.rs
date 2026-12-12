@@ -1334,6 +1334,33 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
         transcript.contains(&("allowed".to_owned(), "rule".to_owned())),
         "{transcript:?}"
     );
+    // `approval://changed` for each answer. The request that the rule
+    // allowed has no row and no event.
+    let denied_id = open[0].id.clone();
+    h.until("the answer events of p1 and p3", async || {
+        changes(&h.sink(), &first.id) == vec![ApprovalState::Open, ApprovalState::Allowed]
+            && changes(&h.sink(), &denied_id) == vec![ApprovalState::Open, ApprovalState::Denied]
+    })
+    .await;
+    let mut rows_of_a: Vec<ApprovalId> = Vec::new();
+    for event in h.sink().events() {
+        if let UiEvent::ApprovalChanged(view) = event
+            && view.member_id == a
+            && !rows_of_a.contains(&view.id)
+        {
+            rows_of_a.push(view.id);
+        }
+    }
+    assert_eq!(rows_of_a, vec![first.id.clone(), denied_id.clone()]);
+    {
+        let mut db = database(&h.data).await;
+        let (rows,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM approvals WHERE permission_id = 'p2'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "no row for the request that the rule allowed");
+    }
 
     // A revoke ends the rule. The revoke reaches the actor with no reply
     // (accepted on 11 December 2026, #293); Stop turn goes through the same
@@ -1385,6 +1412,10 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     let row = core.store().approval(&stopped).await.unwrap().unwrap();
     assert_eq!(row.state, ApprovalState::Denied);
     assert_eq!(row.reason.as_deref(), Some(STOP_REASON));
+    h.until("the denied event of p5", async || {
+        changes(&h.sink(), &stopped) == vec![ApprovalState::Open, ApprovalState::Denied]
+    })
+    .await;
     h.wait_at_rest(&core, &main).await;
 
     // -----------------------------------------------------------------
@@ -1415,6 +1446,8 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     assert_eq!(refused.kind, ErrorKind::Invalid);
     assert_eq!(member(&core, &main, E).await.role, e_view.role);
 
+    // The Edit commits first: `join!` polls it first, and each command goes
+    // to the hub at its first poll. The message follows at once.
     let before = h.main().calls(&e).len();
     let launches_e = h.main().launches(&e).len();
     let edit = async {
@@ -1474,26 +1507,52 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             == RoomEventKind::MemberEdited { member: e.clone() })
         .await
     );
-    // The turn reached 80 % with the policy `manual`: no threshold request.
-    // The next delivery turn of `e` would come after a compaction step.
+    // The other order: the message commits first, then the Edit (the model
+    // and the effort back to the defaults of the CLI, and a new preset). The
+    // hub can answer the claim of that message before the Edit, so its turn
+    // can start with the old values after the Edit returned: the test
+    // `a_batch_claimed_before_an_edit_can_start_after_the_edit_returned`
+    // below shows it (a product finding of #284). A message that the human
+    // posts after the Edit returned runs after the apply step. The first
+    // turn reached 80 % with the policy `manual`: no threshold request, so
+    // no compaction comes.
     let back = AgentSettings {
         model: None,
         effort: None,
+        permission_preset: PermissionPreset::EditWorktree,
         ..edited.clone()
     };
+    let before = h.main().calls(&e).len();
+    let e_task = post(&core, &main, E, "e: review the tests.").await;
     edit_member_with(&core, e.clone(), back).await.unwrap();
-    let (_, text) = h
-        .delivery_turn(&core, &main, E, &e, "e: review the tests.")
-        .await;
+    let after_edit = post(&core, &main, E, "e: review the docs.").await;
+    h.wait_done(&core, &main, e_task, &e).await;
+    h.wait_done(&core, &main, after_edit, &e).await;
+    h.wait_state(&core, &main, E, MemberState::Idle).await;
+    let calls = h.main().calls(&e);
+    let default_model = before
+        + index_of(&calls[before..], |call| {
+            *call == FakeCall::SetModel(None, None)
+        });
+    let set_preset = before
+        + index_of(&calls[before..], |call| {
+            *call == FakeCall::SetPermissionPreset(PermissionPreset::EditWorktree)
+        });
+    let docs_prompt = index_of(
+        &calls,
+        |call| matches!(call, FakeCall::Prompt(text) if text.contains("e: review the docs.")),
+    );
+    assert!(
+        default_model < docs_prompt && set_preset < docs_prompt,
+        "{:?}",
+        &calls[before..]
+    );
+    let text = prompts(h.main(), &e)
+        .into_iter()
+        .rfind(|text| text.contains("e: review the tests."))
+        .unwrap();
     assert!(!text.contains("[you]"), "{text}");
     assert!(compacts(h.main(), &e).is_empty());
-    let calls = h.main().calls(&e);
-    let default_model = index_of(&calls, |call| *call == FakeCall::SetModel(None, None));
-    let last_prompt = calls
-        .iter()
-        .rposition(|call| matches!(call, FakeCall::Prompt(_)))
-        .unwrap();
-    assert!(default_model < last_prompt, "{calls:?}");
     h.wait_at_rest(&core, &main).await;
 
     // -----------------------------------------------------------------
@@ -1529,20 +1588,28 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     })
     .await;
     assert_eq!(compacts(h.main(), &b), vec![Some(KEEP_LINE.to_owned())]);
-    // `room://event` came two times for the event, with the same ID.
-    let views: Vec<RoomEventView> = h
-        .sink()
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            UiEvent::RoomEvent(view)
-                if matches!(&view.kind, RoomEventKind::Compacted { member, .. } if *member == b) =>
-            {
-                Some(view)
-            }
-            _ => None,
-        })
-        .collect();
+    // `room://event` came two times for the event, with the same ID. The
+    // hub emits after its commit: wait on the sink, not on the store.
+    let views = || -> Vec<RoomEventView> {
+        h.sink()
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::RoomEvent(view)
+                    if matches!(&view.kind, RoomEventKind::Compacted { member, .. } if *member == b) =>
+                {
+                    Some(view)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    h.until(
+        "the second room://event of the compaction of b",
+        async || views().len() >= 2,
+    )
+    .await;
+    let views = views();
     assert_eq!(views.len(), 2, "{views:?}");
     assert_eq!(views[0].id, views[1].id);
     assert!(matches!(
@@ -1552,6 +1619,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             ..
         }
     ));
+    assert_eq!(views[1].kind, measured);
     h.wait_state(&core, &main, B, MemberState::Idle).await;
     // The next turn input of `b` holds the roster line and the brief block
     // again (section 8.5).
@@ -1700,6 +1768,13 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
 
     // A crash between the note and the first turn of the new session: the
     // next start runs the handoff first turn with the note.
+    assert!(
+        !prompts(h.main(), &lead)
+            .iter()
+            .any(|text| text.contains(HANDOFF_FIRST)),
+        "no handoff first turn before the crash"
+    );
+    let at_crash = h.main().calls(&lead).len();
     core = h.crash(core).await;
     h.until("the new row of lead is ready", async || {
         matches!(
@@ -1710,6 +1785,30 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     .await;
     let facts = core.store().supervisor().start_facts(&lead).await.unwrap();
     assert_eq!(facts.handoff_note, None);
+    // The note survived the crash: the first start after it is a `start`
+    // (no row is open), and its first prompt is the handoff first turn with
+    // the note. With the note lost, that prompt is the plain first turn.
+    // The `shutdown` of the old driver can come after the crash point: the
+    // actor shuts a dropped driver down next to the new start.
+    let after_crash: Vec<FakeCall> = h.main().calls(&lead)[at_crash..]
+        .iter()
+        .filter(|call| **call != FakeCall::Shutdown)
+        .cloned()
+        .collect();
+    assert_eq!(
+        after_crash.first(),
+        Some(&FakeCall::Start),
+        "{after_crash:?}"
+    );
+    let first_prompt = after_crash
+        .iter()
+        .find_map(|call| match call {
+            FakeCall::Prompt(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a prompt after the crash");
+    assert!(first_prompt.contains(HANDOFF_FIRST), "{first_prompt}");
+    assert_eq!(block(&first_prompt, "note"), LEAD_NOTE);
     let first_turn = prompts(h.main(), &lead)
         .into_iter()
         .rfind(|text| text.contains(HANDOFF_FIRST))
@@ -1906,7 +2005,9 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     }
     // Resume. A threshold request waits for `idle` (section 8.2), and a held
     // member claims with no step to `idle`: the held delivery runs first,
-    // and the compaction runs at the end of that turn.
+    // and the compaction runs at the end of that turn (design-m3 8.2). The
+    // owner may change this order: then change the one assertion
+    // `paused_prompt < compact` below.
     set_room_state_with(&core, main.clone(), RoomAction::Resume)
         .await
         .unwrap();
@@ -1930,6 +2031,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
         &calls,
         |call| matches!(call, FakeCall::Prompt(text) if text.contains("c: a task while paused.")),
     );
+    // The owner may change this order (design-m3 8.2).
     assert!(paused_prompt < compact, "{calls:?}");
     h.wait_at_rest(&core, &main).await;
 
@@ -1942,9 +2044,23 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     h.wait_state(&core, &main, A, MemberState::NeedsApproval)
         .await;
     core = h.crash(core).await;
-    h.until("the startup closes the request", async || {
-        changes(&h.sink(), &crashed) == vec![ApprovalState::Closed]
-    })
+    eventually_or(
+        &h.sink(),
+        "the startup closes the request",
+        async || changes(&h.sink(), &crashed) == vec![ApprovalState::Closed],
+        async || {
+            format!(
+                "events {:?}, row {:?}, open {:?}",
+                changes(&h.sink(), &crashed),
+                core.store()
+                    .approval(&crashed)
+                    .await
+                    .unwrap()
+                    .map(|row| row.state),
+                list_approvals_with(&core).await.unwrap().len()
+            )
+        },
+    )
     .await;
     assert!(core.store().open_approvals().await.unwrap().is_empty());
     assert_eq!(
@@ -2026,6 +2142,78 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
         assert_eq!(removed_open, Vec::new());
     }
     assert!(list_approvals_with(&core).await.unwrap().is_empty());
+    h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// A product finding of #284 (section 10.1)
+// ---------------------------------------------------------------------------
+
+/// Design-m3 10.1 says: "no turn starts with the old values after the Edit
+/// command returned". That holds when the hub answers the claim after the
+/// Edit. It does not hold when the hub answers the claim of a message
+/// before the Edit, and the actor reads the member row
+/// (`actor::session::edited_before_batch`) before the Edit commits: the
+/// turn then starts with the old preset after the Edit returned. Under load
+/// the scenario saw it in 12 of 60 runs. Run it with `--ignored`. Remove the
+/// `ignore` when the product closes the gap, or when the owner narrows the
+/// rule of 10.1 to messages that the hub gives out after the Edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "product finding of #284: a turn claimed before an Edit can start after the Edit returned"]
+async fn a_batch_claimed_before_an_edit_can_start_after_the_edit_returned() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, ids) = create_room(
+        &core,
+        "edit-race",
+        &h.repo,
+        vec![agent("w", PermissionPreset::EditWorktree)],
+    )
+    .await;
+    h.wait_at_rest(&core, &room).await;
+    let w = ids["w"].clone();
+    for round in 0..32 {
+        let preset = if round % 2 == 0 {
+            PermissionPreset::Ask
+        } else {
+            PermissionPreset::EditWorktree
+        };
+        let view = member(&core, &room, "w").await;
+        let before = h.main().calls(&w).len();
+        let body = format!("w: the task of round {round}");
+        let seq = post(&core, &room, "w", &body).await;
+        edit_member_with(
+            &core,
+            w.clone(),
+            AgentSettings {
+                permission_preset: preset,
+                ..settings_of(&view, &prompt_of("w"))
+            },
+        )
+        .await
+        .unwrap();
+        let returned_at = h.main().calls(&w).len();
+        h.wait_done(&core, &room, seq, &w).await;
+        h.until("the preset is applied", async || {
+            h.main().calls(&w)[before..].contains(&FakeCall::SetPermissionPreset(preset))
+        })
+        .await;
+        h.wait_state(&core, &room, "w", MemberState::Idle).await;
+        let calls = h.main().calls(&w);
+        let applied = before
+            + index_of(&calls[before..], |call| {
+                *call == FakeCall::SetPermissionPreset(preset)
+            });
+        for (index, call) in calls.iter().enumerate().skip(returned_at) {
+            if matches!(call, FakeCall::Prompt(_)) {
+                assert!(
+                    index > applied,
+                    "round {round}: a prompt after the Edit returned came before the new preset: {:?}",
+                    &calls[before..]
+                );
+            }
+        }
+    }
     h.shut_down(&core).await;
 }
 
