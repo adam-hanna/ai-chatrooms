@@ -26,7 +26,7 @@
 //! The sequences of section 6.4 are in `mod.rs`: `issue_compact`,
 //! `prompt_handoff` and `restart_with_handoff`. The room events of this file
 //! go out as `Effect::RoomEvent`. The machine does not know the ID of its
-//! member: the actor writes it into the event (`actor::context::own_event`).
+//! member: the actor writes it into the event (`own_event` in `actor/mod.rs`).
 //! [`ContextPart`] holds the state of this file.
 //!
 //! The rules (issue #279):
@@ -1343,6 +1343,38 @@ mod tests {
         assert!(effects.contains(&Effect::Resume(SessionId::from("s0"))));
         assert_eq!(m.state(), MemberState::Starting);
         assert!(!m.context.step_runs());
+        // One automatic restart, not two: the seen exit and the
+        // `Err(Exited)` of the call are one exit, so no `error`.
+        assert_eq!(m.restarts, 1);
+        assert!(!effects.iter().any(|e| matches!(
+            e,
+            Effect::SetStatus(MemberStatus {
+                state: MemberState::Error,
+                ..
+            })
+        )));
+        // The resume completes, and the member is `idle` again.
+        step(&mut m, Input::Resumed(Ok(())));
+        step(
+            &mut m,
+            driver(DriverEvent::SessionReady {
+                session_id: SessionId::from("s0"),
+                route: Route::Subscription,
+            }),
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+
+        // The `Exited` event after the result: also one restart.
+        let mut m = quiet();
+        step(&mut m, human_compact(None));
+        step(
+            &mut m,
+            Input::CompactDone(Err(DriverError::Exited { code: Some(1) })),
+        );
+        let effects = main(step(&mut m, driver(DriverEvent::Exited { code: Some(1) })));
+        assert!(effects.contains(&Effect::Resume(SessionId::from("s0"))));
+        assert_eq!(m.restarts, 1);
+        assert_eq!(m.state(), MemberState::Starting);
     }
 
     #[test]

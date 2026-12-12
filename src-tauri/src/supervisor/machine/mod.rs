@@ -1533,8 +1533,11 @@ impl Machine {
             Input::Applied(result) => match self.take_call(&Call::Apply, "Applied", out) {
                 Some(false) => {
                     let exit = self.exit_seen.take();
+                    // As `on_prompted`: `Err(Exited)` runs `on_exit` in the
+                    // hook, so a seen exit does not run it again (#280).
+                    let exited = matches!(result, Err(DriverError::Exited { .. }));
                     self.on_applied(result, out);
-                    if let Some(code) = exit {
+                    if let Some(code) = exit.filter(|_| !exited) {
                         self.on_exit(code, out);
                     }
                 }
@@ -1582,6 +1585,9 @@ impl Machine {
                 if self.retry_pending {
                     self.retry_pending = false;
                     self.retry(out);
+                } else {
+                    // A Start fresh that waited for the call (#280).
+                    self.due_start_fresh(out);
                 }
             }
             // `docs/design-m3.md`, section 6.3: a pending Edit, then a queued
@@ -1625,6 +1631,8 @@ impl Machine {
     /// session (`docs/design-m3.md`, section 9.3).
     fn launch(&mut self, restarting: bool, out: &mut Vec<Effect>) {
         self.drop_driver(out);
+        // The new process reads the member row (#280).
+        self.on_launch();
         self.restarting = restarting;
         self.exit_seen = None;
         self.new_session = None;
@@ -2233,6 +2241,20 @@ impl Machine {
             return;
         };
         let ready = matches!(self.state, MemberState::Idle | MemberState::Held);
+        if ready && self.call.is_none() && self.driver && self.apply_due() {
+            // `docs/design-m3.md`, section 10.1: an Edit came while the
+            // claim was open. The batch returns with no attempt, the apply
+            // step runs, and the member claims again (#280).
+            self.want_claim = true;
+            out.push(Effect::FinishInputs {
+                inputs: vec![input],
+                turn: None,
+                outcome: InputOutcome::Retry {
+                    count_attempt: false,
+                },
+            });
+            return;
+        }
         if ready && self.call.is_none() && self.driver {
             self.state = MemberState::Running;
             self.hold = None;
@@ -8572,10 +8594,18 @@ mod tests {
             rows: HashMap<ApprovalId, PermissionId>,
             /// Stop turn was asked before the input of this step.
             stop_was_asked: bool,
+            /// Issue #280: a `StartFresh` came in `error`, and its effects
+            /// did not come yet (they wait for a pending call). It ends the
+            /// open row, if one is open, and starts a new session with a
+            /// room event.
+            fresh_asked: bool,
+            /// #279: a compaction or handoff step ran before the input of
+            /// this step.
+            step_before: bool,
         }
 
         /// An M3 input for the termination property (section 6.4): each one
-        /// reaches a stub of wave 0, or a result with no pending call.
+        /// reaches a hook of section 6.3, or a result with no pending call.
         fn m3_input(choice: u8) -> Input {
             match choice % 10 {
                 0 => Input::StopTurn,
@@ -8649,6 +8679,8 @@ mod tests {
                     last_request: None,
                     rows: HashMap::new(),
                     stop_was_asked: false,
+                    fresh_asked: false,
+                    step_before: false,
                 }
             }
 
@@ -8839,6 +8871,10 @@ mod tests {
                 }
                 let was_stopped = self.stopped;
                 self.stop_was_asked = self.m.stop_asked();
+                self.step_before = self.m.context.step_runs();
+                if matches!(input, Input::StartFresh) && self.m.state() == MemberState::Error {
+                    self.fresh_asked = true;
+                }
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -8941,6 +8977,10 @@ mod tests {
                 }
                 match effect {
                     Effect::Start | Effect::Resume(_) => {
+                        if matches!(effect, Effect::Resume(_)) {
+                            // A Retry launched first: no Start fresh follows.
+                            self.fresh_asked = false;
+                        }
                         self.driver_exited = false;
                         assert!(!self.driver_live, "{effect:?} with a live driver");
                         if let Effect::Resume(id) = effect {
@@ -9137,7 +9177,10 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::EndSession => {
-                        if cause != Cause::Failure {
+                        if self.fresh_asked {
+                            // Start fresh ends the open row, if one is open.
+                            self.store_session = None;
+                        } else if cause != Cause::Failure {
                             assert!(self.store_session.take().is_some());
                         }
 
@@ -9204,10 +9247,28 @@ mod tests {
                         assert_eq!(Some(vendor), self.store_session.as_ref());
                         self.pending = Some(Pending::EndHandoff);
                     }
-                    Effect::MarkReady
-                    | Effect::RoomEvent(_)
-                    | Effect::MeasureCompaction(_)
-                    | Effect::ResetSeen => {}
+                    Effect::RoomEvent(kind) => match kind {
+                        // Issue #280: Start fresh adds `Restarted`.
+                        RoomEventKind::Restarted {
+                            reason: crate::model::RestartReason::StartFresh,
+                            ..
+                        } => {
+                            assert!(std::mem::take(&mut self.fresh_asked), "{effect:?}");
+                        }
+                        // #279: a compaction of the provider can come in
+                        // each state.
+                        RoomEventKind::Compacted { .. } => {}
+                        // #279: the end of a compaction or handoff step that
+                        // ran before this input.
+                        RoomEventKind::CompactionFailed { .. }
+                        | RoomEventKind::Restarted { .. }
+                        | RoomEventKind::RestartFailed { .. } => {
+                            assert!(self.step_before, "{effect:?} with no step");
+                        }
+                        _ => panic!("{effect:?}: the machine sends no such room event"),
+                    },
+                    // The first turn of the new session completed.
+                    Effect::MarkReady | Effect::MeasureCompaction(_) | Effect::ResetSeen => {}
                     Effect::Apply { .. } => {
                         panic!("{effect:?}: no input of this test gives this effect here");
                     }

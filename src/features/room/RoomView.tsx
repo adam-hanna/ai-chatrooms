@@ -1,4 +1,7 @@
 import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import type { AgentSettings } from "../../bindings/AgentSettings";
+import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import type { DecisionDraft } from "../../bindings/DecisionDraft";
 import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOption } from "../../bindings/ModelOption";
@@ -9,17 +12,20 @@ import type { RoomAction } from "../../bindings/RoomAction";
 import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { RoomPatch } from "../../bindings/RoomPatch";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import type { SessionOption } from "../../bindings/SessionOption";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
-import { eventsMissing, type RoomCache } from "../../state/reducer";
+import { eventsMissing, type RoomCache, type TranscriptCache } from "../../state/reducer";
+import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
 import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
 import { RoomSettings } from "../roomSettings/RoomSettings";
 import { Timeline } from "../timeline/Timeline";
+import { TranscriptDrawer } from "../transcript/TranscriptDrawer";
 import { RoomControls } from "./RoomControls";
 import { pauseReasonText, roomStateLabel } from "./roomText";
 import "./room.css";
@@ -64,6 +70,36 @@ export type MembersRoomProps = {
 };
 
 /**
+ * The M3 props of `MembersPanel` (docs/design-m3.md, section 13.5), passed
+ * with a spread. `defaults`, `sessions` and `rules` are for the agent form
+ * of Add agent and of the Edit dialog (`AgentForm`, section 13.5): the panel
+ * gives them to the form. A `MembersPanel` that does not declare them yet
+ * still builds.
+ */
+export type MembersM3Props = {
+  onCompact: (memberId: string, keep: string | null) => Promise<void>;
+  onRestart: (memberId: string) => Promise<void>;
+  onStopTurn: (memberId: string) => Promise<void>;
+  onStartFresh: (memberId: string) => Promise<void>;
+  onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  onOpenTranscript: (memberId: string) => void;
+  /** The defaults for new agents, or `undefined` before the first read (as `AgentForm` takes them). */
+  defaults: AgentDefaults | undefined;
+  /** Add agent, "Existing session": the sessions of a provider. */
+  sessions: SessionsApi;
+  /** The Edit dialog: the "Always allow" rules of a member. */
+  rules: RulesApi;
+};
+
+/**
+ * A request of the transcript drawer to put `@name` into the composer
+ * ("Message this agent", docs/design-m3.md, section 13.4), passed to
+ * `Composer` with a spread. `key` changes at each request. A `Composer` that
+ * does not declare it yet ignores it.
+ */
+export type ComposerM3Props = { mention: { name: string; key: number } | null };
+
+/**
  * The calls of one room (docs/design-m2.md, sections 11.1 and 11.5). The app
  * binds each one to the room. Each one rejects with a `CoreError`, and the
  * part that sent it shows the message near its control.
@@ -81,6 +117,21 @@ export type RoomCalls = {
   inspectRepo: (path: string) => Promise<RepoInfo>;
   listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
   worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
+  // M3 (docs/design-m3.md, sections 13.1 and 13.5).
+  compactMember: (memberId: string, keep: string | null) => Promise<void>;
+  restartMember: (memberId: string) => Promise<void>;
+  stopTurn: (memberId: string) => Promise<void>;
+  startFresh: (memberId: string) => Promise<void>;
+  editMember: (memberId: string, settings: AgentSettings) => Promise<void>;
+  listSessions: (provider: string) => Promise<SessionOption[]>;
+  describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
+  listRules: (memberId: string) => Promise<ApprovalRuleView[]>;
+  revokeRule: (ruleId: string) => Promise<void>;
+  /** Opens the transcript drawer of a member. It never rejects. */
+  openTranscript: (memberId: string) => void;
+  /** Reads the turns before the first one of the drawer. */
+  loadOlderTurns: () => Promise<void>;
+  closeTranscript: () => void;
 };
 
 export type RoomViewProps = {
@@ -105,6 +156,13 @@ export type RoomViewProps = {
   calls: RoomCalls;
   /** The names of the templates that exist (`list_templates`). None when it is not given. */
   templateNames?: readonly string[];
+  // M3 (docs/design-m3.md, section 13.3).
+  /** The transcript drawer, or `null` (the default) when it is closed. */
+  transcript?: TranscriptCache | null;
+  /** The error of the last read of the transcript, or `null`. */
+  transcriptError?: CoreError | null;
+  /** The defaults for new agents, or `null` (the default) before the first read. */
+  agentDefaults?: AgentDefaults | null;
 };
 
 const NO_NAMES: readonly string[] = [];
@@ -195,6 +253,39 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     onSaveTemplate: calls.saveTemplate,
     templateNames: props.templateNames ?? NO_NAMES,
   };
+  const sessions = useMemo<MembersM3Props["sessions"]>(
+    () => ({
+      // The sessions of the provider in the folder of this room.
+      listSessions: (_roomId, provider) => calls.listSessions(provider),
+      describeSession: calls.describeSession,
+    }),
+    [calls],
+  );
+  const rules = useMemo<MembersM3Props["rules"]>(
+    () => ({ listRules: calls.listRules, revokeRule: calls.revokeRule }),
+    [calls],
+  );
+  const membersM3: MembersM3Props = {
+    onCompact: calls.compactMember,
+    onRestart: calls.restartMember,
+    onStopTurn: calls.stopTurn,
+    onStartFresh: calls.startFresh,
+    onEdit: calls.editMember,
+    onOpenTranscript: calls.openTranscript,
+    defaults: props.agentDefaults ?? undefined,
+    sessions,
+    rules,
+  };
+  // "Message this agent" in the drawer: the composer gets `@name`.
+  const [mention, setMention] = useState<ComposerM3Props["mention"]>(null);
+  const composerM3: ComposerM3Props = { mention };
+  const onMessage = useCallback((name: string) => {
+    setMention((current) => ({ name, key: (current?.key ?? 0) + 1 }));
+  }, []);
+  // The drawer shows a member of this room only.
+  const transcript = props.transcript ?? null;
+  const drawerMember = transcript === null ? null : (room.members[transcript.memberId] ?? null);
+  const drawerActivity = drawerMember === null ? null : (room.activity[drawerMember.id] ?? null);
   const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
   // A closed room has no settings: `update_room` needs `running` or `paused`.
   const showSettings = settingsOpen && summary.state !== "closed";
@@ -267,7 +358,12 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         </div>
         <div className="room-composer">
           {/* PRD F7: a paused room keeps the messages queued, so only a closed room refuses a post. */}
-          <Composer members={activeMembers} disabled={summary.state === "closed"} onSend={send} />
+          <Composer
+            members={activeMembers}
+            disabled={summary.state === "closed"}
+            onSend={send}
+            {...composerM3}
+          />
         </div>
       </section>
       <aside className="room-members" aria-label="Members">
@@ -285,8 +381,30 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           activity={room.activity}
           onRetry={props.onRetry}
           {...membersRoom}
+          {...membersM3}
         />
       </aside>
+      {transcript !== null && drawerMember !== null && (
+        <div className="room-drawer">
+          {props.transcriptError !== undefined && props.transcriptError !== null && (
+            <div className="notice notice-error" role="alert">
+              <span>The transcript could not be read: {errorText(props.transcriptError)}</span>{" "}
+              <button type="button" onClick={() => void props.onReload()}>
+                Read again
+              </button>
+            </div>
+          )}
+          <TranscriptDrawer
+            member={drawerMember}
+            turns={transcript.turns}
+            fromStart={transcript.fromStart}
+            activity={drawerActivity}
+            onLoadOlder={calls.loadOlderTurns}
+            onMessage={onMessage}
+            onClose={calls.closeTranscript}
+          />
+        </div>
+      )}
     </div>
   );
 }

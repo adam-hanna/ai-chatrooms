@@ -1,9 +1,9 @@
 //! The context effects of the member actor (`docs/design-m3.md`, section
 //! 8): [`compact`] (`Effect::Compact`), [`measure`]
 //! (`Effect::MeasureCompaction`), [`reset_seen`] (`Effect::ResetSeen`, with
-//! `Actor::card_revs`), the first turn `Handoff` ([`handoff_first_turn`]),
-//! and the member of a room event of the machine ([`own_event`]). `mod.rs`
-//! does `Effect::RoomEvent` and `Effect::EndSessionWithNote` itself (wave 0).
+//! `Actor::card_revs`), and the first turn `Handoff`
+//! ([`handoff_first_turn`]). `mod.rs` does `Effect::RoomEvent` (with the
+//! member ID, `own_event`) and `Effect::EndSessionWithNote` itself.
 //!
 //! [`ContextHooks`] holds the state of this file in the actor.
 //!
@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use super::{Actor, CallEnd};
 use crate::drivers::DriverError;
-use crate::model::{MemberId, RoomEventKind};
 use crate::store::StoreError;
 use crate::supervisor::machine::{Effect, Input};
 use crate::supervisor::turn_input::{FirstTurn, TurnMarker, redact_marker_with, render_first_turn};
@@ -28,40 +27,6 @@ pub const COMPACT_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The context state of the actor.
 #[derive(Debug, Default)]
 pub(super) struct ContextHooks {}
-
-/// The room event `kind` with the member `member`. The machine does not know
-/// the ID of its member (`machine::context`), and a member reports a room
-/// event only about itself (section 11.2).
-pub(super) fn own_event(kind: RoomEventKind, member: &MemberId) -> RoomEventKind {
-    let member = member.clone();
-    match kind {
-        RoomEventKind::Compacted {
-            cause,
-            trigger,
-            before_tokens,
-            after_tokens,
-            ..
-        } => RoomEventKind::Compacted {
-            member,
-            cause,
-            trigger,
-            before_tokens,
-            after_tokens,
-        },
-        RoomEventKind::CompactionFailed { trigger, .. } => {
-            RoomEventKind::CompactionFailed { member, trigger }
-        }
-        RoomEventKind::Restarted {
-            reason, trigger, ..
-        } => RoomEventKind::Restarted {
-            member,
-            reason,
-            trigger,
-        },
-        RoomEventKind::RestartFailed { .. } => RoomEventKind::RestartFailed { member },
-        other => other,
-    }
-}
 
 /// `Effect::Compact`: `compact` of the driver as a pending call. The result
 /// is `Input::CompactDone`. The machine gives it only while no turn runs.
