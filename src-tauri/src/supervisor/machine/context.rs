@@ -104,6 +104,8 @@ pub struct ContextPart {
     /// A compaction came: the next `Usage` gives `MeasureCompaction`.
     measure_due: bool,
     /// The keep text of the human for the next delivery turn (section 11.5).
+    /// It lives only in memory: a restart of the app before that turn loses
+    /// it (review of PR #300, P3-4).
     keep: Option<String>,
     /// The last `Usage` of the turn that runs: the turn, the tokens, the
     /// window.
@@ -358,8 +360,17 @@ impl Machine {
     /// A compaction happened: `ResetSeen` (section 8.5), the next `Usage`
     /// measures it, and the meter is stale.
     fn compaction_seen(&mut self, out: &mut Vec<Effect>) {
-        out.push(Effect::ResetSeen);
         self.context.measure_due = true;
+        self.reset_after_compaction(out);
+    }
+
+    /// `ResetSeen` and `stale`, with no measure. Review of PR #300, P2-1: a
+    /// compaction ends the wait for a late `Usage` of the last delivery
+    /// turn, so a `Usage` after the compaction queues no threshold request
+    /// (section 8.2: a compaction does not queue a threshold request).
+    fn reset_after_compaction(&mut self, out: &mut Vec<Effect>) {
+        out.push(Effect::ResetSeen);
+        self.context.threshold_wait = None;
         if let Some(report) = self.context.report.as_mut()
             && !report.stale
         {
@@ -396,6 +407,9 @@ impl Machine {
         let Some(queued) = self.context.queued.take() else {
             return false;
         };
+        // Review of PR #300, P2-1: a `Usage` after the step is not a late
+        // `Usage` of the last delivery turn.
+        self.context.threshold_wait = None;
         match queued.kind {
             QueuedContext::Compact => {
                 let (driver_keep, keep) = if self.capabilities.compact_keep {
@@ -525,8 +539,11 @@ impl Machine {
             if result.is_ok() {
                 // The machine ignored the events of the driver in `error`, so
                 // the `Compacted` of this call can be lost: reset `seen`
-                // again. A repeat, never a loss (section 8.5).
-                self.compaction_seen(out);
+                // again. A repeat, never a loss (section 8.5). No measure:
+                // with no `Compacted` room event, a later `Usage` would write
+                // `after_tokens` into an older event (review of PR #300,
+                // P3-3).
+                self.reset_after_compaction(out);
             }
             self.compact_ended(trigger, keep, &result, out);
         }
@@ -1142,6 +1159,110 @@ mod tests {
         let claim = m.claim.clone().expect("a claim");
         let effects = main(step(&mut m, Input::Claimed(claim, None)));
         assert!(effects.iter().any(|e| matches!(e, Effect::Compact(_))));
+    }
+
+    /// Review of PR #300, P2-1: a delivery turn with no `Usage`, then a
+    /// compaction of the human whose measure comes after `CompactDone`. The
+    /// `Usage` of the measure is not a late `Usage` of the turn: it queues no
+    /// threshold request.
+    #[test]
+    fn a_usage_after_a_compaction_is_not_a_late_usage_of_the_turn() {
+        for during_step in [false, true] {
+            let mut m = quiet();
+            let input = begin_delivery(&mut m, "t1");
+            step(&mut m, completed("t1", StopReason::Failed, vec![input]));
+            let claim = m.claim.clone().expect("a claim");
+            step(&mut m, Input::Claimed(claim, None));
+            step(&mut m, human_compact(None));
+            if during_step {
+                step(&mut m, compacted(CompactionCause::Requested, Some(95)));
+            }
+            step(&mut m, Input::CompactDone(Ok(())));
+            let effects = main(step(&mut m, usage(90, Some(100))));
+            assert_eq!(
+                effects.contains(&Effect::MeasureCompaction(90)),
+                during_step
+            );
+            assert_eq!(m.status().queued, None, "{during_step}");
+            let claim = m.claim.clone().expect("a claim");
+            let effects = main(step(&mut m, Input::Claimed(claim, None)));
+            assert!(
+                !effects.iter().any(|e| matches!(e, Effect::Compact(_))),
+                "{effects:?}"
+            );
+            assert_eq!(m.state(), MemberState::Idle);
+        }
+        // A provider compaction also ends the wait.
+        let mut m = quiet();
+        let input = begin_delivery(&mut m, "t1");
+        step(&mut m, completed("t1", StopReason::Failed, vec![input]));
+        step(&mut m, compacted(CompactionCause::Provider, None));
+        step(&mut m, usage(90, Some(100)));
+        assert_eq!(m.status().queued, None);
+    }
+
+    /// Review of PR #300, P2-2: a request that is not of the human is
+    /// dropped while a step runs. No second step follows the step.
+    #[test]
+    fn a_non_human_request_is_dropped_while_a_step_runs() {
+        for restart in [false, true] {
+            let mut m = quiet();
+            let request = if restart {
+                ContextRequest::Restart
+            } else {
+                ContextRequest::Compact { keep: None }
+            };
+            step(&mut m, context(request, ContextTrigger::Human));
+            assert_eq!(m.state(), MemberState::Compacting);
+            let effects = main(step(
+                &mut m,
+                context(ContextRequest::ByPolicy, ContextTrigger::Moderator),
+            ));
+            assert_eq!(effects, vec![Effect::Reply(Ok(()))], "{restart}");
+            assert_eq!(m.status().queued, None, "{restart}");
+            // The end of the step: `idle` and a claim, no second step.
+            let effects = if restart {
+                let input = m.turn.as_ref().expect("the handoff turn").input.clone();
+                step(
+                    &mut m,
+                    Input::Prompted(input.clone(), Ok(TurnId::from("h1"))),
+                );
+                step(&mut m, started("h1"));
+                main(step(
+                    &mut m,
+                    completed("h1", StopReason::Failed, vec![input]),
+                ))
+            } else {
+                main(step(&mut m, Input::CompactDone(Ok(()))))
+            };
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Compact(_) | Effect::PromptHandoff(_))),
+                "{restart}: {effects:?}"
+            );
+            assert!(
+                matches!(effects.last(), Some(Effect::Claim(_))),
+                "{effects:?}"
+            );
+            assert_eq!(m.state(), MemberState::Idle);
+        }
+    }
+
+    #[test]
+    fn a_compaction_result_in_error_resets_seen_with_no_measure() {
+        let mut m = quiet();
+        step(&mut m, human_compact(None));
+        step(
+            &mut m,
+            driver(DriverEvent::Error {
+                message: "login".to_owned(),
+                kind: crate::drivers::ErrorKind::LoginNeeded,
+                recoverable: false,
+            }),
+        );
+        step(&mut m, Input::CompactDone(Ok(())));
+        assert!(!m.context.measure_due);
     }
 
     #[test]
