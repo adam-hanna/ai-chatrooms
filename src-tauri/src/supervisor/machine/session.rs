@@ -10,6 +10,11 @@
 //! `issue_apply`. [`SessionPart`] holds the state of this file (the values
 //! of the process, the reload that is due).
 //!
+//! `mod.rs` also calls three helpers of this file (#280): [`Machine::on_launch`]
+//! at each `Start` and `Resume`, [`Machine::apply_due`] when a batch comes
+//! for an open claim, and [`Machine::due_start_fresh`] at each step in
+//! `error` with no call pending.
+//!
 //! The rows of section 10.1:
 //!
 //! - **Edit.** `Edited(settings)` keeps the new settings. The policy and the
@@ -17,32 +22,37 @@
 //!   prompt go to the agent in the `[you]` block of the hub. In `error` and
 //!   `stopped` an Edit changes only the settings: the next start reads the
 //!   member row, so the next process has them.
+//! - **The values of the process.** Each launch reads the member row, so
+//!   [`Machine::on_launch`] sets the values of the process to the settings.
+//!   The actor reads the row at the Edit command, before it gives `Edited`,
+//!   so a launch never has older values than the machine. A launch that
+//!   read the row after a later Edit can get the same values one more time
+//!   in an `Apply`; that is harmless.
 //! - **The apply step.** At the next step to `idle` (also `held`) with no
 //!   claim open, the model, the effort or the preset that differ from the
 //!   values of the process go to the driver: `Apply` with only the changed
-//!   parts. No claim occurs while the call is pending, so no turn starts
-//!   with the old values.
+//!   parts. No claim occurs while the call is pending. A batch that comes
+//!   for a claim that was open at the Edit returns with no attempt, and the
+//!   member claims again after the apply step. Thus no turn starts with the
+//!   old values after the Edit.
 //! - **`Applied(Ok)`**: the process has the new values. The claim follows.
 //! - **`Applied(Err(RestartNeeded))` or `Err(Unsupported)`**: the reload
 //!   (`DropDriver`, then the M1 `Resume` of the open session with the new
 //!   `LaunchConfig`; `starting`, then `idle`). The reload is due at the end
 //!   of the step (`advance` calls [`Machine::due_apply_step`]): an exit of
 //!   the process that the call saw takes effect first, and its restart
-//!   already reads the new settings. A reload in a rate-limited hold keeps
-//!   the hold, as the restart of issue #248 does.
+//!   reads the new settings and clears the reload. A reload in a
+//!   rate-limited hold keeps the hold, as the restart of issue #248 does.
 //! - **Other errors**: the M1 rows of a failed driver call. A login error
-//!   gives `error` (`LoginNeeded`), an exit or `TurnRunning` gives the
-//!   automatic restart, each other error gives `error` (`Other`).
-//! - **Start fresh** (section 9.4): only in `error` with no call pending
-//!   (else `NotRunning`). The effects `EndSession`, `DropDriver`, `Start`,
-//!   the first turn `StartFresh`, and `RoomEvent(Restarted { StartFresh })`.
-//!
-//! The machine does not see each launch of a process: a restart after an
-//! exit, a Retry, or a start whose launch read the member row after the
-//! Edit. Such a process already has the new values, and the apply step
-//! then sends them one more time. That is harmless: the same model, the
-//! same effort and the same preset. At worst a change to or from Full
-//! auto on a CLI that needs a restart resumes the session one more time.
+//!   gives `error` (`LoginNeeded`), an exit or `TurnRunning` gives one
+//!   automatic restart, each other error gives `error` (`Other`). As in
+//!   `on_prompted`, `Err(Exited)` runs `on_exit` here, and `mod.rs` does
+//!   not run it again for an `Exited` event of the same call.
+//! - **Start fresh** (section 9.4): only in `error` (else `NotRunning`).
+//!   The effects `EndSession`, `DropDriver`, `Start`, the first turn
+//!   `StartFresh`, and `RoomEvent(Restarted { StartFresh })`. While the
+//!   call of the failed step is still pending, Start fresh waits for its
+//!   result, as Retry does (`retry_pending`).
 
 use super::{Effect, Machine, MachineSetup};
 use crate::drivers::{DriverError, DriverResult};
@@ -72,15 +82,16 @@ impl ProcessValues {
 }
 
 /// The session state of the machine. `Debug` prints no model name.
-#[derive(Default)]
 pub struct SessionPart {
     /// The values that the current process has, as far as the machine
-    /// knows. `None` before the first `Begin`.
-    process: Option<ProcessValues>,
+    /// knows.
+    process: ProcessValues,
     /// The values of the `Apply` call that is pending.
     applying: Option<ProcessValues>,
     /// `Apply` gave `RestartNeeded` or `Unsupported`: the reload is due.
     reload_due: bool,
+    /// Start fresh came in `error` while a call was pending.
+    fresh_pending: bool,
 }
 
 impl std::fmt::Debug for SessionPart {
@@ -88,6 +99,7 @@ impl std::fmt::Debug for SessionPart {
         f.debug_struct("SessionPart")
             .field("applying", &self.applying.is_some())
             .field("reload_due", &self.reload_due)
+            .field("fresh_pending", &self.fresh_pending)
             .finish_non_exhaustive()
     }
 }
@@ -95,18 +107,19 @@ impl std::fmt::Debug for SessionPart {
 impl SessionPart {
     pub(super) fn new(setup: &MachineSetup) -> Self {
         Self {
-            process: Some(ProcessValues::of(&setup.settings)),
+            process: ProcessValues::of(&setup.settings),
             applying: None,
             reload_due: false,
+            fresh_pending: false,
         }
     }
 }
 
 impl Machine {
-    /// `Input::StartFresh` (section 9.4). Only in `error`, when no driver
-    /// call is pending; else `NotRunning`.
+    /// `Input::StartFresh` (section 9.4). Only in `error`; else
+    /// `NotRunning`. While a call is pending it waits for the result.
     pub(super) fn on_start_fresh(&mut self, out: &mut Vec<Effect>) {
-        if self.state != MemberState::Error || self.call.is_some() {
+        if self.state != MemberState::Error {
             Self::log(
                 out,
                 format!(
@@ -117,10 +130,31 @@ impl Machine {
             out.push(Effect::Reply(Err(SupervisorError::NotRunning)));
             return;
         }
-        // The new process reads the member row.
-        self.session.process = Some(ProcessValues::of(&self.settings));
+        if self.call.is_some() {
+            // `advance` starts it when the call ended (`due_start_fresh`).
+            Self::log(out, "Start fresh waits for the pending call");
+            self.retry_pending = false;
+            self.session.fresh_pending = true;
+            return;
+        }
+        self.start_fresh_now(out);
+    }
+
+    /// A Start fresh that waited for a call, at a step in `error` with no
+    /// call pending. `mod.rs` calls it from `advance`.
+    pub(super) fn due_start_fresh(&mut self, out: &mut Vec<Effect>) {
+        if self.state == MemberState::Error
+            && self.call.is_none()
+            && std::mem::take(&mut self.session.fresh_pending)
+        {
+            self.start_fresh_now(out);
+        }
+    }
+
+    /// The effects of Start fresh. No call is pending.
+    fn start_fresh_now(&mut self, out: &mut Vec<Effect>) {
         self.session.applying = None;
-        self.session.reload_due = false;
+        self.session.fresh_pending = false;
         self.retry_pending = false;
         // As a Retry in `error`: the count of rate limits starts again.
         self.rate_limits = 0;
@@ -138,9 +172,8 @@ impl Machine {
     pub(super) fn on_edited(&mut self, settings: AgentSettings, out: &mut Vec<Effect>) {
         self.settings = settings;
         if matches!(self.state, MemberState::Error | MemberState::Stopped) {
-            // The next start reads the member row: no driver call.
-            self.session.process = Some(ProcessValues::of(&self.settings));
-            self.session.reload_due = false;
+            // The next start reads the member row (`on_launch`): no driver
+            // call.
             Self::log(out, "the settings changed; they apply at the next start");
         } else {
             Self::log(out, "the settings changed; they apply before the next turn");
@@ -160,14 +193,11 @@ impl Machine {
             self.reload(out);
             return true;
         }
-        let target = ProcessValues::of(&self.settings);
-        let Some(process) = self.session.process.as_ref() else {
-            self.session.process = Some(target);
-            return false;
-        };
-        if *process == target {
+        if !self.apply_due() {
             return false;
         }
+        let target = ProcessValues::of(&self.settings);
+        let process = &self.session.process;
         let model_changed = process.model != target.model;
         let effort_changed = process.effort != target.effort;
         let model = model_changed.then(|| target.model.clone());
@@ -189,19 +219,19 @@ impl Machine {
         match result {
             Ok(()) => {
                 Self::log(out, "the edited settings are applied");
-                self.session.process = applying;
+                if let Some(applied) = applying {
+                    self.session.process = applied;
+                }
             }
             Err(DriverError::RestartNeeded(_) | DriverError::Unsupported(_)) => {
                 // `advance` reloads at the end of this step. The new
                 // process reads the member row.
                 Self::log(out, "the edited settings need a new process");
-                self.session.process = Some(ProcessValues::of(&self.settings));
                 self.session.reload_due = true;
             }
             Err(error) => {
                 // Each path below starts a new process or goes to `error`:
-                // the next process reads the member row.
-                self.session.process = Some(ProcessValues::of(&self.settings));
+                // the next process reads the member row (`on_launch`).
                 match error {
                     DriverError::LoginNeeded(_) => {
                         self.enter_error(
@@ -231,8 +261,24 @@ impl Machine {
         let _ = result;
         self.session.applying = None;
         self.session.reload_due = false;
-        self.session.process = Some(ProcessValues::of(&self.settings));
         Self::log(out, "Applied after the member error");
+    }
+
+    /// A `Start` or a `Resume` (`mod.rs`, `launch`): the new process reads
+    /// the member row, so it has the settings, and no reload is due. A
+    /// Start fresh that waited ends: the launch replaces it.
+    pub(super) fn on_launch(&mut self) {
+        self.session.process = ProcessValues::of(&self.settings);
+        self.session.reload_due = false;
+        self.session.fresh_pending = false;
+    }
+
+    /// The model, the effort or the preset of the settings differ from the
+    /// values of the process, or a reload is due. `mod.rs` asks it when a
+    /// batch comes for an open claim: such a batch returns, so that the
+    /// apply step runs first (section 10.1).
+    pub(super) fn apply_due(&self) -> bool {
+        self.session.reload_due || self.session.process != ProcessValues::of(&self.settings)
     }
 
     /// A reload in a rate-limited hold keeps the hold: the member goes back
@@ -327,6 +373,7 @@ mod tests {
     fn claiming() -> Machine {
         let mut setup = MachineSetup::with_session(Some(SessionId::from("s0")));
         setup.settings = settings();
+        setup.capabilities.permission_requests = true;
         let mut m = Machine::with_setup(setup, counter());
         step(&mut m, Input::Begin);
         step(&mut m, Input::Resumed(Ok(())));
@@ -501,6 +548,66 @@ mod tests {
         );
     }
 
+    /// Review round 1 of PR #299, P2-2: a batch for a claim that was open
+    /// at the Edit returns with no attempt. The apply step runs first, then
+    /// the member claims again and prompts with the new values.
+    #[test]
+    fn a_batch_of_a_claim_open_at_the_edit_waits_for_the_apply_step() {
+        let mut m = claiming();
+        let new = edited(|s| s.permission_preset = PermissionPreset::Ask);
+        assert!(main(step(&mut m, Input::Edited(new))).is_empty());
+        let effects = main(step(&mut m, Input::Claimed(input(1), Some(batch()))));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::FinishInputs {
+                    inputs: vec![input(1)],
+                    turn: None,
+                    outcome: InputOutcome::Retry {
+                        count_attempt: false
+                    },
+                },
+                Effect::Apply {
+                    model: None,
+                    effort: None,
+                    preset: Some(PermissionPreset::Ask),
+                },
+            ]
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+        assert_eq!(
+            main(step(&mut m, Input::Applied(Ok(())))),
+            vec![Effect::Claim(input(2))]
+        );
+        let effects = main(step(&mut m, Input::Claimed(input(2), Some(batch()))));
+        assert!(
+            matches!(effects.as_slice(), [Effect::Prompt(id, ..)] if *id == input(2)),
+            "{effects:?}"
+        );
+    }
+
+    /// Review round 1 of PR #299, P2-2: with a reload, the batch also
+    /// waits, and the claim follows the resume.
+    #[test]
+    fn a_batch_of_a_claim_open_at_the_edit_waits_for_the_reload() {
+        let mut m = claiming();
+        step(
+            &mut m,
+            Input::Edited(edited(|s| s.permission_preset = PermissionPreset::FullAuto)),
+        );
+        step(&mut m, Input::Claimed(input(1), Some(batch())));
+        let effects = main(step(
+            &mut m,
+            Input::Applied(Err(DriverError::RestartNeeded("x"))),
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::DropDriver, Effect::Resume(SessionId::from("s0"))]
+        );
+        step(&mut m, Input::Resumed(Ok(())));
+        assert_eq!(main(step(&mut m, ready())), vec![Effect::Claim(input(2))]);
+    }
+
     #[test]
     fn two_edits_during_the_call_apply_the_last_values_next() {
         let mut m = idle();
@@ -567,11 +674,149 @@ mod tests {
             &mut m,
             Input::Applied(Err(DriverError::RestartNeeded("x"))),
         ));
-        let launches = effects
-            .iter()
-            .filter(|e| matches!(e, Effect::Resume(_) | Effect::Start))
-            .count();
-        assert_eq!(launches, 1, "{effects:?}");
+        assert_eq!(
+            effects,
+            vec![Effect::DropDriver, Effect::Resume(SessionId::from("s0"))]
+        );
+        // Review round 1 of PR #299, P2-1: the restart of the exit clears
+        // the reload, so the member claims after it and does not reload
+        // again.
+        step(&mut m, Input::Resumed(Ok(())));
+        assert_eq!(main(step(&mut m, ready())), vec![Effect::Claim(input(2))]);
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
+    /// Review round 1 of PR #299, P1-1: a process that exits during the
+    /// call sends `Exited` and returns `Err(Exited)`. That is one exit: one
+    /// automatic restart, not `error`. Also with the result alone.
+    #[test]
+    fn an_exit_with_the_result_exited_restarts_one_time() {
+        for seen in [true, false] {
+            let mut m = idle();
+            step(&mut m, Input::Edited(edited(|s| s.model = None)));
+            if seen {
+                step(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
+            }
+            let effects = main(step(
+                &mut m,
+                Input::Applied(Err(DriverError::Exited { code: Some(1) })),
+            ));
+            assert_eq!(
+                effects,
+                vec![Effect::DropDriver, Effect::Resume(SessionId::from("s0"))],
+                "seen: {seen}"
+            );
+            assert_eq!(m.state(), MemberState::Starting, "seen: {seen}");
+            step(&mut m, Input::Resumed(Ok(())));
+            assert_eq!(main(step(&mut m, ready())), vec![Effect::Claim(input(2))]);
+        }
+    }
+
+    /// Review round 1 of PR #299, P3-3: an Edit in a hold of a paused room
+    /// applies at once; the claim after the reload goes to the hub, which
+    /// holds it again.
+    #[test]
+    fn an_edit_in_a_paused_hold_applies_at_once() {
+        let mut m = idle();
+        step(&mut m, Input::Wake);
+        let hold = Hold {
+            reason: HoldReason::RoomPaused,
+            until: None,
+        };
+        step(&mut m, Input::ClaimHeld(input(2), hold));
+        assert_eq!(m.state(), MemberState::Held);
+        let effects = main(step(
+            &mut m,
+            Input::Edited(edited(|s| s.permission_preset = PermissionPreset::FullAuto)),
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::Apply {
+                model: None,
+                effort: None,
+                preset: Some(PermissionPreset::FullAuto),
+            }]
+        );
+        let effects = main(step(
+            &mut m,
+            Input::Applied(Err(DriverError::RestartNeeded("x"))),
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::DropDriver, Effect::Resume(SessionId::from("s0"))]
+        );
+        step(&mut m, Input::Resumed(Ok(())));
+        assert_eq!(main(step(&mut m, ready())), vec![Effect::Claim(input(3))]);
+    }
+
+    /// Review round 1 of PR #299, P3-3: an Edit in `needs_approval` waits
+    /// for the end of the turn; the apply step comes before the claim.
+    #[test]
+    fn an_edit_in_needs_approval_applies_after_the_turn() {
+        let mut m = running();
+        step(
+            &mut m,
+            Input::Driver(DriverEvent::PermissionRequest(Box::new(
+                crate::drivers::PermissionRequest {
+                    id: crate::model::PermissionId::from("p1"),
+                    tool: "Bash".to_owned(),
+                    input: serde_json::json!({}),
+                    key: "p1".to_owned(),
+                    note: None,
+                },
+            ))),
+        );
+        assert_eq!(m.state(), MemberState::NeedsApproval);
+        let effects = main(step(
+            &mut m,
+            Input::Edited(edited(|s| s.model = Some("model-b".to_owned()))),
+        ));
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Apply { .. })),
+            "{effects:?}"
+        );
+        let effects = complete(&mut m, "t2", 2);
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Claim(_))),
+            "{effects:?}"
+        );
+        assert!(
+            matches!(effects.last(), Some(Effect::Apply { .. })),
+            "{effects:?}"
+        );
+    }
+
+    /// Review round 1 of PR #299, P3-1: Start fresh while the call of the
+    /// failed step is pending waits for its result, as Retry does.
+    #[test]
+    fn start_fresh_waits_for_a_pending_call_in_error() {
+        let mut m = idle();
+        step(&mut m, Input::Edited(edited(|s| s.model = None)));
+        // A login error of the CLI while `Apply` is pending.
+        step(
+            &mut m,
+            Input::Driver(DriverEvent::Error {
+                message: "x".into(),
+                kind: crate::drivers::ErrorKind::LoginNeeded,
+                recoverable: false,
+            }),
+        );
+        assert_eq!(m.state(), MemberState::Error, "{m:?}");
+        assert!(main(step(&mut m, Input::StartFresh)).is_empty());
+        let effects = main(step(&mut m, Input::Applied(Ok(()))));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::DropDriver,
+                Effect::EndSession,
+                Effect::Start,
+                Effect::RoomEvent(RoomEventKind::Restarted {
+                    member: MemberId::from(""),
+                    reason: RestartReason::StartFresh,
+                    trigger: None,
+                }),
+            ]
+        );
     }
 
     #[test]

@@ -1533,8 +1533,11 @@ impl Machine {
             Input::Applied(result) => match self.take_call(&Call::Apply, "Applied", out) {
                 Some(false) => {
                     let exit = self.exit_seen.take();
+                    // As `on_prompted`: `Err(Exited)` runs `on_exit` in the
+                    // hook, so a seen exit does not run it again (#280).
+                    let exited = matches!(result, Err(DriverError::Exited { .. }));
                     self.on_applied(result, out);
-                    if let Some(code) = exit {
+                    if let Some(code) = exit.filter(|_| !exited) {
                         self.on_exit(code, out);
                     }
                 }
@@ -1582,6 +1585,9 @@ impl Machine {
                 if self.retry_pending {
                     self.retry_pending = false;
                     self.retry(out);
+                } else {
+                    // A Start fresh that waited for the call (#280).
+                    self.due_start_fresh(out);
                 }
             }
             // `docs/design-m3.md`, section 6.3: a pending Edit, then a queued
@@ -1625,6 +1631,8 @@ impl Machine {
     /// session (`docs/design-m3.md`, section 9.3).
     fn launch(&mut self, restarting: bool, out: &mut Vec<Effect>) {
         self.drop_driver(out);
+        // The new process reads the member row (#280).
+        self.on_launch();
         self.restarting = restarting;
         self.exit_seen = None;
         self.new_session = None;
@@ -1901,6 +1909,7 @@ impl Machine {
 
     /// Start fresh (section 9.4): the open row ends, then a new session whose
     /// first turn is `StartFresh`. The caller checks that no call is pending.
+    #[allow(dead_code, reason = "machine/session.rs calls it (#280)")]
     fn start_fresh_session(&mut self, out: &mut Vec<Effect>) {
         self.adopt = None;
         self.restarts = 0;
@@ -1930,6 +1939,7 @@ impl Machine {
 
     /// Reload (section 10.1): a new process on the open session, with the
     /// new launch settings. The caller checks that no call is pending.
+    #[allow(dead_code, reason = "machine/session.rs calls it (#280)")]
     fn reload(&mut self, out: &mut Vec<Effect>) {
         self.state = MemberState::Starting;
         self.hold = None;
@@ -1968,6 +1978,7 @@ impl Machine {
 
     /// The apply step of an Edit (section 10.1). The state stays; no claim
     /// occurs while the call is pending. The result is `Applied`.
+    #[allow(dead_code, reason = "machine/session.rs calls it (#280)")]
     fn issue_apply(
         &mut self,
         model: Option<Option<String>>,
@@ -2230,6 +2241,20 @@ impl Machine {
             return;
         };
         let ready = matches!(self.state, MemberState::Idle | MemberState::Held);
+        if ready && self.call.is_none() && self.driver && self.apply_due() {
+            // `docs/design-m3.md`, section 10.1: an Edit came while the
+            // claim was open. The batch returns with no attempt, the apply
+            // step runs, and the member claims again (#280).
+            self.want_claim = true;
+            out.push(Effect::FinishInputs {
+                inputs: vec![input],
+                turn: None,
+                outcome: InputOutcome::Retry {
+                    count_attempt: false,
+                },
+            });
+            return;
+        }
         if ready && self.call.is_none() && self.driver {
             self.state = MemberState::Running;
             self.hold = None;
@@ -8531,10 +8556,11 @@ mod tests {
             rows: HashMap<ApprovalId, PermissionId>,
             /// Stop turn was asked before the input of this step.
             stop_was_asked: bool,
-            /// Issue #280: the input of this step is `StartFresh`. In
-            /// `error` it ends the open row, if one is open, and starts a
-            /// new session with a room event.
-            fresh_step: bool,
+            /// Issue #280: a `StartFresh` came in `error`, and its effects
+            /// did not come yet (they wait for a pending call). It ends the
+            /// open row, if one is open, and starts a new session with a
+            /// room event.
+            fresh_asked: bool,
         }
 
         /// An M3 input for the termination property (section 6.4): each one
@@ -8603,7 +8629,7 @@ mod tests {
                     last_request: None,
                     rows: HashMap::new(),
                     stop_was_asked: false,
-                    fresh_step: false,
+                    fresh_asked: false,
                 }
             }
 
@@ -8787,7 +8813,9 @@ mod tests {
                 }
                 let was_stopped = self.stopped;
                 self.stop_was_asked = self.m.stop_asked();
-                self.fresh_step = matches!(input, Input::StartFresh);
+                if matches!(input, Input::StartFresh) && self.m.state() == MemberState::Error {
+                    self.fresh_asked = true;
+                }
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -8882,6 +8910,10 @@ mod tests {
                 }
                 match effect {
                     Effect::Start | Effect::Resume(_) => {
+                        if matches!(effect, Effect::Resume(_)) {
+                            // A Retry launched first: no Start fresh follows.
+                            self.fresh_asked = false;
+                        }
                         self.driver_exited = false;
                         assert!(!self.driver_live, "{effect:?} with a live driver");
                         if let Effect::Resume(id) = effect {
@@ -9078,7 +9110,7 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::EndSession => {
-                        if self.fresh_step {
+                        if self.fresh_asked {
                             // Start fresh ends the open row, if one is open.
                             self.store_session = None;
                         } else if cause != Cause::Failure {
@@ -9129,7 +9161,9 @@ mod tests {
                     Effect::CloseApprovals(None) => self.rows.clear(),
                     Effect::PermissionLog { .. } => {}
                     // Issue #280: Start fresh adds `Restarted`.
-                    Effect::RoomEvent(_) => assert!(self.fresh_step, "{effect:?}"),
+                    Effect::RoomEvent(_) => {
+                        assert!(std::mem::take(&mut self.fresh_asked), "{effect:?}");
+                    }
                     // The first turn of the new session completed.
                     Effect::MarkReady => {}
                     Effect::Compact(_)

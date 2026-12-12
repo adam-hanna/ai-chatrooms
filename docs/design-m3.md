@@ -784,7 +784,7 @@ After the adoption turn completed, each later start is an M1 resume. `members.ad
 
 ### 9.4 Start fresh (PRD 8.6)
 
-For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFresh`: the effects `EndSession`, `DropDriver`, `Start` (6.4), and a new session whose first turn (`StartFresh`) is `templates/start_fresh.txt` with the catch-up of the last 20 messages before now (design-m2 7.4 form). `RoomEvent(Restarted { StartFresh })`. The context of the old session is lost; the UI says so in the confirmation.
+For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFresh`: the effects `EndSession`, `DropDriver`, `Start` (6.4), and a new session whose first turn (`StartFresh`) is `templates/start_fresh.txt` with the catch-up of the last 20 messages before now (design-m2 7.4 form). `RoomEvent(Restarted { StartFresh })`. The context of the old session is lost; the UI says so in the confirmation. The catch-up can hold messages whose deliveries to the member are still `pending`. They come again in the next delivery turn, so no delivery is lost. While the call of the failed step is still pending, Start fresh waits for its result, as Retry does (#280).
 
 ## 10. Edit and Stop turn
 
@@ -793,7 +793,7 @@ For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFr
 - `edit_member { memberId, settings: AgentSettings }` → `HubCommand::EditMember`. The hub checks the settings (`validate_agent_settings`: the rules of the agent form, the threshold range), writes them (`edit_member`), adds `MemberEdited`, emits `MemberChanged` (and `RoomChanged` when the role changed), and calls `member_edited`. Allowed in `running` and `paused` rooms, for an active agent.
 - The actor reads the member row and sends `Edited(settings)`. The machine keeps the new values and compares them with the values of its process.
 - **Policy and threshold** apply at once (no driver call).
-- **Model, effort, preset** apply at the next step to `idle` (`due_apply_step`), before the next turn: `Effect::Apply` with the changed parts. `Applied(Ok)`: `idle`. `Applied(Err(RestartNeeded))` or `Err(Unsupported)`: the reload of 6.4 (`DropDriver`, then the M1 `Resume` of the open session with the new `LaunchConfig`; state `starting`, then `idle`). Other errors: the M1 error rows.
+- **Model, effort, preset** apply at the next step to `idle` (`due_apply_step`), before the next turn: `Effect::Apply` with the changed parts. `Applied(Ok)`: `idle`. `Applied(Err(RestartNeeded))` or `Err(Unsupported)`: the reload of 6.4 (`DropDriver`, then the M1 `Resume` of the open session with the new `LaunchConfig`; state `starting`, then `idle`). Other errors: the M1 error rows. A batch that comes for a claim that was open at the Edit returns with no attempt, and the member claims again after the apply step, so no turn starts with the old values (#280).
 - **Role and prompt** reach the agent at its next delivery turn through the `[you]` block (section 11.5), as the brief does (design-m2 7.1). A new role also adds `roster_rev + 1`, so the other agents see it in their roster line. The next process gets them in its card.
 - An Edit of a member in `error` or `stopped` only writes the row. The next start uses it.
 - The agent form shows the text "applies at the next turn" for each field, and "the agent restarts its process (its context stays)" for a change to or from Full auto on a provider that needs it. Decision 6: the moderator flag is not editable.
