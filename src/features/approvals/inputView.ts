@@ -62,6 +62,56 @@ export function visibleText(text: string): string {
   return textForDisplay(changed ? out : text);
 }
 
+/** More empty lines than this in a row show as one marker. */
+export const MAX_EMPTY_LINES = 2;
+
+/** More spaces and tabs than this in a row show as one marker. */
+export const MAX_BLANKS = 16;
+
+/**
+ * The text of a box of the tray: `visibleText`, and each long run of white
+ * space as a marker (review round 1 of PR #298). Many line feeds or spaces
+ * can push the end of a command out of the box, where the human does not
+ * see it. A run of more than `MAX_EMPTY_LINES` empty lines shows as
+ * `[N empty lines]`, and a run of more than `MAX_BLANKS` spaces and tabs as
+ * `[N blank characters]`.
+ */
+export function boxText(text: string): string {
+  const shown = visibleText(text);
+  const emptyRun = new RegExp(`\\n(?:[ \\t]*\\n){${MAX_EMPTY_LINES + 1},}`, "g");
+  const lines = shown.replace(emptyRun, (run) => {
+    const empty = run.split("\n").length - 2;
+    return `\n[${empty} empty lines]\n`;
+  });
+  return lines.replace(
+    new RegExp(`[ \\t]{${MAX_BLANKS + 1},}`, "g"),
+    (run) => `[${run.length} blank characters]`,
+  );
+}
+
+/** The count of lines of a text. */
+export function lineCount(text: string): number {
+  let count = 1;
+  for (const char of text) {
+    if (char === "\n") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** The last line of a text that is not empty, or `null`. */
+export function lastLine(text: string): string | null {
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index] ?? "";
+    if (line.trim().length > 0) {
+      return line;
+    }
+  }
+  return null;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

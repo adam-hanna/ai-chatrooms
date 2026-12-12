@@ -3,7 +3,7 @@
 // (decision 5), and each hidden character shows.
 
 import { describe, expect, test } from "vitest";
-import { inputView, visibleText } from "./inputView";
+import { boxText, inputView, lastLine, lineCount, MAX_BLANKS, visibleText } from "./inputView";
 
 describe("inputView", () => {
   test("a replacement in one file, with each other field", () => {
@@ -97,5 +97,27 @@ describe("visibleText", () => {
 
   test("a long run of combining marks shows as a count", () => {
     expect(visibleText(`e${"́".repeat(20)}`)).toBe("e[+20 marks]");
+  });
+});
+
+describe("boxText", () => {
+  test("keeps two empty lines and short runs of spaces, and marks longer runs", () => {
+    expect(boxText("a\n\n\nb")).toBe("a\n\n\nb");
+    expect(boxText("a\n\n \n\t\nb")).toBe("a\n[3 empty lines]\nb");
+    expect(boxText(`a${" ".repeat(MAX_BLANKS)}b`)).toBe(`a${" ".repeat(MAX_BLANKS)}b`);
+    expect(boxText(`a${" \t".repeat(MAX_BLANKS)}b`)).toBe(`a[${2 * MAX_BLANKS} blank characters]b`);
+  });
+
+  test("hidden characters still show as code points", () => {
+    expect(boxText("a‮b")).toBe("a[U+202E]b");
+  });
+});
+
+describe("lineCount and lastLine", () => {
+  test("count the lines and give the last line that is not empty", () => {
+    expect(lineCount("a")).toBe(1);
+    expect(lineCount("a\nb\n")).toBe(3);
+    expect(lastLine("a\nrm -rf x\n  \n")).toBe("rm -rf x");
+    expect(lastLine(" \n")).toBeNull();
   });
 });

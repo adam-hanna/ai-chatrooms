@@ -16,7 +16,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorKey, errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { type InputView, inputView, visibleText } from "./inputView";
+import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
 import "./approvals.css";
 
 export type ApprovalsTrayProps = {
@@ -46,10 +46,42 @@ type TrayNote = { key: string; text: string };
 
 const IDLE: RowState = { phase: "idle", reason: "", error: null };
 
-/** The name of the agent and the room of a request, for the texts of the tray. */
+/** Moves the focus with `moving` set, so that the focus handler knows that the human did not move it. */
+function focusByItself(
+  moving: { current: boolean },
+  element: HTMLElement | null | undefined,
+): void {
+  moving.current = true;
+  try {
+    element?.focus();
+  } finally {
+    moving.current = false;
+  }
+}
+
+/**
+ * The names of the agent and the room of a request. The core sends them
+ * with the row (review round 1 of PR #298); the state of the UI is the
+ * second source. `agentKnown: false`: no source has the name, so the tray
+ * shows the member ID and offers no Always allow (a rule for an agent that
+ * the human cannot name).
+ */
+function namesOf(
+  props: Pick<ApprovalsTrayProps, "members" | "rooms">,
+  approval: ApprovalView,
+): { agent: string; room: string; agentKnown: boolean } {
+  const name = approval.memberName ?? props.members(approval.memberId)?.name ?? null;
+  const room = approval.roomName ?? props.rooms[approval.roomId]?.name ?? null;
+  return {
+    agent: name ?? `the agent with the ID ${approval.memberId}`,
+    room: room ?? `the room with the ID ${approval.roomId}`,
+    agentKnown: name !== null,
+  };
+}
+
+/** The name of the agent and the room of a request, for the notes of the tray. */
 function whoOf(props: ApprovalsTrayProps, approval: ApprovalView): string {
-  const agent = props.members(approval.memberId)?.name ?? "an agent";
-  const room = props.rooms[approval.roomId]?.name ?? "a room";
+  const { agent, room } = namesOf(props, approval);
   return `${agent} in ${room} (${visibleText(approval.tool)})`;
 }
 
@@ -62,7 +94,14 @@ function whoOf(props: ApprovalsTrayProps, approval: ApprovalView): string {
  * are Allow once, Always allow for this agent, and Deny with a reason. The
  * keys on a request: `A` allows once, `D` opens the reason field, `Enter`
  * in that field denies, the arrow keys move to the next or the previous
- * request. Always allow has no key: it is a wide action.
+ * request. Always allow has no key: it is a wide action. A held key
+ * (`repeat`) answers nothing, and after the focus moves by itself to
+ * another request (the request with the focus left), `A` and `D` work on
+ * that request only after a key release or a new focus by the human. So one
+ * long press cannot answer a request that the human did not read.
+ *
+ * One request gets at most one answer at a time: the tray keeps the IDs of
+ * the answers in flight, apart from the render.
  *
  * The tray shows the requests of `approvals` and nothing else: the core is
  * the source of truth. A request can close at any time (the end of its turn,
@@ -86,6 +125,14 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   /** The texts of the requests that the tray showed last, for the notes of a request that left. */
   const shown = useRef(new Map<string, string>());
   const noteCount = useRef(0);
+  /** The IDs of the requests whose answer waits for the core. */
+  const inFlight = useRef(new Set<string>());
+  /** The request that got the focus by itself: its keys wait for a key release. */
+  const keyGuard = useRef<string | null>(null);
+  /** `true` while the tray moves the focus by itself. */
+  const movingFocus = useRef(false);
+  /** The keys that are down in the tray now. */
+  const heldKeys = useRef(new Set<string>());
   for (const approval of approvals) {
     shown.current.set(approval.id, whoOf(props, approval));
   }
@@ -160,11 +207,22 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
     }
     const next = approvals[Math.min(current.index, approvals.length - 1)];
     const element = next === undefined ? null : items.current.get(next.id);
-    (element ?? heading.current)?.focus();
+    if (next !== undefined && element !== undefined && heldKeys.current.size > 0) {
+      // A key that is still down (the `A` of the last answer) must not
+      // answer this request.
+      keyGuard.current = next.id;
+    }
+    focusByItself(movingFocus, element ?? heading.current);
   }, [approvals]);
 
   const answer = useCallback(
     async (approval: ApprovalView, value: ApprovalAnswer) => {
+      // One answer at a time for each request, also when two events come
+      // before React renders the disabled buttons.
+      if (inFlight.current.has(approval.id)) {
+        return;
+      }
+      inFlight.current.add(approval.id);
       setRow(approval.id, (row) => ({ ...row, phase: "sending", error: null }));
       try {
         await onAnswer(approval.id, value);
@@ -173,6 +231,8 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
         // The effect above decides: the request is still open (show the
         // error on it) or it left (keep a note).
         setRow(approval.id, (row) => ({ ...row, phase: "failed", error: toCoreError(reason) }));
+      } finally {
+        inFlight.current.delete(approval.id);
       }
     },
     [onAnswer, setRow],
@@ -195,12 +255,14 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
     if (open && !wasOpen.current) {
       const first = approvals[0];
       const element = first === undefined ? null : items.current.get(first.id);
-      (element ?? heading.current)?.focus();
+      focusByItself(movingFocus, element ?? heading.current);
     }
     wasOpen.current = open;
   }, [open, approvals]);
 
   function close(): void {
+    heldKeys.current.clear();
+    keyGuard.current = null;
     setOpen(false);
     button.current?.focus();
   }
@@ -225,10 +287,14 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
           className="approvals-panel"
           aria-label="Approvals"
           onKeyDown={(event) => {
+            heldKeys.current.add(event.code || event.key);
             if (event.key === "Escape" && !event.defaultPrevented) {
               event.preventDefault();
               close();
             }
+          }}
+          onKeyUp={(event) => {
+            heldKeys.current.delete(event.code || event.key);
           }}
         >
           <div className="approvals-head">
@@ -269,9 +335,14 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
                   <li key={approval.id}>
                     <ApprovalItem
                       approval={approval}
-                      room={props.rooms[approval.roomId] ?? null}
-                      member={props.members(approval.memberId)}
+                      names={namesOf(props, approval)}
                       row={rows[approval.id] ?? IDLE}
+                      keysWait={() => keyGuard.current === approval.id}
+                      onKeyRelease={() => {
+                        if (keyGuard.current === approval.id) {
+                          keyGuard.current = null;
+                        }
+                      }}
                       register={(element) => {
                         if (element === null) {
                           items.current.delete(approval.id);
@@ -281,6 +352,10 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
                       }}
                       onFocus={() => {
                         focused.current = { id: approval.id, index };
+                        // A focus by the human (a click, Tab, an arrow key) ends the wait.
+                        if (!movingFocus.current && keyGuard.current === approval.id) {
+                          keyGuard.current = null;
+                        }
                       }}
                       onMove={(step) => move(index, step)}
                       onAnswer={(value) => void answer(approval, value)}
@@ -310,9 +385,11 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
 
 type ItemProps = {
   approval: ApprovalView;
-  room: RoomSummary | null;
-  member: MemberView | null;
+  names: { agent: string; room: string; agentKnown: boolean };
   row: RowState;
+  /** `true`: the focus came by itself, and the keys wait for a key release. */
+  keysWait: () => boolean;
+  onKeyRelease: () => void;
   register: (element: HTMLElement | null) => void;
   onFocus: () => void;
   onMove: (step: number) => void;
@@ -328,8 +405,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   const id = useId();
   const reasonField = useRef<HTMLInputElement>(null);
   const busy = row.phase === "sending" || row.phase === "sent";
-  const agent = props.member?.name ?? "Unknown agent";
-  const room = props.room?.name ?? "Unknown room";
+  const { agent, room, agentKnown } = props.names;
   const tool = visibleText(approval.tool);
   const view = inputView(approval.input);
 
@@ -360,7 +436,9 @@ function ApprovalItem(props: ItemProps): JSX.Element {
       props.onMove(event.key === "ArrowDown" ? 1 : -1);
       return;
     }
-    if (!onItem || busy) {
+    // A held key repeats: it answers nothing. A key that was down when the
+    // focus came by itself answers nothing until it is released.
+    if (!onItem || busy || event.repeat || props.keysWait()) {
       return;
     }
     if (event.key === "a" || event.key === "A") {
@@ -382,6 +460,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
       aria-labelledby={`${id}-title`}
       onFocus={props.onFocus}
       onKeyDown={onKeyDown}
+      onKeyUp={props.onKeyRelease}
     >
       <h3 id={`${id}-title`} className="approval-title">
         <span className="approval-agent">{agent}</span>
@@ -443,7 +522,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !agentKnown}
             aria-describedby={`${id}-always`}
             onClick={() => props.onAnswer({ kind: "always_allow" })}
           >
@@ -455,8 +534,9 @@ function ApprovalItem(props: ItemProps): JSX.Element {
         </div>
       )}
       <p className="hint" id={`${id}-always`}>
-        Always allow lets {agent} use {tool} with this exact input again, with no request. Any other
-        input asks again.
+        {agentKnown
+          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason of a Codex command. Each other change asks again.`
+          : "Always allow is off: the app does not know the name of this agent."}
       </p>
       {row.phase === "sending" && (
         <p className="muted" role="status">
@@ -472,13 +552,59 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   );
 }
 
-/** A text of the input, as text only, in a box with a limited height that scrolls. */
+/** The rows that the box of a text shows with no scroll (about 14rem). */
+export const BOX_ROWS = 12;
+
+/** The characters of one row of the box, for the count of rows of a long line. */
+const ROW_CHARS = 80;
+
+/** The rows that a text takes in the box: each long line wraps. */
+function rowCount(text: string): number {
+  let rows = 0;
+  for (const line of text.split("\n")) {
+    rows += Math.max(1, Math.ceil(line.length / ROW_CHARS));
+  }
+  return rows;
+}
+
+/**
+ * A text of the input, as text only, in a box with a limited height that
+ * scrolls. Long runs of white space show as markers (`boxText`). Under the
+ * box: the count of lines and, when the text does not fit, a mark that it
+ * continues below and its last line, so that the end of a command cannot
+ * hide below the box (review round 1 of PR #298).
+ */
 function TextBox(props: { label: string; text: string }): JSX.Element {
+  const text = boxText(props.text);
+  const lines = lineCount(props.text);
+  const box = useRef<HTMLElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: measure again when the text changes.
+  useLayoutEffect(() => {
+    const element = box.current;
+    setOverflows(element !== null && element.scrollHeight > element.clientHeight + 1);
+  }, [text]);
+  const below = overflows || rowCount(text) > BOX_ROWS;
+  const last = below ? lastLine(text) : null;
   return (
-    // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus.
-    <section className="approval-text" aria-label={props.label} tabIndex={0}>
-      <pre>{visibleText(props.text)}</pre>
-    </section>
+    <div className="approval-box">
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus. */}
+      <section ref={box} className="approval-text" aria-label={props.label} tabIndex={0}>
+        <pre>{text}</pre>
+      </section>
+      {(lines > 1 || below) && (
+        <p className="approval-box-facts">
+          {lines === 1 ? "1 line" : `${lines} lines`}
+          {below && ". The text continues below: scroll the box to read the end."}
+        </p>
+      )}
+      {last !== null && (
+        <p className="approval-last">
+          <span className="approval-last-label">Last line:</span>{" "}
+          <code className="approval-plain">{last}</code>
+        </p>
+      )}
+    </div>
   );
 }
 

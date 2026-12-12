@@ -41,8 +41,8 @@ export function App(props: { api?: CoreApi }): JSX.Element {
     [actions],
   );
   const showSidebar = state.core.state === "ready" && state.roomsLoaded;
-  // The state holds the members of the active room only. A request of
-  // another room shows its agent as not known.
+  // The core sends the names with each request. The members of the active
+  // room are the second source of the tray.
   const roomMembers = state.room?.members;
   const findMember = useCallback(
     (memberId: string): MemberView | null => roomMembers?.[memberId] ?? null,

@@ -174,6 +174,8 @@ export function approval(id: string, change: Partial<ApprovalView> = {}): Approv
     id,
     roomId: ROOM_ID,
     memberId: "impl",
+    memberName: "impl",
+    roomName: "Review loop",
     tool: "Bash",
     input: JSON.stringify({ command: `echo ${id}` }),
     cwd: "/work/repo",

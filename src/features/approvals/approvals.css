@@ -123,6 +123,19 @@
   background: var(--color-surface-muted);
 }
 
+/*
+ * The text of the agent shows each character in the order in which it is
+ * stored: right-to-left letters cannot change the order of the characters
+ * near them (review round 1 of PR #298). Words in a right-to-left script
+ * thus show reversed. A known limit: letters that look like other letters
+ * (for example a Cyrillic "а" in a path) show with no mark.
+ */
+.approval-text pre,
+.approval-plain {
+  direction: ltr;
+  unicode-bidi: bidi-override;
+}
+
 .approval-text pre {
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -188,4 +201,32 @@
 .approval-reason input {
   box-sizing: border-box;
   width: 100%;
+}
+
+/* The names and the tool in the title cannot change the order of the text near them. */
+.approval-title > span {
+  unicode-bidi: isolate;
+}
+
+.approval-box-facts {
+  margin: var(--space-1) 0 0;
+  font-size: 0.8rem;
+  color: var(--color-muted);
+}
+
+.approval-last {
+  max-height: 4.5rem;
+  margin: var(--space-1) 0 0;
+  overflow: auto;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.approval-last-label {
+  font-weight: 600;
+}
+
+.approval-last code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
 }

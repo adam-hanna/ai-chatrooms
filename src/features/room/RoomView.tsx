@@ -18,6 +18,7 @@ import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
 import { eventsMissing, type RoomCache, type TranscriptCache } from "../../state/reducer";
+import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
 import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
@@ -85,15 +86,9 @@ export type MembersM3Props = {
   /** The defaults for new agents, or `undefined` before the first read (as `AgentForm` takes them). */
   defaults: AgentDefaults | undefined;
   /** Add agent, "Existing session": the sessions of a provider. */
-  sessions: {
-    listSessions: (roomId: string, provider: string) => Promise<SessionOption[]>;
-    describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
-  };
+  sessions: SessionsApi;
   /** The Edit dialog: the "Always allow" rules of a member. */
-  rules: {
-    listRules: (memberId: string) => Promise<ApprovalRuleView[]>;
-    revokeRule: (ruleId: string) => Promise<void>;
-  };
+  rules: RulesApi;
 };
 
 /**
