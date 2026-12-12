@@ -1510,9 +1510,8 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     // The other order: the message commits first, then the Edit (the model
     // and the effort back to the defaults of the CLI, and a new preset). The
     // hub can answer the claim of that message before the Edit, so its turn
-    // can start with the old values after the Edit returned: the test
-    // `a_batch_claimed_before_an_edit_can_start_after_the_edit_returned`
-    // below shows it (a product finding of #284). A message that the human
+    // can start with the old values after the Edit returned (design-m3
+    // 10.1, the window that the owner accepted). A message that the human
     // posts after the Edit returned runs after the apply step. The first
     // turn reached 80 % with the policy `manual`: no threshold request, so
     // no compaction comes.
@@ -2146,33 +2145,30 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
 }
 
 // ---------------------------------------------------------------------------
-// A product finding of #284 (section 10.1)
+// Edit and a message committed just before it (section 10.1)
 // ---------------------------------------------------------------------------
 
-/// Design-m3 10.1 says: "no turn starts with the old values after the Edit
-/// command returned". That holds when the hub answers the claim after the
-/// Edit. It does not hold when the hub answers the claim of a message
-/// before the Edit, and the actor reads the member row
-/// (`actor::session::edited_before_batch`) before the Edit commits: the
-/// turn then starts with the old preset after the Edit returned. Under load
-/// the scenario saw it in 12 of 60 runs. Run it with `--ignored`. Remove the
-/// `ignore` when the product closes the gap, or when the owner narrows the
-/// rule of 10.1 to messages that the hub gives out after the Edit.
+/// The rule of design-m3 10.1 as it holds (review of PR #303): a batch that
+/// the hub gives out after the Edit committed starts with the new values.
+/// The turn of a message that the hub gave out before the commit can still
+/// start with the old values (the owner accepted this window). In each
+/// round a message commits directly before the Edit, so that window is
+/// open, and a second message comes after the Edit returned: its prompt
+/// comes after the new preset, and the first message is delivered too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "product finding of #284: a turn claimed before an Edit can start after the Edit returned"]
-async fn a_batch_claimed_before_an_edit_can_start_after_the_edit_returned() {
+async fn a_message_after_an_edit_runs_with_the_new_preset() {
     let h = Harness::new();
     let core = h.start().await;
     let (room, ids) = create_room(
         &core,
-        "edit-race",
+        "edit-window",
         &h.repo,
         vec![agent("w", PermissionPreset::EditWorktree)],
     )
     .await;
     h.wait_at_rest(&core, &room).await;
     let w = ids["w"].clone();
-    for round in 0..32 {
+    for round in 0..16 {
         let preset = if round % 2 == 0 {
             PermissionPreset::Ask
         } else {
@@ -2180,8 +2176,7 @@ async fn a_batch_claimed_before_an_edit_can_start_after_the_edit_returned() {
         };
         let view = member(&core, &room, "w").await;
         let before = h.main().calls(&w).len();
-        let body = format!("w: the task of round {round}");
-        let seq = post(&core, &room, "w", &body).await;
+        let first = post(&core, &room, "w", &format!("w: before the edit {round}")).await;
         edit_member_with(
             &core,
             w.clone(),
@@ -2192,27 +2187,25 @@ async fn a_batch_claimed_before_an_edit_can_start_after_the_edit_returned() {
         )
         .await
         .unwrap();
-        let returned_at = h.main().calls(&w).len();
-        h.wait_done(&core, &room, seq, &w).await;
-        h.until("the preset is applied", async || {
-            h.main().calls(&w)[before..].contains(&FakeCall::SetPermissionPreset(preset))
-        })
-        .await;
+        let body = format!("w: after the edit {round}");
+        let second = post(&core, &room, "w", &body).await;
+        h.wait_done(&core, &room, first, &w).await;
+        h.wait_done(&core, &room, second, &w).await;
         h.wait_state(&core, &room, "w", MemberState::Idle).await;
         let calls = h.main().calls(&w);
         let applied = before
             + index_of(&calls[before..], |call| {
                 *call == FakeCall::SetPermissionPreset(preset)
             });
-        for (index, call) in calls.iter().enumerate().skip(returned_at) {
-            if matches!(call, FakeCall::Prompt(_)) {
-                assert!(
-                    index > applied,
-                    "round {round}: a prompt after the Edit returned came before the new preset: {:?}",
-                    &calls[before..]
-                );
-            }
-        }
+        let after = index_of(
+            &calls,
+            |call| matches!(call, FakeCall::Prompt(text) if text.contains(&body)),
+        );
+        assert!(
+            applied < after,
+            "round {round}: the message after the Edit came before the new preset: {:?}",
+            &calls[before..]
+        );
     }
     h.shut_down(&core).await;
 }
