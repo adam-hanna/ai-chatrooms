@@ -24,8 +24,10 @@ export function byCreation(a: RoomSummary, b: RoomSummary): number {
 /**
  * One row for each room, in the order of creation: the name, the state
  * (Running, Paused, Quiet, Closed), the unread count (`lastSeq - readSeq`;
- * none on the row of the room that shows) and a badge with the count of messages that need routing. The buttons New
- * room and Templates open the wizard. Settings is M4.
+ * none on the row of the room that shows), a badge with the count of
+ * messages that need routing, and a badge with the count of agents that
+ * wait for an approval (`needsApproval`, docs/design-m3.md 13.4). The
+ * buttons New room and Templates open the wizard.
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
   const rooms = useMemo(() => [...props.rooms].sort(byCreation), [props.rooms]);
@@ -93,6 +95,19 @@ function RoomRow(props: {
             <span className="sidebar-sr-only">, </span>
             {room.needsRouting}
             <span className="sidebar-sr-only"> need routing</span>
+          </span>
+        )}
+        {room.needsApproval > 0 && (
+          <span
+            className="badge badge-warning sidebar-needs-approval"
+            data-testid="needs-approval"
+            title="Agents that wait for an approval"
+          >
+            <span className="sidebar-sr-only">, </span>
+            {room.needsApproval}
+            <span className="sidebar-sr-only">
+              {room.needsApproval === 1 ? " agent needs approval" : " agents need approval"}
+            </span>
           </span>
         )}
       </span>

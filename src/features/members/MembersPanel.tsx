@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
@@ -19,8 +20,11 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { isRemoved } from "../../state/members";
 import type { MemberActivity } from "../../state/reducer";
+import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
 import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
 import { AddAgent } from "./AddAgent";
+import type { MemberM3Calls } from "./ContextControls";
+import { EditAgent } from "./EditAgent";
 import { canDeleteWorktree, DeleteWorktreeControl, FactRows, worktreeFacts } from "./MemberActions";
 import { MemberCard } from "./MemberCard";
 import { stateIsAnnounced, stateLabel } from "./memberText";
@@ -53,8 +57,13 @@ import "./members.css";
  * callback rejects with a `CoreError`, and the panel shows the message near
  * its control.
  *
- * M2 has no context meter and no card action but Retry, Remove and Delete
- * worktree.
+ * M3 (docs/design-m3.md, sections 8, 10 and 13.4) adds the context meter of
+ * each card and the card actions Stop turn, Compact, Restart with handoff,
+ * Start fresh, Edit and Transcript (`ContextControls.tsx`). Each action
+ * shows only with the capability of the provider and in the states where
+ * the core takes it. Edit opens the agent form in edit mode below the card
+ * (`EditAgent`). `defaults` and `sessions` go to the form of Add agent,
+ * `rules` to the form of Edit.
  */
 export function MembersPanel(props: {
   members: MemberView[];
@@ -70,14 +79,20 @@ export function MembersPanel(props: {
   onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
   onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
   templateNames: readonly string[];
-  // M3 (docs/design-m3.md, section 13.5). Wave 0 (#270) adds the props with
-  // no behaviour. Issue #282 uses them. Each one rejects with a `CoreError`.
+  // M3 (docs/design-m3.md, section 13.5). Each call rejects with a
+  // `CoreError`. An `undefined` call hides its action.
   onCompact?: ((memberId: string, keep: string | null) => Promise<void>) | undefined;
   onRestart?: ((memberId: string) => Promise<void>) | undefined;
   onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
   onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
   onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
   onOpenTranscript?: ((memberId: string) => void) | undefined;
+  /** The defaults for new agents, or `undefined` before the first read. */
+  defaults?: AgentDefaults | undefined;
+  /** Add agent, "Existing session": the sessions of a provider. */
+  sessions?: SessionsApi | undefined;
+  /** The Edit dialog: the "Always allow" rules of a member. */
+  rules?: RulesApi | undefined;
 }): JSX.Element {
   const { members, providers, activity, onRetry, room } = props;
   const headingId = useId();
@@ -93,6 +108,37 @@ export function MembersPanel(props: {
   const focusHeading = useCallback(() => heading.current?.focus(), []);
   // A closed room takes no new agent (`add_member` needs `running` or `paused`).
   const showAdd = open === "add" && !roomClosed;
+  // The member of the Edit dialog. The dialog closes when the member is
+  // removed or the room closes (`edit_member` needs an active agent of a
+  // room that is not closed).
+  const [editing, setEditing] = useState<string | null>(null);
+  const editMember = editing === null ? undefined : members.find((item) => item.id === editing);
+  const editShown =
+    editMember !== undefined && !isRemoved(editMember) && !roomClosed && props.onEdit !== undefined
+      ? editMember
+      : null;
+  const openEdit = useCallback((memberId: string) => setEditing(memberId), []);
+  const editBack = useRef<string | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (editing === null && editBack.current !== null) {
+      const name = editBack.current;
+      editBack.current = null;
+      // Back to the Edit button of the card.
+      const button = root.current?.querySelector<HTMLButtonElement>(
+        `button[aria-label="${CSS.escape(`Edit ${name}`)}"]`,
+      );
+      button?.focus();
+    }
+  }, [editing]);
+  const m3: MemberM3Calls = {
+    onCompact: props.onCompact,
+    onRestart: props.onRestart,
+    onStopTurn: props.onStopTurn,
+    onStartFresh: props.onStartFresh,
+    onOpenTranscript: props.onOpenTranscript,
+    onOpenEdit: props.onEdit === undefined ? undefined : openEdit,
+  };
 
   // After a close, the focus goes back to the button that opened the part.
   const back = useRef<RefObject<HTMLButtonElement | null> | null>(null);
@@ -109,7 +155,7 @@ export function MembersPanel(props: {
   }
 
   return (
-    <div className="members-panel">
+    <div className="members-panel" ref={root}>
       <section aria-labelledby={headingId}>
         <h2 id={headingId} ref={heading} tabIndex={-1}>
           Room members
@@ -143,6 +189,8 @@ export function MembersPanel(props: {
             listModels={props.listModels}
             onAddAgent={props.onAddAgent}
             onClose={() => close("add")}
+            defaults={props.defaults}
+            sessions={props.sessions}
           />
         )}
         {open === "template" && (
@@ -189,7 +237,25 @@ export function MembersPanel(props: {
                   onDeleteWorktree={props.onDeleteWorktree}
                   onWorktreeChanged={refresh}
                   onFocusLost={focusHeading}
+                  {...m3}
                 />
+                {editShown !== null && editShown.id === member.id && props.onEdit !== undefined && (
+                  <EditAgent
+                    member={editShown}
+                    members={members}
+                    providers={providers}
+                    repo={props.repo}
+                    roomHasModerator={room.hasModerator}
+                    listModels={props.listModels}
+                    defaults={props.defaults}
+                    rules={props.rules}
+                    onEdit={props.onEdit}
+                    onClose={() => {
+                      editBack.current = editShown.name;
+                      setEditing(null);
+                    }}
+                  />
+                )}
               </li>
             ))}
           </ul>
@@ -232,19 +298,21 @@ function unknownKind(_kind: never): RowKind {
   return "card";
 }
 
-function MemberRow(props: {
-  member: MemberView;
-  provider: ProviderStatus | undefined;
-  activity: MemberActivity | undefined;
-  onRetry: (memberId: string) => Promise<boolean>;
-  turnLimit: number;
-  worktree: WorktreeRead | undefined;
-  roomClosed: boolean;
-  onRemove: (memberId: string) => Promise<void>;
-  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
-  onWorktreeChanged: (memberId: string) => void;
-  onFocusLost: () => void;
-}): JSX.Element {
+function MemberRow(
+  props: {
+    member: MemberView;
+    provider: ProviderStatus | undefined;
+    activity: MemberActivity | undefined;
+    onRetry: (memberId: string) => Promise<boolean>;
+    turnLimit: number;
+    worktree: WorktreeRead | undefined;
+    roomClosed: boolean;
+    onRemove: (memberId: string) => Promise<void>;
+    onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+    onWorktreeChanged: (memberId: string) => void;
+    onFocusLost: () => void;
+  } & MemberM3Calls,
+): JSX.Element {
   const { member } = props;
   if (isRemoved(member)) {
     return (
@@ -273,6 +341,12 @@ function MemberRow(props: {
           onDeleteWorktree={props.onDeleteWorktree}
           onWorktreeChanged={props.onWorktreeChanged}
           onFocusLost={props.onFocusLost}
+          onCompact={props.onCompact}
+          onRestart={props.onRestart}
+          onStopTurn={props.onStopTurn}
+          onStartFresh={props.onStartFresh}
+          onOpenTranscript={props.onOpenTranscript}
+          onOpenEdit={props.onOpenEdit}
         />
       );
     case "you":

@@ -48,6 +48,21 @@ function isHumanKind(value: string): value is HumanKind {
   return Object.hasOwn(HUMAN_KIND_LABELS, value);
 }
 
+/**
+ * The text with `@name` at its start, or the same text when an `@name`
+ * token of the agent is already in it.
+ */
+export function withMention(text: string, name: string): string {
+  // A member name holds only `[a-z0-9-]`. Escape it all the same.
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const token = new RegExp(`(^|[^\\w@-])@${escaped}(?![a-z0-9-])`);
+  if (token.test(text)) {
+    return text;
+  }
+  const rest = text.replace(/^[ \t]+/, "");
+  return rest.length === 0 ? `@${name} ` : `@${name} ${rest}`;
+}
+
 /** The most unknown names that the composer lists. */
 const MAX_LISTED_UNKNOWN = 5;
 
@@ -89,11 +104,18 @@ export const SEND_TIMEOUT_TEXT =
  *
  * Layout (design 8.4): `RoomView` puts this component below the timeline, with
  * the height of its content. The text box has a maximum height and scrolls.
+ *
+ * M3, "Message this agent" (docs/design-m3.md, 13.4 and 13.5): each new
+ * `mention.key` puts `@name` at the start of the text, when the text does
+ * not name the agent yet, and moves the focus to the text box. A request
+ * that comes while a send runs waits until the send ends, so that it does
+ * not change the text that is sent.
  */
 export function Composer(props: {
   members: MemberView[];
   disabled: boolean;
   onSend: (draft: MessageDraft) => Promise<void>;
+  mention?: { name: string; key: number } | null | undefined;
 }): JSX.Element {
   const { members, disabled, onSend } = props;
   const id = useId();
@@ -188,6 +210,26 @@ export function Composer(props: {
     },
     [],
   );
+
+  // "Message this agent": the last key that the text got.
+  const mentionKey = useRef<number | null>(null);
+  const request = props.mention ?? null;
+  useEffect(() => {
+    if (request === null || sending || mentionKey.current === request.key) {
+      return;
+    }
+    mentionKey.current = request.key;
+    const current = textNow.current;
+    const next = withMention(current, request.name);
+    if (next !== current) {
+      textNow.current = next;
+      setText(next);
+      setError(null);
+    }
+    setCaret(next.length);
+    nextCaret.current = next.length;
+    textBox.current?.focus();
+  }, [request, sending]);
 
   // Put the caret after a completed name.
   useLayoutEffect(() => {

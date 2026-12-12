@@ -13,6 +13,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
+import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextControls";
 import {
   canDeleteWorktree,
   DeleteWorktreeControl,
@@ -65,7 +66,7 @@ export type MemberCardProps = {
   onWorktreeChanged: (memberId: string) => void;
   /** Moves the focus when the card goes away with the focus in Remove. */
   onFocusLost: () => void;
-};
+} & MemberM3Calls;
 
 /**
  * The card of one agent (PRD 11.4, the parts of M1). It shows the `MemberView`
@@ -92,6 +93,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
     member.state === "held" ? holdText(member.hold, props.turnLimit) : stateLabel(member.state);
   const facts = worktreeFacts(member, props.worktree);
   const deletable = canDeleteWorktree(member, props.roomClosed, props.worktree);
+  const capabilities = provider?.capabilities ?? null;
 
   return (
     // The card takes the focus when its Retry button goes away (see
@@ -160,6 +162,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
         )}
         <FactRows facts={facts} />
       </dl>
+      <ContextMeter member={member} capabilities={capabilities} />
       {line !== null && (
         <div className="member-activity">
           <span className="member-activity-label">{line.kind === "tool" ? "Tool:" : "Now:"}</span>
@@ -189,6 +192,17 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
           onRetry={props.onRetry}
         />
       )}
+      <ContextActionsPart
+        member={member}
+        capabilities={capabilities}
+        roomClosed={props.roomClosed}
+        onCompact={props.onCompact}
+        onRestart={props.onRestart}
+        onStopTurn={props.onStopTurn}
+        onStartFresh={props.onStartFresh}
+        onOpenTranscript={props.onOpenTranscript}
+        onOpenEdit={props.onOpenEdit}
+      />
       {(props.onRemove !== undefined || deletable) && (
         <div className="member-actions">
           {props.onRemove !== undefined && (

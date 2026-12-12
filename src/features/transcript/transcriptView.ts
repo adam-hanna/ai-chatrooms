@@ -1,0 +1,281 @@
+// The rows of the transcript drawer (PRD 11.5; docs/design-m3.md, sections
+// 3.5, 7.5 and 13.4). Pure functions: no React and no DOM.
+//
+// Each payload is JSON text from the store, and most of its text comes from
+// an agent or a tool: it can be long, hold markup, or hold characters that
+// hide other characters. The drawer shows it only as text (never as markup),
+// cut to a limit, through `boxText` of the approvals tray, so that a hidden
+// character shows as `[U+XXXX]`.
+
+import type { ApprovalState } from "../../bindings/ApprovalState";
+import type { PermissionBy } from "../../bindings/PermissionBy";
+import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
+import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
+import type { TurnState } from "../../bindings/TurnState";
+import type { TurnTrigger } from "../../bindings/TurnTrigger";
+import { tokensText } from "../members/contextText";
+
+/** The most characters of the turn input that the drawer shows. */
+export const INPUT_LIMIT = 20_000;
+/** The most characters of one text row. */
+export const TEXT_LIMIT = 20_000;
+/** The most characters of the input of a tool call, as JSON. */
+export const TOOL_INPUT_LIMIT = 10_000;
+/** The most characters of the result of a tool call. */
+export const RESULT_LIMIT = 10_000;
+/** The most characters of an error, a tool name or an unknown row. */
+export const SHORT_LIMIT = 1_000;
+/** The most characters of the live text of the running turn. The newest stay. */
+export const LIVE_LIMIT = 2_000;
+/** The rows of a turn that show at first, and the rows that "Show more rows" adds. */
+export const ROW_STEP = 100;
+
+/** The prefix of the bus tools (`mcp__room__send`, PRD 9). */
+export const BUS_PREFIX = "mcp__room__";
+
+/** A text cut to a limit: `cut` is the count of characters that do not show. */
+export type Clip = { text: string; cut: number };
+
+/** Tells if the code unit at `index` is the first half of a surrogate pair. */
+function highSurrogate(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/**
+ * The first `limit` code units of a text. The cut never splits a
+ * surrogate pair.
+ */
+export function clip(text: string, limit: number): Clip {
+  if (text.length <= limit) {
+    return { text, cut: 0 };
+  }
+  const end = limit > 0 && highSurrogate(text, limit - 1) ? limit - 1 : limit;
+  return { text: text.slice(0, end), cut: text.length - end };
+}
+
+/** The last `limit` code units of a text. The cut never splits a surrogate pair. */
+export function clipEnd(text: string, limit: number): Clip {
+  if (text.length <= limit) {
+    return { text, cut: 0 };
+  }
+  let start = text.length - limit;
+  if (start > 0 && highSurrogate(text, start - 1)) {
+    start += 1;
+  }
+  return { text: text.slice(start), cut: start };
+}
+
+/** The result of a tool call. `ok` is `null` when the payload does not say. */
+export type ToolResult = { ok: boolean | null; summary: Clip };
+
+/** One row of a turn. */
+export type Row =
+  | { kind: "text"; idx: number; text: Clip }
+  | {
+      kind: "tool";
+      idx: number;
+      name: string;
+      /** A bus tool (`mcp__room__*`): the drawer styles it apart. */
+      bus: boolean;
+      input: Clip;
+      /** The result with the same call ID, or `null`. */
+      result: ToolResult | null;
+    }
+  /** A result with no call before it in the turn. */
+  | { kind: "result"; idx: number; result: ToolResult }
+  | { kind: "permission"; idx: number; tool: string; bus: boolean; text: string }
+  | { kind: "error"; idx: number; text: Clip }
+  /** A row that this version cannot read: its payload as text. */
+  | { kind: "other"; idx: number; label: string; text: Clip };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parse(payload: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(payload);
+    return isObject(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function stringField(value: Record<string, unknown>, key: string): string | null {
+  const field = value[key];
+  return typeof field === "string" ? field : null;
+}
+
+/** A JSON value as text: a string as it is, any other value formatted. */
+function jsonText(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (value === undefined) {
+    return "";
+  }
+  try {
+    return JSON.stringify(value, null, 2) ?? "";
+  } catch {
+    return String(value);
+  }
+}
+
+/** The name of a tool as the drawer shows it. */
+export function toolName(name: string): string {
+  const cut = clip(name, SHORT_LIMIT);
+  return cut.cut > 0 ? `${cut.text}…` : cut.text;
+}
+
+const BY_TEXT: Record<PermissionBy, string> = {
+  human: "by you",
+  rule: "by an Always allow rule",
+  app: "by the app",
+};
+
+/** The text of a `permission` row (section 7.5). */
+export function permissionText(decision: string, by: string): string {
+  const who = Object.hasOwn(BY_TEXT, by) ? BY_TEXT[by as PermissionBy] : "";
+  const suffix = who.length > 0 ? ` ${who}` : "";
+  switch (decision as ApprovalState) {
+    case "open":
+      return "asked for permission";
+    case "allowed":
+      return `allowed${suffix}`;
+    case "denied":
+      return `denied${suffix}`;
+    case "closed":
+      return "ended with no answer";
+    default:
+      return `decision: ${clip(decision, 40).text}`;
+  }
+}
+
+/**
+ * The rows of a turn, in `idx` order. A `tool_result` goes into the row of
+ * the `tool_call` with the same `id`; a result with no such call is a row
+ * of its own.
+ */
+export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
+  const rows: Row[] = [];
+  const calls = new Map<string, Extract<Row, { kind: "tool" }>>();
+  const sorted = [...events].sort((a, b) => a.idx - b.idx);
+  for (const event of sorted) {
+    const payload = parse(event.payload);
+    const idx = event.idx;
+    if (payload === null) {
+      rows.push({ kind: "other", idx, label: event.kind, text: clip(event.payload, SHORT_LIMIT) });
+      continue;
+    }
+    switch (event.kind) {
+      case "text":
+        rows.push({
+          kind: "text",
+          idx,
+          text: clip(stringField(payload, "text") ?? "", TEXT_LIMIT),
+        });
+        break;
+      case "tool_call": {
+        const name = stringField(payload, "name") ?? "unknown tool";
+        const row: Extract<Row, { kind: "tool" }> = {
+          kind: "tool",
+          idx,
+          name: toolName(name),
+          bus: name.startsWith(BUS_PREFIX),
+          input: clip(jsonText(payload.input), TOOL_INPUT_LIMIT),
+          result: null,
+        };
+        const id = stringField(payload, "id");
+        if (id !== null) {
+          calls.set(id, row);
+        }
+        rows.push(row);
+        break;
+      }
+      case "tool_result": {
+        const ok = typeof payload.ok === "boolean" ? payload.ok : null;
+        const result: ToolResult = {
+          ok,
+          summary: clip(jsonText(payload.summary), RESULT_LIMIT),
+        };
+        const id = stringField(payload, "id");
+        const call = id === null ? undefined : calls.get(id);
+        if (call !== undefined && call.result === null) {
+          call.result = result;
+        } else {
+          rows.push({ kind: "result", idx, result });
+        }
+        break;
+      }
+      case "permission": {
+        const tool = stringField(payload, "tool") ?? "unknown tool";
+        rows.push({
+          kind: "permission",
+          idx,
+          tool: toolName(tool),
+          bus: tool.startsWith(BUS_PREFIX),
+          text: permissionText(
+            stringField(payload, "decision") ?? "",
+            stringField(payload, "by") ?? "",
+          ),
+        });
+        break;
+      }
+      case "error":
+        rows.push({
+          kind: "error",
+          idx,
+          text: clip(stringField(payload, "message") ?? jsonText(payload), SHORT_LIMIT),
+        });
+        break;
+      default:
+        rows.push({
+          kind: "other",
+          idx,
+          label: clip(String(event.kind), 40).text,
+          text: clip(event.payload, SHORT_LIMIT),
+        });
+    }
+  }
+  return rows;
+}
+
+const TRIGGER_LABELS: Record<TurnTrigger, string> = {
+  start: "First turn",
+  delivery: "Delivery",
+  compact: "Compaction",
+  handoff: "Handoff note",
+  human: "Human",
+  cli: "Turn of the CLI",
+};
+
+const STATE_LABELS: Record<TurnState, string> = {
+  running: "Running",
+  completed: "Completed",
+  interrupted: "Stopped",
+  failed: "Failed",
+};
+
+export function triggerLabel(trigger: TurnTrigger): string {
+  return Object.hasOwn(TRIGGER_LABELS, trigger) ? TRIGGER_LABELS[trigger] : clip(trigger, 40).text;
+}
+
+export function turnStateLabel(state: TurnState): string {
+  return Object.hasOwn(STATE_LABELS, state) ? STATE_LABELS[state] : clip(state, 40).text;
+}
+
+/** The usage of a turn: "context 41k, in 1.2k, out 300 tokens", or `null`. */
+export function usageText(turn: TranscriptTurn): string | null {
+  const parts: string[] = [];
+  if (turn.contextTokens !== null) {
+    parts.push(`context ${tokensText(turn.contextTokens)}`);
+  }
+  if (turn.inputTokens !== null) {
+    parts.push(`in ${tokensText(turn.inputTokens)}`);
+  }
+  if (turn.outputTokens !== null) {
+    parts.push(`out ${tokensText(turn.outputTokens)}`);
+  }
+  return parts.length === 0 ? null : `${parts.join(", ")} tokens`;
+}
