@@ -12,7 +12,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { SessionOption } from "../../bindings/SessionOption";
 import { CoreError } from "../../core/errors";
-import { member, provider } from "../../state/testing";
+import { deferred, member, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { emptyAgent } from "../wizard/draft";
@@ -89,6 +89,7 @@ type Options = {
   adopt?: boolean;
   rules?: Partial<RulesApi>;
   memberId?: string;
+  listModels?: AgentFormProps["listModels"];
 };
 
 type HarnessProps = {
@@ -110,7 +111,7 @@ function Harness(props: HarnessProps) {
       providers={options.providers ?? [LISTS, NO_LIST]}
       repo={GIT}
       roomHasModerator={options.roomHasModerator ?? false}
-      listModels={() => Promise.resolve([])}
+      listModels={options.listModels ?? (() => Promise.resolve([]))}
       mode={options.mode}
       defaults={options.defaults}
       showErrors={options.showErrors}
@@ -515,5 +516,107 @@ describe("the Existing session tab of Add agent", () => {
     expect(lastOf(onAdopt)).toEqual(NO_ADOPT);
     expect(adoptOf(NO_ADOPT)).toBeNull();
     expect(adoptError(NO_ADOPT, ROOM_PATH)).toBeNull();
+  });
+});
+
+describe("review round 1 of PR #302", () => {
+  test("Edit keeps a stored effort that the model does not list, and shows it", async () => {
+    const value = { ...emptyAgent("a"), name: "impl", model: "m-x", effort: "high" as const };
+    const { onChange } = renderForm({
+      mode: "edit",
+      value,
+      memberId: "m-1",
+      listModels: () =>
+        Promise.resolve([{ id: "m-x", displayName: "X", isDefault: true, effortLevels: ["low"] }]),
+    });
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    const stored = screen.getByLabelText("High (not in the list)") as HTMLInputElement;
+    expect(stored.checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("Low"));
+    expect(lastOf(onChange).effort).toBe("low");
+  });
+
+  async function openExisting(options: Options = {}) {
+    const view = renderForm({ mode: "add", adopt: true, ...options });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByLabelText("Existing session")));
+    return view;
+  }
+
+  test("the confirmation is cleared for each new session", async () => {
+    const SECOND: SessionOption = { ...SESSION, id: "s-3", firstPrompt: "Second" };
+    const { onAdopt } = await openExisting({
+      sessions: { listSessions: () => Promise.resolve([SESSION, SECOND]) },
+    });
+    const list = () => screen.getByRole("group", { name: /Sessions/ });
+    const closed = () => screen.getByLabelText("I closed this session in the terminal");
+    // Another pick.
+    fireEvent.click(within(list()).getAllByRole("radio")[0] as HTMLElement);
+    fireEvent.click(closed());
+    expect(lastOf(onAdopt).terminalClosed).toBe(true);
+    fireEvent.click(within(list()).getAllByRole("radio")[1] as HTMLElement);
+    expect(lastOf(onAdopt)).toMatchObject({ session: SECOND, terminalClosed: false });
+    // A paste.
+    fireEvent.click(closed());
+    fireEvent.change(screen.getByLabelText("Paste a session ID"), { target: { value: "s-2" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Find session" })));
+    expect(lastOf(onAdopt)).toMatchObject({ session: OTHER, terminalClosed: false });
+    // A change of the provider.
+    fireEvent.click(closed());
+    fireEvent.change(control("Provider"), { target: { value: "b" } });
+    await settle();
+    expect(lastOf(onAdopt)).toMatchObject({ session: null, terminalClosed: false });
+  });
+
+  test("a late list of the earlier provider does not show", async () => {
+    const late = deferred<SessionOption[]>();
+    const TWO = provider("c", {
+      displayName: "Gamma CLI",
+      capabilities: { ...provider("c").capabilities, listSessions: true },
+    });
+    const { sessions } = await openExisting({
+      providers: [LISTS, TWO],
+      sessions: {
+        listSessions: (_room, id) =>
+          id === "a"
+            ? late.promise
+            : Promise.resolve([{ ...SESSION, id: "c-1", firstPrompt: "C" }]),
+      },
+    });
+    fireEvent.change(control("Provider"), { target: { value: "c" } });
+    await settle();
+    expect(sessions.listSessions).toHaveBeenCalledWith("room-1", "c");
+    await settle(() => late.resolve([SESSION]));
+    const list = screen.getByRole("group", { name: /Sessions/ });
+    expect(within(list).getByText("C")).toBeTruthy();
+    expect(within(list).queryByText(SESSION.firstPrompt)).toBeNull();
+  });
+
+  test("a late Find session of the earlier provider chooses nothing", async () => {
+    const late = deferred<SessionOption>();
+    const { onAdopt } = await openExisting({
+      sessions: { describeSession: () => late.promise },
+    });
+    fireEvent.change(screen.getByLabelText("Paste a session ID"), { target: { value: "s-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Find session" }));
+    fireEvent.change(control("Provider"), { target: { value: "b" } });
+    await settle();
+    const calls = onAdopt.mock.calls.length;
+    await settle(() => late.resolve(OTHER));
+    expect(onAdopt.mock.calls.length).toBe(calls);
+    expect(screen.queryByRole("region", { name: "Chosen session" })).toBeNull();
+  });
+
+  test("Enter sends no second lookup while one runs, and a refusal shows its real text", async () => {
+    const late = deferred<SessionOption>();
+    const { sessions } = await openExisting({ sessions: { describeSession: () => late.promise } });
+    const field = screen.getByLabelText("Paste a session ID");
+    fireEvent.change(field, { target: { value: "s-2" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(sessions.describeSession).toHaveBeenCalledTimes(1);
+    await settle(() => late.reject(new CoreError("unavailable", "the CLI did not answer")));
+    expect(screen.getByText("The session could not be read: the CLI did not answer")).toBeTruthy();
   });
 });

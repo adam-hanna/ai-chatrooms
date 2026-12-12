@@ -21,18 +21,22 @@ import { TemplateList } from "../templates/TemplateList";
 import type { WizardApi } from "./api";
 import {
   type AgentDraft,
+  ALL_CHOSEN,
   checkDraft,
+  chosenAfter,
   type DraftErrors,
   emptyAgent,
   emptyDraft,
   errorList,
   isAbsolutePath,
   MAX_AGENTS,
+  NOTHING_CHOSEN,
   otherNames,
   SETTING_FIELDS,
   settingsDraft,
   type WizardDraft,
   withDefaults,
+  withNewDefaults,
 } from "./draft";
 import "./wizard.css";
 
@@ -90,7 +94,7 @@ export function withRepoInfo(
         : null,
     agents: draft.agents.map((item) => {
       const worktree = info.isGit
-        ? item.worktreeChosen
+        ? item.chosen.worktree
           ? item.agent.worktree
           : defaults.worktree
         : false;
@@ -111,7 +115,7 @@ export function withoutGit(draft: WizardDraft): WizardDraft {
     ...draft,
     baseBranch: null,
     agents: draft.agents.map((item) =>
-      !item.worktreeChosen && item.agent.worktree
+      !item.chosen.worktree && item.agent.worktree
         ? { ...item, agent: { ...item.agent, worktree: false } }
         : item,
     ),
@@ -139,7 +143,7 @@ export function Wizard(props: WizardProps): JSX.Element {
       key: newKey(),
       agent: emptyAgent(defaultProvider(providers, index), defaults),
       open: true,
-      worktreeChosen: false,
+      chosen: NOTHING_CHOSEN,
     })),
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
@@ -197,6 +201,19 @@ export function Wizard(props: WizardProps): JSX.Element {
   // The git state applies only to the path that it was read for.
   const repoPath = draft.repoPath.trim();
   const repo = repoCheck?.state === "done" && repoCheck.path === repoPath ? repoCheck.info : null;
+  const hasGit = useRef(false);
+  hasGit.current = repo?.isGit === true;
+
+  // The defaults can arrive after the wizard (the read of the core is slow
+  // or failed first). They fill each field that nobody chose.
+  const stored = props.defaults;
+  useEffect(() => {
+    if (stored === undefined) return;
+    setDraft((current) => ({
+      ...current,
+      agents: current.agents.map((item) => withNewDefaults(item, stored, hasGit.current)),
+    }));
+  }, [stored]);
 
   const templates = [
     ...props.templates
@@ -269,8 +286,8 @@ export function Wizard(props: WizardProps): JSX.Element {
       ...current,
       agents: current.agents.map((item) => {
         if (item.key === key) {
-          const chosen = item.worktreeChosen || next.worktree !== item.agent.worktree;
-          return { ...item, agent: next, worktreeChosen: chosen };
+          const chosen = chosenAfter(item.chosen, item.agent, next, defaults);
+          return { ...item, agent: next, chosen };
         }
         // At most one moderator: the role moves to the agent that takes it.
         if (next.isModerator && item.agent.isModerator) {
@@ -295,7 +312,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             repo?.isGit === true,
           ),
           open: true,
-          worktreeChosen: false,
+          chosen: NOTHING_CHOSEN,
         },
       ],
     }));
@@ -341,7 +358,7 @@ export function Wizard(props: WizardProps): JSX.Element {
         key: newKey(),
         agent: withDefaults(agent, defaults),
         open: false,
-        worktreeChosen: true,
+        chosen: ALL_CHOSEN,
       })),
     });
     setChecked(false);
@@ -592,6 +609,12 @@ export function Wizard(props: WizardProps): JSX.Element {
 
           <section className="wizard-card" aria-labelledby={`${id}-agents-title`}>
             <h2 id={`${id}-agents-title`}>2. Agents</h2>
+            {stored === undefined && (
+              <p className="wizard-warning" role="note">
+                The app has not read the saved defaults for new agents. The agents start with Edit
+                in worktree. They take the saved defaults when the app reads them.
+              </p>
+            )}
             <p className="hint">
               {moderatorCount === 0
                 ? "No agent is the moderator. Each message goes to the agents that it names."

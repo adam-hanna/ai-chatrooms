@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import { CoreError } from "../../core/errors";
+import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BUILT_IN_DEFAULTS, COMPACT_THRESHOLD_MAX } from "../agentForm/context";
 import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
@@ -122,5 +123,16 @@ describe("the settings page", () => {
     expect(field<HTMLInputElement>("Threshold (percent)").value).toBe("90");
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("Escape closes the page also during a save, as Close does", async () => {
+    const saving = deferred<void>();
+    const { onClose } = renderPage(BUILT_IN_DEFAULTS, () => saving.promise);
+    await settle();
+    fireEvent.change(field("Threshold (percent)"), { target: { value: "70" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.keyDown(field("Threshold (percent)"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await settle(() => saving.resolve());
   });
 });

@@ -113,7 +113,8 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
         noValidate
         onSubmit={(event) => void submit(event)}
         onKeyDown={(event) => {
-          if (event.key === "Escape" && !busy) {
+          // As Close: also during a save. The save goes on in the core.
+          if (event.key === "Escape") {
             event.preventDefault();
             props.onClose();
           }

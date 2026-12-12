@@ -180,6 +180,8 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         if (request.current !== mine) return;
         setModels({ state: "loaded", provider, models: list });
         // An effort that the model does not have goes back to the default.
+        // Edit keeps the stored effort: only a user action changes it.
+        if (latest.current.mode === "edit") return;
         const now = latest.current.value;
         const levels = effortLevelsOf(list, now.model);
         if (now.effort !== null && levels !== null && !levels.includes(now.effort)) {
@@ -225,7 +227,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const list = models.state === "loaded" ? models.models : null;
   const levels = effortLevelsOf(list, value.model);
   const effortChoices = levels ?? EFFORTS;
-  const noEffort = levels !== null && levels.length === 0;
+  // A stored effort that the model does not list (Edit): keep and show it.
+  const effortUnknown = value.effort !== null && !effortChoices.includes(value.effort);
+  const noEffort = levels !== null && levels.length === 0 && !effortUnknown;
   const modelKnown =
     value.model === null || (list?.some((option) => option.id === value.model) ?? false);
 
@@ -262,8 +266,14 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           touch("provider");
           change({ provider: event.target.value, model: null, effort: null });
           // A session belongs to one provider.
+          // The confirmation is for one session: a new session needs it again.
           if (adopt !== undefined && adopt.value.session !== null) {
-            adopt.onChange({ ...adopt.value, session: null, otherFolder: false });
+            adopt.onChange({
+              ...adopt.value,
+              session: null,
+              otherFolder: false,
+              terminalClosed: false,
+            });
           }
         }}
       >
@@ -451,6 +461,14 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                 onSelect={() => change({ effort })}
               />
             ))}
+            {effortUnknown && value.effort !== null && (
+              <SegmentOption
+                name={`${id}-effort`}
+                label={`${EFFORT_LABELS[value.effort]} (not in the list)`}
+                checked
+                onSelect={() => {}}
+              />
+            )}
           </div>
           {noEffort && <p className="hint">This model has no effort setting.</p>}
           {nextTurn}

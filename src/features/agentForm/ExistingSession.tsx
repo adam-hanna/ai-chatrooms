@@ -89,6 +89,7 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
   const [list, setList] = useState<List>({ state: "off" });
   const [pasted, setPasted] = useState("");
   const [finding, setFinding] = useState(false);
+  const findingRef = useRef(false);
   const [findError, setFindError] = useState<CoreError | string | null>(null);
   const latest = useRef(props);
   latest.current = props;
@@ -124,11 +125,14 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
   }, [providerId, canList]);
 
   async function find(): Promise<void> {
+    // One lookup at a time: Enter in the field can come while one runs.
+    if (findingRef.current) return;
     const sessionId = pasted.trim();
     if (sessionId.length === 0) {
       setFindError("Enter a session ID.");
       return;
     }
+    findingRef.current = true;
     setFinding(true);
     setFindError(null);
     const mine = request.current;
@@ -136,20 +140,23 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
       const session = await latest.current.sessions.describeSession(providerId, sessionId);
       // A change of the provider makes the answer stale.
       if (request.current !== mine) return;
+      // The confirmation is for one session: a new session needs it again.
       latest.current.onChange({
         ...latest.current.value,
         session,
         otherFolder: false,
+        terminalClosed: false,
       });
     } catch (reason: unknown) {
       if (request.current === mine) setFindError(toCoreError(reason));
     } finally {
+      findingRef.current = false;
       setFinding(false);
     }
   }
 
   const choose = (session: SessionOption) =>
-    props.onChange({ ...value, session, otherFolder: false });
+    props.onChange({ ...value, session, otherFolder: false, terminalClosed: false });
 
   const chosen = value.session;
   const otherFolder = chosen !== null && chosen.cwd !== props.roomPath;
@@ -206,7 +213,9 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
           <p className="field-error" id={`${id}-paste-error`} role="alert">
             {typeof findError === "string"
               ? findError
-              : `The session was not found: ${errorText(findError)}`}
+              : findError.kind === "not_found"
+                ? `The session was not found: ${errorText(findError)}`
+                : `The session could not be read: ${errorText(findError)}`}
           </p>
         )}
       </div>

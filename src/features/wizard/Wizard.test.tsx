@@ -798,3 +798,63 @@ describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
     expect(warning.textContent).toContain("1 of 2 agents run on Full auto.");
   });
 });
+
+describe("defaults that arrive late (review round 1 of PR #302)", () => {
+  test("they fill each field that the user did not set, and a notice shows before", async () => {
+    const api = makeApi();
+    const onCreate = vi.fn(() => Promise.resolve());
+    const props = {
+      providers: [READY_A, READY_B],
+      templates: [],
+      api,
+      onCreate,
+      onCancel: () => {},
+    };
+    const { rerender } = render(<Wizard {...props} />);
+    await settle();
+    expect(screen.getByText(/has not read the saved defaults/)).toBeTruthy();
+    // The user chooses the preset of agent 2 before the defaults come.
+    fireEvent.change(within(agentItem(2)).getByLabelText("Permission preset"), {
+      target: { value: "edit_worktree" },
+    });
+    fireEvent.change(within(agentItem(2)).getByLabelText("Permission preset"), {
+      target: { value: "full_auto" },
+    });
+    const late: AgentDefaults = {
+      permissionPreset: "ask",
+      workerPolicy: "manual",
+      moderatorPolicy: "compact",
+      compactThreshold: 60,
+      worktree: false,
+    };
+    rerender(<Wizard {...props} defaults={late} />);
+    await settle();
+    expect(screen.queryByText(/has not read the saved defaults/)).toBeNull();
+    await fillRoom();
+    nameAgent(1, "lead");
+    nameAgent(2, "impl");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(
+      lastSpec(onCreate).agents.map((agent) => [
+        agent.permissionPreset,
+        agent.contextPolicy,
+        agent.compactThreshold,
+      ]),
+    ).toEqual([
+      ["ask", "manual", 60],
+      ["full_auto", "manual", 60],
+    ]);
+  });
+
+  test("with no defaults the agents start with Edit in worktree, never Full auto", async () => {
+    renderWizard();
+    await settle();
+    for (const index of [1, 2]) {
+      expect(
+        (within(agentItem(index)).getByLabelText("Permission preset") as HTMLSelectElement).value,
+      ).toBe("edit_worktree");
+    }
+    expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
+  });
+});

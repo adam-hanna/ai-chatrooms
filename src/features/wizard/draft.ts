@@ -64,11 +64,78 @@ export type AgentDraft = {
   /** The form of the agent shows. */
   open: boolean;
   /**
-   * The user or a template set the worktree toggle. Else the toggle follows
-   * the default when the check of the path finds a git repository.
+   * The fields that the user or a template set. Each other field follows the
+   * defaults for new agents: also defaults that come after the wizard opened,
+   * and the worktree when the check of the path finds a git repository.
    */
-  worktreeChosen: boolean;
+  chosen: ChosenFields;
 };
+
+/** The fields of an agent that the defaults for new agents fill (section 12). */
+export type ChosenFields = {
+  preset: boolean;
+  policy: boolean;
+  threshold: boolean;
+  worktree: boolean;
+};
+
+export const NOTHING_CHOSEN: ChosenFields = {
+  preset: false,
+  policy: false,
+  threshold: false,
+  worktree: false,
+};
+export const ALL_CHOSEN: ChosenFields = {
+  preset: true,
+  policy: true,
+  threshold: true,
+  worktree: true,
+};
+
+/**
+ * The chosen fields after the change from `before` to `next`. A policy that
+ * changes with the moderator flag to the default of the new role is not a
+ * choice (`withModerator`).
+ */
+export function chosenAfter(
+  chosen: ChosenFields,
+  before: NewAgent,
+  next: NewAgent,
+  defaults: AgentDefaults,
+): ChosenFields {
+  const policyChanged = next.contextPolicy !== before.contextPolicy;
+  const byRole =
+    next.isModerator !== before.isModerator &&
+    next.contextPolicy === policyFor(next.isModerator, defaults);
+  return {
+    preset: chosen.preset || next.permissionPreset !== before.permissionPreset,
+    policy: chosen.policy || (policyChanged && !byRole),
+    threshold: chosen.threshold || next.compactThreshold !== before.compactThreshold,
+    worktree: chosen.worktree || next.worktree !== before.worktree,
+  };
+}
+
+/**
+ * The agent with `defaults` in each field that nobody chose. The worktree
+ * changes only when `hasGit` is `true`.
+ */
+export function withNewDefaults(
+  item: AgentDraft,
+  defaults: AgentDefaults,
+  hasGit: boolean,
+): AgentDraft {
+  const { agent, chosen } = item;
+  return {
+    ...item,
+    agent: {
+      ...agent,
+      permissionPreset: chosen.preset ? agent.permissionPreset : defaults.permissionPreset,
+      contextPolicy: chosen.policy ? agent.contextPolicy : policyFor(agent.isModerator, defaults),
+      compactThreshold: chosen.threshold ? agent.compactThreshold : defaults.compactThreshold,
+      worktree: chosen.worktree || !hasGit ? agent.worktree : defaults.worktree,
+    },
+  };
+}
 
 export type WizardDraft = {
   name: string;
