@@ -4,13 +4,8 @@
 import { expect, test } from "vitest";
 import type { ContextPolicy } from "../../bindings/ContextPolicy";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
-import {
-  BUILT_IN_DEFAULTS,
-  COMPACT_THRESHOLD_MAX,
-  COMPACT_THRESHOLD_MIN,
-  POLICIES,
-  PRESETS,
-} from "./context";
+import { BUILT_IN_DEFAULTS, THRESHOLD_MAX, THRESHOLD_MIN } from "../members/agentSettings";
+import { POLICIES, PRESETS } from "./context";
 
 function source(path: string): string {
   const files = import.meta.glob<string>(
@@ -25,7 +20,7 @@ const context = source("../../../src-tauri/src/model/context.rs");
 
 test("the threshold range equals COMPACT_THRESHOLD_RANGE", () => {
   const found = /COMPACT_THRESHOLD_RANGE: RangeInclusive<u8> = (\d+)\.\.=(\d+);/.exec(settings);
-  expect(found?.slice(1, 3).map(Number)).toEqual([COMPACT_THRESHOLD_MIN, COMPACT_THRESHOLD_MAX]);
+  expect(found?.slice(1, 3).map(Number)).toEqual([THRESHOLD_MIN, THRESHOLD_MAX]);
 });
 
 test("the built-in defaults equal AgentDefaults::default", () => {

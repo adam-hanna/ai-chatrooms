@@ -9,8 +9,9 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { SettingRange } from "../../bindings/SettingRange";
-import { BUILT_IN_DEFAULTS, policyFor } from "../agentForm/context";
+import { policyFor } from "../agentForm/context";
 import { type AgentErrors, agentErrors, hasErrors } from "../agentForm/validate";
+import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 
 /** The most agents in one room (`MAX_AGENTS` in `hub/validate.rs`, decision 12). */
@@ -130,7 +131,7 @@ export function withNewDefaults(
     agent: {
       ...agent,
       permissionPreset: chosen.preset ? agent.permissionPreset : defaults.permissionPreset,
-      contextPolicy: chosen.policy ? agent.contextPolicy : policyFor(agent.isModerator, defaults),
+      contextPolicy: chosen.policy ? agent.contextPolicy : null,
       compactThreshold: chosen.threshold ? agent.compactThreshold : defaults.compactThreshold,
       worktree: chosen.worktree || !hasGit ? agent.worktree : defaults.worktree,
     },
@@ -168,8 +169,10 @@ export function settingsDraft(settings: RoomSettings): SettingsDraft {
 
 /**
  * A new agent with the defaults for new agents (docs/design-m3.md, section
- * 12): the preset, the policy of an agent that is not the moderator, the
- * threshold, and the worktree toggle. The worktree is on only when the
+ * 12): the preset, the threshold, and the worktree toggle. The policy stays
+ * `null` (the policy of the role): the form shows the default of the role,
+ * and `withPolicy` fills it at the submit, because it follows the moderator
+ * toggle. With no defaults, the built-in defaults: never Full auto. The worktree is on only when the
  * default is on and `hasGit` is `true` (the room has a git repository). The
  * wizard gives `true` and turns the worktree off when the check of the path
  * finds no repository. Add agent gives `repo?.isGit === true`.
@@ -189,7 +192,7 @@ export function emptyAgent(
     isModerator: false,
     worktree: defaults.worktree && hasGit,
     permissionPreset: defaults.permissionPreset,
-    contextPolicy: policyFor(false, defaults),
+    contextPolicy: null,
     compactThreshold: defaults.compactThreshold,
   };
 }
@@ -198,7 +201,7 @@ export function emptyAgent(
  * An agent of a template with the defaults where the template has no value:
  * the policy of its role and the threshold. The preset of a template stays.
  */
-export function withDefaults(agent: NewAgent, defaults: AgentDefaults): NewAgent {
+export function templateAgent(agent: NewAgent, defaults: AgentDefaults): NewAgent {
   return {
     ...agent,
     contextPolicy: agent.contextPolicy ?? policyFor(agent.isModerator, defaults),

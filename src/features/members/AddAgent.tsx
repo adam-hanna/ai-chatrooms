@@ -15,9 +15,13 @@ import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
 import {
+  type AdoptDraft,
   AgentForm,
+  adoptError,
+  adoptOf,
   CATCH_UP_DEFAULT,
   catchUpError,
+  NO_ADOPT,
   type SessionsApi,
 } from "../agentForm/AgentForm";
 import { agentErrors, hasErrors } from "../agentForm/validate";
@@ -96,6 +100,8 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
     kind: "last_messages",
     count: CATCH_UP_DEFAULT,
   });
+  // The tab "Existing session" (PRD F3; docs/design-m3.md, section 9).
+  const [adopt, setAdopt] = useState<AdoptDraft>(NO_ADOPT);
   const [showErrors, setShowErrors] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -127,7 +133,8 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const errors = agentErrors(agent, providers, repo, taken);
   const catchUpProblem = catchUpError(catchUp, room.hasModerator);
   const full = activeAgents(members) >= MAX_AGENTS;
-  const blocked = hasErrors(errors) || catchUpProblem !== null || full;
+  const adoptProblem = props.sessions === undefined ? null : adoptError(adopt, room.repoPath);
+  const blocked = hasErrors(errors) || catchUpProblem !== null || adoptProblem !== null || full;
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -142,7 +149,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
       await props.onAddAgent({
         agent: withPolicy(trimmed(agent), props.defaults),
         catchUp: catchUpOf(catchUp),
-        adopt: null,
+        adopt: props.sessions === undefined ? null : adoptOf(adopt),
       });
       props.onClose();
     } catch (reason: unknown) {
@@ -180,6 +187,12 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
             mode="add"
             defaults={props.defaults}
             sessions={props.sessions}
+            adopt={{
+              roomId: room.id,
+              roomPath: room.repoPath,
+              value: adopt,
+              onChange: setAdopt,
+            }}
           />
           {props.defaults === undefined && props.defaultsFailed === true && (
             <p className="hint">

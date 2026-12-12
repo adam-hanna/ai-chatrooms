@@ -43,7 +43,7 @@ export const NO_ADOPT: AdoptDraft = {
 };
 
 /** Returns the error of the choice, or `null`. `roomPath`: the folder of the room. */
-export function adoptError(draft: AdoptDraft, roomPath: string): string | null {
+export function adoptError(draft: AdoptDraft, roomPath: string | null): string | null {
   if (!draft.use) return null;
   if (draft.session === null) {
     return "Choose a session, or paste a session ID.";
@@ -76,7 +76,7 @@ type List =
 export type ExistingSessionProps = {
   provider: ProviderStatus | undefined;
   roomId: string;
-  roomPath: string;
+  roomPath: string | null;
   sessions: SessionsApi;
   value: AdoptDraft;
   onChange: (value: AdoptDraft) => void;

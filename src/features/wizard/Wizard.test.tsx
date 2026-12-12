@@ -9,7 +9,7 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { BUILT_IN_DEFAULTS } from "../agentForm/context";
+import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import type { WizardApi } from "./api";
 import { MAX_AGENTS } from "./draft";

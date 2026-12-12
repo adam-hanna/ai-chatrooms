@@ -7,7 +7,7 @@ import type { Effort } from "../../bindings/Effort";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
-import { thresholdError } from "./context";
+import { thresholdError } from "../members/agentSettings";
 
 /** The longest member name (`MAX_NAME_LEN` in `src-tauri/src/model/mod.rs`). */
 export const MAX_NAME_LEN = 24;
@@ -95,8 +95,7 @@ export function agentErrors(
   if (provider !== null) errors.provider = provider;
   const worktree = worktreeError(agent.worktree, repo);
   if (worktree !== null) errors.worktree = worktree;
-  // `null`: the default threshold, which is in the range.
-  const threshold = agent.compactThreshold === null ? null : thresholdError(agent.compactThreshold);
+  const threshold = thresholdError(agent.compactThreshold);
   if (threshold !== null) errors.threshold = threshold;
   return errors;
 }
@@ -107,7 +106,7 @@ export function agentErrors(
  */
 export function editErrors(agent: NewAgent): AgentErrors {
   const errors: AgentErrors = {};
-  const threshold = agent.compactThreshold === null ? null : thresholdError(agent.compactThreshold);
+  const threshold = thresholdError(agent.compactThreshold);
   if (threshold !== null) errors.threshold = threshold;
   return errors;
 }

@@ -6,16 +6,9 @@ import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "re
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import {
-  COMPACT_THRESHOLD_MAX,
-  COMPACT_THRESHOLD_MIN,
-  POLICIES,
-  POLICY_TEXT,
-  PRESET_LABELS,
-  PRESETS,
-  thresholdError,
-} from "../agentForm/context";
+import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS } from "../agentForm/context";
 import { CLAUDE_SETTINGS_HELP, PRESET_HELP } from "../agentForm/providerText";
+import { THRESHOLD_MAX, THRESHOLD_MIN, thresholdError } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import "./settings.css";
 
@@ -221,8 +214,8 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
               onBlur={() => setChecked(true)}
             />
             <p className="hint" id={`${id}-threshold-hint`}>
-              The share of the context window that starts the policy. {COMPACT_THRESHOLD_MIN} to{" "}
-              {COMPACT_THRESHOLD_MAX}.
+              The share of the context window that starts the policy. {THRESHOLD_MIN} to{" "}
+              {THRESHOLD_MAX}.
             </p>
             {shownThreshold !== null && (
               <p className="field-error" id={`${id}-threshold-error`}>

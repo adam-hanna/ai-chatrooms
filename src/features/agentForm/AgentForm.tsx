@@ -12,18 +12,9 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { BUILT_IN_DEFAULTS, THRESHOLD_MAX, THRESHOLD_MIN } from "../members/agentSettings";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
-import {
-  BUILT_IN_DEFAULTS,
-  COMPACT_THRESHOLD_MAX,
-  COMPACT_THRESHOLD_MIN,
-  POLICIES,
-  POLICY_TEXT,
-  PRESET_LABELS,
-  PRESETS,
-  policyFor,
-  withModerator,
-} from "./context";
+import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor, withModerator } from "./context";
 import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
 import {
   CLAUDE_SETTINGS_HELP,
@@ -93,7 +84,7 @@ export type AgentFormProps = {
   adopt?:
     | {
         roomId: string;
-        roomPath: string;
+        roomPath: string | null;
         value: AdoptDraft;
         onChange: (value: AdoptDraft) => void;
       }
@@ -697,8 +688,7 @@ function ThresholdField(props: {
         onBlur={props.onBlur}
       />
       <p className="hint" id={`${id}-hint`}>
-        The share of the context window that starts the policy. {COMPACT_THRESHOLD_MIN} to{" "}
-        {COMPACT_THRESHOLD_MAX}.
+        The share of the context window that starts the policy. {THRESHOLD_MIN} to {THRESHOLD_MAX}.
       </p>
       {props.editing && <p className="hint">Applies at once.</p>}
       {props.error !== null && (

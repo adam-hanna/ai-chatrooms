@@ -13,7 +13,8 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { AgentForm } from "../agentForm/AgentForm";
-import { BUILT_IN_DEFAULTS, withModerator } from "../agentForm/context";
+import { withModerator } from "../agentForm/context";
+import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
@@ -34,8 +35,8 @@ import {
   otherNames,
   SETTING_FIELDS,
   settingsDraft,
+  templateAgent,
   type WizardDraft,
-  withDefaults,
   withNewDefaults,
 } from "./draft";
 import "./wizard.css";
@@ -356,7 +357,7 @@ export function Wizard(props: WizardProps): JSX.Element {
       settings: settingsDraft(spec.settings),
       agents: spec.agents.map((agent) => ({
         key: newKey(),
-        agent: withDefaults(agent, defaults),
+        agent: templateAgent(agent, defaults),
         open: false,
         chosen: ALL_CHOSEN,
       })),
@@ -441,7 +442,11 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
     setChecked("room");
     try {
-      await props.onCreate(found.spec);
+      // The policy of the role comes from the defaults (section 12).
+      await props.onCreate({
+        ...found.spec,
+        agents: found.spec.agents.map((agent) => withPolicy(agent, defaults)),
+      });
       // The app shows the room. The wizard goes away.
     } catch (reason: unknown) {
       setSubmitError(toCoreError(reason));

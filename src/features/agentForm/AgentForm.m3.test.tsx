@@ -14,6 +14,13 @@ import type { SessionOption } from "../../bindings/SessionOption";
 import { CoreError } from "../../core/errors";
 import { deferred, member, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import {
+  agentOfMember,
+  BUILT_IN_DEFAULTS,
+  THRESHOLD_MAX,
+  THRESHOLD_MIN,
+  thresholdError,
+} from "../members/agentSettings";
 import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { emptyAgent } from "../wizard/draft";
 import {
@@ -26,16 +33,7 @@ import {
   type RulesApi,
   type SessionsApi,
 } from "./AgentForm";
-import {
-  agentOfMember,
-  BUILT_IN_DEFAULTS,
-  COMPACT_THRESHOLD_MAX,
-  COMPACT_THRESHOLD_MIN,
-  POLICY_TEXT,
-  settingsOf,
-  thresholdError,
-  withModerator,
-} from "./context";
+import { POLICY_TEXT, withModerator } from "./context";
 import { CLAUDE_SETTINGS_HELP, CODEX_TRUST_HELP, PRESET_HELP } from "./providerText";
 import { agentErrors, editErrors } from "./validate";
 
@@ -219,9 +217,8 @@ describe("the permission preset", () => {
 
 describe("the context policy and the threshold", () => {
   test("a new agent has the policy and the threshold of the defaults", async () => {
-    renderForm({
-      value: { ...emptyAgent("a", { ...BUILT_IN_DEFAULTS, workerPolicy: "manual" }), name: "x" },
-    });
+    const defaults: AgentDefaults = { ...BUILT_IN_DEFAULTS, workerPolicy: "manual" };
+    renderForm({ defaults, value: { ...emptyAgent("a", defaults), name: "x" } });
     await settle();
     expect(control<HTMLSelectElement>("When the context is full").value).toBe("manual");
     expect(screen.getByText(POLICY_TEXT.manual.hint)).toBeTruthy();
@@ -234,14 +231,12 @@ describe("the context policy and the threshold", () => {
     const { onChange } = renderForm();
     await settle();
     const field = control<HTMLInputElement>("Threshold (percent)");
-    fireEvent.change(field, { target: { value: String(COMPACT_THRESHOLD_MAX + 1) } });
-    expect(screen.queryByText(/Enter a whole number from/)).toBeNull();
+    fireEvent.change(field, { target: { value: String(THRESHOLD_MAX + 1) } });
+    expect(screen.queryByText(/Enter a threshold from/)).toBeNull();
     fireEvent.blur(field);
     await settle();
     expect(
-      screen.getByText(
-        `Enter a whole number from ${COMPACT_THRESHOLD_MIN} to ${COMPACT_THRESHOLD_MAX}.`,
-      ),
+      screen.getByText(`Enter a threshold from ${THRESHOLD_MIN} to ${THRESHOLD_MAX} percent.`),
     ).toBeTruthy();
     expect(field.getAttribute("aria-invalid")).toBe("true");
     fireEvent.change(field, { target: { value: "" } });
@@ -251,9 +246,9 @@ describe("the context policy and the threshold", () => {
   });
 
   test("thresholdError and agentErrors check the range", () => {
-    expect(thresholdError(COMPACT_THRESHOLD_MIN)).toBeNull();
-    expect(thresholdError(COMPACT_THRESHOLD_MAX)).toBeNull();
-    expect(thresholdError(COMPACT_THRESHOLD_MIN - 1)).not.toBeNull();
+    expect(thresholdError(THRESHOLD_MIN)).toBeNull();
+    expect(thresholdError(THRESHOLD_MAX)).toBeNull();
+    expect(thresholdError(THRESHOLD_MIN - 1)).not.toBeNull();
     expect(thresholdError(70.5)).not.toBeNull();
     expect(thresholdError(Number.NaN)).not.toBeNull();
     const agent = { ...emptyAgent("a"), name: "x", compactThreshold: 99 };
@@ -269,18 +264,23 @@ describe("the context policy and the threshold", () => {
     };
     const { onChange } = renderForm({ defaults });
     await settle();
+    const policy = () => control<HTMLSelectElement>("When the context is full").value;
+    // The policy of the role stays `null` and follows the toggle.
     fireEvent.click(control("Moderator"));
-    expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: "restart" });
+    expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: null });
+    expect(policy()).toBe("restart");
     fireEvent.click(control("Moderator"));
-    expect(lastOf(onChange)).toMatchObject({ isModerator: false, contextPolicy: "compact" });
+    expect(policy()).toBe("compact");
     fireEvent.change(control("When the context is full"), { target: { value: "manual" } });
     fireEvent.click(control("Moderator"));
     expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: "manual" });
   });
 
-  test("withModerator fills a policy that is not set", () => {
+  test("withModerator keeps a policy that is not set, and moves a default one", () => {
     const agent = { ...emptyAgent("a"), contextPolicy: null };
-    expect(withModerator(agent, true, BUILT_IN_DEFAULTS).contextPolicy).toBe(
+    expect(withModerator(agent, true, BUILT_IN_DEFAULTS).contextPolicy).toBeNull();
+    const set = { ...agent, contextPolicy: BUILT_IN_DEFAULTS.workerPolicy };
+    expect(withModerator(set, true, BUILT_IN_DEFAULTS).contextPolicy).toBe(
       BUILT_IN_DEFAULTS.moderatorPolicy,
     );
   });
@@ -297,10 +297,13 @@ describe("the defaults of a new agent", () => {
     };
     expect(emptyAgent("a", defaults, true)).toMatchObject({
       permissionPreset: "ask",
-      contextPolicy: "restart",
+      contextPolicy: null,
       compactThreshold: 60,
       worktree: true,
     });
+    // With no defaults: the built-in defaults, never Full auto.
+    expect(emptyAgent().permissionPreset).toBe("edit_worktree");
+    expect(emptyAgent().permissionPreset).toBe(BUILT_IN_DEFAULTS.permissionPreset);
     expect(emptyAgent("a", defaults, false).worktree).toBe(false);
     expect(emptyAgent("a", { ...defaults, worktree: false }, true).worktree).toBe(false);
   });
@@ -359,8 +362,16 @@ describe("edit mode", () => {
     expect(rules.listRules).toHaveBeenCalledWith("m-1");
     const section = screen.getByRole("region", { name: "Always allow rules" });
     expect(within(section).getByText(RULE.input)).toBeTruthy();
+    fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" }));
+    await settle();
+    // The confirmation takes the focus on Cancel; Cancel removes nothing.
+    const cancel = within(section).getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.click(cancel);
+    expect(rules.revokeRule).not.toHaveBeenCalled();
+    fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" }));
     await settle(() =>
-      fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" })),
+      fireEvent.click(within(section).getByRole("button", { name: "Remove rule" })),
     );
     expect(rules.revokeRule).toHaveBeenCalledWith("r-1");
     expect(rules.listRules).toHaveBeenCalledTimes(2);
@@ -383,33 +394,9 @@ describe("edit mode", () => {
     expect(screen.getByText("The rules could not be read: store busy")).toBeTruthy();
     fail = false;
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Read again" })));
-    await settle(() =>
-      fireEvent.click(screen.getByRole("button", { name: "Remove the rule for Bash" })),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove the rule for Bash" }));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Remove rule" })));
     expect(screen.getByText("The rule was not removed: no rule r-1")).toBeTruthy();
-  });
-
-  test("settingsOf trims the texts and fills the policy and the threshold", () => {
-    const settings = settingsOf(
-      {
-        ...edited,
-        role: " lead ",
-        prompt: " p ",
-        model: " ",
-        contextPolicy: null,
-        compactThreshold: null,
-      },
-      BUILT_IN_DEFAULTS,
-    );
-    expect(settings).toEqual({
-      role: "lead",
-      prompt: "p",
-      model: null,
-      effort: null,
-      permissionPreset: "full_auto",
-      contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
-      compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
-    });
   });
 });
 

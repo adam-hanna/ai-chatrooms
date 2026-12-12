@@ -1019,9 +1019,11 @@ type AdoptDraft = { use: boolean; session: SessionOption | null;
                     terminalClosed: boolean; otherFolder: boolean };
 function adoptError(draft: AdoptDraft, roomPath: string): string | null;
 function adoptOf(draft: AdoptDraft): AdoptSession | null;
-// Add agent fills its agent with emptyAgent(provider, defaults, repo?.isGit === true)
-// (features/wizard/draft.ts). The Edit dialog starts from agentOfMember(member, prompt)
-// and sends settingsOf(agent, defaults) (features/agentForm/context.ts).
+// A new agent comes from emptyAgent(provider, defaults, hasGit) (features/wizard/draft.ts):
+// never Full auto with no defaults; contextPolicy null until withPolicy at the submit.
+// The Edit dialog starts from agentOfMember(member, prompt) with the prompt of
+// get_member_settings, and sends settingsOf(agent, member) (features/members/agentSettings.ts,
+// the one source of these helpers). The wizard has no Existing session tab: NewRoom has no adopt.
 
 function MembersPanel(props: { /* M2 props */ providers: ProviderStatus[];
   onCompact: (memberId: string, keep: string | null) => Promise<void>;

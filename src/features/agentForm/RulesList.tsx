@@ -6,6 +6,7 @@ import { type JSX, useCallback, useEffect, useId, useRef, useState } from "react
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { Confirm } from "../members/MemberActions";
 
 /** The "Always allow" rules of the Edit dialog (section 13.5). */
 export type RulesApi = {
@@ -23,6 +24,8 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
   const id = useId();
   const [rules, setRules] = useState<Rules>({ state: "loading" });
   const [removing, setRemoving] = useState<string | null>(null);
+  // The rule whose Remove asks for a confirmation.
+  const [asking, setAsking] = useState<string | null>(null);
   const [removeError, setRemoveError] = useState<CoreError | null>(null);
   const api = useRef(props.rules);
   api.current = props.rules;
@@ -47,6 +50,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
   }, [load]);
 
   async function remove(ruleId: string): Promise<void> {
+    setAsking(null);
     setRemoving(ruleId);
     setRemoveError(null);
     try {
@@ -97,12 +101,23 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
               </div>
               <button
                 type="button"
-                disabled={removing !== null}
+                disabled={removing !== null || asking === rule.id}
                 aria-label={`Remove the rule for ${rule.tool}`}
-                onClick={() => void remove(rule.id)}
+                onClick={() => setAsking(rule.id)}
               >
                 {removing === rule.id ? "Removing…" : "Remove"}
               </button>
+              {asking === rule.id && (
+                <Confirm
+                  label="Remove the rule"
+                  question="Remove this rule? The agent then asks again before this action."
+                  confirmLabel="Remove rule"
+                  busy={removing !== null}
+                  focusCancel
+                  onConfirm={() => void remove(rule.id)}
+                  onCancel={() => setAsking(null)}
+                />
+              )}
             </li>
           ))}
         </ul>

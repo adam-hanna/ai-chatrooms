@@ -6,7 +6,7 @@ import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import { CoreError } from "../../core/errors";
 import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { BUILT_IN_DEFAULTS, COMPACT_THRESHOLD_MAX } from "../agentForm/context";
+import { BUILT_IN_DEFAULTS, THRESHOLD_MAX } from "../members/agentSettings";
 import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { SettingsPage } from "./SettingsPage";
 
@@ -79,11 +79,11 @@ describe("the settings page", () => {
     const { save } = renderPage();
     await settle();
     fireEvent.change(field("Threshold (percent)"), {
-      target: { value: String(COMPACT_THRESHOLD_MAX + 1) },
+      target: { value: String(THRESHOLD_MAX + 1) },
     });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(save).not.toHaveBeenCalled();
-    expect(screen.getByText(/Enter a whole number from/)).toBeTruthy();
+    expect(screen.getByText(/Enter a threshold from/)).toBeTruthy();
     fireEvent.change(field("Threshold (percent)"), { target: { value: "" } });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(save).not.toHaveBeenCalled();
