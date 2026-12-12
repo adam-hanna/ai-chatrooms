@@ -310,7 +310,10 @@
 .timeline-event-depth_capped,
 .timeline-event-routing_escalated,
 .timeline-event-turn_limit_hit,
-.timeline-event-close_proposed {
+.timeline-event-close_proposed,
+.timeline-event-compaction_failed,
+.timeline-event-restart_failed,
+.timeline-event-full_auto_notice {
   border-inline-start-color: var(--color-warning-border);
   color: var(--color-text);
 }

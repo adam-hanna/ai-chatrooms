@@ -83,6 +83,28 @@ describe("the rows", () => {
     expect(within(row("Calm")).queryByTestId("needs-routing")).toBeNull();
   });
 
+  test("the badge shows the count of agents that need approval; no badge when it is 0", () => {
+    renderSidebar([
+      summary({ id: "a", name: "Waiting", needsApproval: 2 }),
+      summary({ id: "b", name: "One", needsApproval: 1, createdAt: 2 }),
+      summary({ id: "c", name: "Calm", needsApproval: 0, createdAt: 3 }),
+    ]);
+    const badge = within(row("Waiting")).getByTestId("needs-approval");
+    expect(badge.textContent).toBe(", 2 agents need approval");
+    expect(badge.className).toContain("badge-warning");
+    expect(within(row("One")).getByTestId("needs-approval").textContent).toBe(
+      ", 1 agent needs approval",
+    );
+    expect(within(row("Calm")).queryByTestId("needs-approval")).toBeNull();
+  });
+
+  test("the active room also shows its approval badge", () => {
+    renderSidebar([summary({ id: "a", name: "Waiting", needsApproval: 1 })], {
+      activeRoomId: "a",
+    });
+    expect(within(row("Waiting")).getByTestId("needs-approval")).toBeTruthy();
+  });
+
   test("the active room is the current row; a click selects a room", () => {
     const props = renderSidebar(
       [summary({ id: "a", name: "One" }), summary({ id: "b", name: "Two", createdAt: 2 })],

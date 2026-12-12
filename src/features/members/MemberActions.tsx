@@ -89,7 +89,7 @@ export function canDeleteWorktree(
  * An inline question with a confirm button and Cancel. It takes the focus
  * when it shows.
  */
-function Confirm(props: {
+export function Confirm(props: {
   label: string;
   question: ReactNode;
   confirmLabel: string;
@@ -126,7 +126,10 @@ function Confirm(props: {
  * Moves the focus back to the trigger button when the question closes, so
  * that the keyboard focus is not lost. Returns the function that asks for it.
  */
-function useBackFocus(shown: boolean, trigger: RefObject<HTMLButtonElement | null>): () => void {
+export function useBackFocus(
+  shown: boolean,
+  trigger: RefObject<HTMLButtonElement | null>,
+): () => void {
   const wanted = useRef(false);
   useEffect(() => {
     if (shown && wanted.current) {
@@ -146,7 +149,7 @@ type Step = "idle" | "confirm" | "confirmDirty";
  * Runs `run` and gives its error as text, or `null`. The text comes from
  * the core: the caller shows it as text only.
  */
-async function attempt(run: () => Promise<void>): Promise<string | null> {
+export async function attempt(run: () => Promise<void>): Promise<string | null> {
   try {
     await run();
     return null;

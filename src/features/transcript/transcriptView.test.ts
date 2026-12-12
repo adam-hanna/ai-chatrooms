@@ -1,0 +1,125 @@
+// The rows of the transcript drawer (docs/design-m3.md, sections 7.5 and 13.4).
+
+import { describe, expect, test } from "vitest";
+import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
+import { turn } from "../../state/testing";
+import {
+  clip,
+  clipEnd,
+  permissionText,
+  RESULT_LIMIT,
+  rowsOf,
+  TEXT_LIMIT,
+  TOOL_INPUT_LIMIT,
+  usageText,
+} from "./transcriptView";
+
+function event(idx: number, kind: TranscriptEvent["kind"], payload: unknown): TranscriptEvent {
+  return { idx, kind, payload: typeof payload === "string" ? payload : JSON.stringify(payload) };
+}
+
+describe("clip", () => {
+  test("keeps a short text", () => {
+    expect(clip("abc", 5)).toEqual({ text: "abc", cut: 0 });
+    expect(clipEnd("abc", 5)).toEqual({ text: "abc", cut: 0 });
+  });
+
+  test("cuts a long text and counts the rest", () => {
+    expect(clip("abcdef", 4)).toEqual({ text: "abcd", cut: 2 });
+    expect(clipEnd("abcdef", 4)).toEqual({ text: "cdef", cut: 2 });
+  });
+
+  test("never splits a surrogate pair", () => {
+    expect(clip("ab😀c", 3)).toEqual({ text: "ab", cut: 3 });
+    expect(clipEnd("a😀bc", 3)).toEqual({ text: "bc", cut: 3 });
+  });
+});
+
+describe("rowsOf", () => {
+  test("text, tool call with its result, permission and error, in idx order", () => {
+    const rows = rowsOf([
+      event(3, "permission", { approval: "a1", tool: "Bash", decision: "allowed", by: "human" }),
+      event(0, "text", { text: "I start." }),
+      event(1, "tool_call", { id: "c1", name: "Bash", input: { command: "ls" } }),
+      event(2, "tool_result", { id: "c1", ok: true, summary: "file.txt" }),
+      event(4, "error", { message: "late", kind: "other", recoverable: true }),
+    ]);
+    expect(rows.map((row) => row.kind)).toEqual(["text", "tool", "permission", "error"]);
+    expect(rows[1]).toMatchObject({
+      kind: "tool",
+      name: "Bash",
+      bus: false,
+      result: { ok: true, summary: { text: "file.txt", cut: 0 } },
+    });
+    expect(rows[1]?.kind === "tool" && rows[1].input.text).toContain('"command": "ls"');
+    expect(rows[2]).toMatchObject({ tool: "Bash", text: "allowed by you" });
+    expect(rows[3]).toMatchObject({ text: { text: "late" } });
+  });
+
+  test("a bus tool is marked", () => {
+    const rows = rowsOf([
+      event(0, "tool_call", { id: "c", name: "mcp__room__send", input: { body: "hi" } }),
+      event(1, "permission", {
+        approval: null,
+        tool: "mcp__room__send",
+        decision: "allowed",
+        by: "rule",
+      }),
+    ]);
+    expect(rows[0]).toMatchObject({ kind: "tool", bus: true });
+    expect(rows[1]).toMatchObject({ kind: "permission", bus: true });
+  });
+
+  test("a result with no call is a row of its own", () => {
+    const rows = rowsOf([event(0, "tool_result", { id: "x", ok: false, summary: "no" })]);
+    expect(rows).toEqual([
+      { kind: "result", idx: 0, result: { ok: false, summary: { text: "no", cut: 0 } } },
+    ]);
+  });
+
+  test("a payload that is not JSON shows as text", () => {
+    const rows = rowsOf([event(0, "text", "not json <b>")]);
+    expect(rows).toEqual([
+      { kind: "other", idx: 0, label: "text", text: { text: "not json <b>", cut: 0 } },
+    ]);
+  });
+
+  test("long texts are cut to their limits", () => {
+    const long = "x".repeat(TEXT_LIMIT + 10);
+    const rows = rowsOf([
+      event(0, "text", { text: long }),
+      event(1, "tool_call", {
+        id: "c",
+        name: "Write",
+        input: { content: "y".repeat(TOOL_INPUT_LIMIT * 2) },
+      }),
+      event(2, "tool_result", { id: "c", ok: true, summary: "z".repeat(RESULT_LIMIT + 1) }),
+    ]);
+    expect(rows[0]).toMatchObject({ kind: "text", text: { cut: 10 } });
+    const tool = rows[1];
+    expect(tool?.kind === "tool" && tool.input.text.length).toBe(TOOL_INPUT_LIMIT);
+    expect(tool?.kind === "tool" && tool.result?.summary.cut).toBe(1);
+  });
+});
+
+describe("permissionText", () => {
+  test.each([
+    ["open", "human", "asked for permission"],
+    ["allowed", "human", "allowed by you"],
+    ["allowed", "rule", "allowed by an Always allow rule"],
+    ["denied", "app", "denied by the app"],
+    ["closed", "app", "ended with no answer"],
+    ["later", "human", "decision: later"],
+  ])("%s %s", (decision, by, text) => {
+    expect(permissionText(decision, by)).toBe(text);
+  });
+});
+
+describe("usageText", () => {
+  test("each part that the turn has", () => {
+    expect(usageText(turn("t"))).toBeNull();
+    expect(
+      usageText(turn("t", { contextTokens: 41_000, inputTokens: 1200, outputTokens: 300 })),
+    ).toBe("context 41k, in 1.2k, out 300 tokens");
+  });
+});

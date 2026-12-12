@@ -2,6 +2,7 @@
 // the agent form with its catch-up part.
 
 import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOption } from "../../bindings/ModelOption";
@@ -13,7 +14,12 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
-import { AgentForm, CATCH_UP_DEFAULT, catchUpError } from "../agentForm/AgentForm";
+import {
+  AgentForm,
+  CATCH_UP_DEFAULT,
+  catchUpError,
+  type SessionsApi,
+} from "../agentForm/AgentForm";
 import { agentErrors, hasErrors } from "../agentForm/validate";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
@@ -29,7 +35,45 @@ export type AddAgentProps = {
   onAddAgent: (member: NewMember) => Promise<void>;
   /** Closes the form: after an add, and for Cancel. */
   onClose: () => void;
+  /** M3: the defaults for new agents (PRD 11.8), or `undefined` before the first read. */
+  defaults?: AgentDefaults | undefined;
+  /** M3: the existing sessions of a provider (section 13.5). */
+  sessions?: SessionsApi | undefined;
 };
+
+/**
+ * A new agent with the defaults of the settings page (docs/design-m3.md,
+ * section 12): the preset and the threshold. The context policy stays
+ * `null` until the add (`withPolicy`), because it depends on the moderator
+ * toggle. With no defaults, the values of `emptyAgent`.
+ */
+export function newAgent(provider: string, defaults: AgentDefaults | undefined): NewAgent {
+  const agent = emptyAgent(provider);
+  if (defaults === undefined) {
+    return agent;
+  }
+  return {
+    ...agent,
+    permissionPreset: defaults.permissionPreset,
+    compactThreshold: defaults.compactThreshold,
+  };
+}
+
+/**
+ * The agent with the context policy of the defaults when the form left it
+ * `null`: the moderator policy for the moderator, else the worker policy
+ * (section 12). With no defaults, `null` stays: the core then uses the
+ * default of the role.
+ */
+export function withPolicy(agent: NewAgent, defaults: AgentDefaults | undefined): NewAgent {
+  if (agent.contextPolicy !== null || defaults === undefined) {
+    return agent;
+  }
+  return {
+    ...agent,
+    contextPolicy: agent.isModerator ? defaults.moderatorPolicy : defaults.workerPolicy,
+  };
+}
 
 /**
  * The names that a new agent cannot have: each member of the room, also the
@@ -66,7 +110,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const { room, members, providers, repo } = props;
   const id = useId();
   const [agent, setAgent] = useState<NewAgent>(() =>
-    emptyAgent(providers.find((status) => status.usable)?.id ?? ""),
+    newAgent(providers.find((status) => status.usable)?.id ?? "", props.defaults),
   );
   const [catchUp, setCatchUp] = useState<CatchUp>({
     kind: "last_messages",
@@ -98,7 +142,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
     setBusy(true);
     try {
       await props.onAddAgent({
-        agent: trimmed(agent),
+        agent: withPolicy(trimmed(agent), props.defaults),
         catchUp: catchUpOf(catchUp),
         adopt: null,
       });
@@ -135,6 +179,9 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
             onChange={setAgent}
             takenNames={taken}
             showErrors={showErrors}
+            mode="add"
+            defaults={props.defaults}
+            sessions={props.sessions}
           />
           {full && (
             <p className="field-error">
