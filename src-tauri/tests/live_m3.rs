@@ -3039,6 +3039,24 @@ fn m3_0_the_helpers_with_no_process() {
     let filtered = live_common::filter::filter_line(resume);
     assert!(filtered.contains("REMOVED (2 turns)") && !filtered.contains("\"text\""));
     assert!(live_common::filter::setup_leaks(&filtered).is_empty());
+    for line in [
+        r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"This session is being continued ..."}}"#,
+        r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"old"}]}}"#,
+    ] {
+        assert_eq!(
+            live_common::filter::setup_leaks(line),
+            ["a compaction summary or a replay"]
+        );
+        let filtered = live_common::filter::filter_line(line);
+        assert!(
+            filtered.contains("REMOVED (compaction summary or replay)"),
+            "{filtered}"
+        );
+        assert!(live_common::filter::setup_leaks(&filtered).is_empty());
+    }
+    let normal =
+        r#"{"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"hi"}]}}"#;
+    assert_eq!(live_common::filter::filter_line(normal), normal);
     let empty = r#"{"id":6,"result":{"thread":{"id":"t1","turns":[]}}}"#;
     assert_eq!(live_common::filter::filter_line(empty), empty);
 

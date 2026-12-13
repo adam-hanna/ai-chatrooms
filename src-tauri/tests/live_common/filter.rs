@@ -36,6 +36,16 @@ pub fn is_removed(value: &Value) -> bool {
 /// Replaces, in place, each part of a JSON value that names an MCP server of
 /// the user or holds a setup list of the user. Returns `true` when it
 /// changed the value.
+/// A Claude event of the compaction summary or of a replay of kept
+/// messages, with its content not yet removed.
+fn synthetic_history(value: &Value) -> bool {
+    let summary = value["type"] == "user" && value["isSynthetic"] == true;
+    let replay = value["type"] == "assistant" && value["message"]["model"] == "<synthetic>";
+    (summary || replay)
+        && !is_removed(&value["message"]["content"])
+        && !value["message"]["content"].is_null()
+}
+
 pub fn filter_value(value: &mut Value) -> bool {
     let mut changed = false;
     // A control reply with a setup list (the `get_context_usage` reply):
@@ -66,6 +76,15 @@ pub fn filter_value(value: &mut Value) -> bool {
             *turns = json!(format!("REMOVED ({count} turns)"));
             changed = true;
         }
+    }
+    // The Claude `/compact` step (#285, review P2-4): the summary is a
+    // synthetic `user` event, and the step prints kept `assistant` events
+    // again with the model `<synthetic>` (`docs/drivers.md`, "The step
+    // replays kept messages"). For an adopted session they hold the earlier
+    // session of the user. Keep only the shape.
+    if synthetic_history(value) {
+        value["message"]["content"] = json!("REMOVED (compaction summary or replay)");
+        changed = true;
     }
     // The start of an MCP server other than the bus (only when the
     // isolation failed).
@@ -205,6 +224,9 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
     fn walk(value: &Value, found: &mut BTreeSet<&'static str>) {
         match value {
             Value::Object(map) => {
+                if synthetic_history(value) {
+                    found.insert("a compaction summary or a replay");
+                }
                 for (key, inner) in map {
                     if SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner) {
                         found.insert("a setup list of the user");
