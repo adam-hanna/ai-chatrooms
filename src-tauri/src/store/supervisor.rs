@@ -278,12 +278,14 @@ impl SupervisorStore {
     ) -> StoreResult<bool> {
         // The subquery reads the rows before the update, so the row that
         // ends here is not the newest ended row of the subquery. Its order
-        // is the order of `start_facts`.
+        // is the order of `start_facts`. `COALESCE`: the statement never
+        // writes over a note that the row has (an open row has none today).
         let result = sqlx::query(
             "UPDATE sessions SET ended_at = ?, handoff_note = CASE WHEN ? THEN \
-             (SELECT older.handoff_note FROM sessions AS older \
-              WHERE older.member_id = sessions.member_id AND older.ended_at IS NOT NULL \
-              ORDER BY older.ended_at DESC, older.started_at DESC, older.rowid DESC LIMIT 1) \
+             COALESCE(handoff_note, \
+              (SELECT older.handoff_note FROM sessions AS older \
+               WHERE older.member_id = sessions.member_id AND older.ended_at IS NOT NULL \
+               ORDER BY older.ended_at DESC, older.started_at DESC, older.rowid DESC LIMIT 1)) \
              ELSE handoff_note END \
              WHERE member_id = ? AND vendor_session_id = ? AND ended_at IS NULL",
         )
@@ -1004,6 +1006,18 @@ mod tests {
             (SessionOrigin::Restarted, false)
         );
         assert_eq!(facts.handoff_note, None);
+
+        // The end never writes over a note that the row has. No method
+        // writes a note into an open row, so the test writes it.
+        sqlx::query("UPDATE sessions SET handoff_note = 'own note' WHERE vendor_session_id = 'v5'")
+            .execute(&supervisor.writer)
+            .await
+            .unwrap();
+        assert!(end(&a.id, "v5", true).await);
+        assert_eq!(
+            note_of(&supervisor, &a.id, "v5").await.as_deref(),
+            Some("own note")
+        );
 
         // With no ended row there is no note to keep.
         open(&b.id, "w1", SessionOrigin::Started).await;
