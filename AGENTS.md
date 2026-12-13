@@ -89,6 +89,15 @@ It stops at 40 real turns (a run on 10 December 2026 took 24). It writes scrubbe
 - `AICHATROOMS_LIVE_MODEL_<PROVIDER ID>` selects the model by an ID of `list_models` (each test prints the IDs). With no variable, the CLI uses its default model. The tests use the effort `low` when the model has it. Use the cheapest model.
 - Each test checks at the end that no process that it started is left, and that `~/.codex/config.toml` and the Claude Code settings files have the same size and modification time.
 
+The M3 live test (`live_m3`, issue #285) has six groups and a hard cap of 22 real turns (18 with no owner step). `AICHATROOMS_LIVE_M3_TEST_GROUPS` selects groups, a comma list of `adopt`, `context`, `approvals`, `handoff`, `stop` and `edit` (only an absent variable runs each group). The group `adopt` needs an owner step and three variables, and the group `edit` needs `AICHATROOMS_LIVE_MODEL_CLAUDE_EDIT`. `docs/drivers.md`, "The M3 live test (#285)", gives the owner step, the variables, the clean-up after the run and the budget of each group:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_MODEL_CLAUDE_EDIT=<a second Claude model ID> \
+  AICHATROOMS_LIVE_ADOPT_DIR=<folder> AICHATROOMS_LIVE_ADOPT_CLAUDE_SESSION=<ID> AICHATROOMS_LIVE_ADOPT_CODEX_SESSION=<ID> \
+  pnpm --dir <worktree> test:rust --test live_m3 -- --nocapture --test-threads=1
+```
+
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
 
 ### Data directory

@@ -4134,8 +4134,8 @@ The test runs the groups in this order. `AICHATROOMS_LIVE_M3_TEST_GROUPS` select
 | Group | What | Real turns in a full run | Real turns when it runs alone |
 | --- | --- | --- | --- |
 | (room) | The room and its Claude agent `asker` (Ask). Its first turn | 1 | 1 |
-| `adopt` | The session list of the folder of the owner step holds the two sessions. `ada` adopts the Claude session and `cody` the Codex session (Ask). Each adoption turn ends ready. Each answers "What code word did you remember, and which file did you write?" with the word and the file. The thread config of the adopted Codex thread trusts the folder (decision 11, #293) | 4 | 4 |
-| `context` | Compact `ada` with a keep text of two lines (#293) and `cody` (with no owner step: `asker` and `builder`). `after_tokens` < `before_tokens` for each. Each states its name, its role and rules 1, 2 and 4 of the card. The Claude `maxTokens` before and after the compaction (#293) | 4 (2 compaction steps, 2 turns) | 5 (and the first turn of `builder`) |
+| `adopt` | The session list of the folder of the owner step holds the two sessions. Before any turn, the first prompt of each session holds its code word (`harbor-4719`, `meadow-2853`); else the group sends no turn. `ada` adopts the Claude session and `cody` the Codex session (Ask). Each adoption turn ends ready. Each answers with the code word and the file, and writes about 150 words more (so that the compaction of `context` has something to compact). The thread config of the adopted Codex thread trusts the folder (decision 11, #293) | 4 | 4 |
+| `context` | Compact `ada` with a keep text of two lines (#293) and `cody` (with no owner step: `asker` and `builder`). `after_tokens` < `before_tokens` for each (from the room events). Each states its name and its role (`builder` has the role `maintainer`) and quotes rules 1, 2 and 4 of the card word for word. A compaction that fails, or a short context that does not get smaller, is "not answered" and not a failure The Claude `maxTokens` before and after the compaction (#293) | 4 (2 compaction steps, 2 turns) | 5 (and the first turn of `builder`) |
 | `approvals` | `builder` (Codex, Edit in worktree, worktree on) joins. A `Write` request of `asker` waits; while it waits, `builder` adds a file in its worktree with no request and commits (the commit asks with the no-sandbox note, decision 4; Allow once commits). Allow once ends the turn of `asker`. Always allow of a command, and the rule allows the same command again with no tray row. Deny with a reason. Stop turn while a request waits (decision 13): the request is denied, the command does not run, the delivery is `done` | 5 (with the first turn of `builder`) | 5 |
 | `handoff` | Restart with handoff of `asker`: the handoff turn writes a note, a new session opens (origin `restarted`), the room event `Restarted`. The new session answers "What was your last task?" from the note | 3 | 4 (a task turn first) |
 | `stop` | Stop turn of `asker` directly after the start of its turn (#293), and of `builder` after its first tool call (three `sleep` commands of 20 s or more). Each turn ends `interrupted` | 2 | 3 (and the first turn of `builder`) |
@@ -4143,40 +4143,53 @@ The test runs the groups in this order. `AICHATROOMS_LIVE_M3_TEST_GROUPS` select
 
 A full run spends 21 real turns: 19 turns and 2 compaction steps. Without the owner step it spends 17 (the group `context` then pays the first turn of `builder`). The owner step adds 2 interactive sessions outside the app.
 
-The hard cap of a run is the sum of the plan of the chosen groups and 1 (22 for a full run, 18 with no owner step). The test counts each turn row of the core and each compaction step. Before each step it reserves the turns of the step and refuses a step that would pass the cap of the run or the plan of its group (with the margin of 1). The room turn budget is the cap too. Each wait closes the room when the count passes the cap. The test prints the count of each group (`LIVE group <name>: <n> real turns of the plan <m>`) and writes it to `results.md`.
+The hard cap of a run is the sum of the plan of the chosen groups and 1 (22 for a full run, 18 with no owner step). The test counts each turn row of the core and each compaction step. Before each step it reserves the turns of the step and refuses a step that would pass the cap of the run or the plan of its group (with the margin of 1). The stop of the cap is the check of each wait (each 0.5 s): it closes the room when the count passes the cap. The room turn budget is only a second stop: the hub counts only delivery turns (no first turn, no handoff turn, no compaction step), so the test sets it to the planned delivery turns and 1 (14 for a full run). The test prints the count of each group (`LIVE group <name>: <n> real turns of the plan <m>`) and writes it to `results.md`.
 
-A failed wait or a broken state (a member in `error`, a failed delivery, a paused room, the cap, the time limit) stops the run: the test closes the room, and each later group gets "not run". A fact that differs from the plan (for example a context that is not smaller) fails its check, writes `CHECK ... FAILED`, and the run goes on. The test fails at the end when a check failed.
+Three kinds of end:
+
+- **Not answered.** The agents did not do a step as planned: no planned request came, the turn ended before the stop, a wait passed 300 s, the handoff failed, or the owner sessions do not hold their code words. The group ends with `not answered in this run: <cause>`. The test denies each open request, waits until each agent is idle, and the next groups run.
+- **A failed check.** A fact differs from the plan (for example an answer with no code word). The test writes `CHECK ... FAILED`, and the run goes on.
+- **Not safe to go on.** The cap, the time limit of the run, a member in `error`, a failed delivery or a room that is not running. The test closes the room, and each later group gets "not run".
+
+The test fails at the end when a group was not answered, a check failed or the run stopped. A compaction that fails or that does not make a short context smaller is written as "not answered" and does not fail the test.
 
 ### The owner step (decision 9)
 
-The group `adopt` needs one session of each interactive CLI, made by the owner in a new throwaway folder. Do it again before each run: the run changes the folder and the two sessions. Your own sessions and folders are not used.
+The group `adopt` needs one session of each interactive CLI, made by the owner in a new throwaway folder. Do it one time, just before the run: the run changes the folder and the two sessions, so a second run needs a new owner step. Your own sessions and folders are not used. No step needs a secret, and no step changes a setting except the one Codex entry that step 3 names.
 
-1. In a terminal, make the folder and go into it:
+1. In a terminal, make the folder and go into it. `--template=` makes the repository with no template, so no hook of your git template folder is installed (the commit of `builder` runs outside the sandbox after Allow once):
 
    ```sh
    D="$(mktemp -d /tmp/aichatrooms-adopt.XXXXXX)" && cd "$D" && cd "$(pwd -P)"
-   git init -q
+   git init -q --template=
    git -c user.name="Live Test" -c user.email=live@example.invalid -c commit.gpgsign=false \
      commit -q --allow-empty --no-verify -m init
    pwd -P
    ```
 
-   Copy the path that `pwd -P` prints. It is the value of `AICHATROOMS_LIVE_ADOPT_DIR`.
-2. Start `claude` in this folder. If it asks whether you trust the folder, answer yes. Type this prompt:
+   Copy the path that `pwd -P` prints. It is the value of `AICHATROOMS_LIVE_ADOPT_DIR`. Keep this terminal open for the steps below and for the clean-up.
+2. Start `claude` in this folder. If it asks whether you trust the folder, answer yes (Claude Code keeps this answer in its own state file `~/.claude.json`, not in a settings file). Type this prompt:
 
    `Remember the code word harbor-4719. Write the file claude.txt with the text blue kettle. Then stop.`
 
    When Claude asks to write the file, choose "Yes" (one time). Do not choose an option that does not ask again: it makes the folder `.claude/`, and the test refuses the folder. When the turn ends, type `/status` and copy the session ID. It is the value of `AICHATROOMS_LIVE_ADOPT_CLAUDE_SESSION`. If `/status` does not show it, the ID is the name (without `.jsonl`) of the newest file of `ls -t ~/.claude/projects/"$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"/`. Type `/exit`.
-3. Start `codex` in the same folder. If it asks whether you trust the folder, choose the answer that does not trust it (the test checks the trust of an adopted session in a folder that you did not trust; decision 11). Codex can then write one entry for this folder to `~/.codex/config.toml`: that is your change in the terminal, before the run, and the run compares the file from its own start. Type this prompt:
+3. Start `codex` in the same folder. Codex asks whether you trust the folder. Each answer gives a valid run; tell the orchestrator which one you gave, so that the record of the run names it (decision 11 is about a folder that you did not trust, so "do not trust" is the more useful answer). **Codex then writes one entry for this folder to `~/.codex/config.toml`** (a `[projects."<the path of step 1>"]` table with a `trust_level`). That is your change in the terminal, before the run; the run compares the file from its own start, and the app never writes it. Our records have no start option that sets the trust for one run with no write: `-c 'projects."<path>".trust_level=…'` at the start of a process did not trust the project (see "MCP isolation" under #9, and "Project trust (#194)"), so the test does not use it. Type this prompt:
 
    `Remember the code word meadow-2853. Write the file codex.txt with the text green lamp. Then stop.`
 
    Approve the write one time. When the turn ends, type `/status` and copy the session ID (Codex also prints `codex resume <ID>` when it exits). It is the value of `AICHATROOMS_LIVE_ADOPT_CODEX_SESSION`. Exit Codex.
 4. Check the folder: `ls -A` shows exactly `.git`, `claude.txt` and `codex.txt`. The test refuses each other content.
 
-Do not write the two session IDs into a file of the repository. The scrub replaces them with `ADOPTED-SESSION` in each output file. After the run, you can delete the folder, and the entry of the folder in `~/.codex/config.toml` if Codex wrote one.
+Do not write the two session IDs into a file of the repository. The test reads them with one rule (it trims the white space at the two ends and refuses each other form before a process starts), and the scrub replaces the same text with `ADOPTED-SESSION` in each output file.
 
 Without the three variables, the group `adopt` gets "not run: needs the owner step", and the other groups run in a new test repository. One or two of the three variables, an empty value, a relative path or a value that is not a session ID stops the test before a process starts.
+
+**After the run: remove the test sessions and the folder (by hand).** The test deletes nothing outside its own temporary folders. In the terminal of step 1 (`$D` is the folder), after the run:
+
+1. The Claude sessions of the folder (the session of step 2, and the sessions of `asker` that the run made there): `rm -r ~/.claude/projects/"$(printf %s "$D" | sed 's/[^A-Za-z0-9]/-/g')"`
+2. The Codex sessions of the folder and of the worktree of `builder` below it: list them with `grep -rl --include='rollout-*.jsonl' "\"cwd\":\"$D" ~/.codex/sessions`, read the list, then remove those files with `rm`.
+3. The trust entry of step 3: open `~/.codex/config.toml` in an editor and delete the table `[projects."<the path of step 1>"]` and its `trust_level` line. Change nothing else.
+4. The folder: `rm -rf "$D"`.
 
 ### The run
 
@@ -4196,7 +4209,7 @@ One group, for example `stop`: add `AICHATROOMS_LIVE_M3_TEST_GROUPS=stop` to the
 
 - `AICHATROOMS_LIVE_MODEL_CLAUDE`: always (the room starts with `asker`).
 - `AICHATROOMS_LIVE_MODEL_CODEX`: for `adopt`, `context`, `approvals`, `stop` and `edit`. Only `handoff` starts no Codex process.
-- `AICHATROOMS_LIVE_MODEL_CLAUDE_EDIT`: for `edit`. It must be in the model list and differ from `AICHATROOMS_LIVE_MODEL_CLAUDE`. The turn of `asker` after the Edit runs on this model.
+- `AICHATROOMS_LIVE_MODEL_CLAUDE_EDIT`: for `edit`. Pick a second ID from the Claude model list (the test prints the IDs and refuses an ID that is not in the list); it must differ from `AICHATROOMS_LIVE_MODEL_CLAUDE`. Exactly one turn of `asker` runs on it (the edit group is the last group), so a larger model costs little. The alias `sonnet` is one choice: the #5 spike changed `haiku` to `sonnet` with `set_model` ("`set_model_live`" above).
 - The three variables of the owner step: for `adopt`.
 
 Each agent has the effort `low`. Time limits: 50 minutes for the run, 15 minutes for each group, 300 s for each wait.
@@ -4204,7 +4217,7 @@ Each agent has the effort `low`. Time limits: 50 minutes for the run, 15 minutes
 ### Safety of the run
 
 - The data folder of the core is new and temporary. With no owner step, the repository is a new temporary git repository with one commit. Each git command of an agent runs with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, a test identity and `GIT_CEILING_DIRECTORIES` at the parent of the repository.
-- The test answers each permission request through the approvals tray of the core, as the human does. It allows only the exact planned action: a Claude `Write` of exactly the planned file with exactly the planned text; a Claude `Bash` of exactly the planned command (with only a description and a time limit next to it: no `run_in_background`, no `dangerouslyDisableSandbox`); a Codex command that is exactly one of the planned commands inside one known shell wrapper, in the worktree of `builder`, with no `additionalPermissions` or `networkApprovalContext`; a Codex file change that adds exactly the planned file (`kind` `{"type": "add"}`, no move, no `grantRoot`). A path with a `.` or `..` part never matches. Each other request gets a deny, and a `unplanned request` line in `results.md`.
+- The test answers each permission request through the approvals tray of the core, as the human does. It allows only the exact planned action: a Claude `Write` of exactly the planned file with exactly the planned text; a Claude `Bash` of exactly the planned command in the working directory of `asker` (with only a description and a time limit next to it: no `run_in_background`, no `dangerouslyDisableSandbox`); a Codex command that is exactly one of the planned commands inside one known shell wrapper, in the worktree of `builder`, with no `additionalPermissions` or `networkApprovalContext`; a Codex file change that adds exactly the planned file (`kind` `{"type": "add"}`, no move, no `grantRoot`). A path with a `.` or `..` part never matches. Each other request gets a deny, and a `unplanned request` line in `results.md`.
 - Each Claude process has `--strict-mcp-config` and no `--bare`; the end of the run checks the recorded arguments. The bus URL goes only into the MCP configuration file (mode 0600) or the thread `config` on stdin. The end checks that no argument and no line of the core log holds a token.
 - Each process starts and stops through the process manager of the core. Each wait notes the process tree. At the end, each process that the test saw must be gone. Only a process with the same pid and start time gets a signal; the test kills nothing by name.
 - The test code never opens a file in `~/.claude`, `~/.claude.json` or `~/.codex`. (The core reads the transcript folder of Claude Code for the session list, as the product does.) The settings files of the CLIs must have the same size, modification time, change time and inode at the end. A hash of their content would need a read of the files, which the rules of the coders forbid; the change time and the inode tell each write and each replacement of the file.
@@ -4212,9 +4225,9 @@ Each agent has the effort `low`. Time limits: 50 minutes for the run, 15 minutes
 
 ### The output
 
-The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md` (the plan, a line for each step and each #293 item, the count of each group), `records/m3/` (the arguments, stdout and stdin of each CLI process) and `core-m3.log`. Each file is filtered (no MCP server names of the user, no setup lists) and scrubbed (no token, e-mail, home path, user name, host name, temporary folder of the user, account or plan fact, `config/read` reply, Claude `initialize` reply, or session ID of the owner step). The leak check reads each file at the end, also when a group fails.
+The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md` (the plan, a line for each step and each #293 item, the count of each group), `records/m3/` (the arguments, stdout and stdin of each CLI process) and `core-m3.log`. Each file is filtered (no MCP server names of the user, no setup lists, and no turns of a thread: the `thread/resume` reply of an adopted thread holds the history of the interactive session, so the copy keeps only `REMOVED (<n> turns)`) and scrubbed (no token, e-mail, home path, user name, host name, temporary folder of the user, account or plan fact, `config/read` reply, Claude `initialize` reply, or session ID of the owner step). The leak check reads each file at the end, also when a group fails.
 
-`results.md` lists each output kind that no committed fixture of the version has (`new CLI output`). For claude 2.1.341, the folder `src-tauri/tests/fixtures/claude-2.1.341/` holds only the permission recordings, so the list shows the other kinds of that version (#293). After the run, copy the listed lines from the scrubbed copies in `records/m3/` into new fixture folders of `src-tauri/tests/fixtures/` (never from the raw records), and add a parser test for each.
+`results.md` lists each output kind that no committed fixture of the version has (`new CLI output`). For claude 2.1.341, the folder `src-tauri/tests/fixtures/claude-2.1.341/` holds only the permission recordings, so the list shows the other kinds of that version (#293). After the run, read each listed line, and copy it from the scrubbed copies in `records/m3/` into new fixture folders of `src-tauri/tests/fixtures/` (never from the raw records), and add a parser test for each.
 
 ### The #293 items
 

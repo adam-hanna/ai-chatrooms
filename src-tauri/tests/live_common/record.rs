@@ -306,6 +306,38 @@ pub const SECRET_VARS: &[&str] = &[
 /// The text that replaces a value of [`SECRET_VARS`].
 pub const SECRET_MARK: &str = "ADOPTED-SESSION";
 
+/// A vendor session ID of the owner step: 8 to 64 ASCII letters, digits and
+/// `-` (the UUID form of both CLIs).
+pub fn valid_session_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The value of a variable of [`SECRET_VARS`] (`value` is
+/// `std::env::var_os(var)`): `None` when it is absent. The one rule for the
+/// test and for the scrub: trim the white space at the two ends, then
+/// refuse an empty value, a value that is not Unicode and a value that is
+/// not a session ID (white space inside is not a session ID). The test reads
+/// each value with this function before a process starts, so the scrub and
+/// the leak check look for the same text that the run uses.
+pub fn secret_of(var: &str, value: Option<&std::ffi::OsStr>) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(text) = value.to_str() else {
+        return Err(format!("{var} is not Unicode text"));
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{var} is set but empty; remove it or give a value"));
+    }
+    if !valid_session_id(text) {
+        return Err(format!(
+            "{var} is not a session ID (8 to 64 letters, digits and -, with no white space inside)"
+        ));
+    }
+    Ok(Some(text.to_owned()))
+}
+
 /// The keys whose values the scrub removes: account facts (`account`,
 /// `organization`) and the personal setup of the user in the `initialize`
 /// reply and in `system/init` of Claude Code (the committed fixtures removed
@@ -383,9 +415,15 @@ impl Scrubber {
                 }
                 host.push(name);
             }
+            // A value that `secret_of` refuses stops the test before a
+            // process starts, so no output exists for it.
             let secrets = SECRET_VARS
                 .iter()
-                .filter_map(|var| std::env::var(var).ok())
+                .filter_map(|var| {
+                    secret_of(var, std::env::var_os(var).as_deref())
+                        .ok()
+                        .flatten()
+                })
                 .collect();
             Self::with(home, host, users).with_secrets(secrets)
         })

@@ -55,6 +55,18 @@ pub fn filter_value(value: &mut Value) -> bool {
         });
         changed = true;
     }
+    // The history of a thread in a `thread/resume` or `thread/read` reply
+    // (#285, review P2-4): an adopted thread holds the turns of an
+    // interactive session of the user. Keep only their count.
+    for pointer in ["/result/thread/turns", "/params/thread/turns"] {
+        if let Some(turns) = value.pointer_mut(pointer)
+            && let Some(count) = turns.as_array().map(Vec::len)
+            && count > 0
+        {
+            *turns = json!(format!("REMOVED ({count} turns)"));
+            changed = true;
+        }
+    }
     // The start of an MCP server other than the bus (only when the
     // isolation failed).
     if other_server_started(value) {
@@ -188,7 +200,7 @@ pub fn filter_text(text: &str) -> String {
 }
 
 /// The kinds of setup data of the user that a text still holds: names of
-/// MCP servers other than the bus, and setup lists.
+/// MCP servers other than the bus, setup lists, and the turns of a thread.
 pub fn setup_leaks(text: &str) -> Vec<&'static str> {
     fn walk(value: &Value, found: &mut BTreeSet<&'static str>) {
         match value {
@@ -196,6 +208,13 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
                 for (key, inner) in map {
                     if SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner) {
                         found.insert("a setup list of the user");
+                    }
+                    if key == "thread"
+                        && inner["turns"]
+                            .as_array()
+                            .is_some_and(|turns| !turns.is_empty())
+                    {
+                        found.insert("the turns of a thread");
                     }
                     if key == "mcp_servers" || key == "data" {
                         let mut copy = inner.clone();

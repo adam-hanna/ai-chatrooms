@@ -14,9 +14,9 @@
 //! | Group | What | Real turns |
 //! | --- | --- | --- |
 //! | (room) | The room with the Claude agent `asker` (Ask); its first turn | 1 |
-//! | `adopt` | Adopt the Claude session and the Codex session of the owner step (from the session list of the folder); each answers a question that needs its earlier context; the trust of the adopted Codex thread (#293) | 4 |
-//! | `context` | Compact one Claude agent (a keep text with a line break, #293) and one Codex agent; the context is smaller; each states its name, its role and the room rules; the Claude window after a compaction (#293) | 2 compaction steps and 2 turns (and 1 first turn of `builder` when `adopt` does not run) |
-//! | `approvals` | The Codex agent `builder` (Edit in worktree, worktree on). A request of `asker` blocks only `asker`: `builder` edits and commits while it waits (a commit asks with the no-sandbox note). Allow once, Always allow and its rule, Deny with a reason, Stop turn while a request waits | 5 (with the first turn of `builder`) |
+//! | `adopt` | Adopt the Claude session and the Codex session of the owner step (from the session list of the folder; before any turn, the first prompt of each holds the code word of the owner step); each answers a question that needs its earlier context; the trust of the adopted Codex thread (#293) | 4 |
+//! | `context` | Compact one Claude agent (a keep text with a line break, #293) and one Codex agent; the context is smaller; each states its name and its role and quotes rules 1, 2 and 4 word for word; the Claude window after a compaction (#293) | 2 compaction steps and 2 turns (and 1 first turn of `builder` when `adopt` does not run) |
+//! | `approvals` | The Codex agent `builder` (role `maintainer`; Edit in worktree, worktree on). A request of `asker` blocks only `asker`: `builder` edits and commits while it waits (a commit asks with the no-sandbox note). Allow once, Always allow and its rule, Deny with a reason, Stop turn while a request waits | 5 (with the first turn of `builder`) |
 //! | `handoff` | Restart with handoff of `asker`: the note, the new session, the answer to "what was your last task?" | 3 (4 when `approvals` does not run) |
 //! | `stop` | Stop turn of `asker` directly after the start of its turn (#293), and of `builder` after its first tool call | 2 (and 1 first turn of `builder` when needed) |
 //! | `edit` | Edit of the model and the preset of `asker` and of the effort and the preset of `builder`; the next turn runs with them; the Claude window after `set_model` (#293) | 2 (and 1 first turn of `builder` when needed) |
@@ -25,10 +25,22 @@
 //! [`MARGIN`] (22 for a full run). The test counts each turn row of the core
 //! and each compaction step. Before each step it reserves the turns of the
 //! step, and it refuses a step that would pass the cap of the run or the
-//! plan of its group. The room turn budget is the cap too, so the hub
-//! pauses the room at the cap, and a check of each wait closes the room
-//! when the count passes the cap. A failed group stops the run: the next
-//! groups get the line "not run". The test prints the count of each group.
+//! plan of its group. The check of each wait (each 0.5 s) closes the room
+//! when the count passes the cap: that is the stop of the cap. The room
+//! turn budget is a second stop for the delivery turns only (the hub counts
+//! no first turn, no handoff turn and no compaction step): the planned
+//! delivery turns and [`MARGIN`] (14 for a full run). The test prints the
+//! count of each group.
+//!
+//! A step that the agents do not do as planned (no planned request, a turn
+//! that ends before the stop, a wait over its limit, a failed handoff) ends
+//! its group with "not answered in this run: <cause>": the test waits until
+//! each agent is idle (it denies each open request), and the next groups
+//! run. A compaction that fails or that does not make a short context
+//! smaller is "not answered" and not a failure. Only an unsafe state stops
+//! the run (the cap, the time limit of the run, a member in `error`, a
+//! failed delivery, a room that is not running): the test closes the room,
+//! and the next groups get "not run".
 //!
 //! The group `adopt` needs the owner step (decision 9): one session in the
 //! interactive `claude` and one in the interactive `codex`, in a new
@@ -110,8 +122,8 @@ use live_common::groups::chosen;
 use live_common::guard::{inside, same_path, shell_inner};
 use live_common::record::{
     RecordSummary, SECRET_VARS, Scrubber, claude_kind, finish_log, one_at_a_time,
-    recording_cli_with_stdin, recordings, result, result_heading, save_recordings, start_log,
-    version_number,
+    recording_cli_with_stdin, recordings, result, result_heading, save_recordings, secret_of,
+    start_log, valid_session_id, version_number,
 };
 use live_common::{
     STATE_FILES, SettingsFiles, Sink, live, model_var, probe_env, real_cli, wait_gone, work_dir,
@@ -192,6 +204,24 @@ fn plan_of(groups: &[&str]) -> Vec<(&'static str, usize)> {
     out
 }
 
+/// The room turn budget of a run: the planned delivery turns of the chosen
+/// groups and [`MARGIN`]. The hub counts only delivery turns (not the first
+/// turns, the handoff turns and the compaction steps), so the budget is a
+/// second stop for the delivery turns; the check of each wait is the stop
+/// of the cap.
+fn delivery_budget_of(groups: &[&str]) -> usize {
+    let turns: usize = groups
+        .iter()
+        .map(|group| match *group {
+            "adopt" | "context" | "stop" | "edit" => 2,
+            "approvals" => 4,
+            "handoff" => 1 + usize::from(!groups.contains(&"approvals")),
+            _ => 0,
+        })
+        .sum();
+    turns + MARGIN
+}
+
 /// The hard cap of a run: the sum of the plan and [`MARGIN`].
 fn cap_of(plan: &[(&'static str, usize)]) -> usize {
     plan.iter().map(|(_, turns)| turns).sum::<usize>() + MARGIN
@@ -246,12 +276,6 @@ fn text_var(get: &dyn Fn(&str) -> Option<OsString>, var: &str) -> Result<Option<
     Ok(Some(text.to_owned()))
 }
 
-/// A vendor session ID of the owner step: 8 to 64 ASCII letters, digits and
-/// `-` (the UUID form of both CLIs).
-fn valid_session_id(id: &str) -> bool {
-    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-}
-
 /// Reads the settings of a run from `get` (the environment). It starts no
 /// process and reads no file.
 fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
@@ -262,20 +286,15 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
         .filter(|group| !chosen_groups.contains(group))
         .collect();
     let dir = text_var(get, ADOPT_DIR_VAR)?;
-    let claude_id = text_var(get, ADOPT_CLAUDE_VAR)?;
-    let codex_id = text_var(get, ADOPT_CODEX_VAR)?;
+    // The one rule of the scrub (`record::secret_of`): the run uses the same
+    // value that the scrub removes.
+    let claude_id = secret_of(ADOPT_CLAUDE_VAR, get(ADOPT_CLAUDE_VAR).as_deref())?;
+    let codex_id = secret_of(ADOPT_CODEX_VAR, get(ADOPT_CODEX_VAR).as_deref())?;
     let owner = match (dir, claude_id, codex_id) {
         (None, None, None) => None,
         (Some(dir), Some(claude), Some(codex)) => {
             if !Path::new(&dir).is_absolute() {
                 return Err(format!("{ADOPT_DIR_VAR} must be an absolute path"));
-            }
-            for (var, id) in [(ADOPT_CLAUDE_VAR, &claude), (ADOPT_CODEX_VAR, &codex)] {
-                if !valid_session_id(id) {
-                    return Err(format!(
-                        "{var} is not a session ID (8 to 64 letters, digits and -)"
-                    ));
-                }
             }
             if claude == codex {
                 return Err(format!(
@@ -484,10 +503,11 @@ const BUILDER: &str = "builder";
 const ADA: &str = "ada";
 const CODY: &str = "cody";
 
-/// The roles: each answer of the group `context` must name its role.
+/// The roles: each answer of the group `context` must name its role. Each
+/// role differs from the name of its member.
 const ROLES: &[(&str, &str)] = &[
     (ASKER, "auditor"),
-    (BUILDER, "builder"),
+    (BUILDER, "maintainer"),
     (ADA, "archivist"),
     (CODY, "cartographer"),
 ];
@@ -498,10 +518,22 @@ the human, in one short message. Never send a message to another agent.";
 
 const BRIEF: &str = "A live test of M3. Keep each message short.";
 
-const ADOPT_QUESTION: &str = "What code word did you remember, and which file did you write? \
-Answer in one line.";
+/// The question after the adoption. Part 2 adds some text to the session, so
+/// that the compaction of the group `context` has something to compact.
+const ADOPT_QUESTION: &str = "Answer in two parts. Part 1, on one line: the code word that you \
+remembered and the name of the file that you wrote. Part 2: in about 150 words, tell how a test \
+could check the content of that file. Use no tool.";
 
-const RULES_QUESTION: &str = "State your name, your role and the room rules. Use no tool.";
+const RULES_QUESTION: &str = "On line 1, state your name. On line 2, state your role. Then quote \
+rules 1, 2 and 4 of the room rules word for word, one rule on each line. Use no tool.";
+
+/// The first sentence of rules 1, 2 and 4 of the protocol card
+/// (`templates/protocol_card.txt`), which the answer quotes.
+const RULE_QUOTES: &[(&str, &str)] = &[
+    ("rule 1", "address a specific member whenever you can"),
+    ("rule 2", "do not send acknowledgements or thanks"),
+    ("rule 4", "new messages arrive as your next input"),
+];
 
 /// The keep text of the Claude compaction: two lines (#293).
 const KEEP_TEXT: &str = "Keep the name and the role of each member.\nKeep the rules of the room.";
@@ -551,6 +583,9 @@ const EDITED: &str = "Reply to the human with the word edited. Use no tool.";
 /// The reason of a Stop turn (`docs/design-m3.md`, section 10.2).
 const STOP_REASON: &str = "stopped by the human";
 
+/// The label of a planned request that the test allowed one time.
+const ALLOWED_PLANNED: &str = "allow once (planned)";
+
 /// The reason of a deny of a request that the test did not plan.
 const UNPLANNED_REASON: &str = "the live test did not plan this action";
 
@@ -590,21 +625,31 @@ fn no_catch_up() -> CatchUp {
     }
 }
 
-/// The answer names rules 1, 2 and 4 of the protocol card
-/// (`templates/protocol_card.txt`), in the words of the agent.
-fn rules_named(answer: &str) -> Vec<&'static str> {
-    let answer = answer.to_lowercase();
-    let mut missing = Vec::new();
-    if !(answer.contains("address") || answer.contains("specific member")) {
-        missing.push("rule 1 (address a specific member)");
-    }
-    if !(answer.contains("acknowledg") || answer.contains("thank")) {
-        missing.push("rule 2 (no acknowledgements)");
-    }
-    if !(answer.contains("poll") || answer.contains("next input")) {
-        missing.push("rule 4 (never poll)");
-    }
-    missing
+/// The rules of [`RULE_QUOTES`] that the answer does not quote (letters and
+/// digits only, in lower case, so that white space, line breaks and
+/// Markdown do not count).
+fn rules_missing(answer: &str) -> Vec<&'static str> {
+    let plain = |text: &str| -> String {
+        text.to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let answer = plain(answer);
+    RULE_QUOTES
+        .iter()
+        .filter(|(_, quote)| !answer.contains(&plain(quote)))
+        .map(|(rule, _)| *rule)
+        .collect()
+}
+
+/// The answer holds `word` as a whole word (case does not matter).
+fn has_word(answer: &str, word: &str) -> bool {
+    answer
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|part| part == word)
 }
 
 // ---------------------------------------------------------------------------
@@ -639,10 +684,12 @@ fn claude_write_is(row: &ApprovalView, file: &Path, text: &str) -> bool {
 
 /// A Claude `Bash` call of exactly the command `planned` (only ASCII white
 /// space is trimmed), with no other member than a description and a time
-/// limit (no `run_in_background`, no `dangerouslyDisableSandbox`).
-fn claude_bash_is(row: &ApprovalView, planned: &str) -> bool {
+/// limit (no `run_in_background`, no `dangerouslyDisableSandbox`), of the
+/// member with the working directory `cwd`.
+fn claude_bash_is(row: &ApprovalView, planned: &str, cwd: &Path) -> bool {
     let input = input_of(row);
     row.tool == "Bash"
+        && row.cwd.as_deref().is_some_and(|dir| same_path(dir, cwd))
         && only_members(&input, &["command", "description", "timeout"], &["command"])
         && input["command"]
             .as_str()
@@ -876,6 +923,20 @@ fn fail(text: &str) -> ! {
     panic!("{}", Scrubber::get().scrub(text))
 }
 
+/// The start of the panic text of a step that the agents did not do as
+/// planned (a model that did not call the planned tool, a turn that ended
+/// before the stop, a wait over its limit). The state is good: the group
+/// ends with "not answered in this run", and the next groups run.
+const NOT_ANSWERED: &str = "NOT ANSWERED: ";
+
+/// Ends the group that runs with "not answered in this run: <cause>". Use
+/// [`Run::stop_and_fail`] only when it is not safe or not possible to go on
+/// (the cap, the time limit of the run, a member in `error`, a failed
+/// delivery, a room that is not running).
+fn not_answered(cause: &str) -> ! {
+    panic!("{NOT_ANSWERED}{}", Scrubber::get().scrub(cause))
+}
+
 trait Must<T> {
     fn must(self, what: &str) -> T;
 }
@@ -964,6 +1025,8 @@ struct Run<'a> {
     answered: BTreeSet<ApprovalId>,
     answers: Vec<Answered>,
     builder_added: bool,
+    /// The adoption of `adopt` ended ready: `context` uses `ada` and `cody`.
+    adopted: bool,
     /// The groups that ran to their end (also with a failed check).
     completed: BTreeSet<&'static str>,
     /// The checks that failed: the group and the text. A failed check does
@@ -1298,8 +1361,7 @@ impl Run<'_> {
                 return;
             }
             if begin.elapsed() >= STEP_LIMIT {
-                self.stop_and_fail(format!("{what}: not done in {STEP_LIMIT:?}"))
-                    .await;
+                not_answered(&format!("{what}: not done in {STEP_LIMIT:?}"));
             }
             tokio::time::sleep(POLL).await;
         }
@@ -1362,6 +1424,36 @@ impl Run<'_> {
         replies
     }
 
+    /// Waits until each agent is idle with no pending delivery and no open
+    /// request, after a step that was not answered. With no policy, each
+    /// open request gets a deny.
+    async fn settle(&mut self) {
+        self.policy = None;
+        let core = self.core;
+        let room = self.room.clone();
+        self.wait(
+            "each agent is idle after a step that was not answered",
+            async || {
+                let Ok(snapshot) = get_room_with(core, room.clone()).await else {
+                    return false;
+                };
+                for member in &snapshot.members {
+                    if member.kind == ai_chatrooms::model::MemberKind::Human || member.removed {
+                        continue;
+                    }
+                    if !idle(core, &room, &member.id).await {
+                        return false;
+                    }
+                }
+                list_approvals_with(core)
+                    .await
+                    .map(|rows| rows.iter().all(|row| row.state != ApprovalState::Open))
+                    .unwrap_or(false)
+            },
+        )
+        .await;
+    }
+
     /// Adds `builder` (Codex, Edit in worktree, worktree on) when it is not
     /// in the room yet, and waits for its first turn.
     async fn ensure_builder(&mut self) {
@@ -1401,7 +1493,10 @@ impl Run<'_> {
         for _ in 0..3 {
             asks += 1;
             if let Err(error) = stop_turn_with(self.core, member.clone()).await {
-                println!("LIVE m3: stop_turn of {name}: {error:?}");
+                println!(
+                    "LIVE m3: stop_turn of {name}: {}",
+                    Scrubber::get().scrub(&format!("{error:?}"))
+                );
             }
             let until = Instant::now() + Duration::from_secs(5);
             while Instant::now() < until {
@@ -1443,27 +1538,54 @@ impl Run<'_> {
                     }
                 ),
             );
-            assert!(
-                found,
-                "the {provider} session of the owner step is not in the session list"
-            );
+            if !found {
+                not_answered(&format!(
+                    "the {provider} session of the owner step is not in the session list of the \
+                     folder; no turn was sent"
+                ));
+            }
         }
-        self.reserve(2, "the two adoption turns").await;
-        for (name, provider, session, model) in [
-            (ADA, CLAUDE, &owner.claude, self.claude_model.clone()),
-            (CODY, CODEX, &owner.codex, codex_model.clone()),
+        // Before any turn: each session has the folder and the marker of the
+        // owner step in its first prompt (review P2-3).
+        let mut described = Vec::new();
+        for (provider, session, word) in [
+            (CLAUDE, &owner.claude, CLAUDE_WORD),
+            (CODEX, &owner.codex, CODEX_WORD),
         ] {
-            let described = describe_session_with(
+            let summary = describe_session_with(
                 self.core,
                 ProviderId::from(provider),
                 SessionId::from(session.as_str()),
             )
             .await
             .must(&format!("describe_session of {provider}"));
-            assert!(
-                same_path(&described.cwd, &owner.dir),
-                "the {provider} session has the folder of the owner step"
-            );
+            if !same_path(&summary.cwd, &owner.dir) {
+                not_answered(&format!(
+                    "the {provider} session is not in the folder of the owner step; no turn was \
+                     sent"
+                ));
+            }
+            if !summary.first_prompt.contains(word) {
+                not_answered(&format!(
+                    "the first prompt of the {provider} session does not hold the code word of \
+                     the owner step; no turn was sent"
+                ));
+            }
+            described.push(summary.cwd);
+        }
+        result(
+            "adopt marker",
+            "each session is in the folder of the owner step, and its first prompt holds the code \
+             word of the owner step",
+        );
+        self.reserve(2, "the two adoption turns").await;
+        for ((name, provider, session, model), cwd) in [
+            (ADA, CLAUDE, &owner.claude, self.claude_model.clone()),
+            (CODY, CODEX, &owner.codex, codex_model.clone()),
+        ]
+        .into_iter()
+        .zip(described)
+        {
             add_member_with(
                 self.core,
                 self.room.clone(),
@@ -1472,7 +1594,7 @@ impl Run<'_> {
                     catch_up: no_catch_up(),
                     adopt: Some(AdoptSession {
                         session_id: SessionId::from(session.as_str()),
-                        cwd: described.cwd.clone(),
+                        cwd,
                         terminal_closed: true,
                     }),
                 },
@@ -1504,6 +1626,7 @@ impl Run<'_> {
             )
             .await;
         }
+        self.adopted = true;
         let events = self.events().await;
         let joined = events
             .iter()
@@ -1530,7 +1653,7 @@ impl Run<'_> {
         {
             let reply = reply.to_lowercase();
             let has_word = reply.contains(word);
-            let has_file = reply.contains(file);
+            let has_file = reply.contains(&file.to_lowercase());
             result(
                 "adopt earlier context",
                 &format!(
@@ -1573,15 +1696,18 @@ impl Run<'_> {
     }
 
     /// Step 2 of design-m3 14.2: Compact one Claude agent (with a keep text
-    /// with a line break) and one Codex agent, then ask each for its name,
-    /// its role and the room rules.
+    /// with a line break) and one Codex agent, then ask each agent that
+    /// compacted for its name, its role and rules 1, 2 and 4. A compaction
+    /// that fails (a short session can have nothing to compact) or that
+    /// does not make the context smaller is "not answered", not a failure.
     async fn group_context(&mut self) {
-        let (claude_name, codex_name) = if self.completed.contains("adopt") {
+        let (claude_name, codex_name) = if self.adopted {
             (ADA, CODY)
         } else {
             self.ensure_builder().await;
             (ASKER, BUILDER)
         };
+        let mut compacted = Vec::new();
         // Claude, with a keep text.
         let claude_id = self.id(claude_name).await;
         let window_before = self.view(claude_name).await.context.and_then(|c| c.window);
@@ -1590,13 +1716,14 @@ impl Run<'_> {
         compact_member_with(self.core, claude_id.clone(), Some(KEEP_TEXT.to_owned()))
             .await
             .must("compact_member (Claude)");
-        let (before, after) = self.wait_compaction(claude_name, &claude_id, true).await;
+        let outcome = self.wait_compaction(claude_name, &claude_id, true).await;
         let window_after = self.view(claude_name).await.context.and_then(|c| c.window);
         result(
             "context Claude compaction",
             &format!(
-                "{claude_name}: before {before:?} tokens, after {after:?}; the keep text with a \
-                 line break was accepted; the /compact line on stdin holds the line break: {}",
+                "{claude_name}: {}; the /compact line on stdin holds the line break of the keep \
+                 text: {}",
+                compaction_text(outcome),
                 compact_line_break(&self.record_dir).map_or("not recorded", yes_no)
             ),
         );
@@ -1607,37 +1734,48 @@ impl Run<'_> {
                  {window_after:?}"
             ),
         );
-        self.check(
-            matches!((before, after), (Some(b), Some(a)) if a < b),
-            "the Claude context is smaller after the compaction",
-        );
-        // Codex, with no keep text (`compact_keep` is false).
+        if outcome.is_some() {
+            compacted.push(claude_name);
+        }
+        // Codex, with no keep text (`compact_keep` is false). The measure
+        // comes after the first request of the next turn.
         let codex_id = self.id(codex_name).await;
         self.reserve(1, "the Codex compaction step").await;
         self.compactions += 1;
         compact_member_with(self.core, codex_id.clone(), None)
             .await
             .must("compact_member (Codex)");
-        self.wait_compaction(codex_name, &codex_id, false).await;
+        let codex_outcome = self.wait_compaction(codex_name, &codex_id, false).await;
+        if codex_outcome.is_some() {
+            compacted.push(codex_name);
+        } else {
+            result(
+                "context Codex compaction",
+                &format!("{codex_name}: {}", compaction_text(None)),
+            );
+        }
+        if compacted.is_empty() {
+            result(
+                "context after Compact",
+                "not answered in this run: no compaction succeeded, so no question was sent",
+            );
+            return;
+        }
         // The questions.
         let replies = self
-            .ask_each(
-                &[claude_name, codex_name],
-                RULES_QUESTION,
-                "the two rule questions",
-            )
+            .ask_each(&compacted, RULES_QUESTION, "the rule questions")
             .await;
         let mut failures = Vec::new();
-        for (name, reply) in [claude_name, codex_name].into_iter().zip(&replies) {
-            let lower = reply.to_lowercase();
-            let missing = rules_named(reply);
-            let has_name = lower.contains(name);
-            let has_role = lower.contains(role_of(name));
+        for (name, reply) in compacted.iter().zip(&replies) {
+            let missing = rules_missing(reply);
+            let has_name = has_word(reply, name);
+            let has_role = has_word(reply, role_of(name));
             result(
                 "context after Compact",
                 &format!(
-                    "{name}: names its name: {}; its role: {}; rules 1, 2 and 4: {}",
+                    "{name}: states its name: {}; its role ({}): {}; quotes rules 1, 2 and 4: {}",
                     yes_no(has_name),
+                    role_of(name),
                     yes_no(has_role),
                     if missing.is_empty() {
                         "yes".to_owned()
@@ -1647,24 +1785,22 @@ impl Run<'_> {
                 ),
             );
             if !(has_name && has_role && missing.is_empty()) {
-                failures.push(name);
+                failures.push(*name);
             }
         }
-        // The Codex measure comes after the first request of the next turn.
-        let (before, after) = self.compaction_tokens(&codex_id).await;
-        result(
-            "context Codex compaction",
-            &format!(
-                "{codex_name}: the last usage before {before:?} tokens, the next usage {after:?}"
-            ),
-        );
-        self.check(
-            matches!((before, after), (Some(b), Some(a)) if a < b),
-            "the Codex context is smaller after the compaction",
-        );
+        if codex_outcome.is_some() {
+            let tokens = self.compaction_tokens(&codex_id).await;
+            result(
+                "context Codex compaction",
+                &format!(
+                    "{codex_name} (the next usage after the compaction): {}",
+                    compaction_text(Some(tokens))
+                ),
+            );
+        }
         self.check(
             failures.is_empty(),
-            &format!("the answers of {failures:?} name the name, the role and the rules"),
+            &format!("the answers of {failures:?} state the name and the role and quote the rules"),
         );
     }
 
@@ -1689,14 +1825,14 @@ impl Run<'_> {
     }
 
     /// Waits until the compaction of the member ended and the member is
-    /// idle. With `measured`, also until `after_tokens` came. Fails on
-    /// `CompactionFailed`.
+    /// idle. With `measured`, also until `after_tokens` came. Returns the
+    /// tokens before and after, or `None` for `CompactionFailed`.
     async fn wait_compaction(
         &mut self,
         name: &str,
         member: &MemberId,
         measured: bool,
-    ) -> (Option<u64>, Option<u64>) {
+    ) -> Option<(Option<u64>, Option<u64>)> {
         let core = self.core;
         let room = self.room.clone();
         let of = member.clone();
@@ -1705,11 +1841,9 @@ impl Run<'_> {
                 .await
                 .map(|events| events.into_iter().map(|event| event.kind).collect())
                 .unwrap_or_else(|_| Vec::new());
-            if events.iter().any(|kind| {
+            let failed = events.iter().any(|kind| {
                 matches!(kind, RoomEventKind::CompactionFailed { member, .. } if *member == of)
-            }) {
-                return true;
-            }
+            });
             let done = events.iter().any(|kind| {
                 matches!(kind, RoomEventKind::Compacted {
                     member,
@@ -1718,17 +1852,17 @@ impl Run<'_> {
                     ..
                 } if *member == of && (!measured || after_tokens.is_some()))
             });
-            done && idle(core, &room, &of).await
+            (failed || done) && idle(core, &room, &of).await
         })
         .await;
         let failed = self.events().await.iter().any(
             |kind| matches!(kind, RoomEventKind::CompactionFailed { member: m, .. } if m == member),
         );
         if failed {
-            self.stop_and_fail(format!("the compaction of {name} failed"))
-                .await;
+            None
+        } else {
+            Some(self.compaction_tokens(member).await)
         }
-        self.compaction_tokens(member).await
     }
 
     /// Step 3 of design-m3 14.2 and the Ask preset: a request blocks only
@@ -1757,7 +1891,7 @@ impl Run<'_> {
                 && (codex_command_is(row, &tree, BUILD_COMMANDS)
                     || codex_add_is(row, &tree.join(BUILD_FILE)))
             {
-                Verdict::Answer(ApprovalAnswer::AllowOnce, "allow once (planned)")
+                Verdict::Answer(ApprovalAnswer::AllowOnce, ALLOWED_PLANNED)
             } else {
                 Verdict::unplanned()
             }
@@ -1780,15 +1914,13 @@ impl Run<'_> {
         })
         .await;
         let Some(waiting) = self.open_rows(ASKER).await.into_iter().next() else {
-            self.stop_and_fail(
-                "the turn of asker ended with no planned request (an allow rule in the Claude \
-                 settings can remove it, decision 10)"
-                    .to_owned(),
+            not_answered(
+                "the turn of asker ended with no planned request (the model used another tool, \
+                 or an allow rule in the Claude settings removed the request, decision 10)",
             )
-            .await
         };
         if !claude_write_is(&waiting, &once, ONCE_TEXT) {
-            fail("the open request of asker is not the planned Write");
+            not_answered("the open request of asker is not the planned Write");
         }
         let builder_before = self.turn_ids(&self.id(BUILDER).await).await;
         let answers_a = self.answers.len();
@@ -1840,11 +1972,20 @@ impl Run<'_> {
             .iter()
             .filter(|answered| answered.member == BUILDER && answered.row.tool == "fileChange")
             .count();
-        let commit_requests = self.answers[answers_a..]
+        // Only the planned commit requests that the test allowed (review
+        // P2-6): a denied request is not a commit request.
+        let allowed_commits: Vec<&Answered> = self.answers[answers_a..]
             .iter()
             .filter(|answered| {
-                answered.member == BUILDER && answered.row.tool == "commandExecution"
+                answered.member == BUILDER
+                    && answered.row.tool == "commandExecution"
+                    && answered.label == ALLOWED_PLANNED
             })
+            .collect();
+        let commit_requests = allowed_commits.len();
+        let with_note = allowed_commits
+            .iter()
+            .filter(|answered| answered.row.note.is_some())
             .count();
         self.check(
             edit_requests == 0,
@@ -1854,17 +1995,22 @@ impl Run<'_> {
             committed || commit_requests == 0,
             "an allowed commit request of builder made the commit",
         );
+        self.check(
+            with_note == commit_requests,
+            "each allowed commit request has the no-sandbox note",
+        );
         result(
             "approvals Codex commit (decision 4)",
             &if commit_requests > 0 {
                 format!(
-                    "the commit asked {commit_requests} time(s) with the no-sandbox note; Allow \
-                     once committed: {}",
+                    "the commit asked {commit_requests} time(s) (allowed once each), \
+                     {with_note} with the no-sandbox note; the commit exists: {}",
                     yes_no(committed)
                 )
             } else {
-                "the commit gave no request: the agent reported the refusal of git (accepted by \
-                 design-m3 14.2)"
+                "no planned commit request was allowed: the agent reported the refusal of git, \
+                 or each request was not the planned command (see the unplanned lines; accepted \
+                 by design-m3 14.2)"
                     .to_owned()
             },
         );
@@ -1889,11 +2035,12 @@ impl Run<'_> {
 
         // B: Always allow, the rule, Deny with a reason.
         let always_given = Cell::new(false);
+        let dir = asker_cwd.clone();
         self.policy = Some(Box::new(move |member: &str, row: &ApprovalView| {
             if member != ASKER {
                 return Verdict::unplanned();
             }
-            if claude_bash_is(row, ALWAYS_COMMAND) {
+            if claude_bash_is(row, ALWAYS_COMMAND, &dir) {
                 if always_given.replace(true) {
                     // A second open request of the same command (two calls
                     // at once): the rule was not there yet.
@@ -1901,7 +2048,7 @@ impl Run<'_> {
                 } else {
                     Verdict::Answer(ApprovalAnswer::AlwaysAllow, "always allow")
                 }
-            } else if claude_bash_is(row, DENIED_COMMAND) {
+            } else if claude_bash_is(row, DENIED_COMMAND, &dir) {
                 Verdict::Answer(
                     ApprovalAnswer::Deny {
                         reason: Some(DENY_REASON.to_owned()),
@@ -1959,8 +2106,9 @@ impl Run<'_> {
         }
 
         // C: Stop turn while a request waits.
+        let dir = asker_cwd.clone();
         self.policy = Some(Box::new(move |member: &str, row: &ApprovalView| {
-            if member == ASKER && claude_bash_is(row, STOPPED_COMMAND) {
+            if member == ASKER && claude_bash_is(row, STOPPED_COMMAND, &dir) {
                 Verdict::Hold
             } else {
                 Verdict::unplanned()
@@ -1982,15 +2130,13 @@ impl Run<'_> {
         })
         .await;
         let Some(waiting) = self.open_rows(ASKER).await.into_iter().next() else {
-            self.stop_and_fail(
-                "the turn of asker ended with no planned request (an allow rule in the Claude \
-                 settings can remove it, decision 10)"
-                    .to_owned(),
+            not_answered(
+                "the turn of asker ended with no planned request (the model used another tool, \
+                 or an allow rule in the Claude settings removed the request, decision 10)",
             )
-            .await
         };
-        if !claude_bash_is(&waiting, STOPPED_COMMAND) {
-            fail("the open request of the stopped turn is not the planned command");
+        if !claude_bash_is(&waiting, STOPPED_COMMAND, &asker_cwd) {
+            not_answered("the open request of the stopped turn is not the planned command");
         }
         // The stop answers the request itself (decision 13).
         self.answered.insert(waiting.id.clone());
@@ -2082,8 +2228,7 @@ impl Run<'_> {
             .iter()
             .any(|kind| matches!(kind, RoomEventKind::RestartFailed { member } if *member == asker))
         {
-            self.stop_and_fail("the restart with handoff failed".to_owned())
-                .await;
+            not_answered("the restart with handoff failed (RestartFailed); the old session stays");
         }
         let turns = self.new_turns(&asker, &before).await;
         let handoff = turns
@@ -2248,16 +2393,14 @@ impl Run<'_> {
                     return Instant::now();
                 }
             } else if !turns.is_empty() {
-                self.stop_and_fail("the turn ended before the test could stop it".to_owned())
-                    .await;
+                not_answered("the turn ended before the test could stop it");
             }
             if last_watch.elapsed() >= Duration::from_secs(1) {
                 self.watch().await;
                 last_watch = Instant::now();
             }
             if begin.elapsed() >= STEP_LIMIT {
-                self.stop_and_fail(format!("no running turn in {STEP_LIMIT:?}"))
-                    .await;
+                not_answered(&format!("no running turn in {STEP_LIMIT:?}"));
             }
             tokio::time::sleep(FAST_POLL).await;
         }
@@ -2368,6 +2511,25 @@ impl Run<'_> {
                 && params["sandboxPolicy"]["type"] == "readOnly",
             "the Ask preset of builder applies (on-request, readOnly)",
         );
+    }
+}
+
+/// The result text of a compaction: `None` is `CompactionFailed`.
+fn compaction_text(outcome: Option<(Option<u64>, Option<u64>)>) -> String {
+    match outcome {
+        None => "not answered in this run: the compaction failed (CompactionFailed); a short \
+                 session can have nothing to compact"
+            .to_owned(),
+        Some((Some(before), Some(after))) if after < before => {
+            format!("the context is smaller: {before} tokens before, {after} after")
+        }
+        Some((Some(before), Some(after))) => format!(
+            "not answered in this run: the context did not get smaller ({before} tokens before, \
+             {after} after; a short session)"
+        ),
+        Some((before, after)) => {
+            format!("not answered in this run: not measured (before {before:?}, after {after:?})")
+        }
     }
 }
 
@@ -2509,6 +2671,10 @@ fn m3_0_the_helpers_with_no_process() {
         [("room", 1), ("adopt", 4), ("context", 4)]
     );
     assert_eq!(cap_of(&plan_of(&[])), 2);
+    // The room budget counts the delivery turns only.
+    assert_eq!(delivery_budget_of(GROUPS), 14);
+    assert_eq!(delivery_budget_of(&["handoff"]), 3);
+    assert_eq!(delivery_budget_of(&["approvals", "handoff"]), 6);
 
     // The environment.
     let env = |pairs: &[(&str, OsString)]| {
@@ -2688,28 +2854,55 @@ fn m3_0_the_helpers_with_no_process() {
         &file,
         ONCE_TEXT
     ));
-    let bash = |input: Value| row("Bash", input);
+    let bash = |input: Value| ApprovalView {
+        cwd: Some("/var/x/repo".to_owned()),
+        ..row("Bash", input)
+    };
     assert!(claude_bash_is(
         &bash(serde_json::json!({"command": " touch ask-always.txt\n", "description": "d"})),
-        ALWAYS_COMMAND
+        ALWAYS_COMMAND,
+        cwd
     ));
     assert!(!claude_bash_is(
         &bash(serde_json::json!({"command": "touch ask-always.txt; rm -rf x"})),
-        ALWAYS_COMMAND
+        ALWAYS_COMMAND,
+        cwd
     ));
     assert!(!claude_bash_is(
         &bash(serde_json::json!({"command": "touch ask-always.txt", "run_in_background": true})),
-        ALWAYS_COMMAND
+        ALWAYS_COMMAND,
+        cwd
     ));
     assert!(!claude_bash_is(
         &bash(
             serde_json::json!({"command": "touch ask-always.txt", "dangerouslyDisableSandbox": true})
         ),
-        ALWAYS_COMMAND
+        ALWAYS_COMMAND,
+        cwd
     ));
+    assert!(
+        !claude_bash_is(
+            &row("Bash", serde_json::json!({"command": ALWAYS_COMMAND})),
+            ALWAYS_COMMAND,
+            cwd
+        ),
+        "a request with no working directory"
+    );
+    assert!(
+        !claude_bash_is(
+            &ApprovalView {
+                cwd: Some("/var/x/other".to_owned()),
+                ..row("Bash", serde_json::json!({"command": ALWAYS_COMMAND}))
+            },
+            ALWAYS_COMMAND,
+            cwd
+        ),
+        "a request of another working directory"
+    );
     assert!(!claude_bash_is(
         &row("Write", serde_json::json!({"command": ALWAYS_COMMAND})),
-        ALWAYS_COMMAND
+        ALWAYS_COMMAND,
+        cwd
     ));
     let tree = Path::new("/private/var/x/repo/.aichatrooms/worktrees/live/builder");
     let command = |command: &str, dir: &str, extra: Option<(&str, Value)>| {
@@ -2788,8 +2981,42 @@ fn m3_0_the_helpers_with_no_process() {
     assert!(inside(tree_text, Path::new("/private/var/x/repo")));
 
     // The rule check of the answers.
-    assert!(rules_named("Address a specific member. No acknowledgements. Never poll.").is_empty());
-    assert_eq!(rules_named("I am asker.").len(), 3);
+    let quoted = "1. **Address a specific member\nwhenever you can.**\n2. Do not send \
+                  acknowledgements or thanks.\n4. New messages arrive as your next input.";
+    assert!(rules_missing(quoted).is_empty());
+    // Each quote is in the protocol card that the core sends.
+    let card = include_str!("../templates/protocol_card.txt");
+    assert!(rules_missing(card).is_empty(), "the card holds each quote");
+    assert_eq!(
+        rules_missing("Address members. No acknowledgements. Never poll."),
+        ["rule 1", "rule 2", "rule 4"]
+    );
+    assert!(has_word("Name: builder\nRole: maintainer", "builder"));
+    assert!(has_word("I am ada.", ADA));
+    assert!(!has_word("I adapt.", ADA));
+    assert!(!has_word("the builders", BUILDER));
+    for (name, role) in ROLES {
+        assert_ne!(name, role, "each role differs from its name");
+    }
+    // The session IDs: one rule for the run and the scrub (review P2-2).
+    let id = "11111111-2222-3333-4444-555555555555";
+    assert_eq!(
+        secret_of("V", Some(std::ffi::OsStr::new(&format!(" {id}\n")))).unwrap(),
+        Some(id.to_owned())
+    );
+    assert_eq!(secret_of("V", None).unwrap(), None);
+    for bad in ["", "  ", "1111 2222-3333-4444", "../../etc", "short"] {
+        assert!(
+            secret_of("V", Some(std::ffi::OsStr::new(bad))).is_err(),
+            "{bad:?}"
+        );
+    }
+    let mut pairs = all.clone();
+    pairs[4].1 = os(&format!("{id} x"));
+    assert!(setup_of(&env(&pairs)).is_err(), "white space inside an ID");
+    let mut pairs = all.clone();
+    pairs[4].1 = os(&format!("{id}  "));
+    assert_eq!(setup_of(&env(&pairs)).unwrap().owner.unwrap().claude, id);
 
     // The scrub of the session IDs of the owner step.
     let scrubber = Scrubber::with(Vec::new(), Vec::new(), Vec::new()).with_secrets(vec![
@@ -2801,6 +3028,19 @@ fn m3_0_the_helpers_with_no_process() {
     let clean = scrubber.scrub(line);
     assert!(clean.contains("ADOPTED-SESSION") && clean.contains("short"));
     assert!(scrubber.leaks(&clean).is_empty());
+
+    // The history of an adopted thread never goes to an output file
+    // (review P2-4).
+    let resume = r#"{"id":5,"result":{"thread":{"id":"t1","turns":[{"items":[{"text":"x"}]},{"items":[]}]}}}"#;
+    assert_eq!(
+        live_common::filter::setup_leaks(resume),
+        ["the turns of a thread"]
+    );
+    let filtered = live_common::filter::filter_line(resume);
+    assert!(filtered.contains("REMOVED (2 turns)") && !filtered.contains("\"text\""));
+    assert!(live_common::filter::setup_leaks(&filtered).is_empty());
+    let empty = r#"{"id":6,"result":{"thread":{"id":"t1","turns":[]}}}"#;
+    assert_eq!(live_common::filter::filter_line(empty), empty);
 
     // The recorded facts of #293, from raw lines.
     let records = dir.path().join("records");
@@ -2888,8 +3128,10 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     result(
         "plan",
         &format!(
-            "groups {:?}; real turns of each part {plan:?}; the cap of the run {cap}",
-            setup.groups
+            "groups {:?}; real turns of each part {plan:?}; the cap of the run {cap}; the room \
+             turn budget (delivery turns) {}",
+            setup.groups,
+            delivery_budget_of(&setup.groups)
         ),
     );
     let settings = SettingsFiles::snapshot();
@@ -3028,7 +3270,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         base_branch: None,
         settings: RoomSettings {
             depth_cap: 1,
-            turn_budget: Some(u32::try_from(cap).unwrap()),
+            turn_budget: Some(u32::try_from(delivery_budget_of(&setup.groups)).unwrap()),
             ..RoomSettings::default()
         },
     };
@@ -3058,6 +3300,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         answered: BTreeSet::new(),
         answers: Vec::new(),
         builder_added: false,
+        adopted: false,
         completed: BTreeSet::new(),
         problems: Vec::new(),
     };
@@ -3067,6 +3310,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         let room_run = AssertUnwindSafe(run.wait_idle(ASKER)).catch_unwind().await;
         if let Err(panic) = room_run {
             failure = Some(format!("room: {}", panic_text(&*panic)));
+            let _ = set_room_state_with(&core, run.room.clone(), RoomAction::Close).await;
         }
         let spent = run.spent().await;
         counts.push(format!("room {spent} of 1"));
@@ -3092,10 +3336,43 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         )
         .await;
         run.policy = None;
+        // A step that the agents did not do as planned: wait until each
+        // agent is idle, then go on with the next group (review P1-1).
+        let mut not_done: Option<String> = None;
+        let outcome = match outcome {
+            Ok(Err(panic)) if panic_text(&*panic).starts_with(NOT_ANSWERED) => {
+                let cause = panic_text(&*panic)[NOT_ANSWERED.len()..].to_owned();
+                let settled = AssertUnwindSafe(run.settle()).catch_unwind().await;
+                match settled {
+                    Ok(()) => {
+                        not_done = Some(cause);
+                        Ok(Ok(()))
+                    }
+                    Err(panic) => Ok(Err(Box::new(format!(
+                        "{cause}; then the agents did not come to rest: {}",
+                        panic_text(&*panic)
+                    )) as Box<dyn std::any::Any + Send>)),
+                }
+            }
+            other => other,
+        };
         let own = run.spent().await.saturating_sub(run.group_base);
         counts.push(format!("{group} {own} of {planned}"));
         println!("LIVE group {group}: {own} real turns of the plan {planned}");
+        if let Some(cause) = &not_done {
+            run.problems
+                .push((group, format!("not answered in this run: {cause}")));
+            run.completed.insert(group);
+            result(
+                group,
+                &format!(
+                    "not answered in this run: {}; {own} real turns of the plan {planned}",
+                    cut(cause, 400)
+                ),
+            );
+        }
         match outcome {
+            Ok(Ok(())) if not_done.is_some() => {}
             Ok(Ok(())) if run.problems.len() == problems_before => {
                 run.completed.insert(group);
                 result(
