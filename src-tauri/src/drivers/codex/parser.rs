@@ -38,7 +38,7 @@ use crate::model::{InputId, TurnId, UnixMillis};
 
 /// The CLI versions whose recordings the tests replay. Each one has the
 /// directory `tests/fixtures/codex-<version>/`.
-pub const TESTED_VERSIONS: &[&str] = &["0.158.0"];
+pub const TESTED_VERSIONS: &[&str] = &["0.158.0", "0.177.4"];
 
 /// Makes the `TurnId` of each turn. The driver gives `TurnId::new_v7`, a test
 /// gives a counter.

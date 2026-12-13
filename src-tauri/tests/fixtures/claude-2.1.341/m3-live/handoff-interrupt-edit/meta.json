@@ -1,0 +1,43 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-12",
+  "what": "Issue #285 (the M3 live test, run 2): the new session of `asker` after Restart with handoff, in one long-lived process with `--include-partial-messages`. Turn 1: the handoff first turn (reply `ready`). Turn 2: a delivery turn with a bus `send` call. Turn 3: an `interrupt` (`cancel_queued: true`) 25 ms after the start of the turn: `result` `error_during_execution` with `terminal_reason: \"aborted_streaming\"` and `command_lifecycle` `cancelled`. Then the Edit with no turn: `set_model` (`sonnet`, with its `isReplay` user event), `apply_flag_settings`, `get_settings`, `set_permission_mode` (`acceptEdits`, then `system/status` with `permissionMode`). Turn 4 runs on the new model. New kinds for this version: `stream_event/*`, `system/status` (`requesting`), `system/thinking_tokens`, `rate_limit_event` with `allowed_warning`.",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--session-id",
+    "36f39e07-fe9e-4e26-ab03-97a876cdd4ef",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/.tmpWM7gZ5/core/scratch/01a26d92-4136-74c1-9e6e-6c5d9d32cdc5/claude-d176b0ba-a43b-4362-8802-402619197f6b/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/.tmpWM7gZ5/core/scratch/01a26d92-4136-74c1-9e6e-6c5d9d32cdc5/claude-d176b0ba-a43b-4362-8802-402619197f6b/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "default",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m3` (`m3_1_sessions_approvals_context_edit_and_stop`), with the launch settings of the driver, model haiku (sonnet after the Edit), effort low. A wrapper copied stdout and stdin to files; the test filtered and scrubbed the copies (`live_m3.rs`, `live_common/filter.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The temporary folders are `/TMP/...`, and the home directory is `/HOME`.",
+    "The bus URL holds `<token>` in place of the member token. The values of the setup lists of `system/init` and of the `initialize` and `get_context_usage` replies are `REMOVED`.",
+    "The `get_settings` reply keeps only its key names and `applied.model` and `applied.effort`: the CLI sends the settings files of the user in `effective` and `sources` (#285, run 2)."
+  ],
+  "stdin_lines": 12,
+  "stdout_lines": 130
+}

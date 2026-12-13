@@ -4134,8 +4134,8 @@ The test runs the groups in this order. `AICHATROOMS_LIVE_M3_TEST_GROUPS` select
 | Group | What | Real turns in a full run | Real turns when it runs alone |
 | --- | --- | --- | --- |
 | (room) | The room and its Claude agent `asker` (Ask). Its first turn | 1 | 1 |
-| `adopt` | The session list of the folder of the owner step holds the two sessions. Before any turn, the first prompt of each session holds its code word (`harbor-4719`, `meadow-2853`); else the group sends no turn. `ada` adopts the Claude session and `cody` the Codex session (Ask). Each adoption turn ends ready. Each answers with the code word and the file, and writes about 150 words more (so that the compaction of `context` has something to compact). The thread config of the adopted Codex thread trusts the folder (decision 11, #293) | 4 | 4 |
-| `context` | Compact `ada` with a keep text of two lines (#293) and `cody` (with no owner step: `asker` and `builder`). `after_tokens` < `before_tokens` for each (from the room events). Each states its name and its role (`builder` has the role `maintainer`) and quotes rules 1, 2 and 4 of the card word for word. A compaction that fails, or a short context that does not get smaller, is "not answered" and not a failure. The Claude `maxTokens` before and after the compaction (#293) | 4 (2 compaction steps, 2 turns) | 5 (and the first turn of `builder`) |
+| `adopt` | The session list of the folder of the owner step holds the two sessions. Before any turn, the first prompt of each session holds its code word (`harbor-4719`, `meadow-2853`); else the group sends no turn. `ada` adopts the Claude session and `cody` the Codex session (Ask). Each adoption turn ends ready. Each answers with the code word and the file, and writes about 150 words more (so that the compaction of `context` has something to compact). The thread config of the adopted Codex thread trusts the folder (decision 11, #293). An adopted member that goes to `error` in this group (for example the Codex error "already has an active writer" of #308) is removed, the group is "not answered", and the next groups run | 4 | 4 |
+| `context` | Compact `ada` with a keep text of two lines (#293) and `cody` (with no owner step: `asker` and `builder`). The test waits for the `Compacted` room event, asks the question (one turn), and then reads `after_tokens`: the core writes `after_tokens` at the first usage of the next turn, not at the end of the step. `after_tokens` < `before_tokens` for each (from the room events). Each states its name and its role (`builder` has the role `maintainer`) and quotes rules 1, 2 and 4 of the card word for word. A compaction that fails, or a short context that does not get smaller, is "not answered" and not a failure. The Claude `maxTokens` before and after the compaction (#293) | 4 (2 compaction steps, 2 turns) | 5 (and the first turn of `builder`) |
 | `approvals` | `builder` (Codex, Edit in worktree, worktree on) joins. A `Write` request of `asker` waits; while it waits, `builder` adds a file in its worktree with no request and commits (the commit asks with the no-sandbox note, decision 4; Allow once commits). Allow once ends the turn of `asker`. Always allow of a command, and the rule allows the same command again with no tray row. Deny with a reason. Stop turn while a request waits (decision 13): the request is denied, the command does not run, the delivery is `done` | 5 (with the first turn of `builder`) | 5 |
 | `handoff` | Restart with handoff of `asker`: the handoff turn writes a note, a new session opens (origin `restarted`), the room event `Restarted`. The new session answers "What was your last task?" from the note | 3 | 4 (a task turn first) |
 | `stop` | Stop turn of `asker` directly after the start of its turn (#293), and of `builder` after its first tool call (three `sleep` commands of 20 s or more). Each turn ends `interrupted` | 2 | 3 (and the first turn of `builder`) |
@@ -4254,3 +4254,57 @@ The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AI
 | A value of the group variable that is not Unicode | `live_common::groups::chosen`, also for `AICHATROOMS_LIVE_M3_GROUPS` of `live_m3_checks` |
 | The oversize deny on the real CLI | **Left out.** A tool input over the limit of the driver needs a model output larger than the line limit; that is not possible at a low cost |
 | What Claude sends when it cancels a written prompt that waits behind its own turn | **Left out.** It needs a turn that the CLI starts by itself (a background task, as in `live_m2`), about 3 more turns and a wait of 90 s; that does not fit the cap |
+
+### The runs of 12 December 2026
+
+The orchestrator ran the test two times on head `d60b7ed`, with claude 2.1.341 and codex-cli 0.177.4, on a subscription login, with the models `haiku` (`sonnet` after the Edit) and `gpt-5.6-luna`, effort `low`. The two runs spent 16 real turns.
+
+| Run | Groups | Turns (of the cap) | Result |
+| --- | --- | --- | --- |
+| 1 | all, with the owner step | 2 (of 22): room 1, adopt 1 | `adopt` failed: `thread/resume` of the adopted Codex thread returned error -32600, "thread ... already has an active writer" (#308). `cody` went to `error`, the test closed the room, and the other groups did not run. |
+| 2 | `context`, `approvals`, `handoff`, `stop`, `edit` | 14 (of 18): room 1, context 2, approvals 4, handoff 3, stop 2, edit 2 | `approvals`, `handoff`, `stop` and `edit` passed. `context` was not answered (a fault of the test, see below). |
+
+The result lines of the groups that passed (run 2):
+
+- **approvals blocks only its agent:** while the request of `asker` waited (`NeedsApproval`, the request open), `builder` completed its turn. The one request of `builder` was the commit command, allowed one time, with the no-sandbox note. The commit exists.
+- **approvals Codex commit (decision 4):** the commit asked 1 time, with the no-sandbox note.
+- **approvals Allow once:** the turn of `asker` ended after Allow once; the file holds the planned text.
+- **approvals Always allow and Deny:** tray answers "always allow" and "deny with a reason". Permission rows (decision, by): open/app, allowed/human, allowed/rule, open/app, denied/human. One request was allowed by the rule with no tray row; `asker` has 1 rule; `ask-always.txt` exists and `ask-denied.txt` does not.
+- **approvals Stop turn while a request waits (decision 13):** one stop; the turn ended `Interrupted`; the request went `Open`, then `Denied`; the delivery is done; `asker` is idle; `ask-stopped.txt` does not exist.
+- **handoff:** the handoff turn completed with a note of 1341 bytes; a new session opened (origin `restarted`, ready); the room event `Restarted` (handoff). The answer of the new session names the last task.
+- **stop Claude directly after the start (#293):** the turn row ran 25 ms after the post, and the stop came at once (one request). The turn ended `Interrupted`. The last `result` line: `error_during_execution`, `terminal_reason: "aborted_streaming"`.
+- **stop Codex after its first tool call:** one stop; the turn ended `Interrupted` after 5 s (the three commands take 63 s); the delivery is done; `builder` is idle.
+- **edit Claude model and preset:** `system/init` before the Edit: `claude-haiku-5-5`, `default`; after: `claude-sonnet-5-5`, `acceptEdits`. `get_member_settings` has the new model and Edit in worktree.
+- **edit Claude window (#293):** `maxTokens` before `set_model` 1 000 000, after 1 000 000.
+- **edit Codex effort and preset:** `turn/start` after the Edit: effort `medium`, `approvalPolicy` `on-request`, `sandboxPolicy` `readOnly`.
+
+The #293 items that got an answer:
+
+| Item | Answer |
+| --- | --- |
+| Claude `maxTokens` after `set_model` | 1 000 000 before and after (`haiku` to `sonnet`). |
+| An interrupt directly after the `started` line | 25 ms after the start of the turn row: `result` `error_during_execution` with `terminal_reason: "aborted_streaming"`, and `command_lifecycle` `cancelled`. The turn ended `Interrupted`. |
+| The Codex commit on Edit in worktree (decision 4) | The commit asked 1 time with the no-sandbox note; Allow once made the commit. |
+
+Not answered yet:
+
+- **`adopt`:** codex-cli 0.177 starts a managed background service with the TUI. The service stays after the TUI exits and holds the thread as its writer, so the `codex app-server` of the app cannot resume it (#308). The test now removes the adopted member in `error` and goes on with the next groups.
+- **`context`:** a fault of the test. The core ended the compaction of `asker` after 6 s: the core log has "the hub reset the context revisions of an agent" (the `ResetSeen` effect that follows the `Compacted` room event, `supervisor/machine/context.rs`, `on_compacted`), then `asker` went `idle`. The `Compacted` event has no `after_tokens` at that time: the supervisor writes `after_tokens` at the first `Usage` of the next turn (`MeasureCompaction`). The test waited for `after_tokens` before it sent a turn, so the wait could not end, and it stopped after 300 s. The test now waits only for the event, asks the question, and then reads `after_tokens`. The same order applies to Codex.
+- **The Claude window after a compaction, and the line break of the keep text:** these come with `context`.
+
+Other findings:
+
+- **The Claude `get_settings` reply holds the settings files of the user** (`effective`, and `sources` with `userSettings`: the status line command, the theme, model settings). The record filter and the core log filter now keep only its key names and `applied.model` and `applied.effort`, and the leak check flags `userSettings` and `statusLine` in each output file. The driver reads only `applied` and never logs the reply.
+- **The scrub refused one copy:** the stdout of the first Claude process of run 2 (with the `/compact` step) still held the temporary folder of the user in a form that the scrub does not know, so the test did not write it. The form is not known yet.
+- **New output kinds:** codex `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`; claude `system/status` (`requesting`), `stream_event/*` (the driver sends `--include-partial-messages`), `rate_limit_event` with `allowed_warning`, `system/thinking_tokens`, `system/compact_boundary` and a `result` of the `/compact` step with no `terminal_reason`. The fixtures `codex-0.177.4/app-server-m3-live/` and `claude-2.1.341/m3-live/handoff-interrupt-edit/` hold the first group from the scrubbed copies; codex 0.177.4 is now in `TESTED_VERSIONS`.
+
+A run of only `adopt` and `context` needs a new owner step (and #308: wait until the managed Codex service has let go of the thread, or stop it):
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M3_TEST_GROUPS=adopt,context \
+  AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_ADOPT_DIR=<folder> AICHATROOMS_LIVE_ADOPT_CLAUDE_SESSION=<ID> AICHATROOMS_LIVE_ADOPT_CODEX_SESSION=<ID> \
+  pnpm --dir <worktree> test:rust --test live_m3 -- --nocapture --test-threads=1
+```
+
+Its plan is room 1, adopt 4, context 4: 9 real turns, cap 10.

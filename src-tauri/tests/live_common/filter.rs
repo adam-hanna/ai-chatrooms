@@ -35,8 +35,48 @@ pub fn is_removed(value: &Value) -> bool {
 
 /// The texts that mark the history of a session (the turns of a Codex
 /// thread, the Claude compaction summary, a replay of kept messages). A
-/// line that is not JSON and holds one of them is removed as a whole.
+/// line that is not JSON and holds one of them is removed as a whole. The
+/// check reads the line with no `\`, so an escaped copy (a log line) also
+/// matches.
 const HISTORY_MARKS: &[&str] = &["\"turns\":[", "\"isSynthetic\":true", "\"<synthetic>\""];
+
+/// The texts that mark the settings files of the user (the Claude
+/// `get_settings` reply, #285 run 2). A line that still holds one is a leak
+/// in each output file; a line that is not JSON with one is removed.
+const SETTINGS_MARKS: &[&str] = &["userSettings", "statusLine"];
+
+/// The line with no `\`.
+fn unescaped(line: &str) -> String {
+    line.replace('\\', "")
+}
+
+fn has_history_mark(line: &str) -> bool {
+    let plain = unescaped(line);
+    HISTORY_MARKS.iter().any(|mark| plain.contains(mark))
+}
+
+fn has_settings_mark(line: &str) -> bool {
+    SETTINGS_MARKS.iter().any(|mark| line.contains(mark))
+}
+
+/// The Claude `get_settings` reply: it holds the settings files of the user
+/// (`effective`, `sources` with `userSettings`). Keep the key names and
+/// only `applied.model` and `applied.effort`, which the driver reads.
+fn settings_reply(body: &Value) -> Option<Value> {
+    let map = body.as_object()?;
+    if !(map.contains_key("effective") || map.contains_key("sources")) {
+        return None;
+    }
+    let keys: Vec<&String> = map.keys().collect();
+    let mut kept = json!({ "REMOVED (user settings)": keys });
+    if let Some(applied) = map.get("applied") {
+        kept["applied"] = json!({
+            "model": applied.get("model").cloned().unwrap_or(Value::Null),
+            "effort": applied.get("effort").cloned().unwrap_or(Value::Null),
+        });
+    }
+    Some(kept)
+}
 
 /// The Claude compaction summary (a synthetic `user` event), with its
 /// content not yet removed.
@@ -120,6 +160,14 @@ pub fn filter_value(value: &mut Value) -> bool {
             "maxTokens": map.get("maxTokens").cloned().unwrap_or(Value::Null),
             "totalTokens": map.get("totalTokens").cloned().unwrap_or(Value::Null),
         });
+        changed = true;
+    }
+    // The settings files of the user in the Claude `get_settings` reply.
+    if value["type"] == "control_response"
+        && let Some(body) = value.pointer_mut("/response/response")
+        && let Some(kept) = settings_reply(body)
+    {
+        *body = kept;
         changed = true;
     }
     // The history of a thread in a `thread/resume` or `thread/read` reply
@@ -261,7 +309,7 @@ pub fn names_in_text(text: &str) -> bool {
 pub fn filter_line(line: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(line) else {
         // A cut line or a log line: no shape to keep (review P2-A).
-        if HISTORY_MARKS.iter().any(|mark| line.contains(mark)) {
+        if has_history_mark(line) || has_settings_mark(&unescaped(line)) {
             return format!("REMOVED (not JSON, {} bytes)", line.len());
         }
         return filter_names(line);
@@ -332,6 +380,9 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
         if names_in_text(line) {
             found.insert("names of MCP servers of the user");
         }
+        if has_settings_mark(&unescaped(line)) {
+            found.insert("the settings files of the user");
+        }
         match serde_json::from_str::<Value>(line) {
             Ok(value) => {
                 if other_server_started(&value) {
@@ -343,7 +394,7 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
                 walk(&value, &mut found);
             }
             Err(_) => {
-                if HISTORY_MARKS.iter().any(|mark| line.contains(mark)) {
+                if has_history_mark(line) {
                     found.insert("history of a session in a line that is not JSON");
                 }
                 if SETUP_KEYS

@@ -101,8 +101,8 @@ use ai_chatrooms::commands::{
     add_member_with, answer_approval_with, compact_member_with, create_room_with,
     describe_session_with, edit_member_with, get_member_settings_with, get_room_with,
     list_approval_rules_with, list_approvals_with, list_models_with, list_sessions_with,
-    post_message_with, read_messages_with, read_room_events_with, restart_member_with,
-    set_room_state_with, stop_turn_with,
+    post_message_with, read_messages_with, read_room_events_with, remove_member_with,
+    restart_member_with, set_room_state_with, stop_turn_with,
 };
 use ai_chatrooms::drivers::{CredentialState, DriverFactory, claude, codex};
 use ai_chatrooms::events::{EventSink, UiEvent};
@@ -582,6 +582,10 @@ const EDITED: &str = "Reply to the human with the word edited. Use no tool.";
 
 /// The reason of a Stop turn (`docs/design-m3.md`, section 10.2).
 const STOP_REASON: &str = "stopped by the human";
+
+/// The text of the `thread/resume` error while the managed service of Codex
+/// 0.177 still holds the thread (#308).
+const ACTIVE_WRITER: &str = "already has an active writer";
 
 /// The label of a planned request that the test allowed one time.
 const ALLOWED_PLANNED: &str = "allow once (planned)";
@@ -1289,11 +1293,20 @@ impl Run<'_> {
         if let Some(member) = snapshot
             .members
             .iter()
-            .find(|member| member.state == MemberState::Error)
+            .find(|member| member.state == MemberState::Error && !member.removed)
         {
+            if self.group == "adopt" && [ADA, CODY].contains(&member.name.as_str()) {
+                self.adoption_error(member.clone()).await;
+            }
             self.stop_and_fail(format!("{} is in error", member.name))
                 .await;
         }
+        let removed: BTreeSet<MemberId> = snapshot
+            .members
+            .iter()
+            .filter(|member| member.removed)
+            .map(|member| member.id.clone())
+            .collect();
         for message in read_messages_with(self.core, self.room.clone(), Some(0), None)
             .await
             .must("read_messages")
@@ -1304,15 +1317,58 @@ impl Run<'_> {
                 .deliveries(&self.room, message.seq)
                 .await
                 .must("deliveries");
-            if deliveries
-                .iter()
-                .any(|delivery| delivery.state == DeliveryState::Failed)
-            {
+            // The remove of an adopted member in `error` fails its pending
+            // deliveries; that is not a fault of the run.
+            if deliveries.iter().any(|delivery| {
+                delivery.state == DeliveryState::Failed && !removed.contains(&delivery.recipient)
+            }) {
                 self.stop_and_fail(format!("a delivery of #{} failed", message.seq))
                     .await;
             }
         }
         self.answer_open().await;
+    }
+
+    /// An adopted member (`ada`, `cody`) went to `error` in the group
+    /// `adopt`. The test removes it (the hub stops its agent and ends its
+    /// session; the session of the user stays on disk), and the group ends
+    /// with "not answered". Only this group and these two members: an
+    /// `error` in each other place stops the run.
+    async fn adoption_error(&mut self, member: MemberView) -> ! {
+        let message = member
+            .error
+            .as_ref()
+            .map(|error| error.message.clone())
+            .unwrap_or_default();
+        let cause = if message.contains(ACTIVE_WRITER) {
+            format!(
+                "Codex still holds the session (#308): {} is in error, thread/resume said the \
+                 thread already has an active writer",
+                member.name
+            )
+        } else {
+            format!(
+                "the adoption of {} failed: {}",
+                member.name,
+                member.error.map_or_else(
+                    || "no error text".to_owned(),
+                    |error| format!("{:?}: {}", error.kind, cut(&error.message, 200))
+                )
+            )
+        };
+        let removed = remove_member_with(self.core, member.id.clone()).await;
+        if let Err(error) = removed {
+            self.stop_and_fail(format!(
+                "{cause}; the remove of {} failed: {error:?}",
+                member.name
+            ))
+            .await;
+        }
+        result(
+            "adopt",
+            &format!("{} is removed after its error", member.name),
+        );
+        not_answered(&cause)
     }
 
     /// Answers each open request with the verdict of the policy of the step.
@@ -1704,6 +1760,13 @@ impl Run<'_> {
     /// compacted for its name, its role and rules 1, 2 and 4. A compaction
     /// that fails (a short session can have nothing to compact) or that
     /// does not make the context smaller is "not answered", not a failure.
+    ///
+    /// The order (run 2 of 12 December 2026): the core writes the
+    /// `Compacted` room event at the end of the step with no `after_tokens`.
+    /// `after_tokens` comes with the first usage of the next turn of the
+    /// member (design-m3 5.2 and 8.3), for Claude and for Codex. So the test
+    /// waits for the event, sends the question turn, and only then reads
+    /// `after_tokens`.
     async fn group_context(&mut self) {
         let (claude_name, codex_name) = if self.adopted {
             (ADA, CODY)
@@ -1711,47 +1774,48 @@ impl Run<'_> {
             self.ensure_builder().await;
             (ASKER, BUILDER)
         };
-        let mut compacted = Vec::new();
+        let mut compacted: Vec<(&str, MemberId)> = Vec::new();
         // Claude, with a keep text.
         let claude_id = self.id(claude_name).await;
         let window_before = self.view(claude_name).await.context.and_then(|c| c.window);
         self.reserve(1, "the Claude compaction step").await;
         self.compactions += 1;
+        let ended = self.compaction_ends(&claude_id).await;
         compact_member_with(self.core, claude_id.clone(), Some(KEEP_TEXT.to_owned()))
             .await
             .must("compact_member (Claude)");
-        let outcome = self.wait_compaction(claude_name, &claude_id, true).await;
-        let window_after = self.view(claude_name).await.context.and_then(|c| c.window);
+        let claude_ok = self.wait_compaction(claude_name, &claude_id, ended).await;
         result(
             "context Claude compaction",
             &format!(
-                "{claude_name}: {}; the /compact line on stdin holds the line break of the keep \
-                 text: {}",
-                compaction_text(outcome),
+                "{claude_name}: the compaction {}; the /compact line on stdin holds the line \
+                 break of the keep text: {}",
+                if claude_ok {
+                    "ended with the room event Compacted"
+                } else {
+                    "failed (CompactionFailed)"
+                },
                 compact_line_break(&self.record_dir).map_or("not recorded", yes_no)
             ),
         );
-        result(
-            "context Claude window (#293)",
-            &format!(
-                "{claude_name}: maxTokens before the compaction {window_before:?}, after \
-                 {window_after:?}"
-            ),
-        );
-        if outcome.is_some() {
-            compacted.push(claude_name);
+        if claude_ok {
+            compacted.push((claude_name, claude_id.clone()));
+        } else {
+            result(
+                "context Claude compaction",
+                &format!("{claude_name}: {}", compaction_text(None)),
+            );
         }
-        // Codex, with no keep text (`compact_keep` is false). The measure
-        // comes after the first request of the next turn.
+        // Codex, with no keep text (`compact_keep` is false).
         let codex_id = self.id(codex_name).await;
         self.reserve(1, "the Codex compaction step").await;
         self.compactions += 1;
+        let ended = self.compaction_ends(&codex_id).await;
         compact_member_with(self.core, codex_id.clone(), None)
             .await
             .must("compact_member (Codex)");
-        let codex_outcome = self.wait_compaction(codex_name, &codex_id, false).await;
-        if codex_outcome.is_some() {
-            compacted.push(codex_name);
+        if self.wait_compaction(codex_name, &codex_id, ended).await {
+            compacted.push((codex_name, codex_id.clone()));
         } else {
             result(
                 "context Codex compaction",
@@ -1765,12 +1829,14 @@ impl Run<'_> {
             );
             return;
         }
-        // The questions.
+        // The questions: one turn of each agent that compacted. Its first
+        // usage gives `after_tokens`.
+        let names: Vec<&str> = compacted.iter().map(|(name, _)| *name).collect();
         let replies = self
-            .ask_each(&compacted, RULES_QUESTION, "the rule questions")
+            .ask_each(&names, RULES_QUESTION, "the rule questions")
             .await;
         let mut failures = Vec::new();
-        for (name, reply) in compacted.iter().zip(&replies) {
+        for (name, reply) in names.iter().zip(&replies) {
             let missing = rules_missing(reply);
             let has_name = has_word(reply, name);
             let has_role = has_word(reply, role_of(name));
@@ -1792,13 +1858,29 @@ impl Run<'_> {
                 failures.push(*name);
             }
         }
-        if codex_outcome.is_some() {
-            let tokens = self.compaction_tokens(&codex_id).await;
+        for (name, member) in &compacted {
+            let tokens = self.compaction_tokens(member).await;
+            let provider = if *name == claude_name {
+                "Claude"
+            } else {
+                "Codex"
+            };
             result(
-                "context Codex compaction",
+                &format!("context {provider} compaction"),
                 &format!(
-                    "{codex_name} (the next usage after the compaction): {}",
+                    "{name} (before: the room event; after: the first usage of the next turn): \
+                     {}",
                     compaction_text(Some(tokens))
+                ),
+            );
+        }
+        if compacted.iter().any(|(name, _)| *name == claude_name) {
+            let window_after = self.view(claude_name).await.context.and_then(|c| c.window);
+            result(
+                "context Claude window (#293)",
+                &format!(
+                    "{claude_name}: maxTokens before the compaction {window_before:?}, after the \
+                     next turn {window_after:?}"
                 ),
             );
         }
@@ -1828,45 +1910,37 @@ impl Run<'_> {
             .unwrap_or((None, None))
     }
 
-    /// Waits until the compaction of the member ended and the member is
-    /// idle. With `measured`, also until `after_tokens` came. Returns the
-    /// tokens before and after, or `None` for `CompactionFailed`.
-    async fn wait_compaction(
-        &mut self,
-        name: &str,
-        member: &MemberId,
-        measured: bool,
-    ) -> Option<(Option<u64>, Option<u64>)> {
+    /// The count of the ends of the compactions of the member that the
+    /// human asked for (`Compacted` with the trigger `human`, and
+    /// `CompactionFailed`).
+    async fn compaction_ends(&self, member: &MemberId) -> usize {
+        compaction_ends_in(&self.events().await, member)
+    }
+
+    /// Waits until a new compaction of the member ended (one more end than
+    /// `before`) and the member is idle. It does not wait for `after_tokens`:
+    /// that comes only with the next turn. Returns `false` for
+    /// `CompactionFailed`.
+    async fn wait_compaction(&mut self, name: &str, member: &MemberId, before: usize) -> bool {
         let core = self.core;
         let room = self.room.clone();
         let of = member.clone();
         self.wait(&format!("{name}: the compaction ends"), async || {
-            let events = read_room_events_with(core, room.clone(), None, None, None)
-                .await
-                .map(|events| events.into_iter().map(|event| event.kind).collect())
-                .unwrap_or_else(|_| Vec::new());
-            let failed = events.iter().any(|kind| {
-                matches!(kind, RoomEventKind::CompactionFailed { member, .. } if *member == of)
-            });
-            let done = events.iter().any(|kind| {
-                matches!(kind, RoomEventKind::Compacted {
-                    member,
-                    trigger: Some(ContextTrigger::Human),
-                    after_tokens,
-                    ..
-                } if *member == of && (!measured || after_tokens.is_some()))
-            });
-            (failed || done) && idle(core, &room, &of).await
+            let events: Vec<RoomEventKind> =
+                read_room_events_with(core, room.clone(), None, None, None)
+                    .await
+                    .map(|events| events.into_iter().map(|event| event.kind).collect())
+                    .unwrap_or_else(|_| Vec::new());
+            compaction_ends_in(&events, &of) > before && idle(core, &room, &of).await
         })
         .await;
-        let failed = self.events().await.iter().any(
-            |kind| matches!(kind, RoomEventKind::CompactionFailed { member: m, .. } if m == member),
-        );
-        if failed {
-            None
-        } else {
-            Some(self.compaction_tokens(member).await)
-        }
+        let last = self
+            .events()
+            .await
+            .into_iter()
+            .rev()
+            .find(|kind| compaction_ends_in(std::slice::from_ref(kind), member) == 1);
+        !matches!(last, Some(RoomEventKind::CompactionFailed { .. }))
     }
 
     /// Step 3 of design-m3 14.2 and the Ask preset: a request blocks only
@@ -2518,6 +2592,23 @@ impl Run<'_> {
     }
 }
 
+/// The count of the ends of the compactions of `member` that the human
+/// asked for, in `events`.
+fn compaction_ends_in(events: &[RoomEventKind], member: &MemberId) -> usize {
+    events
+        .iter()
+        .filter(|kind| match kind {
+            RoomEventKind::Compacted {
+                member: of,
+                trigger: Some(ContextTrigger::Human),
+                ..
+            } => of == member,
+            RoomEventKind::CompactionFailed { member: of, .. } => of == member,
+            _ => false,
+        })
+        .count()
+}
+
 /// The result text of a compaction: `None` is `CompactionFailed`.
 fn compaction_text(outcome: Option<(Option<u64>, Option<u64>)>) -> String {
     match outcome {
@@ -3089,6 +3180,33 @@ fn m3_0_the_helpers_with_no_process() {
         assert!(setup_leaks(&filtered).is_empty());
     }
     assert_eq!(filter_line("plain text"), "plain text");
+    // The Claude `get_settings` reply (run 2 of 12 December 2026).
+    let settings = r#"{"type":"control_response","response":{"subtype":"success","request_id":"get_settings-6","response":{"effective":{"model":"m","statusLine":{"type":"command","command":"x"},"theme":"t"},"sources":[{"source":"userSettings","settings":{"theme":"t"}},{"source":"flagSettings","settings":{}}],"served_settings_state":"s","applied":{"model":"m2","effort":"low","apiProvider":"p"}}}}"#;
+    assert_eq!(setup_leaks(settings), ["the settings files of the user"]);
+    let clean = filter_line(settings);
+    let body: Value =
+        serde_json::from_str::<Value>(&clean).unwrap()["response"]["response"].clone();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "REMOVED (user settings)": ["applied", "effective", "served_settings_state", "sources"],
+            "applied": {"model": "m2", "effort": "low"}
+        })
+    );
+    assert!(setup_leaks(&clean).is_empty(), "{clean}");
+    for log in [
+        r#"DEBUG claude: reply {\"sources\":[{\"source\":\"userSettings\"}]}"#,
+        r#"{"cut":"statusLine"#,
+        r#"DEBUG history {\"turns\":[{\"a\":1}]}"#,
+    ] {
+        assert!(!setup_leaks(log).is_empty(), "{log}");
+        assert!(filter_line(log).starts_with("REMOVED (not JSON, "), "{log}");
+    }
+    // A JSON line with a settings mark outside the known reply is a leak.
+    assert_eq!(
+        setup_leaks(r#"{"a":{"statusLine":{}}}"#),
+        ["the settings files of the user"]
+    );
     let empty = r#"{"id":6,"result":{"thread":{"id":"t1","turns":[]}}}"#;
     assert_eq!(live_common::filter::filter_line(empty), empty);
 
@@ -3392,7 +3510,18 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         let outcome = match outcome {
             Ok(Err(panic)) if panic_text(&*panic).starts_with(NOT_ANSWERED) => {
                 let cause = panic_text(&*panic)[NOT_ANSWERED.len()..].to_owned();
-                let settled = AssertUnwindSafe(run.settle()).catch_unwind().await;
+                // A second adopted member can also fail while the test
+                // waits (it is removed, as the first): wait again, at most
+                // two more times.
+                let mut settled = AssertUnwindSafe(run.settle()).catch_unwind().await;
+                for _ in 0..2 {
+                    match &settled {
+                        Err(again) if panic_text(&**again).starts_with(NOT_ANSWERED) => {
+                            settled = AssertUnwindSafe(run.settle()).catch_unwind().await;
+                        }
+                        _ => break,
+                    }
+                }
                 match settled {
                     Ok(()) => {
                         not_done = Some(cause);

@@ -1,0 +1,23 @@
+# Codex 0.177.4 fixtures
+
+The M3 live test (issue #285, `src-tauri/tests/live_m3.rs`) recorded this run on 12 December 2026 with codex-cli 0.177.4 (`codex app-server`) on a subscription login, with the model `gpt-5.6-luna` and the effort `low`. `docs/drivers.md`, "The M3 live test (#285)", gives the results.
+
+The version 0.177.4 is in `TESTED_VERSIONS` of `src/drivers/codex/parser.rs`. The parser tests replay this run (each turn ends one time, no parse error), and the test `the_fixtures_hold_no_personal_data` checks it. The other fixture kinds are recorded on 0.158.0 only.
+
+Codex 0.177 starts a managed background service with its TUI. The service can hold a thread of the user after the TUI exits, and then `thread/resume` of that thread fails (#308). This run has no adopted thread.
+
+## Changes to the copies
+
+- The test filtered and scrubbed each copy (`live_m3.rs`, `live_common/filter.rs`, `live_common/record.rs`). The temporary folders are `/TMP/...`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.
+- The `config/read` reply is `REMOVED`. `account` and `userId` of `account/read` are `REMOVED`. `installationId` and `chatgptAccountId` are all zeros.
+- `stdin.txt` holds the lines that the driver wrote to stdin.
+
+Before you add or change a file here, read it. The repository is public.
+
+## Contents
+
+| Directory | What the tests use it for |
+| --- | --- |
+| `app-server-m3-live/` | Edit in worktree (`on-request` + `workspaceWrite`) in a git worktree: a `fileChange` with no request and `turn/diff/updated`, a `git commit` with `item/commandExecution/requestApproval` (`proposedExecpolicyAmendment`, `availableDecisions`) and `accept`, a bus `send`, a `turn/interrupt` after the first tool call (`status: "interrupted"`), and a turn with the edited effort and preset. New kinds: `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`. |
+
+Each directory holds `stdout.jsonl`, `stdin.txt` and `meta.json` (the arguments, the counts of lines, and the changes).

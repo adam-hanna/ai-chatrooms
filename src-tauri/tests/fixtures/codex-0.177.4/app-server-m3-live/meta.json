@@ -1,0 +1,19 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.177.4",
+  "recorded": "2026-12-12",
+  "what": "Issue #285 (the M3 live test, run 2): the Codex agent `builder` on Edit in worktree (`approvalPolicy: \"on-request\"`, `sandboxPolicy` `workspaceWrite`) in a git worktree. Turn 1: the first turn (`ready`). Turn 2: an `apply_patch` add with no request (`fileChange`, then `turn/diff/updated`), then `git add ... && git commit ...` with `require_escalated`: `item/commandExecution/requestApproval` with a `reason`, `proposedExecpolicyAmendment` and `availableDecisions`, the answer `accept`, the commit, and a bus `send`. Turn 3: `sleep 20` and `turn/interrupt` after its first tool call: `turn/completed` with `status: \"interrupted\"`. Then `model/list` and turn 4 with the edited settings (`effort: \"medium\"`, `sandboxPolicy` `readOnly`). New kinds for this version: `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`.",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "launch": "The raw protocol of the live test `live_m3` (`m3_1_sessions_approvals_context_edit_and_stop`), with the launch settings of the driver, model gpt-5.6-luna, effort low (medium after the Edit). A wrapper copied stdout and stdin to files; the test filtered and scrubbed the copies (`live_m3.rs`, `live_common/filter.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The temporary folders are `/TMP/...`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.",
+    "The bus URL holds `<token>` in place of the member token. The `config/read` reply is `REMOVED`, and `account` and `userId` of `account/read` are `REMOVED`. The copy step wrote `installationId` and `chatgptAccountId` as all zeros, the form of the other fixtures (the scrub of the run wrote `REMOVED`)."
+  ],
+  "stdin_lines": 15,
+  "stdout_lines": 101
+}
