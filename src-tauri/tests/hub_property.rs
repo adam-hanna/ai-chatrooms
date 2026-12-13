@@ -6187,6 +6187,19 @@ const STOP_REASON: &str = "stopped by the human";
 // - the room events of the supervisor (section 11.2) and `after_tokens`;
 // - the parts of each batch against the revisions and `seen` (sections 8.5
 //   and 11.4), and `seen` after `ResetSeen` and after a done turn.
+//
+// What this test does not prove:
+//
+// - The actor itself. The test makes the supervisor writes, and its `crash`
+//   calls `close_all_open_approvals` itself. A fault of the actor (an answer
+//   sent to the driver before its record, an end with a note in two
+//   statements) or a startup that does not close the open rows is not in
+//   its reach. The actor tests and the scenario test own these.
+// - `UnknownSession`. The model has no such path: a session row that is not
+//   ready ends only by Start fresh or a remove. The machine properties
+//   cover it (with the avoidance of issue #306).
+// - The decision of the machine for a stopped turn: the test itself
+//   finishes it `Done`. The machine properties check that decision.
 impl Runner2 {
     async fn revs(&mut self, agent: usize) -> Revs {
         let (roster, brief, prompt, seen): (i64, i64, i64, String) = sqlx::query_as(
@@ -6704,6 +6717,11 @@ impl Runner2 {
             started_at: self.model.now,
             counted: true,
         });
+        // The supervisor claims at the end of its step, as after each turn.
+        // The turn can close the turn rate gate (`TurnLimit`) of a pending
+        // delivery that waited for a slot: that claim writes the hold and
+        // its timer.
+        self.model.armed[agent] = true;
     }
 
     /// A new session row of the agent (`OpenSession`).
@@ -7076,6 +7094,17 @@ impl Runner2 {
         self.m3.sessions.push(Vec::new());
         self.m3.adopt.push(Some(vendor));
         self.check(&[]).await;
+        // An adopter whose row ended: `adopt` of the member row then counts
+        // no more (section 6.5). As one operation, so that it is likely at
+        // the normal count of cases.
+        if pick & 0x40 != 0 {
+            self.step.push_str(": its resume");
+            self.resume(index).await;
+            if pick & 0x80 != 0 {
+                self.step.push_str(": Start fresh");
+                self.start_fresh(index, pick & 0x20 != 0).await;
+            }
+        }
     }
 
     /// The end of an M3 case: each actor that runs starts again (a resume

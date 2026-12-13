@@ -8696,18 +8696,43 @@ mod tests {
             /// `MarkReady` found no open row: the actor marks the row when
             /// its `OpenSession` succeeds.
             ready_owed: bool,
-            /// The world avoids the two inputs that lose a handoff note, a
-            /// product bug that waits for the owner (see
+            /// The world avoids the two inputs that lose a handoff note: the
+            /// product bug of issue #306 (see
             /// `a_lost_session_of_a_handoff_keeps_its_note`). The
-            /// regressions of the bug set it to `false`.
+            /// regressions of the bug set it to `false`. The avoidance also
+            /// hides a rule of design-m3 6.5 from this property: a handoff
+            /// that was not ready runs in the new session after
+            /// `UnknownSession`. Remove this field, and the `#[ignore]` of
+            /// the two regressions, with the fix of #306.
             avoid_note_bug: bool,
             /// The count of crashes of the core. A new machine takes new
             /// input IDs.
             crashes: u32,
-            /// A crash left a handoff note that no new session completed:
-            /// the next first turn is the handoff first turn, unless Start
-            /// fresh replaced it.
-            expect_handoff: bool,
+            /// The kind of the next first turn that the store facts or a
+            /// carried kind require (design-m3 6.5): set at a start of the
+            /// core (also after a crash) from the facts, and at
+            /// `UnknownSession` from the kind that the resume had. Start
+            /// fresh replaces it.
+            expect_first: Option<FirstTurnKind>,
+        }
+
+        /// #286: the kind of the first turn that the store facts give at a
+        /// start of the core (the table of design-m3 6.5). `None`: no first
+        /// turn, or a plain one.
+        fn expected_first(facts: &StartFacts) -> Option<FirstTurnKind> {
+            match &facts.open_session {
+                Some(open) => match (open.origin, open.ready) {
+                    (SessionOrigin::Adopted, false) => Some(FirstTurnKind::Adopted),
+                    (SessionOrigin::Restarted, false) if facts.handoff_note.is_some() => {
+                        Some(FirstTurnKind::Handoff)
+                    }
+                    (SessionOrigin::Restarted, false) => Some(FirstTurnKind::StartFresh),
+                    _ => None,
+                },
+                None if facts.adopt.is_some() => Some(FirstTurnKind::Adopted),
+                None if facts.handoff_note.is_some() => Some(FirstTurnKind::Handoff),
+                None => None,
+            }
         }
 
         /// An M3 input for the termination property (section 6.4): each one
@@ -8766,15 +8791,19 @@ mod tests {
             fn with(with_session: bool, setup: Setup) -> Self {
                 let adopt = (setup.0 & 0x20 != 0 && !with_session).then(|| session("adopted"));
                 let note = setup.0 & 0x40 != 0 && adopt.is_none();
+                // With a session, bit 5 is a Start fresh of an earlier core:
+                // its `restarted` row opened, and its first turn did not
+                // complete (design-m3 6.5, the row with no note).
+                let fresh = setup.0 & 0x20 != 0 && with_session && !note;
                 let store_session = with_session.then(|| session("s0"));
                 // A note with an open row: the row of the new session of the
                 // handoff opened, and its first turn did not complete.
-                let store_origin = if note && with_session {
+                let store_origin = if (note && with_session) || fresh {
                     SessionOrigin::Restarted
                 } else {
                     SessionOrigin::Started
                 };
-                let store_ready = !(note && with_session);
+                let store_ready = !((note && with_session) || fresh);
                 let store_rules = if setup.0 & 0x80 != 0 {
                     vec![ApprovalRule {
                         id: ApprovalId::from("rule-0"),
@@ -8799,6 +8828,7 @@ mod tests {
                     adopt: adopt.clone(),
                     handoff_note: note.then(|| OLD_NOTE.to_owned()),
                 };
+                let expect_first = expected_first(&facts);
                 let m = Machine::with_setup(
                     MachineSetup {
                         facts,
@@ -8829,7 +8859,7 @@ mod tests {
                     ready_owed: false,
                     avoid_note_bug: true,
                     crashes: 0,
-                    expect_handoff: note,
+                    expect_first,
                     store_row: store_session.clone(),
                     session_fail: false,
                     must_fail: Vec::new(),
@@ -8874,9 +8904,16 @@ mod tests {
             /// (an `Interrupt`, or a `DenyAndStop` answer).
             fn interrupt_turn(&mut self) {
                 if let Some((id, turn_id)) = self.cli_turn.take() {
+                    // #286: a CLI can also end a stopped turn `Failed`
+                    // (design-m3 10.2). The count of IDs picks the reason.
+                    let stop = if self.counter.is_multiple_of(2) {
+                        StopReason::Interrupted
+                    } else {
+                        StopReason::Failed
+                    };
                     self.queue.push_back(DriverEvent::TurnCompleted {
                         turn_id,
-                        stop: StopReason::Interrupted,
+                        stop,
                         inputs: vec![id],
                     });
                 } else if let Some(turn_id) = self.own_turn.take() {
@@ -8998,7 +9035,7 @@ mod tests {
                 self.resume_target = None;
                 self.crashes += 1;
                 let facts = self.start_facts();
-                self.expect_handoff = facts.handoff_note.is_some() && facts.adopt.is_none();
+                self.expect_first = expected_first(&facts);
                 self.store_session = self.store_row.clone();
                 self.started_session = None;
                 self.m = Machine::with_setup(
@@ -9311,9 +9348,18 @@ mod tests {
                 self.step_before = self.m.context.step_runs();
                 if matches!(input, Input::StartFresh) && self.m.state() == MemberState::Error {
                     self.fresh_asked = true;
-                    // #286: Start fresh replaces the handoff first turn.
-                    self.expect_handoff = false;
+                    // #286: Start fresh replaces the first turn of the facts.
+                    self.expect_first = None;
                 }
+                // #286 (design-m3 6.5): a resume of a session that is not
+                // ready runs its first turn again. `UnknownSession` carries a
+                // handoff or a Start fresh to the new session.
+                let unknown = ends_call
+                    && matches!(input, Input::Resumed(Err(DriverError::UnknownSession(_))));
+                let carry = self
+                    .m
+                    .resume_kind
+                    .filter(|kind| *kind != FirstTurnKind::Adopted);
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -9329,6 +9375,16 @@ mod tests {
                 let count = effects.len();
                 for (index, effect) in effects.iter().enumerate() {
                     self.check(effect, cause, is_turn_started, index + 1 == count);
+                }
+                // The member is never `idle` while the first turn that the
+                // facts require did not run.
+                assert!(
+                    self.expect_first.is_none() || self.m.state() != MemberState::Idle,
+                    "a session that is not ready is idle with no first turn: {:?}, {effects:?}",
+                    self.expect_first
+                );
+                if unknown && effects.contains(&Effect::Start) {
+                    self.expect_first = carry;
                 }
                 // The machine and its last status agree.
                 if let Some(Effect::SetStatus(status)) = effects
@@ -9462,12 +9518,13 @@ mod tests {
                             Effect::PromptFirstTurn(_, kind) => {
                                 // #286: a handoff note is never lost. After a
                                 // crash, the first turn carries the note of
-                                // the store; the actor reads it there.
-                                if std::mem::take(&mut self.expect_handoff) {
+                                // the store; the actor reads it there. The
+                                // same for each kind of the table of 6.5, and
+                                // for a kind that `UnknownSession` carried.
+                                if let Some(expected) = self.expect_first.take() {
                                     assert_eq!(
-                                        *kind,
-                                        FirstTurnKind::Handoff,
-                                        "the first turn after a crash with a handoff note"
+                                        *kind, expected,
+                                        "the first turn that the store facts or a carried kind require"
                                     );
                                 }
                                 if *kind == FirstTurnKind::Handoff {
@@ -9485,6 +9542,9 @@ mod tests {
                                 // input started with the old values: the
                                 // window of section 10.1 (#293) is legal, and
                                 // this check applies only after the input.
+                                // Section 10.1 is about delivery turns, so a
+                                // first turn, a `Compact` or a `PromptHandoff`
+                                // after an Edit has no such check.
                                 assert_eq!(
                                     self.process,
                                     process_values(&self.settings),
@@ -9549,6 +9609,28 @@ mod tests {
                                 },
                                 "TurnRunning from prompt counts no attempt"
                             );
+                        }
+                        let listed = inputs.iter().all(|id| self.completed_inputs.contains(id));
+                        if cause == Cause::Completed(StopReason::Failed) && listed {
+                            if self.stop_was_asked {
+                                // #286 (design-m3 10.2): after Stop turn, a
+                                // failed turn finishes its inputs as done.
+                                assert_eq!(
+                                    *outcome,
+                                    InputOutcome::Done,
+                                    "a stopped turn that failed is not done"
+                                );
+                            } else if self.rate_step {
+                                // #286 (design-m2 6.2): a rate-limited turn
+                                // returns its input with no attempt.
+                                assert_eq!(
+                                    *outcome,
+                                    InputOutcome::Retry {
+                                        count_attempt: false
+                                    },
+                                    "a rate-limited turn counts an attempt"
+                                );
+                            }
                         }
                         for id in inputs {
                             let n = self.finished.entry(id.clone()).or_default();
@@ -9694,8 +9776,8 @@ mod tests {
                         // #286: a failed `EndSession` that the machine sends
                         // again after a new row opened ends that row, and
                         // the store loses a handoff note that waits (the
-                        // second case of the product bug). The world does
-                        // not fail it while a note waits.
+                        // second case of the product bug of #306). The world
+                        // does not fail it while a note waits.
                         let avoid = self.avoid_note_bug && self.note_owed();
                         if self.session_fail && !avoid {
                             self.must_fail.push(effect.clone());
@@ -10145,7 +10227,8 @@ mod tests {
                 // starts no turn of the CLI before the first turn of a
                 // resumed session that is not ready (adopted, handoff, Start
                 // fresh). The machine takes a turn that begins there as its
-                // first turn; the owner decides if a CLI can do that.
+                // first turn: issue #307 tracks it. Remove this avoidance
+                // with the fix of #307.
                 let resume_first =
                     self.m.state() == MemberState::Starting && self.m.resume_kind.is_some();
                 if !self.driver_live
@@ -10169,8 +10252,8 @@ mod tests {
             /// an apply) starts while the `TurnStarted` of a turn of the CLI
             /// is still on its way. The world lets that turn start after the
             /// step: the machine ignores a `TurnStarted` in a step, and a
-            /// later input that the CLI takes into that turn would be lost
-            /// (a race that the owner decides, see the PR of #286).
+            /// later input that the CLI takes into that turn would be lost.
+            /// Issue #307 tracks it. Remove this avoidance with its fix.
             fn defer_own_turn(&mut self) {
                 let Some(turn_id) = self.own_turn.clone() else {
                     return;
@@ -10380,11 +10463,14 @@ mod tests {
                         return;
                     }
                 }
-                // #286, a product bug for the owner: `UnknownSession` on the
+                // #286, the product bug of #306: `UnknownSession` on the
                 // resume of the new `restarted` session of a handoff that is
                 // not ready ends that row, and the store then loses the note
                 // (`a_lost_session_of_a_handoff_keeps_its_note`). Until the
-                // owner decides the fix, the world gives another error there.
+                // fix of #306, the world gives another error there. This also
+                // hides the 6.5 rule "a handoff that was not ready runs in
+                // the new session"; a Start fresh that was not ready keeps
+                // its check (`expect_first`).
                 let error = if self.avoid_note_bug
                     && matches!(error, DriverError::UnknownSession(_))
                     && self.pending == Some(Pending::Launch { resume: true })
@@ -10530,9 +10616,9 @@ mod tests {
         /// actor cannot build the first turn. The note is lost, and the
         /// member goes to `error`. The store cannot tell this end from the
         /// end of a Start fresh (review of PR #289, P1-1), so each fix
-        /// changes a contract: the owner decides.
+        /// changes a contract. Issue #306 tracks the fix.
         #[test]
-        #[ignore = "a product bug of #286 that waits for a decision of the owner"]
+        #[ignore = "the product bug of #306: remove this ignore with its fix"]
         fn a_lost_session_of_a_handoff_keeps_its_note() {
             let mut world = World::with(true, Setup(0x40));
             world.avoid_note_bug = false;
@@ -10550,7 +10636,7 @@ mod tests {
         /// (it opens it again at once). The newest ended row has no note:
         /// the handoff first turn after the `Retry` finds none.
         #[test]
-        #[ignore = "a product bug of #286 that waits for a decision of the owner"]
+        #[ignore = "the product bug of #306: remove this ignore with its fix"]
         fn a_late_end_of_a_session_keeps_the_handoff_note() {
             let mut world = World::with(false, Setup(0x40));
             world.avoid_note_bug = false;
