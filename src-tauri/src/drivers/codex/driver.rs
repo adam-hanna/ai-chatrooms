@@ -944,6 +944,23 @@ mod tests {
             open_error("thread/start", error(busy), None),
             DriverError::Protocol(_)
         ));
+        // Another -32600 error of a resume stays a protocol error: only the
+        // text of a busy thread gives `SessionBusy`.
+        assert!(matches!(
+            open_error("thread/resume", error("other"), Some(&id)),
+            DriverError::Protocol(_)
+        ));
+        assert!(matches!(
+            open_error(
+                "thread/resume",
+                error("required MCP servers failed to initialize: room: x"),
+                Some(&id)
+            ),
+            DriverError::StartCheck {
+                check: StartCheck::BusConnection,
+                ..
+            }
+        ));
         assert!(matches!(
             open_error(
                 "thread/resume",

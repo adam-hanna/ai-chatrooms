@@ -608,6 +608,9 @@ async fn a_busy_session_to_adopt_waits_in_error_and_retry_adopts_it() {
     );
     assert_eq!(launches_of(&h.fake, &member), (1, 0));
     assert_eq!(open_session(&core, &member).await, None);
+    // A message to the member in `error` waits: its delivery stays
+    // `pending` with no attempt counted.
+    let seq = post(&core, &room, "adopter", "the task that waits").await;
 
     // The member in `error` keeps the ID: a second adopt of it fails.
     let error = add_member_with(
@@ -620,6 +623,16 @@ async fn a_busy_session_to_adopt_waits_in_error_and_retry_adopts_it() {
     assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
     // No automatic restart ran in the meantime.
     assert_eq!(launches_of(&h.fake, &member), (1, 0));
+    let waiting: Vec<_> = core
+        .store()
+        .deliveries(&room, seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|delivery| delivery.recipient == member)
+        .map(|delivery| (delivery.state, delivery.attempts))
+        .collect();
+    assert_eq!(waiting, vec![(DeliveryState::Pending, 0)]);
 
     // The other process let go: Retry adopts the same session.
     retry_member_with(&core, member.clone()).await.unwrap();
@@ -639,6 +652,8 @@ async fn a_busy_session_to_adopt_waits_in_error_and_retry_adopts_it() {
     );
     let texts = prompts(&h.fake, &member);
     assert!(texts[0].contains(ADOPT_TEXT), "{texts:?}");
+    // The message that waited reaches the member after the Retry.
+    wait_done(&h.sink, &core, &room, seq, &member).await;
     shut_down(&core, &h.fake).await;
 }
 

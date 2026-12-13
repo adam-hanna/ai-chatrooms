@@ -421,11 +421,12 @@ fn a_busy_session_in_an_automatic_restart_gives_session_busy() {
         m.status().error.map(|error| error.kind),
         Some(MemberErrorKind::SessionBusy)
     );
+    // `effect_name` keeps the check valid for each form of `EndSession`.
     assert!(
-        !effects.iter().any(|effect| matches!(
-            effect,
-            Effect::Start | Effect::Resume(_) | Effect::EndSession
-        )),
+        !effects.iter().any(|effect| {
+            matches!(effect, Effect::Start | Effect::Resume(_))
+                || effect_name(effect) == "EndSession"
+        }),
         "{effects:?}"
     );
 }

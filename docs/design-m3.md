@@ -508,7 +508,7 @@ The driver never logs the first prompt of a session above debug level, and never
 | List sessions | `thread/list {cwd, sourceKinds: ["cli","vscode","exec","appServer"], sortKey: "updated_at", limit: 50}`. The threads of the app-server have `source: "vscode"`, so the list holds the threads of the app too; the filter of 9.1 removes them by ID | #8; C9 (#271) |
 | Describe a session | `thread/read {threadId, includeTurns: false}`: `cwd`, `preview`, `updatedAt`, `status`. It starts no turn | C9 (#271) |
 | Adopt | `thread/resume` with the full thread `config` (design 2.2, #205) | a thread of the TUI: the M3 live test, run 3 (#285) |
-| Busy thread | `thread/resume` gives error -32600 "thread <id> already has an active writer" while another process of Codex holds the thread (on codex-cli 0.177.4, the managed service of the TUI). The driver returns `SessionBusy` (`drivers/codex/driver.rs`, `session_busy`, the one match of the text). `thread/read` with this error also gives `SessionBusy`, not `UnknownSession` | #308; the M3 live test, run 1 (#285) |
+| Busy thread | `thread/resume` gives error -32600 "thread <id> already has an active writer" while another process of Codex holds the thread (on codex-cli 0.177.4, the managed service of the TUI). The driver returns `SessionBusy` (`drivers/codex/driver.rs`, `session_busy`, the one match of the text). If `thread/read` gives this error, the driver also returns `SessionBusy`, not `UnknownSession` (not tested) | #308; the M3 live test, run 1 (#285) |
 
 ## 6. Supervisor
 
@@ -792,7 +792,7 @@ Section 6.5 gives the choice at `Begin`. The rows of an adoption:
 
 After the adoption turn completed, each later start is an M1 resume. `members.adopt_session` stays as a record.
 
-**The confirmation "I closed this session in the terminal" is not enough for codex-cli 0.177 (#308).** That version starts a managed background service with the TUI. The service stays after the TUI exits and holds the thread as its writer, so the resume fails until the service lets go (`docs/drivers.md`, "The managed service of codex-cli 0.177"). The app does not wait and does not retry by itself: the member shows `error` (`SessionBusy`) with the hint "The CLI still has this session open. Close it there, wait a short time, then click Retry." The add of the member succeeds before the resume, so the refusal shows on the member card, not in the Add agent dialog. A `describe_session` that gets the same error shows the text of the core in the dialog.
+**The confirmation "I closed this session in the terminal" is not enough for codex-cli 0.177 (#308).** That version starts a managed background service with the TUI. The service stays after the TUI exits and holds the thread as its writer, so the resume fails until the service lets go (`docs/drivers.md`, "The managed service of codex-cli 0.177"). The app does not wait and does not retry by itself: the member shows `error` (`SessionBusy`) with the hint "The CLI still has this session open. Close it there, wait some minutes, then click Retry." The add of the member succeeds before the resume, so the refusal shows on the member card, not in the Add agent dialog. If a `describe_session` gets the same error (not tested), the dialog shows the text of the core.
 
 ### 9.4 Start fresh (PRD 8.6)
 

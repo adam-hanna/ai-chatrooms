@@ -242,7 +242,7 @@ export function errorHint(kind: MemberErrorKind): string {
     case "session_busy":
       // #308 (docs/design-m3.md, section 9.3): another process of the CLI
       // still has the session open. The message of the core names the CLI.
-      return "The CLI still has this session open. Close it there, wait a short time, then click Retry.";
+      return "The CLI still has this session open. Close it there, wait some minutes, then click Retry.";
     case "other":
       return "Click Retry to try again.";
     default:
