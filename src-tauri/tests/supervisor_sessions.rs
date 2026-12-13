@@ -21,7 +21,7 @@ use std::sync::Arc;
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
     add_member_with, create_room_with, describe_session_with, edit_member_with, get_room_with,
-    list_sessions_with, post_message_with, start_fresh_with,
+    list_sessions_with, post_message_with, remove_member_with, retry_member_with, start_fresh_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeCall, FakeControl, FakeFailure, FakeProvider, FakeResume, FakeScript, FakeStep,
@@ -31,9 +31,9 @@ use ai_chatrooms::drivers::{DriverFactory, SessionSummary};
 use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
-    AdoptSession, AgentSettings, CatchUp, CatchUpKind, DeliveryState, Effort, MemberId,
-    MemberState, MessageDraft, NewAgent, NewMember, NewRoom, PermissionPreset, ProviderId,
-    RestartReason, RoomEventKind, RoomId, RoomSettings, SessionId, SessionOrigin,
+    AdoptSession, AgentSettings, CatchUp, CatchUpKind, DeliveryState, Effort, MemberErrorKind,
+    MemberId, MemberState, MessageDraft, NewAgent, NewMember, NewRoom, PermissionPreset,
+    ProviderId, RestartReason, RoomEventKind, RoomId, RoomSettings, SessionId, SessionOrigin,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use ai_chatrooms::supervisor::sessions::FIRST_PROMPT_CHARS;
@@ -543,6 +543,173 @@ async fn a_crash_in_the_adoption_turn_sends_it_again() {
     let texts = prompts(&fake, &member);
     assert!(texts[0].contains(ADOPT_TEXT), "{texts:?}");
     shut_down(&core, &fake).await;
+}
+
+/// The error kind of the member `name`.
+async fn error_kind_of(core: &Core, room: &RoomId, name: &str) -> Option<MemberErrorKind> {
+    get_room_with(core, room.clone())
+        .await
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.name == name)
+        .and_then(|member| member.error)
+        .map(|error| error.kind)
+}
+
+/// The count of `resume` and `start` calls of `member`.
+fn launches_of(fake: &FakeControl, member: &MemberId) -> (usize, usize) {
+    let calls = fake.calls(member);
+    (
+        calls
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Resume(_)))
+            .count(),
+        calls
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Start))
+            .count(),
+    )
+}
+
+/// #308: another process of the CLI holds the session to adopt. The member
+/// goes to `error` (`SessionBusy`) after one resume, with no automatic
+/// restart and no new session. The adopted ID stays reserved. Retry resumes
+/// the same session when the other process let it go, and the adoption turn
+/// runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_session_to_adopt_waits_in_error_and_retry_adopts_it() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, _) = h.room(&core, vec![agent("lead")]).await;
+    h.script(
+        "adopter",
+        FakeScript {
+            resumes: vec![FakeResume::SessionBusy],
+            ..FakeScript::default()
+        },
+    );
+    h.script_sessions(vec![
+        FakeStep::Describe(Ok(summary("vendor-busy", "hello", &h.repo, 5))),
+        FakeStep::Describe(Ok(summary("vendor-busy", "hello", &h.repo, 5))),
+    ]);
+    let member = add_member_with(
+        &core,
+        room.clone(),
+        adopting("adopter", "vendor-busy", h.repo_text(), 0),
+    )
+    .await
+    .unwrap()
+    .id;
+    wait_state(&h.sink, &core, &room, "adopter", MemberState::Error).await;
+    assert_eq!(
+        error_kind_of(&core, &room, "adopter").await,
+        Some(MemberErrorKind::SessionBusy)
+    );
+    assert_eq!(launches_of(&h.fake, &member), (1, 0));
+    assert_eq!(open_session(&core, &member).await, None);
+    // A message to the member in `error` waits: its delivery stays
+    // `pending` with no attempt counted.
+    let seq = post(&core, &room, "adopter", "the task that waits").await;
+
+    // The member in `error` keeps the ID: a second adopt of it fails.
+    let error = add_member_with(
+        &core,
+        room.clone(),
+        adopting("second", "vendor-busy", h.repo_text(), 0),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    // No automatic restart ran in the meantime.
+    assert_eq!(launches_of(&h.fake, &member), (1, 0));
+    let waiting: Vec<_> = core
+        .store()
+        .deliveries(&room, seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|delivery| delivery.recipient == member)
+        .map(|delivery| (delivery.state, delivery.attempts))
+        .collect();
+    assert_eq!(waiting, vec![(DeliveryState::Pending, 0)]);
+
+    // The other process let go: Retry adopts the same session.
+    retry_member_with(&core, member.clone()).await.unwrap();
+    wait_state(&h.sink, &core, &room, "adopter", MemberState::Idle).await;
+    eventually(&h.sink, "the adopted row is ready", async || {
+        open_session(&core, &member).await
+            == Some((SessionId::from("vendor-busy"), SessionOrigin::Adopted, true))
+    })
+    .await;
+    assert_eq!(launches_of(&h.fake, &member), (2, 0));
+    let calls = h.fake.calls(&member);
+    assert!(
+        calls
+            .iter()
+            .all(|call| !matches!(call, FakeCall::Resume(id) if id.as_str() != "vendor-busy")),
+        "{calls:?}"
+    );
+    let texts = prompts(&h.fake, &member);
+    assert!(texts[0].contains(ADOPT_TEXT), "{texts:?}");
+    // The message that waited reaches the member after the Retry.
+    wait_done(&h.sink, &core, &room, seq, &member).await;
+    shut_down(&core, &h.fake).await;
+}
+
+/// #308: a remove of the member that waits in `error` (`SessionBusy`) frees
+/// the adopted ID: it wrote no session row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remove_of_a_busy_adopter_frees_the_session_id() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, _) = h.room(&core, vec![agent("lead")]).await;
+    h.script(
+        "adopter",
+        FakeScript {
+            resume: FakeResume::SessionBusy,
+            ..FakeScript::default()
+        },
+    );
+    h.script_sessions(vec![
+        FakeStep::Describe(Ok(summary("vendor-free", "hello", &h.repo, 5))),
+        FakeStep::Describe(Ok(summary("vendor-free", "hello", &h.repo, 5))),
+    ]);
+    let member = add_member_with(
+        &core,
+        room.clone(),
+        adopting("adopter", "vendor-free", h.repo_text(), 0),
+    )
+    .await
+    .unwrap()
+    .id;
+    wait_state(&h.sink, &core, &room, "adopter", MemberState::Error).await;
+    assert_eq!(
+        error_kind_of(&core, &room, "adopter").await,
+        Some(MemberErrorKind::SessionBusy)
+    );
+
+    remove_member_with(&core, member.clone()).await.unwrap();
+    let next = add_member_with(
+        &core,
+        room.clone(),
+        adopting("next", "vendor-free", h.repo_text(), 0),
+    )
+    .await
+    .unwrap()
+    .id;
+    wait_state(&h.sink, &core, &room, "next", MemberState::Idle).await;
+    eventually(
+        &h.sink,
+        "the adopted row of the next member is ready",
+        async || {
+            open_session(&core, &next).await
+                == Some((SessionId::from("vendor-free"), SessionOrigin::Adopted, true))
+        },
+    )
+    .await;
+    assert_eq!(launches_of(&h.fake, &member), (1, 0));
+    shut_down(&core, &h.fake).await;
 }
 
 // ---------------------------------------------------------------------------

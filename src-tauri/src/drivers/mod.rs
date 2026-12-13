@@ -388,6 +388,13 @@ pub enum DriverError {
     /// `LaunchConfig` (`docs/design-m3.md`, section 10.1).
     #[error("the change needs a restart of the process: {0}")]
     RestartNeeded(&'static str),
+    /// #308: another process of the CLI still has the session open, so this
+    /// process cannot resume it now. The text is for the user and holds no
+    /// session ID. The supervisor sets the member `error` (`SessionBusy`);
+    /// Retry resumes the same session again (`docs/design-m3.md`, section
+    /// 9.3).
+    #[error("the session is busy: {0}")]
+    SessionBusy(String),
 }
 
 /// The checks that `start` and `resume` do before `SessionReady` (PRD 6.1).

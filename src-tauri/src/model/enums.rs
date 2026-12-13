@@ -261,6 +261,9 @@ pub enum MemberErrorKind {
     /// M3: the resume of an adopted session found no such session
     /// (`docs/design-m3.md`, section 9.3).
     SessionNotFound,
+    /// #308: another process of the CLI still has the session open. Retry
+    /// resumes the same session again (`docs/design-m3.md`, section 9.3).
+    SessionBusy,
 }
 text_enum!(MemberErrorKind {
     LoginNeeded => "login_needed",
@@ -271,6 +274,7 @@ text_enum!(MemberErrorKind {
     WorktreeFailed => "worktree_failed",
     RateLimited => "rate_limited",
     SessionNotFound => "session_not_found",
+    SessionBusy => "session_busy",
 });
 
 /// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and

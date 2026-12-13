@@ -110,6 +110,7 @@ Each enum keeps the rules of design 2.1 (`as_str`, `ALL`, `FromStr`, snake_case)
 // Changed enums (new values at the end)
 pub enum MemberErrorKind { /* M1, M2 values */
     SessionNotFound,    // new: the resume of an adopted session found no such session (section 9.3)
+    SessionBusy,        // new (#308): another process of the CLI still has the session open (section 9.3)
 }
 pub enum TurnEventKind { Text, ToolCall, ToolResult, Error,
     Permission,         // new: a permission request and its answer (section 7.5)
@@ -440,6 +441,9 @@ pub enum DriverError { /* M1 values */
     /// The change is valid, but this process cannot apply it. The supervisor resumes the
     /// session in a new process with the new LaunchConfig (section 10.1).
     RestartNeeded(&'static str),
+    /// #308: another process of the CLI still has the session open, so this process
+    /// cannot resume it now. The text is for the user and holds no session ID (section 9.3).
+    SessionBusy(String),
 }
 pub struct Capabilities { /* PRD 6.1 fields */ pub interrupt: bool }   // new field
 pub use crate::model::CompactionCause;   // moved to model (section 3.1)
@@ -513,7 +517,8 @@ The driver never logs the first prompt of a session above debug level, and never
 | Stream facts of M3 | Codex writes one `ERROR` line to stderr for each declined or cancelled action (`patch rejected by user`, `TurnAborted`). These are not failures | #271 |
 | List sessions | `thread/list {cwd, sourceKinds: ["cli","vscode","exec","appServer"], sortKey: "updated_at", limit: 50}`. The threads of the app-server have `source: "vscode"`, so the list holds the threads of the app too; the filter of 9.1 removes them by ID | #8; C9 (#271) |
 | Describe a session | `thread/read {threadId, includeTurns: false}`: `cwd`, `preview`, `updatedAt`, `status`. It starts no turn | C9 (#271) |
-| Adopt | `thread/resume` with the full thread `config` (design 2.2, #205) | a thread of the TUI: **not tested** (live test) |
+| Adopt | `thread/resume` with the full thread `config` (design 2.2, #205) | a thread of the TUI: the M3 live test, run 3 (#285) |
+| Busy thread | `thread/resume` gives error -32600 "thread <id> already has an active writer" while another process of Codex holds the thread (on codex-cli 0.177.4, the managed service of the TUI). The driver returns `SessionBusy` (`drivers/codex/driver.rs`, `session_busy`, the one match of the text). If `thread/read` gives this error, the driver also returns `SessionBusy`, not `UnknownSession` (not tested) | #308; the M3 live test, run 1 (#285) |
 
 ## 6. Supervisor
 
@@ -795,10 +800,13 @@ Section 6.5 gives the choice at `Begin`. The rows of an adoption:
 | (new) | `Begin`, no open session row, `adopt` set | `starting` | `Resume(vendor)` with the M1 launch call |
 | `starting` | `Resumed(Ok)` of an adoption | `starting` | `OpenSession { origin: Adopted }` at once (the session is durable), `PromptFirstTurn(id, Adopted)` |
 | `starting` | `Resumed(Err(UnknownSession))` of an adoption | `error` (`SessionNotFound`) | `DropDriver`. No new session: the M1 row "resume gives `UnknownSession`, start a new session" does not apply |
+| `starting` | `Resumed(Err(SessionBusy))`, of an adoption or of any other resume (#308) | `error` (`SessionBusy`) | `DropDriver`. A definite error (design 4.2, "A definite error wins"): no automatic restart, also when the resume was an automatic restart, and no new session. An open row and `adopt_session` stay, so the `one_adopter` index keeps the ID for the member; a remove frees it when no `sessions` row exists. Retry resumes the same session again. Start fresh stays the way out |
 | `starting` | the adoption turn completes | `idle` | `MarkReady`, then M1 |
 | (new) | `Begin`, an open `adopted` row that is not ready | `starting` | `Resume`, then `PromptFirstTurn(id, Adopted)` again |
 
 After the adoption turn completed, each later start is an M1 resume. `members.adopt_session` stays as a record.
+
+**The confirmation "I closed this session in the terminal" is not enough for codex-cli 0.177 (#308).** That version starts a managed background service with the TUI. The service stays after the TUI exits and holds the thread as its writer, so the resume fails until the service lets go (`docs/drivers.md`, "The managed service of codex-cli 0.177"). The app does not wait and does not retry by itself: the member shows `error` (`SessionBusy`) with the hint "The CLI still has this session open. Close it there, wait some minutes, then click Retry." The add of the member succeeds before the resume, so the refusal shows on the member card, not in the Add agent dialog. If a `describe_session` gets the same error (not tested), the dialog shows the text of the core.
 
 ### 9.4 Start fresh (PRD 8.6)
 
@@ -1142,6 +1150,7 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 | design 4.2 `Effect::EndSession` and its result row | Names its row (`vendor`) and has `keep_note`. A late end never ends a newer row, so the reopen rule of #127 ends (#306; sections 4.2, 6.4, 6.5) |
 | design 4.2 `TurnNote` | `TurnExtras` (section 11.5) |
 | design 4.2 the M1 row "resume gives `UnknownSession`: start a new session" | Not for the first resume of an adopted session (9.3) |
+| design 4.2 "A definite error wins", design 7 `MemberErrorKind` | `SessionBusy` from `start` or `resume` is a definite error with its own kind (9.3, #308) |
 | design 4.2 machine and actor files | `machine/` and `actor/` directories (section 6.3) |
 | design 5.4, a lost `control_request` | Section 5.2, #263 |
 | design-m2 3.4 `MemberJoined` | `adopted` |
